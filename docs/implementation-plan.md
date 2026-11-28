@@ -46,7 +46,7 @@
 ## Execution Model
 
 - Subagent-driven development.
-- Одна задача — одна ветка `feature/task-N` — один sibling worktree.
+- Одна задача — одна ветка `feature/task-N` — один worktree внутри `.worktrees/task-N`.
 - Wave 0 фиксирует общие контракты. После Task 1 сначала выполняются Task 2 → Task 3: packet parser и replay harness дают самый дешёвый цикл обратной связи. Затем Wave 1 распараллеливается по независимым файлам. Wave 2 интегрирует модули. Wave 3 добавляет Windows-адаптеры. Wave 4 выполняет Task 14: live-проверки и согласованное WinDivert-окно. Wave 5 выполняет Task 15–16: автообновление, packaging, security review и release gates.
 - Каждая задача заканчивается тестами, отдельным review и squash-merge в main после зелёного CI.
 - Файлы `Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/main.rs`, общие `mod.rs`, workflows и этот план имеет один владелец-интегратор.
