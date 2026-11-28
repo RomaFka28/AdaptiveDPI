@@ -62,6 +62,10 @@ jobs:
       - name: Put MinGW on PATH
         shell: pwsh
         run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+      # dependency_boundary runs `cargo metadata --offline`, so every lockfile
+      # source, including target-specific ones, must exist on a cold runner.
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
       - name: Run workspace tests
         run: cargo test --workspace --all-targets --locked
 
