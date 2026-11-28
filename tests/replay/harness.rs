@@ -58,12 +58,20 @@ pub struct ReplayReport {
 impl ReplayReport {
     /// Returns true when the run matches the scenario and stayed self-consistent.
     ///
-    /// The injected counter must equal both the expectation and the number of
-    /// packets in the sink, so a handler that claims an injection without
-    /// writing to the sink fails here instead of passing silently.
+    /// The run must be complete before the counters mean anything: every
+    /// scenario packet replayed and no capture failure. Otherwise a source that
+    /// shut down early produces perfect-looking zero counters, which is exactly
+    /// the silent truncation this gate exists to catch.
+    ///
+    /// On top of completeness the injected counter must equal both the
+    /// expectation and the number of packets in the sink, so a handler that
+    /// claims an injection without writing to the sink fails here instead of
+    /// passing silently.
     #[must_use]
     pub fn expectations_met(&self, scenario: &ReplayScenario) -> bool {
-        self.injected == scenario.expected_injections
+        self.processed == scenario.len()
+            && self.source_errors == 0
+            && self.injected == scenario.expected_injections
             && self.dropped == scenario.expected_drops
             && self.injected == self.injected_packets.len()
     }
@@ -75,10 +83,29 @@ impl ReplayReport {
 /// handler explicitly reinjects reach the sink. A source error stops the run and
 /// is counted instead of being turned into a drop: capture failures fail open.
 pub fn run_replay(scenario: &ReplayScenario, handler: &mut dyn ReplayHandler) -> ReplayReport {
+    run_replay_with_source(
+        scenario,
+        handler,
+        &mut FakePacketSource::new(scenario.packets.iter().cloned()),
+    )
+}
+
+/// Replays `scenario` through `handler` using an explicit packet source.
+///
+/// The runner owns the clock, the metrics and the sink but not the source, so a
+/// test can supply one that fails, stalls or shuts down early. The declared
+/// scenario size is recorded as `replay.scenario_packets` next to the observed
+/// `replay.packets`, so a truncated run is visible in metrics as well as in
+/// `ReplayReport::expectations_met`.
+pub fn run_replay_with_source<S: PacketSource>(
+    scenario: &ReplayScenario,
+    handler: &mut dyn ReplayHandler,
+    source: &mut S,
+) -> ReplayReport {
     let clock = FakeClock::new();
     let metrics = FakeMetrics::new();
     let mut sink = FakePacketSink::new();
-    let mut source = FakePacketSource::new(scenario.packets.iter().cloned());
+    metrics.increment("replay.scenario_packets", scenario.len() as u64);
     let started = clock.now();
     let mut report = ReplayReport::default();
 
@@ -361,6 +388,66 @@ fn fake_source_reports_configured_failure_then_shuts_down() {
     );
     assert_eq!(source.received(), 1);
     assert_eq!(source.remaining(), 0);
+}
+
+#[test]
+fn incomplete_run_cannot_meet_expectations() {
+    let scenario = ReplayScenario::new(vec![
+        generate::http_get(generate::UNKNOWN_HOST, 41),
+        generate::http_get(generate::UNKNOWN_HOST, 42),
+    ]);
+    // The source shuts down cleanly after one packet, so the counters look
+    // perfect while half of the scenario was never replayed.
+    let mut source = FakePacketSource::new(vec![scenario.packets[0].clone()]);
+
+    let report = run_replay_with_source(
+        &scenario,
+        &mut StandInPipeline::new(&[generate::ALLOWED_HOST]),
+        &mut source,
+    );
+
+    assert_eq!(report.processed, 1);
+    assert_eq!(report.source_errors, 0);
+    assert_eq!(report.injected, 0);
+    assert_eq!(report.dropped, 0);
+    assert!(
+        !report.expectations_met(&scenario),
+        "a run that skipped a packet must not pass the gate"
+    );
+}
+
+#[test]
+fn source_failure_stops_the_run_and_fails_the_gate() {
+    let packets = vec![
+        generate::http_get(generate::UNKNOWN_HOST, 51),
+        generate::http_get(generate::UNKNOWN_HOST, 52),
+    ];
+    let scenario = ReplayScenario::new(packets.clone());
+    let mut source = FakePacketSource::failing_after(packets, 1);
+
+    let report = run_replay_with_source(
+        &scenario,
+        &mut StandInPipeline::new(&[generate::ALLOWED_HOST]),
+        &mut source,
+    );
+
+    assert_eq!(report.processed, 1, "capture failure must stop the run");
+    assert_eq!(report.source_errors, 1);
+    assert_eq!(report.dropped, 0, "a source error is not a drop");
+    assert_eq!(report.injected, 0);
+    assert_eq!(report.forwarded, 1);
+    assert_eq!(report.metrics.get("replay.scenario_packets"), Some(&2));
+    assert_eq!(report.metrics.get("replay.packets"), Some(&1));
+    assert!(report.injected_packets.is_empty());
+    assert_eq!(
+        source.remaining(),
+        1,
+        "the packet after the failure must never be delivered"
+    );
+    assert!(
+        !report.expectations_met(&scenario),
+        "a failed run must not pass the gate"
+    );
 }
 
 /// Returns the TCP payload of a complete IPv4 TCP packet.
