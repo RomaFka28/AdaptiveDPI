@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/adpi-model", "crates/adpi-core", "crates/adpi-packet"]
+members = [
+    "crates/adpi-model",
+    "crates/adpi-core",
+    "crates/adpi-packet",
+    "crates/adpi-strategies",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +16,7 @@ publish = false
 
 [workspace.dependencies]
 adpi-model = { path = "crates/adpi-model" }
+adpi-packet = { path = "crates/adpi-packet" }
 # Pinned to the 1.9 line: proptest 1.10+ declares a Rust version above the
 # workspace MSRV of 1.83.
 proptest = { version = "~1.9", default-features = false, features = ["std"] }

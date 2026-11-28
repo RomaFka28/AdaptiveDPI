@@ -1,0 +1,162 @@
+//! Детерминированные чистые преобразования пакетов для AdaptiveDPI.
+//!
+//! Крейт не открывает сокеты, не запускает потоки и не работает с драйвером:
+//! каждая стратегия строит `TransformPlan` из уже разобранного пакета.
+//! Стратегии меняют только IPv4/TCP-байты и всегда оставляют путь fail-open:
+//! при ошибке или неподдерживаемом пакете план отправляет исходные байты.
+//!
+//! Параметры стратегий приходят только из проверенных типов профилей этого
+//! крейта; текстовый конфиг разбирает `adpi-config`, а не стратегии.
+
+#![forbid(unsafe_code)]
+
+pub mod direct;
+pub mod fake_tls;
+pub mod plan;
+pub mod tcp_split;
+pub mod tls_record_split;
+
+use std::fmt;
+
+use adpi_model::{PacketAddr, StrategyId};
+use adpi_packet::PacketView;
+
+pub use fake_tls::FakeTlsProfile;
+pub use plan::{OutPacket, OutPacketKind, TransformPlan};
+pub use tcp_split::TcpSplitProfile;
+pub use tls_record_split::TlsRecordSplitProfile;
+
+/// Ошибка проверки параметров профиля стратегии.
+///
+/// Профили создаются только через падающие конструкторы, поэтому
+/// преобразование никогда не получает заведомо некорректное значение.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileError {
+    /// Смещение разделения равно нулю.
+    ZeroSplit,
+    /// Смещение разделения больше максимума профиля.
+    SplitTooLarge,
+    /// TTL поддельного пакета равен нулю.
+    ZeroTtl,
+    /// TTL поддельного пакета больше `FakeTlsProfile::MAX_TTL`.
+    TtlTooLarge,
+}
+
+impl fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::ZeroSplit => "split offset must be greater than zero",
+            Self::SplitTooLarge => "split offset is larger than the profile maximum",
+            Self::ZeroTtl => "fake packet TTL must be greater than zero",
+            Self::TtlTooLarge => "fake packet TTL is larger than the profile maximum",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
+/// Профиль стратегии с уже проверенными параметрами.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StrategyProfile {
+    /// Пакет не меняется.
+    Direct,
+    /// ClientHello делится внутри первой TLS-записи.
+    TlsRecordSplit(TlsRecordSplitProfile),
+    /// TCP payload TLS ClientHello или HTTP request head делится по смещению.
+    TcpSplit(TcpSplitProfile),
+    /// Добавляется синтетический ClientHello с impostor-меткой.
+    FakeTls(FakeTlsProfile),
+}
+
+/// Одна стратегия: стабильный идентификатор и проверенный профиль.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Strategy {
+    /// Идентификатор из конфигурации и аудита.
+    pub id: StrategyId,
+    /// Профиль, определяющий преобразование.
+    pub profile: StrategyProfile,
+}
+
+impl Strategy {
+    /// Создаёт стратегию из идентификатора и профиля.
+    #[must_use]
+    pub fn new(id: StrategyId, profile: StrategyProfile) -> Self {
+        Self { id, profile }
+    }
+
+    /// Создаёт стратегию Direct с идентификатором `direct`.
+    #[must_use]
+    pub fn direct() -> Self {
+        Self::new(StrategyId::new("direct"), StrategyProfile::Direct)
+    }
+
+    /// Создаёт стратегию TLS record split.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку профиля для нулевого или слишком большого смещения.
+    pub fn tls_record_split(id: StrategyId, split_at: usize) -> Result<Self, ProfileError> {
+        Ok(Self::new(
+            id,
+            StrategyProfile::TlsRecordSplit(TlsRecordSplitProfile::new(split_at)?),
+        ))
+    }
+
+    /// Создаёт стратегию TCP split.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку профиля для нулевого или слишком большого смещения.
+    pub fn tcp_split(id: StrategyId, split_at: usize) -> Result<Self, ProfileError> {
+        Ok(Self::new(
+            id,
+            StrategyProfile::TcpSplit(TcpSplitProfile::new(split_at)?),
+        ))
+    }
+
+    /// Создаёт стратегию fake TLS.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку профиля для нулевого или слишком большого TTL.
+    pub fn fake_tls(
+        id: StrategyId,
+        sni: adpi_model::DomainName,
+        ttl: u8,
+    ) -> Result<Self, ProfileError> {
+        Ok(Self::new(
+            id,
+            StrategyProfile::FakeTls(FakeTlsProfile::new(sni, ttl)?),
+        ))
+    }
+
+    /// Применяет стратегию к разобранному пакету.
+    ///
+    /// Никогда не паникует и не возвращает пустой план: неподдерживаемый
+    /// пакет или impostor-пакет дают Direct.
+    #[must_use]
+    pub fn apply(&self, packet: &PacketView<'_>) -> TransformPlan {
+        if packet.addr().impostor {
+            return TransformPlan::direct_view(packet);
+        }
+        match &self.profile {
+            StrategyProfile::Direct => direct::apply(packet),
+            StrategyProfile::TlsRecordSplit(profile) => tls_record_split::apply(profile, packet),
+            StrategyProfile::TcpSplit(profile) => tcp_split::apply(profile, packet),
+            StrategyProfile::FakeTls(profile) => fake_tls::apply(profile, packet),
+        }
+    }
+
+    /// Разбирает байты и применяет стратегию.
+    ///
+    /// Ошибка разбора не создаёт drop: возвращается Direct-план с исходными
+    /// байтами.
+    #[must_use]
+    pub fn apply_bytes(&self, bytes: &[u8], addr: &PacketAddr) -> TransformPlan {
+        match PacketView::parse(bytes, addr) {
+            Ok(packet) => self.apply(&packet),
+            Err(_) => TransformPlan::direct(bytes, addr),
+        }
+    }
+}
