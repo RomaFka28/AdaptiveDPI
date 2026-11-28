@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use adpi_model::{FlowKey, PacketAddr, PacketRecord, Protocol};
 use adpi_packet::{
     checksum16, extract_tcp_payload, fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum,
-    sum16, tcp_checksum, PacketView, ParseError, TransportView,
+    parse_for_classification, sum16, tcp_checksum, PacketView, ParseError, TransportView,
 };
 
 /// TCP SYN: 192.0.2.10:51515 -> 93.184.216.34:443, TTL 64, no payload.
@@ -444,13 +444,6 @@ fn tcp_checksum_matches_the_valid_literal() {
     assert!(tcp_checksum_valid(&TCP_OPTIONS));
 }
 
-/// Mirrors the pipeline rule: a packet that cannot be viewed is forwarded
-/// exactly as captured, without touching bytes or address metadata.
-fn fail_open(record: &PacketRecord) -> PacketRecord {
-    assert!(PacketView::parse(&record.bytes, &record.addr).is_err());
-    record.clone()
-}
-
 #[test]
 fn malformed_packet_fails_open() {
     let mut tcp_short = TCP_SYN[..30].to_vec();
@@ -479,28 +472,34 @@ fn malformed_packet_fails_open() {
 
     for (name, bytes, expected) in cases {
         let addr = PacketAddr::outbound().with_loopback(true);
-        let original = PacketRecord::new(bytes, addr);
-        let snapshot = original.clone();
+        let mut packet = PacketRecord::new(bytes, addr);
+        let snapshot = packet.clone();
 
         assert_eq!(
-            PacketView::parse(&original.bytes, &original.addr).err(),
+            parse_for_classification(&mut packet).err(),
             Some(expected),
             "{name} must be reported as {expected:?}"
         );
-
         assert_eq!(
-            original.bytes, snapshot.bytes,
-            "{name} must keep its bytes unchanged"
+            packet, snapshot,
+            "{name} must be forwarded unchanged after a parse failure"
         );
-        assert_eq!(
-            original.addr, snapshot.addr,
-            "{name} must keep its address metadata unchanged"
-        );
-        assert_eq!(
-            fail_open(&original),
-            snapshot,
-            "{name} must be reinjected unchanged"
-        );
-        assert_eq!(original, snapshot);
     }
+}
+
+#[test]
+fn classification_boundary_parses_a_valid_packet_without_mutation() {
+    let addr = PacketAddr::outbound().with_loopback(true);
+    let mut packet = PacketRecord::new(TCP_SYN.to_vec(), addr);
+    let snapshot = packet.clone();
+
+    let flow = parse_for_classification(&mut packet)
+        .expect("a well-formed packet parses")
+        .flow_key();
+
+    assert_eq!(flow.dst_port, 443);
+    assert_eq!(
+        packet, snapshot,
+        "a successful parse must not mutate the packet"
+    );
 }

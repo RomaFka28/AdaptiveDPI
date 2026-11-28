@@ -25,4 +25,6 @@ pub use tcp::{
     TCP_FLAG_URG, TCP_MIN_HEADER_LEN,
 };
 pub use udp::{UdpDatagram, UdpHeader, UDP_MIN_HEADER_LEN};
-pub use view::{extract_tcp_payload, PacketView, ParseError, TransportView};
+pub use view::{
+    extract_tcp_payload, parse_for_classification, PacketView, ParseError, TransportView,
+};

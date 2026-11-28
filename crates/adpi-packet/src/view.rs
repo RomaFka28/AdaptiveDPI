@@ -6,7 +6,7 @@
 
 use std::net::IpAddr;
 
-use adpi_model::{FlowKey, PacketAddr, Protocol};
+use adpi_model::{FlowKey, PacketAddr, PacketRecord, Protocol};
 
 use crate::ip::{parse_ipv4, Ipv4Header, IPPROTO_TCP, IPPROTO_UDP};
 use crate::tcp::{parse_tcp, TcpSegment};
@@ -190,6 +190,18 @@ impl<'a> PacketView<'a> {
             protocol,
         )
     }
+}
+
+/// Parses a captured packet for classification, borrowing it exclusively.
+///
+/// Classification runs before policy and transformation, so a later stage may
+/// rewrite the packet in place; the exclusive borrow keeps that option open
+/// while this function itself only reads. When parsing fails the record is
+/// left untouched and the caller must forward it as captured (fail-open).
+pub fn parse_for_classification<'a>(
+    packet: &'a mut PacketRecord,
+) -> Result<PacketView<'a>, ParseError> {
+    PacketView::parse(&packet.bytes, &packet.addr)
 }
 
 /// Extracts the TCP payload from a raw IPv4 packet.
