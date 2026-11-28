@@ -44,9 +44,9 @@ git branch --set-upstream-to=origin/main main
 - squash merge only;
 - delete branch after merge;
 - запретить force push;
-- включить include administrators.
+- admin bypass разрешён владельцу для мелких docs-исправлений; агенты им не пользуются.
 
-Прямой push в main запрещён даже владельцу во время параллельных волн.
+Прямой push в main запрещён агентам. Владелец может обходить PR только для мелких docs-исправлений; во время параллельных волн код и общие файлы всё равно идут через PR.
 
 ## 4. Worktree агента
 
