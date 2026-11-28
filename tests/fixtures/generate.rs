@@ -1,0 +1,157 @@
+//! Детерминированные синтетические фикстуры для replay-тестов.
+//!
+//! Пакеты собираются в памяти из диапазонов документации RFC 5737; сеть,
+//! pcap-файлы и пользовательский трафик не используются. Генератор не бросает
+//! кубик: одинаковый вызов всегда даёт одинаковые байты, поэтому отчёт
+//! replay-прогона воспроизводим.
+//!
+//! Разметка payload намеренно синтетическая: HTTP-запрос несёт настоящий
+//! `Host: `-заголовок, а TLS-запись несёт маркер `SNI:` вместо расширения
+//! server_name. Task 5 заменит маркер настоящим разбором ClientHello; здесь
+//! важна только воспроизводимость байтов.
+
+use adpi_model::{PacketAddr, PacketRecord};
+
+/// Клиентский адрес из TEST-NET-1.
+pub const CLIENT_IP: [u8; 4] = [192, 0, 2, 10];
+/// Адрес сервера из TEST-NET-2.
+pub const SERVER_IP: [u8; 4] = [198, 51, 100, 20];
+/// Исходный порт клиента.
+pub const CLIENT_PORT: u16 = 51_515;
+/// Порт HTTP из MVP-набора.
+pub const HTTP_PORT: u16 = 80;
+/// Порт HTTPS из MVP-набора.
+pub const HTTPS_PORT: u16 = 443;
+/// Домен, который тестовый pipeline считает разрешённым.
+pub const ALLOWED_HOST: &str = "example.com";
+/// Домен, которого нет в конфигурации: трафик должен уйти напрямую.
+pub const UNKNOWN_HOST: &str = "unlisted.example.net";
+
+/// TCP PSH|ACK.
+const TCP_PSH_ACK: u8 = 0x18;
+
+/// Считает контрольную сумму RFC 1071 по частям.
+///
+/// Отдельная реализация нужна, чтобы фикстуры не зависели от кода разбора:
+/// пакет собирается независимо от `adpi-packet`.
+fn checksum16(chunks: &[&[u8]]) -> u16 {
+    let mut sum = 0u32;
+    for chunk in chunks {
+        let mut pairs = chunk.chunks_exact(2);
+        for pair in pairs.by_ref() {
+            sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+        }
+        if let [tail] = pairs.remainder() {
+            sum += u32::from(*tail) << 8;
+        }
+    }
+    while sum > u32::from(u16::MAX) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Собирает IPv4/TCP пакет с корректными контрольными суммами.
+pub fn tcp_packet(port: u16, seq: u32, flags: u8, payload: &[u8]) -> PacketRecord {
+    let total_len = 20 + 20 + payload.len();
+    let mut packet = vec![0u8; total_len];
+
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    packet[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+    packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 6;
+    packet[12..16].copy_from_slice(&CLIENT_IP);
+    packet[16..20].copy_from_slice(&SERVER_IP);
+    let ip_checksum = checksum16(&[&packet[..20]]);
+    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+    packet[20..22].copy_from_slice(&CLIENT_PORT.to_be_bytes());
+    packet[22..24].copy_from_slice(&port.to_be_bytes());
+    packet[24..28].copy_from_slice(&seq.to_be_bytes());
+    packet[32] = 0x50;
+    packet[33] = flags;
+    packet[34..36].copy_from_slice(&0xffffu16.to_be_bytes());
+    packet[40..].copy_from_slice(payload);
+
+    let mut pseudo_header = Vec::with_capacity(12);
+    pseudo_header.extend_from_slice(&CLIENT_IP);
+    pseudo_header.extend_from_slice(&SERVER_IP);
+    pseudo_header.push(0);
+    pseudo_header.push(6);
+    pseudo_header.extend_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+    let tcp_checksum = checksum16(&[&pseudo_header, &packet[20..]]);
+    packet[36..38].copy_from_slice(&tcp_checksum.to_be_bytes());
+
+    PacketRecord::new(packet, PacketAddr::outbound())
+}
+
+/// Payload обычного HTTP GET с заголовком Host.
+pub fn http_request_payload(host: &str) -> Vec<u8> {
+    format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes()
+}
+
+/// Payload синтетической TLS-записи с маркером SNI.
+pub fn tls_client_hello_payload(host: &str) -> Vec<u8> {
+    let mut payload = vec![0x16, 0x03, 0x01, 0x00, 0x2f];
+    payload.extend_from_slice(b"SNI:");
+    payload.extend_from_slice(host.as_bytes());
+    payload.extend_from_slice(b"\r\n");
+    payload
+}
+
+/// Один HTTP-запрос целиком.
+pub fn http_get(host: &str, seq: u32) -> PacketRecord {
+    tcp_packet(HTTP_PORT, seq, TCP_PSH_ACK, &http_request_payload(host))
+}
+
+/// Одна TLS-запись целиком.
+pub fn tls_client_hello(host: &str, seq: u32) -> PacketRecord {
+    tcp_packet(
+        HTTPS_PORT,
+        seq,
+        TCP_PSH_ACK,
+        &tls_client_hello_payload(host),
+    )
+}
+
+/// Режет payload на TCP-сегменты по `chunk` байт с последовательными seq.
+pub fn tcp_segments(payload: &[u8], port: u16, seq0: u32, chunk: usize) -> Vec<PacketRecord> {
+    assert!(chunk > 0, "chunk must be non-zero");
+    payload
+        .chunks(chunk)
+        .enumerate()
+        .map(|(index, part)| {
+            let seq = seq0 + u32::try_from(index * chunk).expect("seq fits in u32");
+            tcp_packet(port, seq, TCP_PSH_ACK, part)
+        })
+        .collect()
+}
+
+/// Обрезанный TCP-пакет: заголовок обещает 60 байт, захвачено 24.
+pub fn truncated_tcp() -> PacketRecord {
+    let mut record = http_get(ALLOWED_HOST, 1);
+    record.bytes.truncate(24);
+    record
+}
+
+/// IPv6 TCP-пакет: вне MVP, разбор должен отказаться.
+pub fn ipv6_tcp() -> PacketRecord {
+    let mut bytes = vec![0u8; 40];
+    bytes[0] = 0x60;
+    bytes[4..6].copy_from_slice(&20u16.to_be_bytes());
+    bytes[6] = 6;
+    bytes[7] = 64;
+    bytes[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]);
+    bytes[24..40].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20]);
+    PacketRecord::new(bytes, PacketAddr::outbound())
+}
+
+/// Мусор, который не является IP-пакетом.
+pub fn not_ip() -> PacketRecord {
+    PacketRecord::new(
+        vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03],
+        PacketAddr::outbound(),
+    )
+}

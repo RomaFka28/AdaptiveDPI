@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod testing;
 pub mod traits;
 
 pub use traits::{
