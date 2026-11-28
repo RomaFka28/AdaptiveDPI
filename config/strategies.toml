@@ -1,0 +1,43 @@
+# AdaptiveDPI — каталог стратегий.
+# Параметры передаются в чистый transform стратегии; код из конфигурации не исполняется.
+version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+repeat = 1
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "example.org"
+ttl = 3
+repeat = 1
+
+[[strategies]]
+id = "tls_disorder"
+enabled = true
+risk = "medium"
+cost = 30
+
+[strategies.parameters]
+first_segment = 2
+second_segment = 1
+
+[[strategies]]
+id = "http_host_split"
+enabled = true
+risk = "low"
+cost = 15
+
+[strategies.parameters]
+split_offset = 1
