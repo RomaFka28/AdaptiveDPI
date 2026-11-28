@@ -57,10 +57,14 @@ pub struct AuditEvent {
     pub domain: Option<DomainName>,
     /// Strategy the record refers to, when applicable.
     pub strategy: Option<StrategyId>,
+    /// Short human-readable reason the event fired, when applicable.
+    ///
+    /// Callers must not place packet payloads or secrets here.
+    pub reason: Option<String>,
 }
 
 impl AuditEvent {
-    /// Creates a record with no flow, domain or strategy context.
+    /// Creates a record with no flow, domain, strategy or reason context.
     #[must_use]
     pub const fn new(timestamp_ms: u64, category: AuditCategory) -> Self {
         Self {
@@ -69,6 +73,7 @@ impl AuditEvent {
             flow: None,
             domain: None,
             strategy: None,
+            reason: None,
         }
     }
 
@@ -90,6 +95,13 @@ impl AuditEvent {
     #[must_use]
     pub fn with_strategy(mut self, strategy: StrategyId) -> Self {
         self.strategy = Some(strategy);
+        self
+    }
+
+    /// Attaches a short reason explaining why the event fired.
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
         self
     }
 }

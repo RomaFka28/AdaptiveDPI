@@ -72,20 +72,35 @@ fn packet_ports_are_object_safe_and_transfer_records() {
     assert_eq!(sent.borrow().as_slice(), std::slice::from_ref(&record));
 }
 
-struct FakeClock(Duration);
+struct FakeClock {
+    monotonic: Duration,
+    epoch_ms: u64,
+}
 
 impl Clock for FakeClock {
     fn now(&self) -> Duration {
-        self.0
+        self.monotonic
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        self.epoch_ms
     }
 }
 
 #[test]
-fn clock_exposes_controlled_monotonic_time() {
-    let clock = FakeClock(Duration::from_millis(1_500));
+fn clock_separates_monotonic_time_from_epoch_milliseconds() {
+    let clock = FakeClock {
+        monotonic: Duration::from_millis(1_500),
+        epoch_ms: 1_700_000_000_000,
+    };
     let dynamic: &dyn Clock = &clock;
 
     assert_eq!(dynamic.now(), Duration::from_millis(1_500));
+    assert_eq!(dynamic.wall_clock_ms(), 1_700_000_000_000);
+    assert_ne!(
+        u64::try_from(dynamic.now().as_millis()).unwrap(),
+        dynamic.wall_clock_ms()
+    );
 }
 
 #[derive(Default)]
@@ -209,7 +224,13 @@ fn controller_decides_by_domain_and_records_audit_events() {
     );
     assert_eq!(dynamic.decide(&flow, None), Decision::Direct);
 
-    let event = AuditEvent::new(42, AuditCategory::Decision).with_flow(flow);
+    let event = AuditEvent::new(42, AuditCategory::Decision)
+        .with_flow(flow)
+        .with_reason("domain matched allowlist");
     dynamic.observe(&event);
     assert_eq!(controller.events.borrow().as_slice(), &[event]);
+    assert_eq!(
+        controller.events.borrow()[0].reason.as_deref(),
+        Some("domain matched allowlist")
+    );
 }

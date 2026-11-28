@@ -30,13 +30,19 @@ pub trait PacketSink {
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error>;
 }
 
-/// Monotonic time source.
+/// Time source with separate monotonic and wall-clock views.
 ///
-/// Time is expressed as a duration since an arbitrary origin. Tests supply a
-/// manually advanced clock instead of sleeping.
+/// The monotonic view is a duration since an arbitrary origin and is the only
+/// one suitable for timeouts, latency measurements and quarantine deadlines.
+/// The wall-clock view supplies Unix epoch milliseconds for audit records; it
+/// may jump when the system clock is adjusted and must not drive intervals.
+/// Tests supply a manually advanced clock instead of sleeping.
 pub trait Clock {
     /// Returns the current monotonic time.
     fn now(&self) -> Duration;
+
+    /// Returns milliseconds since the Unix epoch for audit timestamps.
+    fn wall_clock_ms(&self) -> u64;
 }
 
 /// Sink for counters and latency observations.

@@ -217,12 +217,17 @@ fn audit_event_round_trips_with_and_without_context() {
     let event = AuditEvent::new(1_700_000_000_000, AuditCategory::Decision)
         .with_flow(flow())
         .with_domain(domain.clone())
-        .with_strategy(StrategyId::new("tcp_split"));
+        .with_strategy(StrategyId::new("tcp_split"))
+        .with_reason("candidate beat current strategy by hysteresis");
 
     let value = serde_json::to_value(&event).unwrap();
     assert_eq!(value["category"], "decision");
     assert_eq!(value["domain"], "example.com");
     assert_eq!(value["strategy"], "tcp_split");
+    assert_eq!(
+        value["reason"],
+        "candidate beat current strategy by hysteresis"
+    );
     assert_eq!(serde_json::from_value::<AuditEvent>(value).unwrap(), event);
 
     let bare = AuditEvent::new(1, AuditCategory::Fault);
@@ -230,28 +235,66 @@ fn audit_event_round_trips_with_and_without_context() {
     assert!(value["flow"].is_null());
     assert!(value["domain"].is_null());
     assert!(value["strategy"].is_null());
+    assert!(value["reason"].is_null());
     assert_eq!(serde_json::from_value::<AuditEvent>(value).unwrap(), bare);
 }
 
 #[test]
-fn packet_addr_and_record_keep_direction_metadata() {
-    let addr = PacketAddr::outbound().with_impostor(true);
+fn packet_addr_defaults_are_conservative() {
+    let addr = PacketAddr::outbound();
+
+    assert_eq!(addr.direction, PacketDirection::Outbound);
+    assert!(!addr.loopback);
+    assert!(!addr.impostor);
+    assert_eq!(addr.if_idx, 0);
+    assert_eq!(addr.sub_if_idx, 0);
+    assert_eq!(addr.timestamp, 0);
+    assert!(!addr.ipv6);
+    assert!(!addr.ip_checksum);
+    assert!(!addr.tcp_checksum);
+    assert!(!addr.udp_checksum);
+
+    assert!(PacketAddr::inbound().with_ipv6(true).ipv6);
+}
+
+#[test]
+fn packet_addr_and_record_keep_full_capture_metadata() {
+    let addr = PacketAddr::outbound()
+        .with_impostor(true)
+        .with_if_idx(12)
+        .with_sub_if_idx(3)
+        .with_timestamp(1_700_000_000_000_000)
+        .with_ip_checksum(true)
+        .with_tcp_checksum(true);
 
     assert_eq!(addr.direction, PacketDirection::Outbound);
     assert!(!addr.loopback);
     assert!(addr.impostor);
+    assert_eq!(addr.if_idx, 12);
+    assert_eq!(addr.sub_if_idx, 3);
+    assert_eq!(addr.timestamp, 1_700_000_000_000_000);
+    assert!(!addr.ipv6);
+    assert!(addr.ip_checksum);
+    assert!(addr.tcp_checksum);
+    assert!(!addr.udp_checksum);
+
+    let value = serde_json::to_value(addr).unwrap();
     assert_eq!(
-        serde_json::to_value(addr).unwrap(),
+        value,
         serde_json::json!({
             "direction": "outbound",
             "loopback": false,
-            "impostor": true
+            "impostor": true,
+            "if_idx": 12,
+            "sub_if_idx": 3,
+            "timestamp": 1_700_000_000_000_000_i64,
+            "ipv6": false,
+            "ip_checksum": true,
+            "tcp_checksum": true,
+            "udp_checksum": false
         })
     );
-    assert_eq!(
-        serde_json::from_value::<PacketAddr>(serde_json::to_value(addr).unwrap()).unwrap(),
-        addr
-    );
+    assert_eq!(serde_json::from_value::<PacketAddr>(value).unwrap(), addr);
 
     let record = PacketRecord::new(vec![0x45, 0x00, 0x00, 0x14], addr);
     assert_eq!(record.len(), 4);
