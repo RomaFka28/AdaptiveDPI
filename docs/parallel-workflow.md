@@ -3,7 +3,7 @@
 ## 1. Репозиторий
 
 - Name: AdaptiveDPI
-- Visibility: private до выбора лицензии и проверки драйверной поставки
+- Visibility: private до проверки драйверной поставки и release gates
 - Default branch: main
 - Merge strategy: squash only
 - Владелец и финальный интегратор: RomaFka28
@@ -39,14 +39,14 @@ git branch --set-upstream-to=origin/main main
 
 - require pull request before merging;
 - один approval;
-- требуемые checks: fmt, clippy, test, build-msvc;
+- требуемые checks: fmt, clippy, test, build-gnu; MSVC build становится обязательным после ADR Task 9;
 - require branches to be up to date;
 - squash merge only;
 - delete branch after merge;
 - запретить force push;
-- включить include administrators.
+- admin bypass разрешён владельцу для мелких docs-исправлений; агенты им не пользуются.
 
-Прямой push в main запрещён даже владельцу во время параллельных волн.
+Прямой push в main запрещён агентам. Владелец может обходить PR только для мелких docs-исправлений; во время параллельных волн код и общие файлы всё равно идут через PR.
 
 ## 4. Worktree агента
 
@@ -73,14 +73,14 @@ git worktree prune
 | Wave | Tasks | Режим | Зависимости |
 |---|---|---|---|
 | 0 | Task 0–1 | Последовательно | Репозиторий и контракты |
-| 1A | Task 2, 4, 9 | Параллельно | Task 1 |
-| 1B | Task 3, 5, 6, 7 | Параллельно после стабилизации соответствующих контрактов | Task 1–4 |
+| 1A | Task 2 → Task 3 | Последовательно | Task 1; самый дешёвый test loop |
+| 1B | Task 4, 5, 6, 7, 9 | Параллельно после стабилизации соответствующих контрактов | Task 1–4 |
 | 2 | Task 8, 10, 11 | Параллельно частично, интеграция последовательная | Pure core и ADR |
 | 3 | Task 12, 13 | Параллельно | IPC и adapter contracts |
 | 4 | Task 14 | Последовательно | Полный сервис |
-| 5 | Task 15 | Последовательно | VM отчёт |
+| 5 | Task 15–16 | Последовательно | Live baseline, отчёт согласованного WinDivert-окна и update suite |
 
-Task 9 — binding spike без загрузки драйвера. Task 14 — единственная задача с реальным WinDivert, только в VM.
+Task 9 — binding spike без загрузки драйвера. Task 14 — единственная задача с реальным WinDivert, только в отдельно согласованном окне с rollback.
 
 ## 6. Владение файлами
 
@@ -148,12 +148,13 @@ Workflow запускается на pull_request, push в main и workflow_disp
 - clippy: cargo clippy --workspace --all-targets --all-features -- -D warnings
 - test: cargo test --workspace --features mock-ffi
 - contract: cargo test --workspace --test contract
-- build-msvc: cargo build --release --target x86_64-pc-windows-msvc
+- build-gnu: cargo build --release --target x86_64-pc-windows-gnu
+- build-msvc: cargo build --release --target x86_64-pc-windows-msvc (best-effort до ADR Task 9)
 - security: cargo audit и проверка секретов
 
-Отдельный best-effort job проверяет x86_64-pc-windows-gnu, если GNU остаётся поддерживаемым target.
+GNU — обязательный локальный и CI target. MSVC — опциональный до ADR Task 9, затем может стать обязательным.
 
-E2E job работает только на self-hosted изолированной VM, требует ручного approval и никогда не запускается на hosted runner.
+Driver-level job не входит в hosted CI. Он запускается только вручную в согласованное окно с pause и rollback; при появлении VM может быть перенесён на self-hosted runner.
 
 Сторонние GitHub Actions закрепляются по commit SHA. Cargo registry и target кэшируются по Cargo.lock.
 
@@ -176,8 +177,8 @@ E2E job работает только на self-hosted изолированно�
 Перед Wave 4:
 
 - service и CLI работают в unit/integration;
-- doctor обнаруживает конфликт с zapret/WinDivert;
-- подготовлен VM runbook и снапшот;
+- doctor обнаруживает конфликт с zapret/winws/WinDivert;
+- подготовлен maintenance-window runbook и rollback-план;
 - владелец подтвердил окно тестирования.
 
 ## 11. Rollback и contingency
@@ -195,15 +196,16 @@ E2E job работает только на self-hosted изолированно�
 
 ## 12. Release
 
-До Phase 5 автоматических релизов нет.
+До Task 16 автоматических релизов нет. Auto-update реализуется в Task 15 и включается только после release gates.
 
-Release допустим только когда:
+Release публикуется через GitHub Releases. Он допустим только когда:
 
 - main защищён и зелёный;
-- VM E2E, soak и performance отчёт приняты;
+- Live baseline, согласованное WinDivert-окно, soak и performance отчёт приняты;
+- auto-update, checksum/attestation и rollback проверены;
 - security review не имеет Critical/Important;
 - лицензия проекта и WinDivert проверены;
-- installer и rollback проверены в VM;
+- installer и rollback проверены в согласованном окне;
 - владелец подтвердил версию и публикацию.
 
-Драйверные бинарники не коммитятся в git. Они публикуются только как проверенные release assets с SHA-256 и подписью.
+Собственные драйверные бинарники не разрабатываются и не публикуются. Установщик скачивает официальный подписанный WinDivert с официального сайта и проверяет подпись/хэш. Драйвер не коммитится в git, не переподписывается и не обновляется auto-updater.

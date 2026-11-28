@@ -6,31 +6,40 @@
 
 **Architecture:** Один WinDivert handle и один сервисный процесс. Чистое Rust-ядро отделено от Windows-адаптера; решения принимаются по FlowKey и домену, преобразования пакетов являются чистыми функциями, а любой сбой переводит поток в passthrough.
 
-**Tech Stack:** Rust 1.83+, Tokio, windows-service, WinDivert 2.2, serde/serde_json, thiserror, proptest, insta, GitHub Actions на Windows.
+**Tech Stack:** Rust 1.83+, локальный target x86_64-pc-windows-gnu + MinGW, Tokio, windows-service, официальный WinDivert 2.2 (binding фиксируется ADR Task 9), serde/serde_json, thiserror, proptest, insta, GitHub Actions на Windows. MSVC — опциональный CI target, не обязателен для локальной разработки.
 
 **Spec:** [docs/spec.md](spec.md)
 
 ## Global Constraints
 
 - MVP работает только на Windows 10/11 x64.
+- Основная сеть для live-проверок: Дом.ру; целевые сервисы: Discord, YouTube, Twitter/X и GitHub.
+- MVP обрабатывает только IPv4 TCP 80/443. UDP, QUIC и IPv6 исключены.
+- Служба устанавливается в demand start. Автозапуск при загрузке Windows запрещён.
+- Пользовательский интерфейс — только CLI, без tray/GUI.
+- Live-проверки сайтов выполняются через browser MCP и не заменяют packet/driver tests.
+- Изолированной VM сейчас нет. Реальный WinDivert на основной машине допускается только в отдельно согласованное окно с pause, rollback и контролем сети.
 - Запрещены VPN, TUN/WinTun, удалённые proxy, MITM и шифрование всего трафика.
 - Допустим один WinDivert handle и один сервисный процесс.
 - Неизвестный домен, malformed packet и исключённый трафик всегда идут direct.
 - Любая ошибка классификации, стратегии или отправки не должна приводить к drop исходного пакета.
 - UDP, QUIC и игровые порты в MVP не изменяются.
-- WinDivert не загружается на основной машине разработки и hosted CI.
-- Реальные драйверные тесты выполняются только в изолированной VM со снапшотом и планом отката.
+- WinDivert не загружается на hosted CI. На основной машине он загружается только в отдельно согласованном окне с rollback.
+- Реальные драйверные тесты выполняются только в отдельно согласованном окне с pause, rollback и контролем сети. Hosted CI никогда не загружает WinDivert.
 - В git не попадают секреты, логи, драйверы, сертификаты и release-бинарники.
 - Код, имена файлов, ветки и коммиты — на английском; документация — на русском.
 - Новые зависимости требуют явного согласия владельца до добавления.
+- Автообновление идёт только через GitHub Releases, с проверкой целостности и rollback. WinDivert автоматически не обновляется.
+- Лицензия проекта — MIT. Официальный WinDivert скачивается установщиком и не коммитится в git.
+- Visual Studio Build Tools/MSVC не устанавливаются без отдельного решения. Локальная разработка использует уже имеющийся GNU toolchain.
 - Cargo.lock коммитится, потому что проект поставляет бинарники.
-- Прямые push в main и force-push запрещены.
+- Агентам прямые push в main и force-push запрещены. Владелец может делать прямые коммиты только для мелких docs-исправлений.
 
 ## Review Focus
 
 - **Malformed/unknown packet:** пакет должен пройти без изменений и без panic; закрепляется тестом `malformed_packet_fails_open` в Task 2 и property-тестом Task 8.
 - **TCP segmentation/reordering:** SNI должен извлекаться из разделённого ClientHello без двойной мутации; закрепляется тестами Task 5 и Task 8.
-- **Queue overflow/in-flight shutdown:** перегрузка и закрытие handle не должны оставлять пользователя без сети; закрепляется mock-тестами Task 10 и VM-тестами Task 14.
+- **Queue overflow/in-flight shutdown:** перегрузка и закрытие handle не должны оставлять пользователя без сети; закрепляется mock-тестами Task 10 и тестами согласованного окна Task 14.
 - **False failure signals/flapping:** RST, retransmission и timeout не должны вызывать бесконечные переключения; закрепляется симуляционными тестами Task 7.
 - **Service crash/conflicting filter:** остановка сервиса или конфликт с другим WinDivert/WFP-фильтром должны обнаруживаться doctor и оставлять трафик рабочим; закрепляется Task 11, Task 13 и Task 14.
 
@@ -38,7 +47,7 @@
 
 - Subagent-driven development.
 - Одна задача — одна ветка `feature/task-N` — один sibling worktree.
-- Wave 0 фиксирует общие контракты. Wave 1 выполняется параллельно по независимым файлам. Wave 2 интегрирует модули. Wave 3 добавляет Windows-адаптеры. Wave 4 выполняет VM-проверки и hardening.
+- Wave 0 фиксирует общие контракты. После Task 1 сначала выполняются Task 2 → Task 3: packet parser и replay harness дают самый дешёвый цикл обратной связи. Затем Wave 1 распараллеливается по независимым файлам. Wave 2 интегрирует модули. Wave 3 добавляет Windows-адаптеры. Wave 4 выполняет Task 14: live-проверки и согласованное WinDivert-окно. Wave 5 выполняет Task 15–16: автообновление, packaging, security review и release gates.
 - Каждая задача заканчивается тестами, отдельным review и squash-merge в main после зелёного CI.
 - Файлы `Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/main.rs`, общие `mod.rs`, workflows и этот план имеет один владелец-интегратор.
 
@@ -49,8 +58,8 @@
 ### Task 0: Repository bootstrap и baseline
 
 **Files:**
-- Create: `README.md`, `CONTRIBUTING.md`, `.gitignore`
-- Create: `docs/spec.md`, `docs/implementation-plan.md`, `docs/parallel-workflow.md`
+- Create: `README.md`, `CONTRIBUTING.md`, `LICENSE`, `.gitignore`
+- Create: `docs/spec.md`, `docs/implementation-plan.md`, `docs/parallel-workflow.md`, `docs/decisions.md`
 - Create: `.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md`
 
 **Interfaces:**
@@ -79,7 +88,7 @@
 
 - [ ] **Step 6: Зафиксировать baseline**
 
-Записать версии Windows, Rust, Git, GitHub CLI, сетевого адаптера и текущего WinDivert. Не загружать драйвер.
+Записать версии Windows, Rust, Git, GitHub CLI, сетевого адаптера и текущего WinDivert. Зафиксировать провайдера Дом.ру и baseline Discord, YouTube, Twitter/X и GitHub через browser MCP. Не загружать драйвер.
 
 ### Task 1: Workspace, toolchain и общие контракты
 
@@ -111,7 +120,7 @@
 
 - [ ] **Step 4: Добавить CI skeleton**
 
-Jobs fmt, clippy, test и build для `x86_64-pc-windows-msvc`. Драйверные тесты не запускать.
+Обязательные jobs: fmt, clippy, test и build для `x86_64-pc-windows-gnu`. MSVC build добавляется как обязательный только после ADR Task 9; до этого он best-effort. Драйверные тесты не запускать.
 
 - [ ] **Step 5: Запустить полный CI и подтвердить GREEN**
 
@@ -231,7 +240,7 @@ Version=1, unknown fields, неверные пороги, пустой allowlist
 
 - [ ] **Step 3: Реализовать schema и validation**
 
-Значения по умолчанию безопасны: service demand start, UDP disabled, auto-switch disabled до отдельной команды.
+Значения по умолчанию безопасны: service demand start, IPv4 only, UDP/QUIC/IPv6 disabled, auto-switch disabled до отдельной команды, update mode automatic через GitHub Releases.
 
 - [ ] **Step 4: Реализовать atomic store**
 
@@ -433,7 +442,7 @@ Capture view → classify → policy → transform → checksum → sink.
 
 - [ ] **Step 3: Написать compile-only тест**
 
-Создание binding возможно; Windows-типы не проникают в pure core.
+Создание binding возможно; Windows-типы не протекают в pure core; GNU-линковка проверяется без загрузки драйвера.
 
 - [ ] **Step 4: Запустить cargo check и clippy**
 
@@ -502,6 +511,7 @@ Pending packets reinject; stop/shutdown закрывает handle; повтор�
 **Files:**
 - Create: `crates/adpi-ipc/src/{proto,framing,transport}.rs`
 - Create: `crates/adpi-win/src/{service,ipc_server,dns_cache,eventlog}.rs`
+- Create: `crates/adpi-service/src/{main,app,shutdown}.rs`
 - Test: `crates/adpi-ipc/tests/{protocol,acl}.rs`
 
 **Interfaces:**
@@ -514,7 +524,7 @@ Pending packets reinject; stop/shutdown закрывает handle; повтор�
 
 - [ ] **Step 1: Написать failing protocol-тесты**
 
-Version mismatch, malformed JSON, oversized frame, request correlation, unknown command.
+Version mismatch, malformed JSON, oversized frame, request correlation, unknown command, команды doctor/probe/log-tail/shutdown.
 
 - [ ] **Step 2: Подтвердить RED**
 
@@ -522,7 +532,7 @@ Version mismatch, malformed JSON, oversized frame, request correlation, unknown 
 
 - [ ] **Step 3: Реализовать framing и protocol**
 
-Length-prefixed JSON, лимит размера, версия и request_id.
+Length-prefixed JSON, лимит размера, версия, request_id и команды status/doctor/config/domains/pause/resume/probe/log-tail/shutdown.
 
 - [ ] **Step 4: Реализовать service state machine за fake SCM**
 
@@ -549,7 +559,7 @@ Demand start, accept stop/shutdown, pause/resume, duplicate start no-op.
 **Interfaces:**
 - Consumes: IPC Task 11, config Task 4.
 - Produces:
-  - `adpi status|doctor|config|domains|pause|resume|install|uninstall`
+  - `adpi status|doctor|config|domains|pause|resume|probe|log-tail|shutdown|install|uninstall`
   - exit codes 0/1/2.
 
 - [ ] **Step 1: Написать failing CLI contract-тесты**
@@ -562,11 +572,11 @@ CLI отсутствует.
 
 - [ ] **Step 3: Реализовать read-only команды**
 
-Status, doctor, config validate, domains list.
+Status, doctor, config validate, domains list, probe, log-tail.
 
 - [ ] **Step 4: Реализовать mutating команды через IPC**
 
-Config apply, domains add/remove, pause/resume; admin check на сервере.
+Config apply, domains add/remove, pause/resume, shutdown; admin check на сервере.
 
 - [ ] **Step 5: Реализовать install/uninstall каркас**
 
@@ -596,7 +606,7 @@ Config apply, domains add/remove, pause/resume; admin check на сервере.
 
 - [ ] **Step 1: Написать failing doctor-тесты**
 
-Driver missing, access denied, invalid signature, conflicting WinDivert service, config invalid.
+Driver missing, access denied, invalid signature, running zapret service, standalone winws, conflicting WinDivert service, config invalid.
 
 - [ ] **Step 2: Подтвердить RED**
 
@@ -612,7 +622,7 @@ Rolling file с ограничением размера; Event Log source `Adapt
 
 - [ ] **Step 5: Реализовать doctor**
 
-Проверка service, драйвера, подписи, конфигурации и конфликтов; никаких изменений системы.
+Проверка service, драйвера, подписи, конфигурации и конфликтов с zapret/winws/WinDivert; никаких изменений системы.
 
 - [ ] **Step 6: Commit и PR**
 
@@ -620,52 +630,98 @@ Rolling file с ограничением размера; Event Log source `Adapt
 
 ---
 
-## Phase 4 — VM verification и hardening
+## Phase 4 — Live verification, WinDivert window и hardening
 
-### Task 14: Изолированная VM E2E-матрица
+### Task 14: Live baseline и согласованное окно WinDivert
 
 **Files:**
-- Create: `tests/e2e/{loopback,service,chaos,performance}.rs`
-- Create: `docs/testing/vm-runbook.md`
-- Create: `.github/workflows/e2e-vm.yml`
+- Create: `tests/live/{browser_baseline,site_matrix}.rs`
+- Create: `docs/testing/live-runbook.md`
+- Create: `docs/testing/maintenance-window.md`
 
 **Interfaces:**
 - Consumes: полный сервис Tasks 8–13.
-- Produces: подписанный отчёт E2E, soak и performance budget.
+- Produces: baseline Дом.ру, browser-отчёт и отдельно согласованный план реального WinDivert-окна.
 
-- [ ] **Step 1: Подготовить VM и снапшот**
+- [ ] **Step 1: Зафиксировать baseline без AdaptiveDPI**
 
-Чистая Windows 10/11 VM, WinDivert signature verify, loopback echo server/client, snapshot до тестов.
+Через browser MCP проверить Discord, YouTube, Twitter/X и GitHub. Сохранить только статус, время и категорию ошибки; cookies, токены и содержимое страниц не сохраняются.
 
-- [ ] **Step 2: Запустить loopback L1-тесты**
+- [ ] **Step 2: Запустить mock/replay suite**
 
-IPv4, TLS SNI, HTTP Host, malformed packet, duplicate/out-of-order; фильтр только loopback + тестовый порт.
+Подтвердить unknown direct, malformed direct, IPv4 SNI/Host, duplicate/out-of-order и отсутствие UDP-мутаций.
 
-- [ ] **Step 3: Запустить fail-open chaos-тесты**
+- [ ] **Step 3: Подготовить maintenance window**
 
-Kill service, adapter drop, panic strategy, queue overflow, invalid config; сеть остаётся рабочей.
+Описать pause, контрольный ping/HTTPS, команды остановки службы, удаление WinDivert filter и rollback. Реальный драйвер не загружается до явного approval владельца и подтверждения точного времени окна.
 
-- [ ] **Step 4: Запустить service/IPC E2E**
+- [ ] **Step 4: Выполнить browser A/B проверку**
 
-SCM create/start/query/stop/delete, named pipe ACL, version mismatch, concurrent clients.
+Сравнить доступность четырёх сервисов с выключенным и включённым AdaptiveDPI. Не считать browser result доказательством packet-level корректности.
 
-- [ ] **Step 5: Подтвердить UDP/game exclusion**
+- [ ] **Step 5: Выполнить реальный WinDivert window только после approval**
 
-0 изменённых UDP-пакетов; игровые порты не попадают в фильтр.
+В согласованное время: отдельный test-only фильтр для loopback и тестового порта, синтетический трафик, stop/kill, queue overflow, invalid config. Production-фильтр по-прежнему исключает loopback. При любом признаке потери сети остановиться и выполнить rollback.
 
 - [ ] **Step 6: Выполнить performance и soak**
 
-Зафиксировать p50/p95 latency, throughput, CPU, память, queue drops; soak 8–24 часа.
+Зафиксировать p50/p95 latency, throughput, CPU, память и queue drops. Если окно не согласовано, soak выполняется в mock режиме, а driver-level release gate остаётся открытым.
 
-- [ ] **Step 7: Откатить VM и сохранить отчёт**
+- [ ] **Step 7: Сохранить отчёт без пользовательского трафика**
 
-Снапшот восстанавливается после тестов; отчёт не содержит пользовательский трафик.
+Отдельно отметить выполненные, пропущенные и отложенные driver-level проверки.
 
 - [ ] **Step 8: Commit и PR**
 
-Коммит `test(e2e): verify fail-open and performance in isolated VM`.
+Коммит `test(live): verify target sites and controlled fail-open window`.
 
-### Task 15: Security review, packaging и release gates
+### Task 15: Автоматические обновления через GitHub Releases
+
+**Files:**
+- Create: `crates/adpi-service/src/update.rs`
+- Create: `crates/adpi-cli/src/commands/update.rs`
+- Test: `crates/adpi-service/tests/{update,rollback}.rs`
+
+**Interfaces:**
+- Consumes: config Task 4, service Task 11, IPC Task 11.
+- Produces:
+  - `ReleaseMetadata { version, channel, assets, checksums, attestation }`
+  - `UpdatePlan { current, target, staged_path }`
+  - `UpdateReport { status, previous_version, installed_version, rollback }`
+
+- [ ] **Step 1: Написать failing update-тесты**
+
+Неверный checksum, повреждённый asset, неподдерживаемый канал, rollback при сбое self-test, повторный запуск идемпотентен.
+
+- [ ] **Step 2: Подтвердить RED**
+
+Updater отсутствует.
+
+- [ ] **Step 3: Реализовать release client**
+
+Только GitHub Releases API и собственные artifacts; никакого произвольного кода из release.
+
+- [ ] **Step 4: Реализовать staged verify**
+
+Скачивание во временный каталог, проверка checksum/attestation, валидация версии и схемы strategies/config.
+
+- [ ] **Step 5: Реализовать service update state machine**
+
+Maintenance → stop → замена собственного exe/config → start → self-test → commit; при ошибке откат к previous version.
+
+- [ ] **Step 6: Исключить автообновление WinDivert**
+
+Драйвер обновляется только установщиком вручную; updater не скачивает и не заменяет DLL/SYS.
+
+- [ ] **Step 7: Запустить update/rollback suite**
+
+Ожидается GREEN без реального release и без изменения основной системы.
+
+- [ ] **Step 8: Commit и PR**
+
+Коммит `feat(update): add verified GitHub Releases auto-update`.
+
+### Task 16: Security review, packaging и release gates
 
 **Files:**
 - Create: `docs/security-review.md`, `docs/release-checklist.md`
@@ -673,8 +729,8 @@ SCM create/start/query/stop/delete, named pipe ACL, version mismatch, concurrent
 - Modify: `README.md`, `Cargo.toml`
 
 **Interfaces:**
-- Consumes: Task 14.
-- Produces: подписанный release artifact, checksums, release notes и rollback-инструкция.
+- Consumes: Task 14 и `UpdateReport` из Task 15.
+- Produces: собственные release artifacts с checksums/attestation, release notes и rollback-инструкция. WinDivert не собирается и не подписывается проектом.
 
 - [ ] **Step 1: Выполнить independent security review**
 
@@ -682,17 +738,17 @@ Unsafe-код, ACL, pipe impersonation, supply chain, логи, обновлен
 
 - [ ] **Step 2: Проверить лицензии**
 
-Лицензия проекта, LGPL WinDivert, notices, source offer, запрет vendor binary без проверки.
+MIT для собственного кода, отдельные LGPL notices/source offer для WinDivert, запрет vendor binary без проверки.
 
 - [ ] **Step 3: Реализовать упаковку**
 
-Installer только для AdaptiveDPI; service demand start; uninstall не удаляет чужие драйверы и сервисы.
+Installer только для AdaptiveDPI; service demand start; uninstall не удаляет чужие драйверы и сервисы. Установщик скачивает официальный подписанный WinDivert с официального сайта, проверяет подпись/хэш и не кладёт драйвер в git. Собственный драйвер не разрабатывается.
 
 - [ ] **Step 4: Настроить release pipeline**
 
-Только из protected main по тегу; checksums, attestation, отдельное подписание артефактов.
+Только из protected main по тегу; публикация через GitHub Releases, checksums, attestation и отдельное подписание артефактов. Стратегии и конфигурация распространяются версионированными release assets, без произвольного кода.
 
-- [ ] **Step 5: Проверить upgrade/rollback в VM**
+- [ ] **Step 5: Проверить upgrade/rollback в согласованном окне**
 
 Остановка → проверка подписи → замена → запуск → откат при сбое self-test.
 
@@ -710,7 +766,8 @@ Installer только для AdaptiveDPI; service demand start; uninstall не 
 
 - Все задачи Phase 0–3 merged в main через PR.
 - Все обязательные CI checks зелёные.
-- VM E2E и soak отчёт принят.
+- Live baseline, согласованное WinDivert-окно и soak отчёт приняты.
+- Автообновление и rollback проверены тестами и в согласованном окне.
 - Fail-open подтверждён на нормальном пути, аварийном пути и конфликтующем фильтре.
 - Нет неизвестных Critical/Important findings.
 - Лицензии и драйверная поставка проверены.
