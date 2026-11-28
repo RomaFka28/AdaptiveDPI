@@ -1,0 +1,29 @@
+# AdaptiveDPI — правила доменов.
+# Домен вне allowlist и исключённый трафик остаются direct.
+version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+exclusions = ["cdn.discordapp.com", "gateway.discord.gg"]
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_disorder"]
+
+[[rules]]
+pattern = "x.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+
+[[rules]]
+pattern = "github.com"
+action = "allow"
+strategy_candidates = ["tls_split", "http_host_split"]
+exclusions = ["objects.githubusercontent.com"]
+
+[[rules]]
+pattern = "*.doubleclick.net"
+action = "exclude"
