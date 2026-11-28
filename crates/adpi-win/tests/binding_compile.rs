@@ -127,6 +127,25 @@ fn header_bitfields_are_lsb_first() {
 }
 
 #[test]
+fn ipv6_version_is_read_from_the_high_nibble() {
+    let ipv6 = Ipv6Hdr {
+        traffic_class0_and_version: 0x60,
+        ..Ipv6Hdr::default()
+    };
+    assert_eq!(ipv6.version(), 6, "IPv6 first byte 0x60 is version 6");
+
+    let top_nibble_four = Ipv6Hdr {
+        traffic_class0_and_version: 0x45,
+        ..Ipv6Hdr::default()
+    };
+    assert_eq!(
+        top_nibble_four.version(),
+        4,
+        "version lives in the high nibble, not the low one"
+    );
+}
+
+#[test]
 fn function_pointer_types_accept_c_abi_functions() {
     // Compile-time proof: these extern declarations have exactly the alias
     // types. They are never referenced at run time, so no symbol is required

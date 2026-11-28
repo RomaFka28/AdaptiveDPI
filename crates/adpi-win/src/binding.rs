@@ -355,12 +355,13 @@ pub struct Overlapped {
 
 /// `WINDIVERT_IPHDR`: 20 bytes.
 ///
-/// The first byte holds `Version:4 | HdrLength:4`; use `Ipv4Hdr::version` and
-/// `Ipv4Hdr::header_length` instead of decoding it by hand.
+/// The first byte packs `HdrLength:4` in the low nibble and `Version:4` in the
+/// high nibble; use `Ipv4Hdr::version` and `Ipv4Hdr::header_length` instead of
+/// decoding it by hand.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ipv4Hdr {
-    /// `HdrLength:4 | Version:4` (low nibble is the header length in words).
+    /// Low nibble: `HdrLength` in 32-bit words; high nibble: `Version`.
     pub version_and_header_length: u8,
     /// Type of service.
     pub tos: u8,
@@ -383,7 +384,7 @@ pub struct Ipv4Hdr {
 }
 
 impl Ipv4Hdr {
-    /// IP version (`Version:4`).
+    /// IP version (high nibble).
     pub const fn version(&self) -> u8 {
         self.version_and_header_length >> 4
     }
@@ -403,7 +404,7 @@ impl Ipv4Hdr {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ipv6Hdr {
-    /// `TrafficClass0:4 | Version:4`.
+    /// Low nibble: `TrafficClass0`; high nibble: `Version` (`0x60` for IPv6).
     pub traffic_class0_and_version: u8,
     /// `FlowLabel0:4 | TrafficClass1:4`.
     pub flow_label0_and_traffic_class1: u8,
@@ -422,9 +423,9 @@ pub struct Ipv6Hdr {
 }
 
 impl Ipv6Hdr {
-    /// IP version (`Version:4`), expected to be 6.
+    /// IP version (high nibble), expected to be 6.
     pub const fn version(&self) -> u8 {
-        self.traffic_class0_and_version & 0x0f
+        self.traffic_class0_and_version >> 4
     }
 }
 

@@ -98,11 +98,16 @@ reqrypt.org: HTML-документация может отставать от т
 8–15, далее `Sniffed`, `Outbound`, `Loopback`, `Impostor`, `IPv6`,
 `IPChecksum`, `TCPChecksum`, `UDPChecksum`, затем `Reserved1`. Rust не имеет
 битфилдов, поэтому слово хранится как `u32`, а доступ идёт через `const fn`
-аксессоры; тест фиксирует и смещения, и семантику битов.
+аксессоры; тесты фиксируют смещения и семантику битов (флаги `Address`, TCP-флаги
+и поле `Version` у IPv4/IPv6).
 
 Аналогично зафиксированы `WINDIVERT_IPHDR` (20), `WINDIVERT_TCPHDR` (20),
 `WINDIVERT_UDPHDR` (8), `WINDIVERT_IPV6HDR` (40), `WINDIVERT_DATA_FLOW` (64),
 `WINDIVERT_DATA_SOCKET` (64), `WINDIVERT_DATA_REFLECT` (32) и `OVERLAPPED` (32).
+У первого байта IP-заголовков младший ниббл — это `HdrLength`/`TrafficClass0`,
+старший — `Version`: `version() == byte >> 4`, `header_length() == byte & 0x0f`.
+Это закреплено тестами `header_bitfields_are_lsb_first` и
+`ipv6_version_is_read_from_the_high_nibble`.
 
 ## Unsafe-инварианты
 
