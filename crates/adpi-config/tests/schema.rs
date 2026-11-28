@@ -6,6 +6,7 @@ use adpi_config::{
     migrate_service_toml, validate_bundle, ConfigBundle, ConfigError, ConfigWarning, RuleAction,
     StartMode, UpdateMode, UpdateSource, ValidationCode, ValidationError, SCHEMA_VERSION,
 };
+use adpi_model::DomainName;
 
 const SERVICE: &str = r#"version = 1
 
@@ -380,11 +381,84 @@ fn duplicate_strategy_ids_are_rejected() {
 }
 
 #[test]
-fn invalid_domain_pattern_is_rejected() {
-    let domains = DOMAINS.replace("\"discord.com\"", "\"exa mple.com\"");
-    let bundle = parse(SERVICE, &domains, STRATEGIES);
+fn malformed_domain_patterns_are_rejected() {
+    for pattern in [
+        "exa mple.com",
+        "*discord.com",
+        "foo.*.com",
+        "*",
+        "discord.com/path",
+        "discord..com",
+    ] {
+        let domains = DOMAINS.replace("\"discord.com\"", &format!("\"{pattern}\""));
+        assert_ne!(domains, DOMAINS, "malformed pattern must change the TOML");
+        match ConfigBundle::from_toml_strs(SERVICE, &domains, STRATEGIES) {
+            Err(ConfigError::Parse { message, .. }) => assert!(
+                message.contains("domain pattern"),
+                "error should name the domain pattern, got: {message}"
+            ),
+            other => panic!("expected a domain pattern parse error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn validation_rejects_malformed_patterns_in_constructed_bundles() {
+    let mut bundle = valid_bundle();
+    bundle.domains[0].pattern = "bad pattern".to_owned();
     let error = validate_bundle(&bundle).unwrap_err();
     assert_issue(&error, ValidationCode::InvalidPattern, "domains");
+}
+
+#[test]
+fn domain_patterns_are_canonicalized_before_matching() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "Discord.COM."
+action = "allow"
+strategy_candidates = ["tls_split"]
+exclusions = ["CDN.Discord.COM."]
+
+[[rules]]
+pattern = "*.Example.COM."
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let bundle = parse(SERVICE, domains, STRATEGIES);
+
+    assert_eq!(bundle.domains[0].pattern, "discord.com");
+    assert_eq!(
+        bundle.domains[0].exclusions,
+        vec!["cdn.discord.com".to_owned()]
+    );
+    assert_eq!(bundle.domains[1].pattern, "*.example.com");
+
+    let discord = DomainName::parse("Discord.COM.").unwrap();
+    assert_eq!(discord.as_str(), "discord.com");
+    assert!(bundle.domains[0].matches(&discord));
+    assert!(!bundle.domains[0].matches(&DomainName::parse("cdn.discord.com").unwrap()));
+    assert!(!bundle.domains[0].matches(&DomainName::parse("notdiscord.com").unwrap()));
+
+    let wildcard = &bundle.domains[1];
+    assert!(wildcard.matches(&DomainName::parse("cdn.example.com").unwrap()));
+    assert!(!wildcard.matches(&DomainName::parse("example.com").unwrap()));
+    assert!(!wildcard.matches(&DomainName::parse("badexample.com").unwrap()));
+}
+
+#[test]
+fn constructed_bundles_can_be_canonicalized() {
+    let mut bundle = valid_bundle();
+    bundle.domains[0].pattern = "Discord.COM.".to_owned();
+    bundle.domains[0].exclusions = vec!["CDN.Discord.COM.".to_owned()];
+
+    bundle.canonicalize().expect("patterns canonicalize");
+    assert_eq!(bundle.domains[0].pattern, "discord.com");
+    assert_eq!(
+        bundle.domains[0].exclusions,
+        vec!["cdn.discord.com".to_owned()]
+    );
+    validate_bundle(&bundle).expect("canonical bundle validates");
 }
 
 #[test]

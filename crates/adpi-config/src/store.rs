@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use adpi_core::ConfigStore as CoreConfigStore;
+use adpi_core::{Clock, ConfigStore as CoreConfigStore};
 use adpi_model::ConfigVersion;
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,48 @@ pub struct ReloadReport {
     pub new_version: ConfigVersion,
     /// Non-fatal findings produced while validating the candidate.
     pub warnings: Vec<ConfigWarning>,
+    /// Wall-clock time of the call in milliseconds since the Unix epoch.
+    ///
+    /// Sourced from Clock::wall_clock_ms of the clock injected into the store.
+    pub applied_at_ms: u64,
+}
+
+/// Clock backed by the operating system.
+///
+/// The monotonic view uses Instant; the wall-clock view uses SystemTime and is
+/// only suitable for audit records.
+pub struct SystemClock {
+    origin: Instant,
+}
+
+impl SystemClock {
+    /// Creates a clock whose monotonic origin is the current instant.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
+    }
 }
 
 /// Read and write access to the active configuration.
@@ -51,6 +93,12 @@ pub trait ConfigStore: CoreConfigStore {
 
     /// Validates and atomically activates a candidate.
     fn apply(&self, candidate: ConfigBundle) -> ConfigResult<ReloadReport>;
+
+    /// Loads the three source documents and activates them when they changed.
+    ///
+    /// This is the explicit way to import edits to service.toml, domains.toml
+    /// and strategies.toml after an active snapshot exists.
+    fn reload_from_sources(&self) -> ConfigResult<ReloadReport>;
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -63,24 +111,34 @@ struct PersistedSnapshot {
 struct ActiveSnapshot {
     version: ConfigVersion,
     bundle: Arc<ConfigBundle>,
+    persisted: Option<Vec<u8>>,
 }
 
 /// File-backed configuration store.
+///
+/// The store is single-writer: Task 11 must serialize applies through the IPC
+/// service. It detects an external replacement of active.toml and returns
+/// ConfigError::StaleState instead of overwriting the newer snapshot.
 pub struct FileConfigStore {
     directory: PathBuf,
+    clock: Arc<dyn Clock + Send + Sync>,
     active: RwLock<ActiveSnapshot>,
 }
 
 impl FileConfigStore {
-    /// Opens the store in a configuration directory.
+    /// Opens the store in a configuration directory using the supplied clock.
     ///
-    /// When active.toml exists it is treated as the last known good snapshot;
-    /// otherwise service.toml, domains.toml and strategies.toml are loaded.
-    pub fn open(directory: impl Into<PathBuf>) -> ConfigResult<Self> {
+    /// When active.toml exists it is treated as the last known good snapshot and
+    /// the three source documents are ignored. Call reload_from_sources() to
+    /// import edits to service.toml, domains.toml or strategies.toml.
+    pub fn open(
+        directory: impl Into<PathBuf>,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> ConfigResult<Self> {
         let directory = directory.into();
         let active_path = directory.join(ACTIVE_FILE_NAME);
 
-        let (version, bundle) = if active_path.is_file() {
+        let (version, bundle, persisted) = if active_path.is_file() {
             let raw = fs::read_to_string(&active_path).map_err(|source| ConfigError::Io {
                 path: active_path.clone(),
                 source,
@@ -93,55 +151,41 @@ impl FileConfigStore {
                     found: 0,
                 });
             }
-            (snapshot.version, snapshot.config)
+            (snapshot.version, snapshot.config, Some(raw.into_bytes()))
         } else {
-            (ConfigVersion::INITIAL, ConfigBundle::load(&directory)?)
+            (
+                ConfigVersion::INITIAL,
+                ConfigBundle::load(&directory)?,
+                None,
+            )
         };
 
         validate_bundle(&bundle).map_err(ConfigError::Validation)?;
 
         Ok(Self {
             directory,
+            clock,
             active: RwLock::new(ActiveSnapshot {
                 version,
                 bundle: Arc::new(bundle),
+                persisted,
             }),
         })
     }
 
-    fn read_active(&self) -> RwLockReadGuard<'_, ActiveSnapshot> {
-        self.active.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn write_active(&self) -> RwLockWriteGuard<'_, ActiveSnapshot> {
-        self.active.write().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl CoreConfigStore for FileConfigStore {
-    fn current_version(&self) -> ConfigVersion {
-        self.read_active().version
-    }
-}
-
-impl ConfigStore for FileConfigStore {
-    fn current(&self) -> Arc<ConfigBundle> {
-        Arc::clone(&self.read_active().bundle)
-    }
-
-    fn validate(&self, candidate: &ConfigBundle) -> Result<Vec<ConfigWarning>, ValidationError> {
-        validate_bundle(candidate)
-    }
-
-    fn apply(&self, candidate: ConfigBundle) -> ConfigResult<ReloadReport> {
-        let warnings = self.validate(&candidate).map_err(ConfigError::Validation)?;
+    fn activate(&self, mut candidate: ConfigBundle) -> ConfigResult<ReloadReport> {
+        candidate.canonicalize()?;
+        let warnings = validate_bundle(&candidate).map_err(ConfigError::Validation)?;
         let mut active = self.write_active();
+        self.verify_persisted(&active)?;
+        let applied_at_ms = self.clock.wall_clock_ms();
 
         if active.bundle.as_ref() == &candidate {
             return Ok(ReloadReport {
                 old_version: active.version,
                 new_version: active.version,
                 warnings,
+                applied_at_ms,
             });
         }
 
@@ -169,12 +213,96 @@ impl ConfigStore for FileConfigStore {
 
         active.version = new_version;
         active.bundle = Arc::new(candidate);
+        active.persisted = Some(encoded.into_bytes());
 
         Ok(ReloadReport {
             old_version,
             new_version,
             warnings,
+            applied_at_ms,
         })
+    }
+
+    fn verify_persisted(&self, active: &ActiveSnapshot) -> ConfigResult<()> {
+        let path = self.directory.join(ACTIVE_FILE_NAME);
+        if !path.is_file() {
+            return if active.persisted.is_none() {
+                Ok(())
+            } else {
+                Err(stale_state(
+                    &path,
+                    active.version,
+                    "active snapshot disappeared while the store was open",
+                ))
+            };
+        }
+
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                return Err(stale_state(
+                    &path,
+                    active.version,
+                    "active snapshot disappeared while the store was open",
+                ));
+            }
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.clone(),
+                    source,
+                });
+            }
+        };
+        if active.persisted.as_deref() == Some(bytes.as_slice()) {
+            Ok(())
+        } else {
+            Err(stale_state(
+                &path,
+                active.version,
+                "another writer replaced the active snapshot",
+            ))
+        }
+    }
+
+    fn read_active(&self) -> RwLockReadGuard<'_, ActiveSnapshot> {
+        self.active.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_active(&self) -> RwLockWriteGuard<'_, ActiveSnapshot> {
+        self.active.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl CoreConfigStore for FileConfigStore {
+    fn current_version(&self) -> ConfigVersion {
+        self.read_active().version
+    }
+}
+
+impl ConfigStore for FileConfigStore {
+    fn current(&self) -> Arc<ConfigBundle> {
+        Arc::clone(&self.read_active().bundle)
+    }
+
+    fn validate(&self, candidate: &ConfigBundle) -> Result<Vec<ConfigWarning>, ValidationError> {
+        validate_bundle(candidate)
+    }
+
+    fn apply(&self, candidate: ConfigBundle) -> ConfigResult<ReloadReport> {
+        self.activate(candidate)
+    }
+
+    fn reload_from_sources(&self) -> ConfigResult<ReloadReport> {
+        let bundle = ConfigBundle::load(&self.directory)?;
+        self.activate(bundle)
+    }
+}
+
+fn stale_state(path: &Path, expected_version: ConfigVersion, message: &str) -> ConfigError {
+    ConfigError::StaleState {
+        path: path.to_path_buf(),
+        expected_version,
+        message: message.to_owned(),
     }
 }
 

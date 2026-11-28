@@ -3,11 +3,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use adpi_config::{
-    ConfigBundle, ConfigError, ConfigStore, FileConfigStore, ValidationCode, ACTIVE_FILE_NAME,
+    ConfigBundle, ConfigError, ConfigStore, FileConfigStore, SystemClock, ValidationCode,
+    ACTIVE_FILE_NAME,
 };
-use adpi_core::ConfigStore as CoreConfigStore;
+use adpi_core::{Clock, ConfigStore as CoreConfigStore};
 use adpi_model::ConfigVersion;
 
 const SERVICE: &str = r#"version = 1
@@ -67,6 +70,32 @@ cost = 10
 split_offset = 1
 "#;
 
+struct FakeClock {
+    wall_ms: AtomicU64,
+}
+
+impl FakeClock {
+    fn new(wall_ms: u64) -> Self {
+        Self {
+            wall_ms: AtomicU64::new(wall_ms),
+        }
+    }
+
+    fn set(&self, wall_ms: u64) {
+        self.wall_ms.store(wall_ms, Ordering::Relaxed);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.wall_ms.load(Ordering::Relaxed))
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        self.wall_ms.load(Ordering::Relaxed)
+    }
+}
+
 struct TestDir {
     path: PathBuf,
 }
@@ -97,6 +126,10 @@ impl Drop for TestDir {
     }
 }
 
+fn fake_clock() -> Arc<FakeClock> {
+    Arc::new(FakeClock::new(1_700_000_000_000))
+}
+
 fn write_sources(dir: &Path) {
     fs::write(dir.join("service.toml"), SERVICE).expect("write service.toml");
     fs::write(dir.join("domains.toml"), DOMAINS).expect("write domains.toml");
@@ -105,7 +138,7 @@ fn write_sources(dir: &Path) {
 
 fn open(dir: &TestDir) -> FileConfigStore {
     write_sources(dir.path());
-    FileConfigStore::open(dir.path()).expect("store opens valid sources")
+    FileConfigStore::open(dir.path(), fake_clock()).expect("store opens valid sources")
 }
 
 fn changed(bundle: &ConfigBundle) -> ConfigBundle {
@@ -127,6 +160,14 @@ fn temp_files(dir: &Path) -> Vec<String> {
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| name.ends_with(".tmp"))
         .collect()
+}
+
+fn rewrite_service(dir: &Path, switches: u32) {
+    let edited = SERVICE.replace(
+        "max_switches_per_domain_per_hour = 6",
+        &format!("max_switches_per_domain_per_hour = {switches}"),
+    );
+    fs::write(dir.join("service.toml"), edited).expect("rewrite service.toml");
 }
 
 #[test]
@@ -177,9 +218,39 @@ fn apply_activates_and_persists_a_new_version() {
     assert!(dir.path().join(ACTIVE_FILE_NAME).is_file());
 
     drop(store);
-    let reopened = FileConfigStore::open(dir.path()).expect("persisted snapshot reopens");
+    let reopened =
+        FileConfigStore::open(dir.path(), fake_clock()).expect("persisted snapshot reopens");
     assert_eq!(reopened.current_version(), ConfigVersion::new(2));
     assert_eq!(reopened.current().as_ref(), &candidate);
+}
+
+#[test]
+fn applied_timestamp_comes_from_the_injected_clock() {
+    let dir = TestDir::new("clock");
+    write_sources(dir.path());
+    let clock = Arc::new(FakeClock::new(1_000));
+    let store = FileConfigStore::open(dir.path(), clock.clone()).expect("store opens");
+    let candidate = changed(store.current().as_ref());
+
+    clock.set(2_000);
+    let report = store
+        .apply(candidate.clone())
+        .expect("valid candidate applies");
+    assert_eq!(report.applied_at_ms, 2_000);
+
+    clock.set(3_000);
+    let report = store.apply(candidate).expect("no-op apply");
+    assert_eq!(report.old_version, report.new_version);
+    assert_eq!(report.applied_at_ms, 3_000);
+}
+
+#[test]
+fn system_clock_reports_epoch_milliseconds() {
+    let clock = SystemClock::new();
+    assert!(
+        clock.wall_clock_ms() > 1_600_000_000_000,
+        "system clock must report Unix epoch milliseconds"
+    );
 }
 
 #[test]
@@ -201,7 +272,8 @@ fn second_distinct_apply_replaces_the_snapshot() {
     assert_eq!(store.current().as_ref(), &second);
 
     drop(store);
-    let reopened = FileConfigStore::open(dir.path()).expect("replaced snapshot reopens");
+    let reopened =
+        FileConfigStore::open(dir.path(), fake_clock()).expect("replaced snapshot reopens");
     assert_eq!(reopened.current_version(), ConfigVersion::new(3));
     assert_eq!(reopened.current().as_ref(), &second);
 }
@@ -222,7 +294,8 @@ fn last_known_good_survives_an_invalid_reload() {
     assert_eq!(store.current().as_ref(), &good);
 
     drop(store);
-    let reopened = FileConfigStore::open(dir.path()).expect("last known good reopens");
+    let reopened =
+        FileConfigStore::open(dir.path(), fake_clock()).expect("last known good reopens");
     assert_eq!(reopened.current_version(), ConfigVersion::new(2));
     assert_eq!(reopened.current().as_ref(), &good);
 }
@@ -293,4 +366,151 @@ fn validation_reports_issue_codes_without_touching_the_store() {
         .any(|issue| issue.code() == ValidationCode::ThresholdOutOfRange));
     assert_eq!(store.current_version(), ConfigVersion::INITIAL);
     assert!(!dir.path().join(ACTIVE_FILE_NAME).exists());
+}
+
+#[test]
+fn reload_from_sources_picks_up_edits_and_is_idempotent() {
+    let dir = TestDir::new("reload");
+    let store = open(&dir);
+
+    rewrite_service(dir.path(), 4);
+    let report = store.reload_from_sources().expect("source edit reloads");
+    assert_eq!(report.old_version, ConfigVersion::INITIAL);
+    assert_eq!(report.new_version, ConfigVersion::new(2));
+    assert_eq!(
+        store
+            .current()
+            .service
+            .limits
+            .max_switches_per_domain_per_hour,
+        4
+    );
+
+    let active_path = dir.path().join(ACTIVE_FILE_NAME);
+    let bytes_before = fs::read(&active_path).expect("read active snapshot");
+    let report = store.reload_from_sources().expect("unchanged sources");
+    assert_eq!(report.old_version, ConfigVersion::new(2));
+    assert_eq!(report.new_version, ConfigVersion::new(2));
+    assert_eq!(
+        fs::read(&active_path).expect("read active snapshot after replay"),
+        bytes_before,
+        "reload without source changes must not rewrite the snapshot"
+    );
+
+    rewrite_service(dir.path(), 3);
+    drop(store);
+    let reopened =
+        FileConfigStore::open(dir.path(), fake_clock()).expect("active snapshot reopens");
+    assert_eq!(
+        reopened
+            .current()
+            .service
+            .limits
+            .max_switches_per_domain_per_hour,
+        4,
+        "open must prefer the active snapshot over edited sources"
+    );
+
+    let report = reopened
+        .reload_from_sources()
+        .expect("reload imports source edits");
+    assert_eq!(report.old_version, ConfigVersion::new(2));
+    assert_eq!(report.new_version, ConfigVersion::new(3));
+    assert_eq!(
+        reopened
+            .current()
+            .service
+            .limits
+            .max_switches_per_domain_per_hour,
+        3
+    );
+}
+
+#[test]
+fn reload_from_sources_rejects_invalid_sources_without_activating() {
+    let dir = TestDir::new("reload-invalid");
+    let store = open(&dir);
+    let good = changed(store.current().as_ref());
+    store.apply(good.clone()).expect("good candidate applies");
+
+    let broken = SERVICE.replace("failures = 3", "failures = 0");
+    fs::write(dir.path().join("service.toml"), broken).expect("write broken service.toml");
+
+    assert!(matches!(
+        store.reload_from_sources(),
+        Err(ConfigError::Validation(_))
+    ));
+    assert_eq!(store.current_version(), ConfigVersion::new(2));
+    assert_eq!(store.current().as_ref(), &good);
+
+    drop(store);
+    let reopened =
+        FileConfigStore::open(dir.path(), fake_clock()).expect("last known good reopens");
+    assert_eq!(reopened.current_version(), ConfigVersion::new(2));
+    assert_eq!(reopened.current().as_ref(), &good);
+}
+
+#[test]
+fn another_writer_creating_the_snapshot_is_a_stale_state_error() {
+    let dir = TestDir::new("stale-create");
+    write_sources(dir.path());
+    let clock = fake_clock();
+    let first = FileConfigStore::open(dir.path(), clock.clone()).expect("first store opens");
+    let second = FileConfigStore::open(dir.path(), clock.clone()).expect("second store opens");
+
+    let mut candidate = changed(second.current().as_ref());
+    candidate.service.queue.capacity = 2048;
+    second
+        .apply(candidate.clone())
+        .expect("second writer applies");
+
+    let error = first
+        .apply(changed(first.current().as_ref()))
+        .expect_err("first writer must not overwrite the snapshot");
+    assert!(
+        matches!(error, ConfigError::StaleState { .. }),
+        "got {error}"
+    );
+    assert_eq!(first.current_version(), ConfigVersion::INITIAL);
+    assert!(matches!(
+        first.reload_from_sources(),
+        Err(ConfigError::StaleState { .. })
+    ));
+
+    drop(first);
+    let reopened = FileConfigStore::open(dir.path(), clock).expect("winner snapshot reopens");
+    assert_eq!(reopened.current_version(), ConfigVersion::new(2));
+    assert_eq!(reopened.current().as_ref(), &candidate);
+}
+
+#[test]
+fn another_writer_replacing_the_snapshot_is_a_stale_state_error() {
+    let dir = TestDir::new("stale-replace");
+    let first = open(&dir);
+    let first_candidate = changed(first.current().as_ref());
+    first
+        .apply(first_candidate.clone())
+        .expect("first writer applies");
+
+    let second = FileConfigStore::open(dir.path(), fake_clock()).expect("second store opens later");
+    let mut second_candidate = second.current().as_ref().clone();
+    second_candidate.service.queue.capacity = 2048;
+    second
+        .apply(second_candidate.clone())
+        .expect("second writer applies");
+
+    let error = first
+        .apply(changed(first.current().as_ref()))
+        .expect_err("first writer must detect the replaced snapshot");
+    assert!(
+        matches!(error, ConfigError::StaleState { .. }),
+        "got {error}"
+    );
+    assert_eq!(first.current_version(), ConfigVersion::new(2));
+    assert_eq!(first.current().as_ref(), &first_candidate);
+
+    drop(second);
+    let reopened = FileConfigStore::open(dir.path(), fake_clock()).expect("newer snapshot reopens");
+    assert_eq!(reopened.current_version(), ConfigVersion::new(3));
+    assert_eq!(reopened.current().as_ref(), &second_candidate);
 }

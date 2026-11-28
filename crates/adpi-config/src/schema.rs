@@ -221,19 +221,72 @@ impl Default for BreakerConfig {
 }
 
 /// One domain rule from domains.toml.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Exact patterns are stored as canonical DomainName strings; wildcard patterns
+/// use a canonical suffix with a leading "*.". Deserialization normalizes case
+/// and a trailing dot so stored and compared rules always agree.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DomainRule {
     /// Exact domain or wildcard suffix pattern.
     pub pattern: String,
     /// What the rule does with matching traffic.
     pub action: RuleAction,
     /// Strategies that may be selected for an allow rule.
-    #[serde(default)]
     pub strategy_candidates: Vec<StrategyId>,
     /// Domain patterns that stay direct even when the rule matches.
-    #[serde(default)]
     pub exclusions: Vec<String>,
+}
+
+impl DomainRule {
+    /// Returns true when the canonical domain matches this rule and is not excluded.
+    ///
+    /// A wildcard pattern matches subdomains only, not the suffix apex.
+    #[must_use]
+    pub fn matches(&self, domain: &DomainName) -> bool {
+        if self
+            .exclusions
+            .iter()
+            .any(|pattern| canonical_pattern_matches(pattern, domain))
+        {
+            return false;
+        }
+        canonical_pattern_matches(&self.pattern, domain)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DomainRuleWire {
+    pattern: String,
+    action: RuleAction,
+    #[serde(default)]
+    strategy_candidates: Vec<StrategyId>,
+    #[serde(default)]
+    exclusions: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for DomainRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = DomainRuleWire::deserialize(deserializer)?;
+        let pattern = canonical_domain_pattern(&wire.pattern).map_err(|message| {
+            serde::de::Error::custom(format!("invalid domain pattern: {message}"))
+        })?;
+        let mut exclusions = Vec::with_capacity(wire.exclusions.len());
+        for exclusion in wire.exclusions {
+            exclusions.push(canonical_domain_pattern(&exclusion).map_err(|message| {
+                serde::de::Error::custom(format!("invalid domain pattern: {message}"))
+            })?);
+        }
+        Ok(Self {
+            pattern,
+            action: wire.action,
+            strategy_candidates: wire.strategy_candidates,
+            exclusions,
+        })
+    }
 }
 
 /// Action attached to a domain rule.
@@ -344,6 +397,27 @@ impl ConfigBundle {
         let strategies = read_document(directory, STRATEGIES_FILE)?;
         Self::from_toml_strs(&service, &domains, &strategies)
     }
+
+    /// Normalizes every domain pattern to its canonical form.
+    ///
+    /// TOML deserialization already canonicalizes rules; this method covers
+    /// bundles assembled directly in Rust before they are applied or compared.
+    pub fn canonicalize(&mut self) -> ConfigResult<()> {
+        for rule in &mut self.domains {
+            rule.pattern = canonical_domain_pattern(&rule.pattern).map_err(canonical_error)?;
+            for exclusion in &mut rule.exclusions {
+                *exclusion = canonical_domain_pattern(exclusion).map_err(canonical_error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn canonical_error(message: String) -> ConfigError {
+    ConfigError::Parse {
+        file: DOMAINS_FILE,
+        message,
+    }
 }
 
 fn read_document(directory: &Path, name: &'static str) -> ConfigResult<String> {
@@ -351,12 +425,48 @@ fn read_document(directory: &Path, name: &'static str) -> ConfigResult<String> {
     std::fs::read_to_string(&path).map_err(|source| ConfigError::Io { path, source })
 }
 
-/// Returns true when the pattern is an exact domain or a wildcard suffix.
+/// Returns true when the pattern can be normalized to an exact or wildcard form.
 #[must_use]
 pub(crate) fn valid_domain_pattern(pattern: &str) -> bool {
-    if pattern.is_empty() || pattern.trim() != pattern {
-        return false;
+    canonical_domain_pattern(pattern).is_ok()
+}
+
+/// Normalizes an exact domain or leading wildcard suffix to canonical form.
+///
+/// Case and one trailing dot are normalized through DomainName. Surrounding
+/// whitespace, embedded wildcards, paths and non-ASCII input are rejected
+/// because they cannot be normalized to a safe matching key.
+pub(crate) fn canonical_domain_pattern(pattern: &str) -> Result<String, String> {
+    if pattern.is_empty() {
+        return Err("domain pattern is empty".to_owned());
     }
-    let host = pattern.strip_prefix("*.").unwrap_or(pattern);
-    DomainName::parse(host).is_ok()
+    if pattern.trim() != pattern {
+        return Err("domain pattern has leading or trailing whitespace".to_owned());
+    }
+
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        if suffix.contains('*') {
+            return Err("wildcard is only supported as a single leading '*.'".to_owned());
+        }
+        let suffix = DomainName::parse(suffix)
+            .map_err(|error| format!("invalid wildcard suffix: {error}"))?;
+        return Ok(format!("*.{}", suffix.as_str()));
+    }
+
+    if pattern.contains('*') {
+        return Err("wildcard is only supported as a leading '*.'".to_owned());
+    }
+
+    let host = DomainName::parse(pattern).map_err(|error| error.to_string())?;
+    Ok(host.as_str().to_owned())
+}
+
+fn canonical_pattern_matches(pattern: &str, domain: &DomainName) -> bool {
+    match canonical_domain_pattern(pattern) {
+        Ok(canonical) => match canonical.strip_prefix("*.") {
+            Some(suffix) => domain.as_str().ends_with(&format!(".{suffix}")),
+            None => domain.as_str() == canonical,
+        },
+        Err(_) => false,
+    }
 }

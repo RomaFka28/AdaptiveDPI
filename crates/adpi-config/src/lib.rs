@@ -11,6 +11,8 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
+use adpi_model::ConfigVersion;
+
 pub mod migrate;
 pub mod schema;
 pub mod store;
@@ -23,7 +25,7 @@ pub use schema::{
     UpdatePolicy, UpdateSource, DOMAINS_FILE, MVP_TCP_PORTS, SCHEMA_VERSION, SERVICE_FILE,
     STRATEGIES_FILE,
 };
-pub use store::{ConfigStore, FileConfigStore, ReloadReport, ACTIVE_FILE_NAME};
+pub use store::{ConfigStore, FileConfigStore, ReloadReport, SystemClock, ACTIVE_FILE_NAME};
 pub use validate::{validate_bundle, ValidationCode, ValidationError, ValidationIssue};
 
 /// Result type used by configuration loading, validation and persistence.
@@ -75,6 +77,15 @@ pub enum ConfigError {
     },
     /// Semantic validation rejected the candidate.
     Validation(ValidationError),
+    /// Another writer replaced the persisted snapshot since this store opened it.
+    StaleState {
+        /// Snapshot path whose contents changed.
+        path: PathBuf,
+        /// Version this store expected to be persisted.
+        expected_version: ConfigVersion,
+        /// Explanation of the detected change.
+        message: String,
+    },
     /// The monotonic configuration version space is exhausted.
     VersionOverflow,
 }
@@ -103,6 +114,15 @@ impl fmt::Display for ConfigError {
                 write!(f, "{file} declares unsupported schema version {found}")
             }
             Self::Validation(error) => write!(f, "configuration validation failed: {error}"),
+            Self::StaleState {
+                path,
+                expected_version,
+                message,
+            } => write!(
+                f,
+                "configuration snapshot {} changed outside this store (expected version {expected_version}): {message}",
+                path.display()
+            ),
             Self::VersionOverflow => f.write_str("configuration version space is exhausted"),
         }
     }
@@ -113,7 +133,10 @@ impl std::error::Error for ConfigError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Validation(error) => Some(error),
-            Self::Parse { .. } | Self::UnsupportedVersion { .. } | Self::VersionOverflow => None,
+            Self::Parse { .. }
+            | Self::UnsupportedVersion { .. }
+            | Self::StaleState { .. }
+            | Self::VersionOverflow => None,
         }
     }
 }
