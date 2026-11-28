@@ -117,6 +117,9 @@ pub(crate) fn apply(profile: &TlsRecordSplitProfile, packet: &PacketView<'_>) ->
     let Some(tcp) = packet.tcp() else {
         return TransformPlan::direct_view(packet);
     };
+    if plan::has_control_flags(tcp.header.flags) {
+        return TransformPlan::direct_view(packet);
+    }
     let Some(payload) = packet.tcp_payload() else {
         return TransformPlan::direct_view(packet);
     };

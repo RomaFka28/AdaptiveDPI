@@ -6,7 +6,9 @@
 //! исходному пакету.
 
 use adpi_model::{PacketAddr, PacketRecord};
-use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum, PacketView};
+use adpi_packet::{
+    fix_ipv4_checksum, fix_tcp_checksum, PacketView, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
+};
 
 /// Роль выходного пакета в плане.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +96,14 @@ pub(crate) fn rewritten(bytes: Vec<u8>, address: PacketAddr) -> OutPacket {
         address,
         impostor: address.impostor,
     }
+}
+
+/// Возвращает true, если у TCP-сегмента выставлен SYN, FIN или RST.
+///
+/// Такие сегменты управляют состоянием соединения; их нельзя делить, потому
+/// что дополнительный сегмент изменил бы семантику handshake или закрытия.
+pub(crate) fn has_control_flags(flags: u8) -> bool {
+    flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST) != 0
 }
 
 /// Создаёт синтетический impostor-пакет.

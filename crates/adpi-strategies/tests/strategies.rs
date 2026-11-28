@@ -3,9 +3,10 @@
 use adpi_model::{DomainName, PacketAddr, StrategyId};
 use adpi_packet::{
     fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum, tcp_checksum, PacketView,
+    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
 use adpi_strategies::{
-    FakeTlsProfile, OutPacketKind, Strategy, StrategyProfile, TcpSplitProfile,
+    FakeTlsProfile, OutPacketKind, ProfileError, Strategy, StrategyProfile, TcpSplitProfile,
     TlsRecordSplitProfile,
 };
 
@@ -415,6 +416,44 @@ fn tcp_split_splits_http_request_head_once() {
             "HTTP split output must not be split again"
         );
     }
+}
+
+#[test]
+fn split_strategies_ignore_control_flag_segments() {
+    let payload = client_hello("discord.com");
+    let fixtures = [
+        ("tfo_syn", tcp_packet_with(&payload, SEQ, TCP_FLAG_SYN)),
+        (
+            "fin",
+            tcp_packet_with(&payload, SEQ, TCP_FLAG_FIN | TCP_FLAG_ACK),
+        ),
+        ("rst", tcp_packet_with(&payload, SEQ, TCP_FLAG_RST)),
+    ];
+
+    for strategy in [tls_record_split(10), tcp_split(7)] {
+        for (name, bytes) in &fixtures {
+            let plan = strategy.apply_bytes(bytes, &outbound_addr());
+            assert!(
+                plan.is_fail_open(),
+                "{} must leave {name} unchanged",
+                strategy.id
+            );
+            assert_eq!(plan.outputs.len(), 1);
+            assert_eq!(plan.outputs[0].bytes.as_slice(), bytes.as_slice());
+            assert_eq!(plan.original.bytes.as_slice(), bytes.as_slice());
+        }
+    }
+}
+
+#[test]
+fn fake_tls_ttl_cap_is_enforced() {
+    let domain = DomainName::parse("example.com").expect("domain");
+    let accepted = FakeTlsProfile::new(domain.clone(), 8).expect("ttl 8 must be accepted");
+    assert_eq!(accepted.ttl(), 8);
+    assert_eq!(
+        FakeTlsProfile::new(domain, 9),
+        Err(ProfileError::TtlTooLarge)
+    );
 }
 
 #[test]

@@ -206,7 +206,7 @@ proptest! {
     fn checksums_are_recalculated(
         sni in sni_strategy(),
         split_at in 1_usize..180,
-        ttl in 1_u8..32,
+        ttl in 1_u8..=8,
     ) {
         let payload = client_hello(&sni);
         let bytes = tcp_packet(&payload);
