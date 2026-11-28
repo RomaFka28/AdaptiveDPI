@@ -1,0 +1,41 @@
+# Rust
+/target/
+/dist/
+
+# Windows and build artifacts
+*.exe
+*.dll
+*.sys
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.cer
+*.pfx
+*.snk
+*.key
+*.pem
+*.log
+*.tmp
+*.bak
+Thumbs.db
+Desktop.ini
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.user
+*.suo
+
+# IDE and editor state
+.vs/
+.idea/
+.vscode/
+*.swp
+
+# Test and profiling output
+/coverage/
+/profiles/
+/tests/e2e/output/
