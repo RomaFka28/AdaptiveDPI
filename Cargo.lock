@@ -17,6 +17,7 @@ name = "adpi-core"
 version = "0.1.0"
 dependencies = [
  "adpi-model",
+ "adpi-packet",
  "serde_json",
 ]
 

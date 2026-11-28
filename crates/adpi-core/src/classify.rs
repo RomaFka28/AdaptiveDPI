@@ -1,0 +1,350 @@
+//! Классификация домена потока по открытой части handshake.
+//!
+//! Источники домена: расширение server_name в TLS ClientHello, заголовок Host
+//! или absolute-form request-target в HTTP/1.x и кэш resolver по IP назначения.
+//! TLS не расшифровывается, тело HTTP не читается.
+//!
+//! Неизвестный, обрезанный или исключённый трафик даёт DomainMatch::Unknown:
+//! для pipeline это решение direct, без мутации пакета.
+
+use std::net::IpAddr;
+
+use adpi_model::DomainName;
+use adpi_packet::{extract_http_host, extract_sni, HttpError, TlsError};
+
+use crate::traits::DomainResolver;
+
+/// Порт HTTPS из MVP-набора.
+pub const TLS_PORT: u16 = 443;
+
+/// Порт HTTP из MVP-набора.
+pub const HTTP_PORT: u16 = 80;
+
+/// Максимум байт, которые условная пересборка хранит для одного потока.
+pub const MAX_HANDSHAKE_BYTES: usize = 8 * 1024;
+
+/// Максимум фрагментов, из которых собирается один handshake.
+const MAX_HANDSHAKE_FRAGMENTS: usize = 16;
+
+/// Канонический домен потока.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DomainMatch {
+    /// Домен извлечён и нормализован.
+    Known(DomainName),
+    /// Домена нет: трафик идёт direct.
+    Unknown,
+}
+
+impl DomainMatch {
+    /// Возвращает true, когда домен известен.
+    #[must_use]
+    pub const fn is_known(&self) -> bool {
+        matches!(self, Self::Known(_))
+    }
+
+    /// Возвращает true, когда домен определить не удалось.
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// Возвращает канонический домен, если он известен.
+    #[must_use]
+    pub fn domain(&self) -> Option<&DomainName> {
+        match self {
+            Self::Known(domain) => Some(domain),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Откуда взят домен потока.
+///
+/// Метка нужна для аудита: запись классификации объясняет решение, не раскрывая
+/// payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassificationEvidence {
+    /// SNI из ClientHello, уместившегося в один TCP-сегмент.
+    TlsSni,
+    /// SNI после условной пересборки нескольких TCP-сегментов.
+    TlsSniReassembled,
+    /// Host или absolute-form authority из одного TCP-сегмента.
+    HttpHost,
+    /// Host после условной пересборки нескольких TCP-сегментов.
+    HttpHostReassembled,
+    /// Домен из кэша resolver по IP назначения.
+    ResolverCache,
+    /// Домен не определён.
+    None,
+}
+
+impl ClassificationEvidence {
+    /// Стабильная метка для аудита и логов.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TlsSni => "tls_sni",
+            Self::TlsSniReassembled => "tls_sni_reassembled",
+            Self::HttpHost => "http_host",
+            Self::HttpHostReassembled => "http_host_reassembled",
+            Self::ResolverCache => "resolver_cache",
+            Self::None => "none",
+        }
+    }
+
+    /// Возвращает true, когда домен получен после пересборки сегментов.
+    #[must_use]
+    pub const fn is_reassembled(self) -> bool {
+        matches!(self, Self::TlsSniReassembled | Self::HttpHostReassembled)
+    }
+
+    /// Помечает доказательство как полученное пересборкой.
+    #[must_use]
+    pub const fn reassembled(self) -> Self {
+        match self {
+            Self::TlsSni => Self::TlsSniReassembled,
+            Self::HttpHost => Self::HttpHostReassembled,
+            other => other,
+        }
+    }
+}
+
+/// Результат классификации одного потока.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Classification {
+    /// Канонический домен или его отсутствие.
+    pub domain: DomainMatch,
+    /// Источник домена.
+    pub evidence: ClassificationEvidence,
+}
+
+impl Classification {
+    /// Создаёт классификацию без домена.
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self {
+            domain: DomainMatch::Unknown,
+            evidence: ClassificationEvidence::None,
+        }
+    }
+
+    /// Создаёт классификацию с известным доменом и источником.
+    #[must_use]
+    pub const fn known(domain: DomainName, evidence: ClassificationEvidence) -> Self {
+        Self {
+            domain: DomainMatch::Known(domain),
+            evidence,
+        }
+    }
+
+    /// Возвращает канонический домен, если он известен.
+    #[must_use]
+    pub fn domain(&self) -> Option<&DomainName> {
+        self.domain.domain()
+    }
+
+    /// Возвращает true, когда домен известен.
+    #[must_use]
+    pub const fn is_known(&self) -> bool {
+        self.domain.is_known()
+    }
+
+    /// Помечает домен как полученный пересборкой сегментов.
+    #[must_use]
+    pub const fn reassembled(mut self) -> Self {
+        self.evidence = self.evidence.reassembled();
+        self
+    }
+}
+
+impl Default for Classification {
+    fn default() -> Self {
+        Self::unknown()
+    }
+}
+
+/// Классифицирует payload одного TCP-сегмента без пересборки.
+///
+/// Порт определяет протокол: 443 — TLS, 80 — HTTP. Любой другой порт, обрезанный
+/// или чужой payload даёт Unknown. Функция полезна для одиночного сегмента;
+/// пересборку выполняет таблица потоков.
+#[must_use]
+pub fn classify_payload(dst_port: u16, payload: &[u8]) -> Classification {
+    match segment_outcome(dst_port, payload) {
+        SegmentOutcome::Known(classification) => classification,
+        SegmentOutcome::Incomplete | SegmentOutcome::Unclassified => Classification::unknown(),
+    }
+}
+
+/// Классифицирует поток по кэшу resolver, когда handshake домена не дал.
+///
+/// Используется как резервный источник: SNI и Host всегда важнее. Resolver не
+/// делает сетевых запросов, поэтому вызов детерминирован.
+#[must_use]
+pub fn classify_by_ip(resolver: &dyn DomainResolver, ip: IpAddr) -> Classification {
+    match resolver.by_ip(ip) {
+        Some(domain) => Classification::known(domain, ClassificationEvidence::ResolverCache),
+        None => Classification::unknown(),
+    }
+}
+
+/// Итог разбора payload одного сегмента.
+pub(crate) enum SegmentOutcome {
+    /// Домен извлечён.
+    Known(Classification),
+    /// Payload — валидный префикс handshake, нужны следующие сегменты.
+    Incomplete,
+    /// Из этих байтов домен уже не извлечь.
+    Unclassified,
+}
+
+/// Разбирает payload одного сегмента с учётом порта.
+pub(crate) fn segment_outcome(dst_port: u16, payload: &[u8]) -> SegmentOutcome {
+    match dst_port {
+        TLS_PORT => match extract_sni(payload) {
+            Ok(host) => known(host, ClassificationEvidence::TlsSni),
+            Err(TlsError::Truncated) => SegmentOutcome::Incomplete,
+            Err(_) => SegmentOutcome::Unclassified,
+        },
+        HTTP_PORT => match extract_http_host(payload) {
+            Ok(host) => known(host, ClassificationEvidence::HttpHost),
+            Err(HttpError::Truncated) => SegmentOutcome::Incomplete,
+            Err(_) => SegmentOutcome::Unclassified,
+        },
+        _ => SegmentOutcome::Unclassified,
+    }
+}
+
+/// Нормализует найденное имя хоста; непригодное имя даёт Unclassified.
+fn known(host: &str, evidence: ClassificationEvidence) -> SegmentOutcome {
+    match DomainName::parse(host) {
+        Ok(domain) => SegmentOutcome::Known(Classification::known(domain, evidence)),
+        Err(_) => SegmentOutcome::Unclassified,
+    }
+}
+
+/// Один фрагмент handshake: байты и их sequence number.
+#[derive(Debug)]
+struct Fragment {
+    seq: u32,
+    bytes: Vec<u8>,
+}
+
+/// Условная пересборка handshake из нескольких TCP-сегментов.
+///
+/// Буфер ограничен MAX_HANDSHAKE_BYTES и MAX_HANDSHAKE_FRAGMENTS. Фрагменты
+/// хранятся по sequence number, поэтому перестановка и повторная доставка не
+/// меняют результат. Дубликат с тем же sequence number игнорируется: первый
+/// вариант выигрывает, второй не может переписать уже принятые байты. Когда
+/// лимит исчерпан, буфер освобождается и поток больше не пересобирается — он
+/// уходит direct.
+#[derive(Debug)]
+pub(crate) struct HandshakeBuffer {
+    fragments: Vec<Fragment>,
+    merged: Vec<u8>,
+    buffered: usize,
+    gave_up: bool,
+}
+
+impl HandshakeBuffer {
+    /// Создаёт пустой буфер без аллокаций.
+    pub(crate) const fn new() -> Self {
+        Self {
+            fragments: Vec::new(),
+            merged: Vec::new(),
+            buffered: 0,
+            gave_up: false,
+        }
+    }
+
+    /// Возвращает true, пока буфер принимает фрагменты.
+    pub(crate) const fn accepting(&self) -> bool {
+        !self.gave_up
+    }
+
+    /// Возвращает непрерывный префикс handshake.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.merged
+    }
+
+    /// Возвращает количество принятых байт, включая несобранные фрагменты.
+    pub(crate) const fn buffered_len(&self) -> usize {
+        self.buffered
+    }
+
+    /// Возвращает true, когда в буфере есть незавершённый handshake.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.fragments.is_empty()
+    }
+
+    /// Добавляет фрагмент и пересобирает непрерывный префикс.
+    ///
+    /// Возвращает false, когда фрагмент уже известен, конфликтует по sequence
+    /// number с известным или не помещается в лимит. В последнем случае буфер
+    /// освобождается и пересборка потока прекращается.
+    pub(crate) fn insert(&mut self, seq: u32, payload: &[u8]) -> bool {
+        if self.gave_up || payload.is_empty() {
+            return false;
+        }
+        if self.fragments.iter().any(|fragment| fragment.seq == seq) {
+            // Дубликат или конфликт: уже принятые байты не переписываются.
+            return false;
+        }
+        if self.fragments.len() >= MAX_HANDSHAKE_FRAGMENTS
+            || self.buffered + payload.len() > MAX_HANDSHAKE_BYTES
+        {
+            self.clear();
+            self.gave_up = true;
+            return false;
+        }
+
+        self.fragments.push(Fragment {
+            seq,
+            bytes: payload.to_vec(),
+        });
+        self.fragments.sort_by_key(|fragment| fragment.seq);
+        self.buffered += payload.len();
+        self.rebuild();
+
+        true
+    }
+
+    /// Освобождает накопленные байты.
+    pub(crate) fn clear(&mut self) {
+        self.fragments.clear();
+        self.merged.clear();
+        self.buffered = 0;
+    }
+
+    /// Склеивает непрерывный префикс фрагментов.
+    fn rebuild(&mut self) {
+        let mut merged = Vec::new();
+        let mut end: Option<u32> = None;
+
+        for fragment in &self.fragments {
+            match end {
+                None => {
+                    merged.extend_from_slice(&fragment.bytes);
+                    end = Some(fragment.seq.wrapping_add(fragment.bytes.len() as u32));
+                }
+                Some(current_end) => {
+                    if fragment.seq > current_end {
+                        // Разрыв: ждём недостающий сегмент.
+                        break;
+                    }
+                    let overlap = current_end.wrapping_sub(fragment.seq) as usize;
+                    if overlap < fragment.bytes.len() {
+                        merged.extend_from_slice(&fragment.bytes[overlap..]);
+                        end = Some(fragment.seq.wrapping_add(fragment.bytes.len() as u32));
+                    }
+                }
+            }
+        }
+
+        if merged.len() > MAX_HANDSHAKE_BYTES {
+            merged.truncate(MAX_HANDSHAKE_BYTES);
+        }
+
+        self.merged = merged;
+    }
+}

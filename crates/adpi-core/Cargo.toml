@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 adpi-model.workspace = true
+adpi-packet.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
