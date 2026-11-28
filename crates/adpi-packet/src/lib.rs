@@ -1,0 +1,28 @@
+//! Zero-copy parsing of captured IPv4 packets and checksum repair.
+//!
+//! The MVP only mutates IPv4 TCP packets, so this crate is deliberately
+//! narrow: it parses IPv4 with TCP or UDP, refuses everything else with
+//! `ParseError::Unsupported`, and never allocates while parsing.
+//!
+//! Captured packets are untrusted input. Every failure is reported as a
+//! `ParseError` so callers can reinject the original bytes unchanged
+//! (fail-open) instead of dropping traffic.
+
+#![forbid(unsafe_code)]
+
+pub mod checksum;
+pub mod ip;
+pub mod tcp;
+pub mod udp;
+pub mod view;
+
+pub use checksum::{
+    checksum16, fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum, sum16, tcp_checksum,
+};
+pub use ip::{Ipv4Header, IPPROTO_TCP, IPPROTO_UDP, IPV4_MIN_HEADER_LEN};
+pub use tcp::{
+    TcpHeader, TcpSegment, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
+    TCP_FLAG_URG, TCP_MIN_HEADER_LEN,
+};
+pub use udp::{UdpDatagram, UdpHeader, UDP_MIN_HEADER_LEN};
+pub use view::{extract_tcp_payload, PacketView, ParseError, TransportView};
