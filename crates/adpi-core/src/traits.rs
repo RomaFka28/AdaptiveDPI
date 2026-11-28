@@ -1,0 +1,75 @@
+//! Ports used by the pure core and implemented by adapters, fakes and tests.
+//!
+//! Every trait is object-safe and uses only types from adpi-model and the
+//! standard library. No trait mentions WinDivert, Tokio or Windows handles, so
+//! the core can be exercised with deterministic fakes.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use adpi_model::{AuditEvent, ConfigVersion, Decision, DomainName, FlowKey, PacketRecord};
+
+/// Source of captured packets.
+///
+/// Returning Ok(None) means the source shut down cleanly; an error means
+/// capture failed and the caller must fail open.
+pub trait PacketSource {
+    /// Error returned by the concrete capture adapter.
+    type Error;
+
+    /// Blocks until one packet is available or the source shuts down.
+    fn recv(&mut self) -> Result<Option<PacketRecord>, Self::Error>;
+}
+
+/// Destination for reinjected or synthetic packets.
+pub trait PacketSink {
+    /// Error returned by the concrete injection adapter.
+    type Error;
+
+    /// Sends one packet.
+    fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error>;
+}
+
+/// Monotonic time source.
+///
+/// Time is expressed as a duration since an arbitrary origin. Tests supply a
+/// manually advanced clock instead of sleeping.
+pub trait Clock {
+    /// Returns the current monotonic time.
+    fn now(&self) -> Duration;
+}
+
+/// Sink for counters and latency observations.
+pub trait Metrics {
+    /// Adds delta to a named counter.
+    fn increment(&self, metric: &str, delta: u64);
+
+    /// Records one duration observation for a named metric.
+    fn observe(&self, metric: &str, value: Duration);
+}
+
+/// Maps a remote IP address to the domain observed for it.
+pub trait DomainResolver {
+    /// Returns the canonical domain associated with the IP, if known.
+    fn by_ip(&self, ip: IpAddr) -> Option<DomainName>;
+}
+
+/// Read-side access to the active configuration.
+///
+/// Phase 1 needs only the version for logging and audit; validated apply is
+/// added by the configuration crate once the schema exists.
+pub trait ConfigStore {
+    /// Returns the version of the currently active configuration.
+    fn current_version(&self) -> ConfigVersion;
+}
+
+/// Policy entry point that turns a flow and its domain into a decision.
+pub trait Controller {
+    /// Decides how a packet for the flow should be handled.
+    ///
+    /// The domain is None when classification produced no SNI or Host.
+    fn decide(&self, flow: &FlowKey, domain: Option<&DomainName>) -> Decision;
+
+    /// Records an audit event produced while handling a flow.
+    fn observe(&self, event: &AuditEvent);
+}

@@ -1,0 +1,4 @@
+# The MVP ships for Windows 10/11 x64 built with the GNU toolchain.
+# An MSVC build must pass --target x86_64-pc-windows-msvc explicitly.
+[build]
+target = "x86_64-pc-windows-gnu"
