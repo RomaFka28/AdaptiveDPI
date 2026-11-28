@@ -1,0 +1,18 @@
+[package]
+name = "adpi-strategies"
+description = "Deterministic pure packet transformations and transform plans for AdaptiveDPI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+adpi-model.workspace = true
+adpi-packet.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

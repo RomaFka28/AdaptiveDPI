@@ -1,0 +1,138 @@
+//! Fake TLS: отправляет синтетический ClientHello как impostor-пакет, не
+//! меняя реальный TCP-поток.
+
+use adpi_model::DomainName;
+use adpi_packet::{PacketView, TCP_FLAG_ACK, TCP_FLAG_PSH};
+
+use crate::plan::{self, TransformPlan};
+use crate::tls_record_split::client_hello_record;
+use crate::ProfileError;
+
+/// Проверенные параметры fake TLS.
+///
+/// SNI уже нормализован `DomainName`, TTL проверен конструктором. Профиль
+/// заполняется из валидированного `StrategyConfig`, отдельного парсера нет.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeTlsProfile {
+    sni: DomainName,
+    ttl: u8,
+}
+
+impl FakeTlsProfile {
+    /// TTL синтетического пакета по умолчанию.
+    ///
+    /// Низкий TTL нужен, чтобы поддельный ClientHello не дошёл до сервера, но
+    /// был виден промежуточному оборудованию.
+    pub const DEFAULT_TTL: u8 = 3;
+
+    /// Максимальный допустимый TTL поддельного пакета.
+    ///
+    /// Ограничение — safety control: fake-пакет переиспользует sequence
+    /// number исходного ClientHello, поэтому при слишком большом TTL он может
+    /// дойти до сервера раньше реального пакета и сломать handshake. Восьми
+    /// хопов достаточно, чтобы fake увидело промежуточное оборудование, но не
+    /// сервер в типичной сети.
+    pub const MAX_TTL: u8 = 8;
+
+    /// Создаёт профиль с явным TTL.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `ProfileError::ZeroTtl` для нуля и
+    /// `ProfileError::TtlTooLarge` выше `MAX_TTL`.
+    pub fn new(sni: DomainName, ttl: u8) -> Result<Self, ProfileError> {
+        if ttl == 0 {
+            return Err(ProfileError::ZeroTtl);
+        }
+        if ttl > Self::MAX_TTL {
+            return Err(ProfileError::TtlTooLarge);
+        }
+        Ok(Self { sni, ttl })
+    }
+
+    /// Создаёт профиль с `DEFAULT_TTL`.
+    #[must_use]
+    pub fn with_default_ttl(sni: DomainName) -> Self {
+        Self {
+            sni,
+            ttl: Self::DEFAULT_TTL,
+        }
+    }
+
+    /// Возвращает SNI поддельного ClientHello.
+    #[must_use]
+    pub const fn sni(&self) -> &DomainName {
+        &self.sni
+    }
+
+    /// Возвращает TTL поддельного пакета.
+    #[must_use]
+    pub const fn ttl(&self) -> u8 {
+        self.ttl
+    }
+}
+
+/// Применяет fake TLS или возвращает Direct.
+pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> TransformPlan {
+    let Some(tcp) = packet.tcp() else {
+        return TransformPlan::direct_view(packet);
+    };
+    if client_hello_record(packet).is_none() {
+        return TransformPlan::direct_view(packet);
+    }
+    let Some(payload) = build_client_hello(profile.sni()) else {
+        return TransformPlan::direct_view(packet);
+    };
+    let Some(bytes) = plan::rebuild_tcp(
+        packet,
+        tcp.header.seq,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        &payload,
+        Some(profile.ttl()),
+    ) else {
+        return TransformPlan::direct_view(packet);
+    };
+
+    let mut plan = TransformPlan::direct_view(packet);
+    plan.fake_packets
+        .push(plan::fake(bytes, packet.addr().with_impostor(true)));
+    plan
+}
+
+/// Собирает минимальный корректный TLS ClientHello с указанным SNI.
+fn build_client_hello(sni: &DomainName) -> Option<Vec<u8>> {
+    let name = sni.as_str().as_bytes();
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend((0..32_u16).map(|value| {
+        let mixed = value.wrapping_mul(13).wrapping_add(0x41);
+        (mixed & 0xff) as u8
+    }));
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+
+    let mut extensions = Vec::new();
+    let server_name_list_len = 1_usize.checked_add(2)?.checked_add(name.len())?;
+    extensions.extend_from_slice(&[0x00, 0x00]);
+    extensions.extend_from_slice(&u16::try_from(2 + server_name_list_len).ok()?.to_be_bytes());
+    extensions.extend_from_slice(&u16::try_from(server_name_list_len).ok()?.to_be_bytes());
+    extensions.push(0);
+    extensions.extend_from_slice(&u16::try_from(name.len()).ok()?.to_be_bytes());
+    extensions.extend_from_slice(name);
+    extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+    body.extend_from_slice(&u16::try_from(extensions.len()).ok()?.to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let handshake_len = u32::try_from(body.len()).ok()?;
+    let mut handshake = Vec::new();
+    handshake.push(0x01);
+    handshake.extend_from_slice(&handshake_len.to_be_bytes()[1..]);
+    handshake.extend_from_slice(&body);
+
+    let record_len = u16::try_from(handshake.len()).ok()?;
+    let mut record = vec![0x16, 0x03, 0x01];
+    record.extend_from_slice(&record_len.to_be_bytes());
+    record.extend_from_slice(&handshake);
+    Some(record)
+}
