@@ -108,12 +108,16 @@ impl<Control: ServiceControl> ServiceHost<Control> {
 
     /// Выполняет terminal shutdown.
     pub fn shutdown(&mut self) -> Result<(), ServiceError> {
-        if self.state == ServiceState::Stopped && self.terminal {
+        if self.terminal {
             return Ok(());
         }
-        self.terminal = true;
+        let previous = self.state;
         self.state = ServiceState::Stopping;
-        self.control.shutdown()?;
+        if let Err(error) = self.control.shutdown() {
+            self.state = previous;
+            return Err(error);
+        }
+        self.terminal = true;
         self.state = ServiceState::Stopped;
         Ok(())
     }

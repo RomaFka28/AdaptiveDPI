@@ -62,3 +62,31 @@ fn failed_stop_restores_paused_state() {
     assert!(host.stop().is_err());
     assert_eq!(host.state(), ServiceState::Paused);
 }
+
+#[test]
+fn failed_shutdown_restores_running_and_can_retry() {
+    let mut control = FakeControl::new();
+    control.fail_next("shutdown");
+    let mut host = ServiceHost::new(control);
+    host.start().unwrap();
+    assert!(host.shutdown().is_err());
+    assert_eq!(host.state(), ServiceState::Running);
+    host.shutdown().unwrap();
+    assert_eq!(host.state(), ServiceState::Stopped);
+    assert_eq!(
+        host.control().calls(),
+        vec!["start", "shutdown", "shutdown"]
+    );
+    assert!(matches!(host.start(), Err(ServiceError::Terminal)));
+}
+
+#[test]
+fn failed_shutdown_from_stopped_can_retry() {
+    let mut control = FakeControl::new();
+    control.fail_next("shutdown");
+    let mut host = ServiceHost::new(control);
+    assert!(host.shutdown().is_err());
+    assert_eq!(host.state(), ServiceState::Stopped);
+    host.shutdown().unwrap();
+    assert_eq!(host.control().calls(), vec!["shutdown", "shutdown"]);
+}
