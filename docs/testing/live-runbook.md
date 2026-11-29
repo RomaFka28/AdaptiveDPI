@@ -15,7 +15,8 @@
 | IPC/CLI-контур (real named pipe, doctor producer) | выполнен локально: focused-тесты зелёные, реальная SCM-служба не устанавливалась |
 | Mock/replay suite | выполняется локально и в CI, команды ниже |
 | Реальный WinDivert | **NOT RUN** — окно не согласовано |
-| Установка/удаление/обновление службы | **BLOCKED** — installer не реализован, update требует pinned release transport и verifier |
+| Установка/запуск/остановка/удаление службы | **NOT RUN** — install/start/stop/uninstall реализованы как локальные SCM-команды и покрыты детерминированными тестами, но на этой машине не выполнялись (нужно подтверждение владельца) |
+| Обновление службы | **BLOCKED** — update требует pinned release transport и verifier |
 
 Browser-результат подтверждает только доступность сайта в конкретный момент. Он
 не доказывает packet-level корректность, fail-open, отсутствие BSOD и работу SCM.
@@ -95,11 +96,16 @@ cargo run -p adpi-cli -- --help
   `\\.\pipe\AdaptiveDPI.<owner SID>`; имя не собирается вручную.
 - Owner SID разрешается тем же кодом, что и в службе:
   `ADPI_OWNER_SID` → доверенный `%ProgramData%\AdaptiveDPI\owner.sid` →
-  SID текущего процесса. Файл читается через handle после проверки владельца и
+  SID текущего процесса. Токен процесса — fallback только когда ни переменная,
+  ни файл не заданы. Файл читается через handle после проверки владельца и
   DACL (только plain allow-ACE, write-ACE — только на доверенные SID);
-  present-but-untrusted файл **не** откатывается на токен процесса.
-  Ошибка выходит с кодом `owner_sid`, exit code 1; в `--json` остаётся один
-  JSON-документ.
+  present-but-untrusted файл **не** откатывается на токен процесса, а
+  завершает команду ошибкой. Ошибка конфигурации owner SID выходит с кодом
+  `owner_sid`, exit code 1, ещё до открытия транспорта; в `--json` остаётся
+  один JSON-документ.
+- Если owner SID корректен, но служба не установлена или не запущена, это
+  другая ошибка: `transport_closed` (`IPC transport is closed`), exit code 1.
+  `owner_sid` означает проблему с SID, а не отсутствие службы.
 - `status`, `domains`, `log-tail` отвечают честно: `applied=false`,
   `pipeline=not_attached`, `windivert=not_loaded`, домены хранятся
   `memory_only` и не применяются к трафику.
@@ -112,7 +118,10 @@ cargo run -p adpi-cli -- --help
   (например, `schema.version_defaulted`) выводятся в stderr и не теряются;
   `config apply` сохраняет их и в JSON.
 - `doctor --local` строит отчёт из локальных проб и выдаёт код 0 только для
-  здоровой системы. Локально fail-open и загруженный драйвер не
+  здоровой системы. На машине без службы и загруженного драйвера он ожидаемо
+  возвращает 1; кроме того, проверка `fail_open` при `AdapterNotRunning` или
+  `Unknown` даёт warning, поэтому даже без прочих ошибок вердикт будет
+  `degraded`, а exit code — 1. Локально fail-open и загруженный драйвер не
   подтверждаются.
 
 Бюджет ожидания ответа CLI — 15 s. Худший штатный ответ службы — control-loop
@@ -124,13 +133,22 @@ cargo run -p adpi-cli -- --help
 
 ### 2.2 Что не работает и не должно выглядеть успешным
 
-- `config apply` вызывает службу, но служба отвечает
-  `config_apply_unavailable`: перезагрузка конфигурации не подключена к pipeline.
+- `config apply` — реальное применение control-plane-кандидата через
+  FileConfigStore: служба возвращает `scope=control_plane`, версии,
+  предупреждения и `applied=false`, потому что трафик не меняется. CLI
+  проверяет TOML локально до IPC: неверный кандидат даёт exit 2 и
+  `invalid_config`, не доходя до службы. Отказ службы (`invalid_config`,
+  `config_unreadable`) относится к кандидату, который дошёл до IPC, например
+  если файлы изменились между проверкой и применением.
 - `probe` отвечает `probe_unavailable`: живая стратегия требует packet
   pipeline, который в сборку не встроен.
-- `install`, `uninstall`, `update` не выполняются: первые две печатают
-  только безопасный план, `update` требует pinned release transport (и verifier
-  для установки), которых в сборке нет. Код выхода 1.
+- `install`, `start`, `stop`, `uninstall` — реальные локальные SCM-команды,
+  а не заглушки. На этой машине они не выполнялись: это **NOT RUN**, а не
+  доказанный успех. `uninstall` не требует соседних `adpi-service.exe`/TOML —
+  он работает по `install.json`; `install` требует полный набор файлов рядом
+  с CLI.
+- `update` и `update --check` требуют pinned release transport (и verifier),
+  которых в сборке нет: exit 1, `update_unavailable`.
 - Реальная SCM-служба, загрузка WinDivert, browser A/B и сетевые измерения
   остаются **NOT RUN / BLOCKED**: локальные тесты IPC этого не заменяют.
 

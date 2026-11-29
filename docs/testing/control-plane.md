@@ -1,7 +1,9 @@
 # Control plane: команды, проверки и откат
 
 Дата фиксации: 2026-11-29. Статус: portable-пакет — **unsigned development
-build**; реальная SCM-служба, WinDivert и live-прогон — **NOT RUN / BLOCKED**.
+build**; install/start/stop/uninstall и config apply реализованы и покрыты
+тестами, но реальные SCM-действия на этой машине не выполнялись (нужно
+подтверждение владельца); WinDivert и live-прогон — **NOT RUN / BLOCKED**.
 
 Документ описывает, какие команды управления сейчас существуют и что они
 реально делают. Он не обещает сетевого эффекта: packet pipeline в сборку не
@@ -12,10 +14,22 @@ build**; реальная SCM-служба, WinDivert и live-прогон — *
 - `adpi-cli.exe` разговаривает со службой через локальный named pipe
   `\\.\pipe\AdaptiveDPI.<owner SID>`; TCP-листенера нет.
 - Owner SID берётся из `ADPI_OWNER_SID`, затем из доверенного
-  `%ProgramData%\AdaptiveDPI\owner.sid`; present-but-untrusted файл не
-  откатывается на токен процесса. Ошибка даёт код `owner_sid`, exit 1.
-- Мутирующие команды (`config apply`, `domains add/remove`, `pause`,
-  `resume`, `shutdown`) требуют администратора. Владение каналом прав не даёт:
+  `%ProgramData%\AdaptiveDPI\owner.sid`; SID текущего процесса используется
+  только как fallback, когда не задан ни переменной, ни файлом.
+  Present-but-untrusted файл не откатывается на токен процесса. Ошибка
+  конфигурации даёт код `owner_sid`, exit 1, до открытия транспорта; отсутствие
+  или остановка службы при корректном SID даёт `transport_closed`.
+- `install`, `start`, `stop`, `uninstall` — локальные SCM-команды из каталога
+  portable-пакета, без IPC. Источник `install` — файлы рядом с `adpi-cli.exe`;
+  `uninstall` работает по `install.json`. Назначение — `%ProgramFiles%\AdaptiveDPI`
+  (бинарь) и `%ProgramData%\AdaptiveDPI` (данные). Регистрируется
+  demand-start-служба AdaptiveDPI под LocalSystem; существующие чужие каталоги
+  не перехватываются.
+- Установленная служба открывает FileConfigStore в `%ProgramData%\AdaptiveDPI` до
+  привязки named pipe; `domains add/remove` после этого отклоняются с
+  `config_store_authoritative`, правила меняются через `config apply`.
+- `config apply`, `domains add/remove`, `pause`, `resume`, `shutdown` и все
+  локальные SCM-команды требуют администратора. Владение каналом прав не даёт:
   не-администратор получает `access_denied`.
 - `status`, `doctor`, `domains list`, `log-tail`, `probe` — read-only.
 - Результат идёт в stdout, ошибки и предупреждения — в stderr. В `--json`
@@ -26,38 +40,48 @@ build**; реальная SCM-служба, WinDivert и live-прогон — *
 ## 2. Точные команды и ожидаемый результат
 
 Команды даны для распакованного каталога `AdaptiveDPI` portable-пакета.
+`install` читает соседние с CLI файлы; `start`/`stop` работают только через
+SCM; `uninstall` читает `install.json` и записанные пути, соседние
+`adpi-service.exe`/TOML ему не нужны. Все команды пишут только свои пути.
 
 | Действие | Команда | Результат в текущей сборке |
 |---|---|---|
-| help | `.\adpi-cli.exe --help` | exit 0, печатает доступные и отложенные команды |
-| install | `.\adpi-cli.exe install` | exit 1, `install_unavailable`, текст плана: `AdaptiveDPI`, demand start, WinDivert unchanged. Служба не создаётся |
-| start | `sc.exe start AdaptiveDPI` | только после настоящего установщика. Сейчас службы нет; `adpi-service.exe` при прямом запуске печатает требование SCM и возвращает 1 |
-| status | `.\adpi-cli.exe status` | нужен работающий сервис; без него IPC-ошибка, exit 1. В ответе честно указаны `applied=false`, `pipeline=not_attached`, `windivert=not_loaded` |
+| help | `.\adpi-cli.exe --help` | exit 0, печатает реализованные и отложенные команды |
+| install | `.\adpi-cli.exe install` | требует администратора; копирует только свои файлы в `%ProgramFiles%\AdaptiveDPI` и `%ProgramData%\AdaptiveDPI`, регистрирует demand-start службу (LocalSystem), пишет `owner.sid`, Event Log source и `install.json`; exit 0, `state: stopped`. Ошибки exit 1: `admin_required`, `already_installed`, `invalid_config`, `io`, `scm` |
+| start | `.\adpi-cli.exe start` | локальный SCM, требует администратора; ждёт `running`, exit 0, `service state: running`. Без установки — `not_installed`; из `paused` — `invalid_state` с подсказкой `adpi resume`; при таймауте — `start_timeout` |
+| status | `.\adpi-cli.exe status` | нужен работающий сервис и доверенный owner SID; без него `transport_closed` (`IPC transport is closed`), exit 1. В ответе честно указаны `applied=false`, `pipeline=not_attached`, `windivert=not_loaded` и `config` с `storage=file` и версией |
 | doctor (локально) | `.\adpi-cli.exe doctor --local` | read-only пробы без сервиса; exit 0 только при `healthy`. Не подтверждает fail-open и загруженный драйвер |
 | doctor (сервис) | `.\adpi-cli.exe doctor` | получает `DoctorReport` по IPC; exit 0 только при `healthy`, при любом другом вердикте 1 |
 | config validate | `.\adpi-cli.exe config validate .` | локальная схема и семантика трёх TOML; exit 0, предупреждения миграции в stderr |
-| config apply | `.\adpi-cli.exe config apply .` | exit 1; при работающем сервисе `config_apply_unavailable`: перезагрузка конфигурации не подключена к pipeline. Без сервиса — `IPC transport is closed`. Требует IPC и администратора |
-| stop (IPC) | `.\adpi-cli.exe shutdown` | мутирующая команда администратора; без работающего сервиса недоступна. Отдельной команды `stop` в CLI нет |
-| stop (SCM) | `sc.exe stop AdaptiveDPI` | только если служба установлена; после остановки дождаться `STOPPED` |
-| uninstall | `.\adpi-cli.exe uninstall` | exit 1, `uninstall_unavailable`, план: только AdaptiveDPI; WinDivert/zapret/routes/DNS не трогаются |
+| config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML; служба применяет кандидат через FileConfigStore и возвращает `scope=control_plane`, `old_version`, `new_version`, `warnings`, `applied=false`. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Неверный кандидат сохраняет активный снимок и даёт `invalid_config` |
+| stop (SCM) | `.\adpi-cli.exe stop` | локальный SCM, требует администратора; ждёт `stopped`, exit 0, `service state: stopped`. `sc.exe stop AdaptiveDPI` — альтернатива; `shutdown` остаётся терминальной IPC-командой администратора |
+| uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером установки и только записанные файлы; exit 0, `service uninstalled` и пути. Без `install.json` — `install_record`. WinDivert/zapret/routes/DNS не трогаются |
+| update | `.\adpi-cli.exe update --check` | exit 1, `update_unavailable`: pinned release transport и verifier не подключены |
 
 Схема `DoctorReport` одинакова для `doctor --local` и IPC-пути: `service`,
 `driver`, `config`, `conflicts`, `fail_open`; CLI добавляет `verdict`. Поля
 `pipeline` и `windivert` принадлежат ответу `status`, а не doctor.
 
-На машине без установленной службы `doctor --local` ожидаемо возвращает exit 1 и вердикт `failed` (нет драйвера и службы, есть конфликты), а `config apply` завершается ошибкой IPC до проверки конфигурации. Это не результат работы пакета, а состояние системы.
+На машине без установленной службы `doctor --local` ожидаемо возвращает exit 1 и вердикт `failed` (нет драйвера и службы, есть конфликты). Даже при прочих зелёных проверках `fail_open=AdapterNotRunning`/`Unknown` даёт warning, поэтому вердикт `degraded` и exit 1 — нормальный результат такой машины, а не сбой CLI.
 
-Дополнительно: `.\adpi-cli.exe update --check` и `update` возвращают
-`update_unavailable`: release transport и verifier не подключены. `probe`
-возвращает `probe_unavailable`. `domains add/remove` меняют только in-memory
-набор правил (`applied=false`, `storage=memory_only`).
+`config apply` сначала проверяет TOML локально: неверный конфиг даёт exit 2 и `invalid_config` ещё до IPC, а корректный затем завершается ошибкой `transport_closed`, если служба недоступна. Отказ службы (`invalid_config`, `config_unreadable`) относится только к кандидату, дошедшему до IPC, например если файлы изменились между проверкой и применением. Это не результат работы пакета, а состояние системы.
+
+Дополнительно: `probe` возвращает `probe_unavailable`, а `update` и
+`update --check` — `update_unavailable`. На установленной службе
+`domains add/remove` отклоняются кодом `config_store_authoritative`: правила
+задаются TOML и применяются через `config apply`. Ответ `storage=memory_only`
+относится только к автономному приложению без FileConfigStore.
 
 ## 3. Что проверяется без драйвера
 
 - `doctor --local`: exit code и вердикт по локальным пробам.
 - `config validate .`: три TOML из пакета проходят проверку; предупреждения
   не теряются и в `--json` попадают в поле `warnings`.
-- `--help`: список команд совпадает с кодом CLI, включая явные `unavailable`.
+- `--help`: список команд совпадает с кодом CLI; install/start/stop/uninstall
+  перечислены как реализованные, update — как недоступный.
+- `cargo test -p adpi-cli --test service_commands` и
+  `cargo test -p adpi-win --test installer_windows` проверяют SCM-команды без
+  реальной службы (workspace suite зелёный).
 - Проверка `checksums.txt` по `Get-FileHash`: все файлы пакета совпадают с
   записанными SHA-256.
 - `scripts/tests/package-portable.test.ps1` с фикстурами: состав пакета,
@@ -78,9 +102,11 @@ Production-композиция WinDivert loader → pipeline → служба �
 `applied=false`. Схема `DoctorReport` другая: `service`, `driver`, `config`,
 `conflicts`, `fail_open` плюс добавленный CLI `verdict`; полей `pipeline` и
 `windivert` в ней нет. Состояние драйвера отражает проверка `driver`, а
-непроверенный fail-open — `fail_open`. `config apply` и `probe` возвращают
-явный `unavailable`, а не «успех». Поэтому portable-пакет пригоден только для проверки control plane
-и распространения конфигурации для чтения; он не меняет трафик.
+непроверенный fail-open — `fail_open`. `config apply` теперь применяет
+configuration store, но честно оставляет `applied=false`: это не сетевой эффект.
+`probe` возвращает явный `unavailable`, а не «успех». Поэтому portable-пакет
+пригоден только для проверки control plane и распространения конфигурации; он не
+меняет трафик.
 
 ## 5. Безопасный live-test порядок
 
@@ -93,17 +119,19 @@ Production-композиция WinDivert loader → pipeline → служба �
    [maintenance-window.md](maintenance-window.md) шаги 4–8 не выполняются;
    их статус `NOT RUN`.
 4. **В окне:** зафиксировать T0, выполнить подтверждённую владельцем команду
-   паузы zapret, повторить сетевой контроль, затем `sc.exe start AdaptiveDPI`
-   (только если служба реально установлена) и сразу `adpi-cli.exe status`,
-   `adpi-cli.exe doctor`.
+   паузы zapret, повторить сетевой контроль, затем (только по отдельному
+   разрешению владельца) `adpi-cli.exe install` из каталога пакета,
+   `adpi-cli.exe start` или `sc.exe start AdaptiveDPI` и сразу
+   `adpi-cli.exe status`, `adpi-cli.exe doctor`.
 5. **Синтетический тест:** отдельный тестовый процесс с test-only фильтром на
    loopback и одном порту, без production-фильтра; проверить, что пакеты
    доходят и не теряются, затем закрыть handle.
 6. **Stop/kill:** остановить тестовый процесс по PID, повторить сетевой
    контроль, убедиться, что лишнего handle не осталось.
-7. **Восстановление:** `sc.exe stop AdaptiveDPI`, вернуть zapret
-   подтверждённой командой, повторить сетевой контроль, post-check и записать
-   T1. Любая потеря сети — немедленный rollback по разделу 6.
+7. **Восстановление:** `adpi-cli.exe stop` (или `sc.exe stop AdaptiveDPI`),
+   при необходимости `adpi-cli.exe uninstall`, вернуть zapret подтверждённой
+   командой, повторить сетевой контроль, post-check и записать T1. Любая потеря
+   сети — немедленный rollback по разделу 6.
 
 Browser A/B из [live-runbook.md](live-runbook.md) выполняется после шага 7 и
 только в согласованном окне. Успешная загрузка сайта не доказывает
@@ -111,12 +139,15 @@ packet-level корректность.
 
 ## 6. Rollback
 
-- **Portable-пакет:** удалить каталог `AdaptiveDPI` и ZIP. Ни служба, ни
-  драйвер, ни маршруты, ни DNS пакетом не изменялись.
-- **Установленное обновление (когда установщик появится):** сначала
+- **Portable-пакет до install:** удалить каталог `AdaptiveDPI` и ZIP.
+  Системного состояния пакет не создаёт.
+- **После install:** `adpi-cli.exe uninstall` удалит только записанную установку,
+  её Event Log source и файлы. WinDivert, zapret, маршруты и DNS не трогаются.
+- **Обновление (updater пока заблокирован):**
   `scripts/rollback-restore.ps1 -DryRun`, затем восстановление по
   [docs/rollback.md](../rollback.md) с явными `-BackupVersion` и
-  `-PreviousVersion`.
+  `-PreviousVersion` — процедура для будущего проверенного updater, а не
+  результат этой сборки.
 - **Авария в живом окне:** остановить службу и тестовый процесс, восстановить
   zapret, проверить `ping`/HTTPS и состояние WinDivert, убедиться, что
   production-фильтр не менялся. Запрещено удалять драйвер без отдельного

@@ -67,14 +67,14 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 | Gate | Статус | Что отсутствует |
 |---|---|---|
 | Production WinDivert loader + pipeline composition | BLOCKED | загрузчик, trust anchor, service wiring, реальный драйверный прогон |
-| Config apply / probe | BLOCKED | production FileConfigStore/Pipeline composition; CLI возвращает unavailable |
-| Real SCM service | BLOCKED | installer, install/start/stop/uninstall, Event Log source registration |
+| Config apply / probe | PARTIAL / BLOCKED | config apply применяет FileConfigStore в control-plane (applied=false); probe и связка с pipeline отсутствуют |
+| Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка и LocalSystem/cross-user проверка не выполнялись |
 | Cross-user ACL | BLOCKED | второй пользователь и установленная LocalSystem-служба |
 | Browser baseline / A/B | BLOCKED | Discord/YouTube/X/GitHub evidence |
 | Driver soak/performance | BLOCKED | p50/p95, throughput, CPU, memory, queue drops, stop/kill/overflow |
 | Release signature | BLOCKED | pinned key и криптографический verifier |
 | HTTPS release transport | BLOCKED | production client с pinned policy |
-| Installer / WinDivert trust | BLOCKED | installer, publisher thumbprint, SHA-256, LGPL notice/source offer |
+| Installer / WinDivert trust | BLOCKED | control-plane installer есть; WinDivert-часть, publisher thumbprint, SHA-256, LGPL notice/source offer отсутствуют |
 | Publication | DISABLED | release.ps1 -Publish всегда отклоняется |
 
 ## Остаточные риски
