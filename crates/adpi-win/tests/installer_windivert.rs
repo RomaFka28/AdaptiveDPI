@@ -20,17 +20,20 @@ use adpi_win::installer_windows::{
     create_protected_staging_directory, pinned_windivert_trust_anchor, read_path_security,
     read_windivert_record, resolve_system_powershell, sha256_file_hex, system_powershell,
     system_powershell_path, uninstall_windivert_with_anchor, validate_ancestor_path,
-    verifier_acl_policy, verify_archive_pin, PathAce, VerifiedWindivertFile,
-    VerifiedWindivertPackage, WindivertInstallOptions, WindivertInstallRecord, WindivertInstaller,
-    WindivertPackageKind, WindivertPackageVerifier, WindivertSelfTest, WindivertTrustAnchor,
-    WINDIVERT_DLL_FILE, WINDIVERT_LICENSE_FILE, WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT,
-    WINDIVERT_RECORD_FILE, WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT,
-    WINDIVERT_SYS_FILE,
+    validate_verifier_script_object, verifier_acl_policy, verify_archive_pin, PathAce,
+    VerifiedWindivertFile, VerifiedWindivertPackage, WindivertInstallOptions,
+    WindivertInstallRecord, WindivertInstaller, WindivertPackageKind, WindivertPackageVerifier,
+    WindivertSelfTest, WindivertTrustAnchor, WINDIVERT_DLL_FILE, WINDIVERT_LICENSE_FILE,
+    WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT, WINDIVERT_RECORD_FILE,
+    WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT, WINDIVERT_SYS_FILE,
 };
 use adpi_win::installer_windows::{
-    decode_console_output, set_dacl_sddl, ScriptWindivertVerifier, INSTALL_ROOT_SDDL,
+    decode_code_page_strict, decode_console_output, set_dacl_sddl, ScriptWindivertVerifier,
+    INSTALL_ROOT_SDDL,
 };
-use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte, CP_OEMCP};
+use windows_sys::Win32::Globalization::{
+    MultiByteToWideChar, WideCharToMultiByte, CP_OEMCP, CP_UTF8,
+};
 
 use adpi_win::ServiceControlError;
 
@@ -1382,4 +1385,27 @@ fn oem_bytes_that_are_valid_utf8_are_decoded_as_oem_first() {
     let expected = String::from_utf16_lossy(&wide[..written as usize]);
     assert_ne!(expected, "é");
     assert_eq!(decode_console_output(&bytes), expected);
+}
+
+#[test]
+fn the_production_verifier_object_accepts_the_installing_user_with_a_restricted_dacl() {
+    let root = temp_dir("production-owner");
+    let protected = root.join("protected");
+    std::fs::create_dir_all(&protected).expect("protected root");
+    let script = protected.join("verify-windivert-package.ps1");
+    std::fs::write(&script, b"# synthetic verifier").expect("synthetic verifier");
+    set_dacl_sddl(&script, INSTALL_ROOT_SDDL).expect("script ACL");
+    set_dacl_sddl(&protected, INSTALL_ROOT_SDDL).expect("root ACL");
+
+    let resolved = validate_verifier_script_object(&script, &protected)
+        .expect("the installing user owns the protected root and its DACL is restricted");
+
+    assert_eq!(resolved, std::fs::canonicalize(&script).expect("canonical"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn strict_console_decode_rejects_invalid_byte_sequences() {
+    let error = decode_code_page_strict(&[0xFF], CP_UTF8).expect_err("0xFF is not valid UTF-8");
+    assert!(error.to_string().contains("not valid"), "{error}");
 }

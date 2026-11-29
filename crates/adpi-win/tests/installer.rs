@@ -1412,3 +1412,18 @@ fn uninstall_accepts_a_case_only_service_binary_rename() {
     assert!(!fixture.install_root().exists());
     assert!(!fixture.data_root().exists());
 }
+
+#[test]
+fn uninstall_accepts_a_case_only_log_directory_rename() {
+    let fixture = Fixture::new("case-only-logs");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    std::fs::create_dir(fixture.data_root().join("LOGS")).expect("case-only logs directory");
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the case-only log directory belongs to this install");
+
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}

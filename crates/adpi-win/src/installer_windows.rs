@@ -36,7 +36,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
     WIN32_ERROR,
 };
-use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     GetNamedSecurityInfoW, SDDL_REVISION, SE_FILE_OBJECT,
@@ -1619,7 +1619,30 @@ pub fn validate_verifier_script(
     script: &Path,
     protected_root: &Path,
 ) -> Result<PathBuf, ServiceControlError> {
-    validate_verifier_script_inner(script, protected_root, true, false)
+    // The protected root is created by this installer without an explicit
+    // owner, so its owner is the installing administrator's TokenUser SID.
+    // Accept that SID only together with the restricted SY/BA write DACL.
+    let canonical = validate_verifier_script_object(script, protected_root)?;
+    require_protected_ancestry(&canonical)?;
+    Ok(canonical)
+}
+
+/// Validates the verifier script shape and object ACL without the ancestor
+/// walk.
+///
+/// Production [validate_verifier_script] calls this first, then checks every
+/// ancestor. The object policy accepts the installing administrator's owner
+/// SID only together with the restricted SY/BA write DACL.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for a relative, missing, reparse,
+/// outside-root or unprotected script.
+pub fn validate_verifier_script_object(
+    script: &Path,
+    protected_root: &Path,
+) -> Result<PathBuf, ServiceControlError> {
+    validate_verifier_script_inner(script, protected_root, false, true)
 }
 
 /// Test-only variant that skips the real ancestor walk.
@@ -2814,6 +2837,72 @@ pub fn decode_console_output(bytes: &[u8]) -> String {
         return String::from_utf8_lossy(bytes).into_owned();
     }
     String::from_utf16_lossy(&wide[..written as usize])
+}
+
+/// Strictly decodes PowerShell redirected output from the OEM code page.
+///
+/// Unlike [decode_console_output], invalid bytes or malformed UTF-16 are an
+/// error, so a damaged verifier result cannot silently become JSON.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] when MultiByteToWideChar rejects a byte
+/// sequence or the result is not valid UTF-16.
+pub fn decode_console_output_strict(bytes: &[u8]) -> Result<String, ServiceControlError> {
+    decode_code_page_strict(bytes, CP_OEMCP)
+}
+
+/// Strict code-page decoder used by the OEM console path and tests.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for invalid bytes or UTF-16 output.
+pub fn decode_code_page_strict(
+    bytes: &[u8],
+    code_page: u32,
+) -> Result<String, ServiceControlError> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    let length = i32::try_from(bytes.len())
+        .map_err(|_| io_error("the console output is too large to decode"))?;
+    // SAFETY: the input pointer is valid for length bytes and a zero-length
+    // output buffer asks for the required UTF-16 length.
+    let needed = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            length,
+            null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return Err(io_error(format!(
+            "the console output is not valid for code page {code_page}"
+        )));
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: the input is unchanged and the output buffer has exactly the
+    // requested length.
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            length,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return Err(io_error(format!(
+            "the console output is not valid for code page {code_page}"
+        )));
+    }
+    String::from_utf16(&wide[..written as usize])
+        .map_err(|error| io_error(format!("the console output is not valid UTF-16: {error}")))
 }
 
 /// Computes the SHA-256 and size of a regular file through Windows CNG.

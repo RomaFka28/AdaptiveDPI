@@ -1048,7 +1048,7 @@ fn verify_root_entries(
                 entry.path().display()
             ))
         })?;
-        if directory_entry == Some(name) {
+        if directory_entry.is_some_and(|expected| expected.eq_ignore_ascii_case(name)) {
             if !metadata.is_dir() || is_reparse(&metadata) {
                 return Err(record_error(format!(
                     "{} is not the directory this install recorded",
