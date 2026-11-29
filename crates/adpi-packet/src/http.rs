@@ -4,9 +4,10 @@
 //! (CONNECT) или из заголовка Host (RFC 7230). Заголовки разбираются побайтово и
 //! без аллокаций; тело запроса не читается.
 //!
-//! Порт из значения отделяется, литерал IPv6 не считается доменом и даёт
-//! Malformed: MVP работает только с IPv4 и DNS-именами, поэтому такой поток
-//! уходит direct.
+//! Порт из значения отделяется. IP-литерал в любой authority-форме (IPv4,
+//! IPv4 с точкой в конце, IPv6 в скобках и без, с портом и без) доменом не
+//! считается и даёт IpLiteral: MVP работает только с IPv4 и DNS-именами,
+//! поэтому такой поток уходит direct, не попадая в resolver fallback.
 
 /// Максимальная длина method-токена.
 const MAX_METHOD_LEN: usize = 8;
@@ -31,6 +32,11 @@ pub enum HttpError {
     Truncated,
     /// Строка запроса или значение заголовка противоречат себе.
     Malformed,
+    /// Authority — IP-литерал, а не доменное имя.
+    ///
+    /// Отдельный вариант нужен классификатору: литерал — законченный ответ
+    /// без домена, а не мусор, и подменять его кэшем resolver нельзя.
+    IpLiteral,
     /// В запросе нет заголовка Host и нет absolute-form authority.
     NoHost,
 }
@@ -41,6 +47,7 @@ impl core::fmt::Display for HttpError {
             Self::NotHttp => "payload is not an HTTP/1.x request",
             Self::Truncated => "HTTP request is incomplete",
             Self::Malformed => "HTTP request line or host value is malformed",
+            Self::IpLiteral => "HTTP authority is an IP literal, not a domain name",
             Self::NoHost => "HTTP request carries no host",
         };
         f.write_str(message)
@@ -53,8 +60,8 @@ impl std::error::Error for HttpError {}
 ///
 /// Возвращает значение как оно записано в запросе, без порта: нормализацию
 /// (нижний регистр, снятие точки, проверку меток) делает DomainName. Если
-/// найденный Host или authority непригоден как домен, вызывающий получает
-/// Unknown и пакет идёт direct.
+/// найденный Host или authority — IP-литерал, возвращается IpLiteral; прочий
+/// непригодный Host даёт Malformed, и вызывающий отправляет пакет direct.
 ///
 /// # Errors
 ///
@@ -195,8 +202,12 @@ fn authority_host(authority: &[u8]) -> Result<&str, HttpError> {
         return Err(HttpError::Malformed);
     }
     if host_and_port[0] == b'[' {
-        // Литерал IPv6 не является доменом.
-        return Err(HttpError::Malformed);
+        // Скобочный IPv6-литерал, возможно с портом: адрес, не домен.
+        return Err(HttpError::IpLiteral);
+    }
+    if is_ipv6_literal(host_and_port) {
+        // IPv6 без скобок: в Host это адрес, а не FQDN.
+        return Err(HttpError::IpLiteral);
     }
 
     let host = match host_and_port.iter().position(|byte| *byte == b':') {
@@ -214,7 +225,29 @@ fn authority_host(authority: &[u8]) -> Result<&str, HttpError> {
         return Err(HttpError::Malformed);
     }
 
-    core::str::from_utf8(host).map_err(|_| HttpError::Malformed)
+    let host = core::str::from_utf8(host).map_err(|_| HttpError::Malformed)?;
+    if is_ip_literal(host) {
+        return Err(HttpError::IpLiteral);
+    }
+    Ok(host)
+}
+
+/// true, когда значение — IPv6-литерал без скобок, возможно с точкой в конце.
+fn is_ipv6_literal(host: &[u8]) -> bool {
+    let Ok(host) = core::str::from_utf8(host) else {
+        return false;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+/// true, когда host — IPv4/IPv6-литерал, возможно с точкой в конце.
+///
+/// Хвостовая точка допустима и в FQDN, и в записи адреса, но IP-литерал от неё
+/// доменом не становится: DomainName иначе принял бы "1.2.3.4." за имя.
+fn is_ip_literal(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.parse::<std::net::IpAddr>().is_ok()
 }
 
 /// Убирает пробелы и табуляции по краям значения заголовка.
