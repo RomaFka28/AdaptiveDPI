@@ -93,3 +93,27 @@ fn wildcard_domain_patterns_are_canonicalized() {
         CliCommand::DomainsAdd("*.example.com".to_owned())
     );
 }
+
+#[test]
+fn doctor_uses_ipc_by_default_and_local_only_when_requested() {
+    let remote = parse(["adpi", "doctor"]).unwrap();
+    assert!(!remote.local);
+    assert_eq!(
+        remote.to_request().unwrap().command,
+        adpi_ipc::Command::Doctor
+    );
+
+    let local = parse(["adpi", "doctor", "--local"]).unwrap();
+    assert!(local.local);
+    assert_eq!(
+        local.to_request().unwrap().command,
+        adpi_ipc::Command::Doctor
+    );
+
+    let both = parse(["adpi", "doctor", "--json", "--local"]).unwrap();
+    assert!(both.local && both.json);
+
+    assert!(parse(["adpi", "status", "--local"]).is_err());
+    assert!(parse(["adpi", "doctor", "--local", "--local"]).is_err());
+    assert!(render_help().contains("doctor --local"));
+}

@@ -12,10 +12,13 @@ use adpi_ipc::{
     RecvFrame, Request, Response, MAX_LOG_TAIL_LINES, PROTOCOL_VERSION,
 };
 use adpi_model::DomainName;
+use adpi_win::doctor::SystemProbes;
 
 const REQUEST_ID: u64 = 1;
 const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+pub mod doctor;
 
 /// Код выхода CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +121,8 @@ pub struct Cli {
     pub command: CliCommand,
     /// Нужен JSON output.
     pub json: bool,
+    /// Doctor выполняется локально, без IPC.
+    pub local: bool,
 }
 
 /// Разбирает аргументы без внешних CLI-зависимостей.
@@ -132,15 +137,23 @@ where
         .skip(1)
         .collect();
     let mut json = false;
+    let mut local = false;
     let mut filtered = Vec::with_capacity(args.len());
     for arg in args {
-        if arg == "--json" {
-            if json {
-                return Err(CliError::Usage("duplicate --json flag".to_owned()));
+        match arg.as_str() {
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage("duplicate --json flag".to_owned()));
+                }
+                json = true;
             }
-            json = true;
-        } else {
-            filtered.push(arg);
+            "--local" => {
+                if local {
+                    return Err(CliError::Usage("duplicate --local flag".to_owned()));
+                }
+                local = true;
+            }
+            _ => filtered.push(arg),
         }
     }
     let args = filtered;
@@ -194,7 +207,16 @@ where
             )))
         }
     };
-    Ok(Cli { command, json })
+    if local && !matches!(command, CliCommand::Doctor) {
+        return Err(CliError::Usage(
+            "--local is only valid for the doctor command".to_owned(),
+        ));
+    }
+    Ok(Cli {
+        command,
+        json,
+        local,
+    })
 }
 
 fn validate_exact_domain(value: &str) -> Result<String, CliError> {
@@ -254,6 +276,7 @@ pub fn render_help() -> String {
   --json
   status
   doctor
+  doctor --local  (local probes cannot verify fail-open; healthy requires the service)
   config validate <dir>
   config apply <dir>
   domains list
@@ -313,6 +336,21 @@ pub fn run_with_transport(cli: &Cli, transport: &mut dyn IpcTransport) -> ExitCo
 
 /// Выполняет команду и возвращает код с текстовым/JSON output.
 pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode, String) {
+    if cli.local {
+        // Локальный режим не должен молча уходить в IPC: либо doctor без
+        // транспорта, либо явный usage error.
+        return match &cli.command {
+            CliCommand::Doctor => match doctor::run(&SystemProbes::discover(), cli.json) {
+                Ok(result) => result,
+                Err(error) => (ExitCode::Runtime, format!("doctor report failed: {error}")),
+            },
+            _ => (
+                ExitCode::Usage,
+                "--local is only valid for the doctor command".to_owned(),
+            ),
+        };
+    }
+
     match &cli.command {
         CliCommand::Help => return (ExitCode::Ok, render_help()),
         CliCommand::Install => {
@@ -332,8 +370,11 @@ pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode
         CliCommand::Update { .. } => {
             return (
                 ExitCode::Runtime,
-                "update needs a pinned release transport and verifier; this build does not ship either"
-                    .to_owned(),
+                error_output(
+                    cli.json,
+                    "update needs a pinned release transport and verifier; this build does not ship either"
+                        .to_owned(),
+                ),
             )
         }
         CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) => {

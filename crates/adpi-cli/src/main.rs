@@ -19,13 +19,27 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
 
+    let local_doctor = cli.local && matches!(&cli.command, adpi_cli::CliCommand::Doctor);
     let (mut transport, _server) = MemoryTransport::pair();
     transport.close();
     let (code, output) = run_with_output(&cli, &mut transport);
-    if code == CliExitCode::Ok {
+
+    if local_doctor {
+        // Отчёт doctor — это результат, а не ошибка: он уходит в stdout при
+        // любом вердикте. Transport/usage-ошибки остаются в stderr ниже.
+        print!("{output}");
+        if !output.ends_with('\n') {
+            println!();
+        }
+    } else if code == CliExitCode::Ok {
         println!("{output}");
     } else {
         eprintln!("{output}");
+    }
+
+    if !cli.local && matches!(&cli.command, adpi_cli::CliCommand::Doctor) && code != CliExitCode::Ok
+    {
+        eprintln!("hint: run 'adpi doctor --local' for read-only diagnostics without the service");
     }
     ExitCode::from(code.code() as u8)
 }

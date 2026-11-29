@@ -5,7 +5,8 @@ use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use adpi_cli::{
-    parse, run_with_output, run_with_transport, ExitCode, ServiceInstallPlan, ServiceUninstallPlan,
+    parse, run_with_output, run_with_transport, Cli, CliCommand, ExitCode, ServiceInstallPlan,
+    ServiceUninstallPlan,
 };
 use adpi_ipc::{
     decode_frame, encode_frame,
@@ -254,4 +255,91 @@ fn config_apply_sends_a_canonical_path() {
         other => panic!("unexpected command: {other:?}"),
     }
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn doctor_without_service_returns_runtime_error_and_keeps_the_ipc_command() {
+    let (mut transport, _server) = MemoryTransport::pair();
+    transport.close();
+    let cli = parse(["adpi", "doctor"]).unwrap();
+
+    assert!(!cli.local);
+    assert_eq!(run_with_transport(&cli, &mut transport), ExitCode::Runtime);
+}
+
+#[test]
+fn local_doctor_does_not_use_the_ipc_transport() {
+    let cli = parse(["adpi", "doctor", "--local"]).unwrap();
+    let (mut transport, _server) = MemoryTransport::pair();
+    transport.close();
+
+    let (_, output) = run_with_output(&cli, &mut transport);
+
+    assert!(output.contains("AdaptiveDPI doctor"), "{output}");
+    assert!(!output.contains("IPC transport is closed"), "{output}");
+}
+
+#[test]
+fn library_rejects_local_for_non_doctor_commands() {
+    let cli = Cli {
+        command: CliCommand::Status,
+        json: false,
+        local: true,
+    };
+    let (mut transport, _server) = MemoryTransport::pair();
+
+    let (code, output) = run_with_output(&cli, &mut transport);
+
+    assert_eq!(code, ExitCode::Usage);
+    assert!(output.contains("doctor"), "{output}");
+}
+
+#[test]
+fn local_doctor_json_is_stdout_only_and_has_a_single_trailing_newline() {
+    let exe = env!("CARGO_BIN_EXE_adpi-cli");
+    let output = std::process::Command::new(exe)
+        .args(["doctor", "--local", "--json"])
+        .output()
+        .expect("run adpi-cli");
+
+    assert!(
+        output.status.code().is_some(),
+        "binary must exit with a code"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    assert!(stdout.starts_with('{'), "{stdout}");
+    assert!(stdout.ends_with('\n'), "{stdout:?}");
+    assert!(
+        !stdout.ends_with("\n\n"),
+        "duplicate blank line: {stdout:?}"
+    );
+
+    let report: serde_json::Value =
+        serde_json::from_str(stdout.trim_end()).expect("stdout is a JSON report");
+    assert!(report.get("verdict").is_some(), "{report}");
+    assert!(report.get("fail_open").is_some(), "{report}");
+}
+
+#[test]
+fn local_doctor_text_has_no_duplicate_blank_line() {
+    let exe = env!("CARGO_BIN_EXE_adpi-cli");
+    let output = std::process::Command::new(exe)
+        .args(["doctor", "--local"])
+        .output()
+        .expect("run adpi-cli");
+
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    assert!(stdout.contains("AdaptiveDPI doctor"), "{stdout}");
+    assert!(stdout.ends_with('\n'), "{stdout:?}");
+    assert!(
+        !stdout.ends_with("\n\n"),
+        "duplicate blank line: {stdout:?}"
+    );
 }
