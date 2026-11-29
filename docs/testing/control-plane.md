@@ -36,10 +36,12 @@ build**; реальная SCM-служба, WinDivert и live-прогон — *
 | doctor (локально) | `.\adpi-cli.exe doctor --local` | read-only пробы без сервиса; exit 0 только при `healthy`. Не подтверждает fail-open и загруженный драйвер |
 | doctor (сервис) | `.\adpi-cli.exe doctor` | получает `DoctorReport` по IPC; exit 0 только при `healthy`, при любом другом вердикте 1 |
 | config validate | `.\adpi-cli.exe config validate .` | локальная схема и семантика трёх TOML; exit 0, предупреждения миграции в stderr |
-| config apply | `.\adpi-cli.exe config apply .` | exit 1, `config_apply_unavailable`: перезагрузка конфигурации не подключена к pipeline. Требует IPC и администратора |
+| config apply | `.\adpi-cli.exe config apply .` | exit 1; при работающем сервисе `config_apply_unavailable`: перезагрузка конфигурации не подключена к pipeline. Без сервиса — `IPC transport is closed`. Требует IPC и администратора |
 | stop (IPC) | `.\adpi-cli.exe shutdown` | мутирующая команда администратора; без работающего сервиса недоступна. Отдельной команды `stop` в CLI нет |
 | stop (SCM) | `sc.exe stop AdaptiveDPI` | только если служба установлена; после остановки дождаться `STOPPED` |
 | uninstall | `.\adpi-cli.exe uninstall` | exit 1, `uninstall_unavailable`, план: только AdaptiveDPI; WinDivert/zapret/routes/DNS не трогаются |
+
+На машине без установленной службы `doctor --local` ожидаемо возвращает exit 1 и вердикт `failed` (нет драйвера и службы, есть конфликты), а `config apply` завершается ошибкой IPC до проверки конфигурации. Это не результат работы пакета, а состояние системы.
 
 Дополнительно: `.\adpi-cli.exe update --check` и `update` возвращают
 `update_unavailable`: release transport и verifier не подключены. `probe`

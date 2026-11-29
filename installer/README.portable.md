@@ -68,7 +68,7 @@ Get-Content -LiteralPath .\AdaptiveDPI\checksums.txt | ForEach-Object {
 | doctor | `.\adpi-cli.exe doctor --local` | локальные read-only пробы, без сервиса; exit 0 только при `healthy` |
 | doctor через IPC | `.\adpi-cli.exe doctor` | читает `DoctorReport` у сервиса; нужен работающий сервис |
 | config validate | `.\adpi-cli.exe config validate .` | локальная проверка трёх TOML, exit 0; предупреждения идут в stderr |
-| config apply | `.\adpi-cli.exe config apply .` | exit 1, `config_apply_unavailable`; требуется администратор, конфигурация не применяется |
+| config apply | `.\adpi-cli.exe config apply .` | exit 1; при работающем сервисе `config_apply_unavailable`, без сервиса — IPC-ошибка `IPC transport is closed`. Требуется администратор, конфигурация не применяется |
 | stop | `.\adpi-cli.exe shutdown` или `sc.exe stop AdaptiveDPI` | shutdown — мутирующая IPC-команда для администратора; `sc.exe stop` возможен только после установки службы. Отдельной CLI-команды `stop` нет |
 | uninstall | `.\adpi-cli.exe uninstall` | только безопасный план, exit 1, `uninstall_unavailable` |
 
