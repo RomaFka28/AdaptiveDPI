@@ -1,6 +1,6 @@
 //! Named-pipe transport for the CLI.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use adpi_ipc::{IpcTransport, ProtocolError, RecvFrame};
 use adpi_win::ipc_server::{current_user_sid, IpcServerError, WindowsPipeClient};
@@ -20,7 +20,6 @@ enum Target {
 pub struct PipeTransport {
     target: Target,
     client: Option<WindowsPipeClient>,
-    write_timeout: Duration,
     closed: bool,
 }
 
@@ -31,7 +30,6 @@ impl PipeTransport {
         Self {
             target: Target::CurrentUser,
             client: None,
-            write_timeout: Duration::from_secs(5),
             closed: false,
         }
     }
@@ -42,7 +40,6 @@ impl PipeTransport {
         Self {
             target: Target::Owner(owner_sid.to_owned()),
             client: None,
-            write_timeout: Duration::from_secs(5),
             closed: false,
         }
     }
@@ -52,7 +49,6 @@ impl PipeTransport {
         Ok(Self {
             target: Target::Name(name.to_owned()),
             client: Some(WindowsPipeClient::connect_name(name)?),
-            write_timeout: Duration::from_secs(5),
             closed: false,
         })
     }
@@ -94,15 +90,13 @@ impl IpcTransport for PipeTransport {
     }
 
     fn recv_frame_until(&mut self, deadline: Instant) -> Result<RecvFrame, ProtocolError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(RecvFrame::WouldBlock);
-        }
-        let write_timeout = self.write_timeout;
+        // Ленивое подключение идёт первым: клиент сам ограничивает чтение
+        // переданным дедлайном и не подменяет таймаут на укороченный.
         let client = self.client().map_err(protocol_error)?;
-        client.set_timeouts(remaining, write_timeout);
-        match client.recv_frame() {
+        match client.recv_frame_until(deadline) {
             Ok(frame) => Ok(frame),
+            // Истёкший бюджет — явный WouldBlock, а не закрытие: команда
+            // могла выполниться, и вызывающий обязан видеть разницу.
             Err(IpcServerError::Timeout { .. }) => Ok(RecvFrame::WouldBlock),
             Err(error) => Err(protocol_error(error)),
         }
@@ -144,19 +138,23 @@ mod tests {
             let _ = server.run(|_, _| Vec::new());
         });
         let mut transport = PipeTransport::connect_name(&name).expect("client connects");
-        transport
-            .client
-            .as_mut()
-            .expect("connected client")
-            .set_timeouts(Duration::from_millis(500), Duration::from_secs(5));
 
-        let started = std::time::Instant::now();
+        let budget = Duration::from_millis(150);
+        let started = Instant::now();
         let frame = transport
-            .recv_frame_until(started + Duration::from_millis(150))
+            .recv_frame_until(started + budget)
             .expect("deadline read");
+        let elapsed = started.elapsed();
 
         assert_eq!(frame, RecvFrame::WouldBlock);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            elapsed >= budget,
+            "the transport must use the caller budget, returned after {elapsed:?}"
+        );
+        assert!(
+            elapsed < budget + Duration::from_millis(250),
+            "the deadline must bound the blocking read: {elapsed:?}"
+        );
         stop.request();
         let _ = thread.join();
     }

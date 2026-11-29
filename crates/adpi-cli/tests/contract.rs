@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use adpi_cli::{
-    parse, run_with_output, run_with_streams, run_with_streams_timeout, run_with_transport, Cli,
-    CliCommand, ExitCode, ServiceInstallPlan, ServiceUninstallPlan, IPC_RESPONSE_TIMEOUT,
+    parse, platform_unavailable, run_with_output, run_with_streams, run_with_streams_timeout,
+    run_with_transport, Cli, CliCommand, ExitCode, ServiceInstallPlan, ServiceUninstallPlan,
+    IPC_RESPONSE_TIMEOUT,
 };
 use adpi_ipc::{
     decode_frame, encode_frame,
@@ -181,6 +182,26 @@ fn json_errors_remain_machine_readable() {
     let value: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(value["status"], "error");
     assert!(value["message"].as_str().unwrap().contains("IPC"));
+}
+
+#[test]
+fn a_platform_without_named_pipes_keeps_json_errors_machine_readable() {
+    // This is the exact RunResult that main.rs returns off Windows; the arm
+    // itself is compiled out here, so the helper carries the contract.
+    let text = platform_unavailable(false);
+    assert_eq!(text.code, ExitCode::Runtime);
+    assert!(text.stdout.is_empty(), "{}", text.stdout);
+    assert_eq!(text.stderr, adpi_cli::NAMED_PIPE_UNAVAILABLE);
+    assert!(!text.stderr.starts_with('{'), "{}", text.stderr);
+
+    let json = platform_unavailable(true);
+    assert_eq!(json.code, ExitCode::Runtime);
+    assert!(json.stdout.is_empty(), "{}", json.stdout);
+    let value: serde_json::Value =
+        serde_json::from_str(json.stderr.trim_end()).expect("stderr is one JSON error");
+    assert_eq!(value["status"], "error");
+    assert_eq!(value["code"], "ipc_unavailable");
+    assert!(value["message"].as_str().unwrap().contains("Windows"));
 }
 
 #[test]
@@ -843,6 +864,17 @@ fn process_exit_codes_follow_the_documented_contract() {
     let text_doctor = run(&["doctor", "--local"]);
     assert_eq!(text_doctor.status.code(), Some(expected));
     assert!(String::from_utf8_lossy(&text_doctor.stdout).contains("verdict:"));
+
+    // A remote command without a reachable service must fail in JSON on the
+    // same build-off platform pair, never as plain text on stderr.
+    let json_status = run(&["status", "--json"]);
+    assert!(json_status.stdout.is_empty());
+    if json_status.status.code() != Some(0) {
+        let status_error: serde_json::Value = serde_json::from_slice(&json_status.stderr)
+            .expect("status --json errors are JSON, not plain text");
+        assert_eq!(status_error["status"], "error");
+        assert!(status_error["code"].is_string(), "{status_error}");
+    }
 }
 
 #[test]

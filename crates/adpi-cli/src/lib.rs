@@ -9,9 +9,9 @@ mod pipe_transport;
 pub use commands::doctor;
 pub use commands::update::{run_update, UpdateOptions, UpdateOutcome};
 pub use commands::{
-    parse, render_help, run_with_output, run_with_streams, run_with_streams_timeout,
-    run_with_transport, Cli, CliCommand, CliError, ExitCode, RunResult, ServiceInstallPlan,
-    ServiceUninstallPlan, IPC_RESPONSE_TIMEOUT,
+    parse, platform_unavailable, render_help, run_with_output, run_with_streams,
+    run_with_streams_timeout, run_with_transport, Cli, CliCommand, CliError, ExitCode, RunResult,
+    ServiceInstallPlan, ServiceUninstallPlan, IPC_RESPONSE_TIMEOUT, NAMED_PIPE_UNAVAILABLE,
 };
 #[cfg(windows)]
 pub use pipe_transport::PipeTransport;

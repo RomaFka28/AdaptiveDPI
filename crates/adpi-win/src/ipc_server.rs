@@ -665,10 +665,25 @@ impl WindowsPipeClient {
     }
 
     /// Принимает один кадр или закрытие.
+    ///
+    /// Бюджет чтения — `read_timeout` на весь кадр: заголовок и payload делят
+    /// один абсолютный дедлайн, поэтому дробный ответ не продлевает ожидание.
     pub fn recv_frame(&mut self) -> Result<RecvFrame, IpcServerError> {
+        self.recv_frame_until(Instant::now() + self.read_timeout)
+    }
+
+    /// Принимает один кадр, не выходя за абсолютный `deadline`.
+    ///
+    /// Заголовок и payload делят один дедлайн, а каждая итерация частичного
+    /// чтения ждёт только его остаток. Иначе медленный заголовок и дробный
+    /// payload получали бы полный таймаут на каждом шаге и суммарно выходили
+    /// за бюджет вызывающего. Истёкший бюджет возвращается как
+    /// [`IpcServerError::Timeout`] и никогда не выглядит закрытием канала.
+    pub fn recv_frame_until(&mut self, deadline: Instant) -> Result<RecvFrame, IpcServerError> {
         let handle = self.raw()?;
+        let poll = self.poll_interval;
         let mut header = [0u8; 4];
-        if !read_exact(handle, &mut header, self.read_timeout, self.poll_interval)? {
+        if !read_exact_until(handle, &mut header, deadline, poll)? {
             return Ok(RecvFrame::Closed);
         }
         let length = u32::from_be_bytes(header) as usize;
@@ -679,7 +694,7 @@ impl WindowsPipeClient {
             }));
         }
         let mut payload = vec![0u8; length];
-        if !read_exact(handle, &mut payload, self.read_timeout, self.poll_interval)? {
+        if !read_exact_until(handle, &mut payload, deadline, poll)? {
             return Err(IpcServerError::Protocol(ProtocolError::Truncated));
         }
         let mut frame = Vec::with_capacity(4 + length);
@@ -1149,14 +1164,25 @@ fn read_some(
     }
 }
 
-fn read_exact(
+/// Читает ровно `buffer.len()` байт, не выходя за абсолютный `deadline`.
+///
+/// `Ok(false)` — канал закрыт, `Err(Timeout)` — бюджет исчерпан. Каждая
+/// итерация пересчитывает остаток от одного и того же дедлайна, поэтому
+/// медленный заголовок и дробный payload его не продлевают.
+fn read_exact_until(
     handle: HANDLE,
     buffer: &mut [u8],
-    timeout: Duration,
+    deadline: Instant,
     poll: Duration,
 ) -> Result<bool, IpcServerError> {
     let mut offset = 0usize;
     while offset < buffer.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(IpcServerError::Timeout {
+                operation: "ReadFile",
+            });
+        }
         let mut overlapped = OVERLAPPED::default();
         let mut read = 0u32;
         // SAFETY: диапазон buffer[offset..] валиден и имеет точный размер.
@@ -1185,7 +1211,7 @@ fn read_exact(
             match wait_overlapped(
                 handle,
                 &mut overlapped,
-                Some(Instant::now() + timeout),
+                Some(deadline),
                 None,
                 poll,
                 "ReadFile",
@@ -1254,4 +1280,120 @@ fn write_all(
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_pipe_name() -> String {
+        format!(
+            r"\\.\pipe\AdaptiveDPI.{}.unit.{}.{}",
+            current_user_sid().expect("current user SID"),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// Отдаёт куски одного кадра с паузами.
+    ///
+    /// Production-сервер пишет кадр одним `write_all`, поэтому медленный
+    /// заголовок и дробный payload иначе не воспроизвести: каждая пауза
+    /// заставляет клиента начать новую итерацию частичного чтения.
+    fn serve_chunks(name: &str, chunks: Vec<(Duration, Vec<u8>)>) -> JoinHandle<()> {
+        let acl = PipeAcl::new(current_user_sid().expect("current user SID")).expect("valid ACL");
+        let sddl = security_descriptor_sddl(&acl);
+        let instance = create_instance(name, &sddl, 1, true).expect("instance is created");
+        thread::Builder::new()
+            .name("adpi-ipc-deadline-peer".to_owned())
+            .spawn(move || {
+                let stop = AtomicBool::new(false);
+                connect_instance(instance.raw(), &stop, Duration::from_millis(5))
+                    .expect("test client connects");
+                for (delay, chunk) in chunks {
+                    thread::sleep(delay);
+                    write_all(
+                        instance.raw(),
+                        &chunk,
+                        Duration::from_secs(1),
+                        Duration::from_millis(5),
+                        None,
+                    )
+                    .expect("chunk is written");
+                }
+            })
+            .expect("peer thread starts")
+    }
+
+    /// 4-байтовый заголовок дробится на два куска, payload — на два куска.
+    fn dribbled_frame(payload: &[u8], gap: Duration) -> Vec<(Duration, Vec<u8>)> {
+        let header = (payload.len() as u32).to_be_bytes();
+        vec![
+            (Duration::ZERO, header[..2].to_vec()),
+            (gap, header[2..].to_vec()),
+            (gap, payload[..4].to_vec()),
+            (gap, payload[4..].to_vec()),
+        ]
+    }
+
+    fn expected_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn dribbled_frame_respects_one_absolute_deadline() {
+        let payload = b"status: running".to_vec();
+        let name = test_pipe_name();
+        let peer = serve_chunks(&name, dribbled_frame(&payload, Duration::from_millis(80)));
+
+        let mut client = WindowsPipeClient::connect_name(&name).expect("client connects");
+        let budget = Duration::from_millis(150);
+        let started = Instant::now();
+        let result = client.recv_frame_until(started + budget);
+        let elapsed = started.elapsed();
+
+        // Old per-read budgets returned the full frame at ~240 ms: the header
+        // and each payload chunk restarted the timer. An expired budget stays a
+        // timeout, never a truncated frame and never a closed pipe.
+        assert!(
+            matches!(
+                result,
+                Err(IpcServerError::Timeout {
+                    operation: "ReadFile"
+                })
+            ),
+            "expected an absolute-deadline timeout, got {result:?}"
+        );
+        assert!(
+            elapsed >= budget,
+            "the client must use the whole budget, returned after {elapsed:?}"
+        );
+        assert!(
+            elapsed < budget + Duration::from_millis(50),
+            "the deadline is absolute, not per read: {elapsed:?}"
+        );
+        let _ = peer.join();
+    }
+
+    #[test]
+    fn normal_recv_frame_still_assembles_a_dribbled_frame() {
+        let payload = b"status: running".to_vec();
+        let name = test_pipe_name();
+        let peer = serve_chunks(&name, dribbled_frame(&payload, Duration::from_millis(20)));
+
+        let mut client = WindowsPipeClient::connect_name(&name).expect("client connects");
+
+        assert_eq!(
+            client.recv_frame().expect("frame is read"),
+            RecvFrame::Frame(expected_frame(&payload)),
+            "the default read timeout must still cover a dribbled frame"
+        );
+        let _ = peer.join();
+    }
 }

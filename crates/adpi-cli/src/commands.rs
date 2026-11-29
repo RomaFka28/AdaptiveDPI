@@ -344,6 +344,22 @@ fn error_output(json: bool, code: &str, message: &str) -> String {
     }
 }
 
+/// Текст ошибки для платформы без named-pipe IPC.
+pub const NAMED_PIPE_UNAVAILABLE: &str =
+    "named-pipe IPC is available only on Windows; no command reached the service";
+
+/// Ошибка команды, которой нужен named pipe на платформе без него.
+///
+/// `--json` сохраняет машинно-читаемый контракт и здесь: plain text вместо
+/// JSON сломал бы клиентов, которые разбирают stderr по коду ошибки.
+#[must_use]
+pub fn platform_unavailable(json: bool) -> RunResult {
+    RunResult::failed(
+        ExitCode::Runtime,
+        error_output(json, "ipc_unavailable", NAMED_PIPE_UNAVAILABLE),
+    )
+}
+
 /// Возвращает справку с реализованными и явно помеченными отложенными командами.
 ///
 /// Справка также фиксирует контракт потоков: результаты в stdout, ошибки и

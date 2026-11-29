@@ -88,10 +88,9 @@ fn run_cli(cli: &Cli) -> RunResult {
         }
         #[cfg(not(windows))]
         {
-            return RunResult::failed(
-                CliExitCode::Runtime,
-                "named-pipe IPC is available only on Windows",
-            );
+            // JSON stays machine-readable on every platform: scripts parse the
+            // error code, not the plain text of one host.
+            return adpi_cli::platform_unavailable(cli.json);
         }
     }
 
