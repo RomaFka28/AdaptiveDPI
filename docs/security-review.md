@@ -1,70 +1,99 @@
 # Security review — AdaptiveDPI
 
 Дата: 2026-11-29
-Статус: **pre-release review, не release approval**.
-Scope: pure core, mock adapter, IPC, CLI и release scaffolding.
-Метод: статический review диффа, тесты и CI evidence; реальный драйвер/browser не проверялись.
+Статус: **PARTIAL / BLOCKED — это не release approval**.
+Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-open pipeline, replay/mock soak, IPC protocol v2, Windows SCM/named-pipe/ACL code, CLI, doctor/privacy/audit, updater и release-gate scripts.
+Метод: независимые task reviews, scoped re-reviews, статический анализ диффов, Rust/PowerShell tests и GNU build evidence. Реальные WinDivert, установленная служба, cross-user ACL и браузерный baseline не проверялись.
 
-## Проверенные области
+> Черновик до финальной интеграции. После merge в integration/final-audit здесь будут указаны итоговый SHA, объединённый test/build evidence и результат whole-branch review.
 
-| Область | Статус | evidence |
+## Реализовано и проверено
+
+| Область | Статус | Evidence |
 |---|---|---|
-| Pure core / packet parser | implemented + tests | arbitrary bytes, checksum, fail-open, property tests |
-| Strategy transforms | implemented + tests | bounds, sequence, checksum, control-segment guard, fake TTL cap |
-| WinDivert ABI | compile-only | ADR 0001, layout/signature tests; runtime не проверен |
-| WinDivert adapter | mock-only | mock FFI order, queue, pending reinject, shutdown tests |
-| IPC protocol | implemented + tests | version, request_id, frame limit, unknown command, ACL policy |
-| Service lifecycle | implemented + tests | demand-start state machine, duplicate start, shutdown rollback |
-| CLI | implemented + tests | exit codes, config validate/apply path, JSON output |
-| Updates | не реализовано | Task 15 в работе; rollback-инструкция есть, update implementation/проверки отсутствуют |
-| Live/browser baseline | blocked | browser MCP недоступен |
-| Real driver window | blocked | требуется точное окно и approval владельца |
+| Packet parser / checksum / flow table | implemented + tests | arbitrary-byte, property, wrap-around, malformed/truncated cases |
+| Classifier / resolver precedence | implemented + tests | SNI/Host priority, first-data-segment resolver gate, IP-literal direct, freshness-aware fallback |
+| Strategy transforms | implemented + tests | bounds, sequence, checksum, options, control-segment guard, fake TTL cap |
+| Adaptive selector | implemented + tests | scoring, hysteresis, breaker, single-flight probe, pin ownership/TTL, stale-score eviction |
+| Fail-open pipeline | implemented + tests | unknown/malformed direct, one-send fallback, panic accounting, sticky/reused-flow reset |
+| WinDivert ABI/adapter | compile-only + mock | ABI layout/signature tests, mock FFI order, queue, pending reinject, shutdown/timeout accounting |
+| IPC protocol | implemented + tests | version, request_id, frame/value limits, unknown/invalid command, canonical SID |
+| Named pipe server/client | implemented + tests | protected DACL, impersonation, owner verification, trusted service object owners, reaping, shutdown ack |
+| Service lifecycle | implemented + tests | StartPending before fallible startup, Running before IPC, stop/shutdown/pause/resume state machine |
+| CLI | implemented + tests | exit codes, stdout/stderr, JSON errors, doctor verdict/schema, 15 s response budget, real named-pipe round-trip |
+| Doctor / privacy / audit | implemented + tests | read-only probes, redacted audit, rolling log, byte-bounded log-tail, Event Log ID/UTC contracts |
+| Updater | implemented, fail-closed | manifest/checksum/attestation shape, staging isolation, install lock, SCM stop barrier contract, self-image handling, rollback evidence |
+| Release scripts | implemented, unsigned | flat assets, compiler-artifact packaging, provenance preflight, manifest validator, rollback script, publication disabled |
 
-## Unsafe / FFI
+## Fail-open и границы мутации
 
-- Unsafe допускается только в adpi-win и покрыт инвариантами ADR.
-- WinDivert функции вызываются через mock-able table; production link отложен.
-- Требуется отдельная проверка handle lifetime, thread-safety и GNU import library.
+- Неизвестный домен, malformed packet, IP-литерал и исключённый трафик идут direct.
+- MVP изменяет только IPv4 TCP 80/443; UDP, QUIC, IPv6 и игровой трафик не изменяются.
+- Ошибка парсинга, стратегии, controller или sink не должна ронять соединение; паника учитывается в fail-open metrics/audit.
+- `pipeline.direct` считает только успешно доставленные direct-пакеты; `pipeline.fail_open` считает попытки, `pipeline.fail_open.failed` — неудачный fallback.
+- Пересобранный handshake классифицируется, но не преобразуется: `transform_unavailable_reassembled`. Это явное ограничение MVP.
+- Мутации состояния службы доступны только администратору; повышение прав выполняет пользователь.
 
-## ACL / named pipe
+## IPC / ACL / service identity
 
-- Pure PipeAcl фиксирует Administrators SID и отклоняет широкие owner SID.
-- Реальный Windows security descriptor, impersonation и pipe server ещё не реализованы.
-- Release gate: проверить DACL на обычном пользователе и Administrators, без Everyone.
+- Имя канала строится только из канонического SID интерактивного владельца.
+- `owner.sid` читается по одному handle с проверкой типа, размера, owner и write-ACE; присутствующий недоверенный файл останавливает старт.
+- Сервисные и широкие групповые SID запрещены как настроенный `owner.sid`.
+- DACL защищён от наследования и содержит ровно владельца и Administrators.
+- Объектный owner pipe может быть ожидаемым пользователем, SYSTEM, LocalService, NetworkService или Administrators; точный DACL обязателен. Это нужно для LocalSystem-службы и не требует SeRestorePrivilege.
+- Реальная LocalSystem/cross-user проверка остаётся runtime gate.
 
-## Fail-open
+## Update / supply chain
 
-- Unknown/malformed/excluded traffic отправляется direct.
-- Timeout делает flow sticky-direct; новый SYN с другим ISN или pin старше flow TTL на том же пятикортеже снимает sticky и pin.
-- fail-open отделён от осознанного direct: `pipeline.fail_open` (+ причины transform/sink/reassembled/policy_panic/transform_panic) против `pipeline.direct`.
-- `pipeline.direct` считает только доставленные пакеты; неудачный fallback виден в `pipeline.fail_open.failed`.
-- Пересобранный handshake классифицируется, но не преобразуется: причина `transform_unavailable_reassembled`.
-- Queue overflow и pending reinject покрыты mock-тестами.
-- Release gate: подтвердить на реальном драйвере stop/kill/overflow/invalid config.
-
-## Supply chain / updates
-
-- Только собственные release assets; WinDivert auto-update запрещён.
-- Checksum/attestation и rollback должны быть проверены Task 15.
-- Политика подписи собственных artifacts и хранение ключей остаётся открытой.
-- Установщик обязан скачивать официальный подписанный WinDivert и проверять подпись/хэш.
+- Auto-updater не обновляет WinDivert и не трогает zapret, routes или DNS.
+- Manifest использует fail-closed shape validation; asset names ограничены двумя собственными exe и тремя flat-конфигами.
+- Проверенные дайджесты хранятся в памяти плана; staged-файлы считаются недоверенными и перепроверяются при установке.
+- Один updater на install root защищён create-new lock; staging использует уникальные attempt-каталоги.
+- Установка не исполняет содержимое релиза; backup и install.json сохраняют evidence для rollback.
+- Успешный commit удаляет автоматический rollback backup; ручной откат требует LKG-копию оператора.
+- Production AttestationTrust остаётся FailClosedTrust; HTTPS transport и pinned verifier не подключены.
 
 ## Logs / privacy
 
-- Требование: локальные логи без исходящей телеметрии; реализация Task 13 в работе.
-- Не сохранять cookies, токены, payload и пользовательские домены без явного флага.
-- Event Log writer должен использовать source AdaptiveDPI и UTC timestamps.
+- Исходящая телеметрия отключена контрактом.
+- Аудит redacted; lifecycle-лог не содержит доменов, payload, cookies или токенов.
+- Event Log использует source AdaptiveDPI, UTC и отдельные диапазоны ID.
+- `log-tail` ограничен 8 KiB, санитизирует control-символы и не раскрывает пути при ошибках.
+- Синхронный аудит ещё не скомпонован в production pipeline; его стоимость и Send-требования должны быть измерены до подключения.
 
-## Конфликты
+## Release gates
 
-- Doctor должен обнаруживать zapret service, standalone winws и conflicting WinDivert service.
-- Ни один диагностический путь не останавливает и не удаляет чужие компоненты.
+| Gate | Статус | Что отсутствует |
+|---|---|---|
+| Production WinDivert loader + pipeline composition | BLOCKED | загрузчик, trust anchor, service wiring, реальный драйверный прогон |
+| Config apply / probe | BLOCKED | production FileConfigStore/Pipeline composition; CLI возвращает unavailable |
+| Real SCM service | BLOCKED | installer, install/start/stop/uninstall, Event Log source registration |
+| Cross-user ACL | BLOCKED | второй пользователь и установленная LocalSystem-служба |
+| Browser baseline / A/B | BLOCKED | Discord/YouTube/X/GitHub evidence |
+| Driver soak/performance | BLOCKED | p50/p95, throughput, CPU, memory, queue drops, stop/kill/overflow |
+| Release signature | BLOCKED | pinned key и криптографический verifier |
+| HTTPS release transport | BLOCKED | production client с pinned policy |
+| Installer / WinDivert trust | BLOCKED | installer, publisher thumbprint, SHA-256, LGPL notice/source offer |
+| Publication | DISABLED | release.ps1 -Publish всегда отклоняется |
 
-## Открытые release blockers
+## Остаточные риски
 
-1. Real WinDivert runtime/GNU link/window.
-2. Browser A/B baseline.
-3. Named pipe DACL/impersonation.
-4. Release signing/attestation policy.
-5. Update rollback в согласованном окне.
-6. Installer WinDivert signature/hash verification.
+- Локальный provenance ref `origin/main` можно подделать или оставить устаревшим; финальная гарантия — protected main и CI по тегу.
+- Lock ротации best-effort: stale-reclaim защищён nonce, но узкое TOCTOU-окно остаётся.
+- `AuditEvent.timestamp_ms = 0` означает «время неизвестно»; такие записи сортируются как epoch.
+- Новое `DoctorReport::Paused` несовместимо со старым CLI: старый потребитель fail-closed через schema mismatch.
+- Контракт checksum WinDivert: при выставленном флаге сумма уже должна быть верной и драйвер её не пересчитывает; при снятом флаге драйвер пересчитывает сумму внутренним helper при отправке. Сам адаптер WinDivertHelperCalcChecksums не вызывает. Реальное поведение reinject/close/timeout взято из документации и mock-тестов, но не измерено на драйвере.
+- MSVC, hosted CI, MSRV 1.83 и Linux target не проверены.
+
+## Финальная проверка после интеграции
+
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo test --workspace --all-targets --locked
+    cargo build --workspace --all-targets --locked --target x86_64-pc-windows-gnu
+    cargo metadata --locked --offline --format-version 1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate-release-manifest.ps1 -SelfTest
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-provenance.test.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-blocked.test.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/rollback-restore.test.ps1
+    git diff --check

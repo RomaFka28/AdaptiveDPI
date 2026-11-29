@@ -25,6 +25,9 @@ Commit/tag: <!-- SHA / vX.Y.Z -->
 
 ## Проверки
 - CI:
+- Manifest: release.json (unsigned placeholder, publication disabled)
+- Signature gate: -RequireSigned fail-closed, криптографическая проверка подписи
+  не реализована
 - Mock/replay:
 - Live baseline:
 - WinDivert window:
