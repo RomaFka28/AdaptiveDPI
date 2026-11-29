@@ -121,6 +121,19 @@ pub trait DataPathStatus: Send + Sync {
     /// Закрывает handle без ожидания packet thread.
     fn close(&self) -> CloseOutcome;
 
+    /// Возвращает true, пока выполняется нормальное закрытие handle.
+    ///
+    /// `is_open` становится false в начале close, а outcome записывается
+    /// только после его завершения; этот флаг убирает ложный fatal в окне.
+    fn is_closing(&self) -> bool {
+        false
+    }
+
+    /// Возвращает true, когда adapter закрыл handle вне DataPathState.
+    fn is_self_closed(&self) -> bool {
+        false
+    }
+
     /// Возвращает правила, которые активный RuntimePolicy оставил direct.
     ///
     /// Непустой список означает, что snapshot применён не полностью: такие
@@ -158,6 +171,14 @@ impl DataPathStatus for DataPathControl {
 
     fn close(&self) -> CloseOutcome {
         DataPathControl::close(self)
+    }
+
+    fn is_closing(&self) -> bool {
+        DataPathControl::is_closing(self)
+    }
+
+    fn is_self_closed(&self) -> bool {
+        DataPathControl::is_self_closed(self)
     }
 
     fn skipped_rules(&self) -> Vec<String> {
@@ -613,24 +634,26 @@ struct PipelineReport {
 /// `!is_open()`: нормальный close, записанный между чтениями, не должен
 /// выглядеть fatal.
 fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
-    if status.is_failed() {
+    if status.is_failed() || status.is_self_closed() {
         return true;
     }
     let outcome = status.close_outcome();
     if outcome.is_some_and(CloseOutcome::is_failed) {
         return true;
     }
-    if outcome.is_some() || status.is_open() {
+    if outcome.is_some() || status.is_open() || status.is_closing() {
         return false;
     }
-    // Still no outcome after the handle is already closed: the watchdog won.
+    // Still no outcome after the handle is already closed and not closing:
+    // the watchdog won.
     status.close_outcome().is_none()
 }
 
 fn data_path_fatal_with(status: &dyn DataPathStatus, outcome: Option<CloseOutcome>) -> bool {
     status.is_failed()
+        || status.is_self_closed()
         || outcome.is_some_and(CloseOutcome::is_failed)
-        || (outcome.is_none() && !status.is_open())
+        || (outcome.is_none() && !status.is_open() && !status.is_closing())
 }
 
 /// Реализация `App` для сервисного процесса.
@@ -985,12 +1008,22 @@ impl ServiceApp {
         }
         let outcome = status.close_outcome();
         let fatal = data_path_fatal_with(status, outcome);
-        if status.is_failed() {
+        if status.is_failed() || status.is_self_closed() {
             return PipelineReport {
                 pipeline: "failed",
                 windivert: "loaded",
                 applied: false,
                 fatal,
+                snapshot_version,
+                skipped_rules,
+            };
+        }
+        if status.is_closing() && outcome.is_none() && !status.is_open() {
+            return PipelineReport {
+                pipeline: "closing",
+                windivert: "loaded",
+                applied: false,
+                fatal: false,
                 snapshot_version,
                 skipped_rules,
             };
@@ -1242,6 +1275,7 @@ fn metrics_scope(pipeline: &str) -> (&'static str, bool) {
     match pipeline {
         "attached" => ("pipeline", true),
         "failed" => ("pipeline_failed", false),
+        "closing" => ("pipeline_closing", false),
         "stopped" => ("pipeline_stopped", false),
         "unknown" => ("pipeline_unknown", false),
         _ => ("local_counters", false),

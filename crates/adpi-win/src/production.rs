@@ -46,6 +46,14 @@
 //! purpose, so the module is never released under a live call; the caller must
 //! terminate the process (docs/spec.md 6.3).
 //!
+//! The first close that reports [CloseOutcome::AlreadyClosed] without a prior
+//! outcome means the adapter closed the handle outside DataPathState (for
+//! example its watchdog did). That is a sticky self-close: [DataPathControl::is_self_closed]
+//! is true and [DataPathControl::is_failed] reports fatal, so the service must
+//! terminate instead of reporting a normal stop. A normal close exposes
+//! [DataPathControl::is_closing] while `is_open` is already false but the
+//! outcome is not recorded yet; status must not call that window fatal.
+//!
 //! # Pause and resume
 //!
 //! [DataPath::pause] sets the pipeline maintenance mode through an atomic flag
@@ -404,6 +412,10 @@ struct DataPathState {
     stopping: AtomicBool,
     /// Sticky fatal state: a failed close or a packet-loop panic.
     fatal: AtomicBool,
+    /// A normal close is in progress; `is_open` may already be false.
+    closing: AtomicBool,
+    /// The adapter closed the handle outside DataPathState (AlreadyClosed first).
+    self_closed: AtomicBool,
     /// Serializes running/paused/stopping transitions.
     transition: Mutex<()>,
     /// Serializes the actual close call without blocking outcome readers.
@@ -420,6 +432,8 @@ impl DataPathState {
             paused: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             fatal: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            self_closed: AtomicBool::new(false),
             transition: Mutex::new(()),
             close_gate: Mutex::new(()),
             outcome: Mutex::new(None),
@@ -432,6 +446,14 @@ impl DataPathState {
 
     fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    fn is_self_closed(&self) -> bool {
+        self.self_closed.load(Ordering::SeqCst)
     }
 
     /// Serializes pause, resume and mark_stopping.
@@ -498,20 +520,31 @@ impl DataPathState {
         }
         // A panicking adapter must not unwind stop or the packet-thread
         // cleanup. The handle state is unknown, so the outcome is Failed.
+        self.closing.store(true, Ordering::SeqCst);
         let closed =
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle.close())) {
                 Ok(outcome) => outcome,
                 Err(_) => CloseOutcome::Failed,
             };
+        self.closing.store(false, Ordering::SeqCst);
+        // First AlreadyClosed under close_gate means the adapter closed the
+        // handle outside DataPathState (watchdog), so no outcome was recorded
+        // by a normal close. That is a sticky self-close, not a normal stop.
+        let self_closed = closed == CloseOutcome::AlreadyClosed;
+        if self_closed {
+            self.self_closed.store(true, Ordering::SeqCst);
+        }
         // The adapter may have failed a close earlier (for example from the
         // sink watchdog) and only report AlreadyClosed now. The sticky flag
         // wins: AlreadyClosed must never hide a real failure.
-        let recorded = if closed.is_failed() || self.handle.close_failed_sticky() {
+        let failed = closed.is_failed() || self.handle.close_failed_sticky();
+        if failed {
             self.mark_fatal();
-            CloseOutcome::Failed
-        } else {
-            closed
-        };
+        }
+        if self_closed {
+            self.mark_fatal();
+        }
+        let recorded = if failed { CloseOutcome::Failed } else { closed };
         *self
             .outcome
             .lock()
@@ -533,9 +566,11 @@ impl DataPathState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Returns true for either fatal cause: a failed close or a loop panic.
+    /// Returns true for every fatal cause: failed close, loop panic or
+    /// an adapter self-close recorded as AlreadyClosed without a prior outcome.
     fn is_failed(&self) -> bool {
         self.fatal.load(Ordering::SeqCst)
+            || self.self_closed.load(Ordering::SeqCst)
             || self.close_outcome().is_some_and(CloseOutcome::is_failed)
     }
 }
@@ -586,6 +621,25 @@ impl DataPathControl {
     #[must_use]
     pub fn is_stopping(&self) -> bool {
         self.state.is_stopping()
+    }
+
+    /// Returns true while a normal close is in progress.
+    ///
+    /// `is_open` may already be false before the close outcome is recorded.
+    /// Service status uses this flag to avoid treating that window as fatal.
+    #[must_use]
+    pub fn is_closing(&self) -> bool {
+        self.state.is_closing()
+    }
+
+    /// Returns true when the adapter closed the handle outside DataPathState.
+    ///
+    /// The first close that reports AlreadyClosed without a prior outcome is
+    /// a sticky self-close: the service must stop/terminate, not report a
+    /// normal Stopped.
+    #[must_use]
+    pub fn is_self_closed(&self) -> bool {
+        self.state.is_self_closed()
     }
 
     /// Returns true when the data path is fatally degraded.

@@ -6,8 +6,14 @@
 //!
 //! Порядок запуска — контракт, а не деталь реализации:
 //!
-//! 1. `ServiceApp::service_start()` переводит `ServiceHost` в Running;
-//! 2. только после этого стартует IPC-поток.
+//! 1. открывается FileConfigStore и фиксируется версия его bundle;
+//! 2. запускается production data path из WinDivert.dll/WinDivert64.sys
+//!    рядом с сервисным бинарём; owner и версия снимка прикрепляются к
+//!    `ServiceApp`;
+//! 3. `ServiceApp::service_start()` переводит `ServiceHost` в Running;
+//! 4. только после этого стартует IPC-поток.
+//!
+//! Сбой на шагах 1–2 оставляет `ServiceHost` в Stopped и не запускает IPC.
 //!
 //! SCM видит Running сразу после возврата `Lifecycle::start`, а pause/resume
 //! допустимы только для Running-службы. Если IPC стартует раньше, клиент
@@ -1030,6 +1036,226 @@ mod tests {
         );
         assert_eq!(status.close_outcome(), Some(CloseOutcome::AlreadyClosed));
         assert!(app.data_path_failed());
+    }
+
+    /// The adapter closed itself and the state machine recorded AlreadyClosed.
+    #[derive(Debug)]
+    struct AlreadyClosedStatus;
+
+    impl DataPathStatus for AlreadyClosedStatus {
+        fn is_failed(&self) -> bool {
+            false
+        }
+
+        fn is_open(&self) -> bool {
+            false
+        }
+
+        fn is_paused(&self) -> bool {
+            false
+        }
+
+        fn close_outcome(&self) -> Option<CloseOutcome> {
+            Some(CloseOutcome::AlreadyClosed)
+        }
+
+        fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> CloseOutcome {
+            CloseOutcome::AlreadyClosed
+        }
+
+        fn is_self_closed(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug)]
+    struct AlreadyClosedOwner;
+
+    impl DataPathOwner for AlreadyClosedOwner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            Arc::new(AlreadyClosedStatus)
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    fn lifecycle_with_already_closed(
+    ) -> (WindowsLifecycle, Arc<ServiceApp>, Arc<dyn DataPathStatus>) {
+        let status: Arc<dyn DataPathStatus> = Arc::new(AlreadyClosedStatus);
+        let app = Arc::new(ServiceApp::new(None));
+        app.attach_owned_data_path(Box::new(AlreadyClosedOwner))
+            .expect("data path attaches");
+        let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+        lifecycle.app = Some(Arc::clone(&app));
+        (lifecycle, app, status)
+    }
+
+    #[test]
+    fn an_already_closed_first_outcome_is_a_fatal_self_close() {
+        let (lifecycle, app, status) = lifecycle_with_already_closed();
+        assert!(app.data_path_failed());
+        assert!(lifecycle.shutdown_requested());
+        let snapshot = App::status(app.as_ref()).expect("status succeeds");
+        assert_eq!(snapshot["pipeline"], serde_json::json!("failed"));
+        assert_eq!(snapshot["fatal"], serde_json::json!(true));
+        assert!(status.is_self_closed());
+        assert!(
+            app.service_stop().is_err(),
+            "AlreadyClosed without a prior normal close is fatal"
+        );
+    }
+
+    #[test]
+    fn an_already_closed_self_close_never_reports_stopped_zero() {
+        let (lifecycle, app, _status) = lifecycle_with_already_closed();
+        let mut driver = LifecycleDriver::new(
+            RecordingReporter::default(),
+            FatalLoopLifecycle { inner: lifecycle },
+        );
+        driver.begin().expect("local start succeeds");
+        let outcome = shutdown_iteration(&mut driver);
+        assert!(matches!(outcome, Err(ServiceRunError::Lifecycle(_))));
+        let statuses = &driver.reporter().statuses;
+        assert!(
+            !statuses
+                .iter()
+                .any(|status| status.state == RuntimeState::Stopped && status.exit_code == 0),
+            "a self-closed adapter must not publish Stopped(0): {statuses:?}"
+        );
+        assert!(app.data_path_failed());
+    }
+
+    /// A normal close is in progress: open is false, but no outcome yet.
+    #[derive(Debug)]
+    struct ClosingStatus {
+        open: AtomicBool,
+        closing: AtomicBool,
+        outcome: Mutex<Option<CloseOutcome>>,
+    }
+
+    impl DataPathStatus for ClosingStatus {
+        fn is_failed(&self) -> bool {
+            false
+        }
+
+        fn is_open(&self) -> bool {
+            self.open.load(Ordering::SeqCst)
+        }
+
+        fn is_paused(&self) -> bool {
+            false
+        }
+
+        fn close_outcome(&self) -> Option<CloseOutcome> {
+            *self.outcome.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> CloseOutcome {
+            let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+            if outcome.is_some() {
+                return CloseOutcome::AlreadyClosed;
+            }
+            self.open.store(false, Ordering::SeqCst);
+            self.closing.store(false, Ordering::SeqCst);
+            *outcome = Some(CloseOutcome::Closed);
+            CloseOutcome::Closed
+        }
+
+        fn is_closing(&self) -> bool {
+            self.closing.load(Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ClosingOwner {
+        status: Arc<ClosingStatus>,
+    }
+
+    impl DataPathOwner for ClosingOwner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            self.status.clone()
+        }
+
+        fn stop(&mut self) {
+            self.status.close();
+        }
+    }
+
+    fn lifecycle_with_closing_status() -> (WindowsLifecycle, Arc<ServiceApp>, Arc<ClosingStatus>) {
+        let status = Arc::new(ClosingStatus {
+            open: AtomicBool::new(true),
+            closing: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+        });
+        let app = Arc::new(ServiceApp::new(None));
+        app.attach_owned_data_path(Box::new(ClosingOwner {
+            status: Arc::clone(&status),
+        }))
+        .expect("data path attaches");
+        let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+        lifecycle.app = Some(Arc::clone(&app));
+        (lifecycle, app, status)
+    }
+
+    #[test]
+    fn a_normal_close_in_progress_is_not_fatal_and_stops_normally() {
+        let (lifecycle, app, status) = lifecycle_with_closing_status();
+        status.open.store(false, Ordering::SeqCst);
+        status.closing.store(true, Ordering::SeqCst);
+
+        assert!(!app.data_path_failed());
+        assert!(!lifecycle.shutdown_requested());
+        let snapshot = App::status(app.as_ref()).expect("status succeeds");
+        assert_eq!(snapshot["pipeline"], serde_json::json!("closing"));
+        assert_eq!(snapshot["fatal"], serde_json::json!(false));
+
+        status.closing.store(false, Ordering::SeqCst);
+        *status
+            .outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(CloseOutcome::Closed);
+        assert!(!app.data_path_failed());
+
+        let mut driver = LifecycleDriver::new(
+            RecordingReporter::default(),
+            FatalLoopLifecycle { inner: lifecycle },
+        );
+        driver.begin().expect("local start succeeds");
+        let outcome = driver.handle(ControlEvent::Shutdown);
+        assert!(outcome.is_ok(), "a normal close must stop successfully");
+        assert!(
+            driver
+                .reporter()
+                .statuses
+                .iter()
+                .any(|status| status.state == RuntimeState::Stopped && status.exit_code == 0),
+            "a normal close must publish Stopped(0)"
+        );
+    }
+
+    #[test]
+    fn a_closed_handle_without_closing_or_outcome_is_fatal() {
+        let (lifecycle, app, status) = lifecycle_with_closing_status();
+        status.open.store(false, Ordering::SeqCst);
+        status.closing.store(false, Ordering::SeqCst);
+        assert!(app.data_path_failed());
+        assert!(lifecycle.shutdown_requested());
     }
 
     fn lifecycle_with_fatal_flag(
