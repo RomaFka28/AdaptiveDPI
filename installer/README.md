@@ -1,8 +1,9 @@
 # Installer policy
 
-Статус: **BLOCKED — установщик не реализован**. В каталоге нет ни кода, ни
-бинарника, ни скрипта установки; этот файл фиксирует только требования к будущей
-реализации.
+Статус: **BLOCKED — установщик не реализован**. В каталоге есть только
+документация. Скрипт `scripts/package-portable.ps1` собирает локальный
+unsigned development ZIP, но не устанавливает службу и не меняет состояние
+системы; этот файл фиксирует требования к будущему установщику.
 
 ## Область
 
@@ -14,6 +15,15 @@
 - Удаление AdaptiveDPI не удаляет WinDivert, zapret/winws, чужие службы, не меняет
   маршруты и DNS. Event Log source AdaptiveDPI снимается только свой.
 - До реализации установщика любые системные команды установки запрещены.
+
+## Portable development package
+
+`scripts/package-portable.ps1` создаёт локальный каталог `dist/portable` с
+папкой `AdaptiveDPI` и ZIP, но **не является установщиком**: он не вызывает SCM,
+не загружает WinDivert и не меняет сеть. Пакет не подписан и не должен
+публиковаться. Состав, команды управления, ограничение packet pipeline и
+порядок отката описаны в [README.portable.md](README.portable.md) и
+[docs/testing/control-plane.md](../docs/testing/control-plane.md).
 
 ## WinDivert
 
