@@ -92,4 +92,29 @@ pub trait Controller {
 
     /// Records an audit event produced while handling a flow.
     fn observe(&self, event: &AuditEvent);
+
+    /// Завершает pin потока после handshake.
+    fn complete_flow(&mut self, _flow: &FlowKey) {}
+
+    /// Учитывает успешный handshake.
+    fn record_success(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: &DomainName,
+        _strategy: &adpi_model::StrategyId,
+        _latency: Duration,
+        _now: Duration,
+    ) {
+    }
+
+    /// Учитывает неуспешный handshake.
+    fn record_failure(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: &DomainName,
+        _strategy: &adpi_model::StrategyId,
+        _latency: Duration,
+        _now: Duration,
+    ) {
+    }
 }

@@ -10,6 +10,7 @@
 //!
 //! Всё детерминировано: время приходит параметром, ввода-вывода нет.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
@@ -250,8 +251,9 @@ impl Selector {
 /// Adapter, который подключает Selector к Controller pipeline.
 #[derive(Debug)]
 pub struct SelectorController {
-    selector: Selector,
-    candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+    selector: RefCell<Selector>,
+    candidates: RefCell<BTreeMap<DomainName, Vec<StrategyId>>>,
+    last_now: Cell<Duration>,
 }
 
 impl SelectorController {
@@ -259,20 +261,55 @@ impl SelectorController {
     #[must_use]
     pub fn new(policy: SelectionPolicy, candidates: BTreeMap<DomainName, Vec<StrategyId>>) -> Self {
         Self {
-            selector: Selector::new(policy),
-            candidates,
+            selector: RefCell::new(Selector::new(policy)),
+            candidates: RefCell::new(candidates),
+            last_now: Cell::new(Duration::ZERO),
         }
+    }
+
+    /// Заменяет карту кандидатов после config apply.
+    pub fn set_candidates(&mut self, candidates: BTreeMap<DomainName, Vec<StrategyId>>) {
+        *self.candidates.borrow_mut() = candidates;
+    }
+
+    /// Возвращает привязанную стратегию потока.
+    #[must_use]
+    pub fn pinned_strategy(&self, flow: &FlowKey) -> Option<StrategyId> {
+        self.selector.borrow().pinned_strategy(flow).cloned()
+    }
+
+    /// Возвращает состояние домена.
+    #[must_use]
+    pub fn domain_state(&self, domain: &DomainName) -> Option<DomainState> {
+        self.selector.borrow().domain_state(domain).cloned()
     }
 
     /// Снимает pin после завершения handshake.
     pub fn complete_handshake(&mut self, flow: &FlowKey) -> bool {
-        self.selector.complete_handshake(flow)
+        self.selector.borrow_mut().complete_handshake(flow)
+    }
+
+    fn decide_with_now(
+        &self,
+        flow: &FlowKey,
+        domain: Option<&DomainName>,
+        now: Duration,
+    ) -> Decision {
+        let Some(domain) = domain else {
+            return Decision::Direct;
+        };
+        let candidates = self.candidates.borrow();
+        let empty = Vec::new();
+        let candidates = candidates.get(domain).unwrap_or(&empty);
+        self.selector
+            .borrow_mut()
+            .decide(flow, domain, candidates, now)
     }
 }
 
 impl Controller for SelectorController {
-    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
-        Decision::Direct
+    fn decide(&self, flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
+        self.decide_with_now(flow, domain, self.last_now.get())
     }
 
     fn decide_at(
@@ -281,13 +318,39 @@ impl Controller for SelectorController {
         domain: Option<&DomainName>,
         now: Duration,
     ) -> Decision {
-        let Some(domain) = domain else {
-            return Decision::Direct;
-        };
-        let empty = Vec::new();
-        let candidates = self.candidates.get(domain).unwrap_or(&empty);
-        self.selector.decide(flow, domain, candidates, now)
+        self.last_now.set(now);
+        self.decide_with_now(flow, domain, now)
     }
 
     fn observe(&self, _event: &AuditEvent) {}
+
+    fn complete_flow(&mut self, flow: &FlowKey) {
+        self.selector.borrow_mut().complete_handshake(flow);
+    }
+
+    fn record_success(
+        &mut self,
+        _flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+    ) {
+        self.selector
+            .borrow_mut()
+            .record_success(domain, strategy, latency, now);
+    }
+
+    fn record_failure(
+        &mut self,
+        _flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+    ) {
+        self.selector
+            .borrow_mut()
+            .record_failure(domain, strategy, latency, now);
+    }
 }

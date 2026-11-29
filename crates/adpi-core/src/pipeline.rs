@@ -42,6 +42,7 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     controller: Policy,
     flows: FlowTable,
     direct_flows: HashMap<FlowKey, Duration>,
+    pending_handshakes: HashMap<FlowKey, u32>,
     paused: bool,
     shutdown: bool,
 }
@@ -75,6 +76,7 @@ where
             controller: DirectController,
             flows,
             direct_flows: HashMap::new(),
+            pending_handshakes: HashMap::new(),
             paused: false,
             shutdown: false,
         }
@@ -106,6 +108,7 @@ where
             controller,
             flows: self.flows,
             direct_flows: self.direct_flows,
+            pending_handshakes: self.pending_handshakes,
             paused: self.paused,
             shutdown: self.shutdown,
         }
@@ -124,12 +127,60 @@ where
     /// Останавливает чтение источника.
     pub fn shutdown(&mut self) {
         self.shutdown = true;
+        for flow in self.pending_handshakes.keys() {
+            self.controller.complete_flow(flow);
+        }
+        self.pending_handshakes.clear();
     }
 
     /// Возвращает sink для проверки отправленных пакетов.
     #[must_use]
     pub const fn sink(&self) -> &Sink {
         &self.sink
+    }
+
+    /// Возвращает controller для диагностики.
+    #[must_use]
+    pub const fn controller(&self) -> &Policy {
+        &self.controller
+    }
+
+    /// Возвращает controller для обновления кандидатов и диагностики.
+    #[must_use]
+    pub fn controller_mut(&mut self) -> &mut Policy {
+        &mut self.controller
+    }
+
+    /// Завершает handshake потока и снимает pin.
+    pub fn complete_handshake(&mut self, flow: &FlowKey) {
+        self.controller.complete_flow(flow);
+        self.pending_handshakes.remove(flow);
+    }
+
+    /// Передаёт успешный исход handshake адаптивной политике.
+    pub fn record_success(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+    ) {
+        let now = self.clock.now();
+        self.controller
+            .record_success(flow, domain, strategy, latency, now);
+    }
+
+    /// Передаёт неуспешный исход handshake адаптивной политике.
+    pub fn record_failure(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+    ) {
+        let now = self.clock.now();
+        self.controller
+            .record_failure(flow, domain, strategy, latency, now);
     }
 
     /// Обрабатывает следующий захваченный пакет.
@@ -155,6 +206,11 @@ where
         packet: PacketRecord,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         let started = self.clock.now();
+        if self.pending_handshakes.len() > self.config.flow_capacity {
+            let flows = &self.flows;
+            self.pending_handshakes
+                .retain(|flow, _| flows.lookup(flow, started).is_some());
+        }
         let view = match PacketView::parse(&packet.bytes, &packet.addr) {
             Ok(view) => view,
             Err(_) => {
@@ -194,6 +250,13 @@ where
             Some(tcp) => (tcp.header.seq, tcp.payload),
             None => return self.forward(packet),
         };
+        if let Some(applied_seq) = self.pending_handshakes.get(&key).copied() {
+            if applied_seq != seq {
+                self.controller.complete_flow(&key);
+                self.pending_handshakes.remove(&key);
+            }
+            return self.forward(packet);
+        }
         let mut update = match self.flows.get_or_create(key, started) {
             Some(entry) => entry.observe_segment(seq, payload),
             None => {
@@ -252,12 +315,19 @@ where
         };
         let Some(strategy) = self.config.strategy(&strategy_id) else {
             self.metrics.increment("pipeline.unknown_strategy", 1);
+            self.controller.complete_flow(&key);
             return self.forward(packet);
         };
 
         let plan = strategy.apply(&view);
         self.record_decision(&key, &domain, &strategy_id, "strategy_applied");
-        self.inject(plan)
+        self.pending_handshakes.insert(key, seq);
+        let result = self.inject(plan);
+        if !matches!(&result, Ok(PipelineStep::Injected(_))) {
+            self.controller.complete_flow(&key);
+            self.pending_handshakes.remove(&key);
+        }
+        result
     }
 
     fn forward(
