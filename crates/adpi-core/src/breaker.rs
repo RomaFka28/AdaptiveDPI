@@ -12,6 +12,14 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 /// Число отказов по умолчанию, открывающих breaker.
+///
+/// Стартовая гипотеза плана «3 failures / 60 s» уточнена: окно отказов
+/// очищается любым успехом, поэтому открытие требует **серии** из трёх отказов
+/// без успеха между ними внутри 60 s. Буквальный счёт трёх отказов в окне
+/// независимо от успехов не реализован намеренно: RST, retransmission и
+/// timeout, разделённые успехами, открывали бы breaker и давали флаппинг
+/// (см. tests/simulation.rs). Это осознанное отклонение от буквы плана,
+/// а не забытый счётчик.
 pub const DEFAULT_BREAKER_FAILURES: u32 = 3;
 
 /// Окно подсчёта отказов по умолчанию.
@@ -95,8 +103,9 @@ impl Default for BreakerConfig {
 
 /// Счётчик отказов и автомат состояний breaker.
 ///
-/// Один экземпляр живёт на домен, второй — глобально в селекторе. Успех очищает
-/// окно отказов: breaker реагирует на серию, а не на редкие одиночные сбои.
+/// Один экземпляр живёт на домен (на стратегию), второй — глобально в
+/// селекторе. Успех очищает окно отказов: breaker реагирует на серию, а не на
+/// редкие одиночные сбои и не на разрозненные отказы, разделённые успехами.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Breaker {
     config: BreakerConfig,
@@ -151,19 +160,18 @@ impl Breaker {
         self.probe_deadline
     }
 
-    /// Возвращает true, если вызов permits сейчас может разрешить работу.
+    /// Возвращает true, если вызов permits сейчас разрешит работу.
     ///
     /// В отличие от permits не меняет состояние и не занимает half-open пробу.
-    /// Нужен, чтобы не расходовать пробу на решение, которое всё равно станет
-    /// Direct. Истёкшая проба запрещена и открывает breaker при refresh.
+    /// Нужен, чтобы не расходовать доменную пробу на решение, которое всё равно
+    /// станет Direct. В HalfOpen true только когда проба ещё не выдана: пока
+    /// проба в полёте или истекла, single-flight запрещает вторую. Истёкшая
+    /// проба открывает breaker при refresh, поэтому ready для неё тоже false.
     #[must_use]
     pub fn ready(&self, now: Duration) -> bool {
         match self.state {
             CircuitBreaker::Closed => true,
-            CircuitBreaker::HalfOpen => match self.probe_deadline {
-                Some(deadline) => now < deadline,
-                None => true,
-            },
+            CircuitBreaker::HalfOpen => self.probe_deadline.is_none(),
             CircuitBreaker::Open(until) => now >= until,
         }
     }
@@ -186,6 +194,23 @@ impl Breaker {
                 }
             }
             CircuitBreaker::Open(_) => false,
+        }
+    }
+
+    /// Освобождает выданную half-open пробу без приговора.
+    ///
+    /// Нужен, когда поток завершился, а исход пробы неизвестен
+    /// (complete_handshake без record_success/record_failure): молчание не
+    /// является отказом и не должно превращаться в timeout-провал. Breaker
+    /// остаётся HalfOpen и готов выдать новую пробу.
+    ///
+    /// `expected` — дедлайн пробы, которой владеет вызывающий поток. Если
+    /// токен уже переиздан другой пробе (например, после cooldown), освобождение
+    /// не выполняется: молчаливое завершение старого потока не должно открывать
+    /// дорогу второй одновременной пробе.
+    pub fn release_probe(&mut self, expected: Duration) {
+        if self.state == CircuitBreaker::HalfOpen && self.probe_deadline == Some(expected) {
+            self.probe_deadline = None;
         }
     }
 
@@ -255,9 +280,15 @@ impl Breaker {
     }
 
     /// Запоминает состояние и момент перехода.
+    ///
+    /// last_change меняется только при реальной смене состояния: повторный
+    /// success на Closed или отказ, проигнорированный в Open, не сдвигают
+    /// метку перехода.
     fn set_state(&mut self, state: CircuitBreaker, now: Duration) {
+        if self.state != state {
+            self.last_change = now;
+        }
         self.state = state;
-        self.last_change = now;
     }
 }
 
