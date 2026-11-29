@@ -33,7 +33,7 @@ pub use domain_state::DomainState;
 pub use flow_table::{
     FlowEntry, FlowTable, FlowTableConfig, FlowUpdate, DEFAULT_FLOW_CAPACITY, DEFAULT_FLOW_TTL,
 };
-pub use pipeline::{Pipeline, PipelineError};
+pub use pipeline::{Pipeline, PipelineError, SinkDelivery};
 pub use resolver::InMemoryResolver;
 pub use scoring::{
     AttemptOutcome, StrategyScore, LATENCY_BUDGET, LATENCY_PENALTY_WEIGHT, MIN_SCORE_SAMPLES,

@@ -380,6 +380,12 @@ where
                 return self.forward(packet);
             }
         };
+        if plan.is_fail_open() {
+            self.complete_flow(&key);
+            let result = self.forward(plan.original);
+            self.record_decision(&key, &domain, &strategy_id, "transform_fail_open");
+            return result;
+        }
         self.pending_handshakes.insert(key, started);
         let result = self.inject(plan);
         let reason = match &result {
