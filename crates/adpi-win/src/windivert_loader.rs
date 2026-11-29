@@ -19,6 +19,12 @@
 //! * requires WinDivert.dll to be a regular file, rejects every reparse point
 //!   (symlink, junction, mount point, app-exec link) and confirms that the
 //!   canonical DLL path still lives directly under the canonical install root;
+//! * reads the Win32 version resource of WinDivert64.sys without mapping or
+//!   executing it and rejects any driver whose fixed file version is not major
+//!   2, so a wrong or unreadable driver fails before DllMain runs. The official
+//!   WinDivert.dll carries no version resource, so only the signed kernel
+//!   driver is version-checked here; the DLL is covered by the installer's
+//!   pinned package hash and Authenticode policy;
 //! * loads the module by absolute path with
 //!   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32, so the
 //!   dependency search never includes the current directory, PATH or other
@@ -40,7 +46,9 @@
 //! # Lifetime and why the accessor is unsafe
 //!
 //! LoadedWinDivert owns the module reference and its Drop calls FreeLibrary
-//! after the caller has closed every handle. The table it holds is a `Copy`
+//! after the caller has closed every handle. It also remembers the canonical
+//! path it loaded, so diagnostics can name the exact image without resolving
+//! the path a second time. The table it holds is a `Copy`
 //! struct of raw code pointers, so a safe copying accessor would let safe code
 //! carry the table past the module:
 //!
@@ -71,16 +79,18 @@
 //! the lifetime reason above: it hands out code pointers whose validity is tied
 //! to a value that the type system cannot pin them to.
 
+use std::ffi::c_void;
 use std::fmt;
 use std::io;
 use std::mem;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    INVALID_FILE_ATTRIBUTES,
+    GetFileAttributesW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    VS_FFI_SIGNATURE, VS_FIXEDFILEINFO,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
@@ -96,6 +106,12 @@ use crate::divert::WinDivertBinding;
 /// File name of the user-mode WinDivert library inside the install root.
 pub const DLL_FILE_NAME: &str = "WinDivert.dll";
 
+/// File name of the x64 WinDivert kernel driver inside the install root.
+///
+/// The official user-mode DLL has no version resource, but the signed driver
+/// does, so the runtime file version guard reads this file.
+pub const DRIVER_FILE_NAME: &str = "WinDivert64.sys";
+
 /// ERROR_INVALID_NAME: the path contains a character Win32 cannot accept.
 const ERROR_INVALID_NAME: u32 = 123;
 /// ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND.
@@ -106,6 +122,15 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 /// ERROR_BAD_EXE_FORMAT and ERROR_EXE_MACHINE_TYPE_MISMATCH.
 const ERROR_BAD_EXE_FORMAT: u32 = 193;
 const ERROR_EXE_MACHINE_TYPE_MISMATCH: u32 = 216;
+/// ERROR_INVALID_DATA: the version block exists but cannot be trusted.
+const ERROR_INVALID_DATA: u32 = 13;
+
+/// Major version of WinDivert this build is written against.
+///
+/// The official package is WinDivert 2.2.x, whose driver file version starts
+/// with 2. The loader accepts any 2.x patch release and rejects every other
+/// major version before the user-mode image is loaded.
+pub const SUPPORTED_WINDIVERT_MAJOR: u16 = 2;
 
 /// Why the production loader refused to produce a binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +154,13 @@ pub enum LoaderError {
     /// corrupt/non-PE file. Win32 reports ERROR_BAD_EXE_FORMAT for both, so the
     /// two cases cannot be told apart at load time.
     ArchitectureMismatch,
+    /// The file has no readable, well-formed VS_FIXEDFILEINFO block.
+    ///
+    /// The carried code is the Win32 error from the version API, or
+    /// ERROR_INVALID_DATA (13) when the block was read but is malformed.
+    VersionUnavailable(u32),
+    /// The fixed file version has a major version this build does not support.
+    UnsupportedVersion(u16),
 }
 
 impl fmt::Display for LoaderError {
@@ -145,6 +177,14 @@ impl fmt::Display for LoaderError {
             Self::ArchitectureMismatch => f.write_str(
                 "WinDivert.dll is not a valid x64 image (wrong machine type or corrupt image)",
             ),
+            Self::VersionUnavailable(code) => write!(
+                f,
+                "the WinDivert install has no readable version resource: Win32 error {code}"
+            ),
+            Self::UnsupportedVersion(major) => write!(
+                f,
+                "WinDivert major version {major} is not supported (expected {SUPPORTED_WINDIVERT_MAJOR})"
+            ),
         }
     }
 }
@@ -158,6 +198,7 @@ impl std::error::Error for LoaderError {}
 /// [`LoadedWinDivert::binding`].
 pub struct LoadedWinDivert {
     module: HMODULE,
+    path: PathBuf,
     binding: WinDivertBinding,
 }
 
@@ -173,6 +214,7 @@ impl fmt::Debug for LoadedWinDivert {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoadedWinDivert")
             .field("module", &self.module)
+            .field("path", &self.path)
             .finish_non_exhaustive()
     }
 }
@@ -193,6 +235,16 @@ impl LoadedWinDivert {
     #[must_use]
     pub unsafe fn binding(&self) -> WinDivertBinding {
         self.binding
+    }
+
+    /// Returns the canonical absolute path of the loaded image.
+    ///
+    /// This is the path that was validated and passed to LoadLibraryExW. It
+    /// stays available for diagnostics and never needs another filesystem
+    /// lookup.
+    #[must_use]
+    pub fn module_path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -215,12 +267,19 @@ impl Drop for LoadedWinDivert {
 ///
 /// # Errors
 ///
-/// Returns LoaderError when the install root is empty or relative (reported as
-/// LoadLibrary(123), ERROR_INVALID_NAME), or when the root or DLL is missing,
-/// is not a regular file, is a reparse point or sits below one, is unreadable,
-/// has the wrong architecture, fails to load or misses one of the required
-/// exports.
+/// Returns LoaderError when the install root is empty, relative or contains an
+/// interior NUL (reported as LoadLibrary(123), ERROR_INVALID_NAME), or when the
+/// root or DLL is missing, is not a regular file, is a reparse point or sits
+/// below one, is unreadable, has the wrong architecture, fails to load or
+/// misses one of the required exports, or when WinDivert64.sys is missing,
+/// unreadable or has no supported major version.
 pub fn load_from_install_root(install_root: &Path) -> Result<LoadedWinDivert, LoaderError> {
+    if install_root.as_os_str().encode_wide().any(|unit| unit == 0) {
+        // std::path::absolute and Win32 truncate at an interior NUL, so the
+        // validated prefix would differ from the path actually opened. Reject
+        // the raw input before any resolution can drop the suffix.
+        return Err(LoaderError::LoadLibrary(ERROR_INVALID_NAME));
+    }
     if install_root.as_os_str().is_empty() || !install_root.is_absolute() {
         // std::path::absolute would resolve a relative root against the current
         // directory, which is not a trust anchor, and an empty root has no
@@ -254,6 +313,12 @@ pub fn load_from_install_root(install_root: &Path) -> Result<LoadedWinDivert, Lo
         return Err(LoaderError::ReparsePoint);
     }
 
+    // The driver version resource is read before the DLL is mapped, so a wrong
+    // or missing version cannot run DllMain even for a moment. The official
+    // WinDivert.dll has no version resource; its integrity is the installer's
+    // pinned package hash and Authenticode policy.
+    verify_file_version(&canonical_root.join(DRIVER_FILE_NAME))?;
+
     let wide = wide_path(&canonical_dll)?;
     // SAFETY: wide is a NUL-terminated UTF-16 path; the module handle is
     // returned to the caller and owns the reference. The search flags keep the
@@ -276,7 +341,85 @@ pub fn load_from_install_root(install_root: &Path) -> Result<LoadedWinDivert, Lo
     // resolution. On error the guard drops and releases the module.
     let binding = unsafe { resolve_binding(guard.0)? };
     let module = guard.into_raw();
-    Ok(LoadedWinDivert { module, binding })
+    Ok(LoadedWinDivert {
+        module,
+        path: canonical_dll,
+        binding,
+    })
+}
+
+/// Reads the fixed Win32 version resource of `path` and checks its major
+/// version.
+///
+/// The file is only read through the version APIs: it is never mapped, loaded
+/// or executed. The official WinDivert 2.2.x package carries the version in
+/// WinDivert64.sys (the DLL has no version resource); that driver reports a
+/// fixed file version whose major field is 2. Any 2.x release is accepted and
+/// every other major version is rejected. A missing resource, a malformed
+/// VS_FIXEDFILEINFO block and an unreadable file all fail closed.
+///
+/// # Errors
+///
+/// Returns Missing or AccessDenied when the version API cannot read the file,
+/// VersionUnavailable when the file has no well-formed fixed version block, and
+/// UnsupportedVersion when the major version is not
+/// SUPPORTED_WINDIVERT_MAJOR. An interior NUL in `path` is reported as
+/// LoadLibrary(123), the same as the other path entry points.
+pub fn verify_file_version(path: &Path) -> Result<(), LoaderError> {
+    let wide = wide_path(path)?;
+    let mut ignored_handle = 0u32;
+    // SAFETY: wide is a NUL-terminated path that lives for the call, and the
+    // out-pointer is valid. This call reads metadata only; it neither maps nor
+    // executes the image.
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut ignored_handle) };
+    if size == 0 {
+        // SAFETY: GetLastError is read immediately after the failing call on
+        // this thread, before another Win32 call can replace the slot.
+        return Err(version_error(unsafe { GetLastError() }));
+    }
+
+    let mut block = vec![0u8; size as usize];
+    // SAFETY: block is exactly size bytes, and the API writes at most size
+    // bytes into it. The buffer outlives every pointer derived from it below.
+    let loaded =
+        unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, block.as_mut_ptr().cast::<c_void>()) };
+    if loaded == 0 {
+        // SAFETY: read immediately after the failing call on this thread.
+        return Err(version_error(unsafe { GetLastError() }));
+    }
+
+    let mut fixed: *mut c_void = std::ptr::null_mut();
+    let mut fixed_len = 0u32;
+    let mut root: Vec<u16> = "\\".encode_utf16().collect();
+    root.push(0);
+    // SAFETY: block is the buffer filled above, the sub-block name is
+    // NUL-terminated and the out-pointers are valid. VerQueryValueW returns a
+    // pointer into block, which stays alive for the read below.
+    let found = unsafe {
+        VerQueryValueW(
+            block.as_ptr().cast::<c_void>(),
+            root.as_ptr(),
+            &mut fixed,
+            &mut fixed_len,
+        )
+    };
+    if found == 0 || fixed.is_null() || fixed_len < mem::size_of::<VS_FIXEDFILEINFO>() as u32 {
+        return Err(LoaderError::VersionUnavailable(ERROR_INVALID_DATA));
+    }
+
+    // SAFETY: the block holds at least one VS_FIXEDFILEINFO, and the resource
+    // pointer is not guaranteed to be aligned for the struct, so the value is
+    // copied out unaligned. VS_FIXEDFILEINFO is Copy.
+    let info = unsafe { std::ptr::read_unaligned(fixed.cast::<VS_FIXEDFILEINFO>()) };
+    if info.dwSignature != VS_FFI_SIGNATURE as u32 {
+        return Err(LoaderError::VersionUnavailable(ERROR_INVALID_DATA));
+    }
+
+    let major = (info.dwFileVersionMS >> 16) as u16;
+    if major != SUPPORTED_WINDIVERT_MAJOR {
+        return Err(LoaderError::UnsupportedVersion(major));
+    }
+    Ok(())
 }
 
 /// Rejects a reparse point anywhere between the volume root and `path`.
@@ -340,13 +483,30 @@ fn load_error(code: u32) -> LoaderError {
     }
 }
 
+/// Translates a Win32 last-error code from the version-resource stage.
+fn version_error(code: u32) -> LoaderError {
+    match code {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => LoaderError::Missing,
+        ERROR_ACCESS_DENIED => LoaderError::AccessDenied,
+        // ERROR_SUCCESS is not a failure code. Reporting 0 would read like a
+        // successful operation to any diagnostic that prints the number.
+        0 => LoaderError::VersionUnavailable(ERROR_INVALID_DATA),
+        other => LoaderError::VersionUnavailable(other),
+    }
+}
+
 /// Translates an std I/O failure from the canonicalization stage.
 fn map_io_error(error: io::Error) -> LoaderError {
     match error.kind() {
         io::ErrorKind::NotFound => LoaderError::Missing,
         io::ErrorKind::PermissionDenied => LoaderError::AccessDenied,
         io::ErrorKind::InvalidInput => LoaderError::LoadLibrary(ERROR_INVALID_NAME),
-        _ => LoaderError::LoadLibrary(error.raw_os_error().unwrap_or(0) as u32),
+        _ => LoaderError::LoadLibrary(match error.raw_os_error() {
+            // Never report LoadLibrary(0): 0 is ERROR_SUCCESS and reads like a
+            // successful load to any diagnostic that prints it.
+            Some(code) if code != 0 => code as u32,
+            _ => ERROR_INVALID_NAME,
+        }),
     }
 }
 
@@ -453,6 +613,20 @@ mod tests {
         assert_eq!(
             wide_path(Path::new("C:\\safe\u{0}C:\\evil")),
             Err(LoaderError::LoadLibrary(123))
+        );
+    }
+
+    #[test]
+    fn io_failures_without_an_os_code_never_look_like_success() {
+        let error = io::Error::other("no Win32 code");
+        assert_eq!(error.raw_os_error(), None);
+        assert_eq!(map_io_error(error), LoaderError::LoadLibrary(123));
+
+        // ERROR_SUCCESS (0) is not a failure code either: printing it would
+        // read like a successful load.
+        assert_eq!(
+            map_io_error(io::Error::from_raw_os_error(0)),
+            LoaderError::LoadLibrary(123)
         );
     }
 

@@ -122,4 +122,7 @@ pub use service_manager::{
 };
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};
 #[cfg(windows)]
-pub use windivert_loader::{load_from_install_root, LoadedWinDivert, LoaderError, DLL_FILE_NAME};
+pub use windivert_loader::{
+    load_from_install_root, verify_file_version, LoadedWinDivert, LoaderError, DLL_FILE_NAME,
+    DRIVER_FILE_NAME, SUPPORTED_WINDIVERT_MAJOR,
+};
