@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use adpi_service::update::{
     apply_update, classify_asset, sha256, AssetKind, AttestationStatement, AttestationTrust,
-    FailClosedTrust, HttpRequest, HttpResponse, ReleaseClient, ReleaseTransport, ReleaseVersion,
-    UpdateError, UpdateHost, UpdatePlan, UpdateStatus,
+    FailClosedTrust, HttpRequest, HttpResponse, InstallRoot, ReleaseClient, ReleaseTransport,
+    ReleaseVersion, UpdateError, UpdateHost, UpdatePlan, UpdateStatus,
 };
 use serde_json::{json, Value};
 
@@ -573,6 +573,150 @@ fn downgrade_plan_is_rejected() {
     assert!(
         matches!(&error, UpdateError::Downgrade { .. }),
         "unexpected error: {error}"
+    );
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn staged_manifest_cannot_replace_verified_digests() {
+    let version = "0.2.0";
+    let fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+    let mut client = ReleaseClient::new(transport_for(&fixture, version));
+    let metadata = client.latest_stable().unwrap();
+    let staging = temp_dir("staged-tamper");
+    let staged = client
+        .stage(&metadata, &staging, &TestTrust::default())
+        .unwrap();
+    let plan = staged.plan(ReleaseVersion::new(0, 1, 0)).unwrap();
+
+    // Локальный атакующий переписывает payload и untrusted staged.json.
+    let evil = b"evil-exe";
+    fs::write(staged.directory.join("adpi-service.exe"), evil).unwrap();
+    fs::write(
+        staged.directory.join("staged.json"),
+        json!({
+            "version": "0.2.0",
+            "channel": "stable",
+            "assets": [{ "name": "adpi-service.exe", "sha256": sha256(evil).to_string() }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let root = temp_dir("staged-tamper-root");
+    fs::write(root.join("adpi-service.exe"), b"old-exe").unwrap();
+    let mut installer = InstallRoot::new(&root);
+    let error = installer.install(&plan).unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::ChecksumMismatch { name, .. } if name == "adpi-service.exe"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn plan_without_verified_digests_fails_closed() {
+    let staging = temp_dir("no-digests");
+    fs::write(staging.join("adpi-service.exe"), b"exe").unwrap();
+    let root = temp_dir("no-digests-root");
+    let plan = UpdatePlan::new(
+        ReleaseVersion::new(0, 1, 0),
+        ReleaseVersion::new(0, 2, 0),
+        staging.clone(),
+    )
+    .unwrap();
+
+    let mut installer = InstallRoot::new(&root);
+    let error = installer.install(&plan).unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::VerifiedDigestsMissing),
+        "unexpected error: {error}"
+    );
+    assert!(!root.join("adpi-service.exe").exists());
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn foreign_asset_url_is_rejected_before_download() {
+    let version = "0.2.0";
+    let evil = "https://evil.example/adpi-service.exe";
+    let mut fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+    let mut manifest: Value = serde_json::from_str(&fixture.manifest).unwrap();
+    manifest["assets"][0]["url"] = json!(evil);
+    fixture.manifest = manifest.to_string();
+    let mut index: Value = serde_json::from_str(&fixture.index).unwrap();
+    index["assets"][1]["browser_download_url"] = json!(evil);
+    fixture.index = index.to_string();
+
+    let mut client = ReleaseClient::new(transport_for(&fixture, version));
+    let error = client.latest_stable().unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::AssetUrlRejected { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(
+        client.transport().downloaded().is_empty(),
+        "asset bytes must not be requested: {:?}",
+        client.transport().requests
+    );
+}
+
+#[test]
+fn asset_url_outside_the_pinned_repository_is_rejected() {
+    let version = "0.2.0";
+    let foreign = format!(
+        "https://github.com/evil/AdaptiveDPI/releases/download/v{version}/adpi-service.exe"
+    );
+    let mut fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+    let mut manifest: Value = serde_json::from_str(&fixture.manifest).unwrap();
+    manifest["assets"][0]["url"] = json!(foreign);
+    fixture.manifest = manifest.to_string();
+    let mut index: Value = serde_json::from_str(&fixture.index).unwrap();
+    index["assets"][1]["browser_download_url"] = json!(foreign);
+    fixture.index = index.to_string();
+
+    let mut client = ReleaseClient::new(transport_for(&fixture, version));
+    let error = client.latest_stable().unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::AssetUrlRejected { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(client.transport().downloaded().is_empty());
+}
+
+#[test]
+fn objects_githubusercontent_asset_url_is_accepted() {
+    let version = "0.2.0";
+    let objects =
+        "https://objects.githubusercontent.com/github-production-release-asset/adpi-service.exe";
+    let mut fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+    let mut manifest: Value = serde_json::from_str(&fixture.manifest).unwrap();
+    manifest["assets"][0]["url"] = json!(objects);
+    fixture.manifest = manifest.to_string();
+    let mut index: Value = serde_json::from_str(&fixture.index).unwrap();
+    index["assets"][1]["browser_download_url"] = json!(objects);
+    fixture.index = index.to_string();
+
+    let transport = transport_for(&fixture, version).route(objects, b"exe-v2".to_vec());
+    let mut client = ReleaseClient::new(transport);
+    let metadata = client.latest_stable().unwrap();
+    let staging = temp_dir("objects-host");
+    let staged = client
+        .stage(&metadata, &staging, &TestTrust::default())
+        .unwrap();
+
+    assert_eq!(
+        staged.asset("adpi-service.exe").unwrap().sha256,
+        sha256(b"exe-v2")
     );
     let _ = fs::remove_dir_all(staging);
 }

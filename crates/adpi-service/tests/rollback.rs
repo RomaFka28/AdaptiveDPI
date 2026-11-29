@@ -3,13 +3,15 @@
 //! Реальная установка AdaptiveDPI не затрагивается: каждый тест работает в
 //! собственном временном каталоге.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use adpi_service::update::{
     apply_update, sha256, InstallRoot, ReleaseVersion, RollbackOutcome, SelfTestProbe,
-    ServiceUpdateHost, UpdateError, UpdateHost, UpdatePlan, UpdateStatus,
+    ServiceUpdateHost, Sha256Digest, UpdateError, UpdateHost, UpdatePlan, UpdateStatus,
+    UPDATE_LOCK_FILE,
 };
 use adpi_service::FakeControl;
 use serde_json::json;
@@ -72,6 +74,21 @@ fn prepare(tag: &str, staged_body: &[u8], staged_version: ReleaseVersion) -> (Pa
     (root, staging)
 }
 
+/// План с digest-ами, проверенными в этом процессе (единственный trust root).
+fn plan_for(staging: &Path, assets: &[(&str, &[u8])]) -> UpdatePlan {
+    let verified: BTreeMap<String, Sha256Digest> = assets
+        .iter()
+        .map(|(name, body)| ((*name).to_owned(), sha256(body)))
+        .collect();
+    UpdatePlan::with_verified(
+        old_version(),
+        new_version(),
+        staging.to_path_buf(),
+        verified,
+    )
+    .unwrap()
+}
+
 fn installed_version(root: &Path) -> ReleaseVersion {
     InstallRoot::new(root)
         .installed_state()
@@ -90,7 +107,7 @@ fn self_test_failure_restores_previous_version() {
     );
     host.start_service().unwrap();
 
-    let plan = UpdatePlan::new(old_version(), new_version(), staging.clone()).unwrap();
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
     let report = apply_update(&mut host, &plan).unwrap();
 
     assert_eq!(report.status, UpdateStatus::RolledBack);
@@ -106,6 +123,11 @@ fn self_test_failure_restores_previous_version() {
         host.control().calls(),
         vec!["start", "stop", "start", "stop", "start"]
     );
+
+    // Lock держится через self-test и откат и снимается только RAII.
+    assert!(root.join(UPDATE_LOCK_FILE).is_file());
+    drop(host);
+    assert!(!root.join(UPDATE_LOCK_FILE).exists());
 
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(staging);
@@ -123,7 +145,7 @@ fn install_failure_rolls_back_without_starting_new_version() {
         Probe { fail: false },
     );
 
-    let plan = UpdatePlan::new(old_version(), new_version(), staging.clone()).unwrap();
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
     let report = apply_update(&mut host, &plan).unwrap();
 
     assert_eq!(report.status, UpdateStatus::RolledBack);
@@ -215,9 +237,9 @@ fn install_and_restore_keep_previous_files_and_state() {
     let staging = temp_dir("files-staging");
     fs::write(staging.join("adpi-service.exe"), b"new-exe").unwrap();
     fs::write(staging.join("strategies.toml"), b"version = 1\n").unwrap();
-    let assets = [
-        ("adpi-service.exe", b"new-exe".to_vec()),
-        ("strategies.toml", b"version = 1\n".to_vec()),
+    let assets: &[(&str, &[u8])] = &[
+        ("adpi-service.exe", b"new-exe"),
+        ("strategies.toml", b"version = 1\n"),
     ];
     let records: Vec<serde_json::Value> = assets
         .iter()
@@ -229,7 +251,7 @@ fn install_and_restore_keep_previous_files_and_state() {
     )
     .unwrap();
 
-    let plan = UpdatePlan::new(old_version(), new_version(), staging.clone()).unwrap();
+    let plan = plan_for(&staging, assets);
     let mut installer = InstallRoot::new(&root);
     installer.install(&plan).unwrap();
 
@@ -252,20 +274,20 @@ fn installer_rejects_forbidden_staged_file() {
     fs::write(root.join("adpi-service.exe"), b"old-exe").unwrap();
 
     let staging = temp_dir("forbidden-staging");
-    let driver = b"driver".to_vec();
-    fs::write(staging.join("WinDivert64.sys"), &driver).unwrap();
+    let driver: &[u8] = b"driver";
+    fs::write(staging.join("WinDivert64.sys"), driver).unwrap();
     fs::write(
         staging.join("staged.json"),
         json!({
             "version": "0.2.0",
             "channel": "stable",
-            "assets": [{ "name": "WinDivert64.sys", "sha256": sha256(&driver).to_string() }]
+            "assets": [{ "name": "WinDivert64.sys", "sha256": sha256(driver).to_string() }]
         })
         .to_string(),
     )
     .unwrap();
 
-    let plan = UpdatePlan::new(old_version(), new_version(), staging.clone()).unwrap();
+    let plan = plan_for(&staging, &[("WinDivert64.sys", driver)]);
     let mut installer = InstallRoot::new(&root);
     let error = installer.install(&plan).unwrap_err();
 
@@ -283,7 +305,7 @@ fn installer_rejects_forbidden_staged_file() {
 #[test]
 fn installer_rejects_staged_version_mismatch() {
     let (root, staging) = prepare("version-mismatch", b"new-exe", new_version());
-    let plan = UpdatePlan::new(old_version(), new_version(), staging.clone()).unwrap();
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
     let mut installer = InstallRoot::new(&root);
 
     fs::write(
@@ -313,7 +335,7 @@ fn installer_rejects_unrecorded_staged_file() {
     let (root, staging) = prepare("unrecorded", b"new-exe", new_version());
     fs::write(staging.join("extra.toml"), b"version = 1\n").unwrap();
 
-    let plan = UpdatePlan::new(old_version(), new_version(), staging.clone()).unwrap();
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
     let mut installer = InstallRoot::new(&root);
     let error = installer.install(&plan).unwrap_err();
 
@@ -322,6 +344,58 @@ fn installer_rejects_unrecorded_staged_file() {
         "unexpected error: {error}"
     );
     assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn concurrent_install_fails_closed_and_keeps_root_untouched() {
+    let (root, staging) = prepare("lock", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+
+    let mut first = InstallRoot::new(&root);
+    first.acquire_update_lock().unwrap();
+    assert!(root.join(UPDATE_LOCK_FILE).is_file());
+
+    let mut second = InstallRoot::new(&root);
+    let error = second.install(&plan).unwrap_err();
+    assert!(
+        matches!(&error, UpdateError::UpdateBusy { .. }),
+        "unexpected error: {error}"
+    );
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+    assert!(!root.join(".update-backup").exists());
+
+    drop(first);
+    assert!(!root.join(UPDATE_LOCK_FILE).exists());
+
+    let mut third = InstallRoot::new(&root);
+    third.install(&plan).unwrap();
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"new-exe");
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn install_holds_the_lock_until_the_installer_is_dropped() {
+    let (root, staging) = prepare("lock-held", b"new-exe", new_version());
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+
+    let mut installer = InstallRoot::new(&root);
+    installer.install(&plan).unwrap();
+    assert!(root.join(UPDATE_LOCK_FILE).is_file());
+
+    let mut other = InstallRoot::new(&root);
+    assert!(matches!(
+        other.install(&plan),
+        Err(UpdateError::UpdateBusy { .. })
+    ));
+
+    drop(installer);
+    assert!(!root.join(UPDATE_LOCK_FILE).exists());
+    other.install(&plan).unwrap();
 
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(staging);

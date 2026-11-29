@@ -14,7 +14,12 @@
 //! * WinDivert DLL/SYS files and any other foreign artifact are rejected before
 //!   a single byte is downloaded;
 //! * nothing from a release is executed, only copied into the install root;
-//! * the manifest URL and every asset URL must point at GitHub.
+//! * the manifest URL and every asset URL must point at the pinned GitHub
+//!   repository release path (or at the deliberate GitHub object host);
+//! * the staged directory on disk is never a trust root: verified digests travel
+//!   from StagedRelease through UpdatePlan and are re-checked during install;
+//! * one updater per install root, enforced by a cross-process lock file that is
+//!   held from maintenance through self-test and rollback.
 //!
 //! Release gate: the signature check is injected through AttestationTrust.
 //! This build ships FailClosedTrust only, because a real Ed25519/RSA verifier
@@ -47,6 +52,13 @@ pub const STAGED_MANIFEST_FILE: &str = "staged.json";
 pub const INSTALL_STATE_FILE: &str = "install.json";
 /// Directory with the previous version kept for rollback.
 pub const UPDATE_BACKUP_DIR: &str = ".update-backup";
+/// Lock file held by the single active updater of an install root.
+pub const UPDATE_LOCK_FILE: &str = ".update.lock";
+/// GitHub repository that publishes AdaptiveDPI releases.
+pub const RELEASE_REPOSITORY: &str = "RomaFka28/AdaptiveDPI";
+/// Prefix every GitHub-hosted release asset of that repository must use.
+const GITHUB_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/RomaFka28/AdaptiveDPI/releases/download/";
 
 /// Maximum accepted size of the release index or manifest.
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -637,6 +649,7 @@ impl ReleaseMetadata {
         let mut names = BTreeSet::new();
         for asset in &self.assets {
             classify_asset(&asset.name)?;
+            check_release_asset_url(&asset.name, &asset.url)?;
             if !names.insert(asset.name.as_str()) {
                 return Err(UpdateError::AttestationMismatch {
                     reason: format!("asset {} is listed twice", asset.name),
@@ -801,8 +814,16 @@ impl StagedRelease {
     }
 
     /// Plans an update from the installed version to this release.
+    ///
+    /// The verified digests of this in-process release are carried into the
+    /// plan, which is the only trust root install uses.
     pub fn plan(&self, current: ReleaseVersion) -> Result<UpdatePlan, UpdateError> {
-        UpdatePlan::new(current, self.version, self.directory.clone())
+        let verified = self
+            .assets
+            .iter()
+            .map(|asset| (asset.name.clone(), asset.sha256))
+            .collect();
+        UpdatePlan::with_verified(current, self.version, self.directory.clone(), verified)
     }
 }
 
@@ -867,7 +888,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             .find(|asset| asset.name == RELEASE_MANIFEST_ASSET)
             .ok_or_else(|| UpdateError::MissingAsset(RELEASE_MANIFEST_ASSET.to_owned()))?;
         let manifest_url = manifest.browser_download_url.clone();
-        check_asset_url(RELEASE_MANIFEST_ASSET, &manifest_url)?;
+        check_release_asset_url(RELEASE_MANIFEST_ASSET, &manifest_url)?;
 
         let body = self.get_bytes(&manifest_url, MAX_MANIFEST_BYTES)?;
         let metadata = ReleaseMetadata::from_json(&body)?;
@@ -920,7 +941,6 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         let mut downloads = Vec::with_capacity(metadata.assets.len());
         for asset in &metadata.assets {
             let kind = classify_asset(&asset.name)?;
-            check_asset_url(&asset.name, &asset.url)?;
             let response = self.get_bytes(&asset.url, MAX_ASSET_BYTES)?;
             let actual = u64::try_from(response.len()).unwrap_or(u64::MAX);
             if asset.size != 0 && asset.size != actual {
@@ -1009,7 +1029,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
     }
 }
 
-fn check_asset_url(name: &str, url: &str) -> Result<(), UpdateError> {
+fn check_release_asset_url(name: &str, url: &str) -> Result<(), UpdateError> {
     let rejected = |reason: &str| UpdateError::AssetUrlRejected {
         name: name.to_owned(),
         url: format!("{url} ({reason})"),
@@ -1026,6 +1046,11 @@ fn check_asset_url(name: &str, url: &str) -> Result<(), UpdateError> {
     }
     if !ALLOWED_ASSET_HOSTS.contains(&host) {
         return Err(rejected("host is not a GitHub release host"));
+    }
+    if host == "github.com" && !url.starts_with(GITHUB_RELEASE_DOWNLOAD_PREFIX) {
+        return Err(rejected(
+            "path is not the pinned AdaptiveDPI release download path",
+        ));
     }
     Ok(())
 }
@@ -1117,16 +1142,44 @@ pub struct UpdatePlan {
     pub current: ReleaseVersion,
     /// Version that must be installed.
     pub target: ReleaseVersion,
-    /// Directory with verified staged assets.
+    /// Directory with staged assets.
     pub staged_path: PathBuf,
+    /// Digests verified in this process; the trust root for install.
+    ///
+    /// The staged directory and its staged.json are attacker-writable, so they
+    /// are never consulted for trust. A plan without digests cannot install.
+    #[serde(default)]
+    pub verified: BTreeMap<String, Sha256Digest>,
 }
 
 impl UpdatePlan {
-    /// Creates a plan and refuses a downgrade.
+    /// Creates a plan without verified digests.
+    ///
+    /// Such a plan is only useful for the idempotent no-op path: install
+    /// refuses it with VerifiedDigestsMissing.
     pub fn new(
         current: ReleaseVersion,
         target: ReleaseVersion,
         staged_path: impl Into<PathBuf>,
+    ) -> Result<Self, UpdateError> {
+        Self::build(current, target, staged_path, BTreeMap::new())
+    }
+
+    /// Creates a plan that carries the digests verified in this process.
+    pub fn with_verified(
+        current: ReleaseVersion,
+        target: ReleaseVersion,
+        staged_path: impl Into<PathBuf>,
+        verified: BTreeMap<String, Sha256Digest>,
+    ) -> Result<Self, UpdateError> {
+        Self::build(current, target, staged_path, verified)
+    }
+
+    fn build(
+        current: ReleaseVersion,
+        target: ReleaseVersion,
+        staged_path: impl Into<PathBuf>,
+        verified: BTreeMap<String, Sha256Digest>,
     ) -> Result<Self, UpdateError> {
         if target < current {
             return Err(UpdateError::Downgrade { current, target });
@@ -1135,7 +1188,14 @@ impl UpdatePlan {
             current,
             target,
             staged_path: staged_path.into(),
+            verified,
         })
+    }
+
+    /// Returns the verified digest of a staged asset.
+    #[must_use]
+    pub fn verified_digest(&self, name: &str) -> Option<&Sha256Digest> {
+        self.verified.get(name)
     }
 
     /// Returns true when the target is already installed.
@@ -1318,15 +1378,44 @@ struct InstallBackup {
     previous_state: Option<Vec<u8>>,
 }
 
+/// RAII guard of the cross-process update lock.
+///
+/// Dropping the guard removes the lock file, so every error path releases it.
+pub struct UpdateLock {
+    path: PathBuf,
+    note: String,
+}
+
+impl UpdateLock {
+    /// Returns the lock file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        // Remove only our own lock, never a lock that a newer updater created.
+        if let Ok(bytes) = fs::read(&self.path) {
+            if String::from_utf8_lossy(&bytes) == self.note {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
 /// File-backed install root for own artifacts.
 ///
 /// The installer copies staged files into one flat install root, keeps the
 /// replaced files under UPDATE_BACKUP_DIR and records the installed version in
-/// INSTALL_STATE_FILE. It refuses forgotten assets, digest mismatches and
-/// staged versions that do not equal the plan target.
+/// INSTALL_STATE_FILE. Payload is verified against the digests carried by the
+/// in-process plan; staged.json and the staged directory are untrusted resume
+/// metadata. A create-new lock file in the root admits one updater at a time.
 pub struct InstallRoot {
     root: PathBuf,
     backup: Option<InstallBackup>,
+    lock: Option<UpdateLock>,
 }
 
 impl InstallRoot {
@@ -1335,6 +1424,7 @@ impl InstallRoot {
         Self {
             root: root.into(),
             backup: None,
+            lock: None,
         }
     }
 
@@ -1348,6 +1438,55 @@ impl InstallRoot {
     #[must_use]
     pub fn has_backup(&self) -> bool {
         self.backup.is_some()
+    }
+
+    /// Returns the lock file path of this install root.
+    #[must_use]
+    pub fn update_lock_path(&self) -> PathBuf {
+        self.root.join(UPDATE_LOCK_FILE)
+    }
+
+    /// Returns true while this installer owns the update lock.
+    #[must_use]
+    pub fn holds_update_lock(&self) -> bool {
+        self.lock.is_some()
+    }
+
+    /// Acquires the cross-process update lock.
+    ///
+    /// The lock is a create-new file in the install root and is held until the
+    /// installer is dropped, which keeps it through self-test and rollback. A
+    /// second updater fails closed; a stale lock must be removed by the
+    /// operator after confirming that no updater is running.
+    pub fn acquire_update_lock(&mut self) -> Result<(), UpdateError> {
+        if self.lock.is_some() {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.root).map_err(|source| io_error(&self.root, source))?;
+        let path = self.update_lock_path();
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let note = format!("pid={}\n", std::process::id());
+                let written = file
+                    .write_all(note.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(source) = written {
+                    let _ = fs::remove_file(&path);
+                    return Err(io_error(&path, source));
+                }
+                self.lock = Some(UpdateLock { path, note });
+                Ok(())
+            }
+            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                Err(UpdateError::UpdateBusy { path })
+            }
+            Err(source) => Err(io_error(&path, source)),
+        }
     }
 
     /// Reads the recorded installed version.
@@ -1370,49 +1509,48 @@ impl InstallRoot {
 
     /// Replaces own artifacts with the staged release.
     ///
-    /// Every staged file is verified again before anything is written, so a
-    /// staging directory modified after stage() cannot be installed.
+    /// Payload is verified against the digests carried by the in-process plan,
+    /// so a staged directory rewritten after stage() cannot be installed.
+    /// staged.json is read only as untrusted resume metadata and never supplies
+    /// a digest.
     pub fn install(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
-        let manifest = read_staged_manifest(&plan.staged_path)?;
-        if manifest.version != plan.target {
-            return Err(UpdateError::StagedVersionMismatch {
-                staged: manifest.version,
-                target: plan.target,
-            });
-        }
-        if manifest.channel != ReleaseChannel::Stable {
-            return Err(UpdateError::UnsupportedChannel(
-                manifest.channel.as_str().to_owned(),
-            ));
+        self.acquire_update_lock()?;
+        if plan.verified.is_empty() {
+            return Err(UpdateError::VerifiedDigestsMissing);
         }
 
-        let mut verified = Vec::with_capacity(manifest.assets.len());
-        for record in &manifest.assets {
-            classify_asset(&record.name)?;
-            let path = plan.staged_path.join(&record.name);
+        // Untrusted resume metadata: used only to detect a stale directory.
+        if let Some(manifest) = read_staged_manifest(&plan.staged_path)? {
+            if manifest.version != plan.target {
+                return Err(UpdateError::StagedVersionMismatch {
+                    staged: manifest.version,
+                    target: plan.target,
+                });
+            }
+        }
+
+        let mut verified = Vec::with_capacity(plan.verified.len());
+        for (name, expected) in &plan.verified {
+            classify_asset(name)?;
+            let path = plan.staged_path.join(name);
             let body = fs::read(&path).map_err(|source| io_error(&path, source))?;
             let digest = sha256(&body);
-            if digest != record.sha256 {
+            if digest != *expected {
                 return Err(UpdateError::ChecksumMismatch {
-                    name: record.name.clone(),
-                    expected: record.sha256,
+                    name: name.clone(),
+                    expected: *expected,
                     actual: digest,
                 });
             }
-            verified.push((record.name.clone(), body));
+            verified.push((name.clone(), body));
         }
-        if verified.is_empty() {
-            return Err(UpdateError::MissingAsset(
-                "release has no installable assets".to_owned(),
-            ));
-        }
-        reject_unrecorded_files(&plan.staged_path, &manifest)?;
+        reject_unrecorded_files(&plan.staged_path, plan)?;
 
         fs::create_dir_all(&self.root).map_err(|source| io_error(&self.root, source))?;
         let backup_dir = self
             .root
             .join(UPDATE_BACKUP_DIR)
-            .join(manifest.version.to_string());
+            .join(plan.target.to_string());
         fs::create_dir_all(&backup_dir).map_err(|source| io_error(&backup_dir, source))?;
 
         let mut existed = Vec::new();
@@ -1439,8 +1577,8 @@ impl InstallRoot {
                 write_atomic(&self.root.join(name), body)?;
             }
             let state = InstallState {
-                version: manifest.version,
-                channel: manifest.channel,
+                version: plan.target,
+                channel: ReleaseChannel::Stable,
             };
             let encoded = serde_json::to_vec_pretty(&state)
                 .map_err(|error| UpdateError::Parse(error.to_string()))?;
@@ -1488,18 +1626,21 @@ impl InstallRoot {
     }
 }
 
-fn read_staged_manifest(directory: &Path) -> Result<StagedManifest, UpdateError> {
+/// Reads staged.json as untrusted resume metadata.
+///
+/// A missing or malformed file is ignored: it can never supply a digest, so it
+/// carries no trust. Only a parseable version mismatch blocks the install.
+fn read_staged_manifest(directory: &Path) -> Result<Option<StagedManifest>, UpdateError> {
     let path = directory.join(STAGED_MANIFEST_FILE);
-    let bytes = fs::read(&path).map_err(|source| io_error(&path, source))?;
-    serde_json::from_slice(&bytes).map_err(|error| {
-        UpdateError::Parse(format!(
-            "{} is not a valid staged manifest: {error}",
-            path.display()
-        ))
-    })
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error(&path, source)),
+    };
+    Ok(serde_json::from_slice(&bytes).ok())
 }
 
-fn reject_unrecorded_files(directory: &Path, manifest: &StagedManifest) -> Result<(), UpdateError> {
+fn reject_unrecorded_files(directory: &Path, plan: &UpdatePlan) -> Result<(), UpdateError> {
     let entries = fs::read_dir(directory).map_err(|source| io_error(directory, source))?;
     for entry in entries {
         let entry = entry.map_err(|source| io_error(directory, source))?;
@@ -1507,7 +1648,7 @@ fn reject_unrecorded_files(directory: &Path, manifest: &StagedManifest) -> Resul
         if name == STAGED_MANIFEST_FILE {
             continue;
         }
-        if !manifest.assets.iter().any(|record| record.name == name) {
+        if !plan.verified.contains_key(&name) {
             return Err(UpdateError::UnrecordedAsset(name));
         }
     }
@@ -1558,6 +1699,8 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
     for ServiceUpdateHost<Control, Probe>
 {
     fn enter_maintenance(&mut self) -> Result<(), UpdateError> {
+        // Serialize updaters before the service is stopped or files change.
+        self.installer.acquire_update_lock()?;
         match self.service.state() {
             ServiceState::Stopped | ServiceState::Paused => Ok(()),
             ServiceState::Running => self.service.pause().map_err(host_error),
@@ -1632,8 +1775,15 @@ pub enum UpdateError {
     },
     /// Expected asset is missing.
     MissingAsset(String),
-    /// Staged directory contains a file that the staging manifest did not record.
+    /// Staged directory contains a file that the verified plan did not record.
     UnrecordedAsset(String),
+    /// Another updater owns the install-root lock.
+    UpdateBusy {
+        /// Lock file that is already held.
+        path: PathBuf,
+    },
+    /// Plan carries no verified digests, so its payload cannot be trusted.
+    VerifiedDigestsMissing,
     /// Asset has no checksum in the manifest.
     MissingChecksum(String),
     /// Manifest has a checksum for an asset that is not listed.
@@ -1728,7 +1878,15 @@ impl fmt::Display for UpdateError {
             Self::MissingAsset(name) => write!(f, "release asset {name} is missing"),
             Self::UnrecordedAsset(name) => write!(
                 f,
-                "staged file {name} is not recorded in {STAGED_MANIFEST_FILE}"
+                "staged file {name} is not recorded in the verified update plan"
+            ),
+            Self::UpdateBusy { path } => write!(
+                f,
+                "another updater holds {}; stop it or remove the stale lock after confirming that no updater runs",
+                path.display()
+            ),
+            Self::VerifiedDigestsMissing => f.write_str(
+                "update plan has no verified digests; refusing to install unverified payload",
             ),
             Self::MissingChecksum(name) => write!(f, "release asset {name} has no checksum"),
             Self::UnknownChecksum(name) => {
