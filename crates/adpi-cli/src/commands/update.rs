@@ -335,6 +335,74 @@ mod tests {
         }
     }
 
+    const CLI_EXE: &[u8] = b"cli-exe-v2";
+    const CLI_SERVICE: &str = "version = 1\n";
+    const CLI_DOMAINS: &str = "version = 1\n\n[[rules]]\npattern = \"example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
+    const CLI_STRATEGIES: &str = "version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\nsplit_offset = 1\nrepeat = 1\n";
+
+    /// Release shaped like the packaging script: flat configs, the CLI binary
+    /// from the build output and no adpi-service.exe while that binary is not a
+    /// built target.
+    fn cli_release_routes() -> BTreeMap<String, Vec<u8>> {
+        let files: [(&str, &[u8]); 4] = [
+            ("adpi-cli.exe", CLI_EXE),
+            ("service.toml", CLI_SERVICE.as_bytes()),
+            ("domains.toml", CLI_DOMAINS.as_bytes()),
+            ("strategies.toml", CLI_STRATEGIES.as_bytes()),
+        ];
+        let mut checksums = serde_json::Map::new();
+        let mut assets = Vec::new();
+        let mut subjects = Vec::new();
+        let mut routes = BTreeMap::new();
+        for (name, body) in files {
+            let digest = sha256(body).to_string();
+            let url = format!(
+                "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v{VERSION}/{name}"
+            );
+            checksums.insert(name.to_owned(), json!(digest));
+            assets.push(json!({ "name": name, "url": url, "size": body.len() }));
+            subjects.push(json!({ "name": name, "sha256": digest }));
+            routes.insert(url, body.to_vec());
+        }
+        let manifest = json!({
+            "version": VERSION,
+            "channel": "stable",
+            "assets": assets,
+            "checksums": serde_json::Value::Object(checksums),
+            "attestation": {
+                "predicate_type": "https://github.com/RomaFka28/AdaptiveDPI/release-attestation/v1",
+                "subjects": subjects,
+                "signature": "UNSIGNED-DO-NOT-PUBLISH"
+            }
+        })
+        .to_string();
+
+        let mut index_assets = vec![json!({
+            "name": "release.json",
+            "browser_download_url": manifest_url(),
+            "size": manifest.len()
+        })];
+        for (name, body) in files {
+            index_assets.push(json!({
+                "name": name,
+                "browser_download_url": format!(
+                    "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v{VERSION}/{name}"
+                ),
+                "size": body.len()
+            }));
+        }
+        let index = json!({
+            "tag_name": format!("v{VERSION}"),
+            "draft": false,
+            "prerelease": false,
+            "assets": index_assets
+        })
+        .to_string();
+        routes.insert(LATEST_STABLE_RELEASE_URL.to_owned(), index.into_bytes());
+        routes.insert(manifest_url(), manifest.into_bytes());
+        routes
+    }
+
     fn options(root: &Path, check: bool) -> UpdateOptions {
         UpdateOptions {
             check,
@@ -462,6 +530,46 @@ mod tests {
     }
 
     #[test]
+    fn release_with_cli_binary_and_flat_configs_installs_into_the_root() {
+        let root = temp_dir("cli-assets-root");
+        seed_installed(&root, "0.1.0");
+        let options = options(&root, false);
+        let transport = FakeTransport {
+            routes: cli_release_routes(),
+            requests: Vec::new(),
+        };
+
+        let outcome = run_update(
+            &options,
+            transport,
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap();
+
+        let report = outcome.report.expect("update report");
+        assert_eq!(report.status, UpdateStatus::Installed);
+        assert_eq!(fs::read(root.join("adpi-cli.exe")).unwrap(), CLI_EXE);
+        assert_eq!(
+            fs::read_to_string(root.join("strategies.toml")).unwrap(),
+            CLI_STRATEGIES
+        );
+        assert_eq!(
+            InstallRoot::new(&root)
+                .installed_state()
+                .unwrap()
+                .unwrap()
+                .version,
+            ReleaseVersion::new(0, 2, 0)
+        );
+        assert!(!root.join(".update-backup").exists());
+        assert!(!root.join(UPDATE_LOCK_FILE).exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn corrupt_install_state_blocks_update() {
         let root = temp_dir("corrupt-state");
         fs::write(root.join("install.json"), b"not-json").unwrap();
@@ -576,7 +684,9 @@ mod tests {
         let state = InstallRoot::new(&root).installed_state().unwrap();
         assert_eq!(state.unwrap().version, ReleaseVersion::new(0, 2, 0));
         assert!(!root.join(UPDATE_LOCK_FILE).exists());
-        assert!(root.join(".update-backup").is_dir());
+        // A committed update drops the rollback backup instead of leaving it
+        // behind in the protected install root.
+        assert!(!root.join(".update-backup").exists());
 
         let _ = fs::remove_dir_all(root);
     }

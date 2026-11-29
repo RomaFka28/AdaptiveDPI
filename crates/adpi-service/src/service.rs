@@ -3,9 +3,10 @@
 use std::fmt;
 
 /// Состояние сервиса.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ServiceState {
     /// Сервис остановлен.
+    #[default]
     Stopped,
     /// Сервис принимает трафик.
     Running,
@@ -46,6 +47,14 @@ pub trait ServiceControl {
     fn stop(&mut self) -> Result<(), ServiceError>;
     /// Выполняет terminal shutdown.
     fn shutdown(&mut self) -> Result<(), ServiceError>;
+    /// Читает реальное состояние службы из SCM.
+    ///
+    /// Локальный state machine не угадывает: updater обязан опросить SCM и
+    /// отказаться от замены файлов, если реальное состояние прочитать нельзя.
+    /// Адаптер обязан отображать «служба не установлена» в Stopped, а
+    /// переходные состояния возвращать как Stopping: stop() должен дождаться
+    /// фактической остановки, иначе updater откажется менять файлы.
+    fn query_state(&mut self) -> Result<ServiceState, ServiceError>;
 }
 
 /// Lifecycle обёртка над SCM.
@@ -76,6 +85,16 @@ impl<Control: ServiceControl> ServiceHost<Control> {
     #[must_use]
     pub const fn control(&self) -> &Control {
         &self.control
+    }
+
+    /// Перечитывает реальное состояние из control и синхронизирует его.
+    ///
+    /// Вызывается перед lifecycle-решениями updater-а: локальное поле не
+    /// является источником истины о том, запущена ли служба.
+    pub fn refresh_state(&mut self) -> Result<ServiceState, ServiceError> {
+        let state = self.control.query_state()?;
+        self.state = state;
+        Ok(state)
     }
 
     /// Запускает сервис; повторный start является no-op.
@@ -146,13 +165,28 @@ impl<Control: ServiceControl> ServiceHost<Control> {
 pub struct FakeControl {
     calls: Vec<&'static str>,
     fail_next: Option<&'static str>,
+    state: ServiceState,
+    queries: usize,
+    ineffective_stop: bool,
 }
 
 impl FakeControl {
-    /// Создаёт fake control.
+    /// Создаёт fake control с остановленной службой.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Создаёт fake control, чей SCM уже сообщает Running.
+    ///
+    /// Локальный ServiceHost при этом ещё считает службу остановленной, ровно
+    /// как updater, запущенный при работающей службе.
+    #[must_use]
+    pub fn running() -> Self {
+        Self {
+            state: ServiceState::Running,
+            ..Self::default()
+        }
     }
 
     /// Заставляет следующий вызов указанного метода завершиться ошибкой.
@@ -160,10 +194,24 @@ impl FakeControl {
         self.fail_next = Some(method);
     }
 
+    /// Делает stop успешным, но не меняющим реальное состояние SCM.
+    ///
+    /// Так выглядит служба, которую SCM не остановил: updater обязан заметить
+    /// это до замены файлов.
+    pub fn stop_is_ineffective(&mut self) {
+        self.ineffective_stop = true;
+    }
+
     /// Возвращает последовательность вызванных методов.
     #[must_use]
     pub fn calls(&self) -> Vec<&'static str> {
         self.calls.clone()
+    }
+
+    /// Возвращает число запросов реального состояния.
+    #[must_use]
+    pub const fn queries(&self) -> usize {
+        self.queries
     }
 
     fn invoke(&mut self, method: &'static str) -> Result<(), ServiceError> {
@@ -178,15 +226,32 @@ impl FakeControl {
 
 impl ServiceControl for FakeControl {
     fn start(&mut self) -> Result<(), ServiceError> {
-        self.invoke("start")
+        self.invoke("start")?;
+        self.state = ServiceState::Running;
+        Ok(())
     }
 
     fn stop(&mut self) -> Result<(), ServiceError> {
-        self.invoke("stop")
+        self.invoke("stop")?;
+        if !self.ineffective_stop {
+            self.state = ServiceState::Stopped;
+        }
+        Ok(())
     }
 
     fn shutdown(&mut self) -> Result<(), ServiceError> {
-        self.invoke("shutdown")
+        self.invoke("shutdown")?;
+        self.state = ServiceState::Stopped;
+        Ok(())
+    }
+
+    fn query_state(&mut self) -> Result<ServiceState, ServiceError> {
+        self.queries += 1;
+        if self.fail_next == Some("query") {
+            self.fail_next = None;
+            return Err(ServiceError::Control("fake query failure".to_owned()));
+        }
+        Ok(self.state)
     }
 }
 

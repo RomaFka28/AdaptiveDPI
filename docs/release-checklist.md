@@ -20,6 +20,10 @@
 ## Updates / packaging
 
 - [ ] Checksum/attestation verification проходит.
+- [ ] Asset contract updater-а совпадает с `scripts/release.ps1`: flat-имена (`adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`, `strategies.toml`), `size` = длина упакованного файла (> 0), бинарники только из cargo `compiler-artifact`.
+- [ ] Blocker: `adpi-service.exe` пока не build-target, поэтому релиз содержит только `adpi-cli.exe` и конфиги; замена service-бинарника не проверена до появления этого target.
+- [ ] Service не заменяется файлами, пока SCM не подтвердил остановку (updater опрашивает реальное состояние и падает closed).
+- [ ] Самообновление `adpi-cli.exe`: running image переименовывается в уникальный `.old`; если Windows не даёт переименовать — `SelfUpdateRequiresRestart` до изменения файлов.
 - [ ] Self-test failure откатывает previous version.
 - [ ] WinDivert не обновляется auto-updater.
 - [ ] Installer скачивает официальный подписанный WinDivert и проверяет подпись/хэш.
