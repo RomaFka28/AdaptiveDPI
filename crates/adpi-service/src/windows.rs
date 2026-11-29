@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
+use adpi_config::{FileConfigStore, SystemClock};
 use adpi_ipc::LocalEndpoint;
 use adpi_win::eventlog::{
     log_ipc_failure, log_startup_failure, EventLevel, EventLogSink, WindowsEventLog, EVENT_SOURCE,
@@ -156,6 +157,15 @@ impl WindowsLifecycle {
             resolve_validated_owner_sid(explicit.as_deref(), program_data.as_deref(), &process_sid)
                 .map_err(|error| format!("owner SID: {error}"))?;
 
+        let data_dir = program_data
+            .as_deref()
+            .ok_or_else(|| "ProgramData environment variable is missing".to_owned())?
+            .join("AdaptiveDPI");
+        let config_store = Arc::new(
+            FileConfigStore::open(data_dir, Arc::new(SystemClock::new()))
+                .map_err(|error| format!("configuration store: {error}"))?,
+        );
+
         let endpoint =
             LocalEndpoint::new(owner_sid).map_err(|error| format!("owner SID: {error}"))?;
         let server = PipeServer::bind_endpoint(&endpoint, DEFAULT_MAX_INSTANCES)
@@ -171,6 +181,7 @@ impl WindowsLifecycle {
         // log-tail reads the same rolling audit log the AuditLogger writes.
         let app = Arc::new(
             ServiceApp::new(Some(endpoint.pipe_name().to_owned()))
+                .with_config_store(config_store)
                 .with_log_dir(adpi_win::audit::default_log_directory()),
         );
         self.start_bound(

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use adpi_config::canonical_domain_pattern;
+use adpi_config::{canonical_domain_pattern, ConfigBundle, ConfigStore, FileConfigStore};
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
     MAX_FRAME_SIZE, PROTOCOL_VERSION,
@@ -137,6 +137,10 @@ fn canonical_domain(value: &str) -> Result<String, ErrorPayload> {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn config_version(store: &impl ConfigStore) -> u64 {
+    store.current_version().get()
 }
 
 fn now_unix() -> u64 {
@@ -417,6 +421,7 @@ pub struct ServiceApp {
     host: Mutex<ServiceHost<LocalControl>>,
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
     domains: Mutex<BTreeSet<String>>,
+    config_store: Option<Arc<FileConfigStore>>,
     log: Mutex<VecDeque<String>>,
     log_dir: Option<PathBuf>,
     shutdown: ShutdownSignal,
@@ -434,6 +439,7 @@ impl ServiceApp {
             host: Mutex::new(ServiceHost::new(LocalControl::default())),
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
+            config_store: None,
             log: Mutex::new(VecDeque::new()),
             log_dir: None,
             shutdown: ShutdownSignal::new(),
@@ -461,6 +467,22 @@ impl ServiceApp {
     pub fn with_log_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.log_dir = Some(directory.into());
         self
+    }
+
+    /// Подключает файловое хранилище и загружает его активные domain patterns.
+    #[must_use]
+    pub fn with_config_store(mut self, store: Arc<FileConfigStore>) -> Self {
+        self.replace_domains_from_bundle(&store.current());
+        self.config_store = Some(store);
+        self
+    }
+
+    fn replace_domains_from_bundle(&self, bundle: &ConfigBundle) {
+        *lock(&self.domains) = bundle
+            .domains
+            .iter()
+            .map(|rule| rule.pattern.clone())
+            .collect();
     }
 
     /// Возвращает каталог rolling-лога, если он подключён.
@@ -553,7 +575,7 @@ impl ServiceApp {
         // драйвера. driver_composition=false прямо говорит, что production
         // Pipeline/Selector/WinDivert в этом билде не собраны, поэтому нули
         // честны и не должны читаться как «потерь не было».
-        json!({
+        let mut status = json!({
             "service": "AdaptiveDPI",
             "version": env!("CARGO_PKG_VERSION"),
             "state": state,
@@ -573,17 +595,35 @@ impl ServiceApp {
                 "driver_composition": false,
                 "snapshot": self.metrics.snapshot(),
             },
-        })
+        });
+        if let Some(store) = &self.config_store {
+            status["config"] = json!({
+                "storage": "file",
+                "version": config_version(store.as_ref()),
+            });
+        }
+        status
     }
 
     fn domains_json(&self) -> Value {
         let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
+        let (storage, reason) = if self.config_store.is_some() {
+            (
+                "file",
+                "domain rules are not applied to traffic; the packet pipeline is not attached in this build",
+            )
+        } else {
+            (
+                "memory_only",
+                "domain rules are stored in memory; the packet pipeline is not attached in this build",
+            )
+        };
         json!({
             "domains": domains,
             "count": domains.len(),
-            "storage": "memory_only",
+            "storage": storage,
             "applied": false,
-            "reason": "domain rules are stored in memory; the packet pipeline is not attached in this build"
+            "reason": reason
         })
     }
 
@@ -631,18 +671,23 @@ impl App for ServiceApp {
     }
 
     fn doctor(&self) -> AppResult {
-        // Служба знает только собственное состояние. Драйвер, конфигурацию,
-        // конфликты и fail-open она не наблюдает, поэтому непроверенное
-        // остаётся неизвестным, а не выдаётся за успех.
+        // Driver, conflicts and fail-open remain unobserved. A connected
+        // store has already validated its active snapshot, so only the
+        // configuration check can be reported as valid here.
         let service = match lock(&self.host).state() {
             ServiceState::Running => ServiceCheck::Running,
             ServiceState::Paused => ServiceCheck::Paused,
             ServiceState::Stopped | ServiceState::Stopping => ServiceCheck::Stopped,
         };
+        let config = if self.config_store.is_some() {
+            ConfigCheck::Valid
+        } else {
+            ConfigCheck::Unknown
+        };
         let report = DoctorReport {
             service,
             driver: DriverCheck::Unknown,
-            config: ConfigCheck::Unknown,
+            config,
             conflicts: ConflictReport::default(),
             fail_open: FailOpenCheck::Unknown,
         };
@@ -656,10 +701,27 @@ impl App for ServiceApp {
                 "config_path_required",
                 "config validate needs a directory and is served by the local CLI",
             )),
-            ConfigCommand::Apply(_) => Err(error(
-                "config_apply_unavailable",
-                "configuration reload is not wired to the pipeline in this build",
-            )),
+            ConfigCommand::Apply(path) => {
+                let store = self.config_store.as_ref().ok_or_else(|| {
+                    error(
+                        "config_apply_unavailable",
+                        "configuration reload is not wired to the pipeline in this build",
+                    )
+                })?;
+                let candidate = ConfigBundle::load(Path::new(path))
+                    .map_err(|failure| error("invalid_config", failure.to_string()))?;
+                let report = store
+                    .apply(candidate)
+                    .map_err(|failure| error("invalid_config", failure.to_string()))?;
+                self.replace_domains_from_bundle(&store.current());
+                Ok(json!({
+                    "scope": "control_plane",
+                    "old_version": report.old_version.get(),
+                    "new_version": report.new_version.get(),
+                    "warnings": report.warnings,
+                    "applied": false,
+                }))
+            }
         }
     }
 
