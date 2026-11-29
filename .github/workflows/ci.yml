@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install MSRV toolchain
-        run: rustup toolchain install 1.83.0 --profile minimal
+        run: rustup toolchain install 1.83.0 --profile minimal --target x86_64-pc-windows-gnu
       - name: Check workspace on MSRV
         run: cargo +1.83.0 check --workspace --locked
 
