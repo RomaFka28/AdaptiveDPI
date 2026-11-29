@@ -1,12 +1,13 @@
-//! Deterministic fake ports and the replay handler contract.
+//! Deterministic fake ports, the replay handler contract and the replay runner.
 //!
 //! Everything in this module is test support: the fakes never open a socket,
 //! start a thread, sleep or load a driver, so a replay run is reproducible and
-//! safe to execute in CI. Tasks 5-13 reuse the same fakes instead of inventing
-//! their own.
+//! safe to execute in CI. The scenario, report and runner live here (not in a
+//! test target) so Tasks 5-13 can reuse them instead of copying code.
 
 pub mod clock;
 pub mod metrics;
+pub mod replay;
 pub mod sink;
 pub mod source;
 
@@ -16,19 +17,35 @@ use adpi_model::PacketRecord;
 
 pub use clock::FakeClock;
 pub use metrics::FakeMetrics;
-pub use sink::FakePacketSink;
+pub use replay::{
+    run_replay, run_replay_with_source, run_replay_with_source_and_sink, ReplayReport,
+    ReplayScenario, MAX_REPLAY_PACKETS, REPLAY_TICK,
+};
+pub use sink::{FakePacketSink, FakeSinkError};
 pub use source::{FakePacketSource, FakeSourceError};
 
-use crate::{Clock, Metrics};
+use crate::{Clock, Metrics, PacketSink};
 
 /// How the handler treated one replayed packet.
+///
+/// The disposition is a claim, not evidence: the runner checks the sink records
+/// written while handling the packet and counts a violation when the claim and
+/// the bytes disagree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayDisposition {
     /// The packet continued on its original path without byte changes.
+    ///
+    /// The handler must write the original packet exactly once to the sink. A
+    /// Forwarded disposition with no write, or with different bytes, is an
+    /// egress violation and fails the replay gate.
     Forwarded,
-    /// The handler mutated the packet and reinjected it through the sink.
+    /// The handler emitted one or more replacement packets through the sink.
+    ///
+    /// One input may produce several outputs (for example a split), so the
+    /// report counts writes rather than dispositions. An Injected disposition
+    /// with no write is an egress violation.
     Injected,
-    /// The handler dropped the packet.
+    /// The handler dropped the packet and wrote nothing.
     ///
     /// A fail-open MVP pipeline never drops traffic on purpose, so a replay
     /// report reads zero here. The variant exists so a handler that does drop is
@@ -82,8 +99,12 @@ impl<'a> ReplayContext<'a> {
     }
 
     /// Writes a packet to the fake sink.
-    pub fn inject(&mut self, packet: &PacketRecord) {
-        self.sink.push(packet.clone());
+    ///
+    /// The result is the sink result, not a replay decision: a handler may
+    /// report the error, and the runner also fail-opens the original packet
+    /// after observing a sink error, so a failed write never loses traffic.
+    pub fn inject(&mut self, packet: &PacketRecord) -> Result<(), FakeSinkError> {
+        self.sink.send(packet)
     }
 }
 
@@ -93,6 +114,11 @@ impl<'a> ReplayContext<'a> {
 /// so the replay harness does not depend on the pipeline module and the
 /// pipeline does not depend on the fixtures. Implementations must be
 /// deterministic: the harness gives them a fixed clock tick and no real I/O.
+///
+/// Egress contract: a Forwarded packet must be written unchanged exactly once, an
+/// Injected packet must be written at least once, and a Dropped packet must not
+/// be written. The runner verifies that contract per packet and counts any
+/// disagreement as an egress violation.
 pub trait ReplayHandler {
     /// Handles one packet and reports what happened to it.
     fn handle(
