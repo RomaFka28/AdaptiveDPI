@@ -368,6 +368,14 @@ impl ServiceControl for LocalControl {
         self.calls += 1;
         Ok(())
     }
+
+    /// Локальный режим не имеет handle к SCM: вызывающий код живёт в самом
+    /// сервисном процессе, поэтому реальное состояние — Running. Updater с
+    /// таким control-ом обязан отказаться от замены файлов: stop здесь ничего
+    /// не останавливает, и следующий query снова вернёт Running.
+    fn query_state(&mut self) -> Result<ServiceState, ServiceError> {
+        Ok(ServiceState::Running)
+    }
 }
 
 /// Реализация `App` для сервисного процесса.

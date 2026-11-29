@@ -25,6 +25,20 @@
 //! This build ships FailClosedTrust only, because a real Ed25519/RSA verifier
 //! would require a new dependency and a pinned release key. Until the
 //! production verifier is wired, every update is refused before download.
+//!
+//! Asset contract: the manifest lists flat asset names only —
+//! `adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`,
+//! `strategies.toml`. Packaging is owned by the final Task 16
+//! `scripts/release.ps1`, which copies both executables from cargo
+//! `compiler-artifact` messages, declares every packaged file length as `size`
+//! and computes the checksums over exactly those bytes. This module only
+//! validates and consumes that contract; it never repackages, renames or
+//! rewrites the producer output, and a zero or missing size is refused.
+//!
+//! The updater owns the local install root, so it also has to survive
+//! `adpi-cli.exe` updating itself: the running image is renamed to a unique old
+//! path before the new file is written, and a rename that Windows refuses fails
+//! closed with SelfUpdateRequiresRestart before any installed file changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -34,7 +48,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use adpi_config::{ConfigBundle, DomainsFile, ServiceConfig, StrategiesFile, SCHEMA_VERSION};
+use adpi_config::{
+    migrate_service_toml, ConfigBundle, DomainsFile, StrategiesFile, SCHEMA_VERSION, SERVICE_FILE,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -60,6 +76,11 @@ pub const RELEASE_REPOSITORY: &str = "RomaFka28/AdaptiveDPI";
 /// Prefix every GitHub-hosted release asset of that repository must use.
 const GITHUB_RELEASE_DOWNLOAD_PREFIX: &str =
     "https://github.com/RomaFka28/AdaptiveDPI/releases/download/";
+
+/// Maximum number of staging attempts kept next to the install root.
+pub const MAX_STAGED_DIRECTORIES: usize = 4;
+/// Maximum number of version directories kept under UPDATE_BACKUP_DIR.
+pub const MAX_BACKUP_VERSIONS: usize = 2;
 
 /// Maximum accepted size of the release index or manifest.
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -508,7 +529,11 @@ pub struct ReleaseAsset {
     pub name: String,
     /// HTTPS download location on GitHub.
     pub url: String,
-    /// Declared size in bytes; zero means not declared.
+    /// Declared size in bytes; required in the manifest.
+    ///
+    /// A missing field is a parse error and zero is rejected: an unmeasured
+    /// artifact cannot be verified against a downloaded length, so a release
+    /// without a real size fails closed before download.
     pub size: u64,
 }
 
@@ -656,6 +681,9 @@ impl ReleaseMetadata {
                     reason: format!("asset {} is listed twice", asset.name),
                 });
             }
+            if asset.size == 0 {
+                return Err(UpdateError::EmptyAsset(asset.name.clone()));
+            }
             if !self.checksums.contains_key(&asset.name) {
                 return Err(UpdateError::MissingChecksum(asset.name.clone()));
             }
@@ -765,9 +793,10 @@ pub trait ReleaseTransport {
 #[derive(Deserialize)]
 struct ReleaseIndex {
     tag_name: String,
-    #[serde(default)]
+    // Both markers are required: an index that omits draft or prerelease
+    // cannot be proven stable, so it is rejected instead of being defaulted to
+    // "published stable".
     draft: bool,
-    #[serde(default)]
     prerelease: bool,
     #[serde(default)]
     assets: Vec<ReleaseIndexAsset>,
@@ -911,7 +940,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
                     url: asset.url.clone(),
                 });
             }
-            if asset.size != 0 && indexed.size != 0 && asset.size != indexed.size {
+            if indexed.size != 0 && asset.size != indexed.size {
                 return Err(UpdateError::AssetSizeMismatch {
                     name: asset.name.clone(),
                     declared: indexed.size,
@@ -944,7 +973,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             let kind = classify_asset(&asset.name)?;
             let response = self.get_bytes(&asset.url, MAX_ASSET_BYTES)?;
             let actual = u64::try_from(response.len()).unwrap_or(u64::MAX);
-            if asset.size != 0 && asset.size != actual {
+            if asset.size != actual {
                 return Err(UpdateError::AssetSizeMismatch {
                     name: asset.name.clone(),
                     declared: asset.size,
@@ -1013,6 +1042,10 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         let encoded = serde_json::to_vec_pretty(&manifest)
             .map_err(|error| UpdateError::Parse(error.to_string()))?;
         write_atomic(&directory.join(STAGED_MANIFEST_FILE), &encoded)?;
+        // Bounded staging: a crashed updater must not leave an unbounded pile of
+        // attempt directories next to the install root. The newest attempts,
+        // including this one, stay available for resume and diagnostics.
+        prune_staging_directories(staging_root, MAX_STAGED_DIRECTORIES);
 
         Ok(StagedRelease {
             version: metadata.version,
@@ -1113,7 +1146,12 @@ fn validate_config_assets(downloads: &[Download]) -> Result<(), UpdateError> {
         }
     }
     if let Some(download) = service {
-        let file: ServiceConfig = parse_document("service.toml", &download.body)?;
+        // Same migration as the config store: a legacy service document
+        // without a version field defaults to the current schema, everything
+        // else is rejected instead of guessed.
+        let text = document_text(SERVICE_FILE, &download.body)?;
+        let (file, _warnings) = migrate_service_toml(text)
+            .map_err(|error| UpdateError::InvalidConfig(error.to_string()))?;
         if file.version != SCHEMA_VERSION {
             return Err(UpdateError::InvalidConfig(format!(
                 "service.toml declares schema version {} instead of {SCHEMA_VERSION}",
@@ -1298,6 +1336,16 @@ pub trait UpdateHost {
     fn restore_previous(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError>;
     /// Leaves maintenance mode after a successful commit.
     fn leave_maintenance(&mut self) -> Result<(), UpdateError>;
+    /// Drops the rollback backup after a committed update.
+    ///
+    /// The default keeps hosts without file state unchanged. A leftover backup
+    /// is safe, so a commit failure never turns an installed update into an
+    /// error; it is reported by the next run instead. Once committed, the
+    /// automatic rollback copy is gone and manual rollback relies on an
+    /// operator-made LKG backup.
+    fn commit(&mut self) -> Result<(), UpdateError> {
+        Ok(())
+    }
 }
 
 /// Runs the update state machine.
@@ -1334,13 +1382,25 @@ pub fn apply_update<Host: UpdateHost>(
         return Ok(rollback(host, plan, error));
     }
 
-    host.leave_maintenance()?;
-    Ok(UpdateReport {
+    let report = UpdateReport {
         status: UpdateStatus::Installed,
         previous_version: plan.current,
         installed_version: plan.target,
         rollback: RollbackOutcome::NotNeeded,
-    })
+    };
+    if let Err(error) = host.leave_maintenance() {
+        // The files are installed and self-tested; only the lifecycle step
+        // failed. Keep the report so the caller sees the committed version.
+        return Err(UpdateError::MaintenanceNotRestored {
+            report: Box::new(report),
+            error: error.to_string(),
+        });
+    }
+    // A backup that cannot be removed is evidence, not a failed update: the
+    // next run prunes it. Only commit after leaving maintenance so a failed
+    // leave keeps the backup available for an operator.
+    let _ = host.commit();
+    Ok(report)
 }
 
 fn rollback<Host: UpdateHost>(
@@ -1349,7 +1409,25 @@ fn rollback<Host: UpdateHost>(
     cause: UpdateError,
 ) -> UpdateReport {
     let reason = cause.to_string();
-    let _ = host.stop_service();
+    if let Err(stop_error) = host.stop_service() {
+        // The service may still be running, so a restored file is not a clean
+        // rollback. Try the restore for recovery, but never label this state
+        // RolledBack: report the broken root instead.
+        let error = match host.restore_previous(plan) {
+            Ok(()) => format!(
+                "the service did not stop ({stop_error}); the install root was restored under a running service"
+            ),
+            Err(restore_error) => format!(
+                "the service did not stop ({stop_error}) and the restore failed: {restore_error}"
+            ),
+        };
+        return UpdateReport {
+            status: UpdateStatus::RollbackFailed,
+            previous_version: plan.current,
+            installed_version: plan.target,
+            rollback: RollbackOutcome::Failed { reason, error },
+        };
+    }
     match host.restore_previous(plan) {
         Ok(()) => match host.start_service() {
             Ok(()) => {
@@ -1391,6 +1469,25 @@ struct InstallBackup {
     existed: Vec<String>,
     installed: Vec<String>,
     previous_state: Option<Vec<u8>>,
+    /// Running image that was renamed aside, with the asset name it belongs to.
+    self_image_old: Option<(String, PathBuf)>,
+}
+
+/// Internal failure injected into the file installer.
+///
+/// Test seam only. It is compiled in every profile so debug and release test
+/// runs keep the same coverage, but production code never constructs it: the
+/// installer only consults the explicitly injected list, so a variant has no
+/// effect unless a test first calls InstallRoot::inject_fault.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallFault {
+    /// Fail the atomic write of this asset.
+    WriteAsset(String),
+    /// Fail copying this asset back from the rollback backup.
+    RestoreAsset(String),
+    /// Fail renaming the running image out of the way.
+    RunningImageRename(String),
 }
 
 /// RAII guard of the cross-process update lock.
@@ -1427,10 +1524,18 @@ impl Drop for UpdateLock {
 /// INSTALL_STATE_FILE. Payload is verified against the digests carried by the
 /// in-process plan; staged.json and the staged directory are untrusted resume
 /// metadata. A create-new lock file in the root admits one updater at a time.
+///
+/// Windows cannot overwrite a running executable, so a plan that replaces the
+/// current process image renames that image to a unique old path first. If the
+/// rename is refused the install fails closed with SelfUpdateRequiresRestart
+/// before any installed file is modified.
 pub struct InstallRoot {
     root: PathBuf,
     backup: Option<InstallBackup>,
     lock: Option<UpdateLock>,
+    running_image: Option<PathBuf>,
+    /// Faults injected by tests; always empty in production.
+    faults: Vec<InstallFault>,
 }
 
 impl InstallRoot {
@@ -1440,7 +1545,29 @@ impl InstallRoot {
             root: root.into(),
             backup: None,
             lock: None,
+            running_image: std::env::current_exe().ok(),
+            faults: Vec::new(),
         }
+    }
+
+    /// Overrides the running image that self-update handling protects.
+    ///
+    /// Tests point this at the staged `adpi-cli.exe` they created; the CLI
+    /// keeps the default current_exe.
+    #[must_use]
+    pub fn with_running_image(mut self, path: impl Into<PathBuf>) -> Self {
+        self.running_image = Some(path.into());
+        self
+    }
+
+    /// Injects one internal failure for tests.
+    ///
+    /// Test seam, compiled in every profile so debug and release test runs keep
+    /// the same coverage. It has no effect unless a test explicitly calls it:
+    /// production code never does and the injected list starts empty.
+    #[doc(hidden)]
+    pub fn inject_fault(&mut self, fault: InstallFault) {
+        self.faults.push(fault);
     }
 
     /// Returns the install root.
@@ -1508,15 +1635,7 @@ impl InstallRoot {
     pub fn installed_state(&self) -> Result<Option<InstallState>, UpdateError> {
         let path = self.root.join(INSTALL_STATE_FILE);
         match fs::read(&path) {
-            Ok(bytes) => {
-                let state: InstallState = serde_json::from_slice(&bytes).map_err(|error| {
-                    UpdateError::Parse(format!(
-                        "{} is not a valid install state: {error}",
-                        path.display()
-                    ))
-                })?;
-                Ok(Some(state))
-            }
+            Ok(bytes) => Ok(Some(parse_install_state(&path, &bytes)?)),
             Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(io_error(&path, source)),
         }
@@ -1527,7 +1646,9 @@ impl InstallRoot {
     /// Payload is verified against the digests carried by the in-process plan,
     /// so a staged directory rewritten after stage() cannot be installed.
     /// staged.json is read only as untrusted resume metadata and never supplies
-    /// a digest.
+    /// a digest. The recorded install state is re-read under the lock, so a plan
+    /// built before another process installed a version cannot silently
+    /// downgrade or skip an installation.
     pub fn install(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
         self.acquire_update_lock()?;
         if plan.verified.is_empty() {
@@ -1566,12 +1687,29 @@ impl InstallRoot {
         // rollback would silently restore or drop an install record it cannot
         // interpret.
         let previous_state = read_previous_install_state(&state_path)?;
+        // Re-read the record under the lock: the plan may have been built
+        // before another updater moved the install root.
+        if let Some(bytes) = previous_state.as_deref() {
+            let recorded = parse_install_state(&state_path, bytes)?;
+            if recorded.version > plan.target {
+                return Err(UpdateError::Downgrade {
+                    current: recorded.version,
+                    target: plan.target,
+                });
+            }
+            if recorded.version != plan.current {
+                return Err(UpdateError::StaleInstallState {
+                    planned: plan.current,
+                    recorded: recorded.version,
+                });
+            }
+        }
 
         fs::create_dir_all(&self.root).map_err(|source| io_error(&self.root, source))?;
-        let backup_dir = self
-            .root
-            .join(UPDATE_BACKUP_DIR)
-            .join(plan.target.to_string());
+        self.prune_old_images();
+        let backup_root = self.root.join(UPDATE_BACKUP_DIR);
+        let backup_dir = backup_root.join(plan.target.to_string());
+        let backup_preexisted = backup_dir.exists();
         fs::create_dir_all(&backup_dir).map_err(|source| io_error(&backup_dir, source))?;
 
         let mut existed = Vec::new();
@@ -1583,42 +1721,143 @@ impl InstallRoot {
                 existed.push(name.clone());
             }
         }
+
+        // A running image cannot be overwritten in place on Windows, but it can
+        // be renamed. Move it aside before the new file is written and fail
+        // closed without modifying any installed file if Windows refuses.
+        let mut self_image_old = None;
+        for (name, _) in &verified {
+            let target = self.root.join(name);
+            if !is_running_image(&target, self.running_image.as_deref()) {
+                continue;
+            }
+            if self.take_fault(&InstallFault::RunningImageRename(name.clone())) {
+                discard_new_backup_dir(&backup_dir, backup_preexisted);
+                return Err(UpdateError::SelfUpdateRequiresRestart {
+                    path: target,
+                    message: "injected rename failure".to_owned(),
+                });
+            }
+            let old = old_image_path(&self.root, name);
+            match fs::rename(&target, &old) {
+                Ok(()) => self_image_old = Some((name.clone(), old)),
+                Err(source) => {
+                    discard_new_backup_dir(&backup_dir, backup_preexisted);
+                    return Err(UpdateError::SelfUpdateRequiresRestart {
+                        path: target,
+                        message: source.to_string(),
+                    });
+                }
+            }
+        }
+
         let installed: Vec<String> = verified.iter().map(|(name, _)| name.clone()).collect();
         self.backup = Some(InstallBackup {
             directory: backup_dir,
             existed,
             installed,
             previous_state,
+            self_image_old,
         });
 
-        let write = (|| -> Result<(), UpdateError> {
-            for (name, body) in &verified {
-                write_atomic(&self.root.join(name), body)?;
+        let mut failure = None;
+        for (name, body) in &verified {
+            if self.take_fault(&InstallFault::WriteAsset(name.clone())) {
+                failure = Some(UpdateError::Io {
+                    path: self.root.join(name),
+                    message: "injected write failure".to_owned(),
+                });
+                break;
             }
+            if let Err(error) = write_atomic(&self.root.join(name), body) {
+                failure = Some(error);
+                break;
+            }
+        }
+        if failure.is_none() {
             let state = InstallState {
                 version: plan.target,
                 channel: ReleaseChannel::Stable,
             };
             let encoded = serde_json::to_vec_pretty(&state)
                 .map_err(|error| UpdateError::Parse(error.to_string()))?;
-            write_atomic(&state_path, &encoded)
-        })();
-        if let Err(error) = write {
-            let _ = self.restore();
-            return Err(error);
+            if let Err(error) = write_atomic(&state_path, &encoded) {
+                failure = Some(error);
+            }
         }
+        if let Some(cause) = failure {
+            return match self.restore() {
+                Ok(()) => Err(cause),
+                Err(error) => Err(UpdateError::RestoreFailed {
+                    cause: cause.to_string(),
+                    error: error.to_string(),
+                }),
+            };
+        }
+
+        self.release_self_image();
+        self.prune_backups(MAX_BACKUP_VERSIONS);
         Ok(())
     }
 
     /// Restores the previous version from the last backup.
     ///
     /// Without a backup this is a no-op, which keeps the state machine working
-    /// when the failure happened before anything was replaced.
+    /// when the failure happened before anything was replaced. A failed restore
+    /// keeps the backup in place: it is the only copy of the previous version
+    /// and the next attempt must be able to retry it.
     pub fn restore(&mut self) -> Result<(), UpdateError> {
         let Some(backup) = self.backup.take() else {
             return Ok(());
         };
+        match self.restore_backup(&backup) {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&backup.directory);
+                Ok(())
+            }
+            Err(error) => {
+                self.backup = Some(backup);
+                Err(error)
+            }
+        }
+    }
+
+    /// Drops the rollback backup after a committed update.
+    ///
+    /// A successful commit removes the automatic rollback backup: manual
+    /// recovery afterwards needs an operator-made LKG copy taken before the
+    /// update, because the install root no longer holds the previous version.
+    /// A leftover backup is safe, so a removal failure is returned but never
+    /// turns an installed update into a failed one.
+    pub fn commit(&mut self) -> Result<(), UpdateError> {
+        let Some(backup) = self.backup.take() else {
+            return Ok(());
+        };
+        match fs::remove_dir_all(&backup.directory) {
+            Ok(()) => {
+                if let Some((_, old)) = &backup.self_image_old {
+                    let _ = fs::remove_file(old);
+                }
+                let _ = fs::remove_dir(self.root.join(UPDATE_BACKUP_DIR));
+                Ok(())
+            }
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => {
+                let path = backup.directory.clone();
+                self.backup = Some(backup);
+                Err(io_error(&path, source))
+            }
+        }
+    }
+
+    fn restore_backup(&mut self, backup: &InstallBackup) -> Result<(), UpdateError> {
         for name in &backup.existed {
+            if self.take_fault(&InstallFault::RestoreAsset(name.clone())) {
+                return Err(UpdateError::Io {
+                    path: self.root.join(name),
+                    message: "injected restore failure".to_owned(),
+                });
+            }
             let source = backup.directory.join(name);
             let target = self.root.join(name);
             fs::copy(&source, &target).map_err(|error| io_error(&target, error))?;
@@ -1632,9 +1871,12 @@ impl InstallRoot {
                 fs::remove_file(&target).map_err(|error| io_error(&target, error))?;
             }
         }
+        if let Some((_, old)) = &backup.self_image_old {
+            let _ = fs::remove_file(old);
+        }
         let state_path = self.root.join(INSTALL_STATE_FILE);
-        match backup.previous_state {
-            Some(bytes) => write_atomic(&state_path, &bytes),
+        match &backup.previous_state {
+            Some(bytes) => write_atomic(&state_path, bytes),
             None => {
                 if state_path.is_file() {
                     fs::remove_file(&state_path).map_err(|error| io_error(&state_path, error))?;
@@ -1643,8 +1885,189 @@ impl InstallRoot {
             }
         }
     }
+
+    /// Consumes one injected fault, if any.
+    ///
+    /// The list is empty in production, so this always returns false there.
+    fn take_fault(&mut self, fault: &InstallFault) -> bool {
+        match self.faults.iter().position(|candidate| candidate == fault) {
+            Some(index) => {
+                self.faults.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes the renamed image of the previous process once the new one is
+    /// in place.
+    ///
+    /// Windows refuses to delete the image of a running process, so this is
+    /// best-effort and the next install or commit retries.
+    fn release_self_image(&self) {
+        let Some(backup) = self.backup.as_ref() else {
+            return;
+        };
+        if let Some((_, old)) = &backup.self_image_old {
+            let _ = fs::remove_file(old);
+        }
+    }
+
+    /// Removes old image leftovers of earlier self-updates.
+    fn prune_old_images(&self) {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        let mut stale = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_stale_image_name(&name) {
+                stale.push(entry.path());
+            }
+        }
+        for path in stale {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Keeps only the newest `keep` orphan backup directories.
+    ///
+    /// The backup of the update being committed is never a pruning candidate:
+    /// it is the rollback evidence of this run, so orphan pruning must not be
+    /// able to delete it even when its version sorts below newer leftovers.
+    fn prune_backups(&self, keep: usize) {
+        let root = self.root.join(UPDATE_BACKUP_DIR);
+        let Ok(entries) = fs::read_dir(&root) else {
+            return;
+        };
+        let active = self.backup.as_ref().map(|backup| backup.directory.clone());
+        let mut versions = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || active.as_deref() == Some(path.as_path()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(version) = ReleaseVersion::parse(&name) {
+                versions.push((version, path));
+            }
+        }
+        versions.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        for (_, path) in versions.into_iter().skip(keep) {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
+fn parse_install_state(path: &Path, bytes: &[u8]) -> Result<InstallState, UpdateError> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        UpdateError::Parse(format!(
+            "{} is not a valid install state: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// Returns true when the target file is the image of the running process.
+fn is_running_image(target: &Path, running: Option<&Path>) -> bool {
+    let Some(running) = running else {
+        return false;
+    };
+    match (fs::canonicalize(target), fs::canonicalize(running)) {
+        (Ok(target), Ok(running)) => target == running,
+        _ => false,
+    }
+}
+
+/// Removes the backup directory of an install that refused to start.
+///
+/// Only a directory this attempt created is removed, so evidence of an earlier
+/// failed update is never discarded by a refused self-image rename.
+fn discard_new_backup_dir(backup_dir: &Path, existed: bool) {
+    if existed {
+        return;
+    }
+    // The directory was created by this attempt, so its partial copies are
+    // ours to remove; only the now-empty backup root is dropped afterwards.
+    let _ = fs::remove_dir_all(backup_dir);
+    if let Some(root) = backup_dir.parent() {
+        let _ = fs::remove_dir(root);
+    }
+}
+
+/// Returns true for the leftover name of a renamed running image.
+///
+/// Only our own pattern is matched, so an unrelated dotfile of the install root
+/// is never deleted by the cleanup.
+fn is_stale_image_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(".old") else {
+        return false;
+    };
+    // <asset>.<pid>.<sequence>
+    rest.rsplitn(3, '.')
+        .nth(2)
+        .is_some_and(|asset| classify_asset(asset).is_ok())
+}
+
+/// Unique path a running image is renamed to before it is replaced.
+fn old_image_path(root: &Path, name: &str) -> PathBuf {
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    root.join(format!(".{name}.{}.{sequence}.old", std::process::id()))
+}
+
+/// Returns true for the per-attempt staging directory name.
+///
+/// stage() creates `<version>-<pid>-<sequence>-<nanosecond stamp>`. The check
+/// is structural, so an operator directory, another tool's output or an
+/// interrupted download with a different shape is never pruned.
+fn is_staging_attempt_name(name: &str) -> bool {
+    let mut parts = name.rsplitn(4, '-');
+    let (Some(stamp), Some(sequence), Some(pid), Some(version)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    ReleaseVersion::parse(version).is_ok()
+        && is_decimal(pid)
+        && is_decimal(sequence)
+        && is_decimal(stamp)
+}
+
+fn is_decimal(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Keeps at most `keep` staging attempts next to the install root.
+///
+/// Entries that do not match is_staging_attempt_name are always preserved.
+fn prune_staging_directories(root: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut attempts = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_staging_attempt_name(&name) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(UNIX_EPOCH);
+        attempts.push((modified, path));
+    }
+    attempts.sort_by_key(|attempt| std::cmp::Reverse(attempt.0));
+    for (_, path) in attempts.into_iter().skip(keep) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
 /// Reads the install record that a rollback must restore.
 ///
 /// A missing file means "nothing installed"; any other read failure or a
@@ -1652,12 +2075,7 @@ impl InstallRoot {
 fn read_previous_install_state(path: &Path) -> Result<Option<Vec<u8>>, UpdateError> {
     match fs::read(path) {
         Ok(bytes) => {
-            serde_json::from_slice::<InstallState>(&bytes).map_err(|error| {
-                UpdateError::Parse(format!(
-                    "{} is not a valid install state: {error}",
-                    path.display()
-                ))
-            })?;
+            parse_install_state(path, &bytes)?;
             Ok(Some(bytes))
         }
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -1740,7 +2158,12 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
     fn enter_maintenance(&mut self) -> Result<(), UpdateError> {
         // Serialize updaters before the service is stopped or files change.
         self.installer.acquire_update_lock()?;
-        match self.service.state() {
+        // The local ServiceHost starts as Stopped, which says nothing about the
+        // real SCM. Query it and fail closed when it cannot be read: treating a
+        // running service as local Stopped would replace files under a live
+        // service.
+        let state = self.service.refresh_state().map_err(host_error)?;
+        match state {
             ServiceState::Stopped | ServiceState::Paused => Ok(()),
             ServiceState::Running => self.service.pause().map_err(host_error),
             ServiceState::Stopping => Err(UpdateError::Host(
@@ -1750,10 +2173,30 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
     }
 
     fn stop_service(&mut self) -> Result<(), UpdateError> {
-        self.service.stop().map_err(host_error)
+        // Re-read before the stop so a service that started after maintenance
+        // is still stopped, and re-read afterwards so an SCM that did not
+        // actually stop it is not mistaken for Stopped.
+        self.service.refresh_state().map_err(host_error)?;
+        self.service.stop().map_err(host_error)?;
+        let state = self.service.refresh_state().map_err(host_error)?;
+        if state == ServiceState::Stopped {
+            Ok(())
+        } else {
+            Err(UpdateError::Host(format!(
+                "SCM still reports the service as {state:?} after stop; refusing to replace files"
+            )))
+        }
     }
 
     fn install_release(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
+        // The last barrier before files change: only a confirmed SCM stop
+        // allows the install to touch the install root.
+        let state = self.service.refresh_state().map_err(host_error)?;
+        if state != ServiceState::Stopped {
+            return Err(UpdateError::Host(format!(
+                "service state is {state:?}; files are replaced only after a confirmed SCM stop"
+            )));
+        }
         self.installer.install(plan)
     }
 
@@ -1774,6 +2217,10 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
             return self.service.resume().map_err(host_error);
         }
         Ok(())
+    }
+
+    fn commit(&mut self) -> Result<(), UpdateError> {
+        self.installer.commit()
     }
 }
 
@@ -1836,6 +2283,8 @@ pub enum UpdateError {
         /// Digest of the downloaded bytes.
         actual: Sha256Digest,
     },
+    /// Release asset declares a zero size and cannot be verified byte-for-byte.
+    EmptyAsset(String),
     /// Downloaded size does not match the declared size.
     AssetSizeMismatch {
         /// Asset name.
@@ -1884,6 +2333,42 @@ pub enum UpdateError {
         current: ReleaseVersion,
         /// Requested target.
         target: ReleaseVersion,
+    },
+    /// The install record changed after the plan was built.
+    StaleInstallState {
+        /// Version the plan was built from.
+        planned: ReleaseVersion,
+        /// Version recorded in the install root under the lock.
+        recorded: ReleaseVersion,
+    },
+    /// Replacing the running executable was refused by the operating system.
+    ///
+    /// Nothing was replaced: the caller must restart and retry the update.
+    SelfUpdateRequiresRestart {
+        /// Running image that could not be moved aside.
+        path: PathBuf,
+        /// Operating-system message.
+        message: String,
+    },
+    /// Installing failed and the automatic internal restore failed as well.
+    ///
+    /// The rollback backup is preserved so the outer state machine can retry
+    /// the restore and report RollbackFailed instead of a successful rollback.
+    RestoreFailed {
+        /// Failure that triggered the restore.
+        cause: String,
+        /// Failure of the restore itself.
+        error: String,
+    },
+    /// The update was installed but the service could not leave maintenance.
+    ///
+    /// The report is preserved so the caller can surface the committed state
+    /// instead of losing it behind a bare lifecycle error.
+    MaintenanceNotRestored {
+        /// Report of the committed update.
+        report: Box<UpdateReport>,
+        /// Lifecycle failure.
+        error: String,
     },
     /// Filesystem operation failed.
     Io {
@@ -1939,6 +2424,10 @@ impl fmt::Display for UpdateError {
                 f,
                 "checksum mismatch for {name}: expected {expected}, got {actual}"
             ),
+            Self::EmptyAsset(name) => write!(
+                f,
+                "release asset {name} declares zero bytes; refusing to install an unmeasured artifact"
+            ),
             Self::AssetSizeMismatch {
                 name,
                 declared,
@@ -1971,6 +2460,24 @@ impl fmt::Display for UpdateError {
             Self::Downgrade { current, target } => {
                 write!(f, "cannot downgrade from {current} to {target}")
             }
+            Self::StaleInstallState { planned, recorded } => write!(
+                f,
+                "install record already says {recorded} but the plan was built from {planned}; re-check the release"
+            ),
+            Self::SelfUpdateRequiresRestart { path, message } => write!(
+                f,
+                "cannot move the running image {} aside ({message}); restart and retry, no file was replaced",
+                path.display()
+            ),
+            Self::RestoreFailed { cause, error } => write!(
+                f,
+                "install failed ({cause}) and restoring the previous version failed: {error}"
+            ),
+            Self::MaintenanceNotRestored { report, error } => write!(
+                f,
+                "installed {} but the service could not leave maintenance: {error}",
+                report.installed_version
+            ),
             Self::Io { path, message } => {
                 write!(f, "update I/O failed for {}: {message}", path.display())
             }
