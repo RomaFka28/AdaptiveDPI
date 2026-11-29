@@ -13,6 +13,7 @@ publish = false
 adpi-core = { path = "crates/adpi-core" }
 adpi-model = { path = "crates/adpi-model" }
 adpi-packet = { path = "crates/adpi-packet" }
+adpi-strategies = { path = "crates/adpi-strategies" }
 # Pinned to the 1.9 line: proptest 1.10+ declares a Rust version above the
 # workspace MSRV of 1.83.
 proptest = { version = "~1.9", default-features = false, features = ["std"] }

@@ -18,6 +18,8 @@ version = "0.1.0"
 dependencies = [
  "adpi-model",
  "adpi-packet",
+ "adpi-strategies",
+ "proptest",
  "serde_json",
 ]
 

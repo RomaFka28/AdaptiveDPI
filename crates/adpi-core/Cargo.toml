@@ -10,8 +10,10 @@ publish.workspace = true
 [dependencies]
 adpi-model.workspace = true
 adpi-packet.workspace = true
+adpi-strategies.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 serde_json.workspace = true
 
 # The replay harness is shared with Task 8 and lives at the repository root so
