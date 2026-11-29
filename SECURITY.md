@@ -1,0 +1,30 @@
+# Безопасность
+
+## Поддерживаемые версии
+
+AdaptiveDPI находится в alpha. Публичного стабильного release нет; release-канал отключён до закрытия installer, signing/verifier, HTTPS transport, WinDivert trust anchor и runtime gates.
+
+## Сообщение об уязвимости
+
+Не создавайте публичный issue для security-sensitive дефекта. Используйте приватный GitHub Security Advisory:
+
+https://github.com/RomaFka28/AdaptiveDPI/security/advisories/new
+
+В отчёте укажите версию/commit, Windows, затронутый компонент, влияние, шаги воспроизведения и предлагаемое смягчение. Не прикладывайте секреты, токены, cookies, payload, домены пользователя или полные дампы трафика.
+
+Для нечувствительных дефектов используйте обычный Bug report.
+
+## Драйверные тесты
+
+WinDivert и реальные packet-тесты разрешены только в изолированной VM со снапшотом или в отдельно согласованном окне с rollback. Hosted CI не загружает драйвер. Изменения routes, DNS, firewall, Secure Boot или test-signing требуют отдельного согласования.
+
+## Приватность
+
+- Исходящая телеметрия отключена.
+- Логи redacted по умолчанию; домены, flow и payload не сохраняются без явного opt-in.
+- Named pipe использует локальный ACL и не открывает TCP-листенер.
+- Мутации состояния службы требуют Administrator; CLI не повышает права самостоятельно.
+
+## Release status
+
+Манифест готовится unsigned. FailClosedTrust отклоняет любой релиз до появления pinned key и криптографического verifier. Публикация запрещена.

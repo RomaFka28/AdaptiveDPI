@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#172554"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="78%" cy="42%" r="55%">
+      <stop offset="0" stop-color="#0ea5e9" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#60a5fa" stroke-opacity="0.08" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#glow)"/>
+  <rect width="1280" height="640" fill="url(#grid)"/>
+  <g stroke="#38bdf8" stroke-opacity="0.45" stroke-width="3">
+    <line x1="870" y1="170" x2="1040" y2="250"/>
+    <line x1="1040" y1="250" x2="930" y2="390"/>
+    <line x1="1040" y1="250" x2="1160" y2="180"/>
+    <line x1="930" y1="390" x2="1110" y2="470"/>
+    <line x1="1160" y1="180" x2="1110" y2="470"/>
+  </g>
+  <g fill="#38bdf8">
+    <circle cx="870" cy="170" r="10"/>
+    <circle cx="1040" cy="250" r="14"/>
+    <circle cx="930" cy="390" r="10"/>
+    <circle cx="1160" cy="180" r="9"/>
+    <circle cx="1110" cy="470" r="12"/>
+  </g>
+  <g font-family="Segoe UI, Arial, sans-serif" fill="#e2e8f0">
+    <text x="80" y="110" font-size="24" letter-spacing="4" fill="#7dd3fc">ALPHA • WINDOWS x64 • RUST</text>
+    <text x="76" y="260" font-size="92" font-weight="700">AdaptiveDPI</text>
+    <text x="80" y="330" font-size="36">Локальный DPI-сервис, не VPN</text>
+    <text x="80" y="395" font-size="25" fill="#94a3b8">IPv4 TCP 80/443 • Fail-open • Named-pipe IPC</text>
+  </g>
+  <rect x="80" y="455" width="270" height="58" rx="16" fill="#b91c1c"/>
+  <text x="215" y="493" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="24" font-weight="700" fill="#ffffff">RELEASE BLOCKED</text>
+  <text x="80" y="575" font-family="Segoe UI, Arial, sans-serif" font-size="22" fill="#64748b">GNU primary target • MSVC best effort</text>
+</svg>

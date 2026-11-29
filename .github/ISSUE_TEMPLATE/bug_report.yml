@@ -1,0 +1,72 @@
+name: Bug report
+description: Сообщить о дефекте AdaptiveDPI
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за отчёт. Не прикладывайте секреты, cookies, токены, домены пользователя или содержимое трафика.
+  - type: textarea
+    id: description
+    attributes:
+      label: Описание
+      description: Что произошло и что ожидалось.
+      placeholder: Опишите дефект и ожидаемое поведение.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Область
+      options:
+        - CLI
+        - Service / SCM
+        - Named pipe / ACL
+        - WinDivert adapter
+        - Config / strategies
+        - Updater / release
+        - Docs / CI
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия или commit
+      placeholder: 0.1.0 / SHA
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows
+      placeholder: Windows 11 Pro 23H2 x64
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Логи и диагностика
+      description: Без секретов и содержимого пользовательского трафика.
+      render: text
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Влияние
+      options:
+        - Нет влияния
+        - Деградация
+        - Потеря сети
+        - Требуется немедленный rollback
+    validations:
+      required: true
