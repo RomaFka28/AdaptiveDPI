@@ -19,6 +19,7 @@
 
 #[allow(unsafe_code)]
 pub mod addr;
+#[allow(unsafe_code)]
 pub mod audit;
 pub mod binding;
 pub mod checksum;
@@ -30,6 +31,8 @@ pub mod metrics;
 pub mod watchdog;
 
 pub use addr::{from_packet_addr, to_packet_addr};
+#[cfg(windows)]
+pub use audit::WindowsEventLog;
 pub use audit::{
     AuditError, AuditLogger, EventLevel, EventLogError, EventLogRecord, EventLogWriter,
     FakeEventLog, LogSink, PrivacyPolicy, RollingFileLog, DEFAULT_LOG_FILE, DEFAULT_MAX_LOG_BYTES,
@@ -42,7 +45,7 @@ pub use divert::{
 pub use doctor::{
     run as run_doctor, CheckStatus, ConfigCheck, ConfigProblem, ConflictReport, DoctorProbes,
     DoctorReport, DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck, StaticProbes,
-    SystemProbes, DRIVER_FILE,
+    SystemProbes, DRIVER_FILE, SERVICE_NAME, WINDIVERT_SERVICE_NAME, WINWS_PROCESS,
 };
 pub use filter::build_filter;
 pub use metrics::{

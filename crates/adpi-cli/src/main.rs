@@ -20,7 +20,7 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
 
-    if matches!(cli.command, adpi_cli::CliCommand::Doctor) {
+    if cli.local && matches!(cli.command, adpi_cli::CliCommand::Doctor) {
         return run_doctor(cli.json);
     }
 

@@ -17,6 +17,12 @@ use serde::{Deserialize, Serialize};
 
 /// Имя файла x64-драйвера WinDivert 2.2.
 pub const DRIVER_FILE: &str = "WinDivert64.sys";
+/// Имя службы AdaptiveDPI.
+pub const SERVICE_NAME: &str = "AdaptiveDPI";
+/// Каноническое имя службы драйвера WinDivert.
+pub const WINDIVERT_SERVICE_NAME: &str = "WinDivert";
+/// Имя standalone-процесса winws.
+pub const WINWS_PROCESS: &str = "winws.exe";
 
 /// Статус одной проверки.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -135,6 +141,13 @@ pub enum DriverCheck {
     AccessDenied,
     /// Подпись драйвера недействительна.
     InvalidSignature,
+    /// Драйвер загружен, но его версия не поддерживается адаптером.
+    UnsupportedVersion {
+        /// Major-версия драйвера.
+        major: u64,
+        /// Minor-версия драйвера.
+        minor: u64,
+    },
     /// Файл драйвера есть, но подпись не проверялась.
     PresentUnverified,
     /// Состояние ещё не опрашивалось.
@@ -148,7 +161,10 @@ impl DriverCheck {
         match self {
             Self::Ready { .. } => CheckStatus::Ok,
             Self::PresentUnverified | Self::Unknown => CheckStatus::Warning,
-            Self::Missing | Self::AccessDenied | Self::InvalidSignature => CheckStatus::Error,
+            Self::Missing
+            | Self::AccessDenied
+            | Self::InvalidSignature
+            | Self::UnsupportedVersion { .. } => CheckStatus::Error,
         }
     }
 
@@ -164,10 +180,79 @@ impl DriverCheck {
                 "WinDivert driver state is not readable: access denied".to_owned()
             }
             Self::InvalidSignature => "WinDivert driver signature is invalid".to_owned(),
+            Self::UnsupportedVersion { major, minor } => format!(
+                "WinDivert {major}.{minor} is not the supported {}.{}",
+                crate::divert::SUPPORTED_VERSION_MAJOR,
+                crate::divert::SUPPORTED_VERSION_MINOR
+            ),
             Self::PresentUnverified => {
                 "WinDivert driver file is present; signature was not verified".to_owned()
             }
             Self::Unknown => "WinDivert driver state was not probed".to_owned(),
+        }
+    }
+}
+
+/// Классификация найденного конфликтующего компонента.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictMatch {
+    /// Служба zapret.
+    Zapret,
+    /// Чужая служба WinDivert, не каноническая.
+    ForeignWinDivert,
+}
+
+/// Сопоставляет имя службы с известным конфликтом.
+///
+/// Каноническая служба [`WINDIVERT_SERVICE_NAME`] — это драйвер, который
+/// использует сам AdaptiveDPI, поэтому конфликтом она не считается.
+#[cfg(windows)]
+fn conflict_match(name: &str) -> Option<ConflictMatch> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("zapret") {
+        Some(ConflictMatch::Zapret)
+    } else if lower.contains("windivert") && !lower.eq_ignore_ascii_case(WINDIVERT_SERVICE_NAME) {
+        Some(ConflictMatch::ForeignWinDivert)
+    } else {
+        None
+    }
+}
+
+/// Переводит состояние SCM в наблюдение doctor.
+#[cfg(windows)]
+fn service_check_from_state(state: u32) -> ServiceCheck {
+    use windows_sys::Win32::System::Services::{
+        SERVICE_CONTINUE_PENDING, SERVICE_PAUSED, SERVICE_PAUSE_PENDING, SERVICE_RUNNING,
+        SERVICE_START_PENDING, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    };
+
+    match state {
+        SERVICE_RUNNING => ServiceCheck::Running,
+        SERVICE_STOPPED
+        | SERVICE_START_PENDING
+        | SERVICE_STOP_PENDING
+        | SERVICE_PAUSED
+        | SERVICE_PAUSE_PENDING
+        | SERVICE_CONTINUE_PENDING => ServiceCheck::Stopped,
+        _ => ServiceCheck::Unknown,
+    }
+}
+
+/// Собирает наблюдение fail-open из состояния службы и ёмкости очереди.
+///
+/// Ready требует одновременно запущенной службы и ограниченной очереди;
+/// всё непроверенное остаётся предупреждением.
+fn fail_open_check(service: ServiceCheck, capacity: Option<u32>) -> FailOpenCheck {
+    match service {
+        ServiceCheck::Running => match capacity {
+            Some(0) => FailOpenCheck::QueueUnbounded,
+            Some(queue_capacity) => FailOpenCheck::Ready { queue_capacity },
+            None => FailOpenCheck::Unknown,
+        },
+        ServiceCheck::Unknown => FailOpenCheck::Unknown,
+        ServiceCheck::Stopped | ServiceCheck::NotInstalled | ServiceCheck::AccessDenied => {
+            FailOpenCheck::AdapterNotRunning
         }
     }
 }
@@ -627,11 +712,19 @@ impl SystemProbes {
 
 impl DoctorProbes for SystemProbes {
     fn service(&self) -> ServiceCheck {
-        ServiceCheck::Unknown
+        #[cfg(windows)]
+        let state = windows_probe::service_state(SERVICE_NAME);
+        #[cfg(not(windows))]
+        let state = ServiceCheck::Unknown;
+        state
     }
 
     fn driver(&self) -> DriverCheck {
-        driver_check(&self.driver_path)
+        #[cfg(windows)]
+        let check = windows_probe::driver_check(&self.driver_path);
+        #[cfg(not(windows))]
+        let check = driver_file_state(&self.driver_path);
+        check
     }
 
     fn config(&self) -> ConfigCheck {
@@ -639,12 +732,23 @@ impl DoctorProbes for SystemProbes {
     }
 
     fn conflicts(&self) -> ConflictReport {
-        ConflictReport::default()
+        #[cfg(windows)]
+        let conflicts = windows_probe::conflicts();
+        #[cfg(not(windows))]
+        let conflicts = ConflictReport::default();
+        conflicts
     }
 
     fn fail_open(&self) -> FailOpenCheck {
-        FailOpenCheck::Unknown
+        let capacity = queue_capacity(&self.config_dir);
+        fail_open_check(self.service(), capacity)
     }
+}
+
+fn queue_capacity(directory: &Path) -> Option<u32> {
+    let bundle = ConfigBundle::load(directory).ok()?;
+    validate_bundle(&bundle).ok()?;
+    Some(bundle.service.queue.capacity)
 }
 
 fn system_driver_path() -> Option<PathBuf> {
@@ -656,7 +760,7 @@ fn system_driver_path() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn driver_check(path: &Path) -> DriverCheck {
+fn driver_file_state(path: &Path) -> DriverCheck {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => DriverCheck::PresentUnverified,
         Ok(_) => DriverCheck::Missing,
@@ -717,6 +821,388 @@ fn config_error_problems(error: &ConfigError) -> Vec<ConfigProblem> {
     }
 }
 
+/// Read-only пробы через Win32 API.
+///
+/// Только запросы состояния: SCM query/enumerate, снимок процессов, проверка
+/// подписи и версии файла. Ни один вызов не запускает, не останавливает и не
+/// устанавливает службы, драйверы или маршруты.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_probe {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_MORE_DATA,
+        ERROR_SERVICE_DOES_NOT_EXIST, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::WinTrust::{
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_SAFER_FLAG,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW,
+        QueryServiceStatusEx, ENUM_SERVICE_STATUS_PROCESSW, SC_ENUM_PROCESS_INFO,
+        SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ACTIVE,
+        SERVICE_DRIVER, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS, SERVICE_WIN32,
+    };
+
+    use super::{
+        conflict_match, driver_file_state, service_check_from_state, ConflictMatch, ConflictReport,
+        DriverCheck, ServiceCheck, WINDIVERT_SERVICE_NAME, WINWS_PROCESS,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SignatureState {
+        Valid,
+        Invalid,
+        Unverified,
+    }
+
+    pub(super) fn service_state(name: &str) -> ServiceCheck {
+        let scm = match open_sc_manager(SC_MANAGER_CONNECT) {
+            Ok(handle) => handle,
+            Err(state) => return state,
+        };
+        let name = wide(name);
+
+        // SAFETY: описатель SCM валиден, строка имени NUL-терминирована и
+        // живёт до конца вызова; доступ запрошен только на чтение статуса.
+        let service = unsafe { OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS) };
+        if service.is_null() {
+            let code = unsafe { GetLastError() };
+            // SAFETY: описатель SCM получен выше и больше не используется.
+            unsafe { CloseServiceHandle(scm) };
+            return service_error(code);
+        }
+
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        let mut needed = 0u32;
+        // SAFETY: буфер указывает на SERVICE_STATUS_PROCESS и имеет его размер,
+        // needed — валидный out-параметр; описатель службы открыт на чтение.
+        let queried = unsafe {
+            QueryServiceStatusEx(
+                service,
+                SC_STATUS_PROCESS_INFO,
+                (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+                size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            )
+        };
+        let code = if queried == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        // SAFETY: оба описателя получены в этой функции и больше не нужны.
+        unsafe {
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+        }
+
+        if queried == 0 {
+            service_error(code)
+        } else {
+            service_check_from_state(status.dwCurrentState)
+        }
+    }
+
+    pub(super) fn driver_check(path: &Path) -> DriverCheck {
+        match driver_file_state(path) {
+            DriverCheck::PresentUnverified => {}
+            other => return other,
+        }
+
+        match signature_state(path) {
+            SignatureState::Invalid => return DriverCheck::InvalidSignature,
+            SignatureState::Unverified => return DriverCheck::PresentUnverified,
+            SignatureState::Valid => {}
+        }
+
+        match service_state(WINDIVERT_SERVICE_NAME) {
+            ServiceCheck::Running => {}
+            ServiceCheck::AccessDenied => return DriverCheck::AccessDenied,
+            ServiceCheck::Stopped | ServiceCheck::NotInstalled | ServiceCheck::Unknown => {
+                return DriverCheck::PresentUnverified;
+            }
+        }
+
+        match file_version(path) {
+            Some((major, minor))
+                if major == crate::divert::SUPPORTED_VERSION_MAJOR
+                    && minor == crate::divert::SUPPORTED_VERSION_MINOR =>
+            {
+                DriverCheck::Ready { major, minor }
+            }
+            Some((major, minor)) => DriverCheck::UnsupportedVersion { major, minor },
+            None => DriverCheck::PresentUnverified,
+        }
+    }
+
+    pub(super) fn conflicts() -> ConflictReport {
+        let Some(names) = active_service_names() else {
+            return ConflictReport::default();
+        };
+        let Ok(winws) = find_winws() else {
+            return ConflictReport::default();
+        };
+
+        let mut report = ConflictReport::checked();
+        for name in names {
+            match conflict_match(&name) {
+                Some(ConflictMatch::Zapret) if report.zapret_service.is_none() => {
+                    report.zapret_service = Some(name);
+                }
+                Some(ConflictMatch::ForeignWinDivert) if report.windivert_service.is_none() => {
+                    report.windivert_service = Some(name);
+                }
+                _ => {}
+            }
+        }
+        report.standalone_winws = winws;
+        report
+    }
+
+    fn open_sc_manager(access: u32) -> Result<*mut c_void, ServiceCheck> {
+        // SAFETY: локальная машина и активная база данных заданы как null,
+        // запрошен только доступ, перечисленный вызывающим кодом.
+        let handle = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), access) };
+        if handle.is_null() {
+            Err(service_error(unsafe { GetLastError() }))
+        } else {
+            Ok(handle)
+        }
+    }
+
+    fn service_error(code: u32) -> ServiceCheck {
+        match code {
+            ERROR_ACCESS_DENIED => ServiceCheck::AccessDenied,
+            ERROR_SERVICE_DOES_NOT_EXIST => ServiceCheck::NotInstalled,
+            _ => ServiceCheck::Unknown,
+        }
+    }
+
+    fn active_service_names() -> Option<Vec<String>> {
+        let scm = open_sc_manager(SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE).ok()?;
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut returned = 0u32;
+        let mut attempts = 0u32;
+
+        loop {
+            let mut needed = 0u32;
+            let mut resume = 0u32;
+            // SAFETY: буфер либо пуст с размером 0 (запрос нужного размера),
+            // либо выделен ровно под needed; остальные параметры — валидные
+            // out-указатели, описатель SCM открыт на перечисление.
+            let listed = unsafe {
+                EnumServicesStatusExW(
+                    scm,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32 | SERVICE_DRIVER,
+                    SERVICE_ACTIVE,
+                    buffer.as_mut_ptr(),
+                    u32::try_from(buffer.len()).unwrap_or(u32::MAX),
+                    &mut needed,
+                    &mut returned,
+                    &mut resume,
+                    std::ptr::null(),
+                )
+            };
+            if listed != 0 {
+                break;
+            }
+            let code = unsafe { GetLastError() };
+            attempts += 1;
+            if code != ERROR_MORE_DATA || needed == 0 || attempts > 4 {
+                // SAFETY: описатель SCM больше не нужен.
+                unsafe { CloseServiceHandle(scm) };
+                return None;
+            }
+            buffer = vec![0u8; needed as usize];
+        }
+
+        let count = returned as usize;
+        // SAFETY: успешный вызов заполнил buffer массивом
+        // ENUM_SERVICE_STATUS_PROCESSW длиной returned; buffer жив до конца
+        // разбора, строки внутри него NUL-терминированы.
+        let entries = unsafe {
+            std::slice::from_raw_parts(
+                buffer.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
+                count,
+            )
+        };
+        let names = entries
+            .iter()
+            .filter_map(|entry| wide_at(entry.lpServiceName))
+            .collect();
+        // SAFETY: описатель SCM больше не нужен.
+        unsafe { CloseServiceHandle(scm) };
+        Some(names)
+    }
+
+    fn find_winws() -> Result<Option<u32>, ()> {
+        // SAFETY: снимок создаётся только для чтения списка процессов.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(());
+        }
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..PROCESSENTRY32W::default()
+        };
+
+        let mut found = None;
+        // SAFETY: структура инициализирована, dwSize задан, снимок валиден.
+        let mut more = unsafe { Process32FirstW(snapshot, &mut entry) };
+        while more != 0 {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case(WINWS_PROCESS) {
+                found = Some(entry.th32ProcessID);
+                break;
+            }
+            // SAFETY: снимок и структура те же, что и для первого вызова.
+            more = unsafe { Process32NextW(snapshot, &mut entry) };
+        }
+
+        // SAFETY: снимок получен выше и больше не используется.
+        unsafe { CloseHandle(snapshot) };
+        Ok(found)
+    }
+
+    fn signature_state(path: &Path) -> SignatureState {
+        let path = wide(&path.to_string_lossy());
+        let mut file_info = WINTRUST_FILE_INFO {
+            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: path.as_ptr(),
+            ..WINTRUST_FILE_INFO::default()
+        };
+
+        let mut data = WINTRUST_DATA {
+            cbStruct: size_of::<WINTRUST_DATA>() as u32,
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_NONE,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 {
+                pFile: &mut file_info,
+            },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            dwProvFlags: WTD_SAFER_FLAG,
+            ..WINTRUST_DATA::default()
+        };
+
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        // SAFETY: путь жив до конца вызова, WINTRUST_DATA заполнена по
+        // контракту WinVerifyTrust, окно не создаётся (WTD_UI_NONE).
+        let status = unsafe {
+            WinVerifyTrust(
+                std::ptr::null_mut(),
+                &mut action,
+                (&mut data as *mut WINTRUST_DATA).cast(),
+            )
+        };
+
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        // SAFETY: закрывает состояние предыдущего вызова с теми же данными.
+        let _ = unsafe {
+            WinVerifyTrust(
+                std::ptr::null_mut(),
+                &mut action,
+                (&mut data as *mut WINTRUST_DATA).cast(),
+            )
+        };
+
+        if status == 0 {
+            SignatureState::Valid
+        } else {
+            classify_signature(status)
+        }
+    }
+
+    fn classify_signature(status: i32) -> SignatureState {
+        // TRUST_E_PROVIDER_UNKNOWN и TRUST_E_SUBJECT_FORM_UNKNOWN означают, что
+        // провайдер не смог оценить файл, а не что подпись поддельна.
+        match status as u32 {
+            0x800B_0001 | 0x800B_0003 => SignatureState::Unverified,
+            _ => SignatureState::Invalid,
+        }
+    }
+
+    fn file_version(path: &Path) -> Option<(u64, u64)> {
+        let path = wide(&path.to_string_lossy());
+        let mut handle = 0u32;
+        // SAFETY: путь NUL-терминирован и жив до конца функции.
+        let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), &mut handle) };
+        if size == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; size as usize];
+        // SAFETY: буфер выделен под size байт, путь валиден.
+        let loaded =
+            unsafe { GetFileVersionInfoW(path.as_ptr(), 0, size, buffer.as_mut_ptr().cast()) };
+        if loaded == 0 {
+            return None;
+        }
+
+        let root = wide("\\");
+        let mut value: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: buffer содержит блок версии, root — NUL-терминированный
+        // подблок; value и len — валидные out-параметры.
+        let found =
+            unsafe { VerQueryValueW(buffer.as_ptr().cast(), root.as_ptr(), &mut value, &mut len) };
+        if found == 0 || value.is_null() {
+            return None;
+        }
+
+        // SAFETY: VerQueryValueW для корневого блока возвращает указатель на
+        // VS_FIXEDFILEINFO внутри buffer; указатель выровнен API и жив, пока
+        // жив buffer.
+        let info = unsafe { &*(value.cast::<VS_FIXEDFILEINFO>()) };
+        Some((
+            u64::from(info.dwFileVersionMS >> 16),
+            u64::from(info.dwFileVersionMS & 0xffff),
+        ))
+    }
+
+    fn wide_at(ptr: *const u16) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        // SAFETY: указатель получен из буфера Win32 API и NUL-терминирован;
+        // ограничение длины не даёт уйти за пределы при неожиданных данных.
+        while unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+            if len > 1_024 {
+                return None;
+            }
+        }
+        // SAFETY: первые len единиц проверены как ненулевые и доступные.
+        Some(String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(ptr, len)
+        }))
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,7 +1230,7 @@ mod tests {
     #[test]
     fn missing_driver_file_is_reported_without_touching_the_system() {
         let path = std::env::temp_dir().join("adpi-absent-driver-for-doctor.sys");
-        assert_eq!(driver_check(&path), DriverCheck::Missing);
+        assert_eq!(driver_file_state(&path), DriverCheck::Missing);
     }
 
     #[test]
@@ -758,6 +1244,68 @@ mod tests {
             }
             other => panic!("expected invalid config, got {other:?}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_states_map_to_non_success_when_unverified() {
+        use windows_sys::Win32::System::Services::{
+            SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED,
+        };
+
+        assert_eq!(
+            service_check_from_state(SERVICE_RUNNING),
+            ServiceCheck::Running
+        );
+        assert_eq!(
+            service_check_from_state(SERVICE_STOPPED),
+            ServiceCheck::Stopped
+        );
+        assert_eq!(
+            service_check_from_state(SERVICE_START_PENDING),
+            ServiceCheck::Stopped
+        );
+        assert_eq!(service_check_from_state(999), ServiceCheck::Unknown);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_names_are_classified_without_touching_the_system() {
+        assert_eq!(conflict_match("zapret"), Some(ConflictMatch::Zapret));
+        assert_eq!(conflict_match("ZapretService"), Some(ConflictMatch::Zapret));
+        assert_eq!(
+            conflict_match("WinDivert1.4"),
+            Some(ConflictMatch::ForeignWinDivert)
+        );
+        assert_eq!(conflict_match(WINDIVERT_SERVICE_NAME), None);
+        assert_eq!(conflict_match("AdaptiveDPI"), None);
+        assert_eq!(conflict_match("Dnscache"), None);
+    }
+
+    #[test]
+    fn fail_open_needs_a_running_service_and_a_bounded_queue() {
+        assert_eq!(
+            fail_open_check(ServiceCheck::Stopped, Some(4096)),
+            FailOpenCheck::AdapterNotRunning
+        );
+        assert_eq!(
+            fail_open_check(ServiceCheck::Running, Some(4096)),
+            FailOpenCheck::Ready {
+                queue_capacity: 4096
+            }
+        );
+        assert_eq!(
+            fail_open_check(ServiceCheck::Running, Some(0)),
+            FailOpenCheck::QueueUnbounded
+        );
+        assert_eq!(
+            fail_open_check(ServiceCheck::Running, None),
+            FailOpenCheck::Unknown
+        );
+        assert_eq!(
+            fail_open_check(ServiceCheck::Unknown, Some(4096)),
+            FailOpenCheck::Unknown
+        );
     }
 
     #[test]

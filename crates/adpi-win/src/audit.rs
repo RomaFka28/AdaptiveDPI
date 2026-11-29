@@ -29,8 +29,9 @@ pub const DEFAULT_MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Политика приватности для локальных записей.
 ///
-/// По умолчанию домен и flow (IP-адреса и порты) не пишутся. Флаг включается
-/// только явной командой оператора и никогда не включается автоматически.
+/// По умолчанию домен, flow (IP-адреса и порты) и свободный `reason` не
+/// пишутся: `reason` может содержать домен. Флаг включается только явной
+/// командой оператора и никогда не включается автоматически.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PrivacyPolicy {
     include_domain_details: bool,
@@ -116,7 +117,8 @@ struct AuditLine<'a> {
 
 /// Сериализует одно событие аудита в JSON-строку без перевода строки.
 ///
-/// Домен и flow попадают в строку только при [`PrivacyPolicy::operator_opted_in`].
+/// Домен, flow и свободный `reason` попадают в строку только при
+/// [`PrivacyPolicy::operator_opted_in`]; иначе поля остаются `null`.
 ///
 /// # Errors
 ///
@@ -141,7 +143,11 @@ pub fn render_event(
             None
         },
         strategy: event.strategy.as_ref().map(|strategy| strategy.as_str()),
-        reason: event.reason.as_deref(),
+        reason: if policy.includes_domain_details() {
+            event.reason.as_deref()
+        } else {
+            None
+        },
     };
     serde_json::to_string(&line)
 }
@@ -353,6 +359,101 @@ impl EventLogWriter for FakeEventLog {
     }
 }
 
+/// Production Event Log writer для источника AdaptiveDPI.
+///
+/// Регистрация источника выполняется установщиком; writer только открывает
+/// источник через `RegisterEventSourceW` и пишет одно сообщение
+/// через `ReportEventW`. Если источник не зарегистрирован или доступ запрещён,
+/// возвращается ошибка, а локальный лог остаётся доступным.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsEventLog;
+
+#[cfg(windows)]
+impl WindowsEventLog {
+    /// Создаёт writer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Возвращает имя источника.
+    #[must_use]
+    pub const fn source(&self) -> &'static str {
+        EVENT_LOG_SOURCE
+    }
+}
+
+#[cfg(windows)]
+impl EventLogWriter for WindowsEventLog {
+    fn write(&mut self, record: &EventLogRecord) -> Result<(), EventLogError> {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::EventLog::{
+            DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
+            EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE,
+        };
+
+        let source = wide_utf16(record.source);
+        let handle = unsafe { RegisterEventSourceW(std::ptr::null(), source.as_ptr()) };
+        if handle.is_null() {
+            return Err(event_log_error(unsafe { GetLastError() }));
+        }
+
+        let message = wide_utf16(&record.message);
+        let strings = [message.as_ptr()];
+        let event_type = match record.level {
+            EventLevel::Information => EVENTLOG_INFORMATION_TYPE,
+            EventLevel::Warning => EVENTLOG_WARNING_TYPE,
+            EventLevel::Error => EVENTLOG_ERROR_TYPE,
+        };
+        let written = unsafe {
+            ReportEventW(
+                handle,
+                event_type,
+                0,
+                DEFAULT_EVENT_ID,
+                std::ptr::null_mut(),
+                1,
+                0,
+                strings.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        let code = if written == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        unsafe { DeregisterEventSource(handle) };
+        if written == 0 {
+            Err(event_log_error(code))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+const DEFAULT_EVENT_ID: u32 = 1_000;
+
+#[cfg(windows)]
+fn wide_utf16(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn event_log_error(code: u32) -> EventLogError {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_EVENTLOG_FILE_CHANGED, ERROR_FILE_NOT_FOUND,
+    };
+
+    match code {
+        ERROR_ACCESS_DENIED => EventLogError::AccessDenied,
+        ERROR_FILE_NOT_FOUND | ERROR_EVENTLOG_FILE_CHANGED => EventLogError::NotRegistered,
+        other => EventLogError::Channel(format!("Win32 error {other}")),
+    }
+}
+
 /// Ошибка аудита: файл или Event Log или сериализация.
 #[derive(Debug)]
 pub enum AuditError {
@@ -362,6 +463,13 @@ pub enum AuditError {
     Log(io::Error),
     /// Не удалось записать Event Log.
     EventLog(EventLogError),
+    /// Не удались обе записи; оба ошибки сохранены.
+    Both {
+        /// Ошибка локального файла.
+        log: io::Error,
+        /// Ошибка Event Log.
+        event: EventLogError,
+    },
 }
 
 impl fmt::Display for AuditError {
@@ -370,6 +478,12 @@ impl fmt::Display for AuditError {
             Self::Serialize(error) => write!(f, "audit record serialization failed: {error}"),
             Self::Log(error) => write!(f, "local audit log failed: {error}"),
             Self::EventLog(error) => write!(f, "event log failed: {error}"),
+            Self::Both { log, event } => {
+                write!(
+                    f,
+                    "local audit log failed: {log}; event log failed: {event}"
+                )
+            }
         }
     }
 }
@@ -380,6 +494,7 @@ impl std::error::Error for AuditError {
             Self::Serialize(error) => Some(error),
             Self::Log(error) => Some(error),
             Self::EventLog(error) => Some(error),
+            Self::Both { log, .. } => Some(log),
         }
     }
 }
@@ -412,15 +527,25 @@ impl<L: LogSink, E: EventLogWriter> AuditLogger<L, E> {
 
     /// Записывает событие в оба sink.
     ///
+    /// Оба канала пробуются независимо: сбой файла не отменяет запись в Event
+    /// Log и наоборот. Если отказали оба, возвращается [`AuditError::Both`] с
+    /// обеими причинами.
+    ///
     /// # Errors
     ///
-    /// Первая возникшая ошибка; второй sink при этом уже мог получить запись,
-    /// потому что аудит не должен терять событие из-за одного сломанного канала.
+    /// Первая по порядку канала ошибка или агрегат обеих ошибок.
     pub fn record(&mut self, event: &AuditEvent) -> Result<(), AuditError> {
         let line = render_event(event, self.policy).map_err(AuditError::Serialize)?;
-        self.log.write_line(&line).map_err(AuditError::Log)?;
+        let log_result = self.log.write_line(&line);
         let record = EventLogRecord::new(event_level(event.category), line);
-        self.events.write(&record).map_err(AuditError::EventLog)
+        let event_result = self.events.write(&record);
+
+        match (log_result, event_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(log), Ok(())) => Err(AuditError::Log(log)),
+            (Ok(()), Err(event)) => Err(AuditError::EventLog(event)),
+            (Err(log), Err(event)) => Err(AuditError::Both { log, event }),
+        }
     }
 }
 
@@ -578,6 +703,86 @@ mod tests {
     #[test]
     fn event_log_source_is_adaptive_dpi() {
         assert_eq!(EVENT_LOG_SOURCE, "AdaptiveDPI");
+    }
+
+    #[derive(Debug)]
+    struct FailingLog;
+
+    impl LogSink for FailingLog {
+        fn write_line(&mut self, _line: &str) -> io::Result<()> {
+            Err(io::Error::other("disk is full"))
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingEventLog;
+
+    impl EventLogWriter for FailingEventLog {
+        fn write(&mut self, _record: &EventLogRecord) -> Result<(), EventLogError> {
+            Err(EventLogError::NotRegistered)
+        }
+    }
+
+    #[test]
+    fn redacted_policy_drops_free_form_reason_with_domain() {
+        let event = sample_event(1_700_000_000_123, AuditCategory::Fault)
+            .with_reason("reset seen for blocked.example");
+        let redacted = render_event(&event, PrivacyPolicy::redacted()).unwrap();
+        let opted_in = render_event(&event, PrivacyPolicy::operator_opted_in()).unwrap();
+
+        assert!(!redacted.contains("blocked.example"), "{redacted}");
+        assert!(redacted.contains("\"reason\":null"), "{redacted}");
+        assert!(opted_in.contains("blocked.example"), "{opted_in}");
+    }
+
+    #[test]
+    fn file_failure_does_not_lose_the_event_log_write() {
+        let mut logger =
+            AuditLogger::new(FailingLog, FakeEventLog::new(), PrivacyPolicy::redacted());
+
+        let error = logger
+            .record(&sample_event(1, AuditCategory::Fault))
+            .unwrap_err();
+
+        assert!(matches!(error, AuditError::Log(_)), "{error:?}");
+        assert_eq!(logger.events.records().len(), 1);
+    }
+
+    #[test]
+    fn event_log_failure_does_not_lose_the_file_write() {
+        let mut logger = AuditLogger::new(
+            MemoryLog::default(),
+            FailingEventLog,
+            PrivacyPolicy::redacted(),
+        );
+
+        let error = logger
+            .record(&sample_event(1, AuditCategory::Fault))
+            .unwrap_err();
+
+        assert!(matches!(error, AuditError::EventLog(_)), "{error:?}");
+        assert_eq!(logger.log.lines.len(), 1);
+    }
+
+    #[test]
+    fn both_sink_failures_are_aggregated() {
+        let mut logger = AuditLogger::new(FailingLog, FailingEventLog, PrivacyPolicy::redacted());
+
+        let error = logger
+            .record(&sample_event(1, AuditCategory::Fault))
+            .unwrap_err();
+
+        assert!(matches!(error, AuditError::Both { .. }), "{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("local audit log"), "{text}");
+        assert!(text.contains("event log"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_event_log_reports_the_adaptive_dpi_source() {
+        let writer = WindowsEventLog::new();
+        assert_eq!(writer.source(), EVENT_LOG_SOURCE);
     }
 
     fn line_unique() -> u64 {

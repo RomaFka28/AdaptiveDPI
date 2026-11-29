@@ -137,3 +137,13 @@ fn config_apply_sends_the_validated_path() {
     }
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn doctor_without_service_returns_runtime_error_and_keeps_the_ipc_command() {
+    let (mut transport, _server) = MemoryTransport::pair();
+    transport.close();
+    let cli = parse(["adpi", "doctor"]).unwrap();
+
+    assert!(!cli.local);
+    assert_eq!(run_with_transport(&cli, &mut transport), ExitCode::Runtime);
+}

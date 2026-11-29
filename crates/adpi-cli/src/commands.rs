@@ -110,6 +110,8 @@ pub struct Cli {
     pub command: CliCommand,
     /// Нужен JSON output.
     pub json: bool,
+    /// Doctor выполняется локально, без IPC.
+    pub local: bool,
 }
 
 /// Разбирает аргументы без внешних CLI-зависимостей.
@@ -124,13 +126,18 @@ where
         .skip(1)
         .collect();
     let mut json = false;
-    if args.first().map(String::as_str) == Some("--json") {
-        json = true;
-        args.remove(0);
-    } else if args.last().map(String::as_str) == Some("--json") {
-        json = true;
-        args.pop();
-    }
+    let mut local = false;
+    args.retain(|argument| match argument.as_str() {
+        "--json" => {
+            json = true;
+            false
+        }
+        "--local" => {
+            local = true;
+            false
+        }
+        _ => true,
+    });
     let Some((name, rest)) = args.split_first() else {
         return Err(CliError::Usage("missing command".to_owned()));
     };
@@ -179,7 +186,16 @@ where
             )))
         }
     };
-    Ok(Cli { command, json })
+    if local && !matches!(command, CliCommand::Doctor) {
+        return Err(CliError::Usage(
+            "--local is only valid for the doctor command".to_owned(),
+        ));
+    }
+    Ok(Cli {
+        command,
+        json,
+        local,
+    })
 }
 
 fn validate_domain(value: &str) -> Result<String, CliError> {
@@ -195,6 +211,7 @@ pub fn render_help() -> String {
   --json
   status
   doctor
+  doctor --local
   config validate <dir>
   config apply <dir>
   domains list
