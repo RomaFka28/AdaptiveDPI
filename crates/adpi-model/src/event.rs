@@ -48,6 +48,12 @@ pub enum AuditCategory {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     /// Milliseconds since the Unix epoch, supplied by the caller.
+    ///
+    /// `0` is the existing sentinel for "wall-clock time unknown": the pipeline
+    /// writes it when the clock panics instead of inventing the current
+    /// instant. Consumers must not sort such records by timestamp — append
+    /// order is the order of events, and the `pipeline.clock_errors` counter
+    /// reports how many timestamps are unknown.
     pub timestamp_ms: u64,
     /// Category of the record.
     pub category: AuditCategory,

@@ -25,8 +25,8 @@ pub use breaker::{
     DEFAULT_PROBE_TIMEOUT, DEFAULT_SWITCH_WINDOW,
 };
 pub use classify::{
-    classify_by_ip, classify_payload, Classification, ClassificationEvidence, DomainMatch,
-    HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
+    classify_by_ip, classify_by_ip_at, classify_payload, Classification, ClassificationEvidence,
+    DomainMatch, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
 pub use decision::{
     PipelineConfig, PipelineStep, DEFAULT_HANDSHAKE_CAPACITY, MAX_FLOW_CAPACITY,

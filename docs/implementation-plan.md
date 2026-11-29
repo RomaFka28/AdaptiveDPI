@@ -262,11 +262,11 @@ Invalid config не активируется; last-known-good сохраняет
 - Test: `crates/adpi-core/tests/{classifier,flow_table}.rs`
 
 **Interfaces:**
-- Consumes: packet parser Task 2, fakes Task 3, config Task 4.
+- Consumes: packet parser Task 2, fakes Task 3. Config mapping остаётся вне adpi-core.
 - Produces:
   - `Classification { domain: DomainMatch, evidence: ClassificationEvidence }`
-  - `FlowTable::get_or_create/update/lookup/remove`
-  - `DomainResolver::by_ip`
+  - `FlowTable::get_or_create/update/lookup/remove`, `FlowEntry::observe_syn/origin`
+  - `DomainResolver::by_ip/by_ip_at`
   - `extract_sni`, `extract_http_host`
 
 - [ ] **Step 1: Написать failing TLS/HTTP тесты**

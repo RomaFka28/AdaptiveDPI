@@ -528,6 +528,48 @@ fn timeout_keeps_the_whole_flow_direct() {
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
 }
 
+struct FreshOnlyResolver;
+
+impl DomainResolver for FreshOnlyResolver {
+    fn by_ip(&self, _ip: IpAddr) -> Option<DomainName> {
+        None
+    }
+
+    fn by_ip_at(&self, _ip: IpAddr, now_ms: u64) -> Option<DomainName> {
+        (now_ms >= 1_700_000_000_000)
+            .then(|| DomainName::parse("fresh.example").expect("valid domain"))
+    }
+}
+
+#[test]
+fn pipeline_uses_the_freshness_aware_resolver_contract() {
+    let syn = generate::tcp_packet(80, 0, 0x02, b"");
+    let input = generate::tcp_packet(80, 1, 0x18, b"GET / HTTP/1.1\r\n\r\n");
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        FreshOnlyResolver,
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    let events = pipeline.controller().events.borrow();
+    assert_eq!(
+        events[0].domain.as_ref().map(DomainName::as_str),
+        Some("fresh.example")
+    );
+}
+
 #[test]
 fn stale_pin_on_reused_flow_is_released() {
     let syn = generate::tcp_packet(generate::HTTP_PORT, 1_000, 0x02, b"");
@@ -1422,6 +1464,193 @@ fn resolver_filled_mid_stream_does_not_classify_later_segments() {
     assert_eq!(pipeline.sink().len(), 3);
 }
 
+#[test]
+fn ip_literal_host_is_not_replaced_by_resolver_cache() {
+    let (resolver, _, calls) = counting_resolver(generate::ALLOWED_HOST, true);
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1, 0x02, b"");
+    let input = generate::http_get("1.2.3.4", 2);
+    let expected = input.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        resolver,
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(syn.clone())
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(expected.clone()),
+        "an IP-literal Host is not a domain and must stay direct"
+    );
+    assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+    assert_eq!(
+        calls.get(),
+        0,
+        "an IP-literal Host must not trigger resolver fallback"
+    );
+    assert_eq!(pipeline.controller().decisions(), 0);
+    assert!(pipeline.controller().events().is_empty());
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+}
+
+#[test]
+fn ip_literal_sni_is_not_replaced_by_resolver_cache() {
+    let (resolver, _, calls) = counting_resolver(generate::ALLOWED_HOST, true);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let input = generate::tls_client_hello("1.2.3.4", 2);
+    let expected = input.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        resolver,
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(syn.clone())
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(expected.clone()),
+        "an IP-literal SNI is not a domain and must stay direct"
+    );
+    assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+    assert_eq!(
+        calls.get(),
+        0,
+        "an IP-literal SNI must not trigger resolver fallback"
+    );
+    assert_eq!(pipeline.controller().decisions(), 0);
+    assert!(pipeline.controller().events().is_empty());
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+}
+
+#[test]
+fn ip_literal_host_forms_never_reach_resolver_or_strategy() {
+    for host in [
+        "1.2.3.4.",
+        "[::1]",
+        "[2001:db8::1]",
+        "[2001:db8::1]:8443",
+        "2001:db8::1",
+        "::1",
+    ] {
+        let (resolver, _, calls) = counting_resolver(generate::ALLOWED_HOST, true);
+        let syn = generate::tcp_packet(generate::HTTP_PORT, 1, 0x02, b"");
+        let input = generate::http_get(host, 2);
+        let expected = input.clone();
+        let mut pipeline = Pipeline::new(
+            config(),
+            FakePacketSource::new([syn.clone(), input]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            resolver,
+        )
+        .with_controller(TestController::apply("split"));
+
+        assert_eq!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(syn.clone())
+        );
+        assert_eq!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(expected.clone()),
+            "Host {host} is an IP literal, not a domain strategy target"
+        );
+        assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+        assert_eq!(
+            calls.get(),
+            0,
+            "Host {host} must not trigger resolver fallback"
+        );
+        assert_eq!(pipeline.controller().decisions(), 0);
+        assert!(pipeline.controller().events().is_empty());
+    }
+}
+
+#[test]
+fn ip_literal_sni_forms_never_reach_resolver_or_strategy() {
+    for host in ["1.2.3.4.", "[::1]", "[2001:db8::1]:8443", "2001:db8::1"] {
+        let (resolver, _, calls) = counting_resolver(generate::ALLOWED_HOST, true);
+        let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+        let input = generate::tls_client_hello(host, 2);
+        let expected = input.clone();
+        let mut pipeline = Pipeline::new(
+            config(),
+            FakePacketSource::new([syn.clone(), input]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            resolver,
+        )
+        .with_controller(TestController::apply("split"));
+
+        assert_eq!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(syn.clone())
+        );
+        assert_eq!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(expected.clone()),
+            "SNI {host} is an IP literal, not a domain strategy target"
+        );
+        assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+        assert_eq!(
+            calls.get(),
+            0,
+            "SNI {host} must not trigger resolver fallback"
+        );
+        assert_eq!(pipeline.controller().decisions(), 0);
+        assert!(pipeline.controller().events().is_empty());
+    }
+}
+
+#[test]
+fn trailing_dot_fqdn_still_beats_the_resolver_cache() {
+    let (resolver, _, calls) = counting_resolver("cdn.example", true);
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1, 0x02, b"");
+    let input = generate::http_get("Example.COM.", 2);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        resolver,
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    let events = pipeline.controller().events();
+    assert_eq!(
+        events[0].domain.as_ref().map(DomainName::as_str),
+        Some(generate::ALLOWED_HOST)
+    );
+    assert_eq!(
+        calls.get(),
+        0,
+        "a trailing-dot FQDN is a domain and must beat the cache"
+    );
+}
+
 /// Копирует пакет на другой клиентский порт, сохраняя остальной пятикортеж.
 fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
     packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
@@ -1472,6 +1701,90 @@ impl Clock for PanicClock {
     fn wall_clock_ms(&self) -> u64 {
         panic!("wall clock failure")
     }
+}
+
+/// Clock с рабочим monotonic временем и паникующим wall clock.
+struct WallPanicClock;
+
+impl Clock for WallPanicClock {
+    fn now(&self) -> Duration {
+        Duration::from_millis(10)
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        panic!("wall clock failure")
+    }
+}
+
+#[test]
+fn wall_clock_panic_makes_freshness_unknown_and_skips_the_cache() {
+    let (resolver, _, calls) = counting_resolver(generate::ALLOWED_HOST, true);
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1, 0x02, b"");
+    let request = generate::tcp_packet(generate::HTTP_PORT, 2, 0x18, b"GET / HTTP/1.1\r\n\r\n");
+    let expected = request.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), request]),
+        FakePacketSink::new(),
+        WallPanicClock,
+        metrics.clone(),
+        resolver,
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(syn.clone())
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(expected.clone()),
+        "an unknown wall clock means unknown freshness, so the packet goes direct"
+    );
+    assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+    assert_eq!(
+        calls.get(),
+        0,
+        "resolver fallback must be skipped when freshness is unknown"
+    );
+    assert_eq!(pipeline.controller().decisions(), 0);
+    assert!(pipeline.controller().events().is_empty());
+    assert_eq!(metrics.counter(METRIC_CLOCK_ERRORS), 1);
+}
+
+#[test]
+fn decision_audit_counts_a_wall_clock_panic() {
+    let syn = generate::tcp_packet(80, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, input]),
+        FakePacketSink::new(),
+        WallPanicClock,
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(
+        metrics.counter(METRIC_CLOCK_ERRORS),
+        1,
+        "a panicking wall clock in the decision audit must be counted, not hidden"
+    );
+    let events = pipeline.controller().events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].timestamp_ms, 0,
+        "0 marks an unknown wall-clock timestamp instead of inventing now"
+    );
+    assert_eq!(events[0].reason.as_deref(), Some(REASON_STRATEGY_APPLIED));
 }
 
 #[test]

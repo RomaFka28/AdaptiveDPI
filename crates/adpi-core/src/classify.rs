@@ -6,6 +6,10 @@
 //!
 //! Неизвестный, обрезанный или исключённый трафик даёт DomainMatch::Unknown:
 //! для pipeline это решение direct, без мутации пакета.
+//!
+//! IP-литерал в Host или SNI доменом не считается: сегмент получает отдельный
+//! исход NonDomain, поэтому кэш resolver не подменяет явно указанный адрес
+//! чужим доменом.
 
 use std::net::IpAddr;
 
@@ -172,11 +176,17 @@ impl Default for Classification {
 pub fn classify_payload(dst_port: u16, payload: &[u8]) -> Classification {
     match segment_outcome(dst_port, payload) {
         SegmentOutcome::Known(classification) => classification,
-        SegmentOutcome::Incomplete | SegmentOutcome::Unclassified => Classification::unknown(),
+        SegmentOutcome::Incomplete | SegmentOutcome::NonDomain | SegmentOutcome::Unclassified => {
+            Classification::unknown()
+        }
     }
 }
 
-/// Классифицирует поток по кэшу resolver, когда handshake домена не дал.
+/// Классифицирует поток по кэшу resolver, игнорируя свежесть записи.
+///
+/// Функция не передаёт время наблюдения, поэтому TTL кэша не проверяется:
+/// устаревшая запись вернётся как актуальная. В pipeline используйте
+/// classify_by_ip_at, иначе поток может получить чужой домен.
 ///
 /// Используется как резервный источник: SNI и Host всегда важнее. Resolver не
 /// делает сетевых запросов, поэтому вызов детерминирован.
@@ -188,12 +198,31 @@ pub fn classify_by_ip(resolver: &dyn DomainResolver, ip: IpAddr) -> Classificati
     }
 }
 
+/// Классифицирует по resolver с учётом TTL и времени наблюдения.
+///
+/// now_ms — epoch-время, по которому resolver решает, свежа ли запись. Если
+/// wall clock недоступен, вызывающий обязан пропустить fallback: подставить 0
+/// вместо времени нельзя, иначе свежесть будет неизвестна, а запись покажется
+/// древней или, наоборот, актуальной.
+#[must_use]
+pub fn classify_by_ip_at(resolver: &dyn DomainResolver, ip: IpAddr, now_ms: u64) -> Classification {
+    match resolver.by_ip_at(ip, now_ms) {
+        Some(domain) => Classification::known(domain, ClassificationEvidence::ResolverCache),
+        None => Classification::unknown(),
+    }
+}
+
 /// Итог разбора payload одного сегмента.
 pub(crate) enum SegmentOutcome {
     /// Домен извлечён.
     Known(Classification),
     /// Payload — валидный префикс handshake, нужны следующие сегменты.
     Incomplete,
+    /// Handshake разобран, но имя хоста — IP-литерал, а не домен.
+    ///
+    /// Такой сегмент не даёт домена и не должен попадать в resolver fallback:
+    /// явно указанный адрес важнее кэша, привязанного к IP назначения.
+    NonDomain,
     /// Из этих байтов домен уже не извлечь.
     Unclassified,
 }
@@ -209,6 +238,7 @@ pub(crate) fn segment_outcome(dst_port: u16, payload: &[u8]) -> SegmentOutcome {
         HTTP_PORT => match extract_http_host(payload) {
             Ok(host) => known(host, ClassificationEvidence::HttpHost),
             Err(HttpError::Truncated) => SegmentOutcome::Incomplete,
+            Err(HttpError::IpLiteral) => SegmentOutcome::NonDomain,
             Err(_) => SegmentOutcome::Unclassified,
         },
         _ => SegmentOutcome::Unclassified,
@@ -216,26 +246,59 @@ pub(crate) fn segment_outcome(dst_port: u16, payload: &[u8]) -> SegmentOutcome {
 }
 
 /// Нормализует найденное имя хоста; непригодное имя даёт Unclassified.
+///
+/// IP-литерал — это не «мусор», а законченный ответ без домена, поэтому он
+/// получает отдельный исход NonDomain.
 fn known(host: &str, evidence: ClassificationEvidence) -> SegmentOutcome {
+    if is_ip_literal(host) {
+        return SegmentOutcome::NonDomain;
+    }
     match DomainName::parse(host) {
         Ok(domain) => SegmentOutcome::Known(Classification::known(domain, evidence)),
         Err(_) => SegmentOutcome::Unclassified,
     }
 }
 
-/// Один фрагмент handshake: байты и их sequence number.
+/// true, когда имя хоста — IP-литерал в одной из authority-форм.
+///
+/// Хвостовая точка допустима и в FQDN, и в записи адреса, а IPv6-литерал может
+/// прийти в скобках и с портом: "1.2.3.4.", "[::1]", "[2001:db8::1]:8443".
+/// Такие значения не домены, хотя DomainName::parse способен принять
+/// "1.2.3.4." за имя.
+fn is_ip_literal(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let candidate = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((inner, tail)) => {
+                let port = tail.strip_prefix(':').unwrap_or(tail);
+                if !tail.is_empty()
+                    && (port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
+                {
+                    return false;
+                }
+                inner
+            }
+            None => return false,
+        },
+        None => host,
+    };
+    candidate.parse::<IpAddr>().is_ok()
+}
+
+/// Один фрагмент handshake: байты и их смещение от origin.
 #[derive(Debug)]
 struct Fragment {
-    seq: u32,
+    offset: u32,
     bytes: Vec<u8>,
 }
 
 /// Условная пересборка handshake из нескольких TCP-сегментов.
 ///
 /// Буфер ограничен MAX_HANDSHAKE_BYTES и MAX_HANDSHAKE_FRAGMENTS. Фрагменты
-/// хранятся по sequence number, поэтому перестановка и повторная доставка не
-/// меняют результат. Дубликат с тем же sequence number игнорируется: первый
-/// вариант выигрывает, второй не может переписать уже принятые байты. Когда
+/// хранятся по смещению от origin, поэтому перестановка и повторная доставка не
+/// меняют результат. Повтор с тем же смещением игнорируется: первый вариант
+/// выигрывает, второй не может переписать уже принятые байты. Конфликт
+/// смещений разрешается перекрытием в пользу первого принятого байта. Когда
 /// лимит исчерпан, буфер освобождается вместе с ёмкостью Vec и поток больше не
 /// пересобирается — он уходит direct.
 #[derive(Debug)]
@@ -279,14 +342,18 @@ impl HandshakeBuffer {
 
     /// Добавляет фрагмент и пересобирает непрерывный префикс.
     ///
-    /// Возвращает false, когда фрагмент уже известен, конфликтует по sequence
-    /// number с известным или не помещается в лимит. В последнем случае буфер
+    /// Возвращает false, когда фрагмент уже известен, конфликтует по смещению
+    /// с известным или не помещается в лимит. В последнем случае буфер
     /// освобождается и пересборка потока прекращается.
-    pub(crate) fn insert(&mut self, seq: u32, payload: &[u8]) -> bool {
+    pub(crate) fn insert(&mut self, offset: u32, payload: &[u8]) -> bool {
         if self.gave_up || payload.is_empty() {
             return false;
         }
-        if self.fragments.iter().any(|fragment| fragment.seq == seq) {
+        if self
+            .fragments
+            .iter()
+            .any(|fragment| fragment.offset == offset)
+        {
             // Дубликат или конфликт: уже принятые байты не переписываются.
             return false;
         }
@@ -299,10 +366,10 @@ impl HandshakeBuffer {
         }
 
         self.fragments.push(Fragment {
-            seq,
+            offset,
             bytes: payload.to_vec(),
         });
-        self.fragments.sort_by_key(|fragment| fragment.seq);
+        self.fragments.sort_by_key(|fragment| fragment.offset);
         self.buffered += payload.len();
         self.rebuild();
 
@@ -329,17 +396,17 @@ impl HandshakeBuffer {
             match end {
                 None => {
                     merged.extend_from_slice(&fragment.bytes);
-                    end = Some(fragment.seq.wrapping_add(fragment.bytes.len() as u32));
+                    end = Some(fragment.offset.wrapping_add(fragment.bytes.len() as u32));
                 }
                 Some(current_end) => {
-                    if fragment.seq > current_end {
+                    if fragment.offset > current_end {
                         // Разрыв: ждём недостающий сегмент.
                         break;
                     }
-                    let overlap = current_end.wrapping_sub(fragment.seq) as usize;
+                    let overlap = current_end.wrapping_sub(fragment.offset) as usize;
                     if overlap < fragment.bytes.len() {
                         merged.extend_from_slice(&fragment.bytes[overlap..]);
-                        end = Some(fragment.seq.wrapping_add(fragment.bytes.len() as u32));
+                        end = Some(fragment.offset.wrapping_add(fragment.bytes.len() as u32));
                     }
                 }
             }
@@ -356,6 +423,64 @@ impl HandshakeBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_can_require_fresh_observation_time() {
+        struct FreshResolver;
+        impl DomainResolver for FreshResolver {
+            fn by_ip(&self, _ip: IpAddr) -> Option<DomainName> {
+                Some(DomainName::parse("stale.example").expect("valid domain"))
+            }
+            fn by_ip_at(&self, _ip: IpAddr, now_ms: u64) -> Option<DomainName> {
+                (now_ms >= 100).then(|| DomainName::parse("fresh.example").expect("valid domain"))
+            }
+        }
+
+        let stale = classify_by_ip_at(&FreshResolver, IpAddr::V4([192, 0, 2, 1].into()), 99);
+        let fresh = classify_by_ip_at(&FreshResolver, IpAddr::V4([192, 0, 2, 1].into()), 100);
+        assert!(!stale.is_known());
+        assert_eq!(
+            fresh.domain().map(DomainName::as_str),
+            Some("fresh.example")
+        );
+    }
+
+    #[test]
+    fn ip_literal_authority_forms_are_non_domain() {
+        for host in [
+            "1.2.3.4",
+            "1.2.3.4.",
+            "[::1]",
+            "[2001:db8::1]",
+            "[2001:db8::1]:8443",
+            "2001:db8::1",
+            "::1",
+        ] {
+            let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            assert!(
+                matches!(
+                    segment_outcome(HTTP_PORT, request.as_bytes()),
+                    SegmentOutcome::NonDomain
+                ),
+                "Host {host} must be a non-domain segment"
+            );
+            assert!(
+                matches!(
+                    known(host, ClassificationEvidence::TlsSni),
+                    SegmentOutcome::NonDomain
+                ),
+                "SNI {host} must be a non-domain segment"
+            );
+        }
+        assert!(matches!(
+            known("example.com.", ClassificationEvidence::HttpHost),
+            SegmentOutcome::Known(_)
+        ));
+        assert!(matches!(
+            known("bad_host.example", ClassificationEvidence::TlsSni),
+            SegmentOutcome::Unclassified
+        ));
+    }
 
     #[test]
     fn clear_releases_handshake_capacity() {

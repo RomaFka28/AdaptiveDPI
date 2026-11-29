@@ -643,6 +643,35 @@ fn syn_origin_may_wrap_around_the_sequence_space() {
 }
 
 #[test]
+fn multi_fragment_client_hello_reassembles_across_sequence_wrap() {
+    let clock = FakeClock::new();
+    let mut table = table(4, 60);
+    let key = flow(TLS_PORT);
+    let hello = client_hello("wrapped-segments.example");
+    let origin = u32::MAX - 15;
+    let entry = table
+        .get_or_create(key, clock.now())
+        .expect("flow admitted");
+    assert_eq!(
+        entry.observe_syn(origin.wrapping_sub(1)),
+        FlowUpdate::Unchanged
+    );
+
+    let chunks = hello.chunks(20).count();
+    for (index, chunk) in hello.chunks(20).enumerate() {
+        let seq = origin.wrapping_add((index * 20) as u32);
+        let update = entry.observe_segment(seq, chunk);
+        if index + 1 == chunks {
+            assert_eq!(update, FlowUpdate::Classified);
+        } else {
+            assert_eq!(update, FlowUpdate::Unchanged);
+        }
+    }
+
+    assert_eq!(domain_of(entry), Some("wrapped-segments.example"));
+}
+
+#[test]
 fn segments_outside_the_origin_window_are_not_buffered() {
     let clock = FakeClock::new();
     let mut table = table(4, 60);

@@ -58,6 +58,14 @@ pub trait Metrics {
 pub trait DomainResolver {
     /// Returns the canonical domain associated with the IP, if known.
     fn by_ip(&self, ip: IpAddr) -> Option<DomainName>;
+
+    /// Returns a domain using the observation time and cache TTL.
+    ///
+    /// Expiring adapters override this method. The default preserves compatibility
+    /// with resolvers whose entries do not become stale.
+    fn by_ip_at(&self, ip: IpAddr, _now_ms: u64) -> Option<DomainName> {
+        self.by_ip(ip)
+    }
 }
 
 /// Read-side access to the active configuration.
