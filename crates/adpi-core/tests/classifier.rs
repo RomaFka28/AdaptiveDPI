@@ -11,7 +11,7 @@ use adpi_core::{
     DomainResolver, InMemoryResolver, HTTP_PORT, TLS_PORT,
 };
 use adpi_model::{DomainName, PacketAddr, PacketRecord};
-use adpi_packet::{extract_http_host, extract_sni, parse_for_classification, HttpError, TlsError};
+use adpi_packet::{extract_http_host, extract_sni, HttpError, PacketView, TlsError};
 
 /// Собирает ClientHello с расширением server_name.
 fn client_hello(host: &str) -> Vec<u8> {
@@ -318,9 +318,9 @@ fn invalid_host_name_fails_open_to_unknown() {
 #[test]
 fn classification_works_on_a_parsed_tcp_packet() {
     let hello = client_hello("example.com");
-    let mut packet = tcp_packet(TLS_PORT, &hello);
+    let packet = tcp_packet(TLS_PORT, &hello);
 
-    let view = parse_for_classification(&mut packet).expect("synthetic packet parses");
+    let view = PacketView::parse(&packet.bytes, &packet.addr).expect("synthetic packet parses");
     assert_eq!(view.flow_key().dst_port, TLS_PORT);
     let payload = view.tcp_payload().expect("ClientHello is TCP payload");
 

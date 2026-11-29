@@ -6,7 +6,7 @@
 
 use std::net::IpAddr;
 
-use adpi_model::{FlowKey, PacketAddr, PacketRecord, Protocol};
+use adpi_model::{FlowKey, PacketAddr, Protocol};
 
 use crate::ip::{parse_ipv4, Ipv4Header, IPPROTO_TCP, IPPROTO_UDP};
 use crate::tcp::{parse_tcp, TcpSegment};
@@ -66,10 +66,23 @@ pub struct PacketView<'a> {
 impl<'a> PacketView<'a> {
     /// Parses `bytes` and attaches the capture metadata.
     ///
-    /// Only IPv4 TCP and IPv4 UDP packets that are not fragments are accepted.
-    /// Everything else is reported as a `ParseError` so the caller can revoke
-    /// the decision and keep the packet on its original path.
+    /// Only IPv4 TCP and IPv4 UDP packets that are not fragments are accepted;
+    /// IPv6 bytes or metadata, fragments, and other protocols are reported as
+    /// `ParseError::Unsupported`. Input that ends before a declared length is
+    /// `Truncated`, and header fields that contradict each other are
+    /// `Malformed`. In every case the caller keeps the original bytes and can
+    /// forward them unchanged.
+    ///
+    /// The view borrows `bytes` for as long as it lives. Drop the view before
+    /// rewriting the same packet in place (for example with
+    /// `fix_ipv4_checksum` or `fix_tcp_checksum`): the borrow checker enforces
+    /// the ordering, and mutating behind a live view would invalidate the
+    /// header and payload slices it exposes.
     pub fn parse(bytes: &'a [u8], addr: &PacketAddr) -> Result<Self, ParseError> {
+        if addr.ipv6 {
+            return Err(ParseError::Unsupported);
+        }
+
         let (ipv4, segment) = parse_ipv4(bytes)?;
         let transport = match ipv4.protocol {
             IPPROTO_TCP => TransportView::Tcp(parse_tcp(segment)?),
@@ -152,18 +165,14 @@ impl<'a> PacketView<'a> {
     }
 
     /// Returns the declared IP packet length in bytes.
+    ///
+    /// A parsed view never declares zero bytes, because parsing rejects a
+    /// total length shorter than the IPv4 header, so there is no empty state
+    /// and no `is_empty` companion.
+    #[allow(clippy::len_without_is_empty)]
     #[must_use]
     pub const fn len(&self) -> usize {
         self.ipv4.total_len as usize
-    }
-
-    /// Returns true when the packet declares no bytes.
-    ///
-    /// Real IPv4 packets are never empty; the method exists to satisfy the
-    /// `len` convention.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.ipv4.total_len == 0
     }
 
     /// Returns the five-tuple identity of the packet.
@@ -190,18 +199,6 @@ impl<'a> PacketView<'a> {
             protocol,
         )
     }
-}
-
-/// Parses a captured packet for classification, borrowing it exclusively.
-///
-/// Classification runs before policy and transformation, so a later stage may
-/// rewrite the packet in place; the exclusive borrow keeps that option open
-/// while this function itself only reads. When parsing fails the record is
-/// left untouched and the caller must forward it as captured (fail-open).
-pub fn parse_for_classification<'a>(
-    packet: &'a mut PacketRecord,
-) -> Result<PacketView<'a>, ParseError> {
-    PacketView::parse(&packet.bytes, &packet.addr)
 }
 
 /// Extracts the TCP payload from a raw IPv4 packet.
