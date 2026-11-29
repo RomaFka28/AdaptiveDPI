@@ -439,8 +439,10 @@ impl<'a> Installer<'a> {
             data_root: data_root.to_path_buf(),
         };
         let record_path = data_root.join(INSTALL_RECORD_FILE);
+        // The path is known before the call: publication may succeed before the
+        // temporary cleanup fails, and rollback must remove both names.
+        created.record = Some(record_path.clone());
         write_install_record(&record_path, &record)?;
-        created.record = Some(record_path);
 
         Ok(service_state)
     }
@@ -450,7 +452,7 @@ impl<'a> Installer<'a> {
     /// failure.
     fn rollback(&self, created: &mut CreatedArtifacts) {
         if let Some(record) = created.record.take() {
-            let _ = remove_owned_file(&record);
+            remove_install_record_files(&record);
         }
         if created.service {
             created.service = false;
@@ -516,12 +518,29 @@ pub fn read_install_record(path: &Path) -> Result<InstallRecord, ServiceControlE
     })
 }
 
+/// Path of the temporary file used to publish `install.json`.
+///
+/// The name is deterministic so rollback can remove a temporary file even when
+/// the publishing call itself failed.
+#[must_use]
+pub fn install_record_temporary_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!("{INSTALL_RECORD_FILE}.tmp"))
+}
+
 /// Writes `install.json` atomically and never overwrites an existing file.
+///
+/// The record is written to `install.json.tmp`, flushed and published with a
+/// hard link. A hard link fails when the destination exists, unlike
+/// `std::fs::rename` which replaces it on Windows. If the temporary file
+/// cannot be removed after publishing, the published record is removed again
+/// and the call fails: a success result must never leave an
+/// `install.json.tmp` behind, because that entry would break the uninstall
+/// inventory.
 ///
 /// # Errors
 ///
-/// Returns [ServiceControlError::Io] when serialization, the temporary
-/// write or the rename fails.
+/// Returns [ServiceControlError::Io] when serialization, the temporary write,
+/// the publication or the temporary cleanup fails.
 pub fn write_install_record(
     path: &Path,
     record: &InstallRecord,
@@ -529,38 +548,105 @@ pub fn write_install_record(
     let bytes = serde_json::to_vec_pretty(record).map_err(|error| {
         ServiceControlError::Io(format!("install record cannot be serialized: {error}"))
     })?;
-    let temporary = path.with_file_name(format!("{INSTALL_RECORD_FILE}.tmp"));
+    let temporary = install_record_temporary_path(path);
+    write_record_temporary(&temporary, &bytes)?;
+    publish_install_record(&temporary, path, |temporary| fs::remove_file(temporary))
+}
+
+fn write_record_temporary(temporary: &Path, bytes: &[u8]) -> Result<(), ServiceControlError> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&temporary)
+        .open(temporary)
         .map_err(|error| {
             ServiceControlError::Io(format!(
                 "{} cannot be created: {error}",
                 temporary.display()
             ))
         })?;
-    if let Err(error) = io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&temporary);
+    let written = io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let cleanup = fs::remove_file(temporary);
         return Err(ServiceControlError::Io(format!(
-            "{} cannot be written: {error}",
-            temporary.display()
+            "{} cannot be written: {error}{}",
+            temporary.display(),
+            cleanup_note(temporary, cleanup)
         )));
     }
-    drop(file);
+    Ok(())
+}
 
-    // A hard link fails when the destination already exists, unlike
-    // std::fs::rename which replaces it on Windows. The record is created once
-    // and must never overwrite an existing file.
-    let linked = fs::hard_link(&temporary, path);
-    let _ = fs::remove_file(&temporary);
-    linked.map_err(|error| {
-        ServiceControlError::Io(format!(
-            "{} cannot be created without overwriting it: {error}",
+/// Publishes a fully written temporary record and removes the temporary.
+///
+/// `remove_temporary` is injectable so the cleanup-failure branches can be
+/// exercised deterministically. Production passes [std::fs::remove_file].
+fn publish_install_record<F>(
+    temporary: &Path,
+    path: &Path,
+    mut remove_temporary: F,
+) -> Result<(), ServiceControlError>
+where
+    F: FnMut(&Path) -> io::Result<()>,
+{
+    if let Err(error) = fs::hard_link(temporary, path) {
+        let cleanup = remove_temporary(temporary);
+        return Err(ServiceControlError::Io(format!(
+            "{} cannot be created without overwriting it: {error}{}",
+            path.display(),
+            cleanup_note(temporary, cleanup)
+        )));
+    }
+
+    match remove_temporary(temporary) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // The record is published but the temporary is still there. Remove
+            // the published record and retry the temporary so the failure path
+            // leaves no uncertain inventory behind. Any remaining path is
+            // named in the error; the installer rollback retries both again.
+            let record_cleanup = fs::remove_file(path);
+            let temporary_retry = remove_temporary(temporary);
+            let mut message = format!(
+                "the temporary record {} cannot be removed: {error}",
+                temporary.display()
+            );
+            message.push_str(&match record_cleanup {
+                Ok(()) => format!("; the published record {} was removed", path.display()),
+                Err(cleanup) => format!(
+                    "; the published record {} cannot be removed: {cleanup}",
+                    path.display()
+                ),
+            });
+            message.push_str(&match temporary_retry {
+                Ok(()) => "; the temporary file was removed on retry".to_owned(),
+                Err(cleanup) => format!(
+                    "; the temporary file {} still exists: {cleanup}",
+                    temporary.display()
+                ),
+            });
+            Err(ServiceControlError::Io(message))
+        }
+    }
+}
+
+fn cleanup_note(path: &Path, cleanup: io::Result<()>) -> String {
+    match cleanup {
+        Ok(()) => String::new(),
+        Err(error) => format!(
+            "; the temporary file {} cannot be removed: {error}",
             path.display()
-        ))
-    })
+        ),
+    }
+}
+
+/// Removes the install record and its temporary file during rollback.
+///
+/// Both names are known even when publication failed, so a partially written
+/// record never becomes an unexpected entry in the data root.
+fn remove_install_record_files(path: &Path) {
+    let _ = remove_owned_file(path);
+    let _ = remove_owned_file(&install_record_temporary_path(path));
 }
 
 /// Validates and canonicalizes the interactive user SID.
@@ -863,4 +949,98 @@ pub fn valid_install_id(install_id: &str) -> bool {
         && install_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "adpi-record-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn temporary_record_cleanup_failure_is_fatal_and_retried() {
+        let dir = unique_dir("cleanup-transient");
+        std::fs::create_dir_all(&dir).expect("test directory is created");
+        let path = dir.join(INSTALL_RECORD_FILE);
+        let temporary = install_record_temporary_path(&path);
+        std::fs::write(&temporary, b"record").expect("temporary record is written");
+
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let error = publish_install_record(&temporary, &path, |temporary| {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated delete failure",
+                ));
+            }
+            std::fs::remove_file(temporary)
+        })
+        .expect_err("a failed temporary cleanup must not return success");
+
+        assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+        assert!(!path.exists(), "the published record is rolled back");
+        assert!(
+            !temporary.exists(),
+            "the cleanup retry removes the temporary file"
+        );
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temporary_record_cleanup_failure_without_retry_reports_residue() {
+        let dir = unique_dir("cleanup-permanent");
+        std::fs::create_dir_all(&dir).expect("test directory is created");
+        let path = dir.join(INSTALL_RECORD_FILE);
+        let temporary = install_record_temporary_path(&path);
+        std::fs::write(&temporary, b"record").expect("temporary record is written");
+
+        let error = publish_install_record(&temporary, &path, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated delete failure",
+            ))
+        })
+        .expect_err("a failed temporary cleanup must not return success");
+
+        assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+        assert!(
+            !path.exists(),
+            "the published record never outlives a failed cleanup"
+        );
+        assert!(
+            temporary.exists(),
+            "an undeletable temporary file is reported, not hidden"
+        );
+        assert!(
+            error.to_string().contains("install.json.tmp"),
+            "the error names the temporary file: {error}"
+        );
+        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_cleanup_removes_the_record_and_its_temporary() {
+        let dir = unique_dir("rollback");
+        std::fs::create_dir_all(&dir).expect("test directory is created");
+        let path = dir.join(INSTALL_RECORD_FILE);
+        let temporary = install_record_temporary_path(&path);
+        std::fs::write(&path, b"record").expect("published record is written");
+        std::fs::write(&temporary, b"record").expect("temporary record is written");
+
+        remove_install_record_files(&path);
+
+        assert!(!path.exists(), "rollback removes the published record");
+        assert!(!temporary.exists(), "rollback removes the temporary file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

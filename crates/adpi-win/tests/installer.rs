@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use adpi_win::installer::{
-    read_install_record, write_install_record, InstallOptions, InstallRecord, Installer,
-    InstallerHost, INSTALL_RECORD_FILE, INSTALL_RECORD_SCHEMA_VERSION, MAX_INSTALL_ID_BYTES,
-    OWNER_SID_FILE, SERVICE_BINARY_FILE,
+    install_record_temporary_path, read_install_record, write_install_record, InstallOptions,
+    InstallRecord, Installer, InstallerHost, INSTALL_RECORD_FILE, INSTALL_RECORD_SCHEMA_VERSION,
+    MAX_INSTALL_ID_BYTES, OWNER_SID_FILE, SERVICE_BINARY_FILE,
 };
 use adpi_win::{Scm, ServiceControlError, ServiceState};
 
@@ -182,6 +182,7 @@ struct FakeHost {
     calls: Arc<Mutex<Vec<String>>>,
     registered: Arc<Mutex<Option<RegisteredSource>>>,
     register_mode: RegisterMode,
+    inject_record_conflict: bool,
 }
 
 const TEST_USER_SID: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -196,7 +197,13 @@ impl FakeHost {
             calls,
             registered: Arc::new(Mutex::new(None)),
             register_mode: RegisterMode::Complete,
+            inject_record_conflict: false,
         }
+    }
+
+    fn with_record_conflict(mut self) -> Self {
+        self.inject_record_conflict = true;
+        self
     }
 
     fn failing(mut self, stage: Stage) -> Self {
@@ -278,7 +285,14 @@ impl InstallerHost for FakeHost {
         if self.should_fail(Stage::PrepareDataRoot) {
             return Err(ServiceControlError::Io("fake data root failure".into()));
         }
-        std::fs::create_dir(path).map_err(|error| ServiceControlError::Io(error.to_string()))
+        std::fs::create_dir(path).map_err(|error| ServiceControlError::Io(error.to_string()))?;
+        if self.inject_record_conflict {
+            // Simulates a file that appeared between the empty-root check and
+            // record publication; publishing must fail and roll back.
+            std::fs::write(path.join(INSTALL_RECORD_FILE), b"foreign")
+                .map_err(|error| ServiceControlError::Io(error.to_string()))?;
+        }
+        Ok(())
     }
 
     fn write_owner_sid(&self, path: &Path, sid: &str) -> Result<(), ServiceControlError> {
@@ -479,6 +493,26 @@ fn invalid_config_fails_before_scm_create() {
 }
 
 #[test]
+fn record_publication_conflict_fails_install_without_residue() {
+    let fixture = Fixture::new("record-conflict");
+    let host = FakeHost::new(true, ServiceState::NotInstalled).with_record_conflict();
+
+    let error = Installer::new(&host)
+        .install(&fixture.options())
+        .expect_err("a record path that cannot be published fails the install");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert!(
+        !fixture.install_root().exists(),
+        "the install root is rolled back"
+    );
+    assert!(
+        !fixture.data_root().exists(),
+        "the data root is rolled back with the record and temporary file"
+    );
+}
+
+#[test]
 fn install_record_is_never_overwritten() {
     let fixture = Fixture::new("record-overwrite");
     let data_root = fixture.data_root();
@@ -543,6 +577,10 @@ fn install_succeeds_and_records_paths() {
     assert_eq!(recorded.product_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(recorded.install_root, fixture.install_root());
     assert_eq!(recorded.data_root, fixture.data_root());
+    assert!(
+        !install_record_temporary_path(&fixture.data_root().join(INSTALL_RECORD_FILE)).exists(),
+        "a successful install leaves no install.json.tmp"
+    );
     assert!(recorded.install_id.len() <= MAX_INSTALL_ID_BYTES);
     assert!(
         recorded
