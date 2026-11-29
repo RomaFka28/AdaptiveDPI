@@ -152,6 +152,7 @@ fn protocol_code(error: &ProtocolError) -> &'static str {
         ProtocolError::LimitExceeded { .. } => "limit_exceeded",
         ProtocolError::FrameTooLarge { .. } => "frame_too_large",
         ProtocolError::RequestIdMismatch { .. } => "request_mismatch",
+        ProtocolError::Transport { .. } => "transport",
         ProtocolError::Closed => "transport_closed",
         ProtocolError::Json(_) | ProtocolError::Truncated | ProtocolError::TrailingBytes => {
             "invalid_request"
@@ -536,6 +537,11 @@ impl ServiceApp {
             "ipc_requests": self.ipc_requests.load(Ordering::Relaxed),
             "pipe": self.pipe,
             "windivert": "not_loaded",
+            // Traffic is not shaped by this build: the packet pipeline and the
+            // WinDivert composition are not attached. Status must not imply
+            // that domain rules are enforced on the wire.
+            "pipeline": "not_attached",
+            "applied": false,
         })
     }
 
@@ -594,7 +600,6 @@ impl App for ServiceApp {
     }
 
     fn doctor(&self) -> AppResult {
-
         // Служба знает только собственное состояние. Драйвер, конфигурацию,
         // конфликты и fail-open она не наблюдает, поэтому непроверенное
         // остаётся неизвестным, а не выдаётся за успех.
@@ -612,7 +617,6 @@ impl App for ServiceApp {
         };
         serde_json::to_value(report)
             .map_err(|_| error("internal", "doctor report serialization failed"))
-
     }
 
     fn config(&self, command: &ConfigCommand) -> AppResult {

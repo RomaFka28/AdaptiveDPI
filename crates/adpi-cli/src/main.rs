@@ -3,7 +3,6 @@
 use std::process::ExitCode;
 
 #[cfg(windows)]
-use adpi_cli::PipeTransport;
 use adpi_cli::{
     parse, render_help, run_with_streams, Cli, CliCommand, ExitCode as CliExitCode, RunResult,
 };
@@ -38,7 +37,6 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
 
-
     // Контракт потоков: результат (включая отчёт doctor с любым вердиктом)
     // идёт в stdout, а ошибки, предупреждения и подсказки — в stderr. Каждый поток
     // завершается ровно одним переводом строки.
@@ -48,7 +46,6 @@ fn main() -> ExitCode {
     if !result.stdout.is_empty() {
         print!("{}", result.stdout);
         if !result.stdout.ends_with('\n') {
-
             println!();
         }
     }
@@ -59,7 +56,6 @@ fn main() -> ExitCode {
         }
     }
 
-
     // The hint is plain text: never append it to a JSON error document.
     if !local_doctor
         && !cli.json
@@ -67,7 +63,6 @@ fn main() -> ExitCode {
         && !result.stderr.is_empty()
         && !result.stderr.contains("doctor --local")
     {
-
         eprintln!("hint: run 'adpi doctor --local' for read-only diagnostics without the service");
     }
     ExitCode::from(result.code.code() as u8)
@@ -89,7 +84,18 @@ fn run_cli(cli: &Cli) -> RunResult {
     if requires_ipc(cli) {
         #[cfg(windows)]
         {
-            let mut transport = PipeTransport::for_current_user();
+            // The CLI resolves and validates the same owner SID the service
+            // uses before it opens the lazy transport: a present-but-untrusted
+            // owner.sid must fail, not silently fall back to the process token.
+            let program_data = std::env::var_os("ProgramData").map(std::path::PathBuf::from);
+            let explicit = std::env::var(adpi_service::owner::OWNER_SID_ENV).ok();
+            let mut transport =
+                match adpi_cli::owner_transport(program_data.as_deref(), explicit.as_deref()) {
+                    Ok(transport) => transport,
+                    Err(error) => {
+                        return adpi_cli::failure(cli.json, "owner_sid", error.to_string());
+                    }
+                };
             return run_with_streams(cli, &mut transport);
         }
         #[cfg(not(windows))]

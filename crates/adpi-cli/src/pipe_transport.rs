@@ -1,8 +1,10 @@
 //! Named-pipe transport for the CLI.
 
+use std::path::Path;
 use std::time::Instant;
 
 use adpi_ipc::{IpcTransport, ProtocolError, RecvFrame};
+use adpi_service::owner::{resolve_validated_owner_sid, OwnerSidError};
 use adpi_win::ipc_server::{current_user_sid, IpcServerError, WindowsPipeClient};
 
 #[derive(Debug)]
@@ -53,14 +55,29 @@ impl PipeTransport {
         })
     }
 
+    /// Возвращает SID владельца, если транспорт на него настроен.
+    ///
+    /// Нужен диагностике и тестам: имя канала вычисляется только из SID
+    /// через LocalEndpoint, а не собирается вручную.
+    #[must_use]
+    pub fn owner_sid(&self) -> Option<&str> {
+        match &self.target {
+            Target::Owner(sid) => Some(sid),
+            Target::CurrentUser | Target::Name(_) => None,
+        }
+    }
+
     fn client(&mut self) -> Result<&mut WindowsPipeClient, IpcServerError> {
         if self.closed {
             return Err(IpcServerError::NotBound);
         }
         if self.client.is_none() {
             let client = match &self.target {
-                Target::CurrentUser => WindowsPipeClient::connect(&current_user_sid()?)?,
-                Target::Owner(owner_sid) => WindowsPipeClient::connect(owner_sid)?,
+                Target::CurrentUser => WindowsPipeClient::connect(&current_user_sid()?)
+                    .map_err(unreachable_as_closed)?,
+                Target::Owner(owner_sid) => {
+                    WindowsPipeClient::connect(owner_sid).map_err(unreachable_as_closed)?
+                }
                 Target::Name(name) => WindowsPipeClient::connect_name(name)?,
             };
             self.client = Some(client);
@@ -69,10 +86,64 @@ impl PipeTransport {
     }
 }
 
+/// Создаёт транспорт для канала, которым владеет настроенный пользователь.
+///
+/// Приоритет источников совпадает со службой (adpi_service::owner):
+/// ADPI_OWNER_SID -> доверенный owner.sid -> SID текущего процесса. SID
+/// проверяется до создания транспорта, поэтому ошибка конфигурации не
+/// превращается в молчаливое подключение к чужому каналу.
+///
+/// # Errors
+///
+/// SID не разрешён, файл owner.sid не прошёл проверку доверия, или SID
+/// процесса недоступен.
+pub fn owner_transport(
+    program_data: Option<&Path>,
+    explicit: Option<&str>,
+) -> Result<PipeTransport, OwnerSidError> {
+    let process_sid =
+        current_user_sid().map_err(|error| OwnerSidError::Process(error.to_string()))?;
+    let owner_sid = resolve_validated_owner_sid(explicit, program_data, &process_sid)?;
+    Ok(PipeTransport::lazy(&owner_sid))
+}
+
+/// Отсутствие живой pipe-инстанции — это закрытый транспорт, а не Win32 class.
+fn unreachable_as_closed(error: IpcServerError) -> IpcServerError {
+    if error.is_missing_pipe() {
+        IpcServerError::NotBound
+    } else {
+        error
+    }
+}
+
+/// Переводит ошибку сервера в устойчивый класс транспорта.
+///
+/// NotBound остаётся ProtocolError::Closed: локальный закрытый транспорт —
+/// это не ошибка канала. Protocol сохраняет исходный вариант протокола, а
+/// остальные причины получают стабильный класс, при этом текст ошибки и код
+/// Win32 не теряются.
 fn protocol_error(error: IpcServerError) -> ProtocolError {
     match error {
         IpcServerError::Protocol(error) => error,
-        _ => ProtocolError::Closed,
+        IpcServerError::NotBound => ProtocolError::Closed,
+        IpcServerError::Acl(_) => transport_error("acl", error),
+        IpcServerError::DaclMismatch(_) => transport_error("dacl", error),
+        IpcServerError::NotUserSid(_) => transport_error("owner", error),
+        IpcServerError::NameInUse { .. } => transport_error("name_in_use", error),
+        IpcServerError::ClientRejected(_) => transport_error("client_rejected", error),
+        IpcServerError::Cancelled => transport_error("cancelled", error),
+        IpcServerError::Timeout { .. } => transport_error("timeout", error),
+        IpcServerError::Win32 { .. } => transport_error("win32", error),
+        IpcServerError::InvalidPipeName(_) | IpcServerError::InvalidConfiguration(_) => {
+            transport_error("protocol", error)
+        }
+    }
+}
+
+fn transport_error(class: &'static str, error: IpcServerError) -> ProtocolError {
+    ProtocolError::Transport {
+        class,
+        message: error.to_string(),
     }
 }
 
@@ -95,8 +166,9 @@ impl IpcTransport for PipeTransport {
         let client = self.client().map_err(protocol_error)?;
         match client.recv_frame_until(deadline) {
             Ok(frame) => Ok(frame),
-            // Истёкший бюджет — явный WouldBlock, а не закрытие: команда
-            // могла выполниться, и вызывающий обязан видеть разницу.
+            // Истёкший бюджет — явный WouldBlock, а не закрытие и не
+            // Transport: команда могла выполниться, и вызывающий обязан
+            // видеть разницу между таймаутом и отказом канала.
             Err(IpcServerError::Timeout { .. }) => Ok(RecvFrame::WouldBlock),
             Err(error) => Err(protocol_error(error)),
         }
@@ -157,5 +229,58 @@ mod tests {
         );
         stop.request();
         let _ = thread.join();
+    }
+
+    #[test]
+    fn server_errors_keep_their_stable_transport_class() {
+        let cases = [
+            (IpcServerError::Acl(adpi_ipc::AclError::EmptyOwner), "acl"),
+            (IpcServerError::DaclMismatch("x".to_owned()), "dacl"),
+            (
+                IpcServerError::NotUserSid("S-1-5-32-544".to_owned()),
+                "owner",
+            ),
+            (
+                IpcServerError::NameInUse {
+                    name: "\\\\.\\pipe\\AdaptiveDPI.x".to_owned(),
+                    code: 5,
+                },
+                "name_in_use",
+            ),
+            (
+                IpcServerError::ClientRejected("S-1-5-21-1".to_owned()),
+                "client_rejected",
+            ),
+            (IpcServerError::Cancelled, "cancelled"),
+            (
+                IpcServerError::Timeout {
+                    operation: "ReadFile",
+                },
+                "timeout",
+            ),
+            (
+                IpcServerError::Win32 {
+                    operation: "ReadFile",
+                    code: 109,
+                },
+                "win32",
+            ),
+        ];
+        for (error, class) in cases {
+            match protocol_error(error) {
+                ProtocolError::Transport {
+                    class: actual,
+                    message,
+                } => {
+                    assert_eq!(actual, class);
+                    assert!(!message.is_empty(), "{class} keeps the original text");
+                }
+                other => panic!("expected a transport error, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            protocol_error(IpcServerError::NotBound),
+            ProtocolError::Closed
+        ));
     }
 }

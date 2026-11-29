@@ -424,5 +424,37 @@ fn doctor_reports_paused_as_a_degraded_service_check() {
 
     assert_eq!(report.service, ServiceCheck::Paused);
     assert_eq!(report.verdict(), DoctorVerdict::Degraded);
+}
 
+#[test]
+fn status_and_domains_never_claim_that_traffic_is_applied() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+
+    let status = dispatch(&app, &request(40, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["applied"], serde_json::json!(false));
+    assert_eq!(status["pipeline"], serde_json::json!("not_attached"));
+    assert_eq!(status["windivert"], serde_json::json!("not_loaded"));
+
+    let added = dispatch(
+        &app,
+        &request(
+            41,
+            Command::Domains(DomainCommand::Add("example.com".to_owned())),
+        ),
+    )
+    .result
+    .expect("in-memory add is accepted");
+    assert_eq!(added["applied"], serde_json::json!(false));
+    assert_eq!(added["storage"], serde_json::json!("memory_only"));
+
+    let tail = dispatch(&app, &request(42, Command::LogTail { lines: 5 }))
+        .result
+        .expect("log tail succeeds");
+    assert!(
+        tail.get("applied").is_none(),
+        "log-tail reports records, not traffic application: {tail}"
+    );
 }

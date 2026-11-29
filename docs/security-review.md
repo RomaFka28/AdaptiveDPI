@@ -31,7 +31,7 @@ Scope: pure core, mock adapter, IPC, CLI и release scaffolding.
 - Pure PipeAcl допускает только SID пользовательского аккаунта и Administrators; групповые well-known SID (Everyone, Authenticated Users, BUILTIN Users/Power Users) отклоняются, SID канонизируется перед сравнением. Сервисные аккаунты (S-1-5-18..20, S-1-5-80 и S-1-5-80-*) не принимаются как настроенный owner.sid даже при явном ADPI_OWNER_SID/owner.sid.
 - Pipe server создаёт protected DACL owner+Administrators, включает PIPE_REJECT_REMOTE_CLIENTS и проверяет impersonation token клиента; клиент перед использованием канала проверяет точный набор ACE и объектный owner. Owner принимается только для ожидаемого пользователя или доверенного сервисного владельца (SYSTEM, LocalService, NetworkService, Administrators): под LocalSystem объект принадлежит SYSTEM, хотя DACL разрешает пользователя.
 - Порядок старта службы: ServiceHost переходит в Running до запуска IPC-потока, иначе SCM считает службу работающей, а pause/resume падают на Stopped-состоянии.
-- owner.sid читается через handle после проверки владельца (SYSTEM/Administrators) и write-ACE; файл с чужим владельцем или широкой записью отклоняется. Production installer, создающий файл с этими атрибутами, остаётся BLOCKED.
+- owner.sid читается через handle после проверки владельца (SYSTEM/Administrators) и write-ACE; файл с чужим владельцем или широкой записью отклоняется. Служба и CLI используют одно разрешение источников (ADPI_OWNER_SID -> доверенный owner.sid -> SID процесса), поэтому CLI не может подключиться к другому каналу, чем служба. Production installer, создающий файл с этими атрибутами, остаётся BLOCKED.
 - Release gate: cross-user ACL (второй обычный пользователь и член Administrators) на живой системе не проверен; SCM install/stop/uninstall не выполнялся.
 - Release gate: реальный объект pipe, созданный службой под LocalSystem, не проверялся; тесты покрывают реальный DACL с синтетическим SYSTEM-owner и owner=создатель тестового процесса.
 
@@ -45,13 +45,13 @@ Scope: pure core, mock adapter, IPC, CLI и release scaffolding.
 ## Supply chain / updates
 
 - Только собственные release assets; WinDivert auto-update запрещён.
-- Checksum/attestation и rollback должны быть проверены Task 15.
+- Checksum/attestation и rollback покрыты тестами updater; реальный pinned release transport и verifier в сборку не входят, поэтому live-обновление остаётся BLOCKED.
 - Политика подписи собственных artifacts и хранение ключей остаётся открытой.
 - Установщик обязан скачивать официальный подписанный WinDivert и проверять подпись/хэш.
 
 ## Logs / privacy
 
-- Требование: локальные логи без исходящей телеметрии; реализация Task 13 в работе.
+- Локальный rolling audit log с redaction, Event Log mirror, doctor Report и log-tail реализованы в этой сборке; исходящей телеметрии нет, redaction проверяется audit_contract.
 - Не сохранять cookies, токены, payload и пользовательские домены без явного флага.
 - Event Log writer должен использовать source AdaptiveDPI и UTC timestamps.
 

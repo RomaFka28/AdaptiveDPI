@@ -382,6 +382,16 @@ fn error_output(json: bool, code: &str, message: &str) -> String {
 pub const NAMED_PIPE_UNAVAILABLE: &str =
     "named-pipe IPC is available only on Windows; no command reached the service";
 
+/// Строит ошибку выполнения с тем же JSON/текстовым контрактом, что и CLI.
+///
+/// Используется точками входа, которые падают до транспорта (например,
+/// недоверенный owner.sid): JSON-режим обязан остаться одним документом.
+#[must_use]
+pub fn failure(json: bool, code: &str, message: impl Into<String>) -> RunResult {
+    let message = message.into();
+    RunResult::failed(ExitCode::Runtime, error_output(json, code, &message))
+}
+
 /// Ошибка команды, которой нужен named pipe на платформе без него.
 ///
 /// `--json` сохраняет машинно-читаемый контракт и здесь: plain text вместо
@@ -635,7 +645,6 @@ pub fn run_with_streams_timeout(
         Err(failure) => return RunResult::failed(failure.code, failure.render(cli.json)),
     };
 
-
     if matches!(&cli.command, CliCommand::Doctor) {
         return render_doctor_response(value, cli.json);
     }
@@ -754,7 +763,6 @@ fn exchange(
         }
     };
 
-
     response
         .result
         .map_err(|payload| CliFailure::new(ExitCode::Runtime, &payload.code, payload.message))
@@ -763,7 +771,6 @@ fn exchange(
 fn render_valid_config(warnings: &[ConfigWarning], json: bool) -> String {
     if json {
         return json!({"status": "valid", "warnings": warnings}).to_string();
-
     }
     "configuration valid\n".to_owned()
 }
@@ -807,6 +814,8 @@ fn render_status(value: &Value, text: &mut String) {
         "domains",
         "ipc_requests",
         "windivert",
+        "pipeline",
+        "applied",
     ] {
         if let Some(field) = value.get(key) {
             push_field(text, key, field);

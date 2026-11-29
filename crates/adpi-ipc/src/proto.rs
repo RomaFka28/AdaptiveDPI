@@ -469,6 +469,18 @@ pub enum ProtocolError {
         /// Полученное значение.
         actual: u32,
     },
+    /// Ошибка локального транспорта с устойчивым классом.
+    ///
+    /// Класс отделяет причину (ACL, DACL, владелец, занятое имя, отказ
+    /// клиента, отмена, таймаут, Win32) от текста: вызывающий код может
+    /// принять решение по классу, не разбирая сообщение, а исходный текст
+    /// и код Win32 сохраняются без потерь.
+    Transport {
+        /// Устойчивый машинно-читаемый класс.
+        class: &'static str,
+        /// Исходный текст ошибки, включая код Win32, если он был.
+        message: String,
+    },
     /// Транспорт закрыт.
     Closed,
 }
@@ -499,6 +511,9 @@ impl fmt::Display for ProtocolError {
             }
             Self::LimitExceeded { max, actual } => {
                 write!(f, "IPC value {actual} exceeds limit {max}")
+            }
+            Self::Transport { class, message } => {
+                write!(f, "IPC transport error ({class}): {message}")
             }
             Self::Closed => f.write_str("IPC transport is closed"),
         }

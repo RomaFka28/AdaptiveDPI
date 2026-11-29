@@ -174,3 +174,114 @@ fn invalid_and_empty_configuration_is_rejected() {
 fn installer_contract_names_the_same_file() {
     assert_eq!(OWNER_SID_FILE, "owner.sid");
 }
+
+#[cfg(windows)]
+mod installer_file {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use adpi_ipc::LocalEndpoint;
+    use adpi_service::owner::{
+        configured_owner_sid, configured_owner_sid_with_policy, owner_sid_file,
+        resolve_owner_sid_sources, resolve_owner_sid_sources_with_policy, OwnerSidError,
+    };
+    use adpi_win::ipc_server::current_user_sid;
+    use adpi_win::owner_file::OwnerFilePolicy;
+
+    use super::{OTHER, OWNER};
+
+    fn temp_program_data(tag: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "adpi-program-data-{}-{}-{tag}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp ProgramData");
+        root
+    }
+
+    /// The test process owns its fixture, so the test policy trusts the real
+    /// current user in addition to the production principals.
+    fn trusted_policy() -> OwnerFilePolicy {
+        OwnerFilePolicy::new([
+            current_user_sid().expect("current user SID"),
+            "S-1-5-32-544".to_owned(),
+            "S-1-5-18".to_owned(),
+        ])
+    }
+
+    #[test]
+    fn explicit_value_and_trusted_file_select_the_same_endpoint() {
+        let root = temp_program_data("trusted");
+        std::fs::create_dir_all(owner_sid_file(&root).parent().unwrap()).unwrap();
+        std::fs::write(owner_sid_file(&root), format!("{OWNER}\r\n")).expect("owner.sid");
+
+        assert_eq!(
+            configured_owner_sid_with_policy(&root, &trusted_policy()).unwrap(),
+            Some(OWNER.to_owned())
+        );
+
+        let policy = trusted_policy();
+        let from_file = resolve_owner_sid_sources_with_policy(None, Some(&root), OTHER, &policy)
+            .expect("trusted file");
+        let from_env = resolve_owner_sid_sources(Some(OWNER), None, OTHER).expect("explicit env");
+        assert_eq!(from_file, OWNER);
+        assert_eq!(from_env, from_file);
+        assert_eq!(
+            LocalEndpoint::new(&from_env).unwrap().pipe_name(),
+            LocalEndpoint::new(&from_file).unwrap().pipe_name()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_installer_file_falls_back_to_the_process_sid() {
+        let root = temp_program_data("missing");
+        assert_eq!(configured_owner_sid(&root).unwrap(), None);
+        assert_eq!(
+            resolve_owner_sid_sources(None, Some(&root), OWNER).unwrap(),
+            OWNER
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn present_untrusted_file_fails_closed_even_with_an_explicit_sid() {
+        let root = temp_program_data("untrusted");
+        std::fs::create_dir_all(owner_sid_file(&root).parent().unwrap()).unwrap();
+        std::fs::write(owner_sid_file(&root), OWNER).expect("owner.sid");
+
+        let error = configured_owner_sid(&root).expect_err("default policy rejects the fixture");
+        assert!(
+            matches!(error, OwnerSidError::InstallerFile(_)),
+            "expected InstallerFile, got {error:?}"
+        );
+
+        let error = resolve_owner_sid_sources(None, Some(&root), OWNER)
+            .expect_err("an untrusted file must not fall back to the process SID");
+        assert!(
+            matches!(error, OwnerSidError::InstallerFile(_)),
+            "expected InstallerFile, got {error:?}"
+        );
+
+        let error = resolve_owner_sid_sources(Some(OTHER), Some(&root), OWNER)
+            .expect_err("an untrusted file is reported regardless of the explicit value");
+        assert!(
+            matches!(error, OwnerSidError::InstallerFile(_)),
+            "expected InstallerFile, got {error:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn absent_program_data_means_no_installer_file() {
+        assert_eq!(
+            resolve_owner_sid_sources(None, None, OWNER).expect("process fallback"),
+            OWNER
+        );
+    }
+}

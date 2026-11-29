@@ -26,14 +26,12 @@ use adpi_win::eventlog::{
     SERVICE_STARTED_EVENT_ID, SERVICE_STOPPED_EVENT_ID,
 };
 use adpi_win::ipc_server::{
-    current_user_sid, validate_owner_is_user_sid, ClientIdentity, PipeServer, PipeStopHandle,
-    DEFAULT_MAX_INSTANCES,
+    current_user_sid, ClientIdentity, PipeServer, PipeStopHandle, DEFAULT_MAX_INSTANCES,
 };
-use adpi_win::owner_file::{read_owner_sid, OwnerFilePolicy};
 use adpi_win::service::{self, ControlHandle, Lifecycle, SERVICE_NAME};
 
 use crate::app::{dispatch_payload_for, Authority, MaintenanceControl, ServiceApp};
-use crate::owner::{resolve_owner_sid, OWNER_SID_ENV, OWNER_SID_FILE};
+use crate::owner::{resolve_validated_owner_sid, OWNER_SID_ENV};
 
 /// Тело сервиса, которое передаётся в `StartServiceCtrlDispatcherW`.
 ///
@@ -50,22 +48,6 @@ pub fn service_body() {
         if let Ok(mut log) = WindowsEventLog::open_source(EVENT_SOURCE) {
             let _ = log_startup_failure(&mut log, &format!("startup failed: {error}"));
         }
-    }
-}
-
-/// Reads the installer file only when it exists; a present but untrusted file
-/// aborts startup instead of silently falling back to the process SID.
-fn configured_owner_sid() -> Result<Option<String>, String> {
-    let Some(root) = std::env::var_os("ProgramData") else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(root).join("AdaptiveDPI").join(OWNER_SID_FILE);
-    match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
-        Ok(_) => read_owner_sid(&path, &OwnerFilePolicy::default())
-            .map(Some)
-            .map_err(|error| format!("{}: {error}", path.display())),
     }
 }
 
@@ -167,10 +149,12 @@ impl WindowsLifecycle {
     fn start_inner(&mut self) -> Result<(), String> {
         let process_sid = current_user_sid().map_err(|error| format!("process SID: {error}"))?;
         let explicit = std::env::var(OWNER_SID_ENV).ok();
-        let installer = configured_owner_sid()?;
-        let owner_sid = resolve_owner_sid(explicit.as_deref(), installer.as_deref(), &process_sid)
-            .map_err(|error| format!("owner SID: {error}"))?;
-        validate_owner_is_user_sid(&owner_sid).map_err(|error| format!("owner SID: {error}"))?;
+        let program_data = std::env::var_os("ProgramData").map(PathBuf::from);
+        // One shared precedence for the service and the CLI: explicit env,
+        // then the trusted installer file, then the process token fallback.
+        let owner_sid =
+            resolve_validated_owner_sid(explicit.as_deref(), program_data.as_deref(), &process_sid)
+                .map_err(|error| format!("owner SID: {error}"))?;
 
         let endpoint =
             LocalEndpoint::new(owner_sid).map_err(|error| format!("owner SID: {error}"))?;
@@ -499,5 +483,66 @@ mod tests {
             .records()
             .iter()
             .any(|record| record.event_id == SERVICE_STOPPED_EVENT_ID));
+    }
+
+    /// The production wiring uses run_until: the stop predicate is evaluated
+    /// only after the response frame is written, so the client receives the
+    /// shutdown acknowledgement before the accept loop stops.
+    #[test]
+    fn shutdown_ack_is_written_before_the_bound_server_stops() {
+        let sid = current_user_sid().expect("current user SID");
+        let endpoint = LocalEndpoint::new(sid.clone()).expect("valid endpoint");
+        let name = unique_name(&sid);
+        let server = PipeServer::bind_with_name(&name, endpoint.acl(), DEFAULT_MAX_INSTANCES)
+            .expect("pipe instance is created");
+        let app = Arc::new(ServiceApp::new(Some(name.clone())));
+        let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+        // A non-admin test process cannot pass the real authorization gate, so
+        // this handler injects Administrator authority; the ordering under test
+        // is still the production start_bound/run_until path.
+        let handler = |app: &Arc<ServiceApp>, payload: &[u8], _identity: &ClientIdentity| {
+            dispatch_payload_for(app.as_ref(), payload, Authority::Administrator)
+        };
+        lifecycle
+            .start_bound(Arc::clone(&app), server, None, handler)
+            .expect("startup succeeds");
+
+        let mut client = WindowsPipeClient::connect_name_verified(&name, &sid)
+            .expect("the owner connects to its own pipe");
+        let frame = encode_frame(
+            format!(r#"{{"version":{PROTOCOL_VERSION},"request_id":42,"command":"shutdown"}}"#)
+                .as_bytes(),
+        )
+        .expect("frame fits");
+        client.send_frame(&frame).expect("request is written");
+        client.set_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+        let response = match client.recv_frame().expect("response frame") {
+            RecvFrame::Frame(frame) => frame,
+            other => panic!("expected a frame, got {other:?}"),
+        };
+        let payload = decode_frame(&response).expect("valid frame");
+        let response = Response::from_json(std::str::from_utf8(payload).expect("UTF-8"))
+            .expect("valid response");
+        assert_eq!(
+            response.result.expect("shutdown succeeds")["status"],
+            serde_json::json!("shutdown_requested")
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !lifecycle
+            .thread
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            lifecycle
+                .thread
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished),
+            "the server must stop only after the acknowledgement is written"
+        );
     }
 }

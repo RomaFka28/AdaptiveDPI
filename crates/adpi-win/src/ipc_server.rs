@@ -203,6 +203,20 @@ impl IpcServerError {
         )
     }
 
+    /// Returns true when the client could not find a live pipe instance.
+    ///
+    /// The CLI reports that as a closed/unreachable transport, not as a Win32
+    /// class error: no service is a normal state, not an API failure.
+    #[must_use]
+    pub fn is_missing_pipe(&self) -> bool {
+        match self {
+            Self::Win32 { code, .. } => {
+                *code == ERROR_FILE_NOT_FOUND || *code == ERROR_PIPE_NOT_CONNECTED
+            }
+            _ => false,
+        }
+    }
+
     fn win32(operation: &'static str) -> Self {
         // SAFETY: GetLastError не принимает аргументов.
         Self::Win32 {
@@ -817,13 +831,7 @@ impl WindowsPipeClient {
 
     /// Пишет сырые байты без проверки границ кадра.
     pub fn write_raw(&mut self, bytes: &[u8]) -> Result<(), IpcServerError> {
-        write_all(
-            self.raw()?,
-            bytes,
-            self.write_timeout,
-            self.poll_interval,
-            None,
-        )
+        write_all(self.raw()?, bytes, self.write_timeout, self.poll_interval)
     }
 
     /// Отправляет один length-prefixed кадр.
@@ -941,7 +949,6 @@ fn serve_connection(
                         &frame,
                         limits.write_timeout,
                         limits.poll_interval,
-                        None,
                     )
                     .is_err()
                     {
@@ -1494,7 +1501,6 @@ fn write_all(
     mut bytes: &[u8],
     timeout: Duration,
     poll: Duration,
-    stop: Option<&AtomicBool>,
 ) -> Result<(), IpcServerError> {
     while !bytes.is_empty() {
         let mut overlapped = OVERLAPPED::default();
@@ -1523,7 +1529,7 @@ fn write_all(
                 handle,
                 &mut overlapped,
                 Some(Instant::now() + timeout),
-                stop,
+                None,
                 poll,
                 "WriteFile",
             )?
@@ -1581,7 +1587,6 @@ mod deadline_tests {
                         &chunk,
                         Duration::from_secs(1),
                         Duration::from_millis(5),
-                        None,
                     )
                     .expect("chunk is written");
                 }
