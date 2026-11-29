@@ -62,7 +62,7 @@ impl AsRef<str> for StrategyId {
 pub struct ConfigVersion(u64);
 
 impl ConfigVersion {
-    /// Version assigned to the first configuration written by the service.
+    /// Версия встроенной конфигурации до первого apply; первый apply пишет 2.
     pub const INITIAL: Self = Self(1);
 
     /// Creates a version from its numeric representation.

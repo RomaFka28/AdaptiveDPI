@@ -27,6 +27,16 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+  msrv:
+    name: MSRV 1.83
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MSRV toolchain
+        run: rustup toolchain install 1.83.0 --profile minimal
+      - name: Check workspace on MSRV
+        run: cargo +1.83.0 check --workspace --locked
+
   clippy:
     name: clippy
     runs-on: windows-latest
@@ -44,7 +54,7 @@ jobs:
         shell: pwsh
         run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
       - name: Lint with warnings denied
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
 
   test:
     name: test
@@ -65,9 +75,9 @@ jobs:
       # dependency_boundary runs `cargo metadata --offline`, so every lockfile
       # source, including target-specific ones, must exist on a cold runner.
       - name: Fetch locked dependencies
-        run: cargo fetch --locked
+        run: cargo fetch --locked --target x86_64-pc-windows-gnu
       - name: Run workspace tests
-        run: cargo test --workspace --all-targets --locked
+        run: cargo test --workspace --all-targets --locked --target x86_64-pc-windows-gnu
 
   build-gnu:
     name: build (x86_64-pc-windows-gnu)
