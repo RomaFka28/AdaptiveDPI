@@ -457,7 +457,7 @@ impl DataPathFactory for FakeFactory {
         })
     }
 
-    fn open(
+    unsafe fn open(
         &self,
         _loader: &Self::Loader,
         _config: &DataPathConfig,
@@ -1411,5 +1411,39 @@ fn a_panic_inside_the_job_body_is_fatal_and_closes_the_handle() {
     assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Closed));
 
     data_path.stop();
+    assert_eq!(factory.log.count("loader.drop"), 1);
+}
+
+#[test]
+fn pause_cannot_resurrect_maintenance_mode_after_stop() {
+    let factory = FakeFactory::new();
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+
+    let racer = std::thread::spawn(move || {
+        let mut last = control.pause();
+        while last.is_ok() {
+            std::thread::yield_now();
+            last = control.pause();
+        }
+        last
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    data_path.stop();
+    let last = racer.join().expect("pause racer must finish");
+
+    assert!(
+        matches!(
+            last,
+            Err(DataPathError::Stopped | DataPathError::CloseFailed)
+        ),
+        "pause after stop must be refused, got {last:?}"
+    );
+    assert!(
+        !data_path.is_paused(),
+        "a racing pause must not resurrect maintenance mode"
+    );
     assert_eq!(factory.log.count("loader.drop"), 1);
 }

@@ -84,7 +84,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -332,12 +332,37 @@ pub trait DataPathFactory {
 
     /// Runs the adapter stage against a live loader.
     ///
+    /// # Safety
+    ///
+    /// The loader must outlive the returned adapter, its source and sink, and
+    /// every use of the WinDivert function table. [OpenedAdapter] carries no
+    /// lifetime, and the table is a Copy set of raw code pointers, so nothing
+    /// in the type system pins the adapter to the module. Callers must keep the
+    /// loader alive (for example in the owning [DataPath]) and close the
+    /// adapter before releasing it.
+    ///
     /// # Errors
     ///
     /// Returns [DataPathError::Adapter] when the handle cannot be opened or
     /// configured. The loader stays owned by the caller and is dropped after
     /// this error.
-    fn open(
+    ///
+    /// Calling it without an unsafe block must not compile:
+    ///
+    /// ~~~compile_fail
+    /// # use adpi_win::metrics::LocalMetrics;
+    /// # use adpi_win::production::{DataPathConfig, DataPathError, DataPathFactory};
+    /// # fn call<F: DataPathFactory>(
+    /// #     factory: &F,
+    /// #     loader: &F::Loader,
+    /// #     config: &DataPathConfig,
+    /// #     metrics: &LocalMetrics,
+    /// # ) -> Result<(), DataPathError> {
+    /// factory.open(loader, config, metrics)?;
+    /// # Ok(())
+    /// # }
+    /// ~~~
+    unsafe fn open(
         &self,
         loader: &Self::Loader,
         config: &DataPathConfig,
@@ -379,6 +404,8 @@ struct DataPathState {
     stopping: AtomicBool,
     /// Sticky fatal state: a failed close or a packet-loop panic.
     fatal: AtomicBool,
+    /// Serializes running/paused/stopping transitions.
+    transition: Mutex<()>,
     /// Serializes the actual close call without blocking outcome readers.
     close_gate: Mutex<()>,
     /// First close outcome. Sticky and never replaced by a later close.
@@ -393,6 +420,7 @@ impl DataPathState {
             paused: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             fatal: AtomicBool::new(false),
+            transition: Mutex::new(()),
             close_gate: Mutex::new(()),
             outcome: Mutex::new(None),
         }
@@ -406,11 +434,47 @@ impl DataPathState {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    fn mark_stopping(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
+    /// Serializes pause, resume and mark_stopping.
+    ///
+    /// The check-then-set in pause must not race a stop: without the gate a
+    /// pause could observe "not stopping" and then set paused after stop had
+    /// already cleared it, resurrecting a false maintenance mode. With the gate
+    /// a pause either completes before stop (and stop then clears it) or sees
+    /// stopping and is refused.
+    fn transition_gate(&self) -> MutexGuard<'_, ()> {
+        self.transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn clear_paused(&self) {
+    fn pause(&self) -> Result<(), DataPathError> {
+        let _gate = self.transition_gate();
+        if self.is_failed() {
+            return Err(DataPathError::CloseFailed);
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(DataPathError::Stopped);
+        }
+        self.paused.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), DataPathError> {
+        let _gate = self.transition_gate();
+        if self.is_failed() {
+            return Err(DataPathError::CloseFailed);
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(DataPathError::Stopped);
+        }
+        self.paused.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Atomically enters the stopping state and clears maintenance mode.
+    fn mark_stopping(&self) {
+        let _gate = self.transition_gate();
+        self.stopping.store(true, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
     }
 
@@ -497,14 +561,7 @@ impl DataPathControl {
     /// Returns [DataPathError::Stopped] when the data path already stopped
     /// normally.
     pub fn pause(&self) -> Result<(), DataPathError> {
-        if self.state.is_failed() {
-            return Err(DataPathError::CloseFailed);
-        }
-        if self.state.is_stopping() {
-            return Err(DataPathError::Stopped);
-        }
-        self.state.paused.store(true, Ordering::SeqCst);
-        Ok(())
+        self.state.pause()
     }
 
     /// Leaves maintenance direct mode.
@@ -516,14 +573,7 @@ impl DataPathControl {
     /// Returns [DataPathError::Stopped] when the data path already stopped
     /// normally.
     pub fn resume(&self) -> Result<(), DataPathError> {
-        if self.state.is_failed() {
-            return Err(DataPathError::CloseFailed);
-        }
-        if self.state.is_stopping() {
-            return Err(DataPathError::Stopped);
-        }
-        self.state.paused.store(false, Ordering::SeqCst);
-        Ok(())
+        self.state.resume()
     }
 
     /// Returns the current maintenance mode flag.
@@ -683,7 +733,6 @@ impl<L> DataPath<L> {
     /// frees the module, even if its own close call would return AlreadyClosed.
     pub fn stop(&mut self) {
         self.control.state.mark_stopping();
-        self.control.state.clear_paused();
         // Contract hardening: a panicking adapter must not unwind the caller.
         // The handle state is unknown, so the data path is fatal and the
         // loader/thread stay owned (leaked) instead of being released.
@@ -772,7 +821,10 @@ where
     <F::Source as PacketSource>::Error: RecoverableSourceError,
 {
     let loader = factory.load(&config.install_root)?;
-    let opened = factory.open(&loader, &config, &metrics)?;
+    // SAFETY: the loader is moved into DataPath (or leaked on a fatal
+    // rollback) and stays alive for the whole adapter lifetime; the adapter is
+    // closed before DataPath releases the loader.
+    let opened = unsafe { factory.open(&loader, &config, &metrics) }?;
     // The state exists before the policy so every startup rollback uses the
     // same sticky close path as stop.
     let state = Arc::new(DataPathState::new(
@@ -827,7 +879,6 @@ where
             // contract as the loop: fatal, handle closed, no maintenance mode.
             state.mark_fatal();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
-            state.clear_paused();
             state.mark_stopping();
         }
     });
@@ -932,12 +983,14 @@ fn run_packet_loop<Source, Sink>(
     }
     // Cleanup runs under its own guard: a panic in shutdown must not skip the
     // close, and a panicking close still leaves a fatal signal behind.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pipeline.shutdown()));
+    let shutdown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pipeline.shutdown()));
+    if shutdown.is_err() {
+        state.mark_fatal();
+    }
     let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
     if closed.is_err() {
         state.mark_fatal();
     }
-    state.clear_paused();
     state.mark_stopping();
 }
 
@@ -1188,16 +1241,15 @@ impl DataPathFactory for WindowsDataPathFactory {
         load_from_install_root(install_root).map_err(DataPathError::Loader)
     }
 
-    fn open(
+    unsafe fn open(
         &self,
         loader: &Self::Loader,
         config: &DataPathConfig,
         metrics: &LocalMetrics,
     ) -> Result<OpenedAdapter<Self::Source, Self::Sink>, DataPathError> {
-        // SAFETY: the caller of DataPathLoader::binding (this factory) is only
-        // invoked from start_with_factory, which keeps the loader in DataPath
-        // for the whole adapter lifetime and closes the adapter before it
-        // releases the loader.
+        // SAFETY: the caller of DataPathFactory::open promises the loader
+        // outlives the adapter; start_with_factory keeps it in DataPath for the
+        // whole adapter lifetime and closes the adapter before releasing it.
         let table = unsafe { DataPathLoader::binding(loader) };
         let sink_metrics: Arc<dyn Metrics + Send + Sync> = Arc::new(metrics.clone());
         let source =
