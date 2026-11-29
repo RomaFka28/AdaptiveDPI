@@ -13,6 +13,11 @@
 //! Новый SYN с другим ISN на переиспользованном пятикортеже считается новым
 //! соединением: запись flow, pin селектора и sticky-direct сбрасываются до
 //! классификации. Ретрансмиссия SYN с тем же ISN состояние сохраняет.
+//!
+//! Кэш resolver — резервный источник и применяется только к первому сегменту
+//! данных, пока не начата пересборка. IP-литерал в Host или SNI и недоступный
+//! wall clock исключают fallback: явный адрес важнее кэша, а без времени
+//! свежесть записи неизвестна.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -284,12 +289,17 @@ where
         }
     }
 
-    fn clock_wall_ms(&self) -> u64 {
+    /// Возвращает wall clock для аудита и проверки свежести resolver.
+    ///
+    /// Паника clock означает, что время неизвестно, поэтому возвращается None,
+    /// а не 0: ноль — валидный epoch timestamp и «самая старая» запись, и
+    /// подставлять его вместо неизвестного времени нельзя.
+    fn clock_wall_ms(&self) -> Option<u64> {
         match catch_unwind(AssertUnwindSafe(|| self.clock.wall_clock_ms())) {
-            Ok(now) => now,
+            Ok(now) => Some(now),
             Err(_) => {
                 self.increment(METRIC_CLOCK_ERRORS, 1);
-                0
+                None
             }
         }
     }
@@ -448,19 +458,26 @@ where
                 .is_some_and(|origin| seq.wrapping_sub(origin) == 0)
                 && !entry.has_pending_handshake()
         });
-        let incomplete = matches!(
-            segment_outcome(key.dst_port, payload),
-            SegmentOutcome::Incomplete
-        );
-        if domain.is_none() && resolver_eligible && !payload.is_empty() && !incomplete {
-            let cached = classify_by_ip_at(
-                &self.resolver,
-                IpAddr::V4(view.ipv4().dst),
-                self.clock_wall_ms(),
-            );
-            if cached.is_known() {
-                domain = cached.domain().cloned();
-                update = self.flows.update(key, started, cached);
+        // IP-литерал в Host или SNI — законченный ответ без домена: resolver
+        // fallback не должен подменить его кэшем по IP назначения.
+        let segment = segment_outcome(key.dst_port, payload);
+        let incomplete = matches!(segment, SegmentOutcome::Incomplete);
+        let non_domain = matches!(segment, SegmentOutcome::NonDomain);
+        if domain.is_none()
+            && resolver_eligible
+            && !payload.is_empty()
+            && !incomplete
+            && !non_domain
+        {
+            // Без wall clock свежесть записи неизвестна: fallback пропускается,
+            // пакет уходит direct. 0 вместо времени означал бы «очень старая
+            // запись» и мог бы привести к чужому домену.
+            if let Some(now_ms) = self.clock_wall_ms() {
+                let cached = classify_by_ip_at(&self.resolver, IpAddr::V4(view.ipv4().dst), now_ms);
+                if cached.is_known() {
+                    domain = cached.domain().cloned();
+                    update = self.flows.update(key, started, cached);
+                }
             }
         }
 
@@ -763,8 +780,9 @@ where
         strategy: Option<&StrategyId>,
         reason: &str,
     ) {
-        let timestamp_ms =
-            catch_unwind(AssertUnwindSafe(|| self.clock.wall_clock_ms())).unwrap_or_default();
+        // Паника wall clock уже учтена в pipeline.clock_errors через общий
+        // helper. 0 здесь — явная метка неизвестного времени, а не «сейчас».
+        let timestamp_ms = self.clock_wall_ms().unwrap_or_default();
         let mut event = AuditEvent::new(timestamp_ms, AuditCategory::Decision)
             .with_flow(*flow)
             .with_domain(domain.clone())

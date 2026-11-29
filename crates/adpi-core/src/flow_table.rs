@@ -193,7 +193,8 @@ impl FlowEntry {
     /// начатую пересборку могут продолжить любые сегменты внутри окна, в том
     /// числе пришедшие не по порядку и не разбираемые по отдельности. После
     /// первого известного домена поток не классифицируется повторно:
-    /// дубликат или ретрансмиссия не создают вторую мутацию.
+    /// дубликат или ретрансмиссия не создают вторую мутацию. Сегмент с
+    /// IP-литералом (NonDomain) не классифицируется и в буфер не попадает.
     pub fn observe_segment(&mut self, seq: u32, payload: &[u8]) -> FlowUpdate {
         self.segments = self.segments.saturating_add(1);
 
@@ -226,6 +227,9 @@ impl FlowEntry {
             // Полный handshake не с начала потока станет доказательством
             // только после сборки непрерывного префикса от origin.
             SegmentOutcome::Known(_) | SegmentOutcome::Incomplete => {}
+            // IP-литерал — законченный ответ без домена: пересобирать нечего,
+            // а resolver fallback для него запрещён в pipeline.
+            SegmentOutcome::NonDomain => return FlowUpdate::Unchanged,
             SegmentOutcome::Unclassified if continuation => {}
             SegmentOutcome::Unclassified => return FlowUpdate::Unchanged,
         }
@@ -237,7 +241,9 @@ impl FlowEntry {
         let merged = segment_outcome(port, self.handshake.bytes());
         match merged {
             SegmentOutcome::Known(classification) => self.record(classification.reassembled()),
-            SegmentOutcome::Incomplete | SegmentOutcome::Unclassified => FlowUpdate::Unchanged,
+            SegmentOutcome::Incomplete
+            | SegmentOutcome::NonDomain
+            | SegmentOutcome::Unclassified => FlowUpdate::Unchanged,
         }
     }
 

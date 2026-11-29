@@ -6,6 +6,10 @@
 //!
 //! Неизвестный, обрезанный или исключённый трафик даёт DomainMatch::Unknown:
 //! для pipeline это решение direct, без мутации пакета.
+//!
+//! IP-литерал в Host или SNI доменом не считается: сегмент получает отдельный
+//! исход NonDomain, поэтому кэш resolver не подменяет явно указанный адрес
+//! чужим доменом.
 
 use std::net::IpAddr;
 
@@ -172,11 +176,17 @@ impl Default for Classification {
 pub fn classify_payload(dst_port: u16, payload: &[u8]) -> Classification {
     match segment_outcome(dst_port, payload) {
         SegmentOutcome::Known(classification) => classification,
-        SegmentOutcome::Incomplete | SegmentOutcome::Unclassified => Classification::unknown(),
+        SegmentOutcome::Incomplete | SegmentOutcome::NonDomain | SegmentOutcome::Unclassified => {
+            Classification::unknown()
+        }
     }
 }
 
-/// Классифицирует поток по кэшу resolver, когда handshake домена не дал.
+/// Классифицирует поток по кэшу resolver, игнорируя свежесть записи.
+///
+/// Функция не передаёт время наблюдения, поэтому TTL кэша не проверяется:
+/// устаревшая запись вернётся как актуальная. В pipeline используйте
+/// classify_by_ip_at, иначе поток может получить чужой домен.
 ///
 /// Используется как резервный источник: SNI и Host всегда важнее. Resolver не
 /// делает сетевых запросов, поэтому вызов детерминирован.
@@ -189,6 +199,11 @@ pub fn classify_by_ip(resolver: &dyn DomainResolver, ip: IpAddr) -> Classificati
 }
 
 /// Классифицирует по resolver с учётом TTL и времени наблюдения.
+///
+/// now_ms — epoch-время, по которому resolver решает, свежа ли запись. Если
+/// wall clock недоступен, вызывающий обязан пропустить fallback: подставить 0
+/// вместо времени нельзя, иначе свежесть будет неизвестна, а запись покажется
+/// древней или, наоборот, актуальной.
 #[must_use]
 pub fn classify_by_ip_at(resolver: &dyn DomainResolver, ip: IpAddr, now_ms: u64) -> Classification {
     match resolver.by_ip_at(ip, now_ms) {
@@ -203,6 +218,11 @@ pub(crate) enum SegmentOutcome {
     Known(Classification),
     /// Payload — валидный префикс handshake, нужны следующие сегменты.
     Incomplete,
+    /// Handshake разобран, но имя хоста — IP-литерал, а не домен.
+    ///
+    /// Такой сегмент не даёт домена и не должен попадать в resolver fallback:
+    /// явно указанный адрес важнее кэша, привязанного к IP назначения.
+    NonDomain,
     /// Из этих байтов домен уже не извлечь.
     Unclassified,
 }
@@ -225,9 +245,12 @@ pub(crate) fn segment_outcome(dst_port: u16, payload: &[u8]) -> SegmentOutcome {
 }
 
 /// Нормализует найденное имя хоста; непригодное имя даёт Unclassified.
+///
+/// IP-литерал — это не «мусор», а законченный ответ без домена, поэтому он
+/// получает отдельный исход NonDomain.
 fn known(host: &str, evidence: ClassificationEvidence) -> SegmentOutcome {
     if host.parse::<IpAddr>().is_ok() {
-        return SegmentOutcome::Unclassified;
+        return SegmentOutcome::NonDomain;
     }
     match DomainName::parse(host) {
         Ok(domain) => SegmentOutcome::Known(Classification::known(domain, evidence)),
@@ -245,9 +268,10 @@ struct Fragment {
 /// Условная пересборка handshake из нескольких TCP-сегментов.
 ///
 /// Буфер ограничен MAX_HANDSHAKE_BYTES и MAX_HANDSHAKE_FRAGMENTS. Фрагменты
-/// хранятся по sequence number, поэтому перестановка и повторная доставка не
-/// меняют результат. Дубликат с тем же sequence number игнорируется: первый
-/// вариант выигрывает, второй не может переписать уже принятые байты. Когда
+/// хранятся по смещению от origin, поэтому перестановка и повторная доставка не
+/// меняют результат. Повтор с тем же смещением игнорируется: первый вариант
+/// выигрывает, второй не может переписать уже принятые байты. Конфликт
+/// смещений разрешается перекрытием в пользу первого принятого байта. Когда
 /// лимит исчерпан, буфер освобождается вместе с ёмкостью Vec и поток больше не
 /// пересобирается — он уходит direct.
 #[derive(Debug)]
@@ -291,8 +315,8 @@ impl HandshakeBuffer {
 
     /// Добавляет фрагмент и пересобирает непрерывный префикс.
     ///
-    /// Возвращает false, когда фрагмент уже известен, конфликтует по sequence
-    /// number с известным или не помещается в лимит. В последнем случае буфер
+    /// Возвращает false, когда фрагмент уже известен, конфликтует по смещению
+    /// с известным или не помещается в лимит. В последнем случае буфер
     /// освобождается и пересборка потока прекращается.
     pub(crate) fn insert(&mut self, offset: u32, payload: &[u8]) -> bool {
         if self.gave_up || payload.is_empty() {
@@ -392,6 +416,27 @@ mod tests {
             fresh.domain().map(DomainName::as_str),
             Some("fresh.example")
         );
+    }
+
+    #[test]
+    fn ip_literal_names_are_non_domain() {
+        for evidence in [
+            ClassificationEvidence::TlsSni,
+            ClassificationEvidence::HttpHost,
+        ] {
+            assert!(
+                matches!(known("1.2.3.4", evidence), SegmentOutcome::NonDomain),
+                "an IP literal under {evidence:?} must not look like garbage"
+            );
+        }
+        assert!(matches!(
+            known("example.com", ClassificationEvidence::HttpHost),
+            SegmentOutcome::Known(_)
+        ));
+        assert!(matches!(
+            known("bad_host.example", ClassificationEvidence::TlsSni),
+            SegmentOutcome::Unclassified
+        ));
     }
 
     #[test]
