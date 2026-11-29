@@ -2,8 +2,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use adpi_config::{
@@ -93,6 +93,26 @@ impl Clock for FakeClock {
 
     fn wall_clock_ms(&self) -> u64 {
         self.wall_ms.load(Ordering::Relaxed)
+    }
+}
+
+struct BlockingClock {
+    entered: Arc<Barrier>,
+    release: Arc<Barrier>,
+    first: AtomicBool,
+}
+
+impl Clock for BlockingClock {
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        if self.first.swap(false, Ordering::SeqCst) {
+            self.entered.wait();
+            self.release.wait();
+        }
+        1_700_000_000_000
     }
 }
 
@@ -705,4 +725,103 @@ fn corrupted_persisted_snapshot_is_incompatible() {
         fs::read_to_string(&active_path).expect("corrupt snapshot remains"),
         "version = [\n"
     );
+}
+
+#[test]
+fn active_snapshot_that_is_not_a_file_is_incompatible() {
+    let dir = TestDir::new("snapshot-not-file");
+    write_sources(dir.path());
+    let active_path = dir.path().join(ACTIVE_FILE_NAME);
+    fs::create_dir(&active_path).expect("create active.toml directory");
+
+    assert!(matches!(
+        FileConfigStore::open(dir.path(), fake_clock()),
+        Err(ConfigError::IncompatibleSnapshot { .. })
+    ));
+    assert!(
+        active_path.is_dir(),
+        "wrong-type snapshot must be preserved"
+    );
+}
+
+#[test]
+fn same_process_writers_are_serialized_instead_of_false_locked() {
+    let dir = TestDir::new("same-process");
+    write_sources(dir.path());
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let clock = Arc::new(BlockingClock {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        first: AtomicBool::new(true),
+    });
+    let store = Arc::new(
+        FileConfigStore::open(dir.path(), clock).expect("store opens with blocking clock"),
+    );
+    let first_candidate = changed(store.current().as_ref());
+    let second_candidate = changed(store.current().as_ref());
+    let first_store = Arc::clone(&store);
+    let first = std::thread::spawn(move || first_store.apply(first_candidate));
+    entered.wait();
+
+    let attempted = Arc::new(Barrier::new(2));
+    let second_store = Arc::clone(&store);
+    let second_attempted = Arc::clone(&attempted);
+    let second = std::thread::spawn(move || {
+        second_attempted.wait();
+        second_store.apply(second_candidate)
+    });
+    attempted.wait();
+    release.wait();
+
+    assert!(first.join().expect("first writer").is_ok());
+    match second.join().expect("second writer") {
+        Ok(_) | Err(ConfigError::StaleState { .. }) => {}
+        Err(error) => panic!("same-process writer must not fail as Locked: {error}"),
+    }
+    assert!(
+        !dir.path().join(LOCK_FILE_NAME).exists(),
+        "lock must be released"
+    );
+}
+
+#[test]
+fn validation_failure_releases_the_directory_lock() {
+    let dir = TestDir::new("validation-lock-release");
+    let store = open(&dir);
+    let before = store.current().as_ref().clone();
+
+    assert!(matches!(
+        store.apply(invalid(&before)),
+        Err(ConfigError::Validation(_))
+    ));
+    assert!(!dir.path().join(LOCK_FILE_NAME).exists());
+
+    store
+        .apply(changed(&before))
+        .expect("a valid apply must succeed after validation failure");
+    assert!(!dir.path().join(LOCK_FILE_NAME).exists());
+}
+
+#[test]
+fn rust_candidate_domains_are_canonicalized_before_persistence() {
+    let dir = TestDir::new("canonical-apply");
+    let store = open(&dir);
+    let mut candidate = changed(store.current().as_ref());
+    candidate.domains[0].pattern = "Discord.COM.".to_owned();
+
+    let first = store
+        .apply(candidate.clone())
+        .expect("first canonicalization apply");
+    assert_eq!(first.new_version, ConfigVersion::new(2));
+    assert_eq!(store.current().domains[0].pattern, "discord.com");
+    drop(store);
+
+    let reopened = FileConfigStore::open(dir.path(), fake_clock()).expect("reopen snapshot");
+    assert_eq!(reopened.current().domains[0].pattern, "discord.com");
+    let second = reopened
+        .apply(candidate)
+        .expect("reapplying the same non-canonical input must be a no-op");
+    assert_eq!(second.old_version, ConfigVersion::new(2));
+    assert_eq!(second.new_version, ConfigVersion::new(2));
 }

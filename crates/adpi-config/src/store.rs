@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_core::{Clock, ConfigStore as CoreConfigStore};
@@ -157,8 +157,27 @@ impl FileConfigStore {
     ) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
         let directory = directory.into();
         let active_path = directory.join(ACTIVE_FILE_NAME);
+        let active_metadata = fs::symlink_metadata(&active_path);
+        if let Ok(metadata) = &active_metadata {
+            if !metadata.is_file() {
+                return Err(ConfigError::IncompatibleSnapshot {
+                    path: active_path.clone(),
+                    message: "active snapshot path is not a regular file".to_owned(),
+                });
+            }
+        } else if let Err(source) = &active_metadata {
+            if source.kind() != io::ErrorKind::NotFound {
+                return Err(ConfigError::Io {
+                    path: active_path.clone(),
+                    source: io::Error::new(source.kind(), source.to_string()),
+                });
+            }
+        }
 
-        let (version, bundle, persisted, mut warnings) = if active_path.is_file() {
+        let (version, bundle, persisted, mut warnings) = if active_metadata
+            .as_ref()
+            .is_ok_and(|metadata| metadata.is_file())
+        {
             let raw = fs::read_to_string(&active_path).map_err(|source| ConfigError::Io {
                 path: active_path.clone(),
                 source,
@@ -327,16 +346,25 @@ impl ConfigStore for FileConfigStore {
     }
 
     fn apply(&self, candidate: ConfigBundle) -> ConfigResult<ReloadReport> {
+        let _process_lock = PROCESS_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let _lock = DirectoryLock::acquire(&self.directory)?;
         self.activate(candidate, Vec::new())
     }
 
     fn reload_from_sources(&self) -> ConfigResult<ReloadReport> {
+        let _process_lock = PROCESS_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let _lock = DirectoryLock::acquire(&self.directory)?;
         let (bundle, warnings) = ConfigBundle::load_with_warnings(&self.directory)?;
         self.activate(bundle, warnings)
     }
 }
+
+static PROCESS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static LOCK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Cooperative lock file serializing writers of one configuration directory.
 ///
@@ -346,6 +374,7 @@ impl ConfigStore for FileConfigStore {
 /// stale-state detection and failed renames.
 struct DirectoryLock {
     path: PathBuf,
+    nonce: String,
 }
 
 impl DirectoryLock {
@@ -353,8 +382,20 @@ impl DirectoryLock {
         let path = directory.join(LOCK_FILE_NAME);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
-                let _ = writeln!(file, "pid {}", process::id());
-                Ok(Self { path })
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_nanos());
+                let nonce = format!(
+                    "{}-{stamp}-{}",
+                    process::id(),
+                    LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                );
+                if let Err(source) = writeln!(file, "pid {}\nnonce {nonce}", process::id()) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(ConfigError::Io { path, source });
+                }
+                Ok(Self { path, nonce })
             }
             Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
                 Err(ConfigError::Locked { path })
@@ -366,7 +407,10 @@ impl DirectoryLock {
 
 impl Drop for DirectoryLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let expected = format!("pid {}\nnonce {}\n", process::id(), self.nonce);
+        if fs::read_to_string(&self.path).ok().as_deref() == Some(expected.as_str()) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -411,4 +455,30 @@ fn write_and_replace(temp: &Path, target: &Path, bytes: &[u8]) -> io::Result<()>
     file.sync_all()?;
     drop(file);
     fs::rename(temp, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_drop_preserves_a_replaced_lock_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "adpi-lock-owner-{}-{}",
+            process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).expect("create lock test directory");
+        let lock = DirectoryLock::acquire(&directory).expect("acquire lock");
+        let path = directory.join(LOCK_FILE_NAME);
+        fs::write(&path, b"replacement owner").expect("replace lock file");
+
+        drop(lock);
+
+        assert_eq!(
+            fs::read(&path).expect("replacement lock remains"),
+            b"replacement owner"
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
 }
