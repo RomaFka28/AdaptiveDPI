@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 adpi-config = { path = "../adpi-config" }
 adpi-ipc = { path = "../adpi-ipc" }
+adpi-model = { path = "../adpi-model" }
 serde_json.workspace = true
 
 [lints]

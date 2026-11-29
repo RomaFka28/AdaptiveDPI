@@ -10,7 +10,7 @@ fn request_round_trips_every_command() {
         Command::Status,
         Command::Doctor,
         Command::Config(adpi_ipc::proto::ConfigCommand::Validate),
-        Command::Config(adpi_ipc::proto::ConfigCommand::Apply),
+        Command::Config(adpi_ipc::proto::ConfigCommand::Apply("config".to_owned())),
         Command::Domains(adpi_ipc::proto::DomainCommand::List),
         Command::Domains(adpi_ipc::proto::DomainCommand::Add(
             "example.com".to_owned(),
