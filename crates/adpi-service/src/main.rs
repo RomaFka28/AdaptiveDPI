@@ -163,27 +163,27 @@ mod windows {
             };
             let app = Arc::clone(&self.app);
             let handler_app = Arc::clone(&self.app);
-            let handler_stop = match self.stop.clone() {
-                Some(stop) => stop,
-                None => return self.fail("IPC stop handle is missing"),
-            };
+            let stop_app = Arc::clone(&self.app);
+            if self.stop.is_none() {
+                return self.fail("IPC stop handle is missing");
+            }
             let spawned = thread::Builder::new()
                 .name("adpi-ipc-server".to_owned())
                 .spawn(move || {
-                    let result = server.run(move |payload, identity| {
-                        handler_app.note_ipc_request();
-                        let authority = if identity.may_mutate() {
-                            Authority::Administrator
-                        } else {
-                            Authority::ReadOnly
-                        };
-                        let response =
-                            dispatch_payload_for(handler_app.as_ref(), payload, authority);
-                        if handler_app.shutdown_requested() {
-                            handler_stop.request();
-                        }
-                        response
-                    });
+                    // Сервер проверяет stop_app только после записи ответа:
+                    // подтверждение shutdown уходит клиенту до остановки.
+                    let result = server.run_until(
+                        move |payload, identity| {
+                            handler_app.note_ipc_request();
+                            let authority = if identity.may_mutate() {
+                                Authority::Administrator
+                            } else {
+                                Authority::ReadOnly
+                            };
+                            dispatch_payload_for(handler_app.as_ref(), payload, authority)
+                        },
+                        move || stop_app.shutdown_requested(),
+                    );
                     if let Err(error) = result {
                         app.record(format!("IPC server stopped: {error}"));
                         if let Ok(mut log) = WindowsEventLog::open_source(EVENT_SOURCE) {

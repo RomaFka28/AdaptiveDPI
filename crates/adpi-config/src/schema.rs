@@ -458,7 +458,7 @@ pub(crate) fn valid_domain_pattern(pattern: &str) -> bool {
 /// Case and one trailing dot are normalized through DomainName. Surrounding
 /// whitespace, embedded wildcards, paths and non-ASCII input are rejected
 /// because they cannot be normalized to a safe matching key.
-pub(crate) fn canonical_domain_pattern(pattern: &str) -> Result<String, String> {
+pub fn canonical_domain_pattern(pattern: &str) -> Result<String, String> {
     if pattern.is_empty() {
         return Err("domain pattern is empty".to_owned());
     }

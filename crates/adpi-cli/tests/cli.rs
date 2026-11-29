@@ -29,6 +29,25 @@ fn help_lists_only_implemented_commands() {
 }
 
 #[test]
+fn help_states_output_channels_and_unavailable_commands() {
+    let help = render_help();
+
+    assert!(help.contains("stdout"), "{help}");
+    assert!(help.contains("stderr"), "{help}");
+    assert!(help.contains("code"), "{help}");
+    assert!(help.contains("doctor --local"), "{help}");
+
+    // Unimplemented or wire-blocked commands must say so instead of implying
+    // that a build can apply config, probe or update.
+    assert!(help.contains("config apply"), "{help}");
+    assert!(help.contains("config_apply_unavailable"), "{help}");
+    assert!(help.contains("probe"), "{help}");
+    assert!(help.contains("probe_unavailable"), "{help}");
+    assert!(help.contains("update [--check]"), "{help}");
+    assert!(help.contains("pinned release transport"), "{help}");
+}
+
+#[test]
 fn parses_read_only_and_mutating_commands() {
     let cases = vec![
         ("status", CliCommand::Status),
@@ -92,6 +111,15 @@ fn wildcard_domain_patterns_are_canonicalized() {
             .command,
         CliCommand::DomainsAdd("*.example.com".to_owned())
     );
+    assert_eq!(
+        parse(["adpi", "domains", "remove", "*.Example.COM"])
+            .unwrap()
+            .command,
+        CliCommand::DomainsRemove("*.example.com".to_owned())
+    );
+    assert!(parse(["adpi", "domains", "add", "Example.*"]).is_err());
+    assert!(parse(["adpi", "domains", "add", "*."]).is_err());
+    assert!(parse(["adpi", "domains", "add", "a.*.example.com"]).is_err());
 }
 
 #[test]

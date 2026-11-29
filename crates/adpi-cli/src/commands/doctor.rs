@@ -59,6 +59,20 @@ pub fn parse_json(json: &str) -> Result<DoctorReport, serde_json::Error> {
     serde_json::from_str(json)
 }
 
+/// Разбирает JSON-ответ сервиса на Command::Doctor.
+///
+/// Контракт потребителя: значение обязано быть сериализованным
+/// [`DoctorReport`] с полями service, driver, config, conflicts и fail_open.
+/// Форму ответа производит ServiceApp::doctor (владелец — Task 13);
+/// CLI не должен принимать другую форму за диагноз.
+///
+/// # Errors
+///
+/// Ошибка разбора или несовпадение схемы.
+pub fn parse_response(value: &Value) -> Result<DoctorReport, serde_json::Error> {
+    serde_json::from_value(value.clone())
+}
+
 /// Возвращает exit code: 0 только для полностью здоровой системы, иначе 1.
 #[must_use]
 pub fn exit_code(report: &DoctorReport) -> ExitCode {

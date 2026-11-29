@@ -64,7 +64,12 @@ const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_BUFFER_SIZE: u32 = (MAX_FRAME_SIZE as u32) + 4;
 const SERVER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Бюджет записи одного ответа сервиса.
+///
+/// CLI обязан выбирать бюджет ожидания строго больше этого
+/// значения, иначе медленный ответ считался бы таймаутом до того,
+/// как сервис сам сдался.
+pub const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -498,22 +503,39 @@ impl PipeServer {
     where
         F: Fn(&[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
     {
+        self.run_until(handler, || false)
+    }
+
+    /// Обслуживает клиентов, пока не запрошена остановка.
+    ///
+    /// `should_stop` проверяется только после того, как ответ на очередной
+    /// запрос полностью записан в канал. Так подтверждение shutdown не
+    /// теряется: флаг остановки взводится после записи, а не во время
+    /// обработки команды.
+    pub fn run_until<F, S>(self, handler: F, should_stop: S) -> Result<(), IpcServerError>
+    where
+        F: Fn(&[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
+        S: Fn() -> bool + Send + Sync + 'static,
+    {
         let handler = Arc::new(handler);
+        let should_stop = Arc::new(should_stop);
         let mut connections: Vec<JoinHandle<()>> = Vec::new();
-        let result = self.accept_loop(&handler, &mut connections);
+        let result = self.accept_loop(&handler, &should_stop, &mut connections);
         for connection in connections {
             let _ = connection.join();
         }
         result
     }
 
-    fn accept_loop<F>(
+    fn accept_loop<F, S>(
         mut self,
         handler: &Arc<F>,
+        should_stop: &Arc<S>,
         connections: &mut Vec<JoinHandle<()>>,
     ) -> Result<(), IpcServerError>
     where
         F: Fn(&[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
+        S: Fn() -> bool + Send + Sync + 'static,
     {
         let sddl = security_descriptor_sddl(&self.acl);
         let mut pending = self.first.take();
@@ -541,13 +563,21 @@ impl PipeServer {
             }
 
             let handler = Arc::clone(handler);
+            let should_stop = Arc::clone(should_stop);
             let stop = Arc::clone(&self.stop);
             let acl = self.acl.clone();
             let limits = self.limits;
             let spawned = thread::Builder::new()
                 .name("adpi-ipc-client".to_owned())
                 .spawn(move || {
-                    serve_connection(instance, &acl, handler.as_ref(), &stop, limits);
+                    serve_connection(
+                        instance,
+                        &acl,
+                        handler.as_ref(),
+                        &stop,
+                        limits,
+                        should_stop.as_ref(),
+                    );
                 });
             match spawned {
                 Ok(handle) => connections.push(handle),
@@ -683,6 +713,7 @@ fn serve_connection(
     handler: &(dyn Fn(&[u8], &ClientIdentity) -> Vec<u8> + Send + Sync),
     stop: &AtomicBool,
     limits: PipeLimits,
+    should_stop: &(dyn Fn() -> bool + Send + Sync),
 ) {
     let mut decoder = FrameDecoder::new();
     let mut identity: Option<ClientIdentity> = None;
@@ -719,15 +750,22 @@ fn serve_connection(
                         Ok(frame) => frame,
                         Err(_) => return,
                     };
+                    // Ответ уже сформирован, поэтому запись не прерывается флагом
+                    // остановки: иначе ack на shutdown мог бы потеряться.
+                    // Ограничение здесь — только write_timeout.
                     if write_all(
                         handle.raw(),
                         &frame,
                         limits.write_timeout,
                         limits.poll_interval,
-                        Some(stop),
+                        None,
                     )
                     .is_err()
                     {
+                        return;
+                    }
+                    if should_stop() {
+                        stop.store(true, Ordering::Release);
                         return;
                     }
                 }

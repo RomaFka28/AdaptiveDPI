@@ -2,14 +2,29 @@
 
 use std::process::ExitCode;
 
-use adpi_cli::{parse, render_help, run_with_output, ExitCode as CliExitCode};
+use adpi_cli::{parse, render_help, run_with_streams, ExitCode as CliExitCode};
 use adpi_ipc::transport::MemoryTransport;
 
 fn main() -> ExitCode {
-    let cli = match parse(std::env::args()) {
+    let args: Vec<String> = std::env::args().collect();
+    // Usage errors happen before a Cli exists, so the requested output mode is
+    // read here to keep the JSON error contract true for bad arguments too.
+    let json_requested = args.iter().any(|arg| arg == "--json");
+    let cli = match parse(args) {
         Ok(cli) => cli,
         Err(error) => {
-            eprintln!("{error}");
+            if json_requested {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "error",
+                        "code": "usage",
+                        "message": error.to_string(),
+                    })
+                );
+            } else {
+                eprintln!("{error}");
+            }
             return ExitCode::from(CliExitCode::Usage.code() as u8);
         }
     };
@@ -19,27 +34,33 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
 
+    // Контракт потоков: результат (включая отчёт doctor с любым вердиктом)
+    // идёт в stdout, а ошибки, предупреждения и подсказки — в stderr. Каждый поток
+    // завершается ровно одним переводом строки.
     let local_doctor = cli.local && matches!(&cli.command, adpi_cli::CliCommand::Doctor);
     let (mut transport, _server) = MemoryTransport::pair();
     transport.close();
-    let (code, output) = run_with_output(&cli, &mut transport);
+    let result = run_with_streams(&cli, &mut transport);
 
-    if local_doctor {
-        // Отчёт doctor — это результат, а не ошибка: он уходит в stdout при
-        // любом вердикте. Transport/usage-ошибки остаются в stderr ниже.
-        print!("{output}");
-        if !output.ends_with('\n') {
+    if !result.stdout.is_empty() {
+        print!("{}", result.stdout);
+        if !result.stdout.ends_with('\n') {
             println!();
         }
-    } else if code == CliExitCode::Ok {
-        println!("{output}");
-    } else {
-        eprintln!("{output}");
+    }
+    if !result.stderr.is_empty() {
+        eprint!("{}", result.stderr);
+        if !result.stderr.ends_with('\n') {
+            eprintln!();
+        }
     }
 
-    if !cli.local && matches!(&cli.command, adpi_cli::CliCommand::Doctor) && code != CliExitCode::Ok
+    if !local_doctor
+        && matches!(&cli.command, adpi_cli::CliCommand::Doctor)
+        && !result.stderr.is_empty()
+        && !result.stderr.contains("doctor --local")
     {
         eprintln!("hint: run 'adpi doctor --local' for read-only diagnostics without the service");
     }
-    ExitCode::from(code.code() as u8)
+    ExitCode::from(result.code.code() as u8)
 }
