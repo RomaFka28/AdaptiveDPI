@@ -488,10 +488,12 @@ fn fake_tls_keeps_original_and_adds_impostor() {
 #[test]
 fn fake_tls_preserves_ip_and_tcp_options() {
     let payload = client_hello("youtube.com");
+    // ACK-only input proves the fake forces PSH|ACK instead of copying the
+    // original flags.
     let bytes = tcp_packet_with_options(
         &payload,
         SEQ,
-        TCP_PSH_ACK,
+        TCP_FLAG_ACK,
         &IP_NOP_OPTIONS,
         &TCP_TIMESTAMP_OPTIONS,
     );
@@ -501,6 +503,11 @@ fn fake_tls_preserves_ip_and_tcp_options() {
         view.tcp().expect("tcp segment").header.header_len,
         32,
         "fixture has TCP options"
+    );
+    assert_eq!(
+        view.tcp().expect("tcp segment").header.flags,
+        TCP_FLAG_ACK,
+        "fixture is ACK-only"
     );
 
     let plan = fake_tls("decoy.example", 3).apply(&view);
@@ -532,7 +539,10 @@ fn fake_tls_preserves_ip_and_tcp_options() {
         "TCP option bytes must survive the fake rebuild"
     );
     assert_eq!(fake_tcp.header.seq, SEQ);
-    assert_eq!(fake_tcp.header.flags, TCP_PSH_ACK);
+    assert_eq!(
+        fake_tcp.header.flags, TCP_PSH_ACK,
+        "fake flags must be forced to PSH|ACK, not copied from the ACK-only input"
+    );
     let fake_payload = fake_view.tcp_payload().expect("fake payload");
     assert_eq!(
         usize::from(fake_view.ipv4().total_len),

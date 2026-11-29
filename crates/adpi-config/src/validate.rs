@@ -359,9 +359,26 @@ const FAKE_TLS_MAX_TTL: u64 = 8;
 /// accepted, because a large ClientHello or HTTP head can exceed it, but on
 /// normal paths the profile never sees that much data and falls back to direct.
 ///
-/// `1_448 = 1500 MTU - 20 IPv4 header - 32 TCP header with timestamp options`,
-/// which is the largest payload a single ClientHello segment normally has.
+/// `1_448 = 1500 MTU - 20 IPv4 header - 32 TCP header with timestamp options`
+/// is the largest TCP payload a single segment normally has.
 const TYPICAL_SPLIT_OFFSET_MAX: u64 = 1_448;
+/// `tls_split` counts from the TLS record payload, which starts after the
+/// five-byte record header, and the split must leave at least one byte:
+/// `1_448 - 5 - 1 = 1_442` is the largest useful offset on the same path.
+const TLS_SPLIT_OFFSET_USEFUL_MAX: u64 = 1_442;
+
+/// Returns the documented `split_offset` boundary for one ordinary
+/// 1500-byte IPv4 frame; offsets above it are reported as possibly inert.
+///
+/// `tls_split` subtracts the record header and its required tail; the other
+/// split profiles count from the TCP payload and use the payload boundary.
+fn typical_split_offset_max(id: &str) -> u64 {
+    if id == "tls_split" {
+        TLS_SPLIT_OFFSET_USEFUL_MAX
+    } else {
+        TYPICAL_SPLIT_OFFSET_MAX
+    }
+}
 
 enum ParameterKind {
     Integer { min: u64, max: u64 },
@@ -537,12 +554,14 @@ fn validate_parameter_value(
                         ),
                     );
                 } else if spec.name == "split_offset"
-                    && u64::try_from(*number).is_ok_and(|offset| offset > TYPICAL_SPLIT_OFFSET_MAX)
+                    && u64::try_from(*number)
+                        .is_ok_and(|offset| offset > typical_split_offset_max(strategy.id.as_str()))
                 {
+                    let limit = typical_split_offset_max(strategy.id.as_str());
                     warnings.push(ConfigWarning::new(
                         "strategy.split_offset_above_typical_mtu",
                         format!(
-                            "strategy {} split_offset {number} exceeds one typical 1500-byte MTU payload; on ordinary paths the offset is inert and the strategy falls back to direct",
+                            "strategy {} split_offset {number} exceeds the {limit}-byte limit for one ordinary 1500-byte MTU payload; on ordinary paths the offset is inert and the strategy falls back to direct",
                             strategy.id
                         ),
                     ));
@@ -647,15 +666,15 @@ fn validate_domains(
         for (candidate_index, candidate) in rule.strategy_candidates.iter().enumerate() {
             let field = format!("domains[{index}].strategy_candidates[{candidate_index}]");
             if !known.contains(candidate.as_str()) {
-                push(
-                    issues,
-                    ValidationCode::UnknownStrategy,
-                    field,
-                    format!(
-                        "strategy {} is not present in strategies.toml",
-                        candidate.as_str()
-                    ),
+                let mut message = format!(
+                    "strategy {} is not present in strategies.toml",
+                    candidate.as_str()
                 );
+                if let Some(hint) = retired_strategy_hint(candidate.as_str()) {
+                    message.push_str(": ");
+                    message.push_str(hint);
+                }
+                push(issues, ValidationCode::UnknownStrategy, field, message);
             } else if !enabled.contains(candidate.as_str()) {
                 push(
                     issues,
