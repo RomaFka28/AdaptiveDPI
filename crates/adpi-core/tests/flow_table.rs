@@ -9,7 +9,7 @@ use std::time::Duration;
 use adpi_core::testing::FakeClock;
 use adpi_core::{
     Classification, ClassificationEvidence, Clock, FlowEntry, FlowTable, FlowTableConfig,
-    FlowUpdate, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
+    FlowUpdate, DEFAULT_FLOW_CAPACITY, DEFAULT_FLOW_TTL, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
 use adpi_model::{DomainName, FlowKey, Protocol};
 
@@ -40,6 +40,12 @@ fn known(domain: &str) -> Classification {
 
 fn domain_of(entry: &FlowEntry) -> Option<&str> {
     entry.domain().map(DomainName::as_str)
+}
+
+/// Отмечает SYN и возвращает sequence number первого байта данных (ISN+1).
+fn syn(entry: &mut FlowEntry, isn: u32) -> u32 {
+    assert_eq!(entry.observe_syn(isn), FlowUpdate::Unchanged);
+    isn.wrapping_add(1)
 }
 
 /// Собирает настоящий TLS ClientHello с расширением server_name.
@@ -306,7 +312,8 @@ fn single_segment_client_hello_is_classified() {
         let entry = table
             .get_or_create(key, clock.now())
             .expect("flow admitted");
-        entry.observe_segment(1_000, &hello)
+        let seq = syn(entry, 999);
+        entry.observe_segment(seq, &hello)
     };
     assert_eq!(update, FlowUpdate::Classified);
 
@@ -321,30 +328,59 @@ fn single_segment_client_hello_is_classified() {
 }
 
 #[test]
-fn duplicate_segment_does_not_mutate_the_flow_twice() {
+fn duplicate_segment_before_classification_is_buffered_once() {
     let clock = FakeClock::new();
     let mut table = table(4, 60);
     let key = flow(TLS_PORT);
-    let hello = client_hello("example.com");
+    let hello = client_hello("duplicate.example");
+    let split = hello.len() / 2;
+    let (head, tail) = hello.split_at(split);
+    let base_seq = 2_000;
 
     {
         let entry = table
             .get_or_create(key, clock.now())
             .expect("flow admitted");
-        assert_eq!(entry.observe_segment(2_000, &hello), FlowUpdate::Classified);
+        let seq = syn(entry, base_seq - 1);
+        assert_eq!(entry.observe_segment(seq, head), FlowUpdate::Unchanged);
+        assert_eq!(entry.buffered_bytes(), head.len());
+        assert_eq!(
+            entry.observe_segment(seq, head),
+            FlowUpdate::Unchanged,
+            "a duplicate before classification must be ignored"
+        );
+        assert_eq!(
+            entry.buffered_bytes(),
+            head.len(),
+            "the duplicate must not be buffered twice"
+        );
+        assert_eq!(entry.segments(), 2);
+        assert!(entry.has_pending_handshake());
+        assert!(entry.classification().is_none());
     }
     {
         let entry = table
             .get_or_create(key, clock.now())
             .expect("flow is tracked");
-        assert_eq!(entry.observe_segment(2_000, &hello), FlowUpdate::Unchanged);
-        assert_eq!(entry.segments(), 2);
-        assert_eq!(domain_of(entry), Some("example.com"));
         assert_eq!(
-            entry.classification().map(|item| item.evidence),
-            Some(ClassificationEvidence::TlsSni)
+            entry.observe_segment(base_seq + split as u32, tail),
+            FlowUpdate::Classified
+        );
+        assert_eq!(
+            entry.observe_segment(base_seq + split as u32, tail),
+            FlowUpdate::Unchanged,
+            "the retransmitted tail must not create a second mutation"
         );
     }
+
+    let entry = table.lookup(&key, clock.now()).expect("flow is tracked");
+    assert_eq!(domain_of(entry), Some("duplicate.example"));
+    assert_eq!(
+        entry.classification().map(|item| item.evidence),
+        Some(ClassificationEvidence::TlsSniReassembled)
+    );
+    assert!(!entry.has_pending_handshake());
+    assert_eq!(entry.buffered_bytes(), 0);
 }
 
 #[test]
@@ -361,7 +397,9 @@ fn segmented_client_hello_is_reassembled_once() {
         let entry = table
             .get_or_create(key, clock.now())
             .expect("flow admitted");
-        assert_eq!(entry.observe_segment(base_seq, head), FlowUpdate::Unchanged);
+        let seq = syn(entry, base_seq - 1);
+        assert_eq!(seq, base_seq);
+        assert_eq!(entry.observe_segment(seq, head), FlowUpdate::Unchanged);
         assert!(entry.has_pending_handshake());
         assert_eq!(entry.buffered_bytes(), head.len());
     }
@@ -411,19 +449,11 @@ fn out_of_order_segments_are_reassembled_without_a_second_mutation() {
         let entry = table
             .get_or_create(key, clock.now())
             .expect("flow admitted");
+        let seq = syn(entry, base_seq - 1);
         assert_eq!(
-            entry.observe_segment(base_seq + part as u32, second),
+            entry.observe_segment(seq, first),
             FlowUpdate::Unchanged,
-            "the middle segment alone is not a ClientHello"
-        );
-    }
-    {
-        let entry = table
-            .get_or_create(key, clock.now())
-            .expect("flow is tracked");
-        assert_eq!(
-            entry.observe_segment(base_seq + 2 * part as u32, third),
-            FlowUpdate::Unchanged
+            "the valid head starts reassembly"
         );
         assert!(entry.has_pending_handshake());
     }
@@ -432,9 +462,20 @@ fn out_of_order_segments_are_reassembled_without_a_second_mutation() {
             .get_or_create(key, clock.now())
             .expect("flow is tracked");
         assert_eq!(
-            entry.observe_segment(base_seq, first),
+            entry.observe_segment(base_seq + 2 * part as u32, third),
+            FlowUpdate::Unchanged,
+            "the tail arrives before the middle fragment"
+        );
+        assert!(entry.has_pending_handshake());
+    }
+    {
+        let entry = table
+            .get_or_create(key, clock.now())
+            .expect("flow is tracked");
+        assert_eq!(
+            entry.observe_segment(base_seq + part as u32, second),
             FlowUpdate::Classified,
-            "the missing head completes the ClientHello"
+            "the late middle fragment completes the ClientHello"
         );
     }
 
@@ -465,6 +506,183 @@ fn out_of_order_segments_are_reassembled_without_a_second_mutation() {
 }
 
 #[test]
+fn capture_without_syn_never_classifies_or_buffers() {
+    let clock = FakeClock::new();
+    let mut table = table(4, 60);
+    let hello = client_hello("origin.example");
+    let tls_key = flow(TLS_PORT);
+    let http_key = flow(HTTP_PORT);
+
+    {
+        let entry = table
+            .get_or_create(tls_key, clock.now())
+            .expect("flow admitted");
+        assert_eq!(
+            entry.observe_segment(1_000, &hello),
+            FlowUpdate::Unchanged,
+            "a complete ClientHello is not proof of the TCP beginning"
+        );
+        assert!(entry.classification().is_none());
+        assert_eq!(entry.buffered_bytes(), 0);
+        assert!(!entry.has_pending_handshake());
+    }
+    {
+        let entry = table
+            .get_or_create(http_key, clock.now())
+            .expect("flow admitted");
+        assert_eq!(
+            entry.observe_segment(1, b"GET / HTTP/1.1\r\nHost: Example.com\r\n\r\n"),
+            FlowUpdate::Unchanged
+        );
+        assert!(entry.classification().is_none());
+        assert_eq!(entry.buffered_bytes(), 0);
+    }
+}
+
+#[test]
+fn mid_stream_sequence_after_syn_is_not_classified() {
+    let clock = FakeClock::new();
+    let mut table = table(4, 60);
+    let key = flow(TLS_PORT);
+    let hello = client_hello("midstream.example");
+    let head = &hello[..hello.len() / 2];
+
+    let entry = table
+        .get_or_create(key, clock.now())
+        .expect("flow admitted");
+    let origin = syn(entry, 1_000);
+    assert_eq!(
+        entry.observe_segment(origin + 100, &hello),
+        FlowUpdate::Unchanged,
+        "a complete handshake after a hole is not the TCP beginning"
+    );
+    assert_eq!(
+        entry.observe_segment(origin + 100, head),
+        FlowUpdate::Unchanged
+    );
+    assert_eq!(
+        entry.observe_segment(origin - 10, &hello),
+        FlowUpdate::Unchanged,
+        "a sequence before the origin is outside the window"
+    );
+    assert!(entry.classification().is_none());
+    assert_eq!(entry.buffered_bytes(), 0);
+    assert!(!entry.has_pending_handshake());
+}
+
+#[test]
+fn retransmitted_syn_does_not_reset_the_origin() {
+    let clock = FakeClock::new();
+    let mut table = table(4, 60);
+    let key = flow(TLS_PORT);
+    let hello = client_hello("retransmitted.example");
+
+    let entry = table
+        .get_or_create(key, clock.now())
+        .expect("flow admitted");
+    assert_eq!(entry.observe_syn(5_000), FlowUpdate::Unchanged);
+    assert_eq!(entry.origin(), Some(5_001));
+    assert_eq!(entry.observe_syn(9_000), FlowUpdate::Unchanged);
+    assert_eq!(
+        entry.origin(),
+        Some(5_001),
+        "a retransmitted SYN must not move the data origin"
+    );
+    assert_eq!(entry.observe_segment(5_001, &hello), FlowUpdate::Classified);
+    assert_eq!(domain_of(entry), Some("retransmitted.example"));
+}
+
+#[test]
+fn valid_syn_then_head_is_classified() {
+    let clock = FakeClock::new();
+    let mut table = table(4, 60);
+    let key = flow(TLS_PORT);
+    let hello = client_hello("valid-origin.example");
+
+    let entry = table
+        .get_or_create(key, clock.now())
+        .expect("flow admitted");
+    let origin = syn(entry, 42);
+    assert_eq!(
+        entry.observe_segment(origin, &hello),
+        FlowUpdate::Classified
+    );
+    assert_eq!(domain_of(entry), Some("valid-origin.example"));
+    assert_eq!(entry.origin(), Some(43));
+}
+
+#[test]
+fn syn_origin_may_wrap_around_the_sequence_space() {
+    let clock = FakeClock::new();
+    let mut table = table(4, 60);
+    let key = flow(TLS_PORT);
+    let hello = client_hello("wrapped.example");
+
+    let entry = table
+        .get_or_create(key, clock.now())
+        .expect("flow admitted");
+    assert_eq!(entry.observe_syn(u32::MAX), FlowUpdate::Unchanged);
+    assert_eq!(entry.origin(), Some(0));
+    assert_eq!(entry.observe_segment(0, &hello), FlowUpdate::Classified);
+    assert_eq!(domain_of(entry), Some("wrapped.example"));
+}
+
+#[test]
+fn segments_outside_the_origin_window_are_not_buffered() {
+    let clock = FakeClock::new();
+    let mut table = table(4, 60);
+    let key = flow(TLS_PORT);
+    let hello = client_hello("window.example");
+    let head = &hello[..10];
+
+    let entry = table
+        .get_or_create(key, clock.now())
+        .expect("flow admitted");
+    let origin = syn(entry, 10_000);
+    assert_eq!(entry.observe_segment(origin, head), FlowUpdate::Unchanged);
+    assert_eq!(entry.buffered_bytes(), head.len());
+
+    let far = origin + MAX_HANDSHAKE_BYTES as u32;
+    assert_eq!(
+        entry.observe_segment(far, head),
+        FlowUpdate::Unchanged,
+        "a segment starting beyond the window is rejected"
+    );
+    assert_eq!(
+        entry.observe_segment(origin + MAX_HANDSHAKE_BYTES as u32 - 1, head),
+        FlowUpdate::Unchanged,
+        "a segment crossing the window edge is rejected"
+    );
+    assert_eq!(entry.buffered_bytes(), head.len());
+    assert!(entry.has_pending_handshake());
+    assert!(entry.classification().is_none());
+}
+
+#[test]
+fn unclassified_payload_is_never_buffered() {
+    let clock = FakeClock::new();
+    let mut table = table(4, 60);
+    let key = flow(TLS_PORT);
+
+    let entry = table
+        .get_or_create(key, clock.now())
+        .expect("flow admitted");
+    let origin = syn(entry, 7_000);
+    assert_eq!(
+        entry.observe_segment(origin, b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+        FlowUpdate::Unchanged,
+        "plaintext on 443 is not a handshake prefix"
+    );
+    assert_eq!(
+        entry.buffered_bytes(),
+        0,
+        "Unclassified segments must not enter reassembly"
+    );
+    assert!(!entry.has_pending_handshake());
+    assert!(entry.classification().is_none());
+}
+
+#[test]
 fn http_host_is_classified_from_a_single_segment() {
     let clock = FakeClock::new();
     let mut table = table(4, 60);
@@ -474,7 +692,8 @@ fn http_host_is_classified_from_a_single_segment() {
         let entry = table
             .get_or_create(key, clock.now())
             .expect("flow admitted");
-        entry.observe_segment(1, b"GET / HTTP/1.1\r\nHost: Example.com\r\n\r\n")
+        let seq = syn(entry, 0);
+        entry.observe_segment(seq, b"GET / HTTP/1.1\r\nHost: Example.com\r\n\r\n")
     };
     assert_eq!(update, FlowUpdate::Classified);
 
@@ -496,7 +715,8 @@ fn non_mvp_ports_are_never_buffered() {
     let entry = table
         .get_or_create(key, clock.now())
         .expect("flow admitted");
-    assert_eq!(entry.observe_segment(1, &hello), FlowUpdate::Unchanged);
+    let seq = syn(entry, 0);
+    assert_eq!(entry.observe_segment(seq, &hello), FlowUpdate::Unchanged);
     assert_eq!(entry.buffered_bytes(), 0);
     assert!(!entry.has_pending_handshake());
     assert!(entry.classification().is_none());
@@ -509,13 +729,20 @@ fn reassembly_is_bounded_and_gives_up() {
     let key = flow(TLS_PORT);
 
     // Заголовок записи обещает 65535 байт, но продолжения не будет: каждый
-    // сегмент остаётся «неполным», пока лимит пересборки не остановит поток.
-    let mut segment = vec![0x16, 0x03, 0x01, 0xff, 0xff];
-    segment.resize(1_024, 0);
+    // сегмент остаётся «неполным». 17-й фрагмент упирается в лимит числа
+    // фрагментов, и поток навсегда уходит direct.
+    let segment = [0x16, 0x03, 0x01, 0xff, 0xff];
+    let base_seq = 100u32;
 
-    let mut seq = 0u32;
+    let mut seq = base_seq;
     let mut peak = 0usize;
-    for _ in 0..12 {
+    {
+        let entry = table
+            .get_or_create(key, clock.now())
+            .expect("flow admitted");
+        syn(entry, base_seq - 1);
+    }
+    for _ in 0..17 {
         let entry = table
             .get_or_create(key, clock.now())
             .expect("flow admitted");
@@ -525,6 +752,7 @@ fn reassembly_is_bounded_and_gives_up() {
     }
 
     assert!(peak <= MAX_HANDSHAKE_BYTES, "peak {peak} exceeds the limit");
+    assert_eq!(peak, 16 * segment.len(), "16 fragments fit before give-up");
 
     {
         let entry = table.lookup(&key, clock.now()).expect("flow is tracked");
@@ -561,8 +789,9 @@ fn ttl_expiry_drops_pending_reassembly() {
         let entry = table
             .get_or_create(key, clock.now())
             .expect("flow admitted");
+        let seq = syn(entry, 999);
         assert_eq!(
-            entry.observe_segment(1_000, &hello[..split]),
+            entry.observe_segment(seq, &hello[..split]),
             FlowUpdate::Unchanged
         );
         assert!(entry.has_pending_handshake());
@@ -584,13 +813,15 @@ fn ttl_expiry_drops_pending_reassembly() {
 }
 
 #[test]
-fn default_config_tracks_flows_with_a_bounded_ttl() {
+fn default_config_uses_the_documented_capacity_and_ttl() {
     let config = FlowTableConfig::default();
     let table = FlowTable::default();
 
-    assert!(config.capacity >= 1_024);
-    assert!(config.ttl >= Duration::from_secs(30));
-    assert_eq!(table.capacity(), config.capacity);
-    assert_eq!(table.ttl(), config.ttl);
+    assert_eq!(DEFAULT_FLOW_CAPACITY, 4_096);
+    assert_eq!(DEFAULT_FLOW_TTL, Duration::from_secs(120));
+    assert_eq!(config.capacity, 4_096);
+    assert_eq!(config.ttl, Duration::from_secs(120));
+    assert_eq!(table.capacity(), 4_096);
+    assert_eq!(table.ttl(), Duration::from_secs(120));
     assert_eq!(Classification::default(), Classification::unknown());
 }
