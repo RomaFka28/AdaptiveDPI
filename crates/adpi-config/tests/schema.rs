@@ -921,3 +921,15 @@ ipv4 = true
         other => panic!("expected a missing-field parse error, got {other}"),
     }
 }
+
+#[test]
+fn legacy_parse_diagnostic_removes_the_injected_version_line() {
+    let legacy = "[queue]\ncapacity = \"bad\"\n";
+    match ConfigBundle::from_toml_strs(legacy, DOMAINS, STRATEGIES).unwrap_err() {
+        ConfigError::Parse { line, column, .. } => {
+            assert_eq!(line, Some(2), "the injected version line must be removed");
+            assert!(column.is_some(), "the parser must report a column");
+        }
+        other => panic!("expected a parse error, got {other}"),
+    }
+}

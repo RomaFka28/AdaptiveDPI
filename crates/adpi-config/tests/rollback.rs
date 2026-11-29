@@ -2,8 +2,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use adpi_config::{
@@ -93,6 +93,26 @@ impl Clock for FakeClock {
 
     fn wall_clock_ms(&self) -> u64 {
         self.wall_ms.load(Ordering::Relaxed)
+    }
+}
+
+struct BlockingClock {
+    entered: Arc<Barrier>,
+    release: Arc<Barrier>,
+    first: AtomicBool,
+}
+
+impl Clock for BlockingClock {
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        if self.first.swap(false, Ordering::SeqCst) {
+            self.entered.wait();
+            self.release.wait();
+        }
+        1_700_000_000_000
     }
 }
 
@@ -632,7 +652,7 @@ fn non_finite_parameters_never_activate() {
 }
 
 #[test]
-fn persisted_snapshot_with_an_unsupported_service_version_fails_to_open() {
+fn persisted_snapshot_with_an_unsupported_service_version_is_incompatible() {
     let dir = TestDir::new("snapshot-version");
     let store = open(&dir);
     store
@@ -647,14 +667,161 @@ fn persisted_snapshot_with_an_unsupported_service_version_fails_to_open() {
         1,
     );
     assert_ne!(edited, snapshot, "snapshot must contain a service version");
+    fs::write(&active_path, &edited).expect("rewrite the snapshot");
+
+    let error = match FileConfigStore::open(dir.path(), fake_clock()) {
+        Err(error) => error,
+        Ok(_) => panic!("incompatible snapshot must not open"),
+    };
+    assert!(matches!(
+        &error,
+        ConfigError::IncompatibleSnapshot { path, .. } if path == &active_path
+    ));
+    if let ConfigError::IncompatibleSnapshot { message, .. } = &error {
+        assert!(message.contains("version 9"), "got {message}");
+    }
+    assert!(error.to_string().contains("docs/config-recovery.md"));
+    assert_eq!(
+        fs::read_to_string(&active_path).expect("snapshot remains"),
+        edited,
+        "opening must never delete or rewrite an incompatible snapshot"
+    );
+}
+
+#[test]
+fn persisted_snapshot_with_unknown_fields_is_incompatible() {
+    let dir = TestDir::new("snapshot-unknown-field");
+    let store = open(&dir);
+    store
+        .apply(changed(store.current().as_ref()))
+        .expect("valid candidate applies");
+    let active_path = dir.path().join(ACTIVE_FILE_NAME);
+    let snapshot = fs::read_to_string(&active_path).expect("read active snapshot");
+    let edited = format!("unexpected_future_field = true\n{snapshot}");
     fs::write(&active_path, edited).expect("rewrite the snapshot");
 
-    match FileConfigStore::open(dir.path(), fake_clock()) {
-        Err(ConfigError::UnsupportedVersion { file, found }) => {
-            assert_eq!(file, "service.toml");
-            assert_eq!(found, 9);
-        }
-        Ok(_) => panic!("unsupported service version must not open"),
-        Err(other) => panic!("expected an unsupported version error, got {other}"),
+    assert!(matches!(
+        FileConfigStore::open(dir.path(), fake_clock()),
+        Err(ConfigError::IncompatibleSnapshot { .. })
+    ));
+    assert!(
+        active_path.is_file(),
+        "incompatible snapshot must be preserved"
+    );
+}
+
+#[test]
+fn corrupted_persisted_snapshot_is_incompatible() {
+    let dir = TestDir::new("snapshot-corrupt");
+    write_sources(dir.path());
+    let active_path = dir.path().join(ACTIVE_FILE_NAME);
+    fs::write(&active_path, "version = [\n").expect("write corrupt snapshot");
+
+    assert!(matches!(
+        FileConfigStore::open(dir.path(), fake_clock()),
+        Err(ConfigError::IncompatibleSnapshot { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(&active_path).expect("corrupt snapshot remains"),
+        "version = [\n"
+    );
+}
+
+#[test]
+fn active_snapshot_that_is_not_a_file_is_incompatible() {
+    let dir = TestDir::new("snapshot-not-file");
+    write_sources(dir.path());
+    let active_path = dir.path().join(ACTIVE_FILE_NAME);
+    fs::create_dir(&active_path).expect("create active.toml directory");
+
+    assert!(matches!(
+        FileConfigStore::open(dir.path(), fake_clock()),
+        Err(ConfigError::IncompatibleSnapshot { .. })
+    ));
+    assert!(
+        active_path.is_dir(),
+        "wrong-type snapshot must be preserved"
+    );
+}
+
+#[test]
+fn same_process_writers_are_serialized_instead_of_false_locked() {
+    let dir = TestDir::new("same-process");
+    write_sources(dir.path());
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let clock = Arc::new(BlockingClock {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        first: AtomicBool::new(true),
+    });
+    let store = Arc::new(
+        FileConfigStore::open(dir.path(), clock).expect("store opens with blocking clock"),
+    );
+    let first_candidate = changed(store.current().as_ref());
+    let second_candidate = changed(store.current().as_ref());
+    let first_store = Arc::clone(&store);
+    let first = std::thread::spawn(move || first_store.apply(first_candidate));
+    entered.wait();
+
+    let attempted = Arc::new(Barrier::new(2));
+    let second_store = Arc::clone(&store);
+    let second_attempted = Arc::clone(&attempted);
+    let second = std::thread::spawn(move || {
+        second_attempted.wait();
+        second_store.apply(second_candidate)
+    });
+    attempted.wait();
+    release.wait();
+
+    assert!(first.join().expect("first writer").is_ok());
+    match second.join().expect("second writer") {
+        Ok(_) | Err(ConfigError::StaleState { .. }) => {}
+        Err(error) => panic!("same-process writer must not fail as Locked: {error}"),
     }
+    assert!(
+        !dir.path().join(LOCK_FILE_NAME).exists(),
+        "lock must be released"
+    );
+}
+
+#[test]
+fn validation_failure_releases_the_directory_lock() {
+    let dir = TestDir::new("validation-lock-release");
+    let store = open(&dir);
+    let before = store.current().as_ref().clone();
+
+    assert!(matches!(
+        store.apply(invalid(&before)),
+        Err(ConfigError::Validation(_))
+    ));
+    assert!(!dir.path().join(LOCK_FILE_NAME).exists());
+
+    store
+        .apply(changed(&before))
+        .expect("a valid apply must succeed after validation failure");
+    assert!(!dir.path().join(LOCK_FILE_NAME).exists());
+}
+
+#[test]
+fn rust_candidate_domains_are_canonicalized_before_persistence() {
+    let dir = TestDir::new("canonical-apply");
+    let store = open(&dir);
+    let mut candidate = changed(store.current().as_ref());
+    candidate.domains[0].pattern = "Discord.COM.".to_owned();
+
+    let first = store
+        .apply(candidate.clone())
+        .expect("first canonicalization apply");
+    assert_eq!(first.new_version, ConfigVersion::new(2));
+    assert_eq!(store.current().domains[0].pattern, "discord.com");
+    drop(store);
+
+    let reopened = FileConfigStore::open(dir.path(), fake_clock()).expect("reopen snapshot");
+    assert_eq!(reopened.current().domains[0].pattern, "discord.com");
+    let second = reopened
+        .apply(candidate)
+        .expect("reapplying the same non-canonical input must be a no-op");
+    assert_eq!(second.old_version, ConfigVersion::new(2));
+    assert_eq!(second.new_version, ConfigVersion::new(2));
 }

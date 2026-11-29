@@ -81,6 +81,16 @@ pub enum ConfigError {
         /// Version found in the document.
         found: i64,
     },
+    /// The persisted active snapshot cannot be read by this build.
+    ///
+    /// The file is preserved so the operator can restore a compatible snapshot
+    /// or explicitly reset it according to docs/config-recovery.md.
+    IncompatibleSnapshot {
+        /// Path to the preserved active snapshot.
+        path: PathBuf,
+        /// Parser or schema-version explanation without user domain data.
+        message: String,
+    },
     /// Semantic validation rejected the candidate.
     Validation(ValidationError),
     /// The cooperative configuration lock is held by another process.
@@ -176,6 +186,11 @@ impl fmt::Display for ConfigError {
             Self::UnsupportedVersion { file, found } => {
                 write!(f, "{file} declares unsupported schema version {found}")
             }
+            Self::IncompatibleSnapshot { path, message } => write!(
+                f,
+                "configuration snapshot {} is incompatible with this build: {message}; see docs/config-recovery.md",
+                path.display()
+            ),
             Self::Validation(error) => write!(f, "configuration validation failed: {error}"),
             Self::StaleState {
                 path,
@@ -199,6 +214,7 @@ impl std::error::Error for ConfigError {
             Self::Parse { .. }
             | Self::Locked { .. }
             | Self::UnsupportedVersion { .. }
+            | Self::IncompatibleSnapshot { .. }
             | Self::StaleState { .. }
             | Self::VersionOverflow => None,
         }

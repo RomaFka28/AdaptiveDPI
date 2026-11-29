@@ -292,6 +292,8 @@ pub enum ConfigProblem {
     Parse,
     /// Версия схемы не поддерживается сборкой.
     UnsupportedVersion,
+    /// Сохранённый active.toml несовместим с этой сборкой.
+    IncompatibleSnapshot,
     /// Снимок конфигурации заменён другим писателем.
     StaleState,
     /// Пространство версий исчерпано.
@@ -340,6 +342,7 @@ impl ConfigProblem {
             Self::Io => "io",
             Self::Parse => "parse",
             Self::UnsupportedVersion => "unsupported_version",
+            Self::IncompatibleSnapshot => "incompatible_snapshot",
             Self::StaleState => "stale_state",
             Self::VersionOverflow => "version_overflow",
             Self::ThresholdOutOfRange => "threshold_out_of_range",
@@ -860,6 +863,7 @@ fn config_error_problems(error: &ConfigError) -> Vec<ConfigProblem> {
         ConfigError::Io { .. } => vec![ConfigProblem::Io],
         ConfigError::Parse { .. } => vec![ConfigProblem::Parse],
         ConfigError::UnsupportedVersion { .. } => vec![ConfigProblem::UnsupportedVersion],
+        ConfigError::IncompatibleSnapshot { .. } => vec![ConfigProblem::IncompatibleSnapshot],
         ConfigError::StaleState { .. } => vec![ConfigProblem::StaleState],
         ConfigError::VersionOverflow => vec![ConfigProblem::VersionOverflow],
         ConfigError::Locked { .. } => vec![ConfigProblem::Locked],
@@ -1297,6 +1301,22 @@ mod tests {
     fn missing_driver_file_is_reported_without_touching_the_system() {
         let path = std::env::temp_dir().join("adpi-absent-driver-for-doctor.sys");
         assert_eq!(driver_file_state(&path), DriverCheck::Missing);
+    }
+
+    #[test]
+    fn incompatible_snapshot_has_a_stable_doctor_problem() {
+        let error = adpi_config::ConfigError::IncompatibleSnapshot {
+            path: std::path::PathBuf::from("active.toml"),
+            message: "future schema".to_owned(),
+        };
+        assert_eq!(
+            config_error_problems(&error),
+            vec![ConfigProblem::IncompatibleSnapshot]
+        );
+        assert_eq!(
+            ConfigProblem::IncompatibleSnapshot.label(),
+            "incompatible_snapshot"
+        );
     }
 
     #[test]
