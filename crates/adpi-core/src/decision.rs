@@ -1,8 +1,9 @@
 //! Конфигурация и результаты чистого packet pipeline.
 //!
 //! Типы не зависят от Windows, WinDivert или конфигурационного крейта: adapter
-//! сервиса преобразует проверенный ConfigBundle в PipelineConfig, а Table 7
-//! реализует Controller, не создавая циклическую зависимость adpi-core → config.
+//! сервиса преобразует проверенный ConfigBundle в PipelineConfig, а
+//! SelectorController (Task 7) реализует Controller, не создавая циклическую
+//! зависимость adpi-core → config.
 
 use std::time::Duration;
 
@@ -14,6 +15,21 @@ use adpi_strategies::{Strategy, TransformPlan};
 /// Значение совпадает с `DEFAULT_FLOW_CAPACITY`: при настройках по умолчанию
 /// поведение не меняется.
 pub const DEFAULT_HANDSHAKE_CAPACITY: usize = 4_096;
+
+/// Минимальный idle TTL записи потока.
+///
+/// Нулевой TTL истёк бы сразу после создания записи и отключил бы
+/// классификацию целиком; `sanitized` заменяет ноль этим значением.
+pub const MIN_FLOW_TTL: Duration = Duration::from_millis(1);
+
+/// Верхняя граница числа одновременно отслеживаемых потоков.
+///
+/// Защищает таблицу от значения, при котором всплеск соединений мог бы
+/// удержать неограниченное число записей.
+pub const MAX_FLOW_CAPACITY: usize = 65_536;
+
+/// Верхняя граница одновременно привязанных handshake.
+pub const MAX_HANDSHAKE_CAPACITY: usize = 65_536;
 
 /// Настройки одного pure pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +69,20 @@ impl PipelineConfig {
     #[must_use]
     pub fn strategy(&self, id: &adpi_model::StrategyId) -> Option<&Strategy> {
         self.strategies.iter().find(|strategy| &strategy.id == id)
+    }
+
+    /// Нормализует значения, которые иначе отключили бы классификацию.
+    ///
+    /// Нулевые capacity остаются документированным режимом «не отслеживать
+    /// поток» / «не привязывать handshake», нулевой TTL заменяется
+    /// [`MIN_FLOW_TTL`], чрезмерные capacity ограничиваются безопасным
+    /// потолком.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.flow_capacity = self.flow_capacity.min(MAX_FLOW_CAPACITY);
+        self.handshake_capacity = self.handshake_capacity.min(MAX_HANDSHAKE_CAPACITY);
+        self.flow_ttl = self.flow_ttl.max(MIN_FLOW_TTL);
+        self
     }
 }
 

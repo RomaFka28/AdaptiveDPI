@@ -8,17 +8,19 @@ use std::time::Duration;
 
 use adpi_core::pipeline::{
     Pipeline, PipelineConfig, PipelineError, PipelineStep, SinkDelivery, METRIC_CLOCK_ERRORS,
-    METRIC_DIRECT, METRIC_FAIL_OPEN, METRIC_FAIL_OPEN_REASSEMBLED, METRIC_FAIL_OPEN_SINK,
-    METRIC_FAIL_OPEN_TRANSFORM, METRIC_FLOW_OVERFLOW, METRIC_FLOW_REUSE, METRIC_HANDSHAKE_OVERFLOW,
-    METRIC_INJECTED, METRIC_SINK_ERRORS, METRIC_SINK_PANICS, METRIC_STICKY_DIRECT,
-    METRIC_TIME_BUDGET_EXCEEDED, METRIC_UNKNOWN_STRATEGY, REASON_STRATEGY_APPLIED,
+    METRIC_DIRECT, METRIC_FAIL_OPEN, METRIC_FAIL_OPEN_FAILED, METRIC_FAIL_OPEN_POLICY_PANIC,
+    METRIC_FAIL_OPEN_REASSEMBLED, METRIC_FAIL_OPEN_SINK, METRIC_FAIL_OPEN_TRANSFORM,
+    METRIC_FLOW_OVERFLOW, METRIC_FLOW_REUSE, METRIC_HANDSHAKE_OVERFLOW, METRIC_INJECTED,
+    METRIC_SINK_ERRORS, METRIC_SINK_PANICS, METRIC_STICKY_DIRECT, METRIC_TIME_BUDGET_EXCEEDED,
+    METRIC_UNKNOWN_STRATEGY, REASON_POLICY_PANIC, REASON_STRATEGY_APPLIED,
     REASON_TRANSFORM_FAIL_OPEN, REASON_TRANSFORM_SINK_ERROR,
     REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
 };
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
 use adpi_core::traits::{Clock, Controller, DomainResolver, PacketSink};
-use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, PacketRecord, StrategyId};
+use adpi_core::{MAX_FLOW_CAPACITY, MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL};
+use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, PacketRecord, Protocol, StrategyId};
 use adpi_strategies::Strategy;
 
 #[allow(dead_code)]
@@ -34,6 +36,7 @@ struct TestController {
     require_domain: bool,
     allowed: Option<DomainName>,
     decides: Cell<usize>,
+    completes: Cell<usize>,
     events: RefCell<Vec<AuditEvent>>,
 }
 
@@ -66,6 +69,10 @@ impl TestController {
         self.decides.get()
     }
 
+    fn completes(&self) -> usize {
+        self.completes.get()
+    }
+
     fn events(&self) -> std::cell::Ref<'_, Vec<AuditEvent>> {
         self.events.borrow()
     }
@@ -86,6 +93,7 @@ impl Default for TestController {
             require_domain: false,
             allowed: None,
             decides: Cell::new(0),
+            completes: Cell::new(0),
             events: RefCell::new(Vec::new()),
         }
     }
@@ -109,6 +117,10 @@ impl Controller for TestController {
 
     fn observe(&self, event: &AuditEvent) {
         self.events.borrow_mut().push(event.clone());
+    }
+
+    fn complete_flow(&mut self, _flow: &FlowKey) {
+        self.completes.set(self.completes.get() + 1);
     }
 }
 
@@ -354,6 +366,37 @@ fn failed_transform_send_falls_back_to_original() {
     assert_eq!(pipeline.sink().packets, vec![syn, expected]);
 }
 #[test]
+fn forwarded_original_is_not_resent_after_a_sink_error() {
+    let input = generate::not_ip();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FailAtSink {
+            fail_at: 1,
+            calls: 0,
+            packets: Vec::new(),
+        },
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+
+    assert!(matches!(
+        pipeline.run_next(),
+        Err(PipelineError::Sink {
+            delivery: SinkDelivery::None,
+            ..
+        })
+    ));
+    assert_eq!(
+        pipeline.sink().calls,
+        1,
+        "an ambiguous sink error must not trigger a duplicate original send"
+    );
+    assert!(pipeline.sink().packets.is_empty());
+}
+
+#[test]
 fn source_failure_is_reported_without_inventing_a_packet() {
     let mut pipeline = Pipeline::new(
         config(),
@@ -483,6 +526,100 @@ fn timeout_keeps_the_whole_flow_direct() {
     );
     assert_eq!(metrics.counter(METRIC_DIRECT), 3);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+}
+
+#[test]
+fn stale_pin_on_reused_flow_is_released() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1_000, 0x02, b"");
+    let first = generate::http_get(generate::ALLOWED_HOST, 1_001);
+    let second_syn = generate::tcp_packet(generate::HTTP_PORT, 5_000, 0x02, b"");
+    let second = generate::http_get(generate::ALLOWED_HOST, 5_001);
+    let metrics = FakeMetrics::new();
+    let stale = Duration::from_secs(200);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, first, second_syn, second]),
+        FakePacketSink::new(),
+        ScriptedClock::new([
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            stale,
+            stale,
+            stale,
+        ]),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(
+        matches!(pipeline.run_next().unwrap(), PipelineStep::Injected(_)),
+        "a pin older than flow_ttl must not swallow the new connection"
+    );
+    assert_eq!(metrics.counter(METRIC_FLOW_REUSE), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 2);
+}
+
+#[test]
+fn new_isn_resets_sticky_direct_after_timeout() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1_000, 0x02, b"");
+    let first = generate::http_get(generate::ALLOWED_HOST, 1_001);
+    let second_syn = generate::tcp_packet(generate::HTTP_PORT, 5_000, 0x02, b"");
+    let second = generate::http_get(generate::ALLOWED_HOST, 5_001);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            handshake_budget: Duration::from_millis(5),
+            ..config()
+        },
+        FakePacketSource::new([syn, first, second_syn, second]),
+        FakePacketSink::new(),
+        ScriptedClock::new([
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        ]),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert_eq!(metrics.counter(METRIC_TIME_BUDGET_EXCEEDED), 1);
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(
+        matches!(pipeline.run_next().unwrap(), PipelineStep::Injected(_)),
+        "a new ISN must clear the timeout sticky and transform the new flow"
+    );
+    assert_eq!(metrics.counter(METRIC_FLOW_REUSE), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 1);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 3);
 }
 
 #[test]
@@ -1423,6 +1560,12 @@ fn noop_forward_failure_is_reported_as_a_sink_error() {
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_SINK), 1);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_TRANSFORM), 0);
+    assert_eq!(
+        metrics.counter(METRIC_DIRECT),
+        1,
+        "only the SYN was delivered direct; the failed original was not"
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 1);
 }
 
 #[test]
@@ -1445,6 +1588,11 @@ fn panicking_sink_does_not_unwind_and_is_reported() {
         })
     ));
     assert_eq!(metrics.counter(METRIC_SINK_PANICS), 1);
+    assert_eq!(
+        metrics.counter(METRIC_DIRECT),
+        0,
+        "a panicking sink delivered nothing, so nothing is direct"
+    );
 }
 
 #[test]
@@ -1621,4 +1769,303 @@ fn segmented_client_hello_reports_transform_unavailable() {
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 1);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
     assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+}
+
+/// Controller, который паникует в момент решения и записывает аудит.
+#[derive(Default)]
+struct PanicDecideRecordingController {
+    events: RefCell<Vec<AuditEvent>>,
+}
+
+impl Controller for PanicDecideRecordingController {
+    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+        Decision::Direct
+    }
+
+    fn decide_at(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: Option<&DomainName>,
+        _now: Duration,
+    ) -> Decision {
+        panic!("policy failure")
+    }
+
+    fn observe(&self, event: &AuditEvent) {
+        self.events.borrow_mut().push(event.clone());
+    }
+}
+
+#[test]
+fn panicking_policy_is_counted_and_audited() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let expected = input.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(PanicDecideRecordingController::default());
+
+    assert_eq!(
+        pipeline.run_next().expect("SYN is forwarded"),
+        PipelineStep::Forwarded(syn)
+    );
+    assert_eq!(
+        pipeline.run_next().expect("policy panic fails open"),
+        PipelineStep::Forwarded(expected)
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_POLICY_PANIC), 1);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 2);
+    let events = pipeline.controller().events.borrow();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].reason.as_deref(), Some(REASON_POLICY_PANIC));
+    assert!(events[0].strategy.is_none());
+}
+
+/// Sink, который паникует ровно на одном вызове send.
+struct PanicAtSink {
+    panic_at: usize,
+    calls: usize,
+    packets: Vec<PacketRecord>,
+}
+
+impl PacketSink for PanicAtSink {
+    type Error = ();
+
+    fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+        self.calls += 1;
+        if self.calls == self.panic_at {
+            panic!("sink failure");
+        }
+        self.packets.push(packet.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn panicking_injected_output_falls_back_to_original_once() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let expected = input.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input]),
+        PanicAtSink {
+            panic_at: 2,
+            calls: 0,
+            packets: Vec::new(),
+        },
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().unwrap();
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("panic on the first output falls back"),
+        PipelineStep::Forwarded(expected.clone())
+    );
+    assert_eq!(
+        pipeline.sink().packets,
+        vec![syn, expected],
+        "the original is delivered exactly once after the panicking output"
+    );
+    assert_eq!(metrics.counter(METRIC_SINK_PANICS), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_TRANSFORM), 1);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 2);
+}
+
+#[test]
+fn panicking_injected_output_reports_partial_delivery() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input]),
+        PanicAtSink {
+            panic_at: 3,
+            calls: 0,
+            packets: Vec::new(),
+        },
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next(),
+        Err(PipelineError::SinkPanic {
+            delivery: SinkDelivery::Partial(1)
+        })
+    ));
+    assert_eq!(pipeline.sink().calls, 3);
+    assert_eq!(pipeline.sink().packets.len(), 2);
+    assert_eq!(metrics.counter(METRIC_SINK_PANICS), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_SINK), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 1);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 1);
+}
+
+#[test]
+fn pipeline_error_is_display_and_error() {
+    #[derive(Debug)]
+    struct TestSinkError;
+
+    impl std::fmt::Display for TestSinkError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("test sink failure")
+        }
+    }
+
+    impl std::error::Error for TestSinkError {}
+
+    let sink = PipelineError::<std::convert::Infallible, TestSinkError>::Sink {
+        error: TestSinkError,
+        delivery: SinkDelivery::Partial(1),
+    };
+    assert!(sink.to_string().contains("test sink failure"));
+    assert!(std::error::Error::source(&sink).is_some());
+
+    let panic = PipelineError::<std::convert::Infallible, TestSinkError>::SinkPanic {
+        delivery: SinkDelivery::None,
+    };
+    assert!(panic.to_string().contains("panicked"));
+    assert!(std::error::Error::source(&panic).is_none());
+
+    let source = PipelineError::<TestSinkError, TestSinkError>::Source(TestSinkError);
+    assert!(std::error::Error::source(&source).is_some());
+}
+
+#[test]
+fn invalid_pipeline_config_is_sanitized() {
+    let sanitized = PipelineConfig {
+        flow_capacity: usize::MAX,
+        flow_ttl: Duration::ZERO,
+        handshake_capacity: usize::MAX,
+        ..PipelineConfig::default()
+    }
+    .sanitized();
+    assert_eq!(sanitized.flow_capacity, MAX_FLOW_CAPACITY);
+    assert_eq!(sanitized.handshake_capacity, MAX_HANDSHAKE_CAPACITY);
+    assert_eq!(sanitized.flow_ttl, MIN_FLOW_TTL);
+
+    let zeros = PipelineConfig {
+        flow_capacity: 0,
+        handshake_capacity: 0,
+        ..PipelineConfig::default()
+    }
+    .sanitized();
+    assert_eq!(
+        zeros.flow_capacity, 0,
+        "zero stays the documented no-flow mode"
+    );
+    assert_eq!(
+        zeros.handshake_capacity, 0,
+        "zero stays the documented no-pin mode"
+    );
+}
+
+#[test]
+fn zero_flow_ttl_still_classifies() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            flow_ttl: Duration::ZERO,
+            ..config()
+        },
+        FakePacketSource::new([syn, input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(
+        matches!(pipeline.run_next().unwrap(), PipelineStep::Injected(_)),
+        "a zero flow_ttl must be sanitized instead of expiring every entry"
+    );
+}
+
+#[test]
+fn clock_panic_in_record_success_releases_pin() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new(Vec::new()),
+        FakePacketSink::new(),
+        PanicClock,
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+    let flow = FlowKey::new(
+        IpAddr::V4(generate::CLIENT_IP.into()),
+        IpAddr::V4(generate::SERVER_IP.into()),
+        generate::CLIENT_PORT,
+        generate::HTTP_PORT,
+        Protocol::Tcp,
+    );
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+
+    pipeline.record_success(
+        &flow,
+        &domain,
+        &StrategyId::new("split"),
+        Duration::from_millis(10),
+    );
+
+    assert_eq!(metrics.counter(METRIC_CLOCK_ERRORS), 1);
+    assert_eq!(pipeline.controller().completes(), 1);
+}
+
+#[test]
+fn clock_panic_in_record_failure_releases_pin() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new(Vec::new()),
+        FakePacketSink::new(),
+        PanicClock,
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+    let flow = FlowKey::new(
+        IpAddr::V4(generate::CLIENT_IP.into()),
+        IpAddr::V4(generate::SERVER_IP.into()),
+        generate::CLIENT_PORT,
+        generate::HTTP_PORT,
+        Protocol::Tcp,
+    );
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+
+    pipeline.record_failure(
+        &flow,
+        &domain,
+        &StrategyId::new("split"),
+        Duration::from_millis(10),
+    );
+
+    assert_eq!(metrics.counter(METRIC_CLOCK_ERRORS), 1);
+    assert_eq!(pipeline.controller().completes(), 1);
 }

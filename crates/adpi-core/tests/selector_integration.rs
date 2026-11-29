@@ -350,11 +350,11 @@ fn capacity_prune_releases_expired_pins_before_a_new_handshake() {
 #[test]
 fn failure_feedback_records_the_outcome_and_releases_the_pin() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let flow = flow_of(&input);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn, input]),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
@@ -365,7 +365,19 @@ fn failure_feedback_records_the_outcome_and_releases_the_pin() {
         candidates(&domain, &["split"]),
     ));
 
-    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow),
+        Some(StrategyId::new("split")),
+        "the failure feedback test needs a live pin to release"
+    );
     pipeline.record_failure(
         &flow,
         &domain,
@@ -383,11 +395,11 @@ fn failure_feedback_records_the_outcome_and_releases_the_pin() {
 #[test]
 fn explicit_shutdown_releases_all_pins() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let flow = flow_of(&input);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn, input]),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
@@ -398,7 +410,19 @@ fn explicit_shutdown_releases_all_pins() {
         candidates(&domain, &["split"]),
     ));
 
-    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow),
+        Some(StrategyId::new("split")),
+        "explicit shutdown needs a live pin to release"
+    );
     pipeline.shutdown();
     assert!(pipeline.controller().pinned_strategy(&flow).is_none());
     assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Shutdown);
