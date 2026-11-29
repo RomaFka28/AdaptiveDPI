@@ -61,29 +61,34 @@ function New-FakeInstall {
     return $root
 }
 
-function Invoke-Restore([string]$Root, [string[]]$Extra) {
-    $log = Join-Path $env:TEMP ("adpi-rollback-log-" + [guid]::NewGuid().ToString('N') + '.txt')
-    $argList = @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $restoreScript,
-        '-InstallRoot', $Root, '-BackupVersion', '0.2.0'
-    ) + $Extra
-    # Native stderr becomes a terminating NativeCommandError under
-    # ErrorActionPreference = Stop, which would hide the child's exit code.
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+# Runs the restore script in-process so that -NewFiles can be a real array
+# (powershell -File would bind only the first value) and its terminating errors
+# are visible. The script sets its own StrictMode and ErrorActionPreference.
+function Invoke-Restore {
+    param(
+        [string]$Root,
+        [string]$BackupVersion = '0.2.0',
+        [string]$PreviousVersion,
+        [string[]]$NewFiles = @(),
+        [switch]$DryRun
+    )
+    $arguments = @{ InstallRoot = $Root; BackupVersion = $BackupVersion }
+    if ($PSBoundParameters.ContainsKey('PreviousVersion')) {
+        $arguments['PreviousVersion'] = $PreviousVersion
+    }
+    if ($NewFiles.Count -gt 0) {
+        $arguments['NewFiles'] = $NewFiles
+    }
+    if ($DryRun) {
+        $arguments['DryRun'] = $true
+    }
     try {
-        & powershell @argList *> $log
-        $code = $LASTEXITCODE
+        $text = (& $restoreScript @arguments *>&1 | Out-String)
+        return [pscustomobject]@{ Exit = 0; Output = $text }
     }
-    finally {
-        $ErrorActionPreference = $previous
+    catch {
+        return [pscustomobject]@{ Exit = 1; Output = $_.Exception.Message }
     }
-    $text = ''
-    if (Test-Path -LiteralPath $log -PathType Leaf) {
-        $text = Get-Content -LiteralPath $log -Raw
-        Remove-Item -LiteralPath $log -Force
-    }
-    return [pscustomobject]@{ Exit = $code; Output = $text }
 }
 
 function Assert-Equal($Expected, $Actual, [string]$Message) {
@@ -113,7 +118,7 @@ function Assert-Case([string]$Name, [scriptblock]$Body) {
 try {
     Assert-Case 'restores recorded files and deletes only -NewFiles' {
         $root = New-FakeInstall
-        $result = Invoke-Restore $root @('-PreviousVersion', '0.1.0', '-NewFiles', 'strategies.toml')
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0' -NewFiles 'strategies.toml'
         Assert-Equal 0 $result.Exit "restore should succeed: $($result.Output)"
         Assert-Equal 'old cli' (Get-FileText $root 'adpi-cli.exe') 'adpi-cli.exe must be restored'
         Assert-Equal 'old service' (Get-FileText $root 'service.toml') 'service.toml must be restored'
@@ -126,7 +131,7 @@ try {
 
     Assert-Case 'keeps own files absent from the backup when not listed in -NewFiles' {
         $root = New-FakeInstall
-        $result = Invoke-Restore $root @('-PreviousVersion', '0.1.0')
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0'
         Assert-Equal 0 $result.Exit "restore should succeed: $($result.Output)"
         Assert-True (Test-Path -LiteralPath (Join-Path $root 'strategies.toml')) 'absent-from-backup file must not be deleted without an explicit -NewFiles entry'
         Assert-Equal 'new strategies' (Get-FileText $root 'strategies.toml') 'unlisted own file must be left as is'
@@ -135,7 +140,7 @@ try {
 
     Assert-Case 'refuses to delete a foreign file named in -NewFiles' {
         $root = New-FakeInstall
-        $result = Invoke-Restore $root @('-PreviousVersion', '0.1.0', '-NewFiles', 'windivert.dll')
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0' -NewFiles 'windivert.dll'
         Assert-True ($result.Exit -ne 0) 'foreign -NewFiles entry must fail the restore'
         Assert-True ($result.Output -match 'not an AdaptiveDPI artifact') "expected artifact rejection: $($result.Output)"
         Assert-Equal 'new cli' (Get-FileText $root 'adpi-cli.exe') 'validation must happen before any file is touched'
@@ -144,7 +149,7 @@ try {
 
     Assert-Case 'refuses a path-like -NewFiles entry' {
         $root = New-FakeInstall
-        $result = Invoke-Restore $root @('-PreviousVersion', '0.1.0', '-NewFiles', '..\evil.exe')
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0' -NewFiles '..\evil.exe'
         Assert-True ($result.Exit -ne 0) 'path-like -NewFiles entry must fail the restore'
         Assert-True ($result.Output -match 'path-like') "expected path rejection: $($result.Output)"
         Assert-Equal 'new cli' (Get-FileText $root 'adpi-cli.exe') 'nothing may be restored after a rejected name'
@@ -152,7 +157,7 @@ try {
 
     Assert-Case 'refuses to guess the previous version' {
         $root = New-FakeInstall
-        $result = Invoke-Restore $root @()
+        $result = Invoke-Restore -Root $root
         Assert-True ($result.Exit -ne 0) 'missing previous version must fail the restore'
         Assert-True ($result.Output -match 'Previous version is unknown') "expected version rejection: $($result.Output)"
         Assert-Equal 'new cli' (Get-FileText $root 'adpi-cli.exe') 'no file may change without a known previous version'
@@ -161,7 +166,7 @@ try {
     Assert-Case 'uses a differing install.json version as the previous version' {
         $root = New-FakeInstall
         Set-File $root 'install.json' '{"version":"0.1.0","channel":"stable"}'
-        $result = Invoke-Restore $root @()
+        $result = Invoke-Restore -Root $root
         Assert-Equal 0 $result.Exit "restore should succeed: $($result.Output)"
         Assert-Equal 'old cli' (Get-FileText $root 'adpi-cli.exe') 'recorded file must be restored'
         Assert-True ($result.Output -match 'already records 0.1.0') 'the reused state version must be reported'
@@ -169,7 +174,7 @@ try {
 
     Assert-Case 'dry run changes nothing' {
         $root = New-FakeInstall
-        $result = Invoke-Restore $root @('-PreviousVersion', '0.1.0', '-NewFiles', 'strategies.toml', '-DryRun')
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0' -NewFiles 'strategies.toml' -DryRun
         Assert-Equal 0 $result.Exit "dry run should succeed: $($result.Output)"
         Assert-Equal 'new cli' (Get-FileText $root 'adpi-cli.exe') 'dry run must not restore'
         Assert-Equal 'new strategies' (Get-FileText $root 'strategies.toml') 'dry run must not delete'
@@ -180,7 +185,7 @@ try {
     Assert-Case 'refuses a tampered backup directory' {
         $root = New-FakeInstall
         Set-File (Join-Path (Join-Path $root '.update-backup') '0.2.0') 'windivert.sys' 'driver'
-        $result = Invoke-Restore $root @('-PreviousVersion', '0.1.0')
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0'
         Assert-True ($result.Exit -ne 0) 'foreign backup entry must fail the restore'
         Assert-True ($result.Output -match 'not an AdaptiveDPI artifact') "expected backup rejection: $($result.Output)"
         Assert-Equal 'new cli' (Get-FileText $root 'adpi-cli.exe') 'tampered backup must not be applied'
@@ -189,9 +194,54 @@ try {
     Assert-Case 'refuses to run while the updater lock exists' {
         $root = New-FakeInstall
         Set-File $root '.update.lock' 'pid=1234'
-        $result = Invoke-Restore $root @('-PreviousVersion', '0.1.0')
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0'
         Assert-True ($result.Exit -ne 0) 'lock file must fail the restore'
         Assert-True ($result.Output -match 'Update lock present') "expected lock rejection: $($result.Output)"
+    }
+
+    Assert-Case 'restores a name listed in -NewFiles when the backup recorded it' {
+        $root = New-FakeInstall
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0' -NewFiles 'adpi-cli.exe', 'strategies.toml'
+        Assert-Equal 0 $result.Exit "restore should succeed: $($result.Output)"
+        Assert-True ($result.Output -match 'Not deleting adpi-cli.exe') 'a recorded name must be reported as restored, not deleted'
+        Assert-Equal 'old cli' (Get-FileText $root 'adpi-cli.exe') 'recorded name in -NewFiles must be restored'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'strategies.toml'))) 'the genuinely new file must still be deleted'
+    }
+
+    Assert-Case 'missing backup version fails without changing anything' {
+        $root = New-FakeInstall
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0' -BackupVersion '9.9.9'
+        Assert-True ($result.Exit -ne 0) 'a missing backup version must fail the restore'
+        Assert-True ($result.Output -match 'No backup for target version 9.9.9') "expected a missing-backup error: $($result.Output)"
+        Assert-Equal 'new cli' (Get-FileText $root 'adpi-cli.exe') 'no file may change when the backup is missing'
+        $state = Get-Content -LiteralPath (Join-Path $root 'install.json') -Raw | ConvertFrom-Json
+        Assert-Equal '0.2.0' $state.version 'install.json must stay untouched when the backup is missing'
+    }
+
+    Assert-Case 'empty backup with explicit -NewFiles removes only those files' {
+        $root = New-FakeInstall
+        $backup = Join-Path (Join-Path $root '.update-backup') '0.2.0'
+        Get-ChildItem -LiteralPath $backup -File | Remove-Item -Force
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0' -NewFiles 'strategies.toml'
+        Assert-Equal 0 $result.Exit "an empty backup with -NewFiles should succeed: $($result.Output)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'strategies.toml'))) 'the newly installed file must be deleted'
+        Assert-Equal 'new cli' (Get-FileText $root 'adpi-cli.exe') 'no recorded file exists to restore, so the live file must stay'
+        Assert-Equal 'pre-existing but not backed up' (Get-FileText $root 'domains.toml') 'unrecorded own file must survive'
+        Assert-Equal 'foreign driver copy' (Get-FileText $root 'windivert.dll') 'foreign file must survive'
+        $state = Get-Content -LiteralPath (Join-Path $root 'install.json') -Raw | ConvertFrom-Json
+        Assert-Equal '0.1.0' $state.version 'install.json must still be restored to the previous version'
+    }
+
+    Assert-Case 'empty backup without -NewFiles fails closed' {
+        $root = New-FakeInstall
+        $backup = Join-Path (Join-Path $root '.update-backup') '0.2.0'
+        Get-ChildItem -LiteralPath $backup -File | Remove-Item -Force
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0'
+        Assert-True ($result.Exit -ne 0) 'an empty backup without -NewFiles must fail'
+        Assert-True ($result.Output -match 'no recorded files') "expected an empty-backup error: $($result.Output)"
+        Assert-Equal 'new cli' (Get-FileText $root 'adpi-cli.exe') 'nothing may change when the rollback is refused'
+        $state = Get-Content -LiteralPath (Join-Path $root 'install.json') -Raw | ConvertFrom-Json
+        Assert-Equal '0.2.0' $state.version 'install.json must stay untouched when the rollback is refused'
     }
 
     Write-Output "rollback restore tests: $($script:passed) passed, $($script:failed) failed"

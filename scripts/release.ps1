@@ -38,12 +38,31 @@ function Get-WorkspaceVersion([string]$ManifestPath) {
     throw "workspace.package version not found in $ManifestPath"
 }
 
+function Invoke-Git([string[]]$Arguments) {
+    # A failing git command writes to stderr, which becomes a terminating
+    # NativeCommandError under ErrorActionPreference = Stop and would replace
+    # the intended fail-closed message. Capture only stdout and the exit code.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $lines = @()
+    $exitCode = 1
+    try {
+        $lines = @(& git -C $root @Arguments 2>$null)
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    $text = (@($lines) | ForEach-Object { "$_" }) -join [Environment]::NewLine
+    return [pscustomobject]@{ ExitCode = $exitCode; Text = $text.Trim() }
+}
+
 function Get-GitValue([string[]]$Arguments, [string]$What) {
-    $value = (& git -C $root @Arguments 2>$null)
-    if ($LASTEXITCODE -ne 0) {
+    $result = Invoke-Git $Arguments
+    if ($result.ExitCode -ne 0) {
         throw "Cannot read $What in $root"
     }
-    return ($value -join '').Trim()
+    return $result.Text
 }
 
 $workspaceVersion = Get-WorkspaceVersion (Join-Path $root 'Cargo.toml')
@@ -70,11 +89,11 @@ if (-not $onMain -and $branch -cne 'HEAD') {
     throw "Release assets must be built from main or from a detached CI checkout; current branch: $branch"
 }
 
-$originUrl = (& git -C $root remote get-url origin 2>$null)
-if ($LASTEXITCODE -ne 0) {
+$originResult = Invoke-Git @('remote', 'get-url', 'origin')
+if ($originResult.ExitCode -ne 0) {
     throw "git origin remote is not configured in $root; release assets are prepared only from $repository"
 }
-$originUrl = ($originUrl -join '').Trim().TrimEnd('/')
+$originUrl = $originResult.Text.TrimEnd('/')
 $trustedOrigin = $false
 foreach ($pattern in @(
         '^https://github\.com/romafka28/adaptivedpi(\.git)?$',
@@ -94,14 +113,14 @@ if ($shallow -ine 'false') {
     throw 'Repository is shallow: ancestry of origin/main cannot be proven; run git fetch --unshallow before preparing release assets'
 }
 
-$originMain = (& git -C $root rev-parse --quiet --verify 'refs/remotes/origin/main^{commit}' 2>$null)
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($originMain -join ''))) {
+$originMainResult = Invoke-Git @('rev-parse', '--quiet', '--verify', 'refs/remotes/origin/main^{commit}')
+if ($originMainResult.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($originMainResult.Text)) {
     throw "origin/main is unavailable or stale: refs/remotes/origin/main is missing; run 'git fetch origin main' before preparing release assets"
 }
-$originMain = ($originMain -join '').Trim()
+$originMain = $originMainResult.Text
 
 if ($onMain) {
-    $localMain = Get-GitValue @('rev-parse', '--verify', 'refs/heads/main^{commit}') 'the local main branch'
+    $localMain = Get-GitValue @('rev-parse', '--quiet', '--verify', 'refs/heads/main^{commit}') 'the local main branch'
     if ($localMain -cne $originMain) {
         throw "Local main $localMain does not match origin/main $originMain; push or fetch before preparing release assets"
     }
@@ -110,21 +129,21 @@ if ($onMain) {
     }
 }
 else {
-    & git -C $root merge-base --is-ancestor $headCommit $originMain 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    $ancestor = Invoke-Git @('merge-base', '--is-ancestor', $headCommit, $originMain)
+    if ($ancestor.ExitCode -ne 0) {
         throw "Detached HEAD $headCommit is not an ancestor of origin/main $originMain; a release must be built from a tagged commit of protected main"
     }
 }
 
 # Resolve the expected tag ref directly instead of git describe: describe may
 # pick any of several tags on the same commit, which would hide a wrong tag.
-$tagCommit = (& git -C $root rev-parse --quiet --verify "refs/tags/v$Version^{commit}" 2>$null)
-if ($LASTEXITCODE -ne 0 -or ($tagCommit -join '').Trim() -ne $headCommit) {
+$tagResult = Invoke-Git @('rev-parse', '--quiet', '--verify', "refs/tags/v$Version^{commit}")
+if ($tagResult.ExitCode -ne 0 -or $tagResult.Text -cne $headCommit) {
     throw "HEAD must be tagged exactly v$Version to prepare release assets"
 }
 
-$dirty = (& git -C $root status --porcelain --untracked-files=normal 2>$null)
-if ($LASTEXITCODE -ne 0 -or $dirty) {
+$dirty = Invoke-Git @('status', '--porcelain', '--untracked-files=normal')
+if ($dirty.ExitCode -ne 0 -or -not [string]::IsNullOrEmpty($dirty.Text)) {
     throw 'Release tree must be clean, including untracked files'
 }
 

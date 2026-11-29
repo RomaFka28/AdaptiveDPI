@@ -3,10 +3,12 @@
 Дата: 2026-11-29
 Статус: **PARTIAL / BLOCKED — это не release approval**.
 Scope: Task 16 (security review, packaging, release gates) на базовом коммите
-ba7e57d и на fix-round коммите
-"fix(release): make manifest and rollback gates fail closed" — это HEAD ветки
-Task 16, точный SHA: git log -1 --format=%H. Диапазон ревью: ba7e57d..HEAD.
-Код обновления Task 15 на коммите 5cc5edb (ветка Task 15, в дерево Task 16
+ba7e57d и на fix-round коммитах
+"fix(release): make manifest and rollback gates fail closed" (c582f21) и
+"fix(release): accept unordered manifests and close rollback edges".
+Scope закреплён за c582f2118829b79af8f75e3eba2e26e11984a923; диапазон ревью:
+ba7e57d..c582f21 (review-ba7e57d..c582f21.diff). Контроллер обновит финальный SHA
+после fix-round коммита. Код обновления Task 15 на коммите 5cc5edb (ветка Task 15, в дерево Task 16
 не влит) — его схема сверена по исходникам. Проверены scripts/release.ps1,
 scripts/validate-release-manifest.ps1, scripts/rollback-restore.ps1, тесты
 scripts/tests/*.ps1, документация installer/, docs/release-checklist.md,
@@ -19,8 +21,8 @@ docs/rollback.md.
 Independent audit Task 1–16, волна D, задача 16. Проверенный диапазон:
 
 - e2e9c4070c50ca0eac030dfb8755066a974af08c..ba7e57d (исходный review).
-- ba7e57d..HEAD — повторный review Task 16 и fix round 2
-  (review-ba7e57d..HEAD.diff).
+- ba7e57d..c582f21 — повторный review Task 16, fix round 2 и 3
+  (review-ba7e57d..c582f21.diff).
 - Updater Task 15: 33a81cb, 7464caf, 5cc5edb; финальный review — 5cc5edb.
 - BLOCKED: в рабочем дереве Task 16 кода updater ещё нет, поэтому его поведение
   проверялось по исходникам ветки Task 15, а не исполнением в этой ветке.
@@ -28,8 +30,8 @@ Independent audit Task 1–16, волна D, задача 16. Проверенн
 Команды review:
 
     git diff --stat e2e9c40..ba7e57d
-    git diff --stat ba7e57d..HEAD
-    git diff ba7e57d..HEAD -- scripts docs installer
+    git diff --stat ba7e57d..c582f21
+    git diff ba7e57d..c582f21 -- scripts docs installer
     git -C ..\task-15 show 5cc5edb:crates/adpi-service/src/update.rs
     git -C ..\task-15 show 5cc5edb:crates/adpi-cli/src/commands/update.rs
     git diff --check
@@ -52,15 +54,15 @@ Independent audit Task 1–16, волна D, задача 16. Проверенн
 
 | Область | Статус | Evidence |
 |---|---|---|
-| release.json (ReleaseMetadata) | implemented, unsigned | scripts/release.ps1; схема version/channel/assets/checksums/attestation; валидатор и 22 case-sensitive shape-check |
+| release.json (ReleaseMetadata) | implemented, unsigned | scripts/release.ps1; схема version/channel/assets/checksums/attestation; валидатор и 23 case-sensitive shape-check |
 | Точное соответствие схеме Task 15 | implemented | case-sensitive top-level/nested keys, channel и asset names; size — строго u64 (float, строка, минус, exponent отклоняются); проверено self-test и отдельными прогонами |
 | Плоские asset names | implemented | service.toml/domains.toml/strategies.toml кладутся в корень dist; validator запрещает пути, включая обратный слэш, и требует точное имя |
 | Asset URL schema | implemented | только https://github.com/RomaFka28/AdaptiveDPI/releases/download/vX.Y.Z/<name> |
 | Проверка конфигурации перед упаковкой | implemented | adpi-cli.exe config validate config |
-| Provenance release.ps1 | implemented, fail-closed | origin pinned на RomaFka28/AdaptiveDPI; origin/main обязателен; локальная main == origin/main либо detached HEAD — ровно тег vX.Y.Z и предок origin/main; shallow-клон и отсутствующий origin/main отклоняются; 10 temp-repo тестов |
+| Provenance release.ps1 | implemented, fail-closed | origin pinned на RomaFka28/AdaptiveDPI; origin/main обязателен; локальная main == origin/main либо detached HEAD — ровно тег vX.Y.Z и предок origin/main; shallow-клон и отсутствующий origin/main отклоняются; 14 temp-repo тестов |
 | Актуальность упакованных exe | implemented | набор для dist берётся из compiler-artifact сообщений cargo с --message-format=json; stale exe (например, adpi-service.exe от старой сборки) отклоняется |
 | Очистка partial dist | implemented | удаляется только каталог, созданный этим запуском (New-Item без -Force); ошибка очистки выводится warning и не маскирует исходную ошибку |
-| rollback-restore.ps1 | implemented | восстанавливает только файлы, записанные в .update-backup/<target>/; удаляет только явные -NewFiles; отсутствие файла в backup никогда не означает удаление; 9 fake-root тестов |
+| rollback-restore.ps1 | implemented | восстанавливает только файлы, записанные в .update-backup/<target>/; удаляет только явные -NewFiles; отсутствие файла в backup никогда не означает удаление; пустой backup допустим только с явным -NewFiles; 13 fake-root тестов |
 | -RequireSigned | fail-closed, BLOCKED | всегда отклоняет: криптографическая проверка подписи не реализована, placeholder и произвольный текст не считаются подписью |
 | Обновление (Task 15) | implemented в ветке Task 15, не в дереве Task 16 | update.rs: manifest, checksums, attestation, staging, install root, lock, rollback, config schema |
 | Rollback-документ | updated | docs/rollback.md использует реальные .update-backup/<version>/... и install.json |
@@ -151,8 +153,33 @@ notice/source offer; исправлена формулировка WinDivert-п�
   создаётся без -Force, удаляется только при $distCreated, ошибка очистки
   выводится как warning, исходное исключение перебрасывается сохранённым.
 
-Проверки fix round 2: валидатор self-test — 22 shape-check; provenance temp-repo —
-10/10; rollback fake-root — 9/9; синтаксис всех пяти скриптов через
+## Fix round 3: N2-sort и края rollback
+
+- N2-sort (Important): Sort-Ordinal возвращает новый список, а результат
+  отбрасывался через [void]. $assetNames оставался в порядке файла, тогда как
+  $checksumNames и $subjectNames были отсортированы, поэтому валидный манифест
+  Task 15 с неотсортированными assets или subjects ложно отклонялся. Теперь
+  результат присваивается обратно. Self-test содержит случай с перемешанными
+  assets, checksums и subjects; RED до исправления:
+  "checksums must cover exactly the assets [...]; found [...]". Порядок в схеме
+  Task 15 ни на что не влияет.
+- Minors: checklist больше не требует невозможного прохода -RequireSigned
+  (подпись — отдельный BLOCKED-пункт до появления verifier) и не противоречит
+  себе по удалению опубликованного релиза; scope этого ревью закреплён за
+  c582f21; rollback допускает существующий пустой backup только вместе с явным
+  -NewFiles (отсутствующая версия backup по-прежнему fail-closed). Добавлены
+  тесты: имя из -NewFiles, которое есть в backup, восстанавливается, а не
+  удаляется; отсутствующий backup не меняет файлы; пустой backup без -NewFiles
+  отклоняется.
+- Provenance-тесты: detached-потомок устаревшего origin/main отклоняется,
+  отсутствующий origin remote даёт наше fail-closed сообщение, канонические
+  git@ и ssh URL проходят. Этот набор нашёл ещё один stderr-дефект: падение git
+  (например, "No such remote") под ErrorActionPreference = Stop превращалось в
+  NativeCommandError и подменяло сообщение. Теперь все git-вызовы идут через
+  Invoke-Git с подавлением stderr и явным exit code.
+
+Проверки fix round 2–3: валидатор self-test — 23 shape-check; provenance temp-repo —
+14/14; rollback fake-root — 13/13; синтаксис всех пяти скриптов через
 Parser::ParseFile; cargo fmt/clippy/test/build/metadata и git diff --check — зелёные.
 
 Дополнительно выполнен ручной end-to-end прогон release.ps1 в одноразовом

@@ -210,6 +210,39 @@ try {
         Assert-Fail (Invoke-Preflight $dir) 'Repository is shallow'
     }
 
+    Assert-Case 'detached descendant of a stale origin/main fails' {
+        $dir = New-Repo
+        $first = Invoke-Git $dir @('rev-parse', 'HEAD')
+        Set-RepoFile $dir 'CHANGELOG.md' 'descendant of the stale ref'
+        Invoke-Git $dir @('add', '-A') | Out-Null
+        Invoke-Git $dir @('commit', '-q', '-m', 'descendant') | Out-Null
+        $second = Invoke-Git $dir @('rev-parse', 'HEAD')
+        Invoke-Git $dir @('tag', '-f', 'v0.1.0') | Out-Null
+        # origin/main is deliberately left at $first, so a descendant can be
+        # mistaken for "on main" while it is not reachable from the fetched ref.
+        Assert-True ((Invoke-Git $dir @('rev-parse', 'refs/remotes/origin/main')) -ceq $first) 'origin/main must stay stale for this case'
+        Invoke-Git $dir @('checkout', '-q', '--detach', $second) | Out-Null
+        Assert-Fail (Invoke-Preflight $dir) 'not an ancestor of origin/main'
+    }
+
+    Assert-Case 'missing origin remote fails' {
+        $dir = New-Repo
+        Invoke-Git $dir @('remote', 'remove', 'origin') | Out-Null
+        Assert-Fail (Invoke-Preflight $dir) 'origin remote is not configured'
+    }
+
+    Assert-Case 'canonical scp-style git URL passes' {
+        $dir = New-Repo
+        Invoke-Git $dir @('remote', 'set-url', 'origin', 'git@github.com:RomaFka28/AdaptiveDPI.git') | Out-Null
+        Assert-Pass (Invoke-Preflight $dir)
+    }
+
+    Assert-Case 'canonical ssh URL passes' {
+        $dir = New-Repo
+        Invoke-Git $dir @('remote', 'set-url', 'origin', 'ssh://git@github.com/RomaFka28/AdaptiveDPI.git') | Out-Null
+        Assert-Pass (Invoke-Preflight $dir)
+    }
+
     Write-Output "release provenance tests: $($script:passed) passed, $($script:failed) failed"
     if ($script:failed -gt 0) {
         exit 1

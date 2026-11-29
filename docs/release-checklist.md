@@ -64,10 +64,12 @@ WinDivert trust anchor, LGPL-поставка и реальные runtime gates 
 локальный checkout совпадает с полученным origin/main (или что detached-коммит
 является его предком), но сама защита ветки остаётся свойством remote/CI.
 
-- [ ] release.json подписан и проходит проверку с -RequireSigned.
-      BLOCKED: криптографическая проверка подписи не реализована. -RequireSigned
-      fail-closed отклоняет любой манифест, включая placeholder; произвольный
-      текст в attestation.signature не считается подписью. Ключа и verifier нет.
+- [ ] release.json подписан и проверен криптографическим verifier.
+      BLOCKED: ключа, pinned release key и verifier нет. -RequireSigned — это
+      fail-closed gate, а не проверка подписи: он намеренно отклоняет любой
+      манифест, включая placeholder, и не может быть пройден до появления
+      verifier. Shape-валидация (пункт «release.json собран и проверен
+      валидатором» выше) подпись не заменяет и не должна её изображать.
 
 ## Installer / licence / supply chain
 
@@ -90,9 +92,10 @@ WinDivert trust anchor, LGPL-поставка и реальные runtime gates 
 - [ ] Checksum/attestation verification проходит в реальном клиенте.
       BLOCKED: production AttestationTrust — FailClosedTrust, HTTPS transport не
       подключён, поэтому ни один релиз не принимается.
-- [ ] Published release не удаляется и не остаётся «latest» при отзыве.
-      В GitHub нет состояния withdrawn: используйте draft, pre-release или удаление
-      релиза (см. docs/rollback.md).
+- [ ] Отзыв опубликованного релиза выполнен по одной политике.
+      В GitHub нет состояния withdrawn: отзыв — это ручное удаление релиза или
+      перевод в draft/pre-release, после чего отдельно проверяется, что релиз не
+      остался «latest» (см. docs/rollback.md). Автоматического withdrawn нет.
 
 ## Approval
 

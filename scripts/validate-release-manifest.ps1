@@ -195,7 +195,7 @@ function Assert-ReleaseManifest($Manifest, [string]$Directory, [bool]$SignedOnly
             Fail "asset '$name' url must be '$expectedUrl', found '$($asset.url)'"
         }
     }
-    [void](Sort-Ordinal $assetNames)
+    $assetNames = Sort-Ordinal $assetNames
 
     $checksumNames = Sort-Ordinal @(Get-Keys $Manifest.checksums)
     if (($checksumNames -join ',') -cne ($assetNames -join ',')) {
@@ -247,7 +247,7 @@ function Assert-ReleaseManifest($Manifest, [string]$Directory, [bool]$SignedOnly
             Fail "attestation digest of '$name' does not match the release checksum"
         }
     }
-    [void](Sort-Ordinal $subjectNames)
+    $subjectNames = Sort-Ordinal $subjectNames
     if (($subjectNames -join ',') -cne ($assetNames -join ',')) {
         Fail "attestation must cover exactly the assets [$($assetNames -join ', ')]; found [$($subjectNames -join ', ')]"
     }
@@ -335,6 +335,24 @@ function Invoke-SelfTest {
     $WarningPreference = 'SilentlyContinue'
 
     Assert-ReleaseManifest (Copy-Parsed (New-SampleManifest)) $null $false | Out-Null
+
+    # Task 15 does not require any particular order: the assets array, the
+    # checksums map and the attestation subjects may arrive in different orders
+    # and must still describe the same set of artifacts.
+    $unordered = New-SampleManifest
+    $unordered.assets = @(
+        $unordered.assets[3], $unordered.assets[1], $unordered.assets[0], $unordered.assets[2]
+    )
+    $unordered.attestation.subjects = @(
+        $unordered.attestation.subjects[2], $unordered.attestation.subjects[3],
+        $unordered.attestation.subjects[0], $unordered.attestation.subjects[1]
+    )
+    $reorderedChecksums = [ordered]@{}
+    foreach ($name in @('strategies.toml', 'adpi-cli.exe', 'domains.toml', 'service.toml')) {
+        $reorderedChecksums[$name] = $unordered.checksums[$name]
+    }
+    $unordered.checksums = $reorderedChecksums
+    Assert-ReleaseManifest (Copy-Parsed $unordered) $null $false | Out-Null
 
     $rejected = @(
         @{
@@ -450,7 +468,7 @@ function Invoke-SelfTest {
         throw 'self-test case ''unsigned shape check accepts arbitrary text with a warning'' was rejected'
     }
 
-    Write-Output "release manifest self-test passed ($($rejected.Count + 3) shape checks)"
+    Write-Output "release manifest self-test passed ($($rejected.Count + 4) shape checks)"
 }
 
 if ($PSCmdlet.ParameterSetName -eq 'SelfTest') {

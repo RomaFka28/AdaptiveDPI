@@ -17,6 +17,10 @@ This script therefore follows the recorded backup, not a guessed file list:
     that the release did not touch" or "foreign file";
   * it deletes only files named explicitly in -NewFiles (from the update report
     or operator notes), after rejecting path-like, foreign and recorded names;
+  * it accepts an existing but empty backup directory only together with an
+    explicit -NewFiles list, because an update that installed only new files has
+    nothing to record;
+  * it refuses a missing backup version outright;
   * it refuses to guess the previous version: -PreviousVersion is required
     unless install.json already records a different version than the backup.
 
@@ -96,7 +100,10 @@ foreach ($entry in @(Get-ChildItem -LiteralPath $backup -Force)) {
     $recorded.Add($entry.Name)
 }
 if ($recorded.Count -eq 0) {
-    throw "Backup directory has no recorded files: $backup"
+    # The update may have installed only files that did not exist before, so a
+    # backup directory can legitimately be empty. It is still a usable rollback
+    # only when the operator names the files to remove.
+    Write-Output "Backup $backup has no recorded files; only explicit -NewFiles entries will be handled"
 }
 
 $deletable = New-Object 'System.Collections.Generic.List[string]'
@@ -115,6 +122,10 @@ foreach ($name in @($NewFiles)) {
         continue
     }
     $deletable.Add($name)
+}
+
+if ($recorded.Count -eq 0 -and $deletable.Count -eq 0) {
+    throw "Backup directory has no recorded files and -NewFiles lists nothing to remove: $backup"
 }
 
 $statePath = Join-Path $InstallRoot 'install.json'
