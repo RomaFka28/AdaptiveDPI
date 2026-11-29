@@ -352,6 +352,8 @@ fn extract_tcp_payload_returns_only_the_payload() {
 fn ipv4_header_checksum_matches_the_valid_literal() {
     assert_eq!(ipv4_header_checksum(&TCP_SYN), Ok(0x30b7));
     assert_eq!(ipv4_header_checksum(&TCP_OPTIONS), Ok(0x9414));
+    assert_eq!(ipv4_header_checksum(&UDP_DNS), Ok(0x3c87));
+    assert_eq!(ipv4_header_checksum(&ICMP_ECHO), Ok(0x3c9e));
     assert!(ipv4_checksum_valid(&TCP_SYN));
     assert!(ipv4_checksum_valid(&TCP_OPTIONS));
     assert!(ipv4_checksum_valid(&UDP_DNS));
@@ -415,12 +417,14 @@ fn fix_tcp_checksum_rejects_non_tcp() {
 }
 
 #[test]
-fn fix_ipv4_checksum_rejects_a_valid_udp_packet() {
+fn fix_ipv4_checksum_rejects_udp_without_mutation() {
     let mut packet = UDP_DNS;
-    assert!(ipv4_checksum_valid(&packet));
+    packet[10..12].fill(0);
+    assert!(!ipv4_checksum_valid(&packet));
+    let before = packet;
 
     assert_eq!(fix_ipv4_checksum(&mut packet), Err(ParseError::Unsupported));
-    assert_eq!(packet, UDP_DNS);
+    assert_eq!(packet, before);
 }
 
 #[test]
