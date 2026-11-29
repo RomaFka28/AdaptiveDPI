@@ -94,7 +94,21 @@ else {
         Remove-Item -LiteralPath $buildStderr -Force -ErrorAction SilentlyContinue
     }
 
-    $binaryRoot = Join-Path $root "target/$target/$($Configuration.ToLowerInvariant())"
+    # Cargo honours CARGO_TARGET_DIR, absolute or relative to the working
+    # directory of the build (the repository root here). Resolve that same root
+    # instead of assuming <repo>/target.
+    $buildConfiguration = $Configuration.ToLowerInvariant()
+    $configuredTarget = [System.Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR')
+    if ([string]::IsNullOrWhiteSpace($configuredTarget)) {
+        $targetRoot = Join-Path $root 'target'
+    }
+    elseif ([System.IO.Path]::IsPathRooted($configuredTarget)) {
+        $targetRoot = [System.IO.Path]::GetFullPath($configuredTarget)
+    }
+    else {
+        $targetRoot = [System.IO.Path]::GetFullPath((Join-Path $root $configuredTarget))
+    }
+    $binaryRoot = Join-Path (Join-Path $targetRoot $target) $buildConfiguration
     foreach ($name in $binaryNames) {
         Assert-InputFile (Join-Path $binaryRoot $name) "built binary $name"
     }

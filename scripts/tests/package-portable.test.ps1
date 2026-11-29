@@ -22,6 +22,7 @@ No real build, installer, driver, service or network operation is performed.
 $ErrorActionPreference = 'Stop'
 
 $scriptRoot = Split-Path -Parent $PSScriptRoot
+$packageRoot = Split-Path -Parent $scriptRoot
 $packageScript = Join-Path $scriptRoot 'package-portable.ps1'
 if (-not (Test-Path -LiteralPath $packageScript -PathType Leaf)) {
     throw "packaging script not found: $packageScript"
@@ -30,6 +31,8 @@ if (-not (Test-Path -LiteralPath $packageScript -PathType Leaf)) {
 $script:passed = 0
 $script:failed = 0
 $script:tempRoots = New-Object 'System.Collections.Generic.List[string]'
+$script:originalPath = $env:PATH
+$script:originalCargoTarget = [System.Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR')
 
 $expectedFiles = @(
     'adpi-cli.exe', 'adpi-service.exe',
@@ -96,6 +99,41 @@ function Invoke-Package {
     }
     catch {
         return [pscustomobject]@{ Exit = 1; Output = $_.Exception.Message }
+    }
+}
+
+function New-FakeCargoShim([string]$Root) {
+    $shim = Join-Path $Root 'cargo-shim'
+    New-Item -ItemType Directory -Path $shim | Out-Null
+    $body = @'
+@echo off
+setlocal
+set "TARGET_BASE=%CARGO_TARGET_DIR%"
+for %%R in ("%TARGET_BASE%") do set "BASE=%%~fR"
+set "OUT=%BASE%\x86_64-pc-windows-gnu\release"
+if not exist "%OUT%" mkdir "%OUT%" >NUL 2>&1
+> "%OUT%\adpi-cli.exe" echo fake cli via CARGO_TARGET_DIR
+> "%OUT%\adpi-service.exe" echo fake service via CARGO_TARGET_DIR
+exit /b 0
+'@
+    [System.IO.File]::WriteAllText((Join-Path $shim 'cargo.cmd'), $body, [System.Text.Encoding]::ASCII)
+    return $shim
+}
+
+function Set-CargoEnvironment([string]$Shim, [string]$CargoTarget) {
+    $env:PATH = $Shim + [System.IO.Path]::PathSeparator + $env:PATH
+    [System.Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $CargoTarget)
+    # Refresh PowerShell's command cache so 'cargo' resolves to the shim.
+    Get-Command cargo -ErrorAction SilentlyContinue | Out-Null
+}
+
+function Restore-CargoEnvironment {
+    $env:PATH = $script:originalPath
+    if ($null -eq $script:originalCargoTarget) {
+        [System.Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $null)
+    }
+    else {
+        [System.Environment]::SetEnvironmentVariable('CARGO_TARGET_DIR', $script:originalCargoTarget)
     }
 }
 
@@ -234,6 +272,43 @@ try {
         Assert-True ($result.Exit -ne 0) '-SkipBuild without -BinaryDir must fail'
         Assert-True ($result.Output -match 'BinaryDir') "expected a -BinaryDir error: $($result.Output)"
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $output 'AdaptiveDPI'))) 'no package may be created'
+    }
+
+    Assert-Case 'build honors absolute CARGO_TARGET_DIR' {
+        $root = New-TestRoot
+        $targetRoot = Join-Path $root 'custom-target'
+        New-Item -ItemType Directory -Path $targetRoot | Out-Null
+        $shim = New-FakeCargoShim $root
+        $output = Join-Path $root 'out'
+        try {
+            Set-CargoEnvironment $shim $targetRoot
+            $result = Invoke-Package -OutputDir $output
+            Assert-Equal 0 $result.Exit "packaging should succeed: $($result.Output)"
+            $package = Join-Path $output 'AdaptiveDPI'
+            Assert-True ((Get-TextFile $package 'adpi-cli.exe') -match 'fake cli via CARGO_TARGET_DIR') 'cli must come from the absolute CARGO_TARGET_DIR'
+            Assert-True ((Get-TextFile $package 'adpi-service.exe') -match 'fake service via CARGO_TARGET_DIR') 'service must come from the absolute CARGO_TARGET_DIR'
+        }
+        finally { Restore-CargoEnvironment }
+    }
+
+    Assert-Case 'build resolves relative CARGO_TARGET_DIR against the repository root' {
+        $root = New-TestRoot
+        $targetRoot = Join-Path $root 'custom-target'
+        New-Item -ItemType Directory -Path $targetRoot | Out-Null
+        $shim = New-FakeCargoShim $root
+        $output = Join-Path $root 'out'
+        Push-Location $packageRoot
+        try { $relativeTarget = (Resolve-Path -LiteralPath $targetRoot -Relative) }
+        finally { Pop-Location }
+        try {
+            Set-CargoEnvironment $shim $relativeTarget
+            $result = Invoke-Package -OutputDir $output
+            Assert-Equal 0 $result.Exit "packaging should succeed: $($result.Output)"
+            $package = Join-Path $output 'AdaptiveDPI'
+            Assert-True ((Get-TextFile $package 'adpi-cli.exe') -match 'fake cli via CARGO_TARGET_DIR') 'cli must come from the relative CARGO_TARGET_DIR'
+            Assert-True ((Get-TextFile $package 'adpi-service.exe') -match 'fake service via CARGO_TARGET_DIR') 'service must come from the relative CARGO_TARGET_DIR'
+        }
+        finally { Restore-CargoEnvironment }
     }
 
     Write-Output "portable packaging tests: $($script:passed) passed, $($script:failed) failed"
