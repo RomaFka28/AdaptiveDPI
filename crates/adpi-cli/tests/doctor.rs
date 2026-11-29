@@ -25,7 +25,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn healthy() -> StaticProbes {
-    StaticProbes::healthy()
+    StaticProbes::test_fixture()
 }
 
 #[test]

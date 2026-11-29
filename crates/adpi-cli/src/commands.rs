@@ -212,7 +212,7 @@ pub fn render_help() -> String {
   --json
   status
   doctor
-  doctor --local
+  doctor --local  (local probes cannot verify fail-open; healthy requires the service)
   config validate <dir>
   config apply <dir>
   domains list

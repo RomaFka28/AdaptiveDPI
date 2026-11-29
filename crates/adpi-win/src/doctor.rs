@@ -243,10 +243,15 @@ fn service_check_from_state(state: u32) -> ServiceCheck {
     }
 }
 
+/// Локальные пробы не наблюдают адаптер/handle, поэтому evidence нет.
+const LOCAL_ADAPTER_OBSERVED: bool = false;
+
 /// Собирает наблюдение fail-open из состояния службы и ёмкости очереди.
 ///
-/// Ready требует одновременно запущенной службы и ограниченной очереди;
-/// всё непроверенное остаётся предупреждением.
+/// `adapter_observed` должен быть `true` только когда служба через IPC
+/// подтвердила открытый адаптер и ограниченную очередь. Локальные пробы
+/// передают [`LOCAL_ADAPTER_OBSERVED`] = `false`, поэтому `Ready` локально
+/// недостижим; непроверенное состояние остаётся предупреждением.
 fn fail_open_check(
     service: ServiceCheck,
     capacity: Option<u32>,
@@ -462,6 +467,9 @@ impl ConflictReport {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum FailOpenCheck {
     /// Адаптер открыт, очередь ограничена.
+    ///
+    /// Только служба/IPC может подтвердить это наблюдение; локальные пробы
+    /// никогда не возвращают `Ready`.
     Ready {
         /// Ёмкость ограниченной очереди in-flight.
         queue_capacity: u32,
@@ -574,7 +582,10 @@ pub fn run(probes: &dyn DoctorProbes) -> DoctorReport {
     }
 }
 
-/// Детерминированные наблюдения для тестов и офлайн-диагностики.
+/// Детерминированные наблюдения только для тестов.
+///
+/// Это fixture, а не доказательство состояния системы: production-пути
+/// обязаны использовать [`SystemProbes`] или отчёт службы.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaticProbes {
     service: ServiceCheck,
@@ -585,9 +596,12 @@ pub struct StaticProbes {
 }
 
 impl StaticProbes {
-    /// Возвращает полностью исправную систему без конфликтов.
+    /// Возвращает полностью исправный fixture для тестов.
+    ///
+    /// Значения не получены с машины и не являются evidence; production-код
+    /// не должен строить отчёт из этого метода.
     #[must_use]
-    pub fn healthy() -> Self {
+    pub fn test_fixture() -> Self {
         Self {
             service: ServiceCheck::Running,
             driver: DriverCheck::Ready { major: 2, minor: 2 },
@@ -597,12 +611,6 @@ impl StaticProbes {
                 queue_capacity: 4096,
             },
         }
-    }
-
-    /// Возвращает исправную систему; то же, что [`Self::healthy`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::healthy()
     }
 
     /// Заменяет наблюдение службы.
@@ -641,12 +649,6 @@ impl StaticProbes {
     }
 }
 
-impl Default for StaticProbes {
-    fn default() -> Self {
-        Self::healthy()
-    }
-}
-
 impl DoctorProbes for StaticProbes {
     fn service(&self) -> ServiceCheck {
         self.service
@@ -669,11 +671,13 @@ impl DoctorProbes for StaticProbes {
     }
 }
 
-/// Наблюдения из файловой системы без обращения к SCM, процессам и подписи.
+/// Read-only наблюдения с локальной машины.
 ///
-/// Проверяются только наличие файла драйвера и конфигурация. Служба, процессы,
-/// подпись и fail-open остаются `Unknown`: их адаптер появится в сервисном слое,
-/// а до этого doctor не выдаёт непроверенное состояние за успех.
+/// Проверяются служба AdaptiveDPI, драйвер/подпись WinDivert, конфликты и
+/// конфигурация. Fail-open локально остаётся `Unknown` или
+/// `AdapterNotRunning`: адаптер и очередь не наблюдаются, а `Ready` требует
+/// evidence от службы через IPC. Поэтому локальный отчёт не может быть
+/// `Healthy` по fail-open до подключения сервиса.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemProbes {
     config_dir: PathBuf,
@@ -757,12 +761,13 @@ impl DoctorProbes for SystemProbes {
     }
 
     fn fail_open(&self) -> FailOpenCheck {
-        // Локальный режим видит только службу и конфигурацию. Готовность
-        // fail-open требует наблюдения адаптера/handle из службы через IPC,
-        // поэтому adapter_observed здесь всегда false.
-        let capacity = queue_capacity(&self.config_dir);
-        fail_open_check(self.service(), capacity, false)
+        local_fail_open(self.service(), queue_capacity(&self.config_dir))
     }
+}
+
+/// Production-путь локального doctor: adapter_observed всегда false.
+fn local_fail_open(service: ServiceCheck, capacity: Option<u32>) -> FailOpenCheck {
+    fail_open_check(service, capacity, LOCAL_ADAPTER_OBSERVED)
 }
 
 fn queue_capacity(directory: &Path) -> Option<u32> {
@@ -900,6 +905,7 @@ mod windows_probe {
         // живёт до конца вызова; доступ запрошен только на чтение статуса.
         let service = unsafe { OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS) };
         if service.is_null() {
+            // SAFETY: GetLastError безопасен сразу после неуспешного вызова.
             let code = unsafe { GetLastError() };
             // SAFETY: описатель SCM получен выше и больше не используется.
             unsafe { CloseServiceHandle(scm) };
@@ -920,6 +926,7 @@ mod windows_probe {
             )
         };
         let code = if queried == 0 {
+            // SAFETY: GetLastError безопасен сразу после неуспешного вызова.
             unsafe { GetLastError() }
         } else {
             0
@@ -999,6 +1006,7 @@ mod windows_probe {
         // запрошен только доступ, перечисленный вызывающим кодом.
         let handle = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), access) };
         if handle.is_null() {
+            // SAFETY: GetLastError безопасен сразу после неуспешного вызова.
             Err(service_error(unsafe { GetLastError() }))
         } else {
             Ok(handle)
@@ -1048,6 +1056,7 @@ mod windows_probe {
             if listed != 0 {
                 break;
             }
+            // SAFETY: GetLastError безопасен сразу после неуспешного вызова.
             let code = unsafe { GetLastError() };
             attempts += 1;
             if code != ERROR_MORE_DATA || needed == 0 || attempts > 4 {
@@ -1246,7 +1255,7 @@ mod tests {
 
     #[test]
     fn verdict_uses_the_worst_status() {
-        let mut report = run(&StaticProbes::healthy());
+        let mut report = run(&StaticProbes::test_fixture());
         assert_eq!(report.verdict(), DoctorVerdict::Healthy);
 
         report.service = ServiceCheck::Stopped;
@@ -1352,6 +1361,16 @@ mod tests {
     #[test]
     fn local_static_preconditions_cannot_report_fail_open_ready() {
         let check = fail_open_check(ServiceCheck::Running, Some(4096), false);
+
+        assert_eq!(check, FailOpenCheck::Unknown);
+        assert_ne!(check.status(), CheckStatus::Ok);
+    }
+
+    #[test]
+    fn local_wiring_never_reports_fail_open_ready_even_for_a_running_service() {
+        // Симулирует лучший локальный случай: служба Running и валидная
+        // очередь. Если production-wiring заменит false на true, тест упадёт.
+        let check = local_fail_open(ServiceCheck::Running, Some(4096));
 
         assert_eq!(check, FailOpenCheck::Unknown);
         assert_ne!(check.status(), CheckStatus::Ok);
