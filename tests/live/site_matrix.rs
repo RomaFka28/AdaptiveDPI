@@ -1,0 +1,706 @@
+//! Typed live-verification matrix for the four target services.
+//!
+//! The matrix describes what a live record must contain and which targets are in
+//! scope. It deliberately contains no measured availability: browser results are
+//! collected only in an approved run and saved as status, UTC time and error
+//! category. Cookies, tokens and page content never enter this format.
+//!
+//! Everything here is pure: no browser, socket or WinDivert call is made. The
+//! module is shared by the live_site_matrix and live_browser_baseline targets, so
+//! its tests run in both binaries; that is intentional and costs nothing.
+
+use std::fmt;
+
+/// One target service from the specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteId {
+    /// Discord.
+    Discord,
+    /// YouTube.
+    YouTube,
+    /// Twitter/X.
+    TwitterX,
+    /// GitHub.
+    GitHub,
+}
+
+impl SiteId {
+    /// Every target, in the order used by the runbook.
+    pub const ALL: [Self; 4] = [Self::Discord, Self::YouTube, Self::TwitterX, Self::GitHub];
+
+    /// Stable lowercase slug used in evidence files.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::YouTube => "youtube",
+            Self::TwitterX => "twitter_x",
+            Self::GitHub => "github",
+        }
+    }
+
+    /// Human-readable name for reports.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Discord => "Discord",
+            Self::YouTube => "YouTube",
+            Self::TwitterX => "Twitter/X",
+            Self::GitHub => "GitHub",
+        }
+    }
+
+    /// URLs the browser check loads for this target.
+    #[must_use]
+    pub const fn probe_urls(self) -> &'static [&'static str] {
+        match self {
+            Self::Discord => &["https://discord.com/app"],
+            Self::YouTube => &["https://www.youtube.com/"],
+            Self::TwitterX => &["https://x.com/"],
+            Self::GitHub => &["https://github.com/"],
+        }
+    }
+
+    /// Domain this target is allowed to match in the production allowlist.
+    #[must_use]
+    pub const fn allowlist_domain(self) -> &'static str {
+        match self {
+            Self::Discord => "discord.com",
+            Self::YouTube => "youtube.com",
+            Self::TwitterX => "x.com",
+            Self::GitHub => "github.com",
+        }
+    }
+
+    /// Parses the evidence-file slug.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|site| site.slug() == token)
+    }
+}
+
+impl fmt::Display for SiteId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.display_name())
+    }
+}
+
+/// Which side of the A/B comparison a record belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// AdaptiveDPI disabled or not installed.
+    Baseline,
+    /// AdaptiveDPI running with the real adapter.
+    Adaptive,
+}
+
+impl Phase {
+    /// Both phases in comparison order.
+    pub const ALL: [Self; 2] = [Self::Baseline, Self::Adaptive];
+
+    /// Stable token used in evidence files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Adaptive => "adaptive",
+        }
+    }
+
+    /// Parses the evidence-file token.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|phase| phase.as_str() == token)
+    }
+}
+
+/// Outcome of one browser attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    /// The page loaded and no error was observed.
+    Pass,
+    /// The attempt failed.
+    Fail,
+    /// The attempt was not executed, for example because the window was not approved.
+    NotRun,
+}
+
+impl Availability {
+    /// Stable token used in evidence files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::NotRun => "not_run",
+        }
+    }
+
+    /// Parses the evidence-file token.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "pass" => Some(Self::Pass),
+            "fail" => Some(Self::Fail),
+            "not_run" => Some(Self::NotRun),
+            _ => None,
+        }
+    }
+}
+
+/// Coarse error category. Free-text error messages are not stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorCategory {
+    /// No error.
+    None,
+    /// Name resolution failed.
+    Dns,
+    /// TLS handshake or certificate failure.
+    Tls,
+    /// Connection or page timeout.
+    Timeout,
+    /// The server answered with an unexpected HTTP status.
+    HttpStatus,
+    /// The browser reported a navigation or render failure.
+    Navigation,
+    /// The failure did not fit the categories above.
+    Unknown,
+}
+
+impl ErrorCategory {
+    /// Stable token used in evidence files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Dns => "dns",
+            Self::Tls => "tls",
+            Self::Timeout => "timeout",
+            Self::HttpStatus => "http_status",
+            Self::Navigation => "navigation",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parses the evidence-file token.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "none" => Some(Self::None),
+            "dns" => Some(Self::Dns),
+            "tls" => Some(Self::Tls),
+            "timeout" => Some(Self::Timeout),
+            "http_status" => Some(Self::HttpStatus),
+            "navigation" => Some(Self::Navigation),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical evidence fields, in the order written by StatusRecord::evidence_line.
+pub const STATUS_FIELDS: [&str; 5] = [
+    "site",
+    "phase",
+    "status",
+    "observed_at_utc",
+    "error_category",
+];
+
+/// Rejection reason for a live record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordError {
+    /// A token has no key=value shape.
+    MalformedToken(String),
+    /// A required field is absent.
+    MissingField(&'static str),
+    /// A field appears twice.
+    DuplicateField(String),
+    /// A field outside STATUS_FIELDS appears, for example a cookie.
+    UnknownField(String),
+    /// A value is not accepted by its field.
+    InvalidValue {
+        /// Field name.
+        field: &'static str,
+        /// Rejected value.
+        value: String,
+    },
+    /// Status and error category contradict each other.
+    Inconsistent {
+        /// Recorded status.
+        status: Availability,
+        /// Recorded error category.
+        error_category: ErrorCategory,
+    },
+}
+
+impl fmt::Display for RecordError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MalformedToken(token) => write!(formatter, "malformed token: {token}"),
+            Self::MissingField(field) => write!(formatter, "missing field: {field}"),
+            Self::DuplicateField(field) => write!(formatter, "duplicate field: {field}"),
+            Self::UnknownField(field) => {
+                write!(formatter, "field outside the evidence schema: {field}")
+            }
+            Self::InvalidValue { field, value } => {
+                write!(formatter, "invalid value for {field}: {value}")
+            }
+            Self::Inconsistent {
+                status,
+                error_category,
+            } => write!(
+                formatter,
+                "status {} cannot be combined with error category {}",
+                status.as_str(),
+                error_category.as_str()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+/// One browser observation. Holds no page content and no credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusRecord {
+    /// Target service.
+    pub site: SiteId,
+    /// A/B phase.
+    pub phase: Phase,
+    /// RFC 3339 UTC timestamp, for example 2026-11-29T10:00:00Z.
+    pub observed_at_utc: String,
+    /// Outcome.
+    pub status: Availability,
+    /// Coarse failure category.
+    pub error_category: ErrorCategory,
+}
+
+impl StatusRecord {
+    /// Builds a record after validating the timestamp and the status/error pair.
+    pub fn new(
+        site: SiteId,
+        phase: Phase,
+        observed_at_utc: &str,
+        status: Availability,
+        error_category: ErrorCategory,
+    ) -> Result<Self, RecordError> {
+        if !is_utc_timestamp(observed_at_utc) {
+            return Err(RecordError::InvalidValue {
+                field: "observed_at_utc",
+                value: observed_at_utc.to_owned(),
+            });
+        }
+        match (status, error_category) {
+            (Availability::Fail, ErrorCategory::None) => {
+                return Err(RecordError::Inconsistent {
+                    status,
+                    error_category,
+                })
+            }
+            (Availability::Pass | Availability::NotRun, category)
+                if category != ErrorCategory::None =>
+            {
+                return Err(RecordError::Inconsistent {
+                    status,
+                    error_category: category,
+                })
+            }
+            _ => {}
+        }
+        Ok(Self {
+            site,
+            phase,
+            observed_at_utc: observed_at_utc.to_owned(),
+            status,
+            error_category,
+        })
+    }
+
+    /// Serializes the record into the canonical evidence line.
+    #[must_use]
+    pub fn evidence_line(&self) -> String {
+        let site = self.site.slug();
+        let phase = self.phase.as_str();
+        let status = self.status.as_str();
+        let observed_at_utc = self.observed_at_utc.as_str();
+        let error_category = self.error_category.as_str();
+        format!(
+            "site={site} phase={phase} status={status} observed_at_utc={observed_at_utc} error_category={error_category}"
+        )
+    }
+
+    /// Parses one evidence line and rejects anything outside the schema.
+    pub fn parse_line(line: &str) -> Result<Self, RecordError> {
+        let mut site = None;
+        let mut phase = None;
+        let mut observed_at_utc = None;
+        let mut status = None;
+        let mut error_category = None;
+
+        for token in line.split_whitespace() {
+            let Some((key, value)) = token.split_once('=') else {
+                return Err(RecordError::MalformedToken(token.to_owned()));
+            };
+            if value.is_empty() {
+                return Err(RecordError::MalformedToken(token.to_owned()));
+            }
+            match key {
+                "site" => {
+                    if site.is_some() {
+                        return Err(RecordError::DuplicateField(key.to_owned()));
+                    }
+                    site = Some(SiteId::from_token(value).ok_or_else(|| {
+                        RecordError::InvalidValue {
+                            field: "site",
+                            value: value.to_owned(),
+                        }
+                    })?);
+                }
+                "phase" => {
+                    if phase.is_some() {
+                        return Err(RecordError::DuplicateField(key.to_owned()));
+                    }
+                    phase = Some(Phase::from_token(value).ok_or_else(|| {
+                        RecordError::InvalidValue {
+                            field: "phase",
+                            value: value.to_owned(),
+                        }
+                    })?);
+                }
+                "status" => {
+                    if status.is_some() {
+                        return Err(RecordError::DuplicateField(key.to_owned()));
+                    }
+                    status = Some(Availability::from_token(value).ok_or_else(|| {
+                        RecordError::InvalidValue {
+                            field: "status",
+                            value: value.to_owned(),
+                        }
+                    })?);
+                }
+                "observed_at_utc" => {
+                    if observed_at_utc.is_some() {
+                        return Err(RecordError::DuplicateField(key.to_owned()));
+                    }
+                    observed_at_utc = Some(value.to_owned());
+                }
+                "error_category" => {
+                    if error_category.is_some() {
+                        return Err(RecordError::DuplicateField(key.to_owned()));
+                    }
+                    error_category = Some(ErrorCategory::from_token(value).ok_or_else(|| {
+                        RecordError::InvalidValue {
+                            field: "error_category",
+                            value: value.to_owned(),
+                        }
+                    })?);
+                }
+                _ => return Err(RecordError::UnknownField(key.to_owned())),
+            }
+        }
+
+        let site = site.ok_or(RecordError::MissingField("site"))?;
+        let phase = phase.ok_or(RecordError::MissingField("phase"))?;
+        let observed_at_utc =
+            observed_at_utc.ok_or(RecordError::MissingField("observed_at_utc"))?;
+        let status = status.ok_or(RecordError::MissingField("status"))?;
+        let error_category = error_category.ok_or(RecordError::MissingField("error_category"))?;
+
+        Self::new(site, phase, &observed_at_utc, status, error_category)
+    }
+}
+
+/// Returns the site/phase pairs that have no record yet.
+#[must_use]
+pub fn missing_records(records: &[StatusRecord]) -> Vec<(SiteId, Phase)> {
+    let mut missing = Vec::new();
+    for site in SiteId::ALL {
+        for phase in Phase::ALL {
+            let present = records
+                .iter()
+                .any(|record| record.site == site && record.phase == phase);
+            if !present {
+                missing.push((site, phase));
+            }
+        }
+    }
+    missing
+}
+
+/// Returns the site/phase pairs recorded more than once.
+#[must_use]
+pub fn duplicate_records(records: &[StatusRecord]) -> Vec<(SiteId, Phase)> {
+    let mut duplicates = Vec::new();
+    for site in SiteId::ALL {
+        for phase in Phase::ALL {
+            let count = records
+                .iter()
+                .filter(|record| record.site == site && record.phase == phase)
+                .count();
+            if count > 1 {
+                duplicates.push((site, phase));
+            }
+        }
+    }
+    duplicates
+}
+
+/// Checks the RFC 3339 UTC shape and calendar ranges accepted by the runbook.
+///
+/// Offsets, fractional seconds, leap seconds and local time are rejected on
+/// purpose: the runbook fixes one timestamp format for every record.
+#[must_use]
+pub fn is_utc_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 20 {
+        return false;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return false;
+    }
+    let digit_groups = [(0, 4), (5, 7), (8, 10), (11, 13), (14, 16), (17, 19)];
+    if !digit_groups
+        .iter()
+        .all(|(start, end)| digits(bytes, *start, *end))
+    {
+        return false;
+    }
+
+    let year = number(&bytes[0..4]);
+    let month = number(&bytes[5..7]);
+    let day = number(&bytes[8..10]);
+    let hour = number(&bytes[11..13]);
+    let minute = number(&bytes[14..16]);
+    let second = number(&bytes[17..19]);
+
+    year >= 1900
+        && (1..=12).contains(&month)
+        && day >= 1
+        && day <= days_in_month(year, month)
+        && hour <= 23
+        && minute <= 59
+        && second <= 59
+}
+
+fn digits(bytes: &[u8], start: usize, end: usize) -> bool {
+    bytes[start..end].iter().all(u8::is_ascii_digit)
+}
+
+fn number(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0, |value, digit| value * 10 + u32::from(digit - b'0'))
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if is_leap_year(year) => 29,
+        _ => 28,
+    }
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matrix_covers_every_spec_target_once() {
+        assert_eq!(SiteId::ALL.len(), 4, "spec names exactly four services");
+        let mut slugs: Vec<&str> = SiteId::ALL.iter().map(|site| site.slug()).collect();
+        slugs.sort_unstable();
+        slugs.dedup();
+        assert_eq!(slugs.len(), 4, "site slugs must be unique");
+        for site in SiteId::ALL {
+            assert_eq!(SiteId::from_token(site.slug()), Some(site));
+            assert!(!site.display_name().is_empty());
+        }
+    }
+
+    #[test]
+    fn probe_urls_are_https_and_belong_to_the_allowlist_domain() {
+        for site in SiteId::ALL {
+            let domain = site.allowlist_domain();
+            assert!(
+                !site.probe_urls().is_empty(),
+                "{} has no probe URL",
+                site.display_name()
+            );
+            for url in site.probe_urls() {
+                let host = url
+                    .strip_prefix("https://")
+                    .unwrap_or_else(|| panic!("{url} must use https"))
+                    .split('/')
+                    .next()
+                    .unwrap_or_default();
+                assert!(
+                    host == domain || host.ends_with(&format!(".{domain}")),
+                    "{url} is outside the allowlist domain {domain}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_fields_match_the_documented_schema() {
+        assert_eq!(
+            STATUS_FIELDS,
+            [
+                "site",
+                "phase",
+                "status",
+                "observed_at_utc",
+                "error_category"
+            ]
+        );
+    }
+
+    #[test]
+    fn record_round_trips_through_the_evidence_line() {
+        let record = StatusRecord::new(
+            SiteId::GitHub,
+            Phase::Baseline,
+            "2026-11-29T10:00:00Z",
+            Availability::Pass,
+            ErrorCategory::None,
+        )
+        .expect("valid record");
+        let line = record.evidence_line();
+        assert_eq!(line.split_whitespace().count(), STATUS_FIELDS.len());
+        assert_eq!(StatusRecord::parse_line(&line), Ok(record));
+    }
+
+    #[test]
+    fn pass_and_not_run_require_no_error_while_fail_requires_a_category() {
+        let pass = StatusRecord::new(
+            SiteId::Discord,
+            Phase::Baseline,
+            "2026-11-29T10:00:00Z",
+            Availability::Pass,
+            ErrorCategory::None,
+        );
+        assert!(pass.is_ok());
+
+        let pass_with_error = StatusRecord::new(
+            SiteId::Discord,
+            Phase::Baseline,
+            "2026-11-29T10:00:00Z",
+            Availability::Pass,
+            ErrorCategory::Timeout,
+        );
+        assert!(matches!(
+            pass_with_error,
+            Err(RecordError::Inconsistent { .. })
+        ));
+
+        let fail_without_error = StatusRecord::new(
+            SiteId::Discord,
+            Phase::Baseline,
+            "2026-11-29T10:00:00Z",
+            Availability::Fail,
+            ErrorCategory::None,
+        );
+        assert!(matches!(
+            fail_without_error,
+            Err(RecordError::Inconsistent { .. })
+        ));
+
+        let deferred = StatusRecord::new(
+            SiteId::Discord,
+            Phase::Adaptive,
+            "2026-11-29T10:00:00Z",
+            Availability::NotRun,
+            ErrorCategory::None,
+        );
+        assert!(deferred.is_ok());
+    }
+
+    #[test]
+    fn timestamps_accept_utc_only_and_reject_bad_ranges() {
+        assert!(is_utc_timestamp("2026-11-29T10:30:00Z"));
+        assert!(is_utc_timestamp("2024-02-29T00:00:00Z"));
+        assert!(!is_utc_timestamp("2026-02-29T00:00:00Z"));
+        assert!(!is_utc_timestamp("2026-11-29T10:30:00+03:00"));
+        assert!(!is_utc_timestamp("2026-11-29 10:30:00Z"));
+        assert!(!is_utc_timestamp("2026-11-29T10:30:00"));
+        assert!(!is_utc_timestamp("2026-13-01T10:30:00Z"));
+        assert!(!is_utc_timestamp("2026-11-31T10:30:00Z"));
+        assert!(!is_utc_timestamp("2026-11-29T24:00:00Z"));
+        assert!(!is_utc_timestamp("2026-11-29T10:60:00Z"));
+        assert!(!is_utc_timestamp("2026-11-29T10:30:60Z"));
+    }
+
+    #[test]
+    fn parsing_rejects_fields_outside_the_schema() {
+        let line = "site=discord phase=baseline status=pass observed_at_utc=2026-11-29T10:00:00Z error_category=none";
+        assert!(StatusRecord::parse_line(line).is_ok());
+
+        let with_cookie = format!("{line} cookie=abc");
+        assert!(matches!(
+            StatusRecord::parse_line(&with_cookie),
+            Err(RecordError::UnknownField(field)) if field == "cookie"
+        ));
+
+        let duplicated = "site=discord site=github phase=baseline status=pass observed_at_utc=2026-11-29T10:00:00Z error_category=none";
+        assert!(matches!(
+            StatusRecord::parse_line(duplicated),
+            Err(RecordError::DuplicateField(_))
+        ));
+
+        let missing =
+            "site=discord phase=baseline status=pass observed_at_utc=2026-11-29T10:00:00Z";
+        assert!(matches!(
+            StatusRecord::parse_line(missing),
+            Err(RecordError::MissingField("error_category"))
+        ));
+
+        let malformed = "site=discord phase baseline";
+        assert!(matches!(
+            StatusRecord::parse_line(malformed),
+            Err(RecordError::MalformedToken(_))
+        ));
+    }
+
+    #[test]
+    fn coverage_helpers_report_missing_and_duplicate_pairs() {
+        let line = |site: SiteId, phase: Phase| {
+            StatusRecord::new(
+                site,
+                phase,
+                "2026-11-29T10:00:00Z",
+                Availability::Pass,
+                ErrorCategory::None,
+            )
+            .expect("valid record")
+        };
+
+        let records = vec![line(SiteId::Discord, Phase::Baseline)];
+        assert_eq!(
+            missing_records(&records).len(),
+            7,
+            "only one of eight pairs is present"
+        );
+        assert!(duplicate_records(&records).is_empty());
+
+        let duplicated = vec![
+            line(SiteId::Discord, Phase::Baseline),
+            line(SiteId::Discord, Phase::Baseline),
+        ];
+        assert_eq!(
+            duplicate_records(&duplicated),
+            vec![(SiteId::Discord, Phase::Baseline)]
+        );
+    }
+}

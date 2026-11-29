@@ -23,5 +23,16 @@ serde_json.workspace = true
 name = "replay"
 path = "../../tests/replay/harness.rs"
 
+# Task 14 live scaffolding stays at the repository root next to the replay
+# harness. Both targets are pure: they parse the four-site evidence matrix and
+# never open a browser, a socket or the kernel packet driver.
+[[test]]
+name = "live_site_matrix"
+path = "../../tests/live/site_matrix.rs"
+
+[[test]]
+name = "live_browser_baseline"
+path = "../../tests/live/browser_baseline.rs"
+
 [lints]
 workspace = true
