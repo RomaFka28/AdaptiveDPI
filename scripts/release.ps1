@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^\d+\.\d+\.\d+$')]
     [string]$Version,
-    [switch]$Publish
+    [switch]$Publish,
+    [switch]$CheckOnly
 )
 
 Set-StrictMode -Version Latest
@@ -37,6 +38,14 @@ function Get-WorkspaceVersion([string]$ManifestPath) {
     throw "workspace.package version not found in $ManifestPath"
 }
 
+function Get-GitValue([string[]]$Arguments, [string]$What) {
+    $value = (& git -C $root @Arguments 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Cannot read $What in $root"
+    }
+    return ($value -join '').Trim()
+}
+
 $workspaceVersion = Get-WorkspaceVersion (Join-Path $root 'Cargo.toml')
 if ($workspaceVersion -ne $Version) {
     throw "Release version $Version does not match workspace Cargo.toml version $workspaceVersion"
@@ -44,27 +53,68 @@ if ($workspaceVersion -ne $Version) {
 
 # Provenance preflight.
 #
-# A local branch name is a convenience check, not proof of remote protection:
-# anybody can create a local main. Remote protection and the actual release
-# provenance are enforced by CI building a tagged commit of the protected main
-# branch, not by this script. A detached HEAD is therefore accepted when it is
-# the exact tagged commit and the tree is clean, which is how CI checks out a
-# release.
-$branch = (& git -C $root rev-parse --abbrev-ref HEAD 2>$null)
-if ($LASTEXITCODE -ne 0) {
-    throw "Cannot read the current git branch in $root"
-}
-$branch = ($branch -join '').Trim()
-$detached = $branch -eq 'HEAD'
-if (-not $detached -and $branch -ne 'main') {
-    throw "Release assets must be built from main or from a detached CI checkout of the tagged commit; current branch: $branch"
+# The only trusted source is the protected main branch of the canonical
+# GitHub repository. This script therefore requires a configured origin that
+# points at RomaFka28/AdaptiveDPI and a fetched origin/main ref, and then either
+#   * the local main branch equal to origin/main, or
+#   * a detached HEAD whose commit is an ancestor of origin/main.
+# A missing, shallow or foreign remote fails closed. Freshness of origin/main
+# cannot be proven offline: comparing the local ref with the real remote needs
+# network access, so the caller must fetch first. A stale origin/main cannot
+# silently widen what is accepted: a detached commit must be reachable from it,
+# and a local main must equal it exactly.
+$branch = Get-GitValue @('rev-parse', '--abbrev-ref', 'HEAD') 'the current git branch'
+$headCommit = Get-GitValue @('rev-parse', 'HEAD') 'HEAD'
+$onMain = $branch -ceq 'main'
+if (-not $onMain -and $branch -cne 'HEAD') {
+    throw "Release assets must be built from main or from a detached CI checkout; current branch: $branch"
 }
 
-$headCommit = (& git -C $root rev-parse HEAD 2>$null)
+$originUrl = (& git -C $root remote get-url origin 2>$null)
 if ($LASTEXITCODE -ne 0) {
-    throw "Cannot resolve HEAD in $root"
+    throw "git origin remote is not configured in $root; release assets are prepared only from $repository"
 }
-$headCommit = ($headCommit -join '').Trim()
+$originUrl = ($originUrl -join '').Trim().TrimEnd('/')
+$trustedOrigin = $false
+foreach ($pattern in @(
+        '^https://github\.com/romafka28/adaptivedpi(\.git)?$',
+        '^git@github\.com:romafka28/adaptivedpi(\.git)?$',
+        '^ssh://git@github\.com/romafka28/adaptivedpi(\.git)?$')) {
+    if ($originUrl -imatch $pattern) {
+        $trustedOrigin = $true
+        break
+    }
+}
+if (-not $trustedOrigin) {
+    throw "origin must point at github.com/$repository; found '$originUrl'"
+}
+
+$shallow = Get-GitValue @('rev-parse', '--is-shallow-repository') 'the repository depth'
+if ($shallow -ine 'false') {
+    throw 'Repository is shallow: ancestry of origin/main cannot be proven; run git fetch --unshallow before preparing release assets'
+}
+
+$originMain = (& git -C $root rev-parse --quiet --verify 'refs/remotes/origin/main^{commit}' 2>$null)
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($originMain -join ''))) {
+    throw "origin/main is unavailable or stale: refs/remotes/origin/main is missing; run 'git fetch origin main' before preparing release assets"
+}
+$originMain = ($originMain -join '').Trim()
+
+if ($onMain) {
+    $localMain = Get-GitValue @('rev-parse', '--verify', 'refs/heads/main^{commit}') 'the local main branch'
+    if ($localMain -cne $originMain) {
+        throw "Local main $localMain does not match origin/main $originMain; push or fetch before preparing release assets"
+    }
+    if ($headCommit -cne $localMain) {
+        throw "HEAD $headCommit is not the local main tip $localMain"
+    }
+}
+else {
+    & git -C $root merge-base --is-ancestor $headCommit $originMain 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Detached HEAD $headCommit is not an ancestor of origin/main $originMain; a release must be built from a tagged commit of protected main"
+    }
+}
 
 # Resolve the expected tag ref directly instead of git describe: describe may
 # pick any of several tags on the same commit, which would hide a wrong tag.
@@ -78,33 +128,101 @@ if ($LASTEXITCODE -ne 0 -or $dirty) {
     throw 'Release tree must be clean, including untracked files'
 }
 
-if ($detached) {
-    Write-Output 'Detached HEAD accepted for CI: exact tag and clean tree verified; branch protection is a remote/CI property.'
+if ($onMain) {
+    Write-Output "Provenance verified: local main equals origin/main $originMain; tag v$Version points at HEAD."
 }
 else {
-    Write-Output 'Local main branch name verified; this does not prove remote branch protection.'
+    Write-Output "Provenance verified: detached HEAD $headCommit is tagged v$Version and is an ancestor of origin/main $originMain."
+}
+Write-Output 'Remote branch protection is still a CI/remote property; this script only proves the local checkout matches the fetched origin/main.'
+
+if ($CheckOnly) {
+    Write-Output "Preflight passed for v$Version at $headCommit (-CheckOnly: nothing was built or packaged)."
+    return
 }
 
 if (Test-Path -LiteralPath $dist) {
     throw "Dist directory already exists: $dist"
 }
 
-Push-Location $root
+# Build with machine-readable messages so packaging uses exactly the artifacts
+# this build produced (fresh or rebuilt), never a leftover executable of an
+# older source tree such as a stale adpi-service.exe.
+# Start-Process keeps cargo's stderr out of the PowerShell error stream:
+# with ErrorActionPreference = Stop a native command writing progress to stderr
+# would terminate the script before the build even finishes.
+$buildStdout = Join-Path ([System.IO.Path]::GetTempPath()) "adpi-release-build-$PID.out"
+$buildStderr = Join-Path ([System.IO.Path]::GetTempPath()) "adpi-release-build-$PID.err"
+$cargo = (Get-Command cargo -ErrorAction Stop).Source
+$cargoArguments = @(
+    'build', '--release', '--workspace', '--locked',
+    '--target', $target, '--message-format=json'
+)
 try {
-    & cargo build --release --workspace --locked --target $target
-    if ($LASTEXITCODE -ne 0) {
-        throw 'cargo build failed'
+    $build = Start-Process -FilePath $cargo -ArgumentList $cargoArguments -WorkingDirectory $root -NoNewWindow -Wait -PassThru -RedirectStandardOutput $buildStdout -RedirectStandardError $buildStderr
+    $buildExit = $build.ExitCode
+    if ($buildExit -ne 0) {
+        $tail = @(Get-Content -LiteralPath $buildStderr -Tail 40 -ErrorAction SilentlyContinue)
+        $detail = if ($tail.Count -gt 0) { ($tail -join [Environment]::NewLine) } else { 'no compiler output captured' }
+        throw ("cargo build failed (exit $buildExit)" + [Environment]::NewLine + $detail)
     }
+    $buildMessages = @(Get-Content -LiteralPath $buildStdout -ErrorAction SilentlyContinue)
 }
 finally {
-    Pop-Location
+    Remove-Item -LiteralPath $buildStdout -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $buildStderr -Force -ErrorAction SilentlyContinue
 }
 
 $releaseDir = Join-Path $root "target/$target/release"
-$cliPath = Join-Path $releaseDir 'adpi-cli.exe'
-if (-not (Test-Path -LiteralPath $cliPath -PathType Leaf)) {
-    throw "Release build did not produce $cliPath"
+$builtExecutables = New-Object 'System.Collections.Generic.List[string]'
+foreach ($line in @($buildMessages)) {
+    if ($line -isnot [string]) {
+        continue
+    }
+    $trimmed = $line.Trim()
+    if (-not $trimmed.StartsWith('{')) {
+        continue
+    }
+    try {
+        $message = $trimmed | ConvertFrom-Json
+    }
+    catch {
+        continue
+    }
+    if ($message.reason -cne 'compiler-artifact' -or $null -eq $message.executable) {
+        continue
+    }
+    $executable = [string]$message.executable
+    if ((Split-Path -Parent $executable) -cne $releaseDir) {
+        continue
+    }
+    $builtExecutables.Add((Split-Path -Leaf $executable))
 }
+
+$allowedBinaries = @('adpi-cli.exe', 'adpi-service.exe')
+$expectedBinaries = @($builtExecutables | Where-Object { $allowedBinaries -ccontains $_ } | Sort-Object -Unique)
+if (-not ($expectedBinaries -ccontains 'adpi-cli.exe')) {
+    throw 'cargo build did not report adpi-cli.exe as an artifact; refusing to package an unknown binary set'
+}
+foreach ($name in $expectedBinaries) {
+    if (-not (Test-Path -LiteralPath (Join-Path $releaseDir $name) -PathType Leaf)) {
+        throw "cargo reported $name but $(Join-Path $releaseDir $name) is missing"
+    }
+}
+
+# Cargo's own bookkeeping executables (build scripts) live in subdirectories;
+# a copy in the release root is not a release artifact.
+$onDisk = @(Get-ChildItem -LiteralPath $releaseDir -Filter '*.exe' -File | Where-Object { $_.Name -notmatch '^build' })
+$stale = @($onDisk | Where-Object { $allowedBinaries -ccontains $_.Name -and -not ($expectedBinaries -ccontains $_.Name) })
+if ($stale.Count -gt 0) {
+    throw ("Stale build output $(($stale.Name) -join ', ') exists in $releaseDir but was not produced by this build; " +
+        'remove it (cargo clean) and rebuild instead of packaging an old executable')
+}
+$unexpected = @($onDisk | Where-Object { $allowedBinaries -cnotcontains $_.Name })
+if ($unexpected.Count -gt 0) {
+    throw "Unexpected release binaries: $(($unexpected.Name) -join ', ')"
+}
+$binaries = @($expectedBinaries | ForEach-Object { Get-Item -LiteralPath (Join-Path $releaseDir $_) })
 
 $configSource = Join-Path $root 'config'
 $configNames = @('service.toml', 'domains.toml', 'strategies.toml')
@@ -115,25 +233,17 @@ foreach ($name in $configNames) {
 }
 
 # Validate the configs with the release binary before anything is packaged.
-& $cliPath config validate $configSource
+& (Join-Path $releaseDir 'adpi-cli.exe') config validate $configSource
 if ($LASTEXITCODE -ne 0) {
     throw "Configuration validation failed for $configSource"
 }
 
-$allowedBinaries = @('adpi-cli.exe', 'adpi-service.exe')
-$binaries = @(Get-ChildItem -LiteralPath $releaseDir -Filter '*.exe' -File |
-    Where-Object { $_.Name -notmatch '^build' })
-$unexpected = @($binaries | Where-Object { $allowedBinaries -notcontains $_.Name })
-if ($unexpected.Count -gt 0) {
-    throw "Unexpected release binaries: $($unexpected.Name -join ', ')"
-}
-if (-not ($binaries | Where-Object { $_.Name -eq 'adpi-cli.exe' })) {
-    throw 'Release binary set must contain adpi-cli.exe'
-}
-
+# Dist ownership: create it without -Force, so the script only ever deletes a
+# directory it created itself in this run. A directory that appears
+# concurrently makes New-Item fail and leaves the flag false.
 $distCreated = $false
 try {
-    New-Item -ItemType Directory -Force -Path $dist | Out-Null
+    New-Item -ItemType Directory -Path $dist | Out-Null
     $distCreated = $true
 
     foreach ($binary in $binaries) {
@@ -195,8 +305,9 @@ try {
 
     $blockedLines = @(
         "AdaptiveDPI $Version release candidate. Publication is disabled.",
-        'UNSIGNED: release.json carries the placeholder attestation signature; no release key exists.',
+        'UNSIGNED: release.json carries the placeholder attestation signature; no release key exists and no signature is verified anywhere.',
         'BLOCKED: installer is not implemented.',
+        'BLOCKED: adpi-service.exe is not a built target yet; this release ships adpi-cli.exe and configs only.',
         'BLOCKED: WinDivert publisher and package hash trust anchor is not pinned.',
         'BLOCKED: LGPL notice and source offer for WinDivert are not shipped.',
         'BLOCKED: HTTPS release transport and production attestation trust are FailClosedTrust stubs.',
@@ -208,15 +319,23 @@ try {
         (($blockedLines -join [Environment]::NewLine) + [Environment]::NewLine),
         [System.Text.UTF8Encoding]::new($false))
 
-    & (Join-Path $PSScriptRoot 'validate-release-manifest.ps1') `
-        -Path (Join-Path $dist 'release.json') -AssetDirectory $dist
+    $validatorPath = Join-Path $PSScriptRoot 'validate-release-manifest.ps1'
+    & $validatorPath -Path (Join-Path $dist 'release.json') -AssetDirectory $dist
 }
 catch {
+    $failure = $_
+    # Never mask the packaging error with a cleanup error, and never touch a
+    # dist directory this run did not create.
     if ($distCreated -and (Test-Path -LiteralPath $dist)) {
-        Remove-Item -LiteralPath $dist -Recurse -Force
-        Write-Output "Removed partial dist directory after failure: $dist"
+        try {
+            Remove-Item -LiteralPath $dist -Recurse -Force -ErrorAction Stop
+            Write-Output "Removed partial dist directory after failure: $dist"
+        }
+        catch {
+            Write-Warning "Could not remove partial dist directory $dist : $($_.Exception.Message)"
+        }
     }
-    throw
+    throw $failure
 }
 
 Write-Output "Prepared unsigned release assets in $dist"

@@ -2,10 +2,15 @@
 
 Дата: 2026-11-29
 Статус: **PARTIAL / BLOCKED — это не release approval**.
-Scope: Task 16 (security review, packaging, release gates) на коммите 987feba; код
-обновления Task 15 на коммите 5cc5edb (ветка Task 15, в дерево Task 16 не влит);
-скрипты scripts/release.ps1 и scripts/validate-release-manifest.ps1; документация
-installer/, docs/release-checklist.md, docs/rollback.md.
+Scope: Task 16 (security review, packaging, release gates) на базовом коммите
+ba7e57d и на fix-round коммите
+"fix(release): make manifest and rollback gates fail closed" — это HEAD ветки
+Task 16, точный SHA: git log -1 --format=%H. Диапазон ревью: ba7e57d..HEAD.
+Код обновления Task 15 на коммите 5cc5edb (ветка Task 15, в дерево Task 16
+не влит) — его схема сверена по исходникам. Проверены scripts/release.ps1,
+scripts/validate-release-manifest.ps1, scripts/rollback-restore.ps1, тесты
+scripts/tests/*.ps1, документация installer/, docs/release-checklist.md,
+docs/rollback.md.
 Не проверялись: реальный WinDivert, SCM-служба, named pipe/DACL, браузерный baseline,
 подпись релиза, HTTPS-клиент, установщик.
 
@@ -13,24 +18,29 @@ installer/, docs/release-checklist.md, docs/rollback.md.
 
 Independent audit Task 1–16, волна D, задача 16. Проверенный диапазон:
 
-- e2e9c4070c50ca0eac030dfb8755066a974af08c..987feba88ff35cab2affe52194973ed355763aca
-  (review-e2e9c40..987feba.diff).
+- e2e9c4070c50ca0eac030dfb8755066a974af08c..ba7e57d (исходный review).
+- ba7e57d..HEAD — повторный review Task 16 и fix round 2
+  (review-ba7e57d..HEAD.diff).
 - Updater Task 15: 33a81cb, 7464caf, 5cc5edb; финальный review — 5cc5edb.
 - BLOCKED: в рабочем дереве Task 16 кода updater ещё нет, поэтому его поведение
   проверялось по исходникам ветки Task 15, а не исполнением в этой ветке.
 
 Команды review:
 
-    git diff --stat e2e9c40..987feba
-    git diff e2e9c40..987feba -- scripts docs installer README.md
+    git diff --stat e2e9c40..ba7e57d
+    git diff --stat ba7e57d..HEAD
+    git diff ba7e57d..HEAD -- scripts docs installer
     git -C ..\task-15 show 5cc5edb:crates/adpi-service/src/update.rs
     git -C ..\task-15 show 5cc5edb:crates/adpi-cli/src/commands/update.rs
     git diff --check
 
-Команды проверки исправлений Task 16:
+Команды проверки исправлений Task 16 (fix round 2):
 
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate-release-manifest.ps1 -SelfTest
-    powershell -NoProfile -Command "$errors = $null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/release.ps1'), [ref]$null, [ref]$errors) | Out-Null; if ($errors) { $errors; exit 1 }"
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-provenance.test.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/rollback-restore.test.ps1
+    powershell -NoProfile -Command "$e = $null; [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/release.ps1'), [ref]$null, [ref]$e) | Out-Null; if ($e) { $e; exit 1 }"
+    (то же для validate-release-manifest.ps1, rollback-restore.ps1 и обоих тестов)
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
@@ -42,15 +52,19 @@ Independent audit Task 1–16, волна D, задача 16. Проверенн
 
 | Область | Статус | Evidence |
 |---|---|---|
-| release.json (ReleaseMetadata) | implemented, unsigned | scripts/release.ps1; схема version/channel/assets/checksums/attestation; валидатор и 12 shape-checks |
-| Плоские asset names | implemented | service.toml/domains.toml/strategies.toml кладутся в корень dist; validator запрещает пути |
+| release.json (ReleaseMetadata) | implemented, unsigned | scripts/release.ps1; схема version/channel/assets/checksums/attestation; валидатор и 22 case-sensitive shape-check |
+| Точное соответствие схеме Task 15 | implemented | case-sensitive top-level/nested keys, channel и asset names; size — строго u64 (float, строка, минус, exponent отклоняются); проверено self-test и отдельными прогонами |
+| Плоские asset names | implemented | service.toml/domains.toml/strategies.toml кладутся в корень dist; validator запрещает пути, включая обратный слэш, и требует точное имя |
 | Asset URL schema | implemented | только https://github.com/RomaFka28/AdaptiveDPI/releases/download/vX.Y.Z/<name> |
 | Проверка конфигурации перед упаковкой | implemented | adpi-cli.exe config validate config |
-| Provenance release.ps1 | implemented | Version == workspace Cargo.toml; tag == vVersion; clean tree; main или detached tagged CI checkout |
-| Очистка partial dist | implemented | catch удаляет созданный dist при любой ошибке упаковки/валидации |
+| Provenance release.ps1 | implemented, fail-closed | origin pinned на RomaFka28/AdaptiveDPI; origin/main обязателен; локальная main == origin/main либо detached HEAD — ровно тег vX.Y.Z и предок origin/main; shallow-клон и отсутствующий origin/main отклоняются; 10 temp-repo тестов |
+| Актуальность упакованных exe | implemented | набор для dist берётся из compiler-artifact сообщений cargo с --message-format=json; stale exe (например, adpi-service.exe от старой сборки) отклоняется |
+| Очистка partial dist | implemented | удаляется только каталог, созданный этим запуском (New-Item без -Force); ошибка очистки выводится warning и не маскирует исходную ошибку |
+| rollback-restore.ps1 | implemented | восстанавливает только файлы, записанные в .update-backup/<target>/; удаляет только явные -NewFiles; отсутствие файла в backup никогда не означает удаление; 9 fake-root тестов |
+| -RequireSigned | fail-closed, BLOCKED | всегда отклоняет: криптографическая проверка подписи не реализована, placeholder и произвольный текст не считаются подписью |
 | Обновление (Task 15) | implemented в ветке Task 15, не в дереве Task 16 | update.rs: manifest, checksums, attestation, staging, install root, lock, rollback, config schema |
 | Rollback-документ | updated | docs/rollback.md использует реальные .update-backup/<version>/... и install.json |
-| Публикация | disabled | release.ps1 -Publish всегда бросает; манифест содержит placeholder подписи |
+| Публикация | disabled | release.ps1 -Publish всегда бросает; манифест содержит placeholder подписи; -RequireSigned не может быть пройден |
 
 ## Текущая поверхность атаки обновления
 
@@ -70,9 +84,11 @@ Independent audit Task 1–16, волна D, задача 16. Проверенн
   create-new lock-файлом .update.lock.
 - Конфигурация из релиза проверяется по активной схеме до установки; несовпадение
   SCHEMA_VERSION отклоняет релиз.
-- Остаточный риск: подпись не проверяется по-настоящему, HTTPS-клиента в бинарнике
-  нет, ACL/владелец install root не проверяются, backup можно подменить локально,
-  установщик и service SCM отсутствуют.
+- Остаточный риск: подпись не проверяется по-настоящему (валидатор проверяет
+  только форму и -RequireSigned всегда отклоняет), HTTPS-клиента в бинарнике нет,
+  ACL/владелец install root не проверяются, backup можно подменить локально,
+  offline rollback не знает, какие файлы установка создала заново, поэтому удаляет
+  только явно перечисленные, установщик и service SCM отсутствуют.
 
 ## Independent audit: findings I1–I4
 
@@ -91,17 +107,78 @@ Independent audit Task 1–16, волна D, задача 16. Проверенн
   checkout для CI, явное указание, что локальное имя ветки не доказывает защиту
   remote; конфиги валидируются до упаковки, partial dist удаляется при сбое.
 
-Дополнительно в этом fix round: rollback/checklist привязаны к реальным путям
-.update-backup/install.json; удалено несуществующее состояние GitHub withdrawn;
-добавлены blocked gates для WinDivert publisher/hash trust anchor и LGPL
+Дополнительно в предыдущем fix round (ba7e57d): rollback/checklist привязаны к
+реальным путям .update-backup/install.json; удалено несуществующее состояние GitHub
+withdrawn; добавлены blocked gates для WinDivert publisher/hash trust anchor и LGPL
 notice/source offer; исправлена формулировка WinDivert-политики в README.
+
+## Fix round 2: findings R1–R6
+
+Повторный review нашёл шесть Important-проблем; все исправлены в этом коммите.
+
+- R1 (ложное «подписано»): -RequireSigned пропускал любой текст, кроме
+  placeholder. Теперь переключатель fail-closed: он отклоняет любой манифест с
+  сообщением "cryptographic signature verification is not implemented" и никогда
+  не трактует attestation.signature как доказательство. В обычном режиме
+  произвольный текст даёт warning «unverified text». Self-test проверяет оба
+  случая. Checklist больше не обещает проверенную подпись.
+- R2 (расхождение со схемой Task 15): сравнения были регистронезависимыми
+  (-ne/-notcontains), size приводился через [long] и принимал строки/float, а
+  проверка обратного слэша искала два символа. Теперь точные -ceq/-cne,
+  -cnotcontains, ordinal-сортировка ключей, строгий u64-тип (Int32/Int64/UInt*,
+  без Decimal/Double/string/bool), исправлен Contains('\'). Актуально: Task 15
+  serde использует deny_unknown_fields, ReleaseChannel::parse сравнивает строку
+  побайтно, classify_asset — точное имя, size: u64.
+- R3 (rollback удалял лишнее): прежний скрипт удалял любой собственный файл,
+  отсутствующий в backup, хотя backup содержит только файлы, существовавшие до
+  обновления. Новый scripts/rollback-restore.ps1 требует явный -BackupVersion,
+  восстанавливает ровно записанные файлы, удаляет только явные -NewFiles (и
+  отвергает пути, чужие имена и имена из backup), не угадывает previous version.
+  Fake-root тест проверяет, что неотмеченный файл и windivert.dll остаются.
+- R4 (provenance): принималась любая локальная main и любой detached тег.
+  Теперь origin обязан указывать на RomaFka28/AdaptiveDPI, origin/main обязан
+  существовать, shallow-клон отклоняется, локальная main должна совпадать с
+  origin/main, а detached HEAD — быть предком origin/main. Свежесть origin/main
+  офлайн недоказуема: скрипт требует fetch и не притворяется, что проверил remote.
+  Temp-repo тест покрывает pass/fail-ветки, включая future side-commit.
+- R5 (stale exe): dist собирался из всех *.exe в target/release, поэтому старый
+  adpi-service.exe мог попасть в релиз, хотя сервисный bin не собирается. Теперь
+  набор артефактов берётся из cargo --message-format=json compiler-artifact;
+  stale-файл с разрешённым именем — ошибка, а не молчаливая упаковка. В
+  release-blocked.txt добавлено, что сервисный exe пока не поставляется.
+- R6 (dist cleanup): catch удалял dist с -Force и мог подменить исходную ошибку
+  своей, а New-Item -Force позволял «усыновить» чужой каталог. Теперь каталог
+  создаётся без -Force, удаляется только при $distCreated, ошибка очистки
+  выводится как warning, исходное исключение перебрасывается сохранённым.
+
+Проверки fix round 2: валидатор self-test — 22 shape-check; provenance temp-repo —
+10/10; rollback fake-root — 9/9; синтаксис всех пяти скриптов через
+Parser::ParseFile; cargo fmt/clippy/test/build/metadata и git diff --check — зелёные.
+
+Дополнительно выполнен ручной end-to-end прогон release.ps1 в одноразовом
+репозитории (копия дерева, origin/main = HEAD, тег v0.1.0):
+
+- успешный прогон: provenance verified, собран GNU release, dist содержит
+  adpi-cli.exe, три конфига, release.json, checksums.txt, release-blocked.txt;
+  adpi-service.exe не упакован; манифест прошёл валидатор (unsigned placeholder);
+- подложенный stale adpi-service.exe: прогон падает с "Stale build output", dist
+  не создаётся;
+- заранее существующий dist чужого происхождения: прогон падает с "Dist directory
+  already exists", файлы в нём не тронуты;
+- подменённый валидатор (сбой после создания dist): partial dist удалён, наружу
+  вышла исходная ошибка валидатора, а не ошибка очистки.
+
+Этот прогон нашёл и закрыл ещё один дефект: при $ErrorActionPreference = 'Stop'
+прогресс cargo в stderr превращался в NativeCommandError и валил release.ps1 до
+конца сборки. Теперь cargo запускается через Start-Process с раздельными
+redirect-файлами, поэтому stderr больше не попадает в error stream PowerShell.
 
 ## Границы и blockers
 
 | Gate | Статус | Что отсутствует |
 |---|---|---|
 | Installer | BLOCKED | реализация отсутствует; installer/README.md — только политика |
-| Manifest signing | BLOCKED | только placeholder UNSIGNED-DO-NOT-PUBLISH; ключа и verifier нет |
+| Manifest signing | BLOCKED | только placeholder UNSIGNED-DO-NOT-PUBLISH; ключа и verifier нет; валидатор не проверяет подписи, -RequireSigned всегда отклоняет |
 | HTTPS transport | BLOCKED | ReleaseTransport инъецируется; CLI не содержит HTTPS-клиента |
 | Production trust | BLOCKED | AttestationTrust = FailClosedTrust, отклоняет любой релиз |
 | WinDivert publisher/hash trust anchor | BLOCKED | нет pinned publisher thumbprint и SHA-256 официального пакета |
@@ -122,6 +199,7 @@ notice/source offer; исправлена формулировка WinDivert-п�
 1. Реальный WinDivert runtime/GNU link и согласованное окно.
 2. Browser A/B baseline.
 3. Named pipe DACL и impersonation на реальном Windows.
-4. Подпись релиза, pinned release key и attestation verifier.
+4. Подпись релиза, pinned release key и attestation verifier; до этого
+   -RequireSigned остаётся fail-closed и публикация запрещена.
 5. Installer с проверкой publisher/hash и LGPL notice/source offer.
 6. Update/rollback на реальной установке.

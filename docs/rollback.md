@@ -11,6 +11,7 @@ PowerShell от администратора на машине с установ
   "channel": "stable" }.
 - UPDATE_BACKUP_DIR: <install root>/.update-backup/<target-version>/. Там лежат
   копии только тех собственных файлов, которые существовали до замены.
+  Обратного списка «что установка создала заново» на диске нет.
 - Staging: <install root>/.update-staging/ (или ADPI_STAGING_DIR внутри root),
   содержит staged.json — недоверенные resume-метаданные.
 - Lock: <install root>/.update.lock — один updater на install root.
@@ -36,54 +37,49 @@ service.toml, domains.toml, strategies.toml (плоско, без config/).
    проверить pid внутри и не удалять lock, пока процесс жив.
 2. Остановить службу AdaptiveDPI штатной командой. Не трогать WinDivert, zapret,
    маршруты и DNS.
-3. Восстановить файлы и install.json скриптом ниже. Previous version взять из
-   update report (previous_version) или из записи, сделанной до обновления.
+3. Восстановить файлы и install.json скриптом scripts/rollback-restore.ps1.
+   Backup version — это версия неудавшегося обновления (имя каталога в
+   .update-backup). Previous version взять из update report (previous_version)
+   или из записи, сделанной до обновления.
 4. Запустить службу, выполнить status/doctor.
 5. Проверить четыре целевых сайта и отсутствие UDP-мутаций. При любой потере
    связи остановиться и восстановить резервную копию.
 
-    $ErrorActionPreference = 'Stop'
-    $InstallRoot = $env:ADPI_INSTALL_ROOT
-    if (-not $InstallRoot) { throw 'ADPI_INSTALL_ROOT is not set' }
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/rollback-restore.ps1 `
+        -InstallRoot $env:ADPI_INSTALL_ROOT `
+        -BackupVersion 0.2.0 `
+        -PreviousVersion 0.1.0 `
+        -NewFiles strategies.toml
 
-    $statePath = Join-Path $InstallRoot 'install.json'
-    if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) {
-        throw "install.json not found: $statePath"
-    }
-    $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
-    $target = $state.version
-    $backup = Join-Path (Join-Path $InstallRoot '.update-backup') $target
-    if (-not (Test-Path -LiteralPath $backup -PathType Container)) {
-        throw "No rollback backup for $target at $backup"
-    }
-    if (Test-Path -LiteralPath (Join-Path $InstallRoot '.update.lock')) {
-        throw 'Update lock present: confirm no updater is running before rollback'
-    }
+Сначала полезно посмотреть план без изменений: добавить `-DryRun`.
 
-    $ownNames = @('adpi-cli.exe', 'adpi-service.exe', 'service.toml', 'domains.toml', 'strategies.toml')
-    foreach ($name in $ownNames) {
-        $saved = Join-Path $backup $name
-        $live = Join-Path $InstallRoot $name
-        if (Test-Path -LiteralPath $saved -PathType Leaf) {
-            Copy-Item -LiteralPath $saved -Destination $live -Force
-        }
-        elseif (Test-Path -LiteralPath $live -PathType Leaf) {
-            Remove-Item -LiteralPath $live -Force
-        }
-    }
+### Что скрипт делает и чего не делает
 
-    $previous = Read-Host 'Previous version from the update report (X.Y.Z)'
-    if ($previous -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $previous" }
-    $json = [ordered]@{ version = $previous; channel = 'stable' } | ConvertTo-Json
-    [System.IO.File]::WriteAllText(
-        $statePath,
-        $json,
-        [System.Text.UTF8Encoding]::new($false))
+- Версия backup выбирается явно: `-BackupVersion` — каталог
+  `.update-backup/<version>`, который относится к неудавшемуся обновлению.
+  install.json для этого не используется: после успешного обновления он содержит
+  новую версию, а после автоматического отката — уже старую, поэтому угадывать по
+  нему нельзя. Если каталогов несколько, выбор всегда ручной.
+- Восстанавливаются только файлы, реально записанные в backup-каталог. Это
+  единственная запись о том, что было до обновления.
+- Файл не удаляется только потому, что он отсутствует в backup. Отсутствие в backup
+  означает и «файл не входил в релиз», и «файл чужой», поэтому такой файл
+  остаётся на месте и выводится в отчёте (`Left in place`).
+- Удаляются только имена, перечисленные в `-NewFiles` (их берут из update report
+  или из заметки оператора). Имена проверяются: только плоские имена из списка
+  собственных файлов; пути, `..`, чужие имена и DLL/SYS отклоняются. Если имя
+  есть в backup, оно восстанавливается, а не удаляется.
+- Previous version не угадывается: нужен `-PreviousVersion`, либо install.json
+  уже должен содержать версию, отличную от backup version. Иначе скрипт
+  останавливается, не тронув файлы.
+- Скрипт не запускается при наличии .update.lock и не трогает ничего вне
+  перечисленных собственных файлов: ни WinDivert, ни чужие службы, ни маршруты,
+  ни DNS.
 
-    Write-Output "Restored own files from $backup and set install.json to $previous"
+Скрипт проверен fake-root тестом (временный install root, без реальной
+установки):
 
-Удаляются только перечисленные собственные файлы. Чужие DLL/SYS, службы, WinDivert
-и настройки сети не затрагиваются.
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/rollback-restore.test.ps1
 
 ## Откат GitHub Release
 

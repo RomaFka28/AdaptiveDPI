@@ -6,15 +6,15 @@ the updater (ReleaseMetadata with deny_unknown_fields).
 
 .DESCRIPTION
 The updater in crates/adpi-service/src/update.rs deserializes exactly these
-top-level fields: version, channel, assets, checksums, attestation.
-Every asset name must be a flat AdaptiveDPI artifact name, every asset URL must
-point at the pinned GitHub release download path of this repository, every
-digest must be lowercase SHA-256, and the attestation must cover exactly the
-same assets with the same digests.
+top-level fields: version, channel, assets, checksums, attestation. Field names,
+channel, asset names and digests are matched case-sensitively, exactly as serde
+does; asset size must be a JSON unsigned integer.
 
-Publication stays disabled: a manifest that still carries the unsigned
-placeholder signature passes the shape check with a warning, and fails when
--RequireSigned is set. No signature is produced by this script.
+Publication stays disabled. This script performs no cryptography: it can prove
+that a manifest has the right shape, never that it was signed. A manifest that
+still carries the unsigned placeholder passes the shape check with a warning,
+and -RequireSigned fails closed for every manifest until a pinned release key
+and a real verifier exist.
 
 .PARAMETER Path
 Path to release.json.
@@ -24,7 +24,9 @@ Optional directory with the packaged assets. When set, file presence, size and
 SHA-256 are verified in addition to the manifest shape.
 
 .PARAMETER RequireSigned
-Reject the unsigned placeholder signature. Release publication must use this.
+Release-gate wording only: cryptographic signature verification is not
+implemented, so this switch rejects every manifest, placeholder or not. It
+exists so the checklist cannot silently claim a signed release.
 
 .PARAMETER SelfTest
 Runs the built-in schema-shape test: builds a valid sample manifest and checks
@@ -34,8 +36,7 @@ that each documented violation is rejected. No release file is needed.
 powershell -NoProfile -File scripts/validate-release-manifest.ps1 -SelfTest
 
 .EXAMPLE
-powershell -NoProfile -File scripts/validate-release-manifest.ps1 `
-    -Path dist/1.2.3/release.json -AssetDirectory dist/1.2.3
+powershell -NoProfile -File scripts/validate-release-manifest.ps1 -Path dist/1.2.3/release.json -AssetDirectory dist/1.2.3
 #>
 [CmdletBinding(DefaultParameterSetName = 'Path')]
 param(
@@ -86,11 +87,25 @@ function Get-Keys($Object) {
     return @($Object.PSObject.Properties | ForEach-Object { $_.Name })
 }
 
+function Sort-Ordinal($Values) {
+    $list = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($value in @($Values)) {
+        $list.Add([string]$value)
+    }
+    $list.Sort([System.StringComparer]::Ordinal)
+    return $list
+}
+
 function Assert-ExactKeys($Object, [string[]]$Expected, [string]$Context) {
-    $actual = @(Get-Keys $Object | Sort-Object)
-    $wanted = @($Expected | Sort-Object)
-    if (($actual -join ',') -ne ($wanted -join ',')) {
-        Fail "$Context must have exactly the fields [$($wanted -join ', ')]; found [$($actual -join ', ')]"
+    $actual = @(Get-Keys $Object)
+    foreach ($name in $Expected) {
+        $hits = @($actual | Where-Object { $_ -ceq $name })
+        if ($hits.Count -ne 1) {
+            Fail "$Context must have exactly the case-sensitive field '$name'; found [$($actual -join ', ')]"
+        }
+    }
+    if ($actual.Count -ne $Expected.Count) {
+        Fail "$Context must have exactly the fields [$($Expected -join ', ')]; found [$($actual -join ', ')]"
     }
 }
 
@@ -113,19 +128,24 @@ function Assert-Array($Value, [string]$Context) {
     }
 }
 
+# serde deserializes ReleaseAsset.size as u64: only a JSON integer literal is
+# accepted. A quoted number, a fraction, an exponent, a boolean or a negative
+# value is rejected by the updater, so the validator must reject it too.
 function Get-ByteSize($Value, [string]$Context) {
-    if ($null -eq $Value -or $Value -is [string] -or $Value -is [bool]) {
-        Fail "$Context must be a non-negative integer"
+    if ($null -eq $Value -or $Value -is [bool] -or $Value -is [string]) {
+        Fail "$Context must be an unsigned JSON integer"
     }
-    try {
-        $size = [long]$Value
-    } catch {
-        Fail "$Context must be a non-negative integer"
+    $integerTypes = @(
+        [int], [long], [uint16], [uint32], [uint64], [int16], [byte], [sbyte]
+    )
+    $type = $Value.GetType()
+    if (-not ($integerTypes -ccontains $type)) {
+        Fail "$Context must be an unsigned JSON integer, found $($type.Name)"
     }
-    if ($size -lt 0) {
-        Fail "$Context must be a non-negative integer"
+    if ([decimal]$Value -lt 0) {
+        Fail "$Context must be an unsigned JSON integer, found $Value"
     }
-    return $size
+    return [uint64]$Value
 }
 
 function Assert-ReleaseManifest($Manifest, [string]$Directory, [bool]$SignedOnly) {
@@ -134,10 +154,11 @@ function Assert-ReleaseManifest($Manifest, [string]$Directory, [bool]$SignedOnly
 
     $version = $Manifest.version
     if (-not ($version -is [string]) -or $version -notmatch '^\d+\.\d+\.\d+$') {
-        Fail "version must be major.minor.patch, found '$version'"
+        Fail "version must be a major.minor.patch string, found '$version'"
     }
-    if ($Manifest.channel -ne $StableChannel) {
-        Fail "channel must be '$StableChannel'"
+    Assert-String 'channel' $Manifest.channel
+    if ($Manifest.channel -cne $StableChannel) {
+        Fail "channel must be exactly '$StableChannel' (case-sensitive)"
     }
 
     Assert-Array $Manifest.assets 'assets'
@@ -158,11 +179,11 @@ function Assert-ReleaseManifest($Manifest, [string]$Directory, [bool]$SignedOnly
         Assert-String 'asset.name' $asset.name
         Assert-String 'asset.url' $asset.url
         $name = $asset.name
-        if ($name.Contains('/') -or $name.Contains('\\') -or $name -eq '.' -or $name -eq '..') {
+        if ($name.Contains('/') -or $name.Contains('\') -or $name -ceq '.' -or $name -ceq '..') {
             Fail "asset name '$name' must be flat (no path components)"
         }
-        if ($AllowedAssetNames -notcontains $name) {
-            Fail "asset name '$name' is not an installable AdaptiveDPI artifact"
+        if ($AllowedAssetNames -cnotcontains $name) {
+            Fail "asset name '$name' is not an installable AdaptiveDPI artifact (names are case-sensitive)"
         }
         if ($assetNames.Contains($name)) {
             Fail "asset '$name' is listed twice"
@@ -170,33 +191,38 @@ function Assert-ReleaseManifest($Manifest, [string]$Directory, [bool]$SignedOnly
         $assetNames.Add($name)
         $declaredSizes[$name] = Get-ByteSize $asset.size "asset '$name' size"
         $expectedUrl = "$ReleaseDownloadBase/v$version/$name"
-        if ($asset.url -ne $expectedUrl) {
+        if ($asset.url -cne $expectedUrl) {
             Fail "asset '$name' url must be '$expectedUrl', found '$($asset.url)'"
         }
     }
-    $assetNames.Sort()
+    [void](Sort-Ordinal $assetNames)
 
-    $checksumNames = @(Get-Keys $Manifest.checksums | Sort-Object)
-    if (($checksumNames -join ',') -ne ($assetNames -join ',')) {
+    $checksumNames = Sort-Ordinal @(Get-Keys $Manifest.checksums)
+    if (($checksumNames -join ',') -cne ($assetNames -join ',')) {
         Fail "checksums must cover exactly the assets [$($assetNames -join ', ')]; found [$($checksumNames -join ', ')]"
     }
     foreach ($name in $assetNames) {
         $digest = $Manifest.checksums.$name
-        if (-not ($digest -is [string]) -or $digest -notmatch '^[0-9a-f]{64}$') {
+        if (-not ($digest -is [string]) -or $digest -cnotmatch '^[0-9a-f]{64}$') {
             Fail "checksum of '$name' must be a lowercase 64-character SHA-256 digest"
         }
     }
 
     Assert-String 'attestation.predicate_type' $Manifest.attestation.predicate_type
-    if ($Manifest.attestation.predicate_type -ne $AttestationType) {
+    if ($Manifest.attestation.predicate_type -cne $AttestationType) {
         Fail "attestation.predicate_type must be '$AttestationType'"
     }
     Assert-String 'attestation.signature' $Manifest.attestation.signature
-    if ($Manifest.attestation.signature -eq $UnsignedSignature) {
-        if ($SignedOnly) {
-            Fail 'release is unsigned: the attestation signature is still the placeholder; publication is blocked'
-        }
+    if ($SignedOnly) {
+        Fail ('cryptographic signature verification is not implemented: no attestation signature, ' +
+            'placeholder or otherwise, can be accepted by this script; publication stays blocked')
+    }
+    if ($Manifest.attestation.signature -ceq $UnsignedSignature) {
         Write-Warning 'release.json is unsigned (placeholder signature); publication must stay disabled.'
+    }
+    else {
+        Write-Warning ('attestation.signature is unverified text: this script does not verify signatures, ' +
+            'so it is not evidence of a signed release; publication must stay disabled.')
     }
 
     $subjectNames = New-Object 'System.Collections.Generic.List[string]'
@@ -206,8 +232,8 @@ function Assert-ReleaseManifest($Manifest, [string]$Directory, [bool]$SignedOnly
         Assert-String 'attestation.subject.name' $subject.name
         Assert-String 'attestation.subject.sha256' $subject.sha256
         $name = $subject.name
-        if ($AllowedAssetNames -notcontains $name) {
-            Fail "attestation subject '$name' is not an installable AdaptiveDPI artifact"
+        if ($AllowedAssetNames -cnotcontains $name) {
+            Fail "attestation subject '$name' is not an installable AdaptiveDPI artifact (names are case-sensitive)"
         }
         if ($subjectNames.Contains($name)) {
             Fail "attestation lists '$name' twice"
@@ -217,12 +243,12 @@ function Assert-ReleaseManifest($Manifest, [string]$Directory, [bool]$SignedOnly
         if ($null -eq $expected) {
             Fail "attestation covers unknown asset '$name'"
         }
-        if ($subject.sha256 -ne $expected) {
+        if ($subject.sha256 -cne $expected) {
             Fail "attestation digest of '$name' does not match the release checksum"
         }
     }
-    $subjectNames.Sort()
-    if (($subjectNames -join ',') -ne ($assetNames -join ',')) {
+    [void](Sort-Ordinal $subjectNames)
+    if (($subjectNames -join ',') -cne ($assetNames -join ',')) {
         Fail "attestation must cover exactly the assets [$($assetNames -join ', ')]; found [$($subjectNames -join ', ')]"
     }
 
@@ -237,7 +263,7 @@ function Assert-ReleaseManifest($Manifest, [string]$Directory, [bool]$SignedOnly
                 Fail "packaged asset '$name' has size $length, manifest declares $($declaredSizes[$name])"
             }
             $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -ne $Manifest.checksums.$name) {
+            if ($hash -cne $Manifest.checksums.$name) {
                 Fail "packaged asset '$name' has SHA-256 $hash, manifest declares $($Manifest.checksums.$name)"
             }
         }
@@ -262,7 +288,7 @@ function Read-Manifest([string]$ManifestPath) {
 }
 
 function New-SampleManifest {
-    $version = '1.2.3'
+    $sampleVersion = '1.2.3'
     $names = @('adpi-cli.exe', 'domains.toml', 'service.toml', 'strategies.toml')
     $checksums = [ordered]@{}
     $assets = @()
@@ -273,14 +299,14 @@ function New-SampleManifest {
         $checksums[$name] = $digest
         $assets += [ordered]@{
             name = $name
-            url = "$ReleaseDownloadBase/v$version/$name"
+            url = "$ReleaseDownloadBase/v$sampleVersion/$name"
             size = 1024
         }
         $subjects += [ordered]@{ name = $name; sha256 = $digest }
         $index++
     }
     return [ordered]@{
-        version = $version
+        version = $sampleVersion
         channel = $StableChannel
         assets = @($assets)
         checksums = $checksums
@@ -296,9 +322,19 @@ function Copy-Parsed($Manifest) {
     return ((ConvertTo-Json -InputObject $Manifest -Depth 8) | ConvertFrom-Json)
 }
 
+function Test-Rejected($Manifest, [bool]$Signed) {
+    try {
+        Assert-ReleaseManifest $Manifest $null $Signed | Out-Null
+        return $false
+    } catch {
+        return $true
+    }
+}
+
 function Invoke-SelfTest {
-    $valid = Copy-Parsed (New-SampleManifest)
-    Assert-ReleaseManifest $valid $null $false | Out-Null
+    $WarningPreference = 'SilentlyContinue'
+
+    Assert-ReleaseManifest (Copy-Parsed (New-SampleManifest)) $null $false | Out-Null
 
     $rejected = @(
         @{
@@ -306,8 +342,42 @@ function Invoke-SelfTest {
             Mutate = { param($m) $m | Add-Member -NotePropertyName signature -NotePropertyValue 'duplicate' }
         },
         @{
+            Name = 'top-level field with wrong case'
+            Mutate = {
+                param($m)
+                # A PSCustomObject cannot hold 'Version' next to 'version', so
+                # rename the key in the JSON text and re-parse it.
+                $json = (ConvertTo-Json -InputObject $m -Depth 8) -creplace '"version":', '"Version":'
+                return ($json | ConvertFrom-Json)
+            }
+        },
+        @{
+            Name = 'channel with wrong case'
+            Mutate = { param($m) $m.channel = 'Stable' }
+        },
+        @{
             Name = 'config path in asset name'
             Mutate = { param($m) $m.assets[0].name = 'config/service.toml' }
+        },
+        @{
+            Name = 'asset name with a backslash'
+            Mutate = { param($m) $m.assets[0].name = 'config\service.toml' }
+        },
+        @{
+            Name = 'asset name with wrong case'
+            Mutate = { param($m) $m.assets[0].name = 'ADPI-CLI.EXE' }
+        },
+        @{
+            Name = 'fractional asset size'
+            Mutate = { param($m) $m.assets[0].size = 1024.5 }
+        },
+        @{
+            Name = 'quoted asset size'
+            Mutate = { param($m) $m.assets[0].size = '1024' }
+        },
+        @{
+            Name = 'negative asset size'
+            Mutate = { param($m) $m.assets[0].size = -1 }
         },
         @{
             Name = 'asset url on another repository'
@@ -320,6 +390,14 @@ function Invoke-SelfTest {
         @{
             Name = 'uppercase checksum'
             Mutate = { param($m) $m.checksums.'adpi-cli.exe' = ('A' * 64) }
+        },
+        @{
+            Name = 'checksum key with wrong case'
+            Mutate = {
+                param($m)
+                $json = (ConvertTo-Json -InputObject $m -Depth 8) -creplace '"adpi-cli.exe":', '"ADPI-CLI.EXE":'
+                return ($json | ConvertFrom-Json)
+            }
         },
         @{
             Name = 'missing attestation subject'
@@ -340,34 +418,39 @@ function Invoke-SelfTest {
         @{
             Name = 'empty signature'
             Mutate = { param($m) $m.attestation.signature = '' }
+        },
+        @{
+            Name = 'predicate type on another host'
+            Mutate = { param($m) $m.attestation.predicate_type = 'https://github.com/other/repo/release-attestation/v1' }
         }
     )
 
     foreach ($case in $rejected) {
         $candidate = Copy-Parsed (New-SampleManifest)
-        & $case.Mutate $candidate
-        $failed = $false
-        try {
-            Assert-ReleaseManifest $candidate $null $false | Out-Null
-        } catch {
-            $failed = $true
+        $replacement = & $case.Mutate $candidate
+        if ($null -ne $replacement) {
+            $candidate = $replacement
         }
-        if (-not $failed) {
+        if (-not (Test-Rejected $candidate $false)) {
             throw "self-test case '$($case.Name)' was accepted but must be rejected"
         }
     }
 
-    $signedOnlyFailed = $false
-    try {
-        Assert-ReleaseManifest (Copy-Parsed (New-SampleManifest)) $null $true | Out-Null
-    } catch {
-        $signedOnlyFailed = $true
-    }
-    if (-not $signedOnlyFailed) {
+    # -RequireSigned is a fail-closed gate, not a signature check: neither the
+    # placeholder nor arbitrary text may be treated as a signed release.
+    if (-not (Test-Rejected (Copy-Parsed (New-SampleManifest)) $true)) {
         throw 'self-test case ''-RequireSigned rejects the placeholder'' was accepted but must be rejected'
     }
+    $arbitrary = Copy-Parsed (New-SampleManifest)
+    $arbitrary.attestation.signature = 'deadbeef-not-a-real-signature'
+    if (-not (Test-Rejected $arbitrary $true)) {
+        throw 'self-test case ''-RequireSigned rejects arbitrary signature text'' was accepted but must be rejected'
+    }
+    if (Test-Rejected (Copy-Parsed $arbitrary) $false) {
+        throw 'self-test case ''unsigned shape check accepts arbitrary text with a warning'' was rejected'
+    }
 
-    Write-Output "release manifest self-test passed ($($rejected.Count + 2) shape checks)"
+    Write-Output "release manifest self-test passed ($($rejected.Count + 3) shape checks)"
 }
 
 if ($PSCmdlet.ParameterSetName -eq 'SelfTest') {
@@ -378,6 +461,4 @@ if ($PSCmdlet.ParameterSetName -eq 'SelfTest') {
 $manifest = Read-Manifest $Path
 $names = Assert-ReleaseManifest $manifest $AssetDirectory $RequireSigned.IsPresent
 Write-Output "release manifest is valid: version $($manifest.version), assets $($names -join ', ')"
-if ($RequireSigned.IsPresent) {
-    Write-Output 'Signed manifest accepted; publication still requires the remaining release gates.'
-}
+Write-Output 'Shape validation only: no signature was verified and publication remains disabled.'

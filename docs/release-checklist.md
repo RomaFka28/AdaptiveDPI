@@ -14,6 +14,8 @@ WinDivert trust anchor, LGPL-поставка и реальные runtime gates 
 
 - [ ] Все Phase 0–3 задач merged через PR.
 - [ ] fmt, clippy -D warnings, test и GNU build зелёные.
+- [ ] PowerShell-скрипты проверены: self-test валидатора, temp-repo тест
+      provenance и fake-root тест rollback.
 - [ ] Нет неизвестных Critical/Important findings.
 - [ ] README и CLI help соответствуют реализации.
 
@@ -22,6 +24,9 @@ WinDivert trust anchor, LGPL-поставка и реальные runtime gates 
     cargo test --workspace
     cargo build --release --workspace --locked --target x86_64-pc-windows-gnu
     cargo metadata --offline --format-version 1 > $null
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate-release-manifest.ps1 -SelfTest
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-provenance.test.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/rollback-restore.test.ps1
 
 ## Live / driver
 
@@ -36,20 +41,33 @@ WinDivert trust anchor, LGPL-поставка и реальные runtime gates 
 ## Packaging / manifest
 
 - [ ] Версия в Cargo.toml совпадает с тегом vX.Y.Z и release.ps1.
-- [ ] HEAD — чистый коммит protected main или detached CI checkout этого тега.
+- [ ] Provenance: origin = github.com/RomaFka28/AdaptiveDPI, origin/main получен
+      fetch, и либо локальная main совпадает с origin/main, либо HEAD detached
+      ровно на теге vX.Y.Z и его коммит — предок origin/main. Отсутствующий
+      origin/main и shallow-клон отклоняются; сеть скрипт не проверяет, поэтому
+      перед запуском обязателен git fetch.
+- [ ] Дерево чистое, включая untracked files; тег ровно vX.Y.Z на HEAD.
 - [ ] Конфигурация провалидирована до упаковки.
+- [ ] Пакуются только артефакты текущего cargo build. Stale exe, включая
+      adpi-service.exe от старой сборки, отклоняется, а не упаковывается.
+      adpi-service.exe пока не является bin-целью: релиз содержит adpi-cli.exe и
+      конфиги.
 - [ ] release.json собран и проверен валидатором.
-- [ ] Partial dist не остался после сбоя.
+- [ ] Partial dist не остался после сбоя: удаляется только каталог, созданный
+      этим запуском, а ошибка очистки не подменяет исходную ошибку упаковки.
 
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -CheckOnly
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate-release-manifest.ps1 -Path dist/X.Y.Z/release.json -AssetDirectory dist/X.Y.Z
 
-Локальное имя ветки main не доказывает remote protection: provenance даёт CI на
-protected main по тегу. release.ps1 принимает также detached HEAD, если это ровно
-тег vX.Y.Z и дерево чистое.
+Локальное имя ветки main не доказывает remote protection. Скрипт проверяет, что
+локальный checkout совпадает с полученным origin/main (или что detached-коммит
+является его предком), но сама защита ветки остаётся свойством remote/CI.
 
 - [ ] release.json подписан и проходит проверку с -RequireSigned.
-      BLOCKED: сигнатура — placeholder UNSIGNED-DO-NOT-PUBLISH, ключа нет.
+      BLOCKED: криптографическая проверка подписи не реализована. -RequireSigned
+      fail-closed отклоняет любой манифест, включая placeholder; произвольный
+      текст в attestation.signature не считается подписью. Ключа и verifier нет.
 
 ## Installer / licence / supply chain
 
