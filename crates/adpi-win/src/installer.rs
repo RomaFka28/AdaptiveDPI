@@ -1,0 +1,758 @@
+//! Installer orchestration behind a narrow host port.
+//!
+//! The module owns ordering and rollback: elevation, source files, config
+//! validation and the duplicate-service check all run before anything is
+//! written. Every mutation is recorded, and a failure removes only the
+//! artifacts this install created. Windows ACL, owner.sid and Event Log
+//! details are delegated to [InstallerHost], so the orchestration tests run
+//! with a fake host and never touch a real service or the registry.
+//!
+//! Layout mirrors the installer contract:
+//!
+//! - `%ProgramFiles%\AdaptiveDPI\adpi-service.exe`
+//! - `%ProgramData%\AdaptiveDPI\service.toml`, `domains.toml`, `strategies.toml`
+//! - `%ProgramData%\AdaptiveDPI\owner.sid`
+//! - `%ProgramData%\AdaptiveDPI\install.json` (written after SCM create)
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use adpi_config::{validate_bundle, ConfigBundle, DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE};
+use adpi_ipc::PipeAcl;
+use serde::{Deserialize, Serialize};
+
+use crate::service::SERVICE_NAME;
+use crate::service_manager::{
+    Scm, ServiceControl, ServiceControlError, ServiceState, SERVICE_WAIT_TIMEOUT,
+};
+
+/// Product directory name below the program files and program data bases.
+pub const PRODUCT_NAME: &str = SERVICE_NAME;
+
+/// Name of the service executable inside the install root.
+pub const SERVICE_BINARY_FILE: &str = "adpi-service.exe";
+
+/// Name of the install record inside the data root.
+pub const INSTALL_RECORD_FILE: &str = "install.json";
+
+/// Name of the interactive user SID file inside the data root.
+pub const OWNER_SID_FILE: &str = "owner.sid";
+
+/// Schema version understood by this installer.
+pub const INSTALL_RECORD_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum accepted size of `install.json`.
+pub const INSTALL_RECORD_MAX_BYTES: u64 = 8 * 1024;
+
+/// Configuration documents copied into the data root.
+pub const CONFIG_FILES: [&str; 3] = [SERVICE_FILE, DOMAINS_FILE, STRATEGIES_FILE];
+
+/// Directory with the rolling audit log below the data root.
+const LOG_DIRECTORY: &str = "logs";
+
+/// Service-state files that the config store may leave in the data root.
+const SERVICE_STATE_FILES: [&str; 2] = [adpi_config::ACTIVE_FILE_NAME, adpi_config::LOCK_FILE_NAME];
+
+/// Files the rolling audit log may leave in the log directory.
+fn log_file_names() -> [String; 3] {
+    [
+        crate::audit::DEFAULT_LOG_FILE.to_owned(),
+        format!(
+            "{}{}",
+            crate::audit::DEFAULT_LOG_FILE,
+            crate::audit::ROTATED_SUFFIX
+        ),
+        crate::audit::ROTATION_LOCK_FILE.to_owned(),
+    ]
+}
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Service-account SIDs that cannot own the interactive user pipe.
+const SERVICE_ACCOUNT_SIDS: [&str; 3] = ["S-1-5-18", "S-1-5-19", "S-1-5-20"];
+
+/// Inputs of one install or uninstall operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallOptions {
+    /// Portable package directory with the service binary and TOML files.
+    pub source_dir: PathBuf,
+    /// Base directory for program files, usually `%ProgramFiles%`.
+    pub program_files_dir: PathBuf,
+    /// Base directory for program data, usually `%ProgramData%`.
+    pub program_data_dir: PathBuf,
+}
+
+impl InstallOptions {
+    /// Install root: `program_files_dir\AdaptiveDPI`.
+    #[must_use]
+    pub fn install_root(&self) -> PathBuf {
+        self.program_files_dir.join(PRODUCT_NAME)
+    }
+
+    /// Data root: `program_data_dir\AdaptiveDPI`.
+    #[must_use]
+    pub fn data_root(&self) -> PathBuf {
+        self.program_data_dir.join(PRODUCT_NAME)
+    }
+}
+
+/// Persisted proof of what this installer created.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallRecord {
+    /// Record schema version; uninstall accepts only
+    /// [INSTALL_RECORD_SCHEMA_VERSION].
+    pub schema_version: u32,
+    /// Version of the product that performed the install.
+    pub product_version: String,
+    /// Registered SCM service name.
+    pub service_name: String,
+    /// Directory that holds the service binary.
+    pub install_root: PathBuf,
+    /// Directory that holds configuration, `owner.sid` and this record.
+    pub data_root: PathBuf,
+}
+
+impl InstallRecord {
+    /// Checks the record against the expected schema, service and paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [ServiceControlError::InstallRecord] for any mismatch, so an
+    /// uninstall never deletes files owned by a different install.
+    pub fn validate(&self, options: &InstallOptions) -> Result<(), ServiceControlError> {
+        if self.schema_version != INSTALL_RECORD_SCHEMA_VERSION {
+            return Err(record_error(format!(
+                "unsupported schema version {}; expected {INSTALL_RECORD_SCHEMA_VERSION}",
+                self.schema_version
+            )));
+        }
+        if self.service_name != SERVICE_NAME {
+            return Err(record_error(format!(
+                "service name {:?} does not match {SERVICE_NAME:?}",
+                self.service_name
+            )));
+        }
+        if self.install_root != options.install_root() {
+            return Err(record_error(format!(
+                "install root {} does not match the expected {}",
+                self.install_root.display(),
+                options.install_root().display()
+            )));
+        }
+        if self.data_root != options.data_root() {
+            return Err(record_error(format!(
+                "data root {} does not match the expected {}",
+                self.data_root.display(),
+                options.data_root().display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Result of a successful install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallReport {
+    /// Directory that holds the service binary.
+    pub install_root: PathBuf,
+    /// Directory that holds configuration and state.
+    pub data_root: PathBuf,
+    /// SCM state observed after registration; install never starts the
+    /// service.
+    pub service_state: ServiceState,
+}
+
+/// Result of a successful uninstall.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UninstallReport {
+    /// Directory whose owned files were removed.
+    pub install_root: PathBuf,
+    /// Directory whose owned files were removed.
+    pub data_root: PathBuf,
+}
+
+/// Platform operations the installer needs.
+///
+/// Tests implement this trait with an in-memory fake; the Windows
+/// implementation is [crate::installer_windows::WindowsInstallerHost].
+pub trait InstallerHost: Send + Sync {
+    /// SCM backend used for elevation, duplicate checks and registration.
+    fn scm(&self) -> &dyn Scm;
+    /// SID of the interactive user who owns the named pipe.
+    fn current_user_sid(&self) -> Result<String, ServiceControlError>;
+    /// Creates the install root with its restrictive ACL.
+    fn prepare_install_root(&self, path: &Path) -> Result<(), ServiceControlError>;
+    /// Creates the data root with its restrictive ACL.
+    fn prepare_data_root(&self, path: &Path) -> Result<(), ServiceControlError>;
+    /// Writes `owner.sid` with a protected DACL and an installer-owned owner.
+    fn write_owner_sid(&self, path: &Path, sid: &str) -> Result<(), ServiceControlError>;
+    /// Registers the fixed AdaptiveDPI Event Log source.
+    fn register_event_log(&self) -> Result<(), ServiceControlError>;
+    /// Removes the fixed AdaptiveDPI Event Log source.
+    fn unregister_event_log(&self) -> Result<(), ServiceControlError>;
+}
+
+/// Installer orchestrator over an [InstallerHost].
+pub struct Installer<'a> {
+    host: &'a dyn InstallerHost,
+}
+
+impl<'a> Installer<'a> {
+    /// Creates an installer for the given host.
+    #[must_use]
+    pub const fn new(host: &'a dyn InstallerHost) -> Self {
+        Self { host }
+    }
+
+    /// Installs the service binary, configuration and Event Log source, then
+    /// registers the service without starting it.
+    ///
+    /// # Errors
+    ///
+    /// - [ServiceControlError::AdminRequired] before any mutation when the
+    ///   process is not elevated.
+    /// - [ServiceControlError::Io] for missing or non-regular source files
+    ///   and for pre-existing roots.
+    /// - [ServiceControlError::InvalidConfig] when the bundle does not load
+    ///   or validate.
+    /// - [ServiceControlError::AlreadyInstalled] when the service exists.
+    /// - Any host, SCM or I/O error; artifacts created by this attempt are
+    ///   rolled back and the original error is returned.
+    pub fn install(&self, options: &InstallOptions) -> Result<InstallReport, ServiceControlError> {
+        self.ensure_admin()?;
+        validate_source(options)?;
+        self.ensure_not_installed()?;
+
+        let install_root = options.install_root();
+        let data_root = options.data_root();
+        if install_root == data_root {
+            return Err(ServiceControlError::InvalidConfig(
+                "install root and data root are the same directory".to_owned(),
+            ));
+        }
+        ensure_absent(&install_root, "install root")?;
+        ensure_absent(&data_root, "data root")?;
+
+        let user_sid = validated_owner_sid(&self.host.current_user_sid()?)?;
+
+        let mut created = CreatedArtifacts::default();
+        match self.install_artifacts(options, &install_root, &data_root, &user_sid, &mut created) {
+            Ok(service_state) => Ok(InstallReport {
+                install_root,
+                data_root,
+                service_state,
+            }),
+            Err(error) => {
+                self.rollback(&mut created);
+                Err(error)
+            }
+        }
+    }
+
+    /// Stops and removes the service, then removes only the files this
+    /// installer recorded.
+    ///
+    /// The install record must match the expected schema, service name and
+    /// exact paths. A stop failure leaves every file in place.
+    ///
+    /// # Errors
+    ///
+    /// - [ServiceControlError::AdminRequired] before any mutation.
+    /// - [ServiceControlError::InstallRecord] for a missing, malformed or
+    ///   mismatched record, or for an expected file that is not a regular
+    ///   file.
+    /// - [ServiceControlError::StopTimeout] or another SCM error while
+    ///   stopping; nothing is deleted then.
+    pub fn uninstall(
+        &self,
+        options: &InstallOptions,
+    ) -> Result<UninstallReport, ServiceControlError> {
+        self.ensure_admin()?;
+        let install_root = options.install_root();
+        let data_root = options.data_root();
+        let record = read_install_record(&data_root.join(INSTALL_RECORD_FILE))?;
+        record.validate(options)?;
+        verify_removable(&install_root, &data_root)?;
+
+        let installed = match self.host.scm().query() {
+            Ok(state) => Some(state),
+            Err(ServiceControlError::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(state) = installed {
+            if state != ServiceState::Stopped {
+                ServiceControl::new(self.host.scm()).stop(SERVICE_WAIT_TIMEOUT)?;
+            }
+            self.host.scm().delete()?;
+        }
+
+        self.host.unregister_event_log()?;
+
+        remove_owned_file(&install_root.join(SERVICE_BINARY_FILE))?;
+        for name in data_root_files() {
+            remove_owned_file(&data_root.join(&name))?;
+        }
+        let logs = data_root.join(LOG_DIRECTORY);
+        for name in log_file_names() {
+            remove_owned_file(&logs.join(name))?;
+        }
+        remove_owned_directory(&logs)?;
+        remove_owned_directory(&install_root)?;
+        remove_owned_directory(&data_root)?;
+
+        Ok(UninstallReport {
+            install_root,
+            data_root,
+        })
+    }
+
+    fn ensure_admin(&self) -> Result<(), ServiceControlError> {
+        if self.host.scm().is_elevated()? {
+            Ok(())
+        } else {
+            Err(ServiceControlError::AdminRequired)
+        }
+    }
+
+    fn ensure_not_installed(&self) -> Result<(), ServiceControlError> {
+        match self.host.scm().query() {
+            Ok(_) => Err(ServiceControlError::AlreadyInstalled),
+            Err(ServiceControlError::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn install_artifacts(
+        &self,
+        options: &InstallOptions,
+        install_root: &Path,
+        data_root: &Path,
+        user_sid: &str,
+        created: &mut CreatedArtifacts,
+    ) -> Result<ServiceState, ServiceControlError> {
+        self.host.prepare_install_root(install_root)?;
+        created.install_root = Some(install_root.to_path_buf());
+        self.host.prepare_data_root(data_root)?;
+        created.data_root = Some(data_root.to_path_buf());
+
+        let binary = install_root.join(SERVICE_BINARY_FILE);
+        copy_file_new(&options.source_dir.join(SERVICE_BINARY_FILE), &binary)?;
+        created.install_files.push(binary.clone());
+
+        for name in CONFIG_FILES {
+            let destination = data_root.join(name);
+            copy_file_new(&options.source_dir.join(name), &destination)?;
+            created.data_files.push(destination);
+        }
+
+        // Validate the files that actually landed in the data root: the
+        // source can change between validation and copy, and only the copied
+        // bundle is installed.
+        let installed = ConfigBundle::load(data_root)
+            .map_err(|error| ServiceControlError::InvalidConfig(error.to_string()))?;
+        validate_bundle(&installed)
+            .map_err(|error| ServiceControlError::InvalidConfig(error.to_string()))?;
+
+        let owner_sid = data_root.join(OWNER_SID_FILE);
+        self.host.write_owner_sid(&owner_sid, user_sid)?;
+        created.data_files.push(owner_sid);
+
+        self.host.register_event_log()?;
+        created.event_log = true;
+
+        self.host.scm().create(&binary)?;
+        created.service = true;
+
+        let service_state = match self.host.scm().query() {
+            Ok(state) => state,
+            Err(ServiceControlError::NotFound) => {
+                return Err(ServiceControlError::Scm(
+                    "the service registration disappeared after create".to_owned(),
+                ))
+            }
+            Err(error) => return Err(error),
+        };
+
+        let record = InstallRecord {
+            schema_version: INSTALL_RECORD_SCHEMA_VERSION,
+            product_version: env!("CARGO_PKG_VERSION").to_owned(),
+            service_name: SERVICE_NAME.to_owned(),
+            install_root: install_root.to_path_buf(),
+            data_root: data_root.to_path_buf(),
+        };
+        let record_path = data_root.join(INSTALL_RECORD_FILE);
+        write_install_record(&record_path, &record)?;
+        created.record = Some(record_path);
+
+        Ok(service_state)
+    }
+
+    /// Best-effort cleanup of a failed install: only artifacts recorded by
+    /// this attempt are touched, and cleanup errors never mask the original
+    /// failure.
+    fn rollback(&self, created: &mut CreatedArtifacts) {
+        if let Some(record) = created.record.take() {
+            let _ = remove_owned_file(&record);
+        }
+        if created.service {
+            created.service = false;
+            let _ = self.host.scm().delete();
+        }
+        if created.event_log {
+            created.event_log = false;
+            let _ = self.host.unregister_event_log();
+        }
+        while let Some(path) = created.data_files.pop() {
+            let _ = remove_owned_file(&path);
+        }
+        while let Some(path) = created.install_files.pop() {
+            let _ = remove_owned_file(&path);
+        }
+        if let Some(root) = created.data_root.take() {
+            let _ = remove_owned_directory(&root);
+        }
+        if let Some(root) = created.install_root.take() {
+            let _ = remove_owned_directory(&root);
+        }
+    }
+}
+
+#[derive(Default)]
+struct CreatedArtifacts {
+    install_root: Option<PathBuf>,
+    data_root: Option<PathBuf>,
+    install_files: Vec<PathBuf>,
+    data_files: Vec<PathBuf>,
+    event_log: bool,
+    service: bool,
+    record: Option<PathBuf>,
+}
+
+/// Reads and parses `install.json`.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::InstallRecord] when the file is missing,
+/// is not a regular file, is too large or does not parse.
+pub fn read_install_record(path: &Path) -> Result<InstallRecord, ServiceControlError> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| record_error(format!("{} cannot be read: {error}", path.display())))?;
+    if is_reparse(&metadata) || !metadata.is_file() {
+        return Err(record_error(format!(
+            "{} must be a regular file without reparse points",
+            path.display()
+        )));
+    }
+    if metadata.len() > INSTALL_RECORD_MAX_BYTES {
+        return Err(record_error(format!(
+            "{} is larger than {INSTALL_RECORD_MAX_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let bytes = fs::read(path)
+        .map_err(|error| record_error(format!("{} cannot be read: {error}", path.display())))?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        record_error(format!(
+            "{} is not a valid install record: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// Writes `install.json` atomically and never overwrites an existing file.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] when serialization, the temporary
+/// write or the rename fails.
+pub fn write_install_record(
+    path: &Path,
+    record: &InstallRecord,
+) -> Result<(), ServiceControlError> {
+    let bytes = serde_json::to_vec_pretty(record).map_err(|error| {
+        ServiceControlError::Io(format!("install record cannot be serialized: {error}"))
+    })?;
+    let temporary = path.with_file_name(format!("{INSTALL_RECORD_FILE}.tmp"));
+    fs::write(&temporary, &bytes).map_err(|error| {
+        ServiceControlError::Io(format!(
+            "{} cannot be written: {error}",
+            temporary.display()
+        ))
+    })?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(ServiceControlError::Io(format!(
+            "{} cannot be replaced: {error}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates and canonicalizes the interactive user SID.
+///
+/// The SID must belong to a user account: broad and service-account SIDs are
+/// rejected by [PipeAcl::new] because they cannot own the user pipe.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::InvalidConfig] for an empty, malformed or
+/// broad SID.
+pub fn validated_owner_sid(sid: &str) -> Result<String, ServiceControlError> {
+    let trimmed = sid.trim();
+    if trimmed.is_empty() {
+        return Err(ServiceControlError::InvalidConfig(
+            "the interactive user SID is empty".to_owned(),
+        ));
+    }
+    let canonical = adpi_ipc::canonicalize_sid(trimmed).ok_or_else(|| {
+        ServiceControlError::InvalidConfig(format!(
+            "the interactive user SID {trimmed:?} is malformed"
+        ))
+    })?;
+    if SERVICE_ACCOUNT_SIDS.contains(&canonical.as_str()) {
+        return Err(ServiceControlError::InvalidConfig(format!(
+            "the service account SID {canonical} cannot own the interactive user pipe"
+        )));
+    }
+    let acl = PipeAcl::new(canonical).map_err(|error| {
+        ServiceControlError::InvalidConfig(format!(
+            "the interactive user SID cannot own the user pipe: {error}"
+        ))
+    })?;
+    Ok(acl.owner_sid().to_owned())
+}
+
+fn validate_source(options: &InstallOptions) -> Result<(), ServiceControlError> {
+    let source = &options.source_dir;
+    let metadata = fs::symlink_metadata(source).map_err(|error| {
+        ServiceControlError::Io(format!(
+            "install source {} is unavailable: {error}",
+            source.display()
+        ))
+    })?;
+    if !metadata.is_dir() || is_reparse(&metadata) {
+        return Err(ServiceControlError::Io(format!(
+            "install source {} must be a directory without reparse points",
+            source.display()
+        )));
+    }
+    for name in std::iter::once(SERVICE_BINARY_FILE).chain(CONFIG_FILES) {
+        require_regular_file(&source.join(name))?;
+    }
+    let bundle = ConfigBundle::load(source)
+        .map_err(|error| ServiceControlError::InvalidConfig(error.to_string()))?;
+    validate_bundle(&bundle)
+        .map_err(|error| ServiceControlError::InvalidConfig(error.to_string()))?;
+    Ok(())
+}
+
+fn require_regular_file(path: &Path) -> Result<(), ServiceControlError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        ServiceControlError::Io(format!("{} is missing: {error}", path.display()))
+    })?;
+    if !metadata.is_file() || is_reparse(&metadata) {
+        return Err(ServiceControlError::Io(format!(
+            "{} must be a regular file without reparse points",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_absent(path: &Path, label: &str) -> Result<(), ServiceControlError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ServiceControlError::Io(format!(
+            "{label} {} cannot be inspected: {error}",
+            path.display()
+        ))),
+        Ok(_) => Err(ServiceControlError::Io(format!(
+            "{label} {} already exists; refusing to overwrite it",
+            path.display()
+        ))),
+    }
+}
+
+fn copy_file_new(source: &Path, destination: &Path) -> Result<(), ServiceControlError> {
+    require_regular_file(source)?;
+    let mut input = fs::File::open(source).map_err(|error| {
+        ServiceControlError::Io(format!("{} cannot be opened: {error}", source.display()))
+    })?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| {
+            ServiceControlError::Io(format!(
+                "{} cannot be created: {error}",
+                destination.display()
+            ))
+        })?;
+    let copied = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    if let Err(error) = copied {
+        drop(output);
+        let _ = fs::remove_file(destination);
+        return Err(ServiceControlError::Io(format!(
+            "{} cannot be copied to {}: {error}",
+            source.display(),
+            destination.display()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_removable(install_root: &Path, data_root: &Path) -> Result<(), ServiceControlError> {
+    verify_root_entries(install_root, &[SERVICE_BINARY_FILE], None)?;
+    let mut allowed: Vec<String> = data_root_files();
+    allowed.push(LOG_DIRECTORY.to_owned());
+    let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    verify_root_entries(data_root, &allowed, Some(LOG_DIRECTORY))?;
+
+    let logs = data_root.join(LOG_DIRECTORY);
+    match fs::symlink_metadata(&logs) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ServiceControlError::Io(format!(
+                "{} cannot be inspected: {error}",
+                logs.display()
+            )))
+        }
+        Ok(metadata) if !metadata.is_dir() || is_reparse(&metadata) => {
+            return Err(record_error(format!(
+                "{} is not the log directory this install created",
+                logs.display()
+            )))
+        }
+        Ok(_) => {
+            let names = log_file_names();
+            let allowed: Vec<&str> = names.iter().map(String::as_str).collect();
+            verify_root_entries(&logs, &allowed, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to continue when a root contains an entry this install did not
+/// create; nothing is deleted in that case.
+fn verify_root_entries(
+    root: &Path,
+    allowed: &[&str],
+    directory_entry: Option<&str>,
+) -> Result<(), ServiceControlError> {
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(ServiceControlError::Io(format!(
+                "{} cannot be inspected: {error}",
+                root.display()
+            )))
+        }
+        Ok(metadata) if !metadata.is_dir() || is_reparse(&metadata) => {
+            return Err(record_error(format!(
+                "{} is not the installed directory; refusing to delete through it",
+                root.display()
+            )))
+        }
+        Ok(_) => {}
+    }
+    let entries = fs::read_dir(root).map_err(|error| {
+        ServiceControlError::Io(format!("{} cannot be listed: {error}", root.display()))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            ServiceControlError::Io(format!("{} cannot be listed: {error}", root.display()))
+        })?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(record_error(format!(
+                "{} contains an entry with a non-Unicode name",
+                root.display()
+            )));
+        };
+        if !allowed.contains(&name) {
+            return Err(record_error(format!(
+                "{} contains {name:?}, which this install did not create",
+                root.display()
+            )));
+        }
+        let metadata = fs::symlink_metadata(entry.path()).map_err(|error| {
+            ServiceControlError::Io(format!(
+                "{} cannot be inspected: {error}",
+                entry.path().display()
+            ))
+        })?;
+        if directory_entry == Some(name) {
+            if !metadata.is_dir() || is_reparse(&metadata) {
+                return Err(record_error(format!(
+                    "{} is not the directory this install recorded",
+                    entry.path().display()
+                )));
+            }
+            continue;
+        }
+        if !metadata.is_file() || is_reparse(&metadata) {
+            return Err(record_error(format!(
+                "{} is not the regular file this install recorded; refusing to delete it",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Files below the data root that belong to this product, with the install
+/// record last so a partial uninstall stays retryable.
+fn data_root_files() -> Vec<String> {
+    let mut files: Vec<String> = CONFIG_FILES.iter().map(ToString::to_string).collect();
+    files.push(OWNER_SID_FILE.to_owned());
+    files.extend(SERVICE_STATE_FILES.iter().map(ToString::to_string));
+    files.push(INSTALL_RECORD_FILE.to_owned());
+    files
+}
+
+fn remove_owned_file(path: &Path) -> Result<(), ServiceControlError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ServiceControlError::Io(format!(
+            "{} cannot be inspected: {error}",
+            path.display()
+        ))),
+        Ok(metadata) if !metadata.is_file() || is_reparse(&metadata) => Err(record_error(format!(
+            "{} is not a regular file; refusing to delete it",
+            path.display()
+        ))),
+        Ok(_) => fs::remove_file(path).map_err(|error| {
+            ServiceControlError::Io(format!("{} cannot be removed: {error}", path.display()))
+        }),
+    }
+}
+
+fn remove_owned_directory(path: &Path) -> Result<(), ServiceControlError> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ServiceControlError::Io(format!(
+            "{} cannot be removed: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn record_error(message: impl Into<String>) -> ServiceControlError {
+    ServiceControlError::InstallRecord(message.into())
+}
