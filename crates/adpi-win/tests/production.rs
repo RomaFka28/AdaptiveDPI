@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 //! Composition-root tests for the production data path.
 //!
 //! Every test drives a fake loader, adapter and source/sink pair; no vendor
@@ -367,6 +369,7 @@ struct FakeFactory {
     fail_open: bool,
     fail_spawn: bool,
     panic_on_close: bool,
+    panic_before_loop: bool,
     close_outcome: CloseOutcome,
     stats: AdapterStats,
 }
@@ -386,6 +389,7 @@ impl FakeFactory {
             fail_open: false,
             fail_spawn: false,
             panic_on_close: false,
+            panic_before_loop: false,
             close_outcome: CloseOutcome::Closed,
             stats: AdapterStats::default(),
         }
@@ -411,10 +415,14 @@ impl DataPathFactory for FakeFactory {
         }
         let gate = Arc::clone(&self.gate);
         let log = self.log.clone();
+        let panic_before_loop = self.panic_before_loop;
         std::thread::Builder::new()
             .name("fake-datapath".to_owned())
             .spawn(move || {
                 gate.wait();
+                if panic_before_loop {
+                    panic!("fake pre-loop panic");
+                }
                 job();
                 log.push("thread.exit");
             })
@@ -1239,4 +1247,77 @@ split_offset = 0
         .strategy(&adpi_model::StrategyId::new("tls_split"))
         .is_none());
     assert!(policy.candidates.is_empty());
+}
+
+#[test]
+fn a_failed_policy_rollback_never_releases_the_loader() {
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::Failed;
+    let bad_strategies = STRATEGIES.replace("split_offset = 1", "split_offset = 0");
+    let mut data_path_config = config();
+    data_path_config.config = bundle(&bad_strategies, DOMAINS);
+
+    let error = start_with_factory(&factory, data_path_config, LocalMetrics::new())
+        .expect_err("a failed rollback close must fail the start");
+
+    assert!(
+        matches!(error, DataPathError::CloseFailed),
+        "the fatal rollback must be observable, got {error:?}"
+    );
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "a failed rollback close must leak the loader: {:?}",
+        factory.log.snapshot()
+    );
+    assert!(!factory
+        .log
+        .snapshot()
+        .iter()
+        .any(|entry| entry == "pipeline.recv"));
+}
+
+#[test]
+fn a_sticky_failure_in_the_spawn_rollback_never_releases_the_loader() {
+    let mut factory = FakeFactory::new();
+    factory.fail_spawn = true;
+    factory.sticky_failed.store(true, Ordering::SeqCst);
+
+    let error = start_with_factory(&factory, config(), LocalMetrics::new())
+        .expect_err("a sticky rollback failure must fail the start");
+
+    assert!(
+        matches!(error, DataPathError::CloseFailed),
+        "the sticky rollback must be fatal, got {error:?}"
+    );
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "a sticky rollback failure must leak the loader: {:?}",
+        factory.log.snapshot()
+    );
+}
+
+#[test]
+fn a_thread_panic_before_the_loop_is_fatal_but_releases_the_loader() {
+    let mut factory = FakeFactory::new();
+    factory.panic_before_loop = true;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+
+    data_path.stop();
+
+    assert!(
+        data_path.is_failed(),
+        "a join error must not look like a normal stop"
+    );
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Closed));
+    assert_eq!(factory.log.count("loader.drop"), 1);
 }

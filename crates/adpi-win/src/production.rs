@@ -347,7 +347,6 @@ pub trait DataPathFactory {
 #[derive(Debug)]
 struct DataPathState {
     handle: Arc<dyn AdapterHandle>,
-    policy: Arc<RuntimePolicy>,
     metrics: LocalMetrics,
     paused: AtomicBool,
     stopping: AtomicBool,
@@ -360,14 +359,9 @@ struct DataPathState {
 }
 
 impl DataPathState {
-    fn new(
-        handle: Arc<dyn AdapterHandle>,
-        policy: Arc<RuntimePolicy>,
-        metrics: LocalMetrics,
-    ) -> Self {
+    fn new(handle: Arc<dyn AdapterHandle>, metrics: LocalMetrics) -> Self {
         Self {
             handle,
-            policy,
             metrics,
             paused: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -459,6 +453,7 @@ impl DataPathState {
 #[derive(Clone, Debug)]
 pub struct DataPathControl {
     state: Arc<DataPathState>,
+    policy: Arc<RuntimePolicy>,
 }
 
 impl DataPathControl {
@@ -529,7 +524,7 @@ impl DataPathControl {
     /// Task 5 can use the same snapshot as the base for a runtime policy swap.
     #[must_use]
     pub fn policy(&self) -> &RuntimePolicy {
-        &self.state.policy
+        &self.policy
     }
 
     /// Returns the first close outcome, or None while the handle is still open.
@@ -685,7 +680,13 @@ impl<L> DataPath<L> {
             return;
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if thread.join().is_err() {
+                // The pipeline panicked before or outside the guarded loop.
+                // The join unwound it, so recv is not in flight and the loader
+                // may be released, but the data path is still degraded and must
+                // not look like a normal stop.
+                self.control.state.mark_fatal();
+            }
         }
         drop(self.handle.take());
     }
@@ -704,7 +705,11 @@ impl<L> Drop for DataPath<L> {
 /// Returns [DataPathError::Loader] when the install root or driver is rejected,
 /// [DataPathError::Adapter] when the handle cannot be opened, and
 /// [DataPathError::Policy] when the configuration cannot become a runtime
-/// policy. Every error path leaves no thread and no open adapter behind.
+/// policy. Every rollback closes the adapter exactly once through
+/// [DataPathState::close] and starts no thread; a normal close releases the
+/// loader. If the rollback close is Failed (or the adapter reports a sticky
+/// failure), the loader is leaked on purpose and
+/// [DataPathError::CloseFailed] is returned; the process must terminate.
 pub fn start(config: DataPathConfig, metrics: LocalMetrics) -> Result<DataPath, DataPathError> {
     start_with_factory(&WindowsDataPathFactory, config, metrics)
 }
@@ -717,7 +722,9 @@ pub fn start(config: DataPathConfig, metrics: LocalMetrics) -> Result<DataPath, 
 /// # Errors
 ///
 /// Same as [start], plus [DataPathError::Thread] when the packet thread cannot
-/// be spawned.
+/// be spawned. A spawn failure rolls back through the same close path as
+/// [start]: a fatal close replaces the original error with
+/// [DataPathError::CloseFailed] and leaks the loader.
 pub fn start_with_factory<F>(
     factory: &F,
     config: DataPathConfig,
@@ -729,24 +736,26 @@ where
 {
     let loader = factory.load(&config.install_root)?;
     let opened = factory.open(&loader, &config, &metrics)?;
+    // The state exists before the policy so every startup rollback uses the
+    // same sticky close path as stop.
+    let state = Arc::new(DataPathState::new(
+        Arc::clone(&opened.handle),
+        metrics.clone(),
+    ));
     let policy = match build_runtime_policy(&config.config) {
-        Ok(policy) => policy,
+        Ok(policy) => Arc::new(policy),
         Err(error) => {
-            let _ = opened.handle.close();
-            return Err(error);
+            let outcome = state.close();
+            drop(opened);
+            return Err(release_after_rollback(loader, outcome, error));
         }
     };
-    let policy = Arc::new(policy);
     let pipeline = policy.pipeline.clone();
     let selection = policy.selection;
     let candidates = policy.candidates.clone();
-    let state = Arc::new(DataPathState::new(
-        Arc::clone(&opened.handle),
-        Arc::clone(&policy),
-        metrics.clone(),
-    ));
     let control = DataPathControl {
         state: Arc::clone(&state),
+        policy: Arc::clone(&policy),
     };
     let OpenedAdapter {
         source,
@@ -778,10 +787,35 @@ where
             thread: Some(thread),
         }),
         Err(error) => {
-            let _ = shutdown.close();
-            Err(DataPathError::Thread(error))
+            let outcome = shutdown.close();
+            Err(release_after_rollback(
+                loader,
+                outcome,
+                DataPathError::Thread(error),
+            ))
         }
     }
+}
+
+/// Releases the loader after a startup rollback close.
+///
+/// Both rollback paths close through [DataPathState::close], so a sticky
+/// Failed outcome (including an adapter that reports close_failed_sticky) is
+/// honoured exactly like [DataPath::stop]. A fatal close leaks the loader on
+/// purpose and supersedes the original error with
+/// [DataPathError::CloseFailed]; the process must terminate rather than
+/// FreeLibrary under a handle that may still be in use.
+fn release_after_rollback<L>(
+    loader: L,
+    outcome: CloseOutcome,
+    error: DataPathError,
+) -> DataPathError {
+    if outcome.is_failed() {
+        std::mem::forget(loader);
+        return DataPathError::CloseFailed;
+    }
+    drop(loader);
+    error
 }
 
 /// Body of the packet thread.
