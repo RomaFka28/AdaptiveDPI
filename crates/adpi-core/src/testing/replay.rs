@@ -37,6 +37,9 @@ pub const MAX_REPLAY_PACKETS: usize = 10_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayScenario {
     /// Packets in capture order.
+    ///
+    /// The runner verifies that a source delivers these exact records in this
+    /// order, so a scenario is also the statement of what was captured.
     pub packets: Vec<PacketRecord>,
     /// Number of packets a correct pipeline writes during Injected dispositions.
     ///
@@ -129,6 +132,13 @@ pub struct ReplayReport {
     pub fail_open: usize,
     /// Packets whose egress contradicted the reported disposition.
     pub egress_violations: usize,
+    /// Packets read from the source that did not match the scenario packet at
+    /// the same index, including bytes and capture metadata.
+    ///
+    /// This is about ingress, not egress: it catches a source that delivers
+    /// packets the scenario never declared, duplicates one, skips one or
+    /// reorders them, even when the counters happen to add up.
+    pub source_violations: usize,
     /// True when the runner stopped at the scenario packet limit.
     pub packet_limit_reached: bool,
     /// Packets actually written to the sink, in emission order.
@@ -149,6 +159,10 @@ impl ReplayReport {
     /// sink failure. The gate also compares what actually left the pipeline:
     /// injected writes must equal the expectation, dropped packets must match,
     /// and the total emission count must equal forwarded plus injected writes.
+    ///
+    /// Ingress is checked too: every packet the source delivered must be the
+    /// scenario packet at that index, so a source that replaces, duplicates,
+    /// skips or reorders packets fails the gate even when its counters match.
     #[must_use]
     pub fn expectations_met(&self, scenario: &ReplayScenario) -> bool {
         self.processed == scenario.len()
@@ -156,6 +170,7 @@ impl ReplayReport {
             && self.source_errors == 0
             && self.sink_errors == 0
             && self.egress_violations == 0
+            && self.source_violations == 0
             && self.injected == scenario.expected_injections
             && self.dropped == scenario.expected_drops
             && self.emitted == self.forwarded + self.injected
@@ -172,6 +187,11 @@ pub fn run_replay(scenario: &ReplayScenario, handler: &mut dyn ReplayHandler) ->
 }
 
 /// Replays a scenario through a handler using an explicit packet source.
+///
+/// The source is expected to deliver the scenario packets in order. A packet
+/// that differs from the scenario packet at the same index is counted as a
+/// source violation, so a hand-built source cannot silently replay other
+/// traffic and still pass the gate.
 pub fn run_replay_with_source<S: PacketSource>(
     scenario: &ReplayScenario,
     handler: &mut dyn ReplayHandler,
@@ -190,6 +210,9 @@ pub fn run_replay_with_source<S: PacketSource>(
 /// captured packet unchanged after the handler returns (unless the handler
 /// already did), counts the packet as forwarded, and keeps the sink error in the
 /// report so the run cannot pass the gate silently.
+///
+/// Ingress is verified like in [`run_replay_with_source`]: every packet the
+/// source delivers must be the scenario packet at the same index.
 pub fn run_replay_with_source_and_sink<S: PacketSource>(
     scenario: &ReplayScenario,
     handler: &mut dyn ReplayHandler,
@@ -200,13 +223,24 @@ pub fn run_replay_with_source_and_sink<S: PacketSource>(
     let metrics = FakeMetrics::new();
     metrics.increment("replay.scenario_packets", scenario.len() as u64);
     let started = clock.now();
+    let first_sink_emission = sink.len();
     let mut report = ReplayReport::default();
 
     loop {
         if report.processed >= scenario.max_packets {
-            report.packet_limit_reached = true;
-            metrics.increment("replay.packet_limit_reached", 1);
-            break;
+            match source.recv() {
+                Ok(None) => break,
+                Ok(Some(_)) => {
+                    report.packet_limit_reached = true;
+                    metrics.increment("replay.packet_limit_reached", 1);
+                    break;
+                }
+                Err(_) => {
+                    report.source_errors += 1;
+                    metrics.increment("replay.source_errors", 1);
+                    break;
+                }
+            }
         }
 
         let packet = match source.recv() {
@@ -222,6 +256,13 @@ pub fn run_replay_with_source_and_sink<S: PacketSource>(
         clock.advance(REPLAY_TICK);
         report.processed += 1;
         metrics.increment("replay.packets", 1);
+
+        // The packet is still handled so the rest of the accounting stays
+        // truthful, but a mismatch with the declared capture fails the gate.
+        if scenario.packets.get(report.processed - 1) != Some(&packet) {
+            report.source_violations += 1;
+            metrics.increment("replay.source_violations", 1);
+        }
 
         let first_emission = sink.len();
         let errors_before = sink.error_count();
@@ -264,7 +305,9 @@ pub fn run_replay_with_source_and_sink<S: PacketSource>(
         let emissions = sink.sent().get(first_emission..).unwrap_or(&[]);
         let egress_ok = match disposition {
             ReplayDisposition::Forwarded => emissions.len() == 1 && emissions[0] == packet,
-            ReplayDisposition::Injected => !emissions.is_empty(),
+            ReplayDisposition::Injected => {
+                !emissions.is_empty() && emissions.iter().any(|record| record != &packet)
+            }
             ReplayDisposition::Dropped => emissions.is_empty(),
         };
         if !egress_ok {
@@ -280,7 +323,11 @@ pub fn run_replay_with_source_and_sink<S: PacketSource>(
         }
     }
 
-    report.emitted_packets = sink.sent().to_vec();
+    report.emitted_packets = sink
+        .sent()
+        .get(first_sink_emission..)
+        .unwrap_or(&[])
+        .to_vec();
     report.emitted = report.emitted_packets.len();
     report.metrics = metrics.counters();
     report.observations = metrics.observations();
@@ -333,6 +380,107 @@ mod tests {
             let _ = context.inject(&changed);
             ReplayDisposition::Injected
         }
+    }
+
+    #[test]
+    fn source_packet_with_other_capture_metadata_fails_the_gate() {
+        let captured = packet(3);
+        let mut other_addr = captured.clone();
+        other_addr.addr.if_idx = 7;
+        let scenario = ReplayScenario::new(vec![captured]);
+        let mut source = FakePacketSource::new(vec![other_addr]);
+
+        let report = run_replay_with_source(&scenario, &mut ForwardNothing, &mut source);
+
+        assert_eq!(
+            report.source_violations, 1,
+            "identical bytes with different capture metadata are not the captured packet"
+        );
+        assert!(!report.expectations_met(&scenario));
+    }
+
+    struct UnchangedInjection;
+
+    impl ReplayHandler for UnchangedInjection {
+        fn handle(
+            &mut self,
+            packet: &PacketRecord,
+            context: &mut ReplayContext<'_>,
+        ) -> ReplayDisposition {
+            let _ = context.inject(packet);
+            ReplayDisposition::Injected
+        }
+    }
+
+    #[test]
+    fn injected_unchanged_packet_fails_the_gate() {
+        let scenario = ReplayScenario::new(vec![packet(4)]).expecting(1, 0);
+        let report = run_replay(&scenario, &mut UnchangedInjection);
+
+        assert_eq!(report.egress_violations, 1);
+        assert!(!report.expectations_met(&scenario));
+    }
+
+    #[test]
+    fn persistent_sink_failure_is_not_hidden() {
+        let original = packet(5);
+        let scenario = ReplayScenario::new(vec![original.clone()]);
+        let mut source = FakePacketSource::new(vec![original]);
+        let mut sink = FakePacketSink::failing_always();
+
+        let report = run_replay_with_source_and_sink(
+            &scenario,
+            &mut MutatingHandler,
+            &mut source,
+            &mut sink,
+        );
+
+        assert_eq!(report.sink_errors, 2);
+        assert_eq!(report.fail_open, 0);
+        assert_eq!(report.egress_violations, 1);
+        assert!(!report.expectations_met(&scenario));
+    }
+
+    struct ForwardWithWrite;
+
+    impl ReplayHandler for ForwardWithWrite {
+        fn handle(
+            &mut self,
+            packet: &PacketRecord,
+            context: &mut ReplayContext<'_>,
+        ) -> ReplayDisposition {
+            let _ = context.inject(packet);
+            ReplayDisposition::Forwarded
+        }
+    }
+
+    #[test]
+    fn seeded_sink_records_are_not_counted_as_run_emissions() {
+        let original = packet(6);
+        let scenario = ReplayScenario::new(vec![original.clone()]);
+        let mut source = FakePacketSource::new(vec![original.clone()]);
+        let mut sink = FakePacketSink::new();
+        sink.push(packet(99));
+
+        let report = run_replay_with_source_and_sink(
+            &scenario,
+            &mut ForwardWithWrite,
+            &mut source,
+            &mut sink,
+        );
+
+        assert_eq!(report.emitted, 1);
+        assert_eq!(report.emitted_packets, vec![original]);
+        assert!(report.expectations_met(&scenario));
+    }
+
+    #[test]
+    fn packet_limit_equal_to_scenario_length_allows_clean_shutdown() {
+        let scenario = ReplayScenario::new(vec![packet(7)]).with_packet_limit(1);
+        let report = run_replay(&scenario, &mut ForwardWithWrite);
+
+        assert!(!report.packet_limit_reached);
+        assert!(report.expectations_met(&scenario));
     }
 
     #[test]

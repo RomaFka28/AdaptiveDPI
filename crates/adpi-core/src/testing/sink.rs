@@ -34,6 +34,8 @@ impl std::error::Error for FakeSinkError {}
 pub struct FakePacketSink {
     sent: Vec<PacketRecord>,
     failure_at: Option<usize>,
+    fail_always: bool,
+    successful_sends: usize,
     errors: usize,
 }
 
@@ -54,6 +56,15 @@ impl FakePacketSink {
     pub fn failing_after(successful_sends: usize) -> Self {
         Self {
             failure_at: Some(successful_sends),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a sink whose every send fails and writes nothing.
+    #[must_use]
+    pub fn failing_always() -> Self {
+        Self {
+            fail_always: true,
             ..Self::default()
         }
     }
@@ -101,14 +112,16 @@ impl PacketSink for FakePacketSink {
     type Error = FakeSinkError;
 
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
-        if self
-            .failure_at
-            .is_some_and(|limit| self.sent.len() >= limit)
+        if self.fail_always
+            || self
+                .failure_at
+                .is_some_and(|limit| self.successful_sends >= limit)
         {
             self.failure_at = None;
             self.errors += 1;
             return Err(FakeSinkError);
         }
+        self.successful_sends += 1;
         self.push(packet.clone());
         Ok(())
     }

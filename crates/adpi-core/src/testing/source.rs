@@ -46,10 +46,10 @@ impl FakePacketSource {
     /// Creates a source that fails instead of delivering packet
     /// successful_recvs + 1.
     ///
-    /// The failure only fires while the queue still has a packet. If
-    /// successful_recvs is greater than or equal to the number of queued
-    /// packets the source shuts down cleanly and never fails; use
-    /// failure_reachable before running a test that depends on the failure.
+    /// After successful_recvs successful deliveries, the next recv reports the
+    /// error even if the queue is already empty. A later recv then shuts down
+    /// cleanly. Use failure_reachable before running a test that depends on the
+    /// failure.
     #[must_use]
     pub fn failing_after(
         packets: impl IntoIterator<Item = PacketRecord>,

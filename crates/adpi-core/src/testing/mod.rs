@@ -110,15 +110,15 @@ impl<'a> ReplayContext<'a> {
 
 /// Handles one replayed packet.
 ///
-/// Task 8 supplies the adapter that drives the pure pipeline through this trait,
-/// so the replay harness does not depend on the pipeline module and the
-/// pipeline does not depend on the fixtures. Implementations must be
-/// deterministic: the harness gives them a fixed clock tick and no real I/O.
+/// Implementations may wrap a pure pipeline, but the replay harness itself does
+/// not depend on the pipeline module and the pipeline does not depend on the
+/// fixtures. Implementations must be deterministic: the harness gives them a
+/// fixed clock tick and no real I/O.
 ///
 /// Egress contract: a Forwarded packet must be written unchanged exactly once, an
-/// Injected packet must be written at least once, and a Dropped packet must not
-/// be written. The runner verifies that contract per packet and counts any
-/// disagreement as an egress violation.
+/// Injected packet must write at least one record that differs from the input,
+/// and a Dropped packet must not be written. The runner verifies that contract
+/// per packet and counts any disagreement as an egress violation.
 pub trait ReplayHandler {
     /// Handles one packet and reports what happened to it.
     fn handle(
