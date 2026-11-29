@@ -78,15 +78,26 @@ Escape hatch на `windivert-sys` описан ниже.
 - `BOOL` — это `i32`, а не Rust `bool`; `HANDLE` — `*mut c_void`; C `enum` —
   `i32`; `UINT` — `u32`, `INT16` — `i16`, `UINT64` — `u64`.
 - Ошибки не маппятся в binding: адаптер (`crates/adpi-win/src/divert.rs`)
-  читает `GetLastError` сразу после `FALSE` и кладёт код в
+  читает `GetLastError` (`kernel32`, не экспорт WinDivert: функция
+  возвращает thread-local код последней ошибки вызывающего потока, который
+  выставил упавший вызов) сразу после `FALSE` и кладёт код в
   `DivertError::{Open, Param, Recv, Send}`. `win32_reason` переводит 5
   (`access denied`), 577 (`invalid image hash`) и 1060 (`service does
   not exist`) в диагностическое сообщение; остальные коды остаются числом.
-- `WINDIVERT_PARAM_QUEUE_LENGTH` драйвер принимает только в 32..=16384
-  (`WINDIVERT_PARAM_QUEUE_LENGTH_MIN/MAX`), а конфигурация разрешает
-  64..=65536. Адаптер зажимает эффективное значение перед `WinDivertSetParam`
-  (`effective_queue_length`), а не отказывает в открытии handle: отказ
-  оставил бы перехваченные пакеты без обработки.
+  Сбои до вызова драйвера помечаются `NO_WIN32_CODE` и печатаются как
+  «the failure happened before the WinDivert call».
+- `WINDIVERT_PARAM_QUEUE_LENGTH` в `windivert.h` v2.2.2: default 4096,
+  минимум 32, максимум 16384; значение вне диапазона `WinDivertSetParam`
+  отклоняет (`FALSE`, `ERROR_INVALID_PARAMETER`), и handle остаётся с прежней
+  очередью. Конфигурация разрешает `64..=65536`, поэтому границы разведены:
+  `adpi-config` **отклоняет** capacity вне `64..=65536` как ошибку оператора,
+  а адаптер **зажимает** эффективное значение в `32..=16384`
+  (`effective_queue_length`) перед `WinDivertSetParam`. Отказ открывать handle
+  из-за размера очереди превратил бы допустимую настройку в неработающий
+  перехват, тогда как зажатое значение остаётся ограниченным драйвером;
+  in-flight предел адаптера по-прежнему определяется конфигурацией. Границы
+  закреплены `binding_compile` (`param_range`) и граничными тестами
+  `mock_ffi` (ниже минимума, минимум, максимум, выше максимума).
 
 ### 5. Layout `WINDIVERT_ADDRESS`
 
@@ -223,11 +234,11 @@ Task 14 должен:
 **Обновление Task 10 (2026-11-29).** Адаптер реализован без реальной загрузки
 драйвера. `crates/adpi-win/src/divert.rs` принимает таблицу
 `WinDivertBinding` из восьми указателей на функции: семь функций WinDivert и
-`GetLastError` из `kernel32` для кода отказа. Production-загрузчик
-`LoadLibraryW`/`GetProcAddress` будет реализован в сервисном слое
-(Task 14), тесты подставляют mock. Крейт по-прежнему не содержит `#[link]` и
-не ссылается на символы WinDivert, поэтому тестовые бинарники линкуются без
-импорт-библиотеки и DLL
+`GetLastError` из `kernel32` (не экспорт WinDivert) для кода отказа.
+Production-загрузчик `LoadLibraryW`/`GetProcAddress` будет реализован в
+сервисном слое (Task 14), тесты подставляют mock. Крейт по-прежнему не
+содержит `#[link]` и не ссылается на символы WinDivert, поэтому тестовые
+бинарники линкуются без импорт-библиотеки и DLL
 (`objdump -p mock_ffi.exe`: `WINDIVERT_IMPORTS=0`). Пункты 1–4 этого раздела
 (официальная импорт-библиотека, `#[link]`/загрузчик, `objdump`/`nm`,
 согласованное окно с драйвером) переносятся на Task 14 и остаются

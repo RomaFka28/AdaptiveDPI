@@ -21,7 +21,7 @@ use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
 use adpi_win::binding::{self, Address, AddressBody, Bool, DataNetwork, Handle, Layer, Param};
 use adpi_win::divert::{
     effective_queue_length, filter_cstring, win32_reason, AdapterStats, DivertError,
-    WinDivertBinding, WindowsPacketSource, MAX_DIRECT_DRAIN,
+    WinDivertBinding, WindowsPacketSource, MAX_DIRECT_DRAIN, NO_WIN32_CODE,
 };
 use adpi_win::filter::build_filter;
 use adpi_win::metrics::{CLOSE_TIMEOUT_METRIC, LOST_PACKET_METRIC, SHUTDOWN_FAILURE_METRIC};
@@ -1135,6 +1135,39 @@ fn adapter_stats_expose_close_diagnostics_for_metrics() {
     assert_eq!(LOST_PACKET_METRIC, "adapter.lost_packets");
     assert_eq!(CLOSE_TIMEOUT_METRIC, "adapter.close_timeouts");
     assert_eq!(SHUTDOWN_FAILURE_METRIC, "adapter.shutdown_failures");
+}
+
+#[test]
+fn errors_before_the_driver_call_have_a_stable_message() {
+    assert_eq!(
+        DivertError::Send {
+            code: NO_WIN32_CODE,
+        }
+        .to_string(),
+        "WinDivertSend failed: the failure happened before the WinDivert call"
+    );
+    assert_eq!(
+        DivertError::Recv {
+            code: NO_WIN32_CODE,
+        }
+        .to_string(),
+        "WinDivertRecv failed: the failure happened before the WinDivert call"
+    );
+    assert_eq!(
+        DivertError::Param {
+            param: binding::param::QUEUE_LENGTH,
+            code: NO_WIN32_CODE,
+        }
+        .to_string(),
+        "WinDivert parameter 0 failed: the failure happened before the WinDivert call"
+    );
+
+    // Настоящий код Win32 по-прежнему читается вместе с причиной.
+    assert_eq!(
+        DivertError::Send { code: 5 }.to_string(),
+        "WinDivertSend failed: Win32 error 5 \
+         (access denied: the driver requires administrator rights)"
+    );
 }
 
 #[test]

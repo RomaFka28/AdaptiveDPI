@@ -8,19 +8,23 @@
 //! # What this module deliberately does not do
 //!
 //! * It does not carry `#[link(name = "WinDivert")]`. Declaring a foreign item
-//!   is a compile-time ABI statement only; without the attribute the linker
-//!   never searches for `WinDivert.lib` and the loader never opens
-//!   `WinDivert.dll`. Tests and CI therefore compile and link without any
-//!   vendor binary. GNU link validation against an official import library and
-//!   the dynamic loader are deferred to Task 14 (see
+//!   is a compile-time ABI statement only: no import library is consulted and
+//!   no `WinDivert.dll` is opened by this crate or by its tests, so test
+//!   binaries link and run without any vendor binary. Run-time resolution of
+//!   these exports does not exist yet: a production loader based on
+//!   `LoadLibraryW`/`GetProcAddress` is still missing, and GNU link
+//!   validation, dynamic loading and the live driver window are Task 14 (see
 //!   `docs/adr/0001-windivert-binding.md`).
-//! * It does not translate errors. The only non-WinDivert declaration here is
-//!   `GetLastError` (`kernel32`), so the adapter can capture the Win32 code of
-//!   a failing call immediately, before any later Win32 call overwrites it.
+//! * It does not translate errors. A failing WinDivert call sets the calling
+//!   thread's Win32 last-error slot and returns `FALSE`; `GetLastError` from
+//!   `kernel32` reads that slot. The declaration lives here so the adapter can
+//!   carry its address in the function table and read the code immediately
+//!   after the failure, before another Win32 call on the same thread replaces
+//!   it.
 //! * It does not open a handle, install or start the driver, or call any
 //!   WinDivert function. The `extern` block is a signature catalogue; the
-//!   function-pointer aliases are the intended entry point for a later
-//!   `LoadLibraryW`/`GetProcAddress` loader.
+//!   function-pointer aliases are the entry point for the production loader
+//!   that Task 14 still has to add.
 //!
 //! # Unsafe invariants the caller must uphold
 //!
@@ -697,11 +701,13 @@ extern "C" {
     ) -> Bool;
 }
 
-// `GetLastError` is not part of WinDivert: it comes from `kernel32`. It is
-// declared here so the adapter can take its address into the function table
-// and read the code of a failed call before any other Win32 call runs.
+// `GetLastError` is a `kernel32` function, not a WinDivert export: WinDivert
+// sets the calling thread's last-error slot when it returns FALSE, and
+// `GetLastError` reads that slot. The declaration is here so the adapter can
+// take its address into the function table.
 extern "system" {
-    /// `DWORD GetLastError(void)` from `kernel32`.
+    /// `DWORD GetLastError(void)` from `kernel32`: the calling thread's
+    /// last-error code.
     pub fn GetLastError() -> u32;
 }
 
@@ -777,8 +783,8 @@ pub type WinDivertHelperCalcChecksumsFn = unsafe extern "C" fn(
     flags: u64,
 ) -> Bool;
 
-/// `GetLastError` signature (`kernel32`, not WinDivert).
+/// `GetLastError` signature: `kernel32`, not a WinDivert export.
 ///
-/// The adapter reads the code straight after a `FALSE` return, before any
-/// other Win32 call can overwrite the per-thread value.
+/// The adapter calls it immediately after a failing WinDivert call, while the
+/// calling thread's last-error slot still holds that call's code.
 pub type WinDivertGetLastErrorFn = unsafe extern "system" fn() -> u32;

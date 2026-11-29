@@ -45,16 +45,18 @@
 //!
 //! Все вызовы WinDivert идут через таблицу `WinDivertBinding`, поэтому тесты
 //! подставляют mock и не загружают драйвер. Крейт не ссылается на символы
-//! WinDivert: таблицу будет собирать загрузчик `WinDivert.dll` в сервисном
-//! слое (Task 14). Каждый `unsafe`-блок сопровождается SAFETY-комментарием.
+//! WinDivert и не открывает `WinDivert.dll`: production-загрузчик, который
+//! заполнит таблицу через `LoadLibraryW`/`GetProcAddress`, ещё не написан —
+//! это Task 14. Каждый `unsafe`-блок сопровождается SAFETY-комментарием.
 //!
 //! # Диагностика
 //!
-//! Каждый отказ WinDivert превращается в `DivertError` с кодом Win32,
-//! прочитанным из `GetLastError` сразу после `FALSE`: shutdown и close
-//! в пути очистки перезаписали бы код, и `access denied` (5), `invalid
-//! image hash` (577) и `service does not exist` (1060) стали бы
-//! неразличимы.
+//! Каждый отказ WinDivert превращается в `DivertError` с кодом, который
+//! `kernel32!GetLastError` читает из thread-local слота вызывающего потока.
+//! Читать нужно сразу после `FALSE`: shutdown и close в пути очистки
+//! заменили бы код, и `access denied` (5), `invalid image hash` (577) и
+//! `service does not exist` (1060) стали бы неразличимы. Сбои до вызова
+//! драйвера помечаются `NO_WIN32_CODE` и печатаются без «Win32 error 0».
 
 use std::ffi::CString;
 use std::fmt;
@@ -107,7 +109,10 @@ pub const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 /// WinDivert (например, пакет длиннее `UINT`).
 ///
 /// `GetLastError` в этом случае не читается, поэтому код равен нулю и
-/// причиной Win32 не является.
+/// причиной Win32 не является. Настоящий отказ драйвера нулём не приходит:
+/// по документации WinDivert сообщает причину через `GetLastError` при
+/// `FALSE`. В диагностике такой код печатается как «the failure happened
+/// before the WinDivert call», а не как «Win32 error 0».
 pub const NO_WIN32_CODE: u32 = 0;
 
 /// Сколько пакетов `recv` может вернуть direct за один вызов.
@@ -183,7 +188,14 @@ pub const fn win32_reason(code: u32) -> Option<&'static str> {
 }
 
 /// Дописывает `Win32 error N` и, если код известен, его причину.
+///
+/// [`NO_WIN32_CODE`] не печатается как «Win32 error 0»: нулевой код
+/// означает сбой до вызова драйвера, и оператору нужен именно этот факт,
+/// а не бессмысленный номер. Формулировка фиксирована тестом.
 fn write_win32_code(f: &mut fmt::Formatter<'_>, code: u32) -> fmt::Result {
+    if code == NO_WIN32_CODE {
+        return f.write_str(": the failure happened before the WinDivert call");
+    }
     write!(f, ": Win32 error {code}")?;
     match win32_reason(code) {
         Some(reason) => write!(f, " ({reason})"),
@@ -317,10 +329,11 @@ impl AdapterStats {
 
 /// Таблица функций WinDivert, которую внедряет вызывающий код.
 ///
-/// Production-загрузчик (`LoadLibraryW`/`GetProcAddress`) будет
-/// реализован в сервисном слое (Task 14): этот крейт объявляет только
-/// сигнатуры и никогда не ссылается на символы WinDivert, поэтому тестовые
-/// бинарники линкуются без `WinDivert.lib` и без `WinDivert.dll`.
+/// Заполнять её будет production-загрузчик (`LoadLibraryW`/`GetProcAddress`)
+/// в сервисном слое; сейчас его нет — это Task 14, поэтому таблицу собирают
+/// только mock'и. Крейт объявляет только сигнатуры и никогда не ссылается на
+/// символы WinDivert, поэтому тестовые бинарники линкуются без
+/// `WinDivert.lib` и без `WinDivert.dll`.
 #[derive(Clone, Copy)]
 pub struct WinDivertBinding {
     /// `WinDivertOpen`.
@@ -337,18 +350,20 @@ pub struct WinDivertBinding {
     pub set_param: WinDivertSetParamFn,
     /// `WinDivertGetParam`.
     pub get_param: WinDivertGetParamFn,
-    /// `GetLastError` из `kernel32`, а не WinDivert.
+    /// `GetLastError` из `kernel32`, а не экспорт WinDivert.
     ///
-    /// Адаптер читает код через этот указатель сразу после `FALSE`:
-    /// Win32 хранит код в потоке и перезаписывает его следующим вызовом.
+    /// Возвращает код последней ошибки вызывающего потока. WinDivert при
+    /// отказе выставляет этот слот и возвращает `FALSE`, поэтому адаптер
+    /// читает код сразу после отказа, пока другой Win32-вызов в том же
+    /// потоке его не заменил.
     pub get_last_error: WinDivertGetLastErrorFn,
 }
 
 impl WinDivertBinding {
     /// Собирает таблицу из уже загруженных указателей на функции.
     ///
-    /// Последний указатель — `GetLastError` из `kernel32`: загрузчик берёт
-    /// его адрес так же, как адреса функций драйвера.
+    /// Последний указатель — `GetLastError` из `kernel32`: будущий загрузчик
+    /// возьмёт его адрес так же, как адреса функций драйвера.
     #[allow(clippy::too_many_arguments)] // Таблица ровно из восьми C-указателей.
     #[must_use]
     pub const fn new(
@@ -858,10 +873,12 @@ fn verify_version(channel: &Channel) -> Result<(), DivertError> {
     Ok(())
 }
 
-/// Читает Win32-код последнего отказа.
+/// Читает код последнего отказа драйвера.
 ///
-/// Вызывать разрешено только сразу после `FALSE`: Win32 хранит код в
-/// потоке, и любой следующий вызов перезапишет его.
+/// `GetLastError` возвращает значение thread-local слота вызывающего
+/// потока, которое выставил упавший вызов WinDivert. Читать можно только
+/// сразу после `FALSE`: любой следующий Win32-вызов в этом потоке может
+/// заменить код.
 fn last_error(ffi: WinDivertBinding) -> u32 {
     // SAFETY: GetLastError не принимает аргументов и не трогает память
     // вызывающего.
