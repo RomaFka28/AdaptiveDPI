@@ -16,13 +16,13 @@ pub const MAX_LOG_TAIL_LINES: u32 = 10_000;
 pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 
 /// Команда раздела config.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigCommand {
     /// Проверить кандидата без активации.
     Validate,
-    /// Применить проверенного кандидата.
-    Apply,
+    /// Применить проверенного кандидата из указанного каталога.
+    Apply(String),
 }
 
 /// Команда раздела domains.
