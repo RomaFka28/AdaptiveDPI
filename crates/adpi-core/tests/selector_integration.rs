@@ -606,8 +606,8 @@ fn unknown_domain_and_empty_candidates_fail_open() {
         None
     );
     assert!(
-        pipeline.controller().domain_state(&unknown).is_some(),
-        "the classified Host must reach the selector"
+        pipeline.controller().domain_state(&unknown).is_none(),
+        "a domain without candidates must stay direct without allocating selector state"
     );
     assert_eq!(metrics.counter(METRIC_DIRECT), 2);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
@@ -642,8 +642,8 @@ fn unknown_domain_and_empty_candidates_fail_open() {
         None
     );
     assert!(
-        pipeline.controller().domain_state(&domain).is_some(),
-        "the classified domain must reach the selector"
+        pipeline.controller().domain_state(&domain).is_none(),
+        "an empty candidate list must stay direct without allocating selector state"
     );
     assert_eq!(metrics.counter(METRIC_DIRECT), 2);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
