@@ -87,7 +87,7 @@ pub use filter::build_filter;
 pub use installer::{
     InstallOptions, InstallRecord, InstallReport, Installer, InstallerHost, UninstallReport,
     CONFIG_FILES, INSTALL_RECORD_FILE, INSTALL_RECORD_MAX_BYTES, INSTALL_RECORD_SCHEMA_VERSION,
-    OWNER_SID_FILE, PRODUCT_NAME, SERVICE_BINARY_FILE,
+    MAX_INSTALL_ID_BYTES, OWNER_SID_FILE, PRODUCT_NAME, SERVICE_BINARY_FILE,
 };
 #[cfg(windows)]
 pub use installer_windows::WindowsInstallerHost;

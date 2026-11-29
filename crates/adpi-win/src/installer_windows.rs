@@ -13,14 +13,16 @@
 //!
 //! The Event Log source lives at the fixed key
 //! `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\AdaptiveDPI`.
-//! An existing key is never adopted: unregister removes it only when its
-//! `EventMessageFile` points at this product's service binary.
+//! Registration accepts only a newly created key and stores a per-install
+//! marker next to `EventMessageFile`. An existing key is never modified, and
+//! unregister removes the source only when both the marker and the message file
+//! belong to the install passed by the caller.
 
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
@@ -48,11 +50,13 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
-use crate::installer::{validated_owner_sid, PRODUCT_NAME, SERVICE_BINARY_FILE};
+use crate::installer::{valid_install_id, validated_owner_sid, SERVICE_BINARY_FILE};
+use crate::owner_file::{read_owner_sid, OwnerFilePolicy};
 use crate::service_manager::{Scm, ServiceControlError};
 use crate::service_manager_windows::WindowsScm;
 
 pub use crate::owner_file::MAX_OWNER_SID_BYTES;
+pub use windows_sys::Win32::System::Registry::{REG_CREATED_NEW_KEY, REG_OPENED_EXISTING_KEY};
 
 /// Protected DACL for the install root.
 ///
@@ -74,6 +78,9 @@ pub const EVENT_LOG_SOURCE_KEY: &str =
 /// Event Log source key relative to HKLM.
 pub const EVENT_LOG_SOURCE_SUBKEY: &str =
     r"SYSTEM\CurrentControlSet\Services\EventLog\Application\AdaptiveDPI";
+
+/// Value name that carries the per-install Event Log ownership marker.
+pub const EVENT_LOG_MARKER_VALUE: &str = "AdpiInstallId";
 
 const EVENT_MESSAGE_FILE_VALUE: &str = "EventMessageFile";
 const TYPES_SUPPORTED_VALUE: &str = "TypesSupported";
@@ -389,7 +396,39 @@ pub fn write_owner_sid_file(path: &Path, sid: &str) -> Result<(), ServiceControl
             path.display()
         )));
     }
-    Ok(())
+
+    // The file is only usable when the service can read it back under the
+    // default owner policy. A mismatch or read error removes the file, so the
+    // install fails closed instead of leaving an untrusted owner.sid behind.
+    verify_owner_sid_file(path, &sid)
+}
+
+/// Verifies a written `owner.sid` through the default owner policy.
+///
+/// The expected value must match exactly. Any read error or mismatch removes
+/// the file and returns an error, because the service would refuse to start
+/// with an owner.sid it cannot trust.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] when the file cannot be read back or its
+/// value differs from `expected`.
+pub fn verify_owner_sid_file(path: &Path, expected: &str) -> Result<(), ServiceControlError> {
+    match read_owner_sid(path, &OwnerFilePolicy::default()) {
+        Ok(actual) if actual == expected => Ok(()),
+        Ok(actual) => {
+            let _ = std::fs::remove_file(path);
+            Err(io_error(format!(
+                "owner.sid read-back returned {actual:?}, expected {expected:?}; the file was removed"
+            )))
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(path);
+            Err(io_error(format!(
+                "owner.sid cannot be verified after writing: {error}; the file was removed"
+            )))
+        }
+    }
 }
 
 /// Windows installer host: SCM backend plus ACL, owner.sid and Event Log
@@ -439,50 +478,94 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
         write_owner_sid_file(path, sid)
     }
 
-    fn register_event_log(&self) -> Result<(), ServiceControlError> {
-        register_event_log_source(&event_log_message_file())
+    fn register_event_log(
+        &self,
+        install_root: &Path,
+        install_id: &str,
+    ) -> Result<(), ServiceControlError> {
+        register_event_log_source(install_root, install_id)
     }
 
-    fn unregister_event_log(&self) -> Result<(), ServiceControlError> {
-        unregister_event_log_source(&event_log_message_file())
+    fn unregister_event_log(
+        &self,
+        install_root: &Path,
+        install_id: &str,
+    ) -> Result<(), ServiceControlError> {
+        unregister_event_log_source(install_root, install_id)
     }
 }
 
-fn event_log_message_file() -> PathBuf {
-    let program_files = std::env::var_os("ProgramFiles")
-        .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from);
-    program_files.join(PRODUCT_NAME).join(SERVICE_BINARY_FILE)
-}
-
-fn register_event_log_source(binary: &Path) -> Result<(), ServiceControlError> {
-    let subkey = wide_str(EVENT_LOG_SOURCE_SUBKEY);
-    let mut key: HKEY = null_mut();
-    // SAFETY: the subkey is NUL-terminated and the key handle is closed below.
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            subkey.as_ptr(),
-            0,
-            KEY_READ | KEY_WOW64_64KEY,
-            &mut key,
-        )
-    };
-    if opened == ERROR_SUCCESS {
-        // SAFETY: the handle was opened above.
-        unsafe {
-            RegCloseKey(key);
-        }
+/// Rejects every disposition except a newly created Event Log key.
+///
+/// `RegCreateKeyExW` reports either a newly created key or an existing one;
+/// only the former may be modified. Checking the disposition instead of
+/// pre-opening the key closes the race between the existence check and the
+/// create.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for an existing key or an unexpected
+/// disposition.
+pub fn require_new_event_log_key(disposition: u32) -> Result<(), ServiceControlError> {
+    if disposition == REG_CREATED_NEW_KEY {
+        return Ok(());
+    }
+    if disposition == REG_OPENED_EXISTING_KEY {
         return Err(io_error(format!(
-            "{EVENT_LOG_SOURCE_KEY} already exists; refusing to overwrite a foreign Event Log source"
+            "{EVENT_LOG_SOURCE_KEY} already exists; refusing to modify an existing Event Log source"
         )));
     }
-    if opened != ERROR_FILE_NOT_FOUND {
-        return Err(registry_error("RegOpenKeyExW", opened));
-    }
+    Err(io_error(format!(
+        "RegCreateKeyExW returned unexpected disposition {disposition}"
+    )))
+}
 
+/// Returns Ok only when a registered Event Log source belongs to this install.
+///
+/// The marker must equal `install_id` exactly and the message file must be
+/// `install_root` joined with the service binary name. Both checks are
+/// case-insensitive only for the path, never for the marker.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] when the marker or the message file
+/// belongs to another install or product.
+pub fn event_log_source_matches(
+    registered_message_file: &str,
+    registered_marker: &str,
+    install_root: &Path,
+    install_id: &str,
+) -> Result<(), ServiceControlError> {
+    if install_id.is_empty() || registered_marker != install_id {
+        return Err(io_error(format!(
+            "{EVENT_LOG_SOURCE_KEY} carries a different install marker; refusing to delete it"
+        )));
+    }
+    let expected = install_root.join(SERVICE_BINARY_FILE);
+    if !registered_message_file.eq_ignore_ascii_case(&expected.to_string_lossy()) {
+        return Err(io_error(format!(
+            "{EVENT_LOG_SOURCE_KEY} points at {registered_message_file:?}, not this install's service binary; refusing to delete it"
+        )));
+    }
+    Ok(())
+}
+
+fn register_event_log_source(
+    install_root: &Path,
+    install_id: &str,
+) -> Result<(), ServiceControlError> {
+    if !valid_install_id(install_id) {
+        return Err(io_error(format!(
+            "install id {install_id:?} is not a valid Event Log marker"
+        )));
+    }
+    let binary = install_root.join(SERVICE_BINARY_FILE);
+    let subkey = wide_str(EVENT_LOG_SOURCE_SUBKEY);
+    let mut key: HKEY = null_mut();
     let mut disposition = 0u32;
     // SAFETY: the subkey is NUL-terminated, no class and no security
-    // attributes are needed for a fixed machine key.
+    // attributes are needed for a fixed machine key, and the handle is closed
+    // by the guard below.
     let created = unsafe {
         RegCreateKeyExW(
             HKEY_LOCAL_MACHINE,
@@ -500,18 +583,29 @@ fn register_event_log_source(binary: &Path) -> Result<(), ServiceControlError> {
         return Err(registry_error("RegCreateKeyExW", created));
     }
     let guard = KeyGuard(key);
+    require_new_event_log_key(disposition)?;
 
-    let result = set_registry_string(key, EVENT_MESSAGE_FILE_VALUE, &binary.to_string_lossy())
+    // The marker goes first: a partial registration is then still provably
+    // owned by this install and rollback can delete it.
+    let result = set_registry_string(key, EVENT_LOG_MARKER_VALUE, install_id)
+        .and_then(|()| {
+            set_registry_string(key, EVENT_MESSAGE_FILE_VALUE, &binary.to_string_lossy())
+        })
         .and_then(|()| set_registry_dword(key, TYPES_SUPPORTED_VALUE, EVENT_LOG_TYPES));
     if let Err(error) = result {
         drop(guard);
+        // This call created the key, so deleting it cannot remove a foreign
+        // source.
         let _ = delete_event_log_key();
         return Err(error);
     }
     Ok(())
 }
 
-fn unregister_event_log_source(binary: &Path) -> Result<(), ServiceControlError> {
+fn unregister_event_log_source(
+    install_root: &Path,
+    install_id: &str,
+) -> Result<(), ServiceControlError> {
     let subkey = wide_str(EVENT_LOG_SOURCE_SUBKEY);
     let mut key: HKEY = null_mut();
     // SAFETY: the subkey is NUL-terminated and the key handle is closed below.
@@ -531,15 +625,16 @@ fn unregister_event_log_source(binary: &Path) -> Result<(), ServiceControlError>
         return Err(registry_error("RegOpenKeyExW", opened));
     }
     let guard = KeyGuard(key);
-    let registered = registry_string(key, EVENT_MESSAGE_FILE_VALUE);
+    let registered_message_file = registry_string(key, EVENT_MESSAGE_FILE_VALUE);
+    let registered_marker = registry_string(key, EVENT_LOG_MARKER_VALUE);
     drop(guard);
 
-    let registered = registered?;
-    if !registered.eq_ignore_ascii_case(&binary.to_string_lossy()) {
-        return Err(io_error(format!(
-            "{EVENT_LOG_SOURCE_KEY} belongs to another product; refusing to delete it"
-        )));
-    }
+    event_log_source_matches(
+        &registered_message_file?,
+        &registered_marker?,
+        install_root,
+        install_id,
+    )?;
     delete_event_log_key()
 }
 

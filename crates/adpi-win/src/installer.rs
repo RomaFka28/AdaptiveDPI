@@ -17,6 +17,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use adpi_config::{validate_bundle, ConfigBundle, DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE};
 use adpi_ipc::PipeAcl;
@@ -44,6 +46,9 @@ pub const INSTALL_RECORD_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum accepted size of `install.json`.
 pub const INSTALL_RECORD_MAX_BYTES: u64 = 8 * 1024;
+
+/// Maximum accepted length of the per-install Event Log marker.
+pub const MAX_INSTALL_ID_BYTES: usize = 64;
 
 /// Configuration documents copied into the data root.
 pub const CONFIG_FILES: [&str; 3] = [SERVICE_FILE, DOMAINS_FILE, STRATEGIES_FILE];
@@ -108,6 +113,12 @@ pub struct InstallRecord {
     pub product_version: String,
     /// Registered SCM service name.
     pub service_name: String,
+    /// Per-install identifier written as the Event Log ownership marker.
+    ///
+    /// Uninstall deletes the Event Log source only when the registered marker
+    /// equals this value, so a source that another install or product created
+    /// is never removed.
+    pub install_id: String,
     /// Directory that holds the service binary.
     pub install_root: PathBuf,
     /// Directory that holds configuration, `owner.sid` and this record.
@@ -132,6 +143,12 @@ impl InstallRecord {
             return Err(record_error(format!(
                 "service name {:?} does not match {SERVICE_NAME:?}",
                 self.service_name
+            )));
+        }
+        if !valid_install_id(&self.install_id) {
+            return Err(record_error(format!(
+                "install id {:?} is not a valid Event Log marker",
+                self.install_id
             )));
         }
         if self.install_root != options.install_root() {
@@ -187,11 +204,31 @@ pub trait InstallerHost: Send + Sync {
     /// Creates the data root with its restrictive ACL.
     fn prepare_data_root(&self, path: &Path) -> Result<(), ServiceControlError>;
     /// Writes `owner.sid` with a protected DACL and an installer-owned owner.
+    ///
+    /// The implementation must read the file back through
+    /// [crate::owner_file::read_owner_sid] with
+    /// [crate::owner_file::OwnerFilePolicy::default] and fail closed when the
+    /// value differs or cannot be verified.
     fn write_owner_sid(&self, path: &Path, sid: &str) -> Result<(), ServiceControlError>;
-    /// Registers the fixed AdaptiveDPI Event Log source.
-    fn register_event_log(&self) -> Result<(), ServiceControlError>;
-    /// Removes the fixed AdaptiveDPI Event Log source.
-    fn unregister_event_log(&self) -> Result<(), ServiceControlError>;
+    /// Registers the fixed AdaptiveDPI Event Log source for this install.
+    ///
+    /// `install_id` is stored in the source as the ownership marker and must
+    /// be verified again by [InstallerHost::unregister_event_log]. The
+    /// implementation must create a new key only and never modify an existing
+    /// source; the message file is `install_root` joined with the service
+    /// binary name.
+    fn register_event_log(
+        &self,
+        install_root: &Path,
+        install_id: &str,
+    ) -> Result<(), ServiceControlError>;
+    /// Removes the AdaptiveDPI Event Log source only when both the marker and
+    /// the message file belong to this install.
+    fn unregister_event_log(
+        &self,
+        install_root: &Path,
+        install_id: &str,
+    ) -> Result<(), ServiceControlError>;
 }
 
 /// Installer orchestrator over an [InstallerHost].
@@ -236,9 +273,17 @@ impl<'a> Installer<'a> {
         ensure_absent(&data_root, "data root")?;
 
         let user_sid = validated_owner_sid(&self.host.current_user_sid()?)?;
+        let install_id = new_install_id();
 
         let mut created = CreatedArtifacts::default();
-        match self.install_artifacts(options, &install_root, &data_root, &user_sid, &mut created) {
+        match self.install_artifacts(
+            options,
+            &install_root,
+            &data_root,
+            &user_sid,
+            &install_id,
+            &mut created,
+        ) {
             Ok(service_state) => Ok(InstallReport {
                 install_root,
                 data_root,
@@ -254,8 +299,10 @@ impl<'a> Installer<'a> {
     /// Stops and removes the service, then removes only the files this
     /// installer recorded.
     ///
-    /// The install record must match the expected schema, service name and
-    /// exact paths. A stop failure leaves every file in place.
+    /// The install record must match the expected schema, service name,
+    /// install id and exact paths. A stop failure leaves every file in place.
+    /// The record itself is removed after the log and install-root cleanup and
+    /// immediately before the data root, so a partial cleanup stays retryable.
     ///
     /// # Errors
     ///
@@ -288,10 +335,11 @@ impl<'a> Installer<'a> {
             self.host.scm().delete()?;
         }
 
-        self.host.unregister_event_log()?;
+        self.host
+            .unregister_event_log(&install_root, &record.install_id)?;
 
         remove_owned_file(&install_root.join(SERVICE_BINARY_FILE))?;
-        for name in data_root_files() {
+        for name in data_root_files_without_record() {
             remove_owned_file(&data_root.join(&name))?;
         }
         let logs = data_root.join(LOG_DIRECTORY);
@@ -300,6 +348,9 @@ impl<'a> Installer<'a> {
         }
         remove_owned_directory(&logs)?;
         remove_owned_directory(&install_root)?;
+        // The record stays until every other artifact is gone, so a failure in
+        // the log or install-root cleanup leaves a retryable uninstall behind.
+        remove_owned_file(&data_root.join(INSTALL_RECORD_FILE))?;
         remove_owned_directory(&data_root)?;
 
         Ok(UninstallReport {
@@ -330,6 +381,7 @@ impl<'a> Installer<'a> {
         install_root: &Path,
         data_root: &Path,
         user_sid: &str,
+        install_id: &str,
         created: &mut CreatedArtifacts,
     ) -> Result<ServiceState, ServiceControlError> {
         self.host.prepare_install_root(install_root)?;
@@ -359,8 +411,11 @@ impl<'a> Installer<'a> {
         self.host.write_owner_sid(&owner_sid, user_sid)?;
         created.data_files.push(owner_sid);
 
-        self.host.register_event_log()?;
-        created.event_log = true;
+        // Record the attempt before the call: a partially registered source
+        // (for example, the key exists but a value write failed) must still be
+        // cleaned up by rollback.
+        created.event_log = Some((install_root.to_path_buf(), install_id.to_owned()));
+        self.host.register_event_log(install_root, install_id)?;
 
         self.host.scm().create(&binary)?;
         created.service = true;
@@ -379,6 +434,7 @@ impl<'a> Installer<'a> {
             schema_version: INSTALL_RECORD_SCHEMA_VERSION,
             product_version: env!("CARGO_PKG_VERSION").to_owned(),
             service_name: SERVICE_NAME.to_owned(),
+            install_id: install_id.to_owned(),
             install_root: install_root.to_path_buf(),
             data_root: data_root.to_path_buf(),
         };
@@ -400,9 +456,8 @@ impl<'a> Installer<'a> {
             created.service = false;
             let _ = self.host.scm().delete();
         }
-        if created.event_log {
-            created.event_log = false;
-            let _ = self.host.unregister_event_log();
+        if let Some((install_root, install_id)) = created.event_log.take() {
+            let _ = self.host.unregister_event_log(&install_root, &install_id);
         }
         while let Some(path) = created.data_files.pop() {
             let _ = remove_owned_file(&path);
@@ -425,7 +480,7 @@ struct CreatedArtifacts {
     data_root: Option<PathBuf>,
     install_files: Vec<PathBuf>,
     data_files: Vec<PathBuf>,
-    event_log: bool,
+    event_log: Option<(PathBuf, String)>,
     service: bool,
     record: Option<PathBuf>,
 }
@@ -475,20 +530,37 @@ pub fn write_install_record(
         ServiceControlError::Io(format!("install record cannot be serialized: {error}"))
     })?;
     let temporary = path.with_file_name(format!("{INSTALL_RECORD_FILE}.tmp"));
-    fs::write(&temporary, &bytes).map_err(|error| {
-        ServiceControlError::Io(format!(
-            "{} cannot be written: {error}",
-            temporary.display()
-        ))
-    })?;
-    if let Err(error) = fs::rename(&temporary, path) {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| {
+            ServiceControlError::Io(format!(
+                "{} cannot be created: {error}",
+                temporary.display()
+            ))
+        })?;
+    if let Err(error) = io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&temporary);
         return Err(ServiceControlError::Io(format!(
-            "{} cannot be replaced: {error}",
-            path.display()
+            "{} cannot be written: {error}",
+            temporary.display()
         )));
     }
-    Ok(())
+    drop(file);
+
+    // A hard link fails when the destination already exists, unlike
+    // std::fs::rename which replaces it on Windows. The record is created once
+    // and must never overwrite an existing file.
+    let linked = fs::hard_link(&temporary, path);
+    let _ = fs::remove_file(&temporary);
+    linked.map_err(|error| {
+        ServiceControlError::Io(format!(
+            "{} cannot be created without overwriting it: {error}",
+            path.display()
+        ))
+    })
 }
 
 /// Validates and canonicalizes the interactive user SID.
@@ -703,12 +775,19 @@ fn verify_root_entries(
     Ok(())
 }
 
-/// Files below the data root that belong to this product, with the install
-/// record last so a partial uninstall stays retryable.
-fn data_root_files() -> Vec<String> {
+/// Files below the data root that belong to this product, without the install
+/// record. The record is removed last during uninstall.
+fn data_root_files_without_record() -> Vec<String> {
     let mut files: Vec<String> = CONFIG_FILES.iter().map(ToString::to_string).collect();
     files.push(OWNER_SID_FILE.to_owned());
     files.extend(SERVICE_STATE_FILES.iter().map(ToString::to_string));
+    files
+}
+
+/// Every file below the data root that this product may own, including the
+/// install record.
+fn data_root_files() -> Vec<String> {
+    let mut files = data_root_files_without_record();
     files.push(INSTALL_RECORD_FILE.to_owned());
     files
 }
@@ -755,4 +834,33 @@ fn is_reparse(metadata: &fs::Metadata) -> bool {
 
 fn record_error(message: impl Into<String>) -> ServiceControlError {
     ServiceControlError::InstallRecord(message.into())
+}
+
+/// Generates the per-install Event Log ownership marker.
+///
+/// Nanoseconds since the epoch, the process id and a process-local counter are
+/// combined so two installs on one machine never share a marker. No external
+/// randomness is available or required: the marker protects against deleting a
+/// key this install did not register, not against a hostile local
+/// administrator.
+fn new_install_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!(
+        "{nanos:x}-{:x}-{:x}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Returns true for a marker this installer could have generated.
+#[must_use]
+pub fn valid_install_id(install_id: &str) -> bool {
+    !install_id.is_empty()
+        && install_id.len() <= MAX_INSTALL_ID_BYTES
+        && install_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
