@@ -130,7 +130,7 @@ WinDivert по умолчанию удаляет перехваченный па
 
 Мутирующие команды (config apply, domains add/remove, pause, resume, shutdown) требуют членства в Administrators и возвращают access_denied остальным. Владение каналом не даёт права менять состояние: неадминистратор-владелец остаётся read-only.
 
-В этой сборке packet pipeline не подключён: domains add/remove меняют только in-memory набор (ответ содержит applied=false, storage=memory_only), probe возвращает probe_unavailable, config apply возвращает config_apply_unavailable.
+В этой сборке packet pipeline не подключён. Установленная служба открывает FileConfigStore до привязки pipe: config apply проверяет и применяет TOML-кандидат в control-plane-снимок, но отвечает applied=false, потому что трафик не меняется; domains add/remove отклоняются кодом config_store_authoritative, а probe возвращает probe_unavailable. Ответ storage=memory_only относится только к автономному приложению без FileConfigStore.
 
 ## 7. Автовыбор стратегии
 

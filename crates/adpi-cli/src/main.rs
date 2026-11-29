@@ -4,7 +4,8 @@ use std::process::ExitCode;
 
 #[cfg(windows)]
 use adpi_cli::{
-    parse, render_help, run_with_streams, Cli, CliCommand, ExitCode as CliExitCode, RunResult,
+    parse, render_help, run_service_command, run_with_streams, Cli, CliCommand,
+    ExitCode as CliExitCode, RunResult, WindowsServiceRunner,
 };
 use adpi_ipc::transport::MemoryTransport;
 
@@ -75,12 +76,32 @@ fn requires_ipc(cli: &Cli) -> bool {
             CliCommand::Help
                 | CliCommand::ConfigValidate(_)
                 | CliCommand::Install
+                | CliCommand::Start
+                | CliCommand::Stop
                 | CliCommand::Uninstall
                 | CliCommand::Update { .. }
         )
 }
 
 fn run_cli(cli: &Cli) -> RunResult {
+    if matches!(
+        &cli.command,
+        CliCommand::Install | CliCommand::Start | CliCommand::Stop | CliCommand::Uninstall
+    ) {
+        #[cfg(windows)]
+        {
+            return run_service_command(cli, &WindowsServiceRunner);
+        }
+        #[cfg(not(windows))]
+        {
+            return adpi_cli::failure(
+                cli.json,
+                "service_unavailable",
+                "service commands are available only on Windows",
+            );
+        }
+    }
+
     if requires_ipc(cli) {
         #[cfg(windows)]
         {
@@ -140,6 +161,8 @@ mod tests {
             vec!["adpi", "help"],
             vec!["adpi", "config", "validate", "config"],
             vec!["adpi", "install"],
+            vec!["adpi", "start"],
+            vec!["adpi", "stop"],
             vec!["adpi", "uninstall"],
             vec!["adpi", "doctor", "--local"],
         ] {
