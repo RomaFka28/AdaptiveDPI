@@ -63,8 +63,10 @@ impl Default for ServiceConfig {
 
 /// Packet capture filter.
 ///
-/// The MVP captures IPv4 TCP only; the remaining switches exist so validation
-/// can reject an attempt to widen the filter.
+/// The MVP captures outbound IPv4 TCP only; the remaining switches exist so
+/// validation can reject an attempt to widen the filter. The Windows adapter
+/// narrows the generated WinDivert filter to outbound, non-loopback and
+/// non-impostor packets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilterConfig {
@@ -100,6 +102,10 @@ impl Default for FilterConfig {
 #[serde(deny_unknown_fields)]
 pub struct QueueConfig {
     /// Maximum number of packets waiting for processing.
+    ///
+    /// Validation accepts 64..=65536. The Windows adapter clamps the value it
+    /// passes to WinDivert to `WINDIVERT_PARAM_QUEUE_LENGTH` (32..=16384), so a
+    /// larger configured capacity only raises the adapter's in-flight bound.
     pub capacity: u32,
     /// Maximum number of packets processed per batch.
     pub batch_size: u32,

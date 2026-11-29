@@ -21,9 +21,10 @@ use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
 use adpi_win::binding::{self, Address, AddressBody, Bool, DataNetwork, Handle, Layer, Param};
 use adpi_win::divert::{
     effective_queue_length, filter_cstring, win32_reason, DivertError, WinDivertBinding,
-    WindowsPacketSource,
+    WindowsPacketSource, MAX_DIRECT_DRAIN,
 };
 use adpi_win::filter::build_filter;
+use adpi_win::watchdog::DEFAULT_FAILURE_LIMIT;
 
 /// Значение handle, которое возвращает mock: не null и не INVALID_HANDLE_VALUE.
 const MOCK_HANDLE: usize = 0x1000;
@@ -64,24 +65,52 @@ enum Event {
     /// Попытка чтения пакета.
     Recv,
     /// Попытка отправки пакета.
-    Send {
-        /// Байты пакета.
-        bytes: Vec<u8>,
-        /// Флаг Outbound в адресе.
-        outbound: bool,
-        /// Флаг Impostor в адресе.
-        impostor: bool,
-        /// Флаг IPChecksum в адресе.
-        ip_checksum: bool,
-        /// Флаг TCPChecksum в адресе.
-        tcp_checksum: bool,
-    },
+    Send(SentPacket),
     /// Остановка handle.
     Shutdown(i32),
     /// Закрытие handle.
     Close,
     /// Чтение `GetLastError` сразу после сбоя.
     GetLastError,
+}
+
+/// Полное описание пакета, которое адаптер передал в `WinDivertSend`.
+///
+/// Mock снимает все поля адреса, чтобы тест проверял, что метаданные захвата
+/// (направление, путь, индексы, время) доходят до драйвера целиком, а не
+/// только те флаги, которые удобно было проверить первыми.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SentPacket {
+    /// Байты пакета.
+    bytes: Vec<u8>,
+    /// Время захвата из адреса.
+    timestamp: i64,
+    /// Слой WinDivert.
+    layer: Layer,
+    /// Событие WinDivert.
+    event: i32,
+    /// Флаг Sniffed.
+    sniffed: bool,
+    /// Флаг Outbound.
+    outbound: bool,
+    /// Флаг Loopback.
+    loopback: bool,
+    /// Флаг Impostor.
+    impostor: bool,
+    /// Флаг IPv6.
+    ipv6: bool,
+    /// Флаг IPChecksum.
+    ip_checksum: bool,
+    /// Флаг TCPChecksum.
+    tcp_checksum: bool,
+    /// Флаг UDPChecksum.
+    udp_checksum: bool,
+    /// Индекс интерфейса.
+    if_idx: u32,
+    /// Индекс суб-интерфейса.
+    sub_if_idx: u32,
+    /// Зарезервированное поле адреса.
+    reserved2: u32,
 }
 
 /// План ответов mock'а.
@@ -107,6 +136,8 @@ struct Plan {
     fail_recv_forever: bool,
     /// Все send завершаются ошибкой.
     fail_send_forever: bool,
+    /// `WinDivertShutdown` возвращает FALSE.
+    shutdown_fails: bool,
     /// Код, который mock кладёт в `GetLastError` при сбое.
     fail_code: u32,
 }
@@ -124,6 +155,7 @@ impl Plan {
             send_failures: 0,
             fail_recv_forever: false,
             fail_send_forever: false,
+            shutdown_fails: false,
             fail_code: DEFAULT_FAIL_CODE,
         }
     }
@@ -248,15 +280,28 @@ extern "C" fn mock_send(
         unsafe { std::slice::from_raw_parts(packet.cast::<u8>(), packet_len as usize) }.to_vec();
     // SAFETY: адаптер передал валидный указатель на Address.
     let address = unsafe { *addr };
+    // SAFETY: адаптер открывает handle на слое NETWORK, поэтому WinDivert
+    // заполняет вариант Network; mock читает его как обычный тест адаптера.
+    let network = unsafe { address.body.network };
 
     let mut state = mock();
-    state.events.push(Event::Send {
+    state.events.push(Event::Send(SentPacket {
         bytes,
+        timestamp: address.timestamp,
+        layer: address.layer(),
+        event: address.event(),
+        sniffed: address.sniffed(),
         outbound: address.outbound(),
+        loopback: address.loopback(),
         impostor: address.impostor(),
+        ipv6: address.is_ipv6(),
         ip_checksum: address.ip_checksum(),
         tcp_checksum: address.tcp_checksum(),
-    });
+        udp_checksum: address.udp_checksum(),
+        if_idx: network.if_idx,
+        sub_if_idx: network.sub_if_idx,
+        reserved2: address.reserved2,
+    }));
     if state.plan.fail_send_forever {
         state.last_error = state.plan.fail_code;
         return binding::FALSE;
@@ -280,6 +325,9 @@ extern "C" fn mock_shutdown(_handle: Handle, how: i32) -> Bool {
     // Настоящий Win32-вызов перезаписал бы GetLastError — тест ловит адаптер,
     // который читает код уже после shutdown/close.
     state.last_error = 0;
+    if state.plan.shutdown_fails {
+        return binding::FALSE;
+    }
     binding::TRUE
 }
 
@@ -389,11 +437,13 @@ fn capture_address(timestamp: i64, extra_flags: u32) -> Address {
     }
 }
 
-fn sends(events: &[Event]) -> Vec<Event> {
+fn sends(events: &[Event]) -> Vec<SentPacket> {
     events
         .iter()
-        .filter(|event| matches!(event, Event::Send { .. }))
-        .cloned()
+        .filter_map(|event| match event {
+            Event::Send(packet) => Some(packet.clone()),
+            _ => None,
+        })
         .collect()
 }
 
@@ -454,16 +504,17 @@ fn open_configures_handle_then_recv_send_and_idempotent_close() {
         let state = mock();
         let sends = sends(&state.events);
         assert_eq!(sends.len(), 1);
-        assert_eq!(
-            sends[0],
-            Event::Send {
-                bytes: packet.clone(),
-                outbound: true,
-                impostor: false,
-                ip_checksum: true,
-                tcp_checksum: true,
-            }
-        );
+        assert_eq!(sends[0].bytes, packet);
+        assert_eq!(sends[0].timestamp, 11, "capture time is preserved");
+        assert_eq!(sends[0].if_idx, 7, "interface index is preserved");
+        assert_eq!(sends[0].sub_if_idx, 0);
+        assert!(sends[0].outbound);
+        assert!(!sends[0].impostor);
+        assert!(!sends[0].loopback);
+        assert!(!sends[0].sniffed);
+        assert!(sends[0].ip_checksum);
+        assert!(sends[0].tcp_checksum);
+        assert!(!sends[0].udp_checksum);
         let recv_pos = state
             .events
             .iter()
@@ -472,7 +523,7 @@ fn open_configures_handle_then_recv_send_and_idempotent_close() {
         let send_pos = state
             .events
             .iter()
-            .position(|event| matches!(event, Event::Send { .. }))
+            .position(|event| matches!(event, Event::Send(_)))
             .expect("send");
         assert!(recv_pos < send_pos, "recv must happen before send");
     }
@@ -581,34 +632,31 @@ fn impostor_and_loopback_packets_are_reinjected_direct() {
     let order: Vec<&Event> = state
         .events
         .iter()
-        .filter(|event| matches!(event, Event::Recv | Event::Send { .. }))
+        .filter(|event| matches!(event, Event::Recv | Event::Send(_)))
         .collect();
     assert_eq!(order.len(), 5, "recv, send, recv, send, recv");
     assert!(matches!(order[0], Event::Recv));
-    assert!(matches!(order[1], Event::Send { impostor: true, .. }));
+    assert!(matches!(
+        order[1],
+        Event::Send(SentPacket { impostor: true, .. })
+    ));
     assert!(matches!(order[2], Event::Recv));
     assert!(
         matches!(
             order[3],
-            Event::Send {
+            Event::Send(SentPacket {
                 impostor: false,
                 outbound: true,
                 ..
-            }
+            })
         ),
         "loopback packet keeps outbound direction"
     );
     assert!(matches!(order[4], Event::Recv));
 
     let direct = sends(&state.events);
-    match &direct[0] {
-        Event::Send { bytes, .. } => assert_eq!(bytes, &impostor),
-        _ => unreachable!(),
-    }
-    match &direct[1] {
-        Event::Send { bytes, .. } => assert_eq!(bytes, &loopback),
-        _ => unreachable!(),
-    }
+    assert_eq!(direct[0].bytes, impostor);
+    assert_eq!(direct[1].bytes, loopback);
 }
 
 #[test]
@@ -651,10 +699,7 @@ fn queue_limit_reinjects_the_overflow_packet_direct() {
     let state = mock();
     let direct = sends(&state.events);
     assert_eq!(direct.len(), 1);
-    match &direct[0] {
-        Event::Send { bytes, .. } => assert_eq!(bytes, &second),
-        _ => unreachable!(),
-    }
+    assert_eq!(direct[0].bytes, second);
 }
 
 #[test]
@@ -684,14 +729,8 @@ fn send_failure_falls_back_to_the_original_packet() {
     let state = mock();
     let attempts = sends(&state.events);
     assert_eq!(attempts.len(), 2, "failed attempt plus original");
-    match &attempts[0] {
-        Event::Send { bytes, .. } => assert_eq!(bytes, &modified.bytes),
-        _ => unreachable!(),
-    }
-    match &attempts[1] {
-        Event::Send { bytes, .. } => assert_eq!(bytes, &original),
-        _ => unreachable!(),
-    }
+    assert_eq!(attempts[0].bytes, modified.bytes);
+    assert_eq!(attempts[1].bytes, original);
     assert_eq!(source.stats().sent, 1);
     assert!(source.is_open(), "one failure must not trip the watchdog");
 }
@@ -718,15 +757,13 @@ fn checksum_flags_describe_the_sent_bytes() {
     let state = mock();
     let attempts = sends(&state.events);
     assert_eq!(attempts.len(), 1);
-    assert_eq!(
-        attempts[0],
-        Event::Send {
-            bytes: broken,
-            outbound: true,
-            impostor: false,
-            ip_checksum: true,
-            tcp_checksum: false,
-        }
+    assert_eq!(attempts[0].bytes, broken);
+    assert!(attempts[0].outbound);
+    assert!(!attempts[0].impostor);
+    assert!(attempts[0].ip_checksum);
+    assert!(
+        !attempts[0].tcp_checksum,
+        "a corrupted TCP checksum must not be reported as valid"
     );
 }
 
@@ -1071,7 +1108,7 @@ fn send_failure_carries_the_win32_code() {
     );
 
     let state = mock();
-    let failed = position(&state.events, |event| matches!(event, Event::Send { .. }));
+    let failed = position(&state.events, |event| matches!(event, Event::Send(_)));
     assert_eq!(
         state.events.get(failed + 1),
         Some(&Event::GetLastError),
@@ -1130,5 +1167,236 @@ fn interior_nul_filter_is_rejected_before_the_driver_call() {
     assert!(
         mock().events.is_empty(),
         "a rejected filter must not reach the driver"
+    );
+}
+
+#[test]
+fn impostor_fake_does_not_forget_the_pending_original() {
+    let _serial = reset();
+    let original = tcp_packet(443, b"real-client-hello");
+    let fake = tcp_packet(443, b"fake-client-hello");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((original.clone(), capture_address(31, 0)));
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let captured = source.recv().expect("recv").expect("packet");
+
+    // Fake TLS: тот же адрес захвата, но impostor-метка и другие байты.
+    let fake_record = PacketRecord::new(fake.clone(), captured.addr.with_impostor(true));
+    let mut sink = source.sink();
+    sink.send(&fake_record).expect("fake send");
+
+    {
+        let mut state = mock();
+        state.plan.send_failures = 2;
+    }
+    assert!(matches!(
+        sink.send(&captured),
+        Err(DivertError::Send { .. })
+    ));
+    assert!(matches!(
+        sink.send(&captured),
+        Err(DivertError::Send { .. })
+    ));
+    assert_eq!(
+        source.stats().sent,
+        1,
+        "only the impostor packet left the host"
+    );
+
+    source.close();
+
+    let stats = source.stats();
+    assert_eq!(
+        stats.reinjected_on_close, 1,
+        "the original capture must survive the fake and its failed sends"
+    );
+
+    let state = mock();
+    let sent = sends(&state.events);
+    assert_eq!(
+        sent.len(),
+        4,
+        "fake, two failed originals and one reinjection on close"
+    );
+    assert_eq!(sent[0].bytes, fake);
+    assert_eq!(
+        sent[3].bytes, original,
+        "close brings the original back once"
+    );
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Close))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn watchdog_send_failures_close_the_handle_once() {
+    let _serial = reset();
+    mock().plan.fail_send_forever = true;
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let mut sink = source.sink();
+    let packet = PacketRecord::new(tcp_packet(443, b"fail"), adpi_model::PacketAddr::outbound());
+
+    for _ in 0..DEFAULT_FAILURE_LIMIT - 1 {
+        assert!(matches!(sink.send(&packet), Err(DivertError::Send { .. })));
+        assert!(
+            source.is_open(),
+            "single failures must not close the handle"
+        );
+    }
+    assert!(matches!(sink.send(&packet), Err(DivertError::Send { .. })));
+    assert!(
+        !source.is_open(),
+        "the watchdog closes the handle from the send path"
+    );
+
+    let stats = source.stats();
+    assert_eq!(stats.errors, u64::from(DEFAULT_FAILURE_LIMIT));
+    assert_eq!(stats.sent, 0);
+
+    let (closes, shutdowns, sent_before) = {
+        let state = mock();
+        (
+            state
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::Close))
+                .count(),
+            state
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::Shutdown(_)))
+                .count(),
+            sends(&state.events).len(),
+        )
+    };
+    assert_eq!(closes, 1, "the watchdog close is not repeated");
+    assert_eq!(shutdowns, 1, "one wake shutdown precedes the close");
+    assert_eq!(sent_before, u64::from(DEFAULT_FAILURE_LIMIT) as usize);
+
+    assert!(matches!(sink.send(&packet), Err(DivertError::Closed)));
+    let state = mock();
+    assert_eq!(
+        sends(&state.events).len(),
+        sent_before,
+        "a closed sink does not reach the driver"
+    );
+}
+
+#[test]
+fn direct_drain_is_bounded_by_max_direct_drain() {
+    let _serial = reset();
+    {
+        let mut state = mock();
+        for index in 0..(MAX_DIRECT_DRAIN + 1) {
+            state.plan.recv_queue.push_back((
+                tcp_packet(443, &index.to_be_bytes()),
+                capture_address(index as i64 + 1, binding::address_flag::IMPOSTOR),
+            ));
+        }
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    assert_eq!(source.recv(), Err(DivertError::Overloaded));
+
+    let stats = source.stats();
+    assert_eq!(stats.captured, MAX_DIRECT_DRAIN as u64);
+    assert_eq!(stats.direct, MAX_DIRECT_DRAIN as u64);
+    assert_eq!(stats.sent, MAX_DIRECT_DRAIN as u64);
+    assert!(
+        source.is_open(),
+        "a bounded drain must not trip the watchdog"
+    );
+
+    let state = mock();
+    assert_eq!(sends(&state.events).len(), MAX_DIRECT_DRAIN);
+}
+
+#[test]
+fn send_address_carries_the_full_capture_metadata() {
+    let _serial = reset();
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let mut sink = source.sink();
+
+    let bytes = tcp_packet(443, b"meta");
+    let addr = adpi_model::PacketAddr::outbound()
+        .with_loopback(true)
+        .with_impostor(true)
+        .with_if_idx(9)
+        .with_sub_if_idx(3)
+        .with_timestamp(77);
+    sink.send(&PacketRecord::new(bytes.clone(), addr))
+        .expect("send");
+
+    let state = mock();
+    let sent = state
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Send(packet) => Some(packet.clone()),
+            _ => None,
+        })
+        .expect("send event");
+
+    assert_eq!(sent.bytes, bytes);
+    assert_eq!(sent.timestamp, 77);
+    assert_eq!(sent.layer, binding::layer::NETWORK);
+    assert_eq!(sent.event, binding::event::NETWORK_PACKET);
+    assert!(!sent.sniffed);
+    assert!(sent.outbound);
+    assert!(sent.loopback);
+    assert!(sent.impostor);
+    assert!(!sent.ipv6, "the MVP never claims IPv6");
+    assert!(sent.ip_checksum);
+    assert!(sent.tcp_checksum);
+    assert!(
+        !sent.udp_checksum,
+        "the adapter never claims a UDP checksum: UDP is never transformed"
+    );
+    assert_eq!(sent.if_idx, 9);
+    assert_eq!(sent.sub_if_idx, 3);
+    assert_eq!(sent.reserved2, 0);
+}
+
+#[test]
+fn close_survives_a_failed_shutdown_and_counts_it() {
+    let _serial = reset();
+    mock().plan.shutdown_fails = true;
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    source.close();
+
+    let stats = source.stats();
+    assert_eq!(
+        stats.shutdown_failures, 1,
+        "a failed WinDivertShutdown must be diagnosed, not ignored"
+    );
+    assert!(!source.is_open());
+
+    let state = mock();
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Close))
+            .count(),
+        1,
+        "the handle is still released exactly once"
     );
 }

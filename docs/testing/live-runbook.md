@@ -87,9 +87,11 @@ cargo test --workspace --all-targets --locked
 | Duplicate не роняет счётчики | `duplicate_packets_are_replayed_without_drops` | `cargo test -p adpi-core --test replay -- duplicate_packets_are_replayed_without_drops` |
 | Out-of-order сохраняет порядок захвата | `out_of_order_packets_keep_capture_order` | `cargo test -p adpi-core --test replay -- out_of_order_packets_keep_capture_order` |
 | UDP только распознаётся, не мутируется | `udp_is_parsed_for_exclusion_only` | `cargo test -p adpi-packet --test parse -- udp_is_parsed_for_exclusion_only` |
-| Production-фильтр исключает UDP/loopback/impostor | `default_filter_excludes_loopback_impostor_and_udp` | `cargo test -p adpi-win --test filter -- default_filter_excludes_loopback_impostor_and_udp` |
+| Production-фильтр ловит только outbound и исключает UDP/loopback/impostor | `default_filter_excludes_loopback_impostor_and_udp` и `filter_narrows_capture_to_outbound_packets` | `cargo test -p adpi-win --test filter` |
 | Loopback/impostor уходят direct | `impostor_and_loopback_packets_are_reinjected_direct` | `cargo test -p adpi-win --test mock_ffi -- impostor_and_loopback_packets_are_reinjected_direct` |
 | Queue overflow уходит direct | `queue_limit_reinjects_the_overflow_packet_direct` | `cargo test -p adpi-win --test mock_ffi -- queue_limit_reinjects_the_overflow_packet_direct` |
+| Fake/impostor не теряет ожидающий оригинал | `impostor_fake_does_not_forget_the_pending_original` | `cargo test -p adpi-win --test mock_ffi -- impostor_fake_does_not_forget_the_pending_original` |
+| Watchdog-close ждёт выхода recv из FFI | `watchdog_close_from_send_waits_for_the_in_flight_recv` | `cargo test -p adpi-win --test shutdown -- watchdog_close_from_send_waits_for_the_in_flight_recv` |
 | Stop/kill не теряет пакеты | `pending_packets_are_reinjected_before_shutdown_and_close` | `cargo test -p adpi-win --test shutdown -- pending_packets_are_reinjected_before_shutdown_and_close` |
 
 Все команды используют mock-биндинг WinDivert и синтетические пакеты: драйвер не

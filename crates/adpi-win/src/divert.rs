@@ -25,6 +25,12 @@
 //! сервиса не зависает на простаивающей машине, а handle не закрывается под
 //! выполняющимся `WinDivertRecv`.
 //!
+//! Сторож систематических ошибок закрывает handle по тому же барьеру: путь
+//! `send` только помечает запрос под мьютексом, а закрытие идёт после
+//! разблокировки через `close_shared`. Если recv не вышел из FFI за
+//! [`CLOSE_WAIT_TIMEOUT`], handle намеренно не закрывается (закрывать его под
+//! выполняющимся recv нельзя) и счётчик `close_timeouts` сообщает об утечке.
+//!
 //! # Unsafe
 //!
 //! Все вызовы WinDivert идут через таблицу `WinDivertBinding`, поэтому тесты
@@ -43,6 +49,7 @@
 use std::ffi::CString;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use adpi_config::ServiceConfig;
 use adpi_core::{PacketSink, PacketSource};
@@ -77,6 +84,13 @@ pub const SUPPORTED_VERSION_MINOR: u64 = 2;
 /// Значение совпадает с умолчанием WinDivert 2.2.2 и задаётся явно, чтобы
 /// поведение не зависело от версии драйвера.
 pub const QUEUE_TIME_MS: u64 = 2_000;
+
+/// Сколько `close` ждёт выхода `WinDivertRecv` из FFI, прежде чем сдаться.
+///
+/// `WinDivertShutdown(RECV)` обычно будит recv за микросекунды. Ждать
+/// дольше нельзя: закрывать handle под выполняющимся recv запрещено, а
+/// бесконечное ожидание остановило бы остановку сервиса.
+pub const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Код, который попадает в [`DivertError`], если сбой произошёл до вызова
 /// WinDivert (например, пакет длиннее `UINT`).
@@ -211,6 +225,16 @@ pub struct AdapterStats {
     pub errors: u64,
     /// Пакеты, переинжектированные при закрытии handle.
     pub reinjected_on_close: u64,
+    /// Пакеты, которые драйвер вернул, когда handle уже перестал быть
+    /// доступен: он закрыт или закрытие сдалось по таймауту.
+    ///
+    /// Вернуть их в сеть нельзя, и потеря учитывается здесь, а не исчезает
+    /// молча.
+    pub lost_after_close: u64,
+    /// `WinDivertShutdown` вернул FALSE: recv мог не проснуться.
+    pub shutdown_failures: u64,
+    /// `close` не дождался выхода recv из FFI за [`CLOSE_WAIT_TIMEOUT`].
+    pub close_timeouts: u64,
 }
 
 /// Таблица функций WinDivert, которую внедряет вызывающий код.
@@ -292,6 +316,17 @@ struct Channel {
     /// `WinDivertRecv` выполняется прямо сейчас (мьютекс при этом не
     /// удерживается). `close` ждёт снятия флага, прежде чем закрыть handle.
     recv_in_flight: bool,
+    /// Сторож потребовал закрыть handle из пути send.
+    ///
+    /// Закрытие выполняет вызывающий, уже отпустив мьютекс, чтобы применить
+    /// общий барьер recv: под мьютексом ждать возврата заблокированного
+    /// `WinDivertRecv` нельзя.
+    close_requested: bool,
+    /// Закрытие сдалось по [`CLOSE_WAIT_TIMEOUT`].
+    ///
+    /// Handle в этом случае намеренно остаётся открытым: `WinDivertClose` под
+    /// выполняющимся recv закрыл бы handle под возвращающимся пакетом.
+    close_failed: bool,
     /// Сколько пакетов разрешено держать между `recv` и `send`.
     capacity: usize,
     /// Изъятые, но ещё не возвращённые в сеть пакеты.
@@ -327,7 +362,7 @@ impl Shared {
             // WinDivertShutdown и остановка зависла бы на простаивающей машине.
             let (ffi, handle) = {
                 let mut channel = self.lock();
-                if channel.closed || channel.closing {
+                if channel.closed || channel.closing || channel.close_failed {
                     return Ok(None);
                 }
                 channel.recv_in_flight = true;
@@ -368,11 +403,20 @@ impl Shared {
     /// заблокированный recv), затем под мьютексом переинжектируется очередь и
     /// handle закрывается. Когда recv не выполняется, порядок остаётся
     /// обычным: переинжекция → shutdown(RECV) → close.
+    ///
+    /// Этим же путём идёт закрытие по сторожу из `send`: вызывающий
+    /// отпускает мьютекс и вызывает `close_shared`, поэтому барьер recv
+    /// одинаков для явного close и для watchdog.
+    ///
+    /// Возвращает `true`, если handle закрыт этим вызовом. Если recv не
+    /// вышел из FFI за [`CLOSE_WAIT_TIMEOUT`], handle не закрывается: об этом
+    /// сообщает `close_timeouts`, а `close_failed` прекращает новые
+    /// `recv`/`send`.
     fn close_shared(&self) -> bool {
         let (ffi, handle, wake) = {
             let mut channel = self.lock();
             loop {
-                if channel.closed {
+                if channel.closed || channel.close_failed {
                     return false;
                 }
                 if !channel.closing {
@@ -387,19 +431,41 @@ impl Shared {
             (channel.ffi, channel.handle, channel.recv_in_flight)
         };
 
+        let mut shutdown_failed = false;
         if wake && handle != 0 {
             // SAFETY: handle снят под мьютексом и ещё не закрыт; shutdown
             // разблокирует WinDivertRecv в другом потоке до close.
-            let _ = unsafe { (ffi.shutdown)(handle as Handle, binding::shutdown::RECV) };
+            if unsafe { (ffi.shutdown)(handle as Handle, binding::shutdown::RECV) } != binding::TRUE
+            {
+                shutdown_failed = true;
+            }
         }
 
         let mut channel = self.lock();
+        if shutdown_failed {
+            channel.stats.shutdown_failures += 1;
+        }
         // Барьер: WinDivertClose нельзя вызывать под выполняющимся
         // WinDivertRecv — драйвер вернул бы пакет уже закрытому handle.
         // Ждём, пока recv выйдет из FFI и положит пакет в pending; флаг
         // снимается после push, поэтому переинжекция ниже увидит его.
+        let deadline = Instant::now() + CLOSE_WAIT_TIMEOUT;
         while channel.recv_in_flight {
-            channel = self.wait(channel);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // recv не проснулся: закрывать handle под ним нельзя, поэтому
+                // закрытие сдаётся и оставляет handle драйверу.
+                channel.stats.close_timeouts += 1;
+                channel.closing = false;
+                channel.close_failed = true;
+                self.settled.notify_all();
+                return false;
+            }
+            let (guard, _) = self
+                .settled
+                .wait_timeout(channel, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            channel = guard;
         }
         finish_close(&mut channel, wake);
         self.settled.notify_all();
@@ -482,10 +548,13 @@ impl WindowsPacketSource {
     }
 
     /// Возвращает `true`, пока handle принимает и отдаёт пакеты.
+    ///
+    /// `false` после закрытия, во время закрытия и после того, как закрытие
+    /// сдалось по таймауту.
     #[must_use]
     pub fn is_open(&self) -> bool {
         let channel = self.shared.lock();
-        !(channel.closed || channel.closing)
+        !(channel.closed || channel.closing || channel.close_failed)
     }
 
     /// Возвращает счётчики адаптера.
@@ -531,21 +600,37 @@ impl WindowsPacketSink {
         original: &PacketRecord,
         packet: &PacketRecord,
     ) -> Result<(), DivertError> {
-        let mut channel = self.shared.lock();
-        let result = match send_one(&mut channel, packet) {
-            Ok(()) => Ok(()),
-            Err(DivertError::Send { .. }) if packet != original => send_one(&mut channel, original),
-            Err(error) => Err(error),
+        let (result, watchdog_close) = {
+            let mut channel = self.shared.lock();
+            let result = match send_one(&mut channel, packet) {
+                Ok(()) => Ok(()),
+                Err(DivertError::Send { .. }) if packet != original => {
+                    send_one(&mut channel, original)
+                }
+                Err(error) => Err(error),
+            };
+            let watchdog_close = std::mem::take(&mut channel.close_requested);
+            // Разбудить close, который ждёт завершения чужого закрытия.
+            self.shared.settled.notify_all();
+            (result, watchdog_close)
         };
-        // Сторож мог начать закрытие под мьютексом; разбудить close, который
-        // ждёт завершения чужого закрытия.
-        self.shared.settled.notify_all();
+        if watchdog_close {
+            // Сторож требует закрыть handle: общий барьер recv, без мьютекса.
+            self.shared.close_shared();
+        }
         result
     }
 
     /// Закрывает общий handle. Идемпотентен и безопасен из другого потока.
     pub fn close(&self) {
         self.shared.close_shared();
+    }
+
+    /// Возвращает `true`, пока handle принимает пакеты.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        let channel = self.shared.lock();
+        !(channel.closed || channel.closing || channel.close_failed)
     }
 
     /// Возвращает счётчики адаптера.
@@ -565,9 +650,17 @@ impl PacketSink for WindowsPacketSink {
     type Error = DivertError;
 
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
-        let mut channel = self.shared.lock();
-        let result = send_one(&mut channel, packet);
-        self.shared.settled.notify_all();
+        let (result, watchdog_close) = {
+            let mut channel = self.shared.lock();
+            let result = send_one(&mut channel, packet);
+            let watchdog_close = std::mem::take(&mut channel.close_requested);
+            self.shared.settled.notify_all();
+            (result, watchdog_close)
+        };
+        if watchdog_close {
+            // Сторож требует закрыть handle: общий барьер recv, без мьютекса.
+            self.shared.close_shared();
+        }
         result
     }
 }
@@ -602,6 +695,8 @@ fn open_channel(
         closed: false,
         closing: false,
         recv_in_flight: false,
+        close_requested: false,
+        close_failed: false,
         capacity: config.queue.capacity.max(1) as usize,
         pending: Vec::new(),
         watchdog: Watchdog::default(),
@@ -732,6 +827,7 @@ fn absorb_recv(
             }
             channel.stats.errors += 1;
             if channel.watchdog.feed(false) {
+                // Это поток recv: FFI уже вернулся, барьер не нужен.
                 close_channel(channel, false);
             }
             return Absorbed::Done(Err(DivertError::Recv { code }));
@@ -743,7 +839,11 @@ fn absorb_recv(
     let len = len.min(buffer.len());
     let packet = PacketRecord::new(&buffer[..len], addr::to_packet_addr(&address));
 
-    if channel.closed {
+    if channel.closed || channel.close_failed {
+        // Драйвер успел вернуть пакет уже после закрытия handle (или после
+        // того, как закрытие сдалось по таймауту): вернуть его в сеть нечем,
+        // но потеря не должна остаться незамеченной.
+        channel.stats.lost_after_close += 1;
         return Absorbed::Done(Ok(None));
     }
     if channel.closing {
@@ -767,6 +867,12 @@ fn absorb_recv(
     // Пакет уже изъят из обычного пути, поэтому вернуть его нужно даже ценой
     // игнорирования ошибки: потерю пакета здесь не исправить.
     let _ = send_one(channel, &packet);
+    if std::mem::take(&mut channel.close_requested) {
+        // Сторож сработал на direct-отправке в потоке recv: FFI уже вернулся,
+        // поэтому закрытие идёт на месте, без общего барьера (он бы ждал сам
+        // себя).
+        close_channel(channel, false);
+    }
 
     *drained += 1;
     if *drained >= MAX_DIRECT_DRAIN {
@@ -848,7 +954,7 @@ fn transmit(channel: &Channel, packet: &PacketRecord) -> Result<(), DivertError>
 }
 
 fn send_one(channel: &mut Channel, packet: &PacketRecord) -> Result<(), DivertError> {
-    if channel.closed || channel.closing {
+    if channel.closed || channel.closing || channel.close_failed {
         return Err(DivertError::Closed);
     }
 
@@ -862,7 +968,9 @@ fn send_one(channel: &mut Channel, packet: &PacketRecord) -> Result<(), DivertEr
         Err(error) => {
             channel.stats.errors += 1;
             if channel.watchdog.feed(false) {
-                close_channel(channel, false);
+                // Закрытие выполнит вызывающий, отпустив мьютекс: иначе
+                // WinDivertShutdown и барьер recv шли бы под ним.
+                channel.close_requested = true;
             }
             Err(error)
         }
@@ -873,7 +981,9 @@ fn send_one(channel: &mut Channel, packet: &PacketRecord) -> Result<(), DivertEr
 ///
 /// Сначала ищется точное совпадение, затем — пакет того же захвата: стратегия
 /// заменяет байты, но сохраняет метаданные, а синтетические пакеты не должны
-/// снимать с очереди чужой захват.
+/// снимать с очереди чужой захват. Поэтому `same_capture` требует ещё и
+/// совпадения impostor-метки: fake TLS отправляет impostor-пакет с тем же
+/// адресом захвата, и он не является возвратом исходного пакета.
 fn forget_pending(channel: &mut Channel, packet: &PacketRecord) {
     if let Some(position) = channel
         .pending
@@ -892,12 +1002,20 @@ fn forget_pending(channel: &mut Channel, packet: &PacketRecord) {
     }
 }
 
+/// Возвращает `true`, если два пакета описывают один и тот же захват.
+///
+/// Байты могут отличаться: стратегия переписала пакет, сохранив метаданные.
+/// Impostor-метка обязательна: синтетический fake делит с захватом время,
+/// индексы и направление, но исходным пакетом не является — иначе первый
+/// успешный send fake снял бы оригинал с очереди и close не переинжектировал
+/// бы его.
 fn same_capture(left: &PacketAddr, right: &PacketAddr) -> bool {
     left.timestamp != 0
         && left.timestamp == right.timestamp
         && left.if_idx == right.if_idx
         && left.sub_if_idx == right.sub_if_idx
         && left.direction == right.direction
+        && left.impostor == right.impostor
 }
 
 /// Начинает закрытие из пути ошибки, уже удерживая мьютекс состояния.
@@ -905,7 +1023,7 @@ fn same_capture(left: &PacketAddr, right: &PacketAddr) -> bool {
 /// Возвращает `true`, если именно этот вызов закрыл handle. Порядок обычный:
 /// переинжекция очереди → shutdown(RECV) → close.
 fn close_channel(channel: &mut Channel, already_shut_down: bool) -> bool {
-    if channel.closed || channel.closing {
+    if channel.closed || channel.closing || channel.close_failed {
         return false;
     }
     channel.closing = true;
@@ -943,9 +1061,126 @@ fn drop_handle(channel: &mut Channel, already_shut_down: bool) {
     if !already_shut_down {
         // SAFETY: handle открыт в open_channel и ещё не закрыт; shutdown будит
         // возможный блокирующий recv до close.
-        let _ = unsafe { (ffi.shutdown)(handle, binding::shutdown::RECV) };
+        if unsafe { (ffi.shutdown)(handle, binding::shutdown::RECV) } != binding::TRUE {
+            // Recv мог не проснуться: это диагностируется, а не игнорируется.
+            channel.stats.shutdown_failures += 1;
+        }
     }
     // SAFETY: handle закрывается ровно один раз; после вызова поле обнуляется.
     let _ = unsafe { (ffi.close)(handle) };
     channel.handle = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    //! Точечные тесты веток, недостижимых через публичный API.
+
+    use super::*;
+
+    // Таблица функций, которую эти тесты не вызывают: absorb_recv для
+    // закрытого handle возвращается до любого обращения к драйверу.
+    extern "C" fn unused_open(
+        _filter: *const std::ffi::c_char,
+        _layer: binding::Layer,
+        _priority: i16,
+        _flags: u64,
+    ) -> Handle {
+        std::ptr::null_mut()
+    }
+
+    extern "C" fn unused_recv(
+        _handle: Handle,
+        _packet: *mut std::ffi::c_void,
+        _packet_len: u32,
+        _recv_len: *mut u32,
+        _addr: *mut Address,
+    ) -> binding::Bool {
+        binding::FALSE
+    }
+
+    extern "C" fn unused_send(
+        _handle: Handle,
+        _packet: *const std::ffi::c_void,
+        _packet_len: u32,
+        _send_len: *mut u32,
+        _addr: *const Address,
+    ) -> binding::Bool {
+        binding::FALSE
+    }
+
+    extern "C" fn unused_shutdown(_handle: Handle, _how: binding::Shutdown) -> binding::Bool {
+        binding::FALSE
+    }
+
+    extern "C" fn unused_close(_handle: Handle) -> binding::Bool {
+        binding::FALSE
+    }
+
+    extern "C" fn unused_set_param(_handle: Handle, _param: Param, _value: u64) -> binding::Bool {
+        binding::FALSE
+    }
+
+    extern "C" fn unused_get_param(
+        _handle: Handle,
+        _param: Param,
+        _value: *mut u64,
+    ) -> binding::Bool {
+        binding::FALSE
+    }
+
+    extern "system" fn unused_last_error() -> u32 {
+        0
+    }
+
+    fn unused_binding() -> WinDivertBinding {
+        WinDivertBinding::new(
+            unused_open,
+            unused_recv,
+            unused_send,
+            unused_shutdown,
+            unused_close,
+            unused_set_param,
+            unused_get_param,
+            unused_last_error,
+        )
+    }
+
+    /// Канал без драйвера: handle освобождён, очередь пуста.
+    fn closed_channel(closed: bool, close_failed: bool) -> Channel {
+        Channel {
+            ffi: unused_binding(),
+            handle: 0,
+            closed,
+            closing: false,
+            recv_in_flight: false,
+            close_requested: false,
+            close_failed,
+            capacity: 1,
+            pending: Vec::new(),
+            watchdog: Watchdog::default(),
+            stats: AdapterStats::default(),
+        }
+    }
+
+    #[test]
+    fn packet_returned_after_close_is_counted_not_silently_dropped() {
+        for (closed, close_failed) in [(true, false), (false, true)] {
+            let mut channel = closed_channel(closed, close_failed);
+            let buffer = vec![0u8; 20];
+            let mut drained = 0;
+
+            let absorbed = absorb_recv(
+                &mut channel,
+                Ok((20, Address::default())),
+                &buffer,
+                &mut drained,
+            );
+
+            assert!(matches!(absorbed, Absorbed::Done(Ok(None))));
+            assert_eq!(channel.stats.captured, 1);
+            assert_eq!(channel.stats.lost_after_close, 1);
+            assert_eq!(drained, 0);
+            assert!(channel.pending.is_empty());
+        }
+    }
 }
