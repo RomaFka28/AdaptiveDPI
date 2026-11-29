@@ -325,9 +325,7 @@ fn start_from_stop_pending_waits_for_stopped_first() {
     assert_eq!(state, ServiceState::Running);
     assert_eq!(
         scm.calls(),
-        vec![
-            "is_elevated", "query", "query", "query", "start", "query"
-        ]
+        vec!["is_elevated", "query", "query", "query", "start", "query"]
     );
 }
 
@@ -405,10 +403,10 @@ fn missing_service_is_not_found_for_start_and_stop() {
 
 #[test]
 fn query_error_during_start_wait_is_reported() {
-    let scm = FakeScm::starting_at(ServiceState::Stopped)
-        .scripted([ok(ServiceState::Stopped), failed(ServiceControlError::Scm(
-            "rpc failed".to_owned(),
-        ))]);
+    let scm = FakeScm::starting_at(ServiceState::Stopped).scripted([
+        ok(ServiceState::Stopped),
+        failed(ServiceControlError::Scm("rpc failed".to_owned())),
+    ]);
     let control = ServiceControl::new(&scm);
 
     let error = control
@@ -436,9 +434,7 @@ fn start_waits_through_multiple_pending_queries() {
     assert_eq!(state, ServiceState::Running);
     assert_eq!(
         scm.calls(),
-        vec![
-            "is_elevated", "query", "start", "query", "query", "query"
-        ]
+        vec!["is_elevated", "query", "start", "query", "query", "query"]
     );
 }
 
@@ -467,8 +463,10 @@ fn start_fails_fast_when_the_service_falls_back_to_stopped() {
 
 #[test]
 fn start_returns_not_found_when_the_service_disappears() {
-    let scm = FakeScm::starting_at(ServiceState::Stopped)
-        .scripted([ok(ServiceState::Stopped), failed(ServiceControlError::NotFound)]);
+    let scm = FakeScm::starting_at(ServiceState::Stopped).scripted([
+        ok(ServiceState::Stopped),
+        failed(ServiceControlError::NotFound),
+    ]);
     let control = ServiceControl::new(&scm);
 
     let error = control
@@ -481,8 +479,10 @@ fn start_returns_not_found_when_the_service_disappears() {
 
 #[test]
 fn stop_returns_not_found_when_the_service_disappears() {
-    let scm = FakeScm::starting_at(ServiceState::Running)
-        .scripted([ok(ServiceState::Running), failed(ServiceControlError::NotFound)]);
+    let scm = FakeScm::starting_at(ServiceState::Running).scripted([
+        ok(ServiceState::Running),
+        failed(ServiceControlError::NotFound),
+    ]);
     let control = ServiceControl::new(&scm);
 
     let error = control
@@ -516,9 +516,7 @@ fn start_error_is_reconciled_when_the_service_is_already_running() {
 #[test]
 fn stop_error_is_reconciled_when_the_service_is_already_stopped() {
     let scm = FakeScm::starting_at(ServiceState::Running)
-        .failing_stop(ServiceControlError::Scm(
-            "service is not active".to_owned(),
-        ))
+        .failing_stop(ServiceControlError::Scm("service is not active".to_owned()))
         .scripted([ok(ServiceState::Running), ok(ServiceState::Stopped)]);
     let control = ServiceControl::new(&scm);
 
@@ -537,7 +535,10 @@ fn stop_error_is_reconciled_when_the_service_is_already_stopped() {
 fn start_error_requery_that_reports_missing_service_is_not_found() {
     let scm = FakeScm::starting_at(ServiceState::Stopped)
         .failing_start(ServiceControlError::Scm("rpc failed".to_owned()))
-        .scripted([ok(ServiceState::Stopped), failed(ServiceControlError::NotFound)]);
+        .scripted([
+            ok(ServiceState::Stopped),
+            failed(ServiceControlError::NotFound),
+        ]);
     let control = ServiceControl::new(&scm);
 
     let error = control
