@@ -9,7 +9,7 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// Текущая версия протокола.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Максимальное число строк, которое может запросить log-tail.
 pub const MAX_LOG_TAIL_LINES: u32 = 10_000;
 /// Well-known SID группы Administrators.

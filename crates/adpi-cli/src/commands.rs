@@ -3,7 +3,8 @@
 pub mod update;
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use adpi_config::{validate_bundle, ConfigBundle, ConfigError};
 use adpi_ipc::{
@@ -13,6 +14,8 @@ use adpi_ipc::{
 use adpi_model::DomainName;
 
 const REQUEST_ID: u64 = 1;
+const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+const IPC_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Код выхода CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,19 +126,24 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut args: Vec<String> = args
+    let args: Vec<String> = args
         .into_iter()
         .map(|arg| arg.as_ref().to_owned())
         .skip(1)
         .collect();
     let mut json = false;
-    if args.first().map(String::as_str) == Some("--json") {
-        json = true;
-        args.remove(0);
-    } else if args.last().map(String::as_str) == Some("--json") {
-        json = true;
-        args.pop();
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--json" {
+            if json {
+                return Err(CliError::Usage("duplicate --json flag".to_owned()));
+            }
+            json = true;
+        } else {
+            filtered.push(arg);
+        }
     }
+    let args = filtered;
     let Some((name, rest)) = args.split_first() else {
         return Err(CliError::Usage("missing command".to_owned()));
     };
@@ -160,7 +168,7 @@ where
         }
         "pause" if rest.is_empty() => CliCommand::Pause,
         "resume" if rest.is_empty() => CliCommand::Resume,
-        "probe" if rest.len() == 1 => CliCommand::Probe(validate_domain(&rest[0])?),
+        "probe" if rest.len() == 1 => CliCommand::Probe(validate_exact_domain(&rest[0])?),
         "log-tail" if rest.len() <= 1 => {
             let lines = match rest.first() {
                 Some(value) => value
@@ -189,6 +197,12 @@ where
     Ok(Cli { command, json })
 }
 
+fn validate_exact_domain(value: &str) -> Result<String, CliError> {
+    DomainName::parse(value)
+        .map(|domain| domain.as_str().to_owned())
+        .map_err(|error| CliError::Usage(format!("invalid domain: {error}")))
+}
+
 fn validate_domain(value: &str) -> Result<String, CliError> {
     let normalized = if let Some(suffix) = value.strip_prefix("*.") {
         let suffix = DomainName::parse(suffix)
@@ -203,7 +217,37 @@ fn validate_domain(value: &str) -> Result<String, CliError> {
     Ok(normalized)
 }
 
-/// Возвращает справку только по реализованным командам.
+fn canonical_config_path(path: &str) -> Result<PathBuf, CliError> {
+    std::fs::canonicalize(path)
+        .map_err(|error| CliError::Usage(format!("cannot access config directory {path}: {error}")))
+}
+
+fn wire_path(path: &Path) -> Result<String, CliError> {
+    let text = path
+        .as_os_str()
+        .to_str()
+        .ok_or_else(|| CliError::Usage("config path is not valid UTF-8".to_owned()))?;
+    #[cfg(windows)]
+    {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(format!("\\\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return Ok(rest.to_owned());
+        }
+    }
+    Ok(text.to_owned())
+}
+
+fn error_output(json: bool, message: String) -> String {
+    if json {
+        serde_json::json!({"status": "error", "message": message}).to_string()
+    } else {
+        message
+    }
+}
+
+/// Возвращает справку с реализованными и явно помеченными отложенными командами.
 #[must_use]
 pub fn render_help() -> String {
     "AdaptiveDPI commands (exit codes: 0 ok, 1 runtime, 2 usage):
@@ -220,6 +264,8 @@ pub fn render_help() -> String {
   probe <domain>
   log-tail [lines]
   shutdown
+
+Not implemented:
   install
   uninstall
   update [--check]
@@ -233,10 +279,11 @@ impl Cli {
         let command = match &self.command {
             CliCommand::Status => Command::Status,
             CliCommand::Doctor => Command::Doctor,
-            CliCommand::ConfigValidate(_) | CliCommand::Help => {
-                return Err(CliError::Usage("command has no IPC request".to_owned()))
+            CliCommand::ConfigValidate(_) | CliCommand::ConfigApply(_) | CliCommand::Help => {
+                return Err(CliError::Usage(
+                    "command requires local validation or has no IPC request".to_owned(),
+                ))
             }
-            CliCommand::ConfigApply(path) => Command::Config(ConfigCommand::Apply(path.clone())),
             CliCommand::DomainsList => Command::Domains(DomainCommand::List),
             CliCommand::DomainsAdd(domain) => Command::Domains(DomainCommand::Add(domain.clone())),
             CliCommand::DomainsRemove(domain) => {
@@ -269,16 +316,18 @@ pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode
     match &cli.command {
         CliCommand::Help => return (ExitCode::Ok, render_help()),
         CliCommand::Install => {
+            let message = ServiceInstallPlan.render();
             return (
                 ExitCode::Runtime,
-                "install execution not implemented; plan: AdaptiveDPI, demand start, WinDivert unchanged".to_owned(),
-            )
+                error_output(cli.json, message.to_owned()),
+            );
         }
         CliCommand::Uninstall => {
+            let message = ServiceUninstallPlan.render();
             return (
                 ExitCode::Runtime,
-                "uninstall execution not implemented; plan: AdaptiveDPI only; WinDivert/zapret/routes/DNS unchanged".to_owned(),
-            )
+                error_output(cli.json, message.to_owned()),
+            );
         }
         CliCommand::Update { .. } => {
             return (
@@ -288,12 +337,12 @@ pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode
             )
         }
         CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) => {
-            let canonical = match std::fs::canonicalize(path) {
+            let canonical = match canonical_config_path(path) {
                 Ok(path) => path,
-                Err(error) => return (ExitCode::Usage, error.to_string()),
+                Err(error) => return (ExitCode::Usage, error_output(cli.json, error.to_string())),
             };
             if let Err(error) = validate_local_config(&canonical) {
-                return (ExitCode::Usage, error.to_string());
+                return (ExitCode::Usage, error_output(cli.json, error.to_string()));
             }
             if matches!(cli.command, CliCommand::ConfigValidate(_)) {
                 let output = if cli.json {
@@ -304,12 +353,14 @@ pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode
                 };
                 return (ExitCode::Ok, output);
             }
+            let path = match wire_path(&canonical) {
+                Ok(path) => path,
+                Err(error) => return (ExitCode::Usage, error_output(cli.json, error.to_string())),
+            };
             let request = Request {
                 version: PROTOCOL_VERSION,
                 request_id: REQUEST_ID,
-                command: Command::Config(ConfigCommand::Apply(
-                    canonical.to_string_lossy().into_owned(),
-                )),
+                command: Command::Config(ConfigCommand::Apply(path)),
             };
             return execute_request(request, transport, cli.json);
         }
@@ -318,7 +369,7 @@ pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode
 
     let request = match cli.to_request() {
         Ok(request) => request,
-        Err(error) => return (ExitCode::Usage, error.to_string()),
+        Err(error) => return (ExitCode::Usage, error_output(cli.json, error.to_string())),
     };
     execute_request(request, transport, cli.json)
 }
@@ -336,34 +387,62 @@ fn execute_request(
 ) -> (ExitCode, String) {
     let request_json = match request.to_json() {
         Ok(json) => json,
-        Err(error) => return (ExitCode::Usage, error.to_string()),
+        Err(error) => return (ExitCode::Usage, error_output(json, error.to_string())),
     };
     let frame = match encode_frame(request_json.as_bytes()) {
         Ok(frame) => frame,
-        Err(error) => return (ExitCode::Usage, error.to_string()),
+        Err(error) => return (ExitCode::Usage, error_output(json, error.to_string())),
     };
     if let Err(error) = transport.send_frame(&frame) {
-        return (ExitCode::Runtime, error.to_string());
+        return (ExitCode::Runtime, error_output(json, error.to_string()));
     }
-    let response = match transport.recv_frame() {
-        Ok(RecvFrame::Frame(frame)) => match decode_frame(&frame) {
-            Ok(payload) => match std::str::from_utf8(payload) {
-                Ok(json) => match Response::from_json(json) {
-                    Ok(response) => match response.expect_for(request.request_id) {
-                        Ok(response) => response,
-                        Err(error) => return (ExitCode::Runtime, error.to_string()),
-                    },
-                    Err(error) => return (ExitCode::Runtime, error.to_string()),
-                },
-                Err(error) => return (ExitCode::Runtime, error.to_string()),
-            },
-            Err(error) => return (ExitCode::Runtime, error.to_string()),
-        },
-        Ok(RecvFrame::WouldBlock) => {
-            return (ExitCode::Runtime, "service did not respond".to_owned())
+
+    let deadline = Instant::now() + IPC_RESPONSE_TIMEOUT;
+    let response = loop {
+        match transport.recv_frame() {
+            Ok(RecvFrame::Frame(frame)) => {
+                let payload = match decode_frame(&frame) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        return (ExitCode::Runtime, error_output(json, error.to_string()))
+                    }
+                };
+                let json_text = match std::str::from_utf8(payload) {
+                    Ok(json) => json,
+                    Err(error) => {
+                        return (ExitCode::Runtime, error_output(json, error.to_string()))
+                    }
+                };
+                let response = match Response::from_json(json_text) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        return (ExitCode::Runtime, error_output(json, error.to_string()))
+                    }
+                };
+                match response.expect_for(request.request_id) {
+                    Ok(response) => break response,
+                    Err(error) => {
+                        return (ExitCode::Runtime, error_output(json, error.to_string()))
+                    }
+                }
+            }
+            Ok(RecvFrame::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return (
+                        ExitCode::Runtime,
+                        error_output(json, "timed out waiting for service response".to_owned()),
+                    );
+                }
+                std::thread::sleep(IPC_POLL_INTERVAL);
+            }
+            Ok(RecvFrame::Closed) => {
+                return (
+                    ExitCode::Runtime,
+                    error_output(json, "IPC transport is closed".to_owned()),
+                )
+            }
+            Err(error) => return (ExitCode::Runtime, error_output(json, error.to_string())),
         }
-        Ok(RecvFrame::Closed) => return (ExitCode::Runtime, "IPC transport is closed".to_owned()),
-        Err(error) => return (ExitCode::Runtime, error.to_string()),
     };
     match response.result {
         Ok(value) => {
@@ -374,7 +453,7 @@ fn execute_request(
             };
             (ExitCode::Ok, output)
         }
-        Err(error) => (ExitCode::Runtime, error.message),
+        Err(error) => (ExitCode::Runtime, error_output(json, error.message)),
     }
 }
 
@@ -405,6 +484,12 @@ impl ServiceInstallPlan {
     #[must_use]
     pub const fn installs_windivert(&self) -> bool {
         false
+    }
+
+    /// Человекочитаемое описание безопасного плана.
+    #[must_use]
+    pub const fn render(&self) -> &'static str {
+        "install execution not implemented; plan: AdaptiveDPI, demand start, WinDivert unchanged"
     }
 }
 
@@ -441,5 +526,11 @@ impl ServiceUninstallPlan {
     #[must_use]
     pub const fn removes_dns(&self) -> bool {
         false
+    }
+
+    /// Человекочитаемое описание безопасного плана.
+    #[must_use]
+    pub const fn render(&self) -> &'static str {
+        "uninstall execution not implemented; plan: AdaptiveDPI only; WinDivert/zapret/routes/DNS unchanged"
     }
 }
