@@ -9,8 +9,13 @@
 //!
 //! A path alone is not a trust anchor. The loader therefore:
 //!
-//! * turns the install root into an absolute path and requires it to be a real
-//!   directory, not a file or a reparse point;
+//! * rejects an empty or relative install root before any path resolution,
+//!   and walks every component from the volume root down to the install root,
+//!   rejecting each one that is a reparse point. Checking only the install
+//!   root and the DLL is not enough: a junction above the root redirects the
+//!   whole subtree, and `GetFileAttributesW` on a path below it reports the
+//!   target's attributes, so the link itself stays invisible;
+//! * requires the install root to be a real directory, not a file;
 //! * requires WinDivert.dll to be a regular file, rejects every reparse point
 //!   (symlink, junction, mount point, app-exec link) and confirms that the
 //!   canonical DLL path still lives directly under the canonical install root;
@@ -37,7 +42,10 @@
 //! LoadedWinDivert owns the module reference. Its Drop calls FreeLibrary after
 //! the caller has closed every handle. A WinDivertBinding copied out of the
 //! loader is only valid while the LoadedWinDivert that produced it is alive;
-//! the composition root must keep both together.
+//! the composition root must keep both together. Prefer
+//! `LoadedWinDivert::binding_ref`, whose borrow the compiler checks against the
+//! module lifetime, and use the copying `binding()` accessor only where the
+//! table has to be stored apart from the loader.
 //!
 //! # Unsafe
 //!
@@ -99,7 +107,9 @@ pub enum LoaderError {
     ///
     /// The module reference is released before this error is returned.
     MissingExport(&'static str),
-    /// The image is not an x64 DLL, or it was built for another machine type.
+    /// The image is not a valid x64 image: either another machine type or a
+    /// corrupt/non-PE file. Win32 reports ERROR_BAD_EXE_FORMAT for both, so the
+    /// two cases cannot be told apart at load time.
     ArchitectureMismatch,
 }
 
@@ -114,9 +124,9 @@ impl fmt::Display for LoaderError {
             Self::AccessDenied => f.write_str("access to WinDivert.dll is denied"),
             Self::LoadLibrary(code) => write!(f, "WinDivert loader failed: Win32 error {code}"),
             Self::MissingExport(name) => write!(f, "WinDivert.dll does not export {name}"),
-            Self::ArchitectureMismatch => {
-                f.write_str("WinDivert.dll is not an x64 image for this Windows installation")
-            }
+            Self::ArchitectureMismatch => f.write_str(
+                "WinDivert.dll is not a valid x64 image (wrong machine type or corrupt image)",
+            ),
         }
     }
 }
@@ -152,11 +162,23 @@ impl fmt::Debug for LoadedWinDivert {
 impl LoadedWinDivert {
     /// Returns the resolved WinDivert function table.
     ///
-    /// The copy is valid only while this value is alive: Drop releases the
-    /// module these pointers belong to.
+    /// The copy must not outlive `self`: Drop calls FreeLibrary, after which
+    /// every pointer in the returned table points into an unloaded module.
+    /// Prefer [`Self::binding_ref`], whose lifetime the compiler ties to this
+    /// value; use this copying accessor only when the table has to be stored
+    /// separately and the owner keeps the loader alive for the same span.
     #[must_use]
     pub fn binding(&self) -> WinDivertBinding {
         self.binding
+    }
+
+    /// Returns a reference to the resolved WinDivert function table.
+    ///
+    /// The borrow is tied to `self`, so the table cannot outlive the module
+    /// reference that keeps its code mapped. This is the preferred accessor.
+    #[must_use]
+    pub fn binding_ref(&self) -> &WinDivertBinding {
+        &self.binding
     }
 }
 
@@ -179,11 +201,20 @@ impl Drop for LoadedWinDivert {
 ///
 /// # Errors
 ///
-/// Returns LoaderError when the root or DLL is missing, is not a regular file,
-/// is a reparse point, is unreadable, has the wrong architecture, fails to load
-/// or misses one of the required exports.
+/// Returns LoaderError when the install root is empty or relative (reported as
+/// LoadLibrary(123), ERROR_INVALID_NAME), or when the root or DLL is missing,
+/// is not a regular file, is a reparse point or sits below one, is unreadable,
+/// has the wrong architecture, fails to load or misses one of the required
+/// exports.
 pub fn load_from_install_root(install_root: &Path) -> Result<LoadedWinDivert, LoaderError> {
+    if install_root.as_os_str().is_empty() || !install_root.is_absolute() {
+        // std::path::absolute would resolve a relative root against the current
+        // directory, which is not a trust anchor, and an empty root has no
+        // meaning at all. ERROR_INVALID_NAME says which input was wrong.
+        return Err(LoaderError::LoadLibrary(ERROR_INVALID_NAME));
+    }
     let root = std::path::absolute(install_root).map_err(map_io_error)?;
+    reject_reparse_ancestors(&root)?;
     let root_attributes = file_attributes(&root)?;
     if root_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(LoaderError::ReparsePoint);
@@ -234,6 +265,26 @@ pub fn load_from_install_root(install_root: &Path) -> Result<LoadedWinDivert, Lo
     Ok(LoadedWinDivert { module, binding })
 }
 
+/// Rejects a reparse point anywhere between the volume root and `path`.
+///
+/// Each prefix is queried on its own. `GetFileAttributesW` resolves a junction
+/// for every component below it, so a check on `path` alone reports the
+/// target's attributes and cannot see the link that redirected it. The link
+/// itself always carries FILE_ATTRIBUTE_REPARSE_POINT.
+fn reject_reparse_ancestors(path: &Path) -> Result<(), LoaderError> {
+    let mut chain: Vec<&Path> = path.ancestors().collect();
+    chain.reverse();
+    for component in chain {
+        if component.as_os_str().is_empty() {
+            continue;
+        }
+        if file_attributes(component)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(LoaderError::ReparsePoint);
+        }
+    }
+    Ok(())
+}
+
 /// Turns a path into a wide, NUL-terminated path.
 ///
 /// Interior NULs are rejected: encoding them would silently truncate the path
@@ -280,6 +331,7 @@ fn map_io_error(error: io::Error) -> LoaderError {
     match error.kind() {
         io::ErrorKind::NotFound => LoaderError::Missing,
         io::ErrorKind::PermissionDenied => LoaderError::AccessDenied,
+        io::ErrorKind::InvalidInput => LoaderError::LoadLibrary(ERROR_INVALID_NAME),
         _ => LoaderError::LoadLibrary(error.raw_os_error().unwrap_or(0) as u32),
     }
 }
@@ -363,9 +415,15 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn bad_exe_format_is_a_machine_mismatch_not_a_generic_load_error() {
+    fn bad_exe_format_covers_wrong_machine_and_corrupt_images() {
+        // 193 is also reported for a file that is not a PE image at all, so the
+        // variant names both causes; 216 is the explicit machine mismatch.
         assert_eq!(load_error(193), LoaderError::ArchitectureMismatch);
         assert_eq!(load_error(216), LoaderError::ArchitectureMismatch);
+        assert_eq!(
+            LoaderError::ArchitectureMismatch.to_string(),
+            "WinDivert.dll is not a valid x64 image (wrong machine type or corrupt image)"
+        );
     }
 
     #[test]
@@ -393,6 +451,12 @@ mod tests {
         assert_eq!(
             map_io_error(io::Error::from(io::ErrorKind::PermissionDenied)),
             LoaderError::AccessDenied
+        );
+        // InvalidInput must never become LoadLibrary(0): 0 is ERROR_SUCCESS and
+        // reads like a successful load to any diagnostic that prints it.
+        assert_eq!(
+            map_io_error(io::Error::from(io::ErrorKind::InvalidInput)),
+            LoaderError::LoadLibrary(123)
         );
     }
 }

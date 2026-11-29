@@ -5,14 +5,17 @@
 //! the address/checksum translation and the fail-open adapter that implements
 //! the core `PacketSource` and `PacketSink` ports.
 //!
-//! Three layers are kept apart. The `binding` module only declares the ABI at
+//! Four layers are kept apart. The `binding` module only declares the ABI at
 //! compile time and has no `#[link]` attribute. The adapter calls through a
-//! [`WinDivertBinding`] table, which tests fill with mocks and which the
-//! service layer would fill from a production loader. That loader
-//! (`LoadLibraryW`/`GetProcAddress`) does not exist yet: it is Task 14.
-//! So nothing in this crate imports a WinDivert symbol, opens `WinDivert.dll` or
-//! loads the driver at run time. Test binaries link without `WinDivert.lib` or
-//! `WinDivert.dll`. See `docs/adr/0001-windivert-binding.md`.
+//! [`WinDivertBinding`] table, which tests fill with mocks. The
+//! `windivert_loader` module is the only place that loads a module at run time:
+//! it validates the installer-provided install root and resolves the table with
+//! `LoadLibraryExW`/`GetProcAddress`. So no WinDivert symbol is imported through
+//! the linker and there is no `#[link]` attribute anywhere in the crate. No
+//! test loads WinDivert either: the loader tests use a synthetic fixture DLL
+//! whose stubs are never called, and no driver is installed or started. Test
+//! binaries link without `WinDivert.lib` or `WinDivert.dll`. See
+//! `docs/adr/0001-windivert-binding.md`.
 //!
 //! Service installation and start/stop sit behind the pure [`Scm`] port in
 //! `service_manager`: that module makes no Win32 call, so its tests drive a fake
