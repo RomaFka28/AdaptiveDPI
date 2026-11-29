@@ -1,10 +1,12 @@
-//! Internet checksums (RFC 1071) and in-place repair for IPv4 and TCP.
+//! Internet checksums (RFC 1071) and in-place repair for IPv4 TCP.
 //!
 //! A strategy that edits a header or payload invalidates the checksum, so the
-//! bytes have to be repaired before reinjection. The parser never rejects a
-//! packet because a captured checksum is stale: hardware offload and capture
-//! order make the field unreliable, and dropping the packet would break
-//! fail-open.
+//! bytes have to be repaired before reinjection. The mutating repair API
+//! (`fix_ipv4_checksum` and `fix_tcp_checksum`) is IPv4 TCP only; the pure
+//! checksum helpers such as `ipv4_header_checksum` stay protocol-agnostic.
+//! The parser never rejects a packet because a captured checksum is stale:
+//! hardware offload and capture order make the field unreliable, and dropping
+//! the packet would break fail-open.
 
 use std::net::Ipv4Addr;
 
@@ -43,9 +45,15 @@ pub fn ipv4_header_checksum(packet: &[u8]) -> Result<u16, ParseError> {
 }
 
 /// Rewrites the IPv4 header checksum in place.
+///
+/// Part of the mutating repair API, which is IPv4 TCP only: any other IPv4
+/// protocol is refused with `ParseError::Unsupported` and left untouched.
 pub fn fix_ipv4_checksum(packet: &mut [u8]) -> Result<(), ParseError> {
     let header_len = {
         let (header, _) = parse_ipv4(packet)?;
+        if header.protocol != IPPROTO_TCP {
+            return Err(ParseError::Unsupported);
+        }
         usize::from(header.header_len)
     };
 
@@ -73,6 +81,9 @@ pub fn tcp_checksum(packet: &[u8]) -> Result<u16, ParseError> {
 }
 
 /// Rewrites the TCP checksum in place.
+///
+/// Part of the mutating repair API, which is IPv4 TCP only: any other IPv4
+/// protocol is refused with `ParseError::Unsupported` and left untouched.
 pub fn fix_tcp_checksum(packet: &mut [u8]) -> Result<(), ParseError> {
     let (offset, value) = {
         let (header, segment) = parse_ipv4(packet)?;

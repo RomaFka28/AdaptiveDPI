@@ -415,6 +415,15 @@ fn fix_tcp_checksum_rejects_non_tcp() {
 }
 
 #[test]
+fn fix_ipv4_checksum_rejects_a_valid_udp_packet() {
+    let mut packet = UDP_DNS;
+    assert!(ipv4_checksum_valid(&packet));
+
+    assert_eq!(fix_ipv4_checksum(&mut packet), Err(ParseError::Unsupported));
+    assert_eq!(packet, UDP_DNS);
+}
+
+#[test]
 fn fix_checksums_reject_truncated_packets() {
     let mut short = TCP_SYN[..10].to_vec();
     assert_eq!(fix_ipv4_checksum(&mut short), Err(ParseError::Truncated));

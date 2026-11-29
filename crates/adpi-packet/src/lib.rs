@@ -2,7 +2,9 @@
 //!
 //! The MVP only mutates IPv4 TCP packets, so this crate is deliberately
 //! narrow: it parses IPv4 with TCP or UDP, refuses everything else with
-//! `ParseError::Unsupported`, and never allocates while parsing.
+//! `ParseError::Unsupported`, and never allocates while parsing. The mutating
+//! checksum repair API (`fix_ipv4_checksum`, `fix_tcp_checksum`) is IPv4 TCP
+//! only; pure helpers like `ipv4_header_checksum` accept any IPv4 packet.
 //!
 //! Captured packets are untrusted input. Every failure is reported as a
 //! `ParseError` so callers can reinject the original bytes unchanged
