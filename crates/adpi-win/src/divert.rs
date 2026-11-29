@@ -1069,6 +1069,8 @@ fn transmit(channel: &Channel, packet: &PacketRecord) -> Result<(), DivertError>
     let len = u32::try_from(packet.bytes.len()).map_err(|_| DivertError::Send {
         code: NO_WIN32_CODE,
     })?;
+    // Флаги описывают именно эти байты: снятый флаг заставит драйвер
+    // пересчитать сумму при отправке, выставленный — оставит её как есть.
     let checksums = checksum::inspect(&packet.bytes);
     let address = addr::from_packet_addr(&packet.addr, checksums);
     let mut send_len: u32 = 0;

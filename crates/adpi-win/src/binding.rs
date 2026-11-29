@@ -41,8 +41,13 @@
 //!   are writable. Buffers passed to `WinDivertSend*` are only read.
 //! * `GetLastError` must be read immediately after a `FALSE` return, before any
 //!   other Windows call can overwrite it.
-//! * Packet bytes are in network byte order; checksums are not fixed up unless
-//!   `WinDivertHelperCalcChecksums` is called.
+//! * Packet bytes are in network byte order. Checksum flags decide the
+//!   responsibility: a set `IPChecksum`/`TCPChecksum`/`UDPChecksum`
+//!   promises that the checksum bytes are already correct and WinDivert leaves
+//!   them untouched; a cleared flag makes the driver recalculate that checksum
+//!   on send (internally through its helper). The adapter itself never calls
+//!   `WinDivertHelperCalcChecksums`, so a strategy that changes bytes and
+//!   keeps a flag set must fix that checksum itself.
 //! * A handle is not shared between threads without external synchronisation in
 //!   the adapter.
 //! * An `Overlapped` passed to `WinDivertRecvEx`/`WinDivertSendEx` stays pinned

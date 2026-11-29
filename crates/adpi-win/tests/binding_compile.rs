@@ -421,3 +421,65 @@ fn pure_crates_do_not_depend_on_the_windows_adapter() {
         }
     }
 }
+
+/// Приводит doc-комментарии файла к нормализованному тексту.
+///
+/// Префиксы `///`, `//!` и `//`, а также переносы строк убираются,
+/// чтобы формулировка проверялась как фраза, а не как раскладка.
+fn normalized_doc(source: &str) -> String {
+    source
+        .lines()
+        .map(|line| {
+            line.trim_start()
+                .trim_start_matches("//!")
+                .trim_start_matches("///")
+                .trim_start_matches("//")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Контракт контрольных сумм WinDivert 2.2.2 не должен снова перевернуться.
+///
+/// Регрессия из ревью: документация утверждала, что драйвер не пересчитывает
+/// суммы. Контракт обратный: выставленный флаг обещает, что байты суммы уже
+/// верны и пересчёта не будет; снятый флаг заставляет драйвер пересчитать эту
+/// сумму при отправке. Адаптер helper не вызывает, поэтому стратегия обязана
+/// оставить сумму верной, если флаг выставлен.
+#[test]
+fn checksum_contract_docs_keep_the_driver_recalculation_rule() {
+    let contract = [
+        ("checksum.rs", include_str!("../src/checksum.rs")),
+        ("addr.rs", include_str!("../src/addr.rs")),
+        (
+            "ADR 0001",
+            include_str!("../../../docs/adr/0001-windivert-binding.md"),
+        ),
+        ("spec.md", include_str!("../../../docs/spec.md")),
+    ];
+    for (name, source) in contract {
+        let text = normalized_doc(source);
+        assert!(
+            !text.contains("не пересчитывает"),
+            "{name} must not claim that WinDivert never recalculates a checksum"
+        );
+        assert!(
+            text.contains("пересчит") || text.contains("recalculat"),
+            "{name} must state the recalculation rule"
+        );
+    }
+
+    let binding = normalized_doc(include_str!("../src/binding.rs"));
+    assert!(
+        !binding.contains("are not fixed up unless"),
+        "binding docs must not claim that checksums are never fixed up"
+    );
+    assert!(
+        binding.contains("recalculat"),
+        "binding docs must state the recalculation rule"
+    );
+}
