@@ -293,6 +293,12 @@ fn http_request_without_host_is_unknown() {
 }
 
 #[test]
+fn ipv4_literal_host_is_not_a_domain() {
+    let payload = b"GET / HTTP/1.1\r\nHost: 1.2.3.4\r\n\r\n";
+    assert!(!classify_payload(HTTP_PORT, payload).is_known());
+}
+
+#[test]
 fn unknown_port_is_never_classified() {
     assert_eq!(
         classify_payload(8443, &client_hello("example.com")).domain,

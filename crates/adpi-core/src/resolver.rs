@@ -5,10 +5,9 @@
 //! жизни, признака свежести и обратного TTL, поэтому домен из этой таблицы
 //! нельзя считать актуальным для реального IP.
 //!
-//! Production-реализация Windows DNS cache (Task 11) обязана до подключения к
-//! pipeline отдавать freshness/TTL вместе с доменом: запись считается
-//! пригодной, только пока не истёк её DNS TTL. Контракт DomainResolver пока
-//! этого не выражает — это известный долг Task 5, закрывается в Task 11.
+//! Production-реализация Windows DNS cache (Task 11) обязана переопределять
+//! DomainResolver::by_ip_at и учитывать TTL: запись пригодна только пока не
+//! истёк её DNS TTL. InMemoryResolver намеренно не знает freshness.
 
 use std::collections::HashMap;
 use std::net::IpAddr;

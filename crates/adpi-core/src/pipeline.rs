@@ -27,7 +27,7 @@ use adpi_model::{
 use adpi_packet::PacketView;
 use adpi_strategies::{OutPacket, TransformPlan};
 
-use crate::classify::{classify_by_ip, segment_outcome, SegmentOutcome, HTTP_PORT, TLS_PORT};
+use crate::classify::{classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, TLS_PORT};
 pub use crate::decision::{PipelineConfig, PipelineStep};
 use crate::flow_table::{FlowEntry, FlowTable, FlowTableConfig, FlowUpdate};
 use crate::traits::{Clock, Controller, DomainResolver, Metrics, PacketSink, PacketSource};
@@ -284,6 +284,16 @@ where
         }
     }
 
+    fn clock_wall_ms(&self) -> u64 {
+        match catch_unwind(AssertUnwindSafe(|| self.clock.wall_clock_ms())) {
+            Ok(now) => now,
+            Err(_) => {
+                self.increment(METRIC_CLOCK_ERRORS, 1);
+                0
+            }
+        }
+    }
+
     fn release_all_pins(&mut self) {
         let flows: Vec<FlowKey> = self.pending_handshakes.keys().copied().collect();
         for flow in flows {
@@ -443,7 +453,11 @@ where
             SegmentOutcome::Incomplete
         );
         if domain.is_none() && resolver_eligible && !payload.is_empty() && !incomplete {
-            let cached = classify_by_ip(&self.resolver, IpAddr::V4(view.ipv4().dst));
+            let cached = classify_by_ip_at(
+                &self.resolver,
+                IpAddr::V4(view.ipv4().dst),
+                self.clock_wall_ms(),
+            );
             if cached.is_known() {
                 domain = cached.domain().cloned();
                 update = self.flows.update(key, started, cached);

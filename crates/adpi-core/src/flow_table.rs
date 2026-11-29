@@ -230,7 +230,7 @@ impl FlowEntry {
             SegmentOutcome::Unclassified => return FlowUpdate::Unchanged,
         }
 
-        if !self.handshake.insert(seq, payload) {
+        if !self.handshake.insert(offset, payload) {
             return FlowUpdate::Unchanged;
         }
 

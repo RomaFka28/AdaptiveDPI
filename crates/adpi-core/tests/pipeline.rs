@@ -485,6 +485,48 @@ fn timeout_keeps_the_whole_flow_direct() {
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
 }
 
+struct FreshOnlyResolver;
+
+impl DomainResolver for FreshOnlyResolver {
+    fn by_ip(&self, _ip: IpAddr) -> Option<DomainName> {
+        None
+    }
+
+    fn by_ip_at(&self, _ip: IpAddr, now_ms: u64) -> Option<DomainName> {
+        (now_ms >= 1_700_000_000_000)
+            .then(|| DomainName::parse("fresh.example").expect("valid domain"))
+    }
+}
+
+#[test]
+fn pipeline_uses_the_freshness_aware_resolver_contract() {
+    let syn = generate::tcp_packet(80, 0, 0x02, b"");
+    let input = generate::tcp_packet(80, 1, 0x18, b"GET / HTTP/1.1\r\n\r\n");
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        FreshOnlyResolver,
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    let events = pipeline.controller().events.borrow();
+    assert_eq!(
+        events[0].domain.as_ref().map(DomainName::as_str),
+        Some("fresh.example")
+    );
+}
+
 #[test]
 fn resolver_cache_can_classify_a_flow_without_sni_or_host() {
     let syn = generate::tcp_packet(80, 0, 0x02, b"");

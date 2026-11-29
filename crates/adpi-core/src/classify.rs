@@ -188,6 +188,15 @@ pub fn classify_by_ip(resolver: &dyn DomainResolver, ip: IpAddr) -> Classificati
     }
 }
 
+/// Классифицирует по resolver с учётом TTL и времени наблюдения.
+#[must_use]
+pub fn classify_by_ip_at(resolver: &dyn DomainResolver, ip: IpAddr, now_ms: u64) -> Classification {
+    match resolver.by_ip_at(ip, now_ms) {
+        Some(domain) => Classification::known(domain, ClassificationEvidence::ResolverCache),
+        None => Classification::unknown(),
+    }
+}
+
 /// Итог разбора payload одного сегмента.
 pub(crate) enum SegmentOutcome {
     /// Домен извлечён.
@@ -217,16 +226,19 @@ pub(crate) fn segment_outcome(dst_port: u16, payload: &[u8]) -> SegmentOutcome {
 
 /// Нормализует найденное имя хоста; непригодное имя даёт Unclassified.
 fn known(host: &str, evidence: ClassificationEvidence) -> SegmentOutcome {
+    if host.parse::<IpAddr>().is_ok() {
+        return SegmentOutcome::Unclassified;
+    }
     match DomainName::parse(host) {
         Ok(domain) => SegmentOutcome::Known(Classification::known(domain, evidence)),
         Err(_) => SegmentOutcome::Unclassified,
     }
 }
 
-/// Один фрагмент handshake: байты и их sequence number.
+/// Один фрагмент handshake: байты и их смещение от origin.
 #[derive(Debug)]
 struct Fragment {
-    seq: u32,
+    offset: u32,
     bytes: Vec<u8>,
 }
 
@@ -282,11 +294,15 @@ impl HandshakeBuffer {
     /// Возвращает false, когда фрагмент уже известен, конфликтует по sequence
     /// number с известным или не помещается в лимит. В последнем случае буфер
     /// освобождается и пересборка потока прекращается.
-    pub(crate) fn insert(&mut self, seq: u32, payload: &[u8]) -> bool {
+    pub(crate) fn insert(&mut self, offset: u32, payload: &[u8]) -> bool {
         if self.gave_up || payload.is_empty() {
             return false;
         }
-        if self.fragments.iter().any(|fragment| fragment.seq == seq) {
+        if self
+            .fragments
+            .iter()
+            .any(|fragment| fragment.offset == offset)
+        {
             // Дубликат или конфликт: уже принятые байты не переписываются.
             return false;
         }
@@ -299,10 +315,10 @@ impl HandshakeBuffer {
         }
 
         self.fragments.push(Fragment {
-            seq,
+            offset,
             bytes: payload.to_vec(),
         });
-        self.fragments.sort_by_key(|fragment| fragment.seq);
+        self.fragments.sort_by_key(|fragment| fragment.offset);
         self.buffered += payload.len();
         self.rebuild();
 
@@ -329,17 +345,17 @@ impl HandshakeBuffer {
             match end {
                 None => {
                     merged.extend_from_slice(&fragment.bytes);
-                    end = Some(fragment.seq.wrapping_add(fragment.bytes.len() as u32));
+                    end = Some(fragment.offset.wrapping_add(fragment.bytes.len() as u32));
                 }
                 Some(current_end) => {
-                    if fragment.seq > current_end {
+                    if fragment.offset > current_end {
                         // Разрыв: ждём недостающий сегмент.
                         break;
                     }
-                    let overlap = current_end.wrapping_sub(fragment.seq) as usize;
+                    let overlap = current_end.wrapping_sub(fragment.offset) as usize;
                     if overlap < fragment.bytes.len() {
                         merged.extend_from_slice(&fragment.bytes[overlap..]);
-                        end = Some(fragment.seq.wrapping_add(fragment.bytes.len() as u32));
+                        end = Some(fragment.offset.wrapping_add(fragment.bytes.len() as u32));
                     }
                 }
             }
@@ -356,6 +372,27 @@ impl HandshakeBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_can_require_fresh_observation_time() {
+        struct FreshResolver;
+        impl DomainResolver for FreshResolver {
+            fn by_ip(&self, _ip: IpAddr) -> Option<DomainName> {
+                Some(DomainName::parse("stale.example").expect("valid domain"))
+            }
+            fn by_ip_at(&self, _ip: IpAddr, now_ms: u64) -> Option<DomainName> {
+                (now_ms >= 100).then(|| DomainName::parse("fresh.example").expect("valid domain"))
+            }
+        }
+
+        let stale = classify_by_ip_at(&FreshResolver, IpAddr::V4([192, 0, 2, 1].into()), 99);
+        let fresh = classify_by_ip_at(&FreshResolver, IpAddr::V4([192, 0, 2, 1].into()), 100);
+        assert!(!stale.is_known());
+        assert_eq!(
+            fresh.domain().map(DomainName::as_str),
+            Some("fresh.example")
+        );
+    }
 
     #[test]
     fn clear_releases_handshake_capacity() {
