@@ -1475,12 +1475,11 @@ struct InstallBackup {
 
 /// Internal failure injected into the file installer.
 ///
-/// Available only in debug builds and tests (`debug_assertions`), so a release
-/// binary exposes no fault-injection API. The variants let tests prove that a
-/// failed write, a failed restore and a refused self-image rename are reported
-/// instead of being hidden, and that the running image is never replaced
-/// blindly.
-#[cfg(debug_assertions)]
+/// Test seam only. It is compiled in every profile so debug and release test
+/// runs keep the same coverage, but production code never constructs it: the
+/// installer only consults the explicitly injected list, so a variant has no
+/// effect unless a test first calls InstallRoot::inject_fault.
+#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallFault {
     /// Fail the atomic write of this asset.
@@ -1535,7 +1534,7 @@ pub struct InstallRoot {
     backup: Option<InstallBackup>,
     lock: Option<UpdateLock>,
     running_image: Option<PathBuf>,
-    #[cfg(debug_assertions)]
+    /// Faults injected by tests; always empty in production.
     faults: Vec<InstallFault>,
 }
 
@@ -1547,7 +1546,6 @@ impl InstallRoot {
             backup: None,
             lock: None,
             running_image: std::env::current_exe().ok(),
-            #[cfg(debug_assertions)]
             faults: Vec::new(),
         }
     }
@@ -1564,9 +1562,10 @@ impl InstallRoot {
 
     /// Injects one internal failure for tests.
     ///
-    /// Compiled only with `debug_assertions`; a release binary has no way to
-    /// inject an install failure.
-    #[cfg(debug_assertions)]
+    /// Test seam, compiled in every profile so debug and release test runs keep
+    /// the same coverage. It has no effect unless a test explicitly calls it:
+    /// production code never does and the injected list starts empty.
+    #[doc(hidden)]
     pub fn inject_fault(&mut self, fault: InstallFault) {
         self.faults.push(fault);
     }
@@ -1732,7 +1731,6 @@ impl InstallRoot {
             if !is_running_image(&target, self.running_image.as_deref()) {
                 continue;
             }
-            #[cfg(debug_assertions)]
             if self.take_fault(&InstallFault::RunningImageRename(name.clone())) {
                 discard_new_backup_dir(&backup_dir, backup_preexisted);
                 return Err(UpdateError::SelfUpdateRequiresRestart {
@@ -1764,7 +1762,6 @@ impl InstallRoot {
 
         let mut failure = None;
         for (name, body) in &verified {
-            #[cfg(debug_assertions)]
             if self.take_fault(&InstallFault::WriteAsset(name.clone())) {
                 failure = Some(UpdateError::Io {
                     path: self.root.join(name),
@@ -1855,7 +1852,6 @@ impl InstallRoot {
 
     fn restore_backup(&mut self, backup: &InstallBackup) -> Result<(), UpdateError> {
         for name in &backup.existed {
-            #[cfg(debug_assertions)]
             if self.take_fault(&InstallFault::RestoreAsset(name.clone())) {
                 return Err(UpdateError::Io {
                     path: self.root.join(name),
@@ -1890,7 +1886,9 @@ impl InstallRoot {
         }
     }
 
-    #[cfg(debug_assertions)]
+    /// Consumes one injected fault, if any.
+    ///
+    /// The list is empty in production, so this always returns false there.
     fn take_fault(&mut self, fault: &InstallFault) -> bool {
         match self.faults.iter().position(|candidate| candidate == fault) {
             Some(index) => {
