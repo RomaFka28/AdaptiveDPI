@@ -402,14 +402,18 @@ impl Lifecycle for WindowsLifecycle {
 mod tests {
     use super::*;
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use adpi_ipc::{decode_frame, encode_frame, RecvFrame, Response, PROTOCOL_VERSION};
     use adpi_win::eventlog::EventRecord;
     use adpi_win::ipc_server::WindowsPipeClient;
+    use adpi_win::service::{
+        ControlEvent, LifecycleDriver, RuntimeState, RuntimeStatus, ServiceRunError, StatusReporter,
+    };
+    use adpi_win::CloseOutcome;
 
-    use crate::app::{App, DataPathOwner};
+    use crate::app::{App, DataPathOwner, DataPathStatus};
 
     #[derive(Clone, Default)]
     struct SharedEventLog(Arc<Mutex<Vec<EventRecord>>>);
@@ -702,5 +706,208 @@ mod tests {
         // The failed start dropped its server and left the pipe name free.
         let rebound = PipeServer::bind_with_name(&name, endpoint.acl(), DEFAULT_MAX_INSTANCES);
         assert!(rebound.is_ok(), "the failed start must release the pipe");
+    }
+
+    /// Fatal control surface whose failed flag can flip after attachment.
+    #[derive(Debug)]
+    struct FatalStatus {
+        failed: Arc<AtomicBool>,
+    }
+
+    impl DataPathStatus for FatalStatus {
+        fn is_failed(&self) -> bool {
+            self.failed.load(Ordering::SeqCst)
+        }
+
+        fn is_open(&self) -> bool {
+            !self.is_failed()
+        }
+
+        fn is_paused(&self) -> bool {
+            false
+        }
+
+        fn close_outcome(&self) -> Option<CloseOutcome> {
+            self.is_failed().then_some(CloseOutcome::Failed)
+        }
+
+        fn pause(&self) -> Result<(), String> {
+            if self.is_failed() {
+                Err("the data path is fatally degraded".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            self.pause()
+        }
+
+        fn close(&self) -> CloseOutcome {
+            if self.is_failed() {
+                CloseOutcome::Failed
+            } else {
+                CloseOutcome::Closed
+            }
+        }
+    }
+
+    /// Fake owner: the same failed flag drives status and stop.
+    #[derive(Debug)]
+    struct FatalOwner {
+        failed: Arc<AtomicBool>,
+    }
+
+    impl DataPathOwner for FatalOwner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            Arc::new(FatalStatus {
+                failed: Arc::clone(&self.failed),
+            })
+        }
+
+        fn stop(&mut self) {
+            self.failed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn lifecycle_with_fatal_flag(
+        failed: Arc<AtomicBool>,
+        events: Option<SharedEventLog>,
+    ) -> (WindowsLifecycle, Arc<ServiceApp>) {
+        let app = Arc::new(ServiceApp::new(None));
+        app.attach_owned_data_path(Box::new(FatalOwner {
+            failed: Arc::clone(&failed),
+        }));
+        let event_log = events.map(|events| Box::new(events) as Box<dyn EventLogSink>);
+        let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), event_log);
+        lifecycle.app = Some(Arc::clone(&app));
+        (lifecycle, app)
+    }
+
+    #[derive(Default)]
+    struct RecordingReporter {
+        statuses: Vec<RuntimeStatus>,
+    }
+
+    impl StatusReporter for RecordingReporter {
+        fn report(&mut self, status: RuntimeStatus) -> Result<(), String> {
+            self.statuses.push(status);
+            Ok(())
+        }
+    }
+
+    /// Wraps the real WindowsLifecycle but keeps start local, so the test does
+    /// not touch SCM. Everything after start, including shutdown, is the
+    /// production path.
+    struct FatalLoopLifecycle {
+        inner: WindowsLifecycle,
+    }
+
+    impl Lifecycle for FatalLoopLifecycle {
+        fn start(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), String> {
+            self.inner.stop()
+        }
+
+        fn shutdown(&mut self) -> Result<(), String> {
+            self.inner.shutdown()
+        }
+
+        fn pause(&mut self) -> Result<(), String> {
+            self.inner.pause()
+        }
+
+        fn resume(&mut self) -> Result<(), String> {
+            self.inner.resume()
+        }
+
+        fn shutdown_requested(&self) -> bool {
+            self.inner.shutdown_requested()
+        }
+    }
+
+    /// One serve_with_control iteration: a shutdown request is handled as
+    /// Shutdown, and an Err outcome breaks the loop and terminates the process.
+    fn shutdown_iteration<L: Lifecycle>(
+        driver: &mut LifecycleDriver<RecordingReporter, L>,
+    ) -> Result<(), ServiceRunError> {
+        if driver.shutdown_requested() {
+            driver.handle(ControlEvent::Shutdown)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shutdown_requested_becomes_true_when_the_data_path_is_fatal() {
+        let failed = Arc::new(AtomicBool::new(false));
+        let (lifecycle, app) = lifecycle_with_fatal_flag(Arc::clone(&failed), None);
+
+        assert!(
+            !lifecycle.shutdown_requested(),
+            "a healthy data path must not request shutdown"
+        );
+        failed.store(true, Ordering::SeqCst);
+        assert!(
+            lifecycle.shutdown_requested(),
+            "a fatal data path must request shutdown"
+        );
+        assert!(app.data_path_failed());
+    }
+
+    #[test]
+    fn a_fatal_data_path_ends_the_service_loop_without_stopped_zero() {
+        let events = SharedEventLog::default();
+        let failed = Arc::new(AtomicBool::new(true));
+        let (lifecycle, app) = lifecycle_with_fatal_flag(Arc::clone(&failed), Some(events.clone()));
+        let mut driver = LifecycleDriver::new(
+            RecordingReporter::default(),
+            FatalLoopLifecycle { inner: lifecycle },
+        );
+
+        driver.begin().expect("local start succeeds");
+        assert!(
+            driver.shutdown_requested(),
+            "the SCM loop must see the fatal data path"
+        );
+
+        // This is the serve_with_control branch: a shutdown request is handled
+        // as Shutdown, and an Err outcome breaks the loop and terminates the
+        // process. No receiver/SCM is needed here.
+        let outcome = shutdown_iteration(&mut driver);
+
+        assert!(
+            matches!(outcome, Err(ServiceRunError::Lifecycle(_))),
+            "the loop must terminate with a lifecycle error"
+        );
+        assert_eq!(
+            driver.state(),
+            RuntimeState::Running,
+            "the driver keeps its previous state until the process terminates"
+        );
+        let statuses = &driver.reporter().statuses;
+        assert!(
+            !statuses
+                .iter()
+                .any(|status| status.state == RuntimeState::Stopped && status.exit_code == 0),
+            "SCM must not receive a normal Stopped(0): {statuses:?}"
+        );
+        assert!(
+            statuses
+                .iter()
+                .any(|status| status.state == RuntimeState::StopPending),
+            "the shutdown request must still enter StopPending: {statuses:?}"
+        );
+        assert!(
+            !events
+                .records()
+                .iter()
+                .any(|record| record.event_id == SERVICE_STOPPED_EVENT_ID),
+            "a fatal shutdown must not log a normal service-stopped event"
+        );
+        assert!(app.data_path_failed());
     }
 }
