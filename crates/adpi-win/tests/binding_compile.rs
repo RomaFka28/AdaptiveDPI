@@ -422,25 +422,108 @@ fn pure_crates_do_not_depend_on_the_windows_adapter() {
     }
 }
 
-/// Приводит doc-комментарии файла к нормализованному тексту.
+/// Маркеры контракта контрольных сумм в русских документах.
 ///
-/// Префиксы `///`, `//!` и `//`, а также переносы строк убираются,
-/// чтобы формулировка проверялась как фраза, а не как раскладка.
-fn normalized_doc(source: &str) -> String {
+/// Проверяются четыре утверждения: выставленный флаг оставляет сумму как
+/// есть; снятый заставляет драйвер пересчитать сумму при отправке; адаптер
+/// сам helper не вызывает; стратегия обязана пересчитать сумму, если
+/// оставляет флаг выставленным.
+const RUSSIAN_CHECKSUM_CONTRACT: [&str; 8] = [
+    "как есть",
+    "остав",
+    "пересчит",
+    "при отправке",
+    "не вызывает",
+    "windiverthelpercalcchecksums",
+    "стратег",
+    "обязан",
+];
+
+/// Те же четыре утверждения для англоязычного `binding.rs`.
+const ENGLISH_CHECKSUM_CONTRACT: [&str; 6] = [
+    "leaves them untouched",
+    "recalculat",
+    "on send",
+    "never calls",
+    "windiverthelpercalcchecksums",
+    "must fix",
+];
+
+/// Приводит произвольный текст к нижнему регистру без лишних пробелов.
+fn normalized_text(source: &str) -> String {
     source
-        .lines()
-        .map(|line| {
-            line.trim_start()
-                .trim_start_matches("//!")
-                .trim_start_matches("///")
-                .trim_start_matches("//")
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Приводит doc-комментарии Rust-файла к нормализованному тексту.
+///
+/// Код и строковые литералы отбрасываются, чтобы проверялась именно
+/// документация: `//!`, `///` и `//`.
+fn normalized_comment_doc(source: &str) -> String {
+    let comments = source
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start();
+            trimmed
+                .strip_prefix("//!")
+                .or_else(|| trimmed.strip_prefix("///"))
+                .or_else(|| trimmed.strip_prefix("//"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    normalized_text(&comments)
+}
+
+/// Возвращает `true`, если рядом со стемом пересчёта стоит отрицание.
+///
+/// Ловятся прямые формы («не пересчит…», «not recalculat…», «never
+/// recalculat…») и отрицания в пределах трёх слов перед стемом, чтобы
+/// «не будет пересчитывать» и «will not be recalculated» не проходили.
+fn has_negated_recalculation(text: &str) -> bool {
+    if text.contains("не пересчит")
+        || text.contains("not recalculat")
+        || text.contains("never recalculat")
+    {
+        return true;
+    }
+
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for (index, word) in words.iter().enumerate() {
+        if !(word.contains("пересчит") || word.contains("recalculat")) {
+            continue;
+        }
+        let start = index.saturating_sub(3);
+        let negated = words[start..index].iter().any(|word| {
+            let token = word.trim_matches(|c: char| !c.is_alphabetic());
+            matches!(token, "не" | "нет" | "никогда" | "not" | "never" | "no")
+        });
+        if negated {
+            return true;
+        }
+    }
+    false
+}
+
+/// Возвращает нарушения контракта контрольных сумм в тексте документа.
+fn checksum_contract_problems(text: &str, english: bool) -> Vec<&'static str> {
+    let mut problems = Vec::new();
+    if has_negated_recalculation(text) {
+        problems.push("negated recalculation");
+    }
+    let required: &[&str] = if english {
+        &ENGLISH_CHECKSUM_CONTRACT
+    } else {
+        &RUSSIAN_CHECKSUM_CONTRACT
+    };
+    for marker in required.iter().copied() {
+        if !text.contains(marker) {
+            problems.push(marker);
+        }
+    }
+    problems
 }
 
 /// Контракт контрольных сумм WinDivert 2.2.2 не должен снова перевернуться.
@@ -452,34 +535,83 @@ fn normalized_doc(source: &str) -> String {
 /// оставить сумму верной, если флаг выставлен.
 #[test]
 fn checksum_contract_docs_keep_the_driver_recalculation_rule() {
-    let contract = [
-        ("checksum.rs", include_str!("../src/checksum.rs")),
-        ("addr.rs", include_str!("../src/addr.rs")),
+    let docs = [
+        (
+            "checksum.rs",
+            normalized_comment_doc(include_str!("../src/checksum.rs")),
+            false,
+        ),
+        (
+            "addr.rs",
+            normalized_comment_doc(include_str!("../src/addr.rs")),
+            false,
+        ),
+        (
+            "binding.rs",
+            normalized_comment_doc(include_str!("../src/binding.rs")),
+            true,
+        ),
         (
             "ADR 0001",
-            include_str!("../../../docs/adr/0001-windivert-binding.md"),
+            normalized_text(include_str!("../../../docs/adr/0001-windivert-binding.md")),
+            false,
         ),
-        ("spec.md", include_str!("../../../docs/spec.md")),
+        (
+            "spec.md",
+            normalized_text(include_str!("../../../docs/spec.md")),
+            false,
+        ),
     ];
-    for (name, source) in contract {
-        let text = normalized_doc(source);
+    for (name, text, english) in docs {
+        let problems = checksum_contract_problems(&text, english);
         assert!(
-            !text.contains("не пересчитывает"),
-            "{name} must not claim that WinDivert never recalculates a checksum"
-        );
-        assert!(
-            text.contains("пересчит") || text.contains("recalculat"),
-            "{name} must state the recalculation rule"
+            problems.is_empty(),
+            "{name} must state the full checksum contract, problems: {problems:?}"
         );
     }
+}
 
-    let binding = normalized_doc(include_str!("../src/binding.rs"));
+/// Мутационная самопроверка: страж обязан падать на ложной формулировке.
+///
+/// «Не будет пересчитывать» не содержит непрерывного стема «не пересчит»,
+/// поэтому проверяется ещё и отрицание в пределах трёх слов перед стемом.
+#[test]
+fn checksum_guard_rejects_negated_recalculation_wording() {
+    let mutated = normalized_comment_doc(
+        "//! Драйвер не будет пересчитывать сумму при отправке; выставленный \
+         флаг оставляет её как есть. Адаптер сам WinDivertHelperCalcChecksums \
+         не вызывает; стратегия обязана пересчитать сумму.",
+    );
+    let problems = checksum_contract_problems(&mutated, false);
     assert!(
-        !binding.contains("are not fixed up unless"),
-        "binding docs must not claim that checksums are never fixed up"
+        problems.contains(&"negated recalculation"),
+        "the guard must reject the false wording, got {problems:?}"
+    );
+
+    // Контроль: та же фраза без отрицания проходит полностью.
+    let corrected = normalized_comment_doc(
+        "//! Драйвер пересчитывает сумму при отправке; выставленный флаг \
+         оставляет её как есть. Адаптер сам WinDivertHelperCalcChecksums \
+         не вызывает; стратегия обязана пересчитать сумму.",
     );
     assert!(
-        binding.contains("recalculat"),
-        "binding docs must state the recalculation rule"
+        checksum_contract_problems(&corrected, false).is_empty(),
+        "the positive phrasing must satisfy the contract"
     );
+
+    // Прямые и вставные отрицания на обоих языках.
+    for false_wording in [
+        "драйвер не пересчитывает сумму",
+        "драйвер не будет пересчитывать сумму",
+        "драйвер никогда не станет пересчитывать сумму",
+        "the driver does not recalculate the checksum",
+        "the driver is not recalculated",
+        "the driver will not be recalculated",
+        "the driver never recalculates the checksum",
+    ] {
+        assert!(
+            has_negated_recalculation(&normalized_text(false_wording)),
+            "{false_wording:?} must be rejected"
+        );
+    }
 }
