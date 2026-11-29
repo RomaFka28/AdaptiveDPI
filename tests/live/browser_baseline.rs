@@ -91,7 +91,7 @@ impl fmt::Display for EvidenceError {
             Self::BaselineNotHealthy(detail) => write!(
                 formatter,
                 "the baseline is not healthy, so there is nothing to compare against: {detail}. \
-                 A failed or timed-out baseline row is not a valid control; rerun the baseline \
+                 A baseline row that is not pass/none is not a valid control; rerun the baseline \
                  instead of recording an A/B result"
             ),
         }
@@ -157,8 +157,10 @@ fn ensure_ab_complete(records: &[StatusRecord]) -> Result<(), EvidenceError> {
 /// approved and only the baseline phase could be measured.
 ///
 /// The A/B gate requires both phases; this validator answers a different
-/// question: is the baseline itself complete enough to be used as a reference
-/// later? It deliberately does not require adaptive rows.
+/// question: does the baseline contain one row per target? It deliberately
+/// does not require adaptive rows. Coverage alone is not enough to use the
+/// baseline as a reference: pair it with [`ensure_baseline_healthy`] through
+/// [`ensure_baseline_is_usable`].
 fn ensure_baseline_complete(records: &[StatusRecord]) -> Result<(), EvidenceError> {
     let duplicates: Vec<(SiteId, Phase)> = duplicate_records(records)
         .into_iter()
@@ -188,11 +190,11 @@ fn ensure_baseline_complete(records: &[StatusRecord]) -> Result<(), EvidenceErro
 
 /// Requires every baseline row to be a pass with no error category.
 ///
-/// A failed or timed-out baseline cannot be used as a control: if baseline is
-/// broken, a green adaptive row proves nothing and must not be recorded as an
-/// improvement. There is no "network control" escape hatch in this schema; an
-/// explicit control would need a new field and is not accepted from a comment
-/// or free text. The detail names site/status/category only.
+/// A failed, deferred or timed-out baseline cannot be used as a control: if
+/// baseline is broken, a green adaptive row proves nothing and must not be
+/// recorded as an improvement. There is no "network control" escape hatch in
+/// this schema; an explicit control would need a new field and is not accepted
+/// from a comment or free text. The detail names site/status/category only.
 fn ensure_baseline_healthy(records: &[StatusRecord]) -> Result<(), EvidenceError> {
     let unhealthy: Vec<String> = records
         .iter()
@@ -215,6 +217,16 @@ fn ensure_baseline_healthy(records: &[StatusRecord]) -> Result<(), EvidenceError
     } else {
         Err(EvidenceError::BaselineNotHealthy(unhealthy.join(", ")))
     }
+}
+
+/// Baseline-only gate: complete baseline coverage and a healthy baseline.
+///
+/// A four-row baseline file can be checked without an approved window, but it
+/// is only usable as a reference when every row is a pass with no error
+/// category. Adaptive rows, if present, are ignored here.
+fn ensure_baseline_is_usable(records: &[StatusRecord]) -> Result<(), EvidenceError> {
+    ensure_baseline_complete(records)?;
+    ensure_baseline_healthy(records)
 }
 
 /// Rejects deferred (not_run) rows: a deferred live step is still blocked.
@@ -252,7 +264,7 @@ fn blocked(error: &EvidenceError) -> ! {
     panic!(
         "BLOCKED: {error}\n\
          This test is Task 14 scaffolding. It validates only the shape, \
-         completeness and baseline health of the A/B matrix, not the \
+         completeness and baseline health of the evidence matrix, not the \
          authenticity of the rows. \
          The evidence is missing, unreadable or invalid; inspect the error above. \
          Do not fabricate rows, and do not replace this test with a no-op."
@@ -296,6 +308,19 @@ fn live_ab_evidence_has_no_deferred_rows() {
         deferred.is_empty(),
         "not_run rows mean the live step is still blocked: {deferred:?}"
     );
+}
+
+#[test]
+#[ignore = "requires ADPI_LIVE_EVIDENCE with one baseline row per target"]
+fn live_baseline_only_evidence_covers_all_four_targets() {
+    let path = evidence_path();
+    let records = match load_evidence(path.as_deref()) {
+        Ok(records) => records,
+        Err(error) => blocked(&error),
+    };
+    if let Err(error) = ensure_baseline_is_usable(&records) {
+        blocked(&error);
+    }
 }
 
 #[cfg(test)]
@@ -438,7 +463,39 @@ mod tests {
             text.push('\n');
         }
         let records = parse_evidence(&text).expect("fixture parses");
-        assert!(ensure_baseline_complete(&records).is_ok());
+        assert!(ensure_baseline_is_usable(&records).is_ok());
+    }
+
+    #[test]
+    fn baseline_only_failure_is_rejected() {
+        let mut text = String::new();
+        for site in SITES {
+            text.push_str(&line(site, "baseline", "fail", "timeout"));
+            text.push('\n');
+        }
+        let records = parse_evidence(&text).expect("fixture parses");
+        let error = ensure_baseline_is_usable(&records)
+            .expect_err("a failed baseline-only file is not a reference");
+        assert!(
+            matches!(&error, EvidenceError::BaselineNotHealthy(detail) if detail.contains("discord") && detail.contains("timeout")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn baseline_only_not_run_is_rejected() {
+        let mut text = String::new();
+        for site in SITES {
+            text.push_str(&line(site, "baseline", "not_run", "none"));
+            text.push('\n');
+        }
+        let records = parse_evidence(&text).expect("fixture parses");
+        let error = ensure_baseline_is_usable(&records)
+            .expect_err("a deferred baseline-only file is not a reference");
+        assert!(
+            matches!(&error, EvidenceError::BaselineNotHealthy(detail) if detail.contains("discord") && detail.contains("not_run")),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]
@@ -477,7 +534,7 @@ mod tests {
         ));
         let error = parse_evidence(&text).expect_err("extra fields must not parse");
         assert!(
-            matches!(&error, EvidenceError::Invalid(detail) if detail.contains("cookie")),
+            matches!(&error, EvidenceError::Invalid(detail) if detail.contains("position") && !detail.contains("cookie") && !detail.contains("session")),
             "unexpected error: {error:?}"
         );
     }

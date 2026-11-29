@@ -9,8 +9,9 @@
 //! record; proof that a run happened lives in the operator-attached evidence
 //! (MCP log, file hash, window id), as the runbook requires.
 //!
-//! Rejection errors name the field or token position but never echo the rejected
-//! value: a pasted credential must not surface in a log or a CI transcript.
+//! Rejection errors name a known field or the token position but never echo the
+//! rejected value or an unknown field name: a pasted credential must not
+//! surface in a log or a CI transcript.
 //!
 //! Everything here is pure: no browser, socket or WinDivert call is made. The
 //! module is shared by the live_site_matrix and live_browser_baseline targets, so
@@ -228,7 +229,12 @@ pub enum RecordError {
     /// A field appears twice.
     DuplicateField(String),
     /// A field outside STATUS_FIELDS appears, for example a cookie.
-    UnknownField(String),
+    /// Only its position is kept: an unknown key may itself be a pasted
+    /// credential (for example a base64 token with trailing '=' padding).
+    UnknownField {
+        /// One-based position of the rejected token in the line.
+        position: usize,
+    },
     /// A value is not accepted by its field. The value is not stored or
     /// rendered: a pasted token must not leak through an error message.
     InvalidValue {
@@ -253,9 +259,10 @@ impl fmt::Display for RecordError {
             ),
             Self::MissingField(field) => write!(formatter, "missing field: {field}"),
             Self::DuplicateField(field) => write!(formatter, "duplicate field: {field}"),
-            Self::UnknownField(field) => {
-                write!(formatter, "field outside the evidence schema: {field}")
-            }
+            Self::UnknownField { position } => write!(
+                formatter,
+                "field outside the evidence schema at position {position} (name redacted)"
+            ),
             Self::InvalidValue { field } => {
                 write!(formatter, "invalid value for {field} (value redacted)")
             }
@@ -402,7 +409,7 @@ impl StatusRecord {
                         },
                     )?);
                 }
-                _ => return Err(RecordError::UnknownField(key.to_owned())),
+                _ => return Err(RecordError::UnknownField { position }),
             }
         }
 
@@ -654,10 +661,14 @@ mod tests {
         assert!(StatusRecord::parse_line(line).is_ok());
 
         let with_cookie = format!("{line} cookie=abc");
-        assert!(matches!(
-            StatusRecord::parse_line(&with_cookie),
-            Err(RecordError::UnknownField(field)) if field == "cookie"
-        ));
+        let error =
+            StatusRecord::parse_line(&with_cookie).expect_err("unknown fields are rejected");
+        assert!(matches!(&error, RecordError::UnknownField { .. }));
+        let rendered = error.to_string();
+        assert!(
+            !rendered.contains("cookie"),
+            "unknown field name leaked: {rendered}"
+        );
 
         let duplicated = "site=discord site=github phase=baseline status=pass observed_at_utc=2026-11-29T10:00:00Z error_category=none";
         assert!(matches!(
@@ -703,6 +714,27 @@ mod tests {
             "parser error leaked a rejected token: {rendered}"
         );
         assert!(matches!(error, RecordError::MalformedToken { .. }));
+    }
+
+    #[test]
+    fn unknown_field_names_are_redacted_in_parser_errors() {
+        let secret = "TOPSECRET9f3a";
+        let line = format!(
+            "site=discord phase=baseline status=pass observed_at_utc=2026-11-29T10:00:00Z error_category=none {secret}=abc"
+        );
+        let error = StatusRecord::parse_line(&line).expect_err("unknown fields are rejected");
+        let rendered = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(
+            !rendered.contains(secret),
+            "parser error leaked an unknown field key: {rendered}"
+        );
+        assert!(
+            !debug.contains(secret),
+            "debug output leaked an unknown field key: {debug}"
+        );
+        assert!(rendered.contains("position"), "error must name a position");
+        assert!(matches!(error, RecordError::UnknownField { .. }));
     }
 
     #[test]
