@@ -57,7 +57,9 @@ fn main() -> ExitCode {
         }
     }
 
+    // The hint is plain text: never append it to a JSON error document.
     if !local_doctor
+        && !cli.json
         && matches!(&cli.command, adpi_cli::CliCommand::Doctor)
         && !result.stderr.is_empty()
         && !result.stderr.contains("doctor --local")

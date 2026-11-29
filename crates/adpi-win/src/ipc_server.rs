@@ -73,6 +73,15 @@ pub const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Худшее время, за которое сервис обязан ответить на команду.
+///
+/// Команда может ждать control-loop до
+/// [`crate::service::CONTROL_TIMEOUT`], а затем ответ ещё пишется в канал за
+/// [`SERVER_WRITE_TIMEOUT`]. CLI обязан выбирать бюджет строго больше этой
+/// суммы, иначе штатный ответ считался бы таймаутом.
+pub const MAX_SERVER_RESPONSE_TIME: Duration =
+    crate::service::CONTROL_TIMEOUT.saturating_add(SERVER_WRITE_TIMEOUT);
+
 /// Таймауты и granularity опроса overlapped-операций.
 #[derive(Clone, Copy, Debug)]
 pub struct PipeLimits {

@@ -168,8 +168,25 @@ fn would_block_is_retried_until_a_response_arrives() {
 
 #[test]
 fn config_apply_to_request_cannot_bypass_local_validation() {
-    let cli = parse(["adpi", "config", "apply", "C:\\definitely-missing"]).unwrap();
-    assert!(cli.to_request().is_err());
+    let missing = parse(["adpi", "config", "apply", "C:\\definitely-missing"]).unwrap();
+    let error = missing
+        .to_request()
+        .expect_err("a path must never become an IPC request");
+    assert!(error.to_string().contains("local validation"), "{error}");
+
+    // Control: even an existing, valid directory is validated by the CLI and
+    // executed through the normal path instead of being mapped straight to IPC.
+    let dir = temp_dir();
+    copy_valid_config(&dir);
+    let valid = parse(["adpi", "config", "apply", dir.to_str().unwrap()]).unwrap();
+    assert!(
+        valid.to_request().is_err(),
+        "a valid directory still cannot skip CLI validation"
+    );
+    let mut transport = AutoReplyTransport::new();
+    assert_eq!(run_with_transport(&valid, &mut transport), ExitCode::Ok);
+    assert_eq!(transport.requests.len(), 1);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -490,14 +507,22 @@ fn closed_transport() -> MemoryTransport {
 }
 
 #[test]
-fn cli_response_budget_exceeds_the_server_control_timeout() {
-    assert!(
-        IPC_RESPONSE_TIMEOUT > adpi_win::ipc_server::SERVER_WRITE_TIMEOUT,
-        "CLI budget {IPC_RESPONSE_TIMEOUT:?} must exceed the server write timeout"
+fn cli_response_budget_exceeds_the_worst_case_server_response_time() {
+    let worst_case = adpi_win::service::CONTROL_TIMEOUT
+        .saturating_add(adpi_win::ipc_server::SERVER_WRITE_TIMEOUT);
+
+    assert_eq!(
+        adpi_win::ipc_server::MAX_SERVER_RESPONSE_TIME,
+        worst_case,
+        "the shared constant must keep the control and write phases together"
     );
     assert!(
-        IPC_RESPONSE_TIMEOUT >= Duration::from_secs(10),
-        "a slow service must not be mistaken for a hung one"
+        IPC_RESPONSE_TIMEOUT > worst_case,
+        "CLI budget {IPC_RESPONSE_TIMEOUT:?} must exceed the server worst case {worst_case:?}"
+    );
+    assert!(
+        IPC_RESPONSE_TIMEOUT >= worst_case + Duration::from_secs(1),
+        "a strictly greater budget needs an explicit margin"
     );
 }
 
@@ -719,8 +744,7 @@ fn legitimate_would_block_delays_are_not_reported_as_timeouts() {
     assert!(result.stderr.is_empty(), "{}", result.stderr);
 }
 
-#[test]
-fn config_validate_surfaces_migration_warnings() {
+fn legacy_config_dir() -> std::path::PathBuf {
     let dir = temp_dir();
     copy_valid_config(&dir);
     let service = fs::read_to_string(dir.join("service.toml")).unwrap();
@@ -730,6 +754,12 @@ fn config_validate_surfaces_migration_warnings() {
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(dir.join("service.toml"), legacy).unwrap();
+    dir
+}
+
+#[test]
+fn config_validate_surfaces_migration_warnings() {
+    let dir = legacy_config_dir();
 
     let cli = parse(["adpi", "config", "validate", dir.to_str().unwrap()]).unwrap();
     let result = run_with_streams(&cli, &mut closed_transport());
@@ -760,6 +790,57 @@ fn config_validate_surfaces_migration_warnings() {
 }
 
 #[test]
+fn config_apply_surfaces_migration_warnings_on_stderr_and_in_json() {
+    let dir = legacy_config_dir();
+    let path = dir.to_str().unwrap();
+    let report = serde_json::json!({"old_version": 0, "new_version": 1});
+
+    let cli = parse(["adpi", "config", "apply", path]).unwrap();
+    let mut transport = FixedReplyTransport::success(report.clone());
+    let result = run_with_streams(&cli, &mut transport);
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(
+        !result.stdout.is_empty(),
+        "the apply result stays on stdout"
+    );
+    assert!(
+        result.stderr.contains("schema.version_defaulted"),
+        "apply must not hide a migrated config: {}",
+        result.stderr
+    );
+
+    let cli = parse(["adpi", "config", "apply", path, "--json"]).unwrap();
+    let mut transport = FixedReplyTransport::success(report);
+    let result = run_with_streams(&cli, &mut transport);
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+    let value: serde_json::Value =
+        serde_json::from_str(result.stdout.trim_end()).expect("stdout is one JSON document");
+    assert_eq!(value["new_version"], 1);
+    assert_eq!(value["warnings"][0]["code"], "schema.version_defaulted");
+
+    let cli = parse(["adpi", "config", "apply", path]).unwrap();
+    let mut transport = FixedReplyTransport::error(
+        "config_apply_unavailable",
+        "configuration reload is missing",
+    );
+    let result = run_with_streams(&cli, &mut transport);
+    assert_eq!(result.code, ExitCode::Runtime);
+    assert!(
+        result.stderr.contains("schema.version_defaulted"),
+        "warnings survive a failed apply: {}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("configuration reload is missing"),
+        "the service error is still reported: {}",
+        result.stderr
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn update_check_wording_distinguishes_a_check_from_an_install() {
     let check = run_with_streams(
         &parse(["adpi", "update", "--check"]).unwrap(),
@@ -773,10 +854,17 @@ fn update_check_wording_distinguishes_a_check_from_an_install() {
         check.stderr
     );
 
+    assert!(
+        !check.stderr.contains("verifier"),
+        "a check needs no verifier: {}",
+        check.stderr
+    );
+
     let install = run_with_streams(&parse(["adpi", "update"]).unwrap(), &mut closed_transport());
     assert_eq!(install.code, ExitCode::Runtime);
     assert!(!install.stderr.contains("--check"), "{}", install.stderr);
     assert!(install.stderr.contains("pinned release transport"));
+    assert!(install.stderr.contains("verifier"), "{}", install.stderr);
 }
 
 #[test]
@@ -875,6 +963,32 @@ fn process_exit_codes_follow_the_documented_contract() {
         assert_eq!(status_error["status"], "error");
         assert!(status_error["code"].is_string(), "{status_error}");
     }
+}
+
+#[test]
+fn process_doctor_json_transport_error_is_exactly_one_json_document() {
+    let exe = env!("CARGO_BIN_EXE_adpi-cli");
+    let output = std::process::Command::new(exe)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run adpi-cli");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = std::str::from_utf8(&output.stderr).expect("stderr is UTF-8");
+    assert!(!stderr.is_empty());
+    assert!(
+        !stderr.contains("hint:"),
+        "JSON errors must not grow a plain-text hint: {stderr}"
+    );
+    let value: serde_json::Value = serde_json::from_str(stderr.trim_end())
+        .expect("the whole stderr must parse as one JSON document");
+    assert_eq!(value["status"], "error");
+    assert_eq!(value["code"], "transport_closed");
 }
 
 #[test]

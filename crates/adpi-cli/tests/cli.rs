@@ -3,26 +3,42 @@
 use adpi_cli::{parse, render_help, CliCommand};
 
 #[test]
-fn help_lists_only_implemented_commands() {
+fn help_separates_available_and_unavailable_commands() {
     let help = render_help();
+    let (available, unavailable) = help
+        .split_once("Not implemented in this build:")
+        .expect("help has an explicit unavailable section");
+
     for command in [
         "status",
         "doctor",
-        "config",
-        "domains",
+        "doctor --local",
+        "config validate",
+        "config apply",
+        "domains add",
         "pause",
         "resume",
         "probe",
         "log-tail",
         "shutdown",
-        "install",
-        "uninstall",
     ] {
-        assert!(help.contains(command), "missing {command}");
+        assert!(
+            available.contains(command),
+            "missing available command {command}"
+        );
     }
-    assert!(help.contains("Not implemented"));
-    assert!(help.contains("install"));
-    assert!(help.contains("uninstall"));
+
+    for command in ["install", "uninstall", "update"] {
+        assert!(
+            !available.contains(command),
+            "{command} must not be presented as available"
+        );
+        assert!(
+            unavailable.contains(command),
+            "missing unavailable command {command}"
+        );
+    }
+    assert!(unavailable.contains("update --check"), "{unavailable}");
     assert!(!help.contains("start-service"));
     assert!(help.contains("--json"));
     assert!(help.contains("exit codes"));
@@ -43,8 +59,15 @@ fn help_states_output_channels_and_unavailable_commands() {
     assert!(help.contains("config_apply_unavailable"), "{help}");
     assert!(help.contains("probe"), "{help}");
     assert!(help.contains("probe_unavailable"), "{help}");
-    assert!(help.contains("update [--check]"), "{help}");
-    assert!(help.contains("pinned release transport"), "{help}");
+    assert!(help.contains("update --check"), "{help}");
+    assert!(
+        help.contains("update --check             needs a pinned release transport"),
+        "{help}"
+    );
+    assert!(
+        help.contains("needs a pinned release transport and verifier"),
+        "{help}"
+    );
 }
 
 #[test]

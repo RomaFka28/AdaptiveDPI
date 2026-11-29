@@ -29,7 +29,14 @@ pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_WAIT_HINT_MS: u32 = 5_000;
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Сколько IPC-команда ждёт ответа сервисного control-loop.
+///
+/// Pause, resume и shutdown идут через SCM loop, поэтому худший
+/// ответ сервиса — это этот таймаут плюс запись ответа
+/// (`ipc_server::SERVER_WRITE_TIMEOUT`). CLI-бюджет обязан быть строго больше их суммы
+/// (`ipc_server::MAX_SERVER_RESPONSE_TIME`).
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Control event, который принимает обёртка.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
