@@ -5,13 +5,17 @@
 //! copying a test target. This file keeps only what belongs to fixtures: the
 //! synthetic packets, a stand-in classifier and the scenarios under test.
 //!
-//! StandInPipeline is a local stand-in for the Task 8 pipeline. It classifies
-//! packets by the Host header of synthetic HTTP requests and by the
-//! server_name extension of structurally valid ClientHello fixtures, because
-//! real SNI and Host extraction belongs to Task 5. Everything the harness itself
-//! guarantees - ordering, egress, counting, fail-open, determinism - is
-//! independent of that stand-in.
+//! StandInPipeline is a local stand-in for the Task 8 pipeline: it applies the
+//! allowlist decision and mutates matches, but it classifies with the production
+//! parsers (`adpi_packet::extract_http_host` and `adpi_packet::extract_sni`,
+//! Task 5) rather than a test copy. `client_hello_host` below is a separate,
+//! deliberately small fixture validator, not the classifier. Everything the
+//! harness itself guarantees - ordering, egress, counting, fail-open,
+//! determinism - is independent of the pipeline stand-in.
 
+// The fixture module is shared by several test targets; not every target uses
+// every generator (for example, only the pipeline target needs the UDP packet).
+#[allow(dead_code)]
 #[path = "../fixtures/generate.rs"]
 mod generate;
 
@@ -661,8 +665,9 @@ fn classified_host(payload: &[u8]) -> Option<&str> {
 
 /// Reads the server_name extension of a ClientHello payload.
 ///
-/// This is a deliberately small stand-in for Task 5: it only understands the
-/// single host_name entry the fixture generator emits.
+/// This is a fixture validator, not the classifier: it only understands the
+/// single host_name entry the fixture generator emits. Classification uses
+/// `classified_host`, which calls the production parsers.
 fn client_hello_host(payload: &[u8]) -> Option<&str> {
     if payload.len() < 5 || payload[0] != 0x16 {
         return None;

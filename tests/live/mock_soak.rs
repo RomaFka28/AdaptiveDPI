@@ -1,17 +1,18 @@
-//! Deterministic mock performance/soak check for the pure pipeline.
+//! Deterministic synthetic accounting check for the pure pipeline.
 //!
-//! This is not driver-level proof and not a benchmark of real hardware. It runs
-//! synthetic packets through the pure `Pipeline` with a `FakeClock`, a fake
-//! source, a fake sink and fake metrics: no sleep, no thread, no socket, no
-//! driver and no user traffic. Latency and throughput are derived from a fixed
-//! synthetic cost per packet, so two runs on any machine produce identical
-//! numbers. The point is to exercise the reporting path, a bounded producer
-//! queue and the no-drop accounting over a long run, not to publish real
-//! performance figures. The queue is filled by the test producer itself, so the
-//! occupancy check proves the producer's bound, not pipeline backpressure.
+//! This is not a soak test, a benchmark or driver-level proof. It runs synthetic
+//! packets through the pure `Pipeline` with a `FakeClock`, a fake source, a fake
+//! sink and fake metrics: no sleep, no thread, no socket, no driver and no user
+//! traffic. Latency and throughput are derived from a fixed synthetic cost per
+//! packet, so two runs on any machine produce identical numbers; they describe
+//! the fixture, not the machine. The point is to exercise the reporting path, a
+//! bounded producer queue and the no-drop accounting over a long run. The queue
+//! is filled by the test producer itself, so the occupancy check proves the
+//! producer's bound, not pipeline backpressure.
 //!
-//! The runbook treats these numbers as informational and keeps the driver-level
-//! performance/soak gate open until an approved window measures real traffic.
+//! A real metrics implementation lives in the Windows adapter and is not linked
+//! into this pure target; the driver-level performance/soak gate stays open
+//! until an approved window measures real traffic.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -118,7 +119,7 @@ fn percentile(sorted: &[Duration], percent: u64) -> Duration {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct SoakReport {
+struct AccountingReport {
     processed: usize,
     forwarded: usize,
     injected: usize,
@@ -131,7 +132,7 @@ struct SoakReport {
     throughput_pps: u64,
 }
 
-fn run_soak() -> SoakReport {
+fn run_accounting() -> AccountingReport {
     let queue = Rc::new(RefCell::new(VecDeque::with_capacity(QUEUE_CAPACITY)));
     let clock = FakeClock::new();
     let config = PipelineConfig {
@@ -182,7 +183,7 @@ fn run_soak() -> SoakReport {
                 expected_sends += plan.outputs.len() + plan.fake_packets.len();
             }
             Ok(PipelineStep::Shutdown) => break,
-            Err(error) => panic!("soak pipeline failed: {error:?}"),
+            Err(error) => panic!("synthetic accounting pipeline failed: {error:?}"),
         }
 
         let index = processed;
@@ -233,7 +234,7 @@ fn run_soak() -> SoakReport {
     assert_eq!(p95, Duration::from_micros(6));
     assert_eq!(throughput_pps, 250_000);
 
-    SoakReport {
+    AccountingReport {
         processed,
         forwarded,
         injected,
@@ -248,12 +249,12 @@ fn run_soak() -> SoakReport {
 }
 
 #[test]
-fn mock_soak_is_deterministic_and_lossless() {
-    let first = run_soak();
-    let second = run_soak();
+fn synthetic_accounting_is_deterministic_and_lossless() {
+    let first = run_accounting();
+    let second = run_accounting();
 
     println!(
-        "mock soak: processed={} forwarded={} injected={} sent={} queue={}/{} synthetic_elapsed_ms={} synthetic_p50_us={} synthetic_p95_us={} synthetic_throughput_pps={}",
+        "synthetic accounting: processed={} forwarded={} injected={} sent={} queue={}/{} synthetic_elapsed_ms={} synthetic_p50_us={} synthetic_p95_us={} synthetic_throughput_pps={}",
         first.processed,
         first.forwarded,
         first.injected,
@@ -268,6 +269,6 @@ fn mock_soak_is_deterministic_and_lossless() {
 
     assert_eq!(
         first, second,
-        "the synthetic soak must be reproducible on any machine"
+        "the synthetic accounting must be reproducible on any machine"
     );
 }

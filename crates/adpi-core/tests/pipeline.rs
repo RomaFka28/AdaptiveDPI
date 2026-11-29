@@ -124,6 +124,46 @@ fn malformed_packet_is_forwarded_unchanged() {
 }
 
 #[test]
+fn udp_packet_is_forwarded_byte_for_byte() {
+    let input = generate::udp_dns();
+    let expected = input.clone();
+
+    let view = adpi_packet::PacketView::parse(&expected.bytes, &expected.addr)
+        .expect("fixture is a well-formed IPv4/UDP packet");
+    assert!(view.udp().is_some(), "the fixture must parse as UDP");
+    assert!(!view.is_tcp(), "UDP must never take the TCP mutation path");
+
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(AllowController {
+        strategy: StrategyId::new("split"),
+    });
+
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("UDP is outside the mutation scope"),
+        PipelineStep::Forwarded(expected.clone())
+    );
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 1, "exactly one datagram reaches the sink");
+    assert_eq!(
+        sent[0].bytes, expected.bytes,
+        "UDP bytes must be preserved, not rewritten"
+    );
+    assert_eq!(
+        sent[0], expected,
+        "the whole captured record, address included, is unchanged"
+    );
+}
+
+#[test]
 fn maintenance_mode_forces_direct() {
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
     let expected = input.clone();
