@@ -284,6 +284,7 @@ impl DomainState {
             strategy.clone(),
             now.saturating_add(policy.breaker.probe_timeout),
         );
+        self.last_probe = now;
         true
     }
 

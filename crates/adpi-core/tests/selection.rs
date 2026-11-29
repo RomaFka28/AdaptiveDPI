@@ -464,6 +464,32 @@ fn failed_strategy_does_not_block_alternative_candidates() {
 }
 
 #[test]
+fn exploration_is_paced_once_per_domain_dwell() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let example = domain("example.com");
+    let candidates = [
+        strategy("tcp_split"),
+        strategy("fake_tls"),
+        strategy("tls_split"),
+    ];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[0], millis(1), Duration::ZERO);
+    }
+
+    assert_eq!(
+        selector.decide(&flow(88), &example, &candidates, Duration::from_secs(60)),
+        Decision::Probe(candidates[1].clone())
+    );
+    selector.record_success(&example, &candidates[1], millis(1), Duration::from_secs(60));
+    assert_eq!(
+        selector.decide(&flow(89), &example, &candidates, Duration::from_secs(61)),
+        Decision::Apply(candidates[0].clone()),
+        "a second untested candidate must wait for the next dwell window"
+    );
+}
+
+#[test]
 fn low_sample_candidate_is_probed_without_switching_current() {
     let mut selector = Selector::new(SelectionPolicy::default());
     let example = domain("example.com");
