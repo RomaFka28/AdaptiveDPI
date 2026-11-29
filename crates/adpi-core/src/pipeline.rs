@@ -3,6 +3,16 @@
 //! Любая ошибка классификации, политики или преобразования оставляет исходный
 //! пакет без изменений. Pipeline не знает о Windows, драйвере, сети и времени
 //! ожидания: все порты приходят из traits, поэтому тесты полностью детерминированы.
+//!
+//! Классификация может собрать домен из нескольких TCP-сегментов, но
+//! преобразование этого не поддерживает: все MVP-стратегии требуют полного
+//! TLS ClientHello или HTTP request head в одном захваченном сегменте. Такой
+//! поток уходит direct с причиной transform_unavailable_reassembled, чтобы
+//! ограничение было видно в аудите и метриках, а не выглядело ошибкой стратегии.
+//!
+//! Новый SYN с другим ISN на переиспользованном пятикортеже считается новым
+//! соединением: запись flow, pin селектора и sticky-direct сбрасываются до
+//! классификации. Ретрансмиссия SYN с тем же ISN состояние сохраняет.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -19,8 +29,71 @@ use adpi_strategies::{OutPacket, TransformPlan};
 
 use crate::classify::{classify_by_ip, segment_outcome, SegmentOutcome, HTTP_PORT, TLS_PORT};
 pub use crate::decision::{PipelineConfig, PipelineStep};
-use crate::flow_table::{FlowTable, FlowTableConfig, FlowUpdate};
+use crate::flow_table::{FlowEntry, FlowTable, FlowTableConfig, FlowUpdate};
 use crate::traits::{Clock, Controller, DomainResolver, Metrics, PacketSink, PacketSource};
+
+/// Внутренняя ошибка одной отправки: отказ sink или его паника.
+enum DeliveryError<SinkError> {
+    /// Sink вернул ошибку.
+    Failed(SinkError),
+    /// Sink запаниковал; значение ошибки недоступно.
+    Panicked,
+}
+
+/// Причина аудита: стратегия не изменила пакет и он ушёл direct.
+pub const REASON_TRANSFORM_FAIL_OPEN: &str = "transform_fail_open";
+/// Причина аудита: sink не принял результат преобразования.
+pub const REASON_TRANSFORM_SINK_ERROR: &str = "transform_sink_error";
+/// Причина аудита: домен получен пересборкой, преобразование недоступно.
+pub const REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED: &str = "transform_unavailable_reassembled";
+/// Причина аудита: стратегия применена.
+pub const REASON_STRATEGY_APPLIED: &str = "strategy_applied";
+/// Причина аудита: стратегия применена как ограниченная проба.
+pub const REASON_STRATEGY_PROBE: &str = "strategy_probe";
+/// Причина аудита: sink закрылся во время отправки преобразования.
+pub const REASON_TRANSFORM_SHUTDOWN: &str = "transform_shutdown";
+/// Счётчик ошибок источника.
+pub const METRIC_SOURCE_ERRORS: &str = "pipeline.source_errors";
+
+/// Счётчик обработанных захваченных пакетов.
+pub const METRIC_PACKETS: &str = "pipeline.packets";
+/// Счётчик пакетов, отправленных без изменений.
+pub const METRIC_DIRECT: &str = "pipeline.direct";
+/// Счётчик применённых планов преобразования.
+pub const METRIC_INJECTED: &str = "pipeline.injected";
+/// Счётчик ошибок sink.
+pub const METRIC_SINK_ERRORS: &str = "pipeline.sink_errors";
+/// Счётчик паник sink; пакет при этом не теряется молча.
+pub const METRIC_SINK_PANICS: &str = "pipeline.sink_panics";
+/// Счётчик паник clock.
+pub const METRIC_CLOCK_ERRORS: &str = "pipeline.clock_errors";
+/// Счётчик ошибок разбора захваченного пакета.
+pub const METRIC_PARSE_ERRORS: &str = "pipeline.parse_errors";
+/// Счётчик пакетов, отправленных direct из-за sticky-решения потока.
+pub const METRIC_STICKY_DIRECT: &str = "pipeline.sticky_direct";
+/// Счётчик переполнения таблицы потоков.
+pub const METRIC_FLOW_OVERFLOW: &str = "pipeline.flow_overflow";
+/// Счётчик превышений бюджета классификации.
+pub const METRIC_TIME_BUDGET_EXCEEDED: &str = "pipeline.time_budget_exceeded";
+/// Счётчик отказов привязать handshake из-за жёсткого предела.
+pub const METRIC_HANDSHAKE_OVERFLOW: &str = "pipeline.handshake_overflow";
+/// Счётчик решений controller со ссылкой на отсутствующую стратегию.
+pub const METRIC_UNKNOWN_STRATEGY: &str = "pipeline.unknown_strategy";
+/// Счётчик сбросов живого пятикортежа новым SYN с другим ISN.
+pub const METRIC_FLOW_REUSE: &str = "pipeline.flow_reuse";
+/// Суммарный счётчик fail-open доставок.
+///
+/// Считает только те пакеты, которые ушли direct потому, что преобразование
+/// не удалось или недоступно. Осознанный direct (maintenance, нет домена,
+/// прямой вердикт policy, timeout, переполнение) сюда не входит: его видно по
+/// METRIC_DIRECT без роста fail-open счётчиков.
+pub const METRIC_FAIL_OPEN: &str = "pipeline.fail_open";
+/// Fail-open из-за того, что стратегия вернула неизменённый пакет.
+pub const METRIC_FAIL_OPEN_TRANSFORM: &str = "pipeline.fail_open.transform";
+/// Fail-open из-за ошибки или паники sink.
+pub const METRIC_FAIL_OPEN_SINK: &str = "pipeline.fail_open.sink";
+/// Fail-open из-за недоступности преобразования после пересборки.
+pub const METRIC_FAIL_OPEN_REASSEMBLED: &str = "pipeline.fail_open.reassembled";
 
 /// Степень доставки перед ошибкой sink.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,11 +102,9 @@ pub enum SinkDelivery {
     None,
     /// Доставлено указанное число реальных outputs до ошибки.
     Partial(usize),
-    /// Все реальные outputs доставлены; ошибка относится к пост-обработке.
-    OutputsDelivered,
 }
 
-/// Ошибка capture/sink или превышения классификационного бюджета.
+/// Ошибка capture/sink.
 #[derive(Debug)]
 pub enum PipelineError<SourceError, SinkError> {
     /// Источник не смог доставить пакет; захваченного пакета нет.
@@ -45,8 +116,14 @@ pub enum PipelineError<SourceError, SinkError> {
         /// Фактически доставленные реальные пакеты.
         delivery: SinkDelivery,
     },
-    /// Классификация не уложилась в бюджет; пакет отправлен direct.
-    Timeout,
+    /// Sink запаниковал: доставка не подтверждена, но pipeline не развернулся.
+    ///
+    /// Отдельный вариант нужен потому, что паника не даёт значения SinkError;
+    /// вызывающая сторона обязана обработать её так же, как отказ доставки.
+    SinkPanic {
+        /// Фактически доставленные реальные пакеты.
+        delivery: SinkDelivery,
+    },
 }
 
 /// Чистый обработчик захваченных пакетов.
@@ -59,10 +136,19 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     resolver: Resolver,
     controller: Policy,
     flows: FlowTable,
-    direct_flows: HashMap<FlowKey, Duration>,
+    direct_flows: HashMap<FlowKey, DirectFlow>,
     pending_handshakes: HashMap<FlowKey, Duration>,
     paused: bool,
     shutdown: bool,
+}
+
+/// Sticky-direct решение потока до истечения TTL.
+#[derive(Clone, Copy, Debug)]
+struct DirectFlow {
+    /// Момент, до которого поток остаётся direct.
+    until: Duration,
+    /// Наблюдённый origin (ISN+1); новый SYN с другим origin сбрасывает запись.
+    origin: Option<u32>,
 }
 
 impl<Source, Sink, Time, Counters, Resolver>
@@ -168,7 +254,9 @@ where
 
     /// Удаляет pins handshake-потоков, неактивных дольше flow TTL.
     pub fn prune_pending_handshakes(&mut self) {
-        let now = self.clock.now();
+        let Some(now) = self.clock_now() else {
+            return;
+        };
         let expired: Vec<FlowKey> = self
             .pending_handshakes
             .iter()
@@ -183,6 +271,17 @@ where
 
     fn complete_flow(&mut self, flow: &FlowKey) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.complete_flow(flow)));
+    }
+
+    /// Возвращает monotonic time, не разворачивая pipeline при панике clock.
+    fn clock_now(&self) -> Option<Duration> {
+        match catch_unwind(AssertUnwindSafe(|| self.clock.now())) {
+            Ok(now) => Some(now),
+            Err(_) => {
+                self.increment(METRIC_CLOCK_ERRORS, 1);
+                None
+            }
+        }
     }
 
     fn release_all_pins(&mut self) {
@@ -207,11 +306,12 @@ where
         strategy: &StrategyId,
         latency: Duration,
     ) {
-        let now = self.clock.now();
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.controller
-                .record_success(flow, domain, strategy, latency, now)
-        }));
+        if let Some(now) = self.clock_now() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                self.controller
+                    .record_success(flow, domain, strategy, latency, now)
+            }));
+        }
         self.complete_handshake(flow);
     }
 
@@ -223,11 +323,12 @@ where
         strategy: &StrategyId,
         latency: Duration,
     ) {
-        let now = self.clock.now();
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.controller
-                .record_failure(flow, domain, strategy, latency, now)
-        }));
+        if let Some(now) = self.clock_now() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                self.controller
+                    .record_failure(flow, domain, strategy, latency, now)
+            }));
+        }
         self.complete_handshake(flow);
     }
 
@@ -245,11 +346,11 @@ where
                 return Ok(PipelineStep::Shutdown);
             }
             Err(error) => {
-                self.increment("pipeline.source_errors", 1);
+                self.increment(METRIC_SOURCE_ERRORS, 1);
                 return Err(PipelineError::Source(error));
             }
         };
-        self.increment("pipeline.packets", 1);
+        self.increment(METRIC_PACKETS, 1);
         self.process(packet)
     }
 
@@ -257,11 +358,15 @@ where
         &mut self,
         packet: PacketRecord,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
-        let started = self.clock.now();
+        let Some(started) = self.clock_now() else {
+            // Время неизвестно: классификация и бюджет недостоверны, пакет
+            // уходит direct. Паника clock не должна разворачивать run_next.
+            return self.forward(packet);
+        };
         let view = match PacketView::parse(&packet.bytes, &packet.addr) {
             Ok(view) => view,
             Err(_) => {
-                self.increment("pipeline.parse_errors", 1);
+                self.increment(METRIC_PARSE_ERRORS, 1);
                 return self.forward(packet);
             }
         };
@@ -280,23 +385,22 @@ where
         }
 
         let key = view.flow_key();
-        if self
-            .direct_flows
-            .get(&key)
-            .copied()
-            .is_some_and(|until| until > started)
-        {
-            self.increment("pipeline.sticky_direct", 1);
-            return self.forward(packet);
-        }
-        if self.direct_flows.contains_key(&key) {
-            self.direct_flows.remove(&key);
-        }
-
         let tcp = match view.tcp() {
             Some(tcp) => tcp,
             None => return self.forward(packet),
         };
+        if tcp.header.is_syn() {
+            self.reset_reused_flow(&key, tcp.header.seq.wrapping_add(1), started);
+        }
+
+        if let Some(sticky) = self.direct_flows.get(&key).copied() {
+            if sticky.until > started {
+                self.increment(METRIC_STICKY_DIRECT, 1);
+                return self.forward(packet);
+            }
+            self.direct_flows.remove(&key);
+        }
+
         let payload = tcp.payload;
         if let Entry::Occupied(mut entry) = self.pending_handshakes.entry(key) {
             entry.insert(started);
@@ -316,7 +420,7 @@ where
                 entry.observe_segment(seq, payload)
             }
             None => {
-                self.increment("pipeline.flow_overflow", 1);
+                self.increment(METRIC_FLOW_OVERFLOW, 1);
                 return self.forward(packet);
             }
         };
@@ -353,20 +457,42 @@ where
             return self.forward(packet);
         }
 
-        let elapsed = self.clock.now().saturating_sub(started);
-        if self.config.handshake_budget.is_zero() || elapsed > self.config.handshake_budget {
-            self.increment("pipeline.time_budget_exceeded", 1);
+        // Домен получен пересборкой нескольких сегментов: текущий сегмент не
+        // содержит полного handshake, поэтому известные стратегии применить
+        // нельзя. Причина фиксируется отдельно от transform_fail_open.
+        if self
+            .flows
+            .lookup(&key, started)
+            .and_then(FlowEntry::classification)
+            .is_some_and(|classification| classification.evidence.is_reassembled())
+        {
+            return self.reassembled_direct(&key, &domain, packet);
+        }
+
+        let origin = self.flows.lookup(&key, started).and_then(FlowEntry::origin);
+        let Some(now) = self.clock_now() else {
             self.flows.remove(&key);
-            self.mark_direct(key, started);
+            self.mark_direct(key, origin, started);
+            return self.forward(packet);
+        };
+        let elapsed = now.saturating_sub(started);
+        if self.config.handshake_budget.is_zero() || elapsed > self.config.handshake_budget {
+            self.increment(METRIC_TIME_BUDGET_EXCEEDED, 1);
+            self.flows.remove(&key);
+            self.mark_direct(key, origin, started);
             return self.forward(packet);
         }
 
-        if self.pending_handshakes.len() >= self.config.flow_capacity {
+        let handshake_capacity = self
+            .config
+            .handshake_capacity
+            .min(self.config.flow_capacity);
+        if self.pending_handshakes.len() >= handshake_capacity {
             self.prune_pending_handshakes();
         }
-        if self.pending_handshakes.len() >= self.config.flow_capacity {
-            self.increment("pipeline.handshake_overflow", 1);
-            self.mark_direct(key, started);
+        if self.pending_handshakes.len() >= handshake_capacity {
+            self.increment(METRIC_HANDSHAKE_OVERFLOW, 1);
+            self.mark_direct(key, origin, started);
             return self.forward(packet);
         }
 
@@ -380,7 +506,7 @@ where
             Decision::Apply(id) | Decision::Probe(id) => id,
         };
         let Some(strategy) = self.config.strategy(&strategy_id) else {
-            self.increment("pipeline.unknown_strategy", 1);
+            self.increment(METRIC_UNKNOWN_STRATEGY, 1);
             self.complete_flow(&key);
             return self.forward(packet);
         };
@@ -394,8 +520,14 @@ where
         };
         if plan.is_fail_open() {
             self.complete_flow(&key);
+            self.pending_handshakes.remove(&key);
             let result = self.forward(plan.original);
-            self.record_decision(&key, &domain, &strategy_id, "transform_fail_open");
+            let reason = match &result {
+                Ok(PipelineStep::Forwarded(_)) => REASON_TRANSFORM_FAIL_OPEN,
+                _ => REASON_TRANSFORM_SINK_ERROR,
+            };
+            self.count_fail_open(reason);
+            self.record_decision(&key, &domain, Some(&strategy_id), reason);
             return result;
         }
         self.pending_handshakes.insert(key, started);
@@ -403,16 +535,18 @@ where
         let reason = match &result {
             Ok(PipelineStep::Injected(_)) => {
                 if is_probe {
-                    "strategy_probe"
+                    REASON_STRATEGY_PROBE
                 } else {
-                    "strategy_applied"
+                    REASON_STRATEGY_APPLIED
                 }
             }
-            Ok(PipelineStep::Forwarded(_)) => "transform_fail_open",
-            Err(_) => "transform_sink_error",
-            Ok(PipelineStep::Shutdown) => "transform_shutdown",
+            Ok(PipelineStep::Forwarded(_)) => REASON_TRANSFORM_FAIL_OPEN,
+            // inject не возвращает Shutdown; ветка закрывает exhaustiveness.
+            Ok(PipelineStep::Shutdown) => REASON_TRANSFORM_SHUTDOWN,
+            Err(_) => REASON_TRANSFORM_SINK_ERROR,
         };
-        self.record_decision(&key, &domain, &strategy_id, reason);
+        self.count_fail_open(reason);
+        self.record_decision(&key, &domain, Some(&strategy_id), reason);
         if !matches!(&result, Ok(PipelineStep::Injected(_))) {
             self.complete_flow(&key);
             self.pending_handshakes.remove(&key);
@@ -420,39 +554,141 @@ where
         result
     }
 
+    /// Сбрасывает состояние живого пятикортежа при новом SYN с другим ISN.
+    ///
+    /// Ретрансмиссия SYN с тем же ISN ничего не сбрасывает: origin, sticky и
+    /// pin остаются, поэтому дубликат не создаёт вторую мутацию.
+    fn reset_reused_flow(&mut self, key: &FlowKey, origin: u32, now: Duration) {
+        let flow_reused = self
+            .flows
+            .lookup(key, now)
+            .and_then(FlowEntry::origin)
+            .is_some_and(|live| live != origin);
+        let sticky_reused = self
+            .direct_flows
+            .get(key)
+            .is_some_and(|sticky| sticky.origin != Some(origin));
+        if !flow_reused && !sticky_reused {
+            return;
+        }
+
+        self.complete_flow(key);
+        self.pending_handshakes.remove(key);
+        self.flows.remove(key);
+        self.direct_flows.remove(key);
+        self.increment(METRIC_FLOW_REUSE, 1);
+    }
+
+    /// Отправляет direct пакет, домен которого получен пересборкой.
+    fn reassembled_direct(
+        &mut self,
+        key: &FlowKey,
+        domain: &DomainName,
+        packet: PacketRecord,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        self.increment(METRIC_FAIL_OPEN, 1);
+        self.increment(METRIC_FAIL_OPEN_REASSEMBLED, 1);
+        self.complete_flow(key);
+        self.pending_handshakes.remove(key);
+        let result = self.forward(packet);
+        self.record_decision(key, domain, None, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED);
+        result
+    }
+
+    /// Считает fail-open только для причин, которые действительно им являются.
+    fn count_fail_open(&self, reason: &str) {
+        match reason {
+            REASON_TRANSFORM_FAIL_OPEN => {
+                self.increment(METRIC_FAIL_OPEN, 1);
+                self.increment(METRIC_FAIL_OPEN_TRANSFORM, 1);
+            }
+            REASON_TRANSFORM_SINK_ERROR => {
+                self.increment(METRIC_FAIL_OPEN, 1);
+                self.increment(METRIC_FAIL_OPEN_SINK, 1);
+            }
+            _ => {}
+        }
+    }
+
     fn increment(&self, metric: &str, delta: u64) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.metrics.increment(metric, delta)));
     }
 
-    fn mark_direct(&mut self, key: FlowKey, now: Duration) {
+    fn mark_direct(&mut self, key: FlowKey, origin: Option<u32>, now: Duration) {
         if self.config.flow_capacity > 0
             && !self.direct_flows.contains_key(&key)
             && self.direct_flows.len() >= self.config.flow_capacity
         {
-            if let Some((oldest, _)) = self.direct_flows.iter().min_by_key(|(_, until)| **until) {
+            if let Some((oldest, _)) = self
+                .direct_flows
+                .iter()
+                .min_by_key(|(_, sticky)| sticky.until)
+            {
                 let oldest = *oldest;
                 self.direct_flows.remove(&oldest);
             }
         }
-        self.direct_flows
-            .insert(key, now.saturating_add(self.config.flow_ttl));
+        self.direct_flows.insert(
+            key,
+            DirectFlow {
+                until: now.saturating_add(self.config.flow_ttl),
+                origin,
+            },
+        );
+    }
+
+    /// Отправляет пакет в sink, превращая панику в ошибку доставки.
+    fn deliver(&mut self, packet: &PacketRecord) -> Result<(), DeliveryError<Sink::Error>> {
+        match catch_unwind(AssertUnwindSafe(|| self.sink.send(packet))) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(DeliveryError::Failed(error)),
+            Err(_) => {
+                self.increment(METRIC_SINK_PANICS, 1);
+                Err(DeliveryError::Panicked)
+            }
+        }
+    }
+
+    /// Отправляет оригинал после отказа преобразования.
+    fn forward_after_failure(
+        &mut self,
+        original: PacketRecord,
+        delivery: SinkDelivery,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        match self.deliver(&original) {
+            Ok(()) => {
+                self.increment(METRIC_DIRECT, 1);
+                Ok(PipelineStep::Forwarded(original))
+            }
+            Err(DeliveryError::Failed(error)) => Err(PipelineError::Sink { error, delivery }),
+            Err(DeliveryError::Panicked) => Err(PipelineError::SinkPanic { delivery }),
+        }
     }
 
     fn forward(
         &mut self,
         packet: PacketRecord,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
-        self.increment("pipeline.direct", 1);
-        if let Err(_error) = self.sink.send(&packet) {
-            self.increment("pipeline.sink_errors", 1);
-            if let Err(fallback) = self.sink.send(&packet) {
-                return Err(PipelineError::Sink {
-                    error: fallback,
-                    delivery: SinkDelivery::None,
-                });
+        self.increment(METRIC_DIRECT, 1);
+        match self.deliver(&packet) {
+            Ok(()) => Ok(PipelineStep::Forwarded(packet)),
+            Err(DeliveryError::Failed(_)) => {
+                self.increment(METRIC_SINK_ERRORS, 1);
+                match self.deliver(&packet) {
+                    Ok(()) => Ok(PipelineStep::Forwarded(packet)),
+                    Err(DeliveryError::Failed(error)) => Err(PipelineError::Sink {
+                        error,
+                        delivery: SinkDelivery::None,
+                    }),
+                    Err(DeliveryError::Panicked) => Err(PipelineError::SinkPanic {
+                        delivery: SinkDelivery::None,
+                    }),
+                }
             }
+            Err(DeliveryError::Panicked) => Err(PipelineError::SinkPanic {
+                delivery: SinkDelivery::None,
+            }),
         }
-        Ok(PipelineStep::Forwarded(packet))
     }
 
     fn inject(
@@ -465,41 +701,44 @@ where
 
         for output in &plan.fake_packets {
             let packet = packet_from_output(output);
-            if let Err(_error) = self.sink.send(&packet) {
-                self.increment("pipeline.sink_errors", 1);
-                if let Err(fallback) = self.sink.send(&plan.original) {
-                    return Err(PipelineError::Sink {
-                        error: fallback,
-                        delivery: SinkDelivery::None,
-                    });
+            match self.deliver(&packet) {
+                Ok(()) => {}
+                Err(DeliveryError::Failed(_)) => {
+                    self.increment(METRIC_SINK_ERRORS, 1);
+                    return self.forward_after_failure(plan.original, SinkDelivery::None);
                 }
-                self.increment("pipeline.direct", 1);
-                return Ok(PipelineStep::Forwarded(plan.original));
+                Err(DeliveryError::Panicked) => {
+                    return self.forward_after_failure(plan.original, SinkDelivery::None);
+                }
             }
         }
 
         for (index, output) in plan.outputs.iter().enumerate() {
             let packet = packet_from_output(output);
-            if let Err(error) = self.sink.send(&packet) {
-                self.increment("pipeline.sink_errors", 1);
-                if index == 0 {
-                    if let Err(fallback) = self.sink.send(&plan.original) {
-                        return Err(PipelineError::Sink {
-                            error: fallback,
-                            delivery: SinkDelivery::None,
-                        });
+            match self.deliver(&packet) {
+                Ok(()) => {}
+                Err(DeliveryError::Failed(error)) => {
+                    self.increment(METRIC_SINK_ERRORS, 1);
+                    if index == 0 {
+                        return self.forward_after_failure(plan.original, SinkDelivery::None);
                     }
-                    self.increment("pipeline.direct", 1);
-                    return Ok(PipelineStep::Forwarded(plan.original));
+                    return Err(PipelineError::Sink {
+                        error,
+                        delivery: SinkDelivery::Partial(index),
+                    });
                 }
-                return Err(PipelineError::Sink {
-                    error,
-                    delivery: SinkDelivery::Partial(index),
-                });
+                Err(DeliveryError::Panicked) => {
+                    if index == 0 {
+                        return self.forward_after_failure(plan.original, SinkDelivery::None);
+                    }
+                    return Err(PipelineError::SinkPanic {
+                        delivery: SinkDelivery::Partial(index),
+                    });
+                }
             }
         }
 
-        self.increment("pipeline.injected", 1);
+        self.increment(METRIC_INJECTED, 1);
         Ok(PipelineStep::Injected(plan))
     }
 
@@ -507,14 +746,18 @@ where
         &self,
         flow: &FlowKey,
         domain: &DomainName,
-        strategy: &StrategyId,
+        strategy: Option<&StrategyId>,
         reason: &str,
     ) {
-        let event = AuditEvent::new(self.clock.wall_clock_ms(), AuditCategory::Decision)
+        let timestamp_ms =
+            catch_unwind(AssertUnwindSafe(|| self.clock.wall_clock_ms())).unwrap_or_default();
+        let mut event = AuditEvent::new(timestamp_ms, AuditCategory::Decision)
             .with_flow(*flow)
             .with_domain(domain.clone())
-            .with_strategy(strategy.clone())
             .with_reason(reason);
+        if let Some(strategy) = strategy {
+            event = event.with_strategy(strategy.clone());
+        }
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.observe(&event)));
     }
 }

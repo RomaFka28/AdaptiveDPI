@@ -147,6 +147,15 @@ WinDivert по умолчанию удаляет перехваченный па
 - cooldown не менее 60 секунд;
 - 0 BSOD в soak-тесте.
 
+Счётчики pipeline разделяют осознанный direct и fail-open:
+
+- `pipeline.direct` — пакеты, отправленные без изменений (включая direct после fail-open);
+- `pipeline.fail_open` — подмножество direct, вызванное только невозможностью преобразования;
+- `pipeline.fail_open.transform` — стратегия вернула неизменённый пакет;
+- `pipeline.fail_open.sink` — sink не принял результат;
+- `pipeline.fail_open.reassembled` — домен получен пересборкой, преобразование недоступно;
+- `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open.
+
 ## 9. Acceptance criteria MVP
 
 - fmt, clippy, unit, integration, property и contract тесты зелёные.
@@ -178,6 +187,7 @@ Browser-проверка подтверждает только доступно�
 - DoH и DNS-подмена осложняют классификацию.
 - QUIC требует отдельного UDP-контура.
 - Сигналы RST/retrans/timeout косвенные и могут давать ложные срабатывания.
+- Пересборка TCP-сегментов служит только классификации. Все MVP-стратегии требуют полного TLS ClientHello или HTTP request head в одном захваченном сегменте: поток, домен которого получен пересборкой, уходит direct с причиной `transform_unavailable_reassembled` и счётчиком `pipeline.fail_open.reassembled`. Преобразование пересобранного handshake не реализовано.
 - Драйвер требует Administrator, совместимости с AV, Secure Boot и корректной подписи.
 
 ## 11. Открытые решения перед публичным релизом

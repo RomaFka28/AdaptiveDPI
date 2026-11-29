@@ -28,7 +28,7 @@ pub use classify::{
     classify_by_ip, classify_payload, Classification, ClassificationEvidence, DomainMatch,
     HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
-pub use decision::{PipelineConfig, PipelineStep};
+pub use decision::{PipelineConfig, PipelineStep, DEFAULT_HANDSHAKE_CAPACITY};
 pub use domain_state::DomainState;
 pub use flow_table::{
     FlowEntry, FlowTable, FlowTableConfig, FlowUpdate, DEFAULT_FLOW_CAPACITY, DEFAULT_FLOW_TTL,

@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use adpi_core::pipeline::{Pipeline, PipelineConfig, PipelineStep};
+use adpi_core::pipeline::{
+    Pipeline, PipelineConfig, PipelineStep, METRIC_DIRECT, METRIC_FAIL_OPEN,
+    METRIC_FAIL_OPEN_TRANSFORM, METRIC_FLOW_REUSE, METRIC_INJECTED,
+};
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::selection::{SelectionPolicy, SelectorController};
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
@@ -229,7 +232,7 @@ fn pending_flow_activity_refreshes_its_ttl() {
 }
 
 #[test]
-fn pending_handshakes_have_a_hard_capacity_limit() {
+fn pending_capacity_prunes_expired_handshakes_before_denying() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let (first_syn, first) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let (second_syn, second) = handshake(with_source_port(
@@ -548,14 +551,16 @@ fn pipeline_records_feedback_and_updates_candidates() {
 #[test]
 fn unknown_domain_and_empty_candidates_fail_open() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let unknown = DomainName::parse(generate::UNKNOWN_HOST).unwrap();
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
     let input = generate::http_get(generate::UNKNOWN_HOST, 1);
-    let expected = input.clone();
+    let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn.clone(), input.clone()]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
     .with_controller(SelectorController::new(
@@ -564,17 +569,34 @@ fn unknown_domain_and_empty_candidates_fail_open() {
     ));
     assert_eq!(
         pipeline.run_next().unwrap(),
-        PipelineStep::Forwarded(expected)
+        PipelineStep::Forwarded(syn.clone())
     );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(input.clone()),
+        "a host outside the candidate map must stay direct"
+    );
+    assert_eq!(pipeline.sink().sent(), &[syn, input.clone()]);
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow_of(&input)),
+        None
+    );
+    assert!(
+        pipeline.controller().domain_state(&unknown).is_some(),
+        "the classified Host must reach the selector"
+    );
+    assert_eq!(metrics.counter(METRIC_DIRECT), 2);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
 
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
-    let expected = input.clone();
+    let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn.clone(), input.clone()]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
     .with_controller(SelectorController::new(
@@ -583,8 +605,24 @@ fn unknown_domain_and_empty_candidates_fail_open() {
     ));
     assert_eq!(
         pipeline.run_next().unwrap(),
-        PipelineStep::Forwarded(expected)
+        PipelineStep::Forwarded(syn.clone())
     );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(input.clone()),
+        "no candidates must stay direct"
+    );
+    assert_eq!(pipeline.sink().sent(), &[syn, input.clone()]);
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow_of(&input)),
+        None
+    );
+    assert!(
+        pipeline.controller().domain_state(&domain).is_some(),
+        "the classified domain must reach the selector"
+    );
+    assert_eq!(metrics.counter(METRIC_DIRECT), 2);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
 }
 
 #[test]
@@ -614,4 +652,117 @@ fn unknown_strategy_releases_the_pin() {
         PipelineStep::Forwarded(expected)
     );
     assert!(pipeline.controller().pinned_strategy(&flow).is_none());
+    assert_eq!(
+        pipeline
+            .controller()
+            .domain_state(&domain)
+            .and_then(|state| state.current().cloned()),
+        Some(StrategyId::new("missing")),
+        "the selector did pin the configured candidate before the pipeline released it"
+    );
+}
+
+#[test]
+fn new_isn_on_a_reused_flow_resets_pin_and_transforms_again() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let first_syn = generate::tcp_packet(generate::HTTP_PORT, 1_000, 0x02, b"");
+    let first = generate::http_get(generate::ALLOWED_HOST, 1_001);
+    let payload_len = u32::try_from(generate::http_request_payload(generate::ALLOWED_HOST).len())
+        .expect("the request fits in u32");
+    let rst = generate::tcp_packet(generate::HTTP_PORT, 1_001 + payload_len, 0x04, b"");
+    let second_syn = generate::tcp_packet(generate::HTTP_PORT, 5_000, 0x02, b"");
+    let second = generate::http_get(generate::ALLOWED_HOST, 5_001);
+    let flow = flow_of(&first);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([
+            first_syn.clone(),
+            first.clone(),
+            rst.clone(),
+            second_syn.clone(),
+            second.clone(),
+        ]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates(&domain, &["split"]),
+    ));
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(first_syn)
+    );
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow),
+        Some(StrategyId::new("split"))
+    );
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(rst));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(second_syn),
+        "a new ISN on the reused five-tuple is a new connection"
+    );
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow),
+        None,
+        "the new connection must not inherit the old pin"
+    );
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow),
+        Some(StrategyId::new("split"))
+    );
+    assert_eq!(metrics.counter(METRIC_FLOW_REUSE), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 2);
+    assert_eq!(pipeline.sink().len(), 7, "two SYNs, two splits, RST");
+}
+
+#[test]
+fn noop_strategy_releases_the_pin_and_counts_fail_open() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let strategy = Strategy::tls_record_split(StrategyId::new("tls-split"), 5).unwrap();
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
+    let flow = flow_of(&input);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn.clone(), input.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates(&domain, &["tls-split"]),
+    ));
+
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(syn));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(input.clone())
+    );
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow),
+        None,
+        "a no-op plan must not leave a handshake pin behind"
+    );
+    assert_eq!(pipeline.sink().len(), 2);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_TRANSFORM), 1);
 }
