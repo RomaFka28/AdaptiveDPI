@@ -1337,6 +1337,10 @@ fn close_gives_up_without_closing_under_a_stuck_recv() {
     assert_eq!(outcome, CloseOutcome::Failed, "the close gives up");
     assert!(sink.close_failed(), "the failure is exposed");
     assert!(
+        sink.close_failed_sticky(),
+        "the sticky flag must record the failure too"
+    );
+    assert!(
         elapsed >= CLOSE_WAIT_TIMEOUT,
         "close must wait for the fail-open budget, returned in {elapsed:?}"
     );
@@ -1606,6 +1610,20 @@ fn recv_returning_after_the_close_timeout_finishes_the_close() {
         "only the packet abandoned at the timeout is lost"
     );
     assert!(!sink.is_open());
+    assert!(
+        !sink.close_failed(),
+        "the transient flag is cleared after the deferred close completes"
+    );
+    assert!(
+        sink.close_failed_sticky(),
+        "the sticky flag must survive the completed close"
+    );
+    assert_eq!(
+        sink.try_close(),
+        CloseOutcome::AlreadyClosed,
+        "a later close reports AlreadyClosed, which must not hide the sticky failure"
+    );
+    assert!(sink.close_failed_sticky());
     assert!(
         !sink.close_failed(),
         "close no longer reports failure after the completion"

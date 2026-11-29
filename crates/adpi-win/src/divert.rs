@@ -68,6 +68,7 @@
 
 use std::ffi::CString;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -450,9 +451,24 @@ struct Shared {
     /// Сигнал о смене `recv_in_flight`/`closing`: будит `close`, который ждёт
     /// возврата recv из FFI, и второй `close`, который ждёт первый.
     settled: Condvar,
+    /// Закрытие хоть раз сдалось по таймауту.
+    ///
+    /// В отличие от транзиентного `Channel::close_failed`, который снимается,
+    /// когда recv всё-таки вернулся и довершил закрытие, этот флаг не
+    /// сбрасывается никогда. Композиция обязана видеть отказ даже тогда, когда
+    /// следующий `try_close` уже отвечает `AlreadyClosed`.
+    sticky_close_failure: AtomicBool,
 }
 
 impl Shared {
+    fn mark_close_failed_sticky(&self) {
+        self.sticky_close_failure.store(true, Ordering::SeqCst);
+    }
+
+    fn close_failed_sticky(&self) -> bool {
+        self.sticky_close_failure.load(Ordering::SeqCst)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Channel> {
         self.inner
             .lock()
@@ -532,6 +548,7 @@ impl Shared {
                     return CloseOutcome::AlreadyClosed;
                 }
                 if channel.close_failed {
+                    self.mark_close_failed_sticky();
                     return CloseOutcome::Failed;
                 }
                 if !channel.closing {
@@ -578,6 +595,7 @@ impl Shared {
                 channel.stats.close_timeouts += 1;
                 channel.closing = false;
                 channel.close_failed = true;
+                self.mark_close_failed_sticky();
                 self.settled.notify_all();
                 return CloseOutcome::Failed;
             }
@@ -664,6 +682,7 @@ impl WindowsPacketSource {
             shared: Arc::new(Shared {
                 inner: Mutex::new(channel),
                 settled: Condvar::new(),
+                sticky_close_failure: AtomicBool::new(false),
             }),
             buffer: vec![0; RECV_BUFFER_LEN],
             filter,
@@ -718,6 +737,15 @@ impl WindowsPacketSource {
     #[must_use]
     pub fn close_failed(&self) -> bool {
         self.shared.lock().close_failed
+    }
+
+    /// Возвращает `true`, если закрытие хоть раз сдалось по таймауту.
+    ///
+    /// Флаг липкий: возврат recv и последующее успешное закрытие его не
+    /// сбрасывают, поэтому композиция не примет `AlreadyClosed` за норму.
+    #[must_use]
+    pub fn close_failed_sticky(&self) -> bool {
+        self.shared.close_failed_sticky()
     }
 
     /// Возвращает счётчики адаптера.
@@ -809,6 +837,14 @@ impl WindowsPacketSink {
     #[must_use]
     pub fn close_failed(&self) -> bool {
         self.shared.lock().close_failed
+    }
+
+    /// Возвращает `true`, если закрытие хоть раз сдалось по таймауту.
+    ///
+    /// Флаг липкий и не сбрасывается возвратом recv или последующим закрытием.
+    #[must_use]
+    pub fn close_failed_sticky(&self) -> bool {
+        self.shared.close_failed_sticky()
     }
 
     /// Возвращает счётчики адаптера.

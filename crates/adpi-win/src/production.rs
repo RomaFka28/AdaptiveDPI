@@ -232,6 +232,16 @@ pub trait AdapterHandle: fmt::Debug + Send + Sync {
     /// Returns true while the handle still accepts and returns packets.
     fn is_open(&self) -> bool;
 
+    /// Returns true when a close ever failed, even if a later close reports
+    /// AlreadyClosed.
+    ///
+    /// The adapter's own close failure is transient by design (recv may return
+    /// and finish the close), but the failure itself is permanent evidence. The
+    /// composition root treats it as fatal so AlreadyClosed cannot hide it.
+    fn close_failed_sticky(&self) -> bool {
+        false
+    }
+
     /// Returns the final adapter counters, when the adapter exposes them.
     ///
     /// The composition root publishes them once, after the successful close,
@@ -397,14 +407,26 @@ impl DataPathState {
         if let Some(sticky) = self.close_outcome() {
             return sticky;
         }
-        let closed = self.handle.close();
+        // A panicking adapter must not unwind stop or the packet-thread
+        // cleanup. The handle state is unknown, so the outcome is Failed.
+        let closed =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle.close())) {
+                Ok(outcome) => outcome,
+                Err(_) => CloseOutcome::Failed,
+            };
+        // The adapter may have failed a close earlier (for example from the
+        // sink watchdog) and only report AlreadyClosed now. The sticky flag
+        // wins: AlreadyClosed must never hide a real failure.
+        let recorded = if closed.is_failed() || self.handle.close_failed_sticky() {
+            self.mark_fatal();
+            CloseOutcome::Failed
+        } else {
+            closed
+        };
         *self
             .outcome
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(closed);
-        if closed.is_failed() {
-            self.mark_fatal();
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorded);
         if let Some(stats) = self.handle.stats() {
             for (name, value) in stats.adapter_metrics() {
                 if value != 0 {
@@ -412,7 +434,7 @@ impl DataPathState {
                 }
             }
         }
-        closed
+        recorded
     }
 
     fn close_outcome(&self) -> Option<CloseOutcome> {
@@ -630,7 +652,23 @@ impl<L> DataPath<L> {
     /// frees the module, even if its own close call would return AlreadyClosed.
     pub fn stop(&mut self) {
         self.control.state.mark_stopping();
-        let outcome = self.control.close();
+        // Contract hardening: a panicking adapter must not unwind the caller.
+        // The handle state is unknown, so the data path is fatal and the
+        // loader/thread stay owned (leaked) instead of being released.
+        let outcome =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.control.close())) {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    self.control.state.mark_fatal();
+                    if let Some(loader) = self.handle.take() {
+                        std::mem::forget(loader);
+                    }
+                    if let Some(thread) = self.thread.take() {
+                        std::mem::forget(thread);
+                    }
+                    return;
+                }
+            };
         // Only a Failed close forbids releasing the module: recv may still be
         // inside it. A panic is fatal for reporting, but the thread unwound and
         // recv is no longer in flight, so a clean close may release the loader.
@@ -789,8 +827,14 @@ fn run_packet_loop<Source, Sink>(
             }
             // The pipeline already tried the original once and does not retry a
             // partial delivery; the adapter closes the handle itself when send
-            // failures become systematic.
-            Ok(Err(PipelineError::Sink { .. } | PipelineError::SinkPanic { .. })) => {}
+            // failures become systematic. If that internal close already
+            // failed, capture is terminal: stop reading and let cleanup record
+            // the sticky failure.
+            Ok(Err(PipelineError::Sink { .. } | PipelineError::SinkPanic { .. })) => {
+                if state.handle.close_failed_sticky() {
+                    break;
+                }
+            }
             Err(_) => {
                 panicked = true;
                 break;
@@ -1088,6 +1132,10 @@ struct SinkAdapter {
 impl AdapterHandle for SinkAdapter {
     fn close(&self) -> CloseOutcome {
         self.sink.try_close()
+    }
+
+    fn close_failed_sticky(&self) -> bool {
+        self.sink.close_failed_sticky()
     }
 
     fn is_open(&self) -> bool {

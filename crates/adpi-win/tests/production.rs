@@ -222,12 +222,21 @@ impl PacketSource for FakeSource {
 struct FakeSink {
     log: Log,
     sent: Arc<Mutex<Vec<PacketRecord>>>,
+    fail_next: Arc<AtomicBool>,
+    sticky_failed: Arc<AtomicBool>,
 }
 
 impl PacketSink for FakeSink {
     type Error = DivertError;
 
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            // Simulate the sink watchdog: it fails the send and an internal
+            // close attempt has already failed without surfacing its outcome.
+            self.sticky_failed.store(true, Ordering::SeqCst);
+            self.log.push("sink.error");
+            return Err(DivertError::Send { code: 5 });
+        }
         self.log.push("sink.send");
         self.sent
             .lock()
@@ -246,10 +255,15 @@ struct FakeHandle {
     shared_closed: Arc<AtomicBool>,
     outcome: CloseOutcome,
     stats: AdapterStats,
+    sticky_failed: Arc<AtomicBool>,
+    panic_on_close: bool,
 }
 
 impl adpi_win::production::AdapterHandle for FakeHandle {
     fn close(&self) -> CloseOutcome {
+        if self.panic_on_close {
+            panic!("fake adapter close panic");
+        }
         if self.closed.swap(true, Ordering::SeqCst) {
             return CloseOutcome::AlreadyClosed;
         }
@@ -261,6 +275,10 @@ impl adpi_win::production::AdapterHandle for FakeHandle {
 
     fn is_open(&self) -> bool {
         !self.closed.load(Ordering::SeqCst)
+    }
+
+    fn close_failed_sticky(&self) -> bool {
+        self.sticky_failed.load(Ordering::SeqCst)
     }
 
     fn stats(&self) -> Option<AdapterStats> {
@@ -342,10 +360,13 @@ struct FakeFactory {
     sent: Arc<Mutex<Vec<PacketRecord>>>,
     opened: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
+    sticky_failed: Arc<AtomicBool>,
+    sink_fail_next: Arc<AtomicBool>,
     gate: Arc<StartGate>,
     fail_load: bool,
     fail_open: bool,
     fail_spawn: bool,
+    panic_on_close: bool,
     close_outcome: CloseOutcome,
     stats: AdapterStats,
 }
@@ -358,10 +379,13 @@ impl FakeFactory {
             sent: Arc::new(Mutex::new(Vec::new())),
             opened: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
+            sticky_failed: Arc::new(AtomicBool::new(false)),
+            sink_fail_next: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(StartGate::open()),
             fail_load: false,
             fail_open: false,
             fail_spawn: false,
+            panic_on_close: false,
             close_outcome: CloseOutcome::Closed,
             stats: AdapterStats::default(),
         }
@@ -427,6 +451,8 @@ impl DataPathFactory for FakeFactory {
             sink: FakeSink {
                 log: self.log.clone(),
                 sent: Arc::clone(&self.sent),
+                fail_next: Arc::clone(&self.sink_fail_next),
+                sticky_failed: Arc::clone(&self.sticky_failed),
             },
             handle: Arc::new(FakeHandle {
                 log: self.log.clone(),
@@ -435,6 +461,8 @@ impl DataPathFactory for FakeFactory {
                 shared_closed: Arc::clone(&self.closed),
                 outcome: self.close_outcome,
                 stats: self.stats,
+                sticky_failed: Arc::clone(&self.sticky_failed),
+                panic_on_close: self.panic_on_close,
             }),
         })
     }
@@ -978,6 +1006,132 @@ strategy_candidates = ["tls_split"]
     );
     assert!(data_path.policy().candidates.is_empty());
     drop(data_path);
+}
+
+#[test]
+fn a_single_recv_failure_is_recoverable() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory.source.fail_next(DivertError::Recv { code: 5 });
+    let packet = generate::tcp_packet(443, 1, 0x18, b"hello");
+    factory.source.push(packet.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while factory.sent().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        1,
+        "the packet after the recv error must be processed"
+    );
+    assert_eq!(sent[0].bytes, packet.bytes);
+    assert!(data_path.close_outcome().is_none());
+    assert!(!data_path.control().is_stopping());
+    assert_eq!(factory.log.count("adapter.close"), 0);
+    assert_eq!(
+        metrics.snapshot().counters.get("pipeline.source_errors"),
+        Some(&1)
+    );
+    drop(data_path);
+}
+
+#[test]
+fn a_sticky_adapter_close_failure_cannot_be_hidden_by_already_closed() {
+    let factory = FakeFactory::new();
+    factory.sticky_failed.store(true, Ordering::SeqCst);
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    data_path.stop();
+
+    assert!(data_path.is_failed());
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Failed));
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "a sticky adapter failure must keep the loader alive"
+    );
+
+    data_path.stop();
+    assert!(!factory
+        .log
+        .snapshot()
+        .iter()
+        .any(|entry| entry == "loader.drop"));
+
+    factory.source.close();
+    factory.log.wait_for("thread.exit");
+}
+
+#[test]
+fn a_sink_error_after_an_internal_close_failure_stops_the_loop() {
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::AlreadyClosed;
+    factory.sink_fail_next.store(true, Ordering::SeqCst);
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory
+        .source
+        .push(generate::tcp_packet(443, 1, 0x18, b"hello"));
+    factory.log.wait_for("thread.exit");
+
+    assert_eq!(factory.log.count("sink.error"), 1);
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(data_path.is_failed());
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Failed));
+    assert!(data_path.control().is_stopping());
+
+    data_path.stop();
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "an internal failed close must stay terminal and keep the loader alive"
+    );
+}
+
+#[test]
+fn a_panicking_close_is_fatal_and_never_releases_the_loader() {
+    let mut factory = FakeFactory::new();
+    factory.panic_on_close = true;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    data_path.stop();
+
+    assert!(data_path.is_failed());
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Failed));
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "a panicking close must leak the loader instead of releasing it"
+    );
+
+    // Release the blocked recv so the intentionally leaked thread can finish.
+    factory.source.close();
+    factory.log.wait_for("thread.exit");
+
+    data_path.stop();
+    assert!(!factory
+        .log
+        .snapshot()
+        .iter()
+        .any(|entry| entry == "loader.drop"));
 }
 
 #[test]
