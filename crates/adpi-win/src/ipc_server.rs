@@ -6,6 +6,15 @@
 //! сервер дополнительно проверяет impersonation token клиента и передаёт
 //! `ClientIdentity` в dispatch.
 //!
+//! Владелец в DACL и объектный владелец pipe — разные поля security descriptor.
+//! DACL всегда разрешает ровно пользовательский SID и Administrators, но сам
+//! объект наследует owner токена создателя: под LocalSystem это SYSTEM, под
+//! LocalService/NetworkService — соответствующий сервисный аккаунт, а процесс
+//! администратора создаёт объект с owner Administrators. Клиент принимает
+//! только ожидаемый пользовательский SID и доверенный набор сервисных
+//! владельцев (`TRUSTED_PIPE_OBJECT_OWNER_SIDS`), и никогда не ослабляет
+//! точную проверку ACE.
+//!
 //! Все операции ввода-вывода overlapped: у сервера есть idle/write таймауты, у
 //! клиента — read/write таймауты, а stop отменяет ожидающие операции и
 //! дожидается завершения всех connection-потоков. Сетевых сокетов и драйверных
@@ -239,10 +248,30 @@ impl From<ProtocolError> for IpcServerError {
     }
 }
 
-/// DACL, прочитанный с реального pipe handle.
+/// SID, которым может владеть объект pipe при пользовательском DACL.
+///
+/// DACL по-прежнему должен разрешать ровно пользовательский SID и
+/// Administrators; список описывает только поле Owner security descriptor.
+/// LocalSystem (S-1-5-18), LocalService (S-1-5-19) и NetworkService (S-1-5-20)
+/// создают канал со своим owner, а процесс администратора — с owner
+/// Administrators (S-1-5-32-544).
+pub const TRUSTED_PIPE_OBJECT_OWNER_SIDS: [&str; 4] =
+    ["S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"];
+
+/// Возвращает true, если SID может быть объектным владельцем pipe.
+///
+/// Функция не даёт прав: она отвечает только за поле Owner. Доступ к каналу
+/// определяет DACL, который проверяется точно и отдельно.
+#[must_use]
+pub fn is_trusted_pipe_object_owner(sid: &str) -> bool {
+    canonicalize_sid(sid)
+        .is_some_and(|canonical| TRUSTED_PIPE_OBJECT_OWNER_SIDS.contains(&canonical.as_str()))
+}
+
+/// DACL и объектный владелец, прочитанные с реального pipe handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipeDacl {
-    /// SID владельца объекта pipe.
+    /// SID объектного владельца pipe (не SID из DACL).
     pub owner_sid: String,
     /// SID разрешённых ACE в порядке DACL.
     pub sids: Vec<String>,
@@ -1031,12 +1060,34 @@ fn read_dacl(handle: HANDLE) -> Result<PipeDacl, IpcServerError> {
 
 fn verify_pipe_security(handle: HANDLE, acl: &PipeAcl) -> Result<PipeDacl, IpcServerError> {
     let dacl = read_dacl(handle)?;
-    if dacl.owner_sid != acl.owner_sid() {
-        return Err(IpcServerError::DaclMismatch(format!(
-            "pipe owner is {}, expected {}",
-            dacl.owner_sid,
-            acl.owner_sid()
-        )));
+    verify_pipe_dacl(&dacl, acl)?;
+    Ok(dacl)
+}
+
+/// Проверяет объектный owner и точный DACL канала против политики владельца.
+///
+/// Поле Owner не обязано совпадать с SID из DACL: служба под LocalSystem
+/// создаёт объект с owner SYSTEM, но DACL всё равно разрешает только
+/// пользователя и Administrators. Поэтому owner принимается, если это
+/// ожидаемый пользовательский SID или доверенный сервисный владелец
+/// (`TRUSTED_PIPE_OBJECT_OWNER_SIDS`); остальные SID, включая чужих
+/// пользователей, группы и виртуальные сервисные аккаунты, отклоняются.
+///
+/// Набор ACE проверяется точно: лишний, недостающий или незащищённый DACL —
+/// ошибка, независимо от того, кто владеет объектом.
+pub fn verify_pipe_dacl(dacl: &PipeDacl, acl: &PipeAcl) -> Result<(), IpcServerError> {
+    let owner = canonicalize_sid(&dacl.owner_sid);
+    let expected_owner = canonicalize_sid(acl.owner_sid());
+    let owner_is_user = owner.is_some() && owner == expected_owner;
+    if !owner_is_user {
+        let trusted = owner.as_deref().is_some_and(is_trusted_pipe_object_owner);
+        if !trusted {
+            return Err(IpcServerError::DaclMismatch(format!(
+                "pipe object owner is {}, expected the user {} or a trusted service owner",
+                dacl.owner_sid,
+                acl.owner_sid()
+            )));
+        }
     }
     if !dacl.protected {
         return Err(IpcServerError::DaclMismatch(
@@ -1055,7 +1106,7 @@ fn verify_pipe_security(handle: HANDLE, acl: &PipeAcl) -> Result<PipeDacl, IpcSe
             acl.allowed_sids()
         )));
     }
-    Ok(dacl)
+    Ok(())
 }
 
 /// Проверяет, что явный SID владельца — пользовательский аккаунт.

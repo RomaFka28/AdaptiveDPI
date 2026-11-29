@@ -11,6 +11,7 @@ const SERVICE_SOURCES: &[(&str, &str)] = &[
     ("owner.rs", include_str!("../src/owner.rs")),
     ("service.rs", include_str!("../src/service.rs")),
     ("shutdown.rs", include_str!("../src/shutdown.rs")),
+    ("windows.rs", include_str!("../src/windows.rs")),
 ];
 
 #[test]

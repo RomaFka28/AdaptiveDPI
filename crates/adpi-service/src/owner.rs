@@ -5,6 +5,12 @@
 //! пользователь не подключится. SID владельца задаётся явно (переменная
 //! окружения или файл установщика), а токен процесса используется только как
 //! fallback для интерактивного запуска.
+//!
+//! Любой сервисный аккаунт — LocalSystem, LocalService, NetworkService и
+//! виртуальные `S-1-5-80-*` — отклоняется как настроенный owner.sid, даже
+//! если он пришёл из `ADPI_OWNER_SID` или файла: такой SID не является
+//! интерактивным пользователем, и канал всё равно был бы недоступен клиенту.
+//! Групповые SID отклоняет `PipeAcl` независимо от источника.
 
 use adpi_ipc::PipeAcl;
 
@@ -26,8 +32,8 @@ pub enum OwnerSidError {
     Empty,
     /// SID не прошёл `PipeAcl`.
     Invalid(String),
-    /// Сервисный аккаунт нельзя использовать без явного SID пользователя.
-    ServiceAccountRequiresExplicit(String),
+    /// Сервисный аккаунт не может быть владельцем пользовательского канала.
+    ServiceAccountNotAllowed(String),
 }
 
 impl std::fmt::Display for OwnerSidError {
@@ -35,9 +41,9 @@ impl std::fmt::Display for OwnerSidError {
         match self {
             Self::Empty => f.write_str("owner SID is not configured"),
             Self::Invalid(message) => write!(f, "owner SID is invalid: {message}"),
-            Self::ServiceAccountRequiresExplicit(sid) => write!(
+            Self::ServiceAccountNotAllowed(sid) => write!(
                 f,
-                "service account {sid} cannot own the user pipe; configure {OWNER_SID_ENV} or {OWNER_SID_FILE}"
+                "service account {sid} cannot own the user pipe; configure an interactive user SID in {OWNER_SID_ENV} or {OWNER_SID_FILE}"
             ),
         }
     }
@@ -45,17 +51,29 @@ impl std::fmt::Display for OwnerSidError {
 
 impl std::error::Error for OwnerSidError {}
 
-/// Возвращает true для встроенных сервисных аккаунтов.
+/// Возвращает true для встроенных и виртуальных сервисных аккаунтов.
+///
+/// Встроенные аккаунты — S-1-5-18 (LocalSystem), S-1-5-19 (LocalService) и
+/// S-1-5-20 (NetworkService); виртуальные аккаунты — S-1-5-80-* (например,
+/// NT SERVICE\TrustedInstaller). Ни один из них не является интерактивным
+/// пользователем, поэтому они не могут быть настроенным owner.sid.
 #[must_use]
 pub fn is_service_account(sid: &str) -> bool {
-    matches!(sid, SYSTEM_SID | LOCAL_SERVICE_SID | NETWORK_SERVICE_SID)
+    let Some(canonical) = adpi_ipc::canonicalize_sid(sid) else {
+        return false;
+    };
+    matches!(
+        canonical.as_str(),
+        SYSTEM_SID | LOCAL_SERVICE_SID | NETWORK_SERVICE_SID
+    ) || canonical.starts_with("S-1-5-80-")
 }
 
 /// Разрешает SID владельца по приоритету: явный, файл, токен процесса.
 ///
-/// Явный источник (env или файл) имеет приоритет. Если SID взят из токена
-/// процесса и это сервисный аккаунт, возвращается ошибка: установщик обязан
-/// записать SID интерактивного пользователя.
+/// Явный источник (env или файл) имеет приоритет над токеном процесса, но
+/// сервисный аккаунт отклоняется при любом источнике: установщик обязан
+/// записать SID интерактивного пользователя. Возвращается каноническая форма
+/// SID, поэтому разные записи одного аккаунта дают одно имя канала.
 pub fn resolve_owner_sid(
     explicit: Option<&str>,
     file: Option<&str>,
@@ -66,13 +84,13 @@ pub fn resolve_owner_sid(
     if candidate.is_empty() {
         return Err(OwnerSidError::Empty);
     }
-    if configured.is_none() && is_service_account(candidate) {
-        return Err(OwnerSidError::ServiceAccountRequiresExplicit(
-            candidate.to_owned(),
+    if is_service_account(candidate) {
+        return Err(OwnerSidError::ServiceAccountNotAllowed(
+            adpi_ipc::canonicalize_sid(candidate).unwrap_or_else(|| candidate.to_owned()),
         ));
     }
-    PipeAcl::new(candidate).map_err(|error| OwnerSidError::Invalid(error.to_string()))?;
-    Ok(candidate.to_owned())
+    let acl = PipeAcl::new(candidate).map_err(|error| OwnerSidError::Invalid(error.to_string()))?;
+    Ok(acl.owner_sid().to_owned())
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
