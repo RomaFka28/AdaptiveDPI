@@ -127,10 +127,7 @@ where
     /// Останавливает чтение источника.
     pub fn shutdown(&mut self) {
         self.shutdown = true;
-        for flow in self.pending_handshakes.keys() {
-            self.controller.complete_flow(flow);
-        }
-        self.pending_handshakes.clear();
+        self.release_all_pins();
     }
 
     /// Возвращает sink для проверки отправленных пакетов.
@@ -151,6 +148,29 @@ where
         &mut self.controller
     }
 
+    /// Удаляет pins потоков, которых больше нет в FlowTable.
+    pub fn prune_pending_handshakes(&mut self) {
+        let now = self.clock.now();
+        let flows = &self.flows;
+        let expired: Vec<FlowKey> = self
+            .pending_handshakes
+            .keys()
+            .filter(|flow| flows.lookup(flow, now).is_none())
+            .copied()
+            .collect();
+        for flow in expired {
+            self.controller.complete_flow(&flow);
+            self.pending_handshakes.remove(&flow);
+        }
+    }
+
+    fn release_all_pins(&mut self) {
+        for flow in self.pending_handshakes.keys() {
+            self.controller.complete_flow(flow);
+        }
+        self.pending_handshakes.clear();
+    }
+
     /// Завершает handshake потока и снимает pin.
     pub fn complete_handshake(&mut self, flow: &FlowKey) {
         self.controller.complete_flow(flow);
@@ -168,6 +188,7 @@ where
         let now = self.clock.now();
         self.controller
             .record_success(flow, domain, strategy, latency, now);
+        self.complete_handshake(flow);
     }
 
     /// Передаёт неуспешный исход handshake адаптивной политике.
@@ -181,6 +202,7 @@ where
         let now = self.clock.now();
         self.controller
             .record_failure(flow, domain, strategy, latency, now);
+        self.complete_handshake(flow);
     }
 
     /// Обрабатывает следующий захваченный пакет.
@@ -191,7 +213,10 @@ where
 
         let packet = match self.source.recv() {
             Ok(Some(packet)) => packet,
-            Ok(None) => return Ok(PipelineStep::Shutdown),
+            Ok(None) => {
+                self.release_all_pins();
+                return Ok(PipelineStep::Shutdown);
+            }
             Err(error) => {
                 self.metrics.increment("pipeline.source_errors", 1);
                 return Err(PipelineError::Source(error));
@@ -207,9 +232,7 @@ where
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         let started = self.clock.now();
         if self.pending_handshakes.len() > self.config.flow_capacity {
-            let flows = &self.flows;
-            self.pending_handshakes
-                .retain(|flow, _| flows.lookup(flow, started).is_some());
+            self.prune_pending_handshakes();
         }
         let view = match PacketView::parse(&packet.bytes, &packet.addr) {
             Ok(view) => view,
@@ -250,11 +273,7 @@ where
             Some(tcp) => (tcp.header.seq, tcp.payload),
             None => return self.forward(packet),
         };
-        if let Some(applied_seq) = self.pending_handshakes.get(&key).copied() {
-            if applied_seq != seq {
-                self.controller.complete_flow(&key);
-                self.pending_handshakes.remove(&key);
-            }
+        if self.pending_handshakes.contains_key(&key) {
             return self.forward(packet);
         }
         let mut update = match self.flows.get_or_create(key, started) {

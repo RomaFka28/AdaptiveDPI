@@ -1,13 +1,15 @@
 //! Интеграция Task 7 Selector с Task 8 Pipeline.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use adpi_core::pipeline::{Pipeline, PipelineConfig, PipelineStep};
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::selection::{SelectionPolicy, SelectorController};
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
-use adpi_core::Controller;
+use adpi_core::{Clock, Controller};
 use adpi_model::{Decision, DomainName, StrategyId};
 use adpi_packet::PacketView;
 use adpi_strategies::Strategy;
@@ -15,6 +17,29 @@ use adpi_strategies::Strategy;
 #[path = "../../../tests/fixtures/generate.rs"]
 #[allow(dead_code)]
 mod generate;
+
+#[derive(Clone)]
+struct SharedClock(Rc<Cell<Duration>>);
+
+impl SharedClock {
+    fn new() -> Self {
+        Self(Rc::new(Cell::new(Duration::ZERO)))
+    }
+
+    fn advance_ms(&self, millis: u64) {
+        self.0.set(self.0.get() + Duration::from_millis(millis));
+    }
+}
+
+impl Clock for SharedClock {
+    fn now(&self) -> Duration {
+        self.0.get()
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        1_700_000_000_000
+    }
+}
 
 fn flow_of(packet: &adpi_model::PacketRecord) -> adpi_model::FlowKey {
     PacketView::parse(&packet.bytes, &packet.addr)
@@ -81,14 +106,14 @@ fn selector_controller_pins_the_flow() {
 }
 
 #[test]
-fn pipeline_releases_pin_on_the_next_segment() {
+fn pipeline_keeps_pin_until_handshake_outcome() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let first = generate::http_get(generate::ALLOWED_HOST, 1);
-    let second = generate::http_get(generate::ALLOWED_HOST, 2);
+    let retransmission = first.clone();
     let flow = flow_of(&first);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([first, second]),
+        FakePacketSource::new([first, retransmission]),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
@@ -103,11 +128,93 @@ fn pipeline_releases_pin_on_the_next_segment() {
         pipeline.run_next().unwrap(),
         PipelineStep::Injected(_)
     ));
-    assert!(pipeline.controller().pinned_strategy(&flow).is_some());
     assert!(matches!(
         pipeline.run_next().unwrap(),
         PipelineStep::Forwarded(_)
     ));
+    assert!(pipeline.controller().pinned_strategy(&flow).is_some());
+    pipeline.record_success(
+        &flow,
+        &domain,
+        &StrategyId::new("split"),
+        Duration::from_millis(10),
+    );
+    assert!(pipeline.controller().pinned_strategy(&flow).is_none());
+}
+
+#[test]
+fn source_end_releases_all_pins() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let flow = flow_of(&input);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates(&domain, &["split"]),
+    ));
+    pipeline.run_next().unwrap();
+    assert!(pipeline.controller().pinned_strategy(&flow).is_some());
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Shutdown);
+    assert!(pipeline.controller().pinned_strategy(&flow).is_none());
+}
+
+#[test]
+fn pruning_expired_handshakes_releases_pins() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let flow = flow_of(&input);
+    let clock = SharedClock::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            flow_ttl: Duration::from_millis(1),
+            ..config()
+        },
+        FakePacketSource::new([input]),
+        FakePacketSink::new(),
+        clock.clone(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates(&domain, &["split"]),
+    ));
+    pipeline.run_next().unwrap();
+    assert!(pipeline.controller().pinned_strategy(&flow).is_some());
+    clock.advance_ms(2);
+    pipeline.prune_pending_handshakes();
+    assert!(pipeline.controller().pinned_strategy(&flow).is_none());
+}
+
+#[test]
+fn candidate_update_invalidates_old_pins() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let flow = flow_of(&input);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates(&domain, &["split"]),
+    ));
+    pipeline.run_next().unwrap();
+    assert!(pipeline.controller().pinned_strategy(&flow).is_some());
+    pipeline
+        .controller_mut()
+        .set_candidates(candidates(&domain, &["other"]));
     assert!(pipeline.controller().pinned_strategy(&flow).is_none());
 }
 
