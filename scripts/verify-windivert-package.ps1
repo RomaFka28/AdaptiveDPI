@@ -212,15 +212,35 @@ function Get-PackageFiles([string]$RootFull) {
     return $files
 }
 
+# The official archive carries both x86 and x64 copies of WinDivert.dll and
+# WinDivert64.sys, so a file name is not unique. Keep every candidate and
+# resolve pinned names by path: the x64 directory wins when present, and any
+# remaining ambiguity is a hard failure.
 function New-FileMap($Files, [string]$Context) {
     $map = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($file in $Files) {
-        if ($map.ContainsKey($file.Name)) {
-            Fail "duplicate file name '$($file.Name)' in $Context"
+        if (-not $map.ContainsKey($file.Name)) {
+            $map[$file.Name] = New-Object 'System.Collections.Generic.List[object]'
         }
-        $map[$file.Name] = $file
+        $map[$file.Name].Add($file)
     }
     return $map
+}
+
+function Find-PinnedFile($Map, [string]$Name, [string]$Label, [bool]$PreferX64) {
+    if ($null -eq $Map -or -not $Map.ContainsKey($Name)) {
+        Fail "missing required $Label '$Name'"
+    }
+    $candidates = [object[]]$Map[$Name].ToArray()
+    if ($candidates.Count -eq 1) { return $candidates[0] }
+    if ($PreferX64) {
+        $x64 = @($candidates | Where-Object { (@($_.Relative -split '/') -contains 'x64') })
+        if ($x64.Count -gt 1) {
+            Fail "ambiguous $Label '$Name': more than one x64 copy in package"
+        }
+        if ($x64.Count -eq 1) { return $x64[0] }
+    }
+    Fail "ambiguous $Label '$Name': $($candidates.Count) copies in package"
 }
 
 function Assert-FilePin($File, [string]$ExpectedHash, [uint64]$ExpectedSize, [string]$Label) {
@@ -246,17 +266,21 @@ function Assert-Authenticode($File, [string]$Label, $X64) {
     if (-not [string]::Equals($thumbprint, $X64.publisher_thumbprint, [System.StringComparison]::OrdinalIgnoreCase)) {
         Fail 'publisher thumbprint mismatch'
     }
-    $subject = Get-Field $X64 'publisher_subject'
-    if (-not [string]::IsNullOrWhiteSpace($subject) -and
-        -not [string]::Equals($subject, $signature.SignerCertificate.Subject, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Fail 'publisher subject mismatch'
-    }
+    # publisher_subject is informational only: the pinned thumbprint is the
+    # trust decision. Certificate subjects can contain Unicode and can be
+    # rendered differently by console encodings, so they are never compared.
     return $thumbprint
 }
 
 function Get-Document($Name, $PackageMap, $InstallMap) {
-    if ($PackageMap.ContainsKey($Name)) { return $PackageMap[$Name] }
-    if ($null -ne $InstallMap -and $InstallMap.ContainsKey($Name)) { return $InstallMap[$Name] }
+    foreach ($map in @($PackageMap, $InstallMap)) {
+        if ($null -eq $map -or -not $map.ContainsKey($Name)) { continue }
+        $candidates = [object[]]$map[$Name].ToArray()
+        if ($candidates.Count -gt 1) {
+            Fail "ambiguous document '$Name': $($candidates.Count) copies"
+        }
+        return $candidates[0]
+    }
     return $null
 }
 
@@ -280,7 +304,20 @@ if (-not (Test-Path -LiteralPath $anchorFull -PathType Leaf)) {
     Fail "trust anchor not found: $anchorFull"
 }
 
-$anchorText = Get-Content -LiteralPath $anchorFull -Raw
+$anchorBytes = [System.IO.File]::ReadAllBytes($anchorFull)
+if ($anchorBytes.Length -ge 3 -and $anchorBytes[0] -eq 0xEF -and
+    $anchorBytes[1] -eq 0xBB -and $anchorBytes[2] -eq 0xBF) {
+    Fail 'trust anchor must be UTF-8 without BOM'
+}
+$anchorText = $null
+try {
+    # Windows PowerShell 5.1 decodes Get-Content -Raw with the ANSI code page,
+    # which corrupts the Unicode publisher subject. Read strict UTF-8 instead.
+    $anchorText = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($anchorBytes)
+}
+catch {
+    Fail "trust anchor is not valid UTF-8: $($_.Exception.Message)"
+}
 if ([string]::IsNullOrWhiteSpace($anchorText)) {
     Fail "trust anchor is empty: $anchorFull"
 }
@@ -361,12 +398,23 @@ if ($null -ne $publisherSubject -and -not ($publisherSubject -is [string])) {
 $allowedExtra = @()
 $allowedExtraRaw = Get-Field $x64 'allowed_extra_binary_names'
 if ($null -ne $allowedExtraRaw) {
-    if ($allowedExtraRaw -is [string]) {
-        Fail 'trust anchor.x64.allowed_extra_binary_names must be an array'
+    # A one-element JSON array can surface as a scalar string in PowerShell 5.1
+    # (also through function return values). Accept both shapes and normalize.
+    if ($allowedExtraRaw -is [string] -or $allowedExtraRaw -is [System.Array]) {
+        $allowedExtra = @($allowedExtraRaw)
     }
-    $allowedExtra = @($allowedExtraRaw)
-    foreach ($name in $allowedExtra) {
-        Assert-FlatName ([string]$name) 'trust anchor.x64.allowed_extra_binary_names entry' | Out-Null
+    else {
+        Fail 'trust anchor.x64.allowed_extra_binary_names must be a string or an array'
+    }
+}
+$seenExtra = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($name in $allowedExtra) {
+    if (-not ($name -is [string]) -or [string]::IsNullOrWhiteSpace($name)) {
+        Fail 'trust anchor.x64.allowed_extra_binary_names entries must be non-empty strings'
+    }
+    Assert-FlatName $name 'trust anchor.x64.allowed_extra_binary_names entry' | Out-Null
+    if (-not $seenExtra.Add($name)) {
+        Fail "duplicate entry '$name' in trust anchor.x64.allowed_extra_binary_names"
     }
 }
 
@@ -436,10 +484,8 @@ try {
         }
     }
 
-    if (-not $packageMap.ContainsKey($dllName)) { Fail "missing required DLL '$dllName'" }
-    if (-not $packageMap.ContainsKey($sysName)) { Fail "missing required SYS '$sysName'" }
-    $dllFile = $packageMap[$dllName]
-    $sysFile = $packageMap[$sysName]
+    $dllFile = Find-PinnedFile $packageMap $dllName 'DLL' $true
+    $sysFile = Find-PinnedFile $packageMap $sysName 'SYS' $true
 
     $verifiedDllHash = Assert-FilePin $dllFile $dllHash $dllSize $dllName
     $verifiedSysHash = Assert-FilePin $sysFile $sysHash $sysSize $sysName

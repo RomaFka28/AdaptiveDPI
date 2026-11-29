@@ -196,7 +196,11 @@ function Assert-VerifierRejects([scriptblock]$Body, [string]$Pattern) {
 try {
     Assert-Case 'real trust anchor parses and pins the required fields' {
         Assert-True (Test-Path -LiteralPath $realAnchor -PathType Leaf) 'trust anchor file is missing'
-        $anchor = Get-Content -LiteralPath $realAnchor -Raw | ConvertFrom-Json
+        $anchorBytes = [System.IO.File]::ReadAllBytes($realAnchor)
+        Assert-True (-not ($anchorBytes.Length -ge 3 -and $anchorBytes[0] -eq 0xEF -and $anchorBytes[1] -eq 0xBB -and $anchorBytes[2] -eq 0xBF)) 'windivert-trust.json must be UTF-8 without BOM'
+        $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        $anchorText = $strictUtf8.GetString($anchorBytes)
+        $anchor = $anchorText | ConvertFrom-Json
         Assert-Equal 1 $anchor.schema_version 'schema_version'
         Assert-Equal 'WinDivert' $anchor.product 'product'
         Assert-Equal '2.2.2' $anchor.version 'version'
@@ -214,6 +218,8 @@ try {
         Assert-True (-not [string]::IsNullOrWhiteSpace($anchor.source_offer_file)) 'source_offer_file must be pinned'
         Assert-True (-not [string]::IsNullOrWhiteSpace($anchor.notice_file)) 'notice_file must be pinned'
         Assert-Equal '2.2' $anchor.x64.sys_file_version 'preserved owner value: sys_file_version'
+        Assert-True ($anchor.x64.publisher_subject -notmatch '\?') 'publisher_subject must not contain literal question marks'
+        Assert-True ($anchor.x64.publisher_subject -match '[\u4e00-\u9fff]{2,}') 'publisher_subject must contain the Unicode certificate subject'
     }
 
     Assert-Case 'synthetic ZIP package verifies and emits a small JSON result' {
@@ -272,6 +278,109 @@ try {
         Assert-Equal $true $json.ok 'install-root documentation must be accepted'
         Assert-Equal 'SOURCE-OFFER.txt' $json.documents.source_offer 'source offer from install root'
         Assert-Equal 'NOTICE.txt' $json.documents.notice 'notice from install root'
+    }
+
+    Assert-Case 'single-element allowed_extra_binary_names normalizes to one name' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        $extra = @(@{ Name = 'WinDivert32.sys'; Bytes = [System.Text.Encoding]::UTF8.GetBytes('synthetic companion driver') })
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes @() $extra)
+        $anchor = New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip))
+        $anchor['x64']['allowed_extra_binary_names'] = @('WinDivert32.sys')
+        $anchorPath = Write-Anchor $root $anchor
+
+        $json = (Invoke-Verifier $zip $anchorPath).Output | ConvertFrom-Json
+        Assert-Equal $true $json.ok 'a one-element array must be accepted'
+        Assert-Equal 2 $json.files.Count 'only pinned files are reported as verified'
+    }
+
+    Assert-Case 'multi-element allowed_extra_binary_names accepts both names' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        $extra = @(
+            @{ Name = 'WinDivert32.sys'; Bytes = [System.Text.Encoding]::UTF8.GetBytes('synthetic companion driver') },
+            @{ Name = 'helper.dll'; Bytes = [System.Text.Encoding]::UTF8.GetBytes('synthetic helper') }
+        )
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes @() $extra)
+        $anchor = New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip))
+        $anchor['x64']['allowed_extra_binary_names'] = @('WinDivert32.sys', 'helper.dll')
+        $anchorPath = Write-Anchor $root $anchor
+
+        $json = (Invoke-Verifier $zip $anchorPath).Output | ConvertFrom-Json
+        Assert-Equal $true $json.ok 'a multi-element array must be accepted'
+        Assert-Equal 2 $json.files.Count 'only pinned files are reported as verified'
+    }
+
+    Assert-Case 'string allowed_extra_binary_names is accepted' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        $extra = @(@{ Name = 'WinDivert32.sys'; Bytes = [System.Text.Encoding]::UTF8.GetBytes('synthetic companion driver') })
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes @() $extra)
+        $anchor = New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip))
+        $anchor['x64']['allowed_extra_binary_names'] = 'WinDivert32.sys'
+        $anchorPath = Write-Anchor $root $anchor
+
+        $json = (Invoke-Verifier $zip $anchorPath).Output | ConvertFrom-Json
+        Assert-Equal $true $json.ok 'a single string must be accepted'
+    }
+
+    Assert-Case 'duplicate names in allowed_extra_binary_names are rejected' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes)
+        $anchor = New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip))
+        $anchor['x64']['allowed_extra_binary_names'] = @('WinDivert32.sys', 'WinDivert32.sys')
+        $anchorPath = Write-Anchor $root $anchor
+        Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'duplicate.*allowed_extra_binary_names'
+    }
+
+    Assert-Case 'path traversal name in allowed_extra_binary_names is rejected' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes)
+        $anchor = New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip))
+        $anchor['x64']['allowed_extra_binary_names'] = @('../evil.sys')
+        $anchorPath = Write-Anchor $root $anchor
+        Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'flat file name'
+    }
+
+    Assert-Case 'x64 copies are selected when the package also contains x86 copies' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        $decoy = [System.Text.Encoding]::UTF8.GetBytes('synthetic x86 decoy')
+        $extra = @(
+            @{ Name = 'x64/WinDivert.dll'; Bytes = $fixture.Bytes },
+            @{ Name = 'x64/WinDivert64.sys'; Bytes = $fixture.Bytes },
+            @{ Name = 'x86/WinDivert.dll'; Bytes = $decoy },
+            @{ Name = 'x86/WinDivert64.sys'; Bytes = $decoy }
+        )
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes @('dll', 'sys') $extra)
+        $anchorPath = Write-Anchor $root (New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip)))
+
+        $json = (Invoke-Verifier $zip $anchorPath).Output | ConvertFrom-Json
+        Assert-Equal $true $json.ok 'the x64 copies must be verified'
+        Assert-Equal (Get-Sha256Hex $fixture.Bytes) $json.files[0].sha256 'x64 DLL hash'
+        Assert-Equal (Get-Sha256Hex $fixture.Bytes) $json.files[1].sha256 'x64 SYS hash'
+    }
+
+    Assert-Case 'ambiguous pinned file without an x64 directory fails closed' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        $decoy = [System.Text.Encoding]::UTF8.GetBytes('synthetic ambiguous copy')
+        $extra = @(
+            @{ Name = 'a/WinDivert64.sys'; Bytes = $decoy },
+            @{ Name = 'b/WinDivert64.sys'; Bytes = $decoy }
+        )
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes @() $extra)
+        $anchorPath = Write-Anchor $root (New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip)))
+        Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'ambiguous'
     }
 
     Assert-Case 'package SHA-256 mismatch fails closed' {

@@ -7,8 +7,9 @@
 ## Текущий статус
 
 Task 8: **VERIFIER IMPLEMENTED / LIVE GATE BLOCKED**. Trust anchor зафиксирован,
-fail-closed verifier локального пакета и 22 fixture-теста зелёные. Реальная
-проверка скачанного официального архива и установка драйвера не выполнялись.
+fail-closed verifier локального пакета и 29 fixture-тестов зелёные. Реальный
+архив 2.2.2-A проверен локально с подготовленным install root (exit 0, JSON
+в evidence); установка и загрузка драйвера не выполнялись.
 
 Task 16: **PARTIAL / BLOCKED**. Подготовка unsigned-манифеста реализована и
 проверяется; control-plane install/start/stop/uninstall существуют, но
@@ -119,7 +120,9 @@ protected main и сборка релиза в CI по тегу.
       SHA-256/size, Authenticode SYS и thumbprint издателя, отсутствие или
       неожиданные DLL/SYS, LGPL license и source-offer/notice, а также
       traversal, absolute и duplicate ZIP-записи. Verifier не исполняет файлы
-      пакета и не выводит их содержимое.
+      пакета и не выводит их содержимое. Повторная проверка (fix commit):
+      один элемент allowed_extra_binary_names, UTF-8 без BOM, выбор x64-копий
+      в архиве с x86/x64 деревьями.
 
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windivert-package.ps1 -PackagePath <zip-or-directory> -TrustAnchorPath installer/windivert-trust.json [-InstallRoot <directory>]
 - [ ] LGPL notice и source offer для WinDivert поставляются.
