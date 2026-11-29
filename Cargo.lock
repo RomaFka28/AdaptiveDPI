@@ -48,6 +48,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "adpi-service"
+version = "0.1.0"
+
+[[package]]
 name = "adpi-strategies"
 version = "0.1.0"
 dependencies = [
