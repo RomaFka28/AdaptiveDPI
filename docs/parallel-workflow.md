@@ -8,7 +8,7 @@
 - Merge strategy: squash only
 - Владелец и финальный интегратор: RomaFka28
 - Основной checkout: C:\Users\Roman\Desktop\AdaptiveDPI
-- Worktree агентов: C:\Users\Roman\Desktop\AdaptiveDPI-wt\task-N
+- Worktree агентов: `C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\task-N`
 
 Основной checkout использует только владелец или интегратор. Агенты не переключают ветки в общем дереве.
 
@@ -53,7 +53,7 @@ git branch --set-upstream-to=origin/main main
 ```powershell
 cd C:\Users\Roman\Desktop\AdaptiveDPI
 git fetch origin
-git worktree add -b feature/task-5 ..\AdaptiveDPI-wt\task-5 origin/main
+git worktree add -b feature/task-5 .worktrees/task-5 origin/main
 cd ..\AdaptiveDPI-wt\task-5
 ```
 
@@ -62,7 +62,7 @@ cd ..\AdaptiveDPI-wt\task-5
 После merge:
 
 ```powershell
-git worktree remove ..\AdaptiveDPI-wt\task-5
+git worktree remove .worktrees/task-5
 git worktree prune
 ```
 
