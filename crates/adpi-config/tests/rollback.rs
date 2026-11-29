@@ -620,7 +620,7 @@ fn non_finite_parameters_never_activate() {
         .get_mut(0)
         .expect("fixture has a strategy")
         .parameters
-        .insert("repeat".to_owned(), toml::Value::Float(f64::NAN));
+        .insert("split_offset".to_owned(), toml::Value::Float(f64::NAN));
 
     let error = store
         .apply(candidate)

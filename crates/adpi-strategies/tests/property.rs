@@ -205,7 +205,7 @@ proptest! {
     #[test]
     fn checksums_are_recalculated(
         sni in sni_strategy(),
-        split_at in 1_usize..180,
+        split_at in 1_usize..=60,
         ttl in 1_u8..=8,
     ) {
         let payload = client_hello(&sni);
@@ -217,6 +217,11 @@ proptest! {
             tcp_split(split_at),
         ] {
             let plan = strategy.apply_bytes(&bytes, &addr);
+            prop_assert_eq!(
+                plan.outputs.len(),
+                2,
+                "split must produce two segments before checksums are checked"
+            );
             for output in &plan.outputs {
                 assert_valid_checksums(&output.bytes);
             }
@@ -234,6 +239,11 @@ proptest! {
             ),
         );
         let plan = fake_strategy.apply_bytes(&bytes, &addr);
+        prop_assert_eq!(
+            plan.fake_packets.len(),
+            1,
+            "fake TLS must produce one fake packet before checksums are checked"
+        );
         for fake in &plan.fake_packets {
             assert_valid_checksums(&fake.bytes);
         }
