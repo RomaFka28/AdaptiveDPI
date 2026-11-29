@@ -6,8 +6,8 @@
 //! replay-прогона воспроизводим.
 //!
 //! HTTP-запрос несёт настоящий заголовок Host, а TLS-запись - структурно
-//! корректный ClientHello с расширением server_name. Task 5 заменит тестовый
-//! разбор настоящим классификатором; здесь важна корректность байтов и
+//! корректный ClientHello с расширением server_name. Replay stand-in использует
+//! настоящие парсеры adpi-packet; здесь важна корректность байтов и
 //! воспроизводимость.
 
 use adpi_model::{PacketAddr, PacketRecord};
@@ -230,4 +230,50 @@ pub fn not_ip() -> PacketRecord {
         vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03],
         PacketAddr::outbound(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adpi_packet::PacketView;
+
+    #[test]
+    fn ipv4_fixtures_have_valid_header_and_tcp_checksums() {
+        for record in [http_get(ALLOWED_HOST, 1), tls_client_hello(ALLOWED_HOST, 2)] {
+            let bytes = record.bytes.as_slice();
+            assert_eq!(checksum16(&[&bytes[..20]]), 0, "IPv4 header checksum");
+            let mut pseudo = Vec::new();
+            pseudo.extend_from_slice(&bytes[12..20]);
+            pseudo.extend_from_slice(&[0, 6]);
+            pseudo.extend_from_slice(&((bytes.len() - 20) as u16).to_be_bytes());
+            assert_eq!(checksum16(&[&pseudo, &bytes[20..]]), 0, "TCP checksum");
+        }
+    }
+
+    #[test]
+    fn ipv6_fixture_has_valid_tcp_checksum_and_is_unsupported() {
+        let record = ipv6_tcp();
+        let bytes = record.bytes.as_slice();
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&bytes[8..40]);
+        pseudo.extend_from_slice(&20u32.to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 6]);
+        assert_eq!(checksum16(&[&pseudo, &bytes[40..]]), 0);
+        assert!(matches!(
+            PacketView::parse(bytes, &record.addr),
+            Err(adpi_packet::ParseError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn malformed_fixtures_are_rejected() {
+        assert!(matches!(
+            PacketView::parse(&truncated_tcp().bytes, &PacketAddr::outbound()),
+            Err(adpi_packet::ParseError::Truncated)
+        ));
+        assert!(matches!(
+            PacketView::parse(&not_ip().bytes, &PacketAddr::outbound()),
+            Err(adpi_packet::ParseError::Truncated)
+        ));
+    }
 }

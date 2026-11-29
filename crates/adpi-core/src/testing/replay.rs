@@ -223,13 +223,24 @@ pub fn run_replay_with_source_and_sink<S: PacketSource>(
     let metrics = FakeMetrics::new();
     metrics.increment("replay.scenario_packets", scenario.len() as u64);
     let started = clock.now();
+    let first_sink_emission = sink.len();
     let mut report = ReplayReport::default();
 
     loop {
         if report.processed >= scenario.max_packets {
-            report.packet_limit_reached = true;
-            metrics.increment("replay.packet_limit_reached", 1);
-            break;
+            match source.recv() {
+                Ok(None) => break,
+                Ok(Some(_)) => {
+                    report.packet_limit_reached = true;
+                    metrics.increment("replay.packet_limit_reached", 1);
+                    break;
+                }
+                Err(_) => {
+                    report.source_errors += 1;
+                    metrics.increment("replay.source_errors", 1);
+                    break;
+                }
+            }
         }
 
         let packet = match source.recv() {
@@ -294,7 +305,9 @@ pub fn run_replay_with_source_and_sink<S: PacketSource>(
         let emissions = sink.sent().get(first_emission..).unwrap_or(&[]);
         let egress_ok = match disposition {
             ReplayDisposition::Forwarded => emissions.len() == 1 && emissions[0] == packet,
-            ReplayDisposition::Injected => !emissions.is_empty(),
+            ReplayDisposition::Injected => {
+                !emissions.is_empty() && emissions.iter().any(|record| record != &packet)
+            }
             ReplayDisposition::Dropped => emissions.is_empty(),
         };
         if !egress_ok {
@@ -310,7 +323,11 @@ pub fn run_replay_with_source_and_sink<S: PacketSource>(
         }
     }
 
-    report.emitted_packets = sink.sent().to_vec();
+    report.emitted_packets = sink
+        .sent()
+        .get(first_sink_emission..)
+        .unwrap_or(&[])
+        .to_vec();
     report.emitted = report.emitted_packets.len();
     report.metrics = metrics.counters();
     report.observations = metrics.observations();
@@ -380,6 +397,90 @@ mod tests {
             "identical bytes with different capture metadata are not the captured packet"
         );
         assert!(!report.expectations_met(&scenario));
+    }
+
+    struct UnchangedInjection;
+
+    impl ReplayHandler for UnchangedInjection {
+        fn handle(
+            &mut self,
+            packet: &PacketRecord,
+            context: &mut ReplayContext<'_>,
+        ) -> ReplayDisposition {
+            let _ = context.inject(packet);
+            ReplayDisposition::Injected
+        }
+    }
+
+    #[test]
+    fn injected_unchanged_packet_fails_the_gate() {
+        let scenario = ReplayScenario::new(vec![packet(4)]).expecting(1, 0);
+        let report = run_replay(&scenario, &mut UnchangedInjection);
+
+        assert_eq!(report.egress_violations, 1);
+        assert!(!report.expectations_met(&scenario));
+    }
+
+    #[test]
+    fn persistent_sink_failure_is_not_hidden() {
+        let original = packet(5);
+        let scenario = ReplayScenario::new(vec![original.clone()]);
+        let mut source = FakePacketSource::new(vec![original]);
+        let mut sink = FakePacketSink::failing_always();
+
+        let report = run_replay_with_source_and_sink(
+            &scenario,
+            &mut MutatingHandler,
+            &mut source,
+            &mut sink,
+        );
+
+        assert_eq!(report.sink_errors, 2);
+        assert_eq!(report.fail_open, 0);
+        assert_eq!(report.egress_violations, 1);
+        assert!(!report.expectations_met(&scenario));
+    }
+
+    struct ForwardWithWrite;
+
+    impl ReplayHandler for ForwardWithWrite {
+        fn handle(
+            &mut self,
+            packet: &PacketRecord,
+            context: &mut ReplayContext<'_>,
+        ) -> ReplayDisposition {
+            let _ = context.inject(packet);
+            ReplayDisposition::Forwarded
+        }
+    }
+
+    #[test]
+    fn seeded_sink_records_are_not_counted_as_run_emissions() {
+        let original = packet(6);
+        let scenario = ReplayScenario::new(vec![original.clone()]);
+        let mut source = FakePacketSource::new(vec![original.clone()]);
+        let mut sink = FakePacketSink::new();
+        sink.push(packet(99));
+
+        let report = run_replay_with_source_and_sink(
+            &scenario,
+            &mut ForwardWithWrite,
+            &mut source,
+            &mut sink,
+        );
+
+        assert_eq!(report.emitted, 1);
+        assert_eq!(report.emitted_packets, vec![original]);
+        assert!(report.expectations_met(&scenario));
+    }
+
+    #[test]
+    fn packet_limit_equal_to_scenario_length_allows_clean_shutdown() {
+        let scenario = ReplayScenario::new(vec![packet(7)]).with_packet_limit(1);
+        let report = run_replay(&scenario, &mut ForwardWithWrite);
+
+        assert!(!report.packet_limit_reached);
+        assert!(report.expectations_met(&scenario));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Manually advanced clock for deterministic tests.
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::Clock;
@@ -19,8 +20,8 @@ const DEFAULT_WALL_CLOCK_MS: u64 = 1_700_000_000_000;
 /// run does not depend on how fast the machine is.
 #[derive(Debug, Clone)]
 pub struct FakeClock {
-    monotonic: Cell<Duration>,
-    wall_clock_ms: Cell<u64>,
+    monotonic: Rc<Cell<Duration>>,
+    wall_clock_ms: Rc<Cell<u64>>,
 }
 
 impl Default for FakeClock {
@@ -40,15 +41,16 @@ impl FakeClock {
     #[must_use]
     pub fn at(monotonic: Duration, wall_clock_ms: u64) -> Self {
         Self {
-            monotonic: Cell::new(monotonic),
-            wall_clock_ms: Cell::new(wall_clock_ms),
+            monotonic: Rc::new(Cell::new(monotonic)),
+            wall_clock_ms: Rc::new(Cell::new(wall_clock_ms)),
         }
     }
 
     /// Advances both views by `delta`.
     ///
-    /// The wall clock moves by the same amount, but it can also be moved on its
-    /// own with `set_wall_clock_ms` to model a system clock adjustment.
+    /// The wall clock moves by the same millisecond-truncated amount, but it can
+    /// also be moved on its own with `set_wall_clock_ms` to model a system clock
+    /// adjustment. Sub-millisecond deltas advance only monotonic time.
     pub fn advance(&self, delta: Duration) {
         self.monotonic
             .set(self.monotonic.get().saturating_add(delta));
@@ -88,6 +90,17 @@ mod tests {
 
         assert_eq!(clock.now(), Duration::ZERO);
         clock.advance(Duration::from_millis(250));
+        assert_eq!(clock.now(), Duration::from_millis(250));
+        assert_eq!(clock.wall_clock_ms(), DEFAULT_WALL_CLOCK_MS + 250);
+    }
+
+    #[test]
+    fn clone_shares_the_same_timeline() {
+        let clock = FakeClock::new();
+        let clone = clock.clone();
+
+        clone.advance_ms(250);
+
         assert_eq!(clock.now(), Duration::from_millis(250));
         assert_eq!(clock.wall_clock_ms(), DEFAULT_WALL_CLOCK_MS + 250);
     }
