@@ -1,16 +1,19 @@
 //! Trust-boundary tests for the production WinDivert loader.
 //!
-//! The tests never load a real WinDivert DLL or the driver. Two synthetic x64
-//! DLL fixtures are built in memory and written to a temporary directory:
+//! The tests never load a real WinDivert DLL or the driver. Synthetic x64 PE
+//! images are built in memory and written to temporary directories:
 //!
-//! * an image with a version resource and no export table, which reaches the
-//!   missing-export branch and proves the module reference is released again;
-//! * an image that additionally exports the seven WinDivert functions as
-//!   never-called stubs, which exercises LoadLibraryExW success, export
-//!   resolution and the binding table.
+//! * a user-mode DLL with no version resource and no export table, mirroring
+//!   the official WinDivert.dll, which reaches the missing-export branch and
+//!   proves the module reference is released again;
+//! * that DLL plus the seven WinDivert functions as never-called stubs, which
+//!   exercises LoadLibraryExW success, export resolution and the binding table;
+//! * a driver image with a synthetic VS_VERSION_INFO resource, which is what
+//!   the version guard reads because the official DLL has no version resource.
 //!
-//! The version resource is a placeholder for Task 2 and proves nothing here.
-//! Neither fixture is a copy of any shipped DLL.
+//! The version resource is parameterized per test and carries a real
+//! VS_VERSION_INFO block with a VS_FFI_SIGNATURE and a selectable file version.
+//! None of the fixtures is a copy of any shipped DLL or driver.
 
 #![cfg(windows)]
 
@@ -20,7 +23,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use adpi_win::windivert_loader::{load_from_install_root, LoaderError, DLL_FILE_NAME};
+use adpi_win::windivert_loader::{
+    load_from_install_root, verify_file_version, LoaderError, DLL_FILE_NAME, DRIVER_FILE_NAME,
+    SUPPORTED_WINDIVERT_MAJOR,
+};
 use adpi_win::WinDivertBinding;
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -83,8 +89,9 @@ fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-/// VS_VERSION_INFO 2.2.2.0 block, little-endian and padded to a DWORD.
-fn version_resource() -> Vec<u8> {
+/// VS_VERSION_INFO block for the given file version, little-endian and
+/// padded to a DWORD.
+fn version_resource(major: u16, minor: u16, build: u16, revision: u16) -> Vec<u8> {
     let mut version = Vec::new();
     version.extend_from_slice(&0u16.to_le_bytes()); // wLength, patched below
     version.extend_from_slice(&52u16.to_le_bytes()); // wValueLength
@@ -95,20 +102,22 @@ fn version_resource() -> Vec<u8> {
     while version.len() % 4 != 0 {
         version.push(0);
     }
+    let file_version_ms = (u32::from(major) << 16) | u32::from(minor);
+    let file_version_ls = (u32::from(build) << 16) | u32::from(revision);
     for value in [
-        0xFEEF_04BDu32, // dwSignature
-        0x0001_0000,    // dwStrucVersion
-        0x0002_0002,    // dwFileVersionMS: 2.2
-        0x0002_0000,    // dwFileVersionLS: 2.0
-        0x0002_0002,    // dwProductVersionMS
-        0x0002_0000,    // dwProductVersionLS
-        0x3F,           // dwFileFlagsMask
-        0,              // dwFileFlags
-        0x0004_0004,    // dwFileOS: VOS_NT_WINDOWS32
-        2,              // dwFileType: VFT_DLL
-        0,              // dwFileSubtype
-        0,              // dwFileDateMS
-        0,              // dwFileDateLS
+        0xFEEF_04BDu32,  // dwSignature
+        0x0001_0000,     // dwStrucVersion
+        file_version_ms, // dwFileVersionMS
+        file_version_ls, // dwFileVersionLS
+        file_version_ms, // dwProductVersionMS
+        file_version_ls, // dwProductVersionLS
+        0x3F,            // dwFileFlagsMask
+        0,               // dwFileFlags
+        0x0004_0004,     // dwFileOS: VOS_NT_WINDOWS32
+        2,               // dwFileType: VFT_DLL
+        0,               // dwFileSubtype
+        0,               // dwFileDateMS
+        0,               // dwFileDateLS
     ] {
         version.extend_from_slice(&value.to_le_bytes());
     }
@@ -117,13 +126,13 @@ fn version_resource() -> Vec<u8> {
     version
 }
 
-/// One RT_VERSION resource whose single item is `version`.
-fn resource_section(version: &[u8]) -> Vec<u8> {
+/// One resource of `resource_type` whose single item is `data`.
+fn resource_section(resource_type: u32, data: &[u8]) -> Vec<u8> {
     let mut rsrc = Vec::new();
-    // Root directory: one ID entry (RT_VERSION = 16) pointing at 0x18.
+    // Root directory: one ID entry pointing at 0x18.
     rsrc.extend_from_slice(&[0u8; 14]);
     rsrc.extend_from_slice(&1u16.to_le_bytes());
-    rsrc.extend_from_slice(&16u32.to_le_bytes());
+    rsrc.extend_from_slice(&resource_type.to_le_bytes());
     rsrc.extend_from_slice(&(0x8000_0000u32 | 0x18).to_le_bytes());
     // Second directory: one ID entry (resource ID 1) pointing at 0x30.
     rsrc.extend_from_slice(&[0u8; 14]);
@@ -135,13 +144,13 @@ fn resource_section(version: &[u8]) -> Vec<u8> {
     rsrc.extend_from_slice(&1u16.to_le_bytes());
     rsrc.extend_from_slice(&0x0409u32.to_le_bytes());
     rsrc.extend_from_slice(&0x48u32.to_le_bytes());
-    // Data entry: RVA 0x2058, size of the version blob, code page 0.
+    // Data entry: RVA 0x2058, size of the blob, code page 0.
     rsrc.extend_from_slice(&0x2058u32.to_le_bytes());
-    rsrc.extend_from_slice(&(version.len() as u32).to_le_bytes());
+    rsrc.extend_from_slice(&(data.len() as u32).to_le_bytes());
     rsrc.extend_from_slice(&0u32.to_le_bytes());
     rsrc.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(rsrc.len(), 0x58);
-    rsrc.extend_from_slice(version);
+    rsrc.extend_from_slice(data);
     rsrc
 }
 
@@ -187,11 +196,21 @@ fn export_section(names: &[&str]) -> Vec<u8> {
 /// Builds a minimal x64 DLL image in memory.
 ///
 /// .text holds a DllMain that returns 1 plus one `xor eax, eax; ret` stub per
-/// requested export; .rsrc holds the version placeholder; and .edata exists
-/// only when `names` is not empty. The stub bodies are never called.
-fn synthetic_dll(names: &[&str]) -> Vec<u8> {
-    let version = version_resource();
-    let rsrc = resource_section(&version);
+/// requested export; .rsrc holds an RT_VERSION resource when `version` is
+/// Some, otherwise an RT_MANIFEST resource so the image still has a resource
+/// section but no version resource; and .edata exists only when `names` is not
+/// empty. The stub bodies are never called.
+fn synthetic_dll(names: &[&str], version: Option<(u16, u16, u16, u16)>) -> Vec<u8> {
+    let rsrc = match version {
+        Some((major, minor, build, revision)) => resource_section(
+            16, // RT_VERSION
+            &version_resource(major, minor, build, revision),
+        ),
+        None => resource_section(
+            24, // RT_MANIFEST
+            b"<assembly/>",
+        ),
+    };
     assert!(rsrc.len() <= 0x200);
     let edata = export_section(names);
     let has_exports = !names.is_empty();
@@ -279,10 +298,28 @@ fn synthetic_dll(names: &[&str]) -> Vec<u8> {
     image
 }
 
+/// The file version of the accepted fixture and of the official 2.2 line.
+const FIXTURE_VERSION: (u16, u16, u16, u16) = (2, 2, 2, 0);
+
+/// Writes the official-package shape: a user-mode DLL with no version
+/// resource (the real WinDivert.dll has none) and a driver with 2.2.
 fn write_dll(root: &Path, names: &[&str]) -> PathBuf {
     let dll = root.join(DLL_FILE_NAME);
-    fs::write(&dll, synthetic_dll(names)).expect("synthetic DLL");
+    fs::write(&dll, synthetic_dll(names, None)).expect("synthetic DLL");
+    write_driver(root, FIXTURE_VERSION);
     dll
+}
+
+fn write_driver(root: &Path, version: (u16, u16, u16, u16)) -> PathBuf {
+    let driver = root.join(DRIVER_FILE_NAME);
+    fs::write(&driver, synthetic_dll(&[], Some(version))).expect("synthetic driver");
+    driver
+}
+
+fn write_driver_without_version(root: &Path) -> PathBuf {
+    let driver = root.join(DRIVER_FILE_NAME);
+    fs::write(&driver, synthetic_dll(&[], None)).expect("synthetic driver");
+    driver
 }
 
 fn load_error(root: &Path) -> LoaderError {
@@ -466,6 +503,152 @@ fn access_denied_is_not_reported_as_missing() {
 }
 
 #[test]
+fn the_2_2_driver_fixture_passes_the_version_guard() {
+    let root = TempDir::new("version-ok");
+    let driver = write_driver(root.path(), FIXTURE_VERSION);
+
+    assert_eq!(SUPPORTED_WINDIVERT_MAJOR, 2);
+    assert_eq!(verify_file_version(&driver), Ok(()));
+}
+
+#[test]
+fn another_driver_major_is_rejected_before_the_module_is_loaded() {
+    let root = TempDir::new("version-3");
+    let dll = write_dll(root.path(), &EXPORT_NAMES);
+    // Replace the accepted driver with a 3.0 one. The DLL exports every
+    // WinDivert entry point, so only the driver guard can stop LoadLibraryExW.
+    write_driver(root.path(), (3, 0, 0, 0));
+
+    assert_eq!(
+        verify_file_version(&root.path().join(DRIVER_FILE_NAME)),
+        Err(LoaderError::UnsupportedVersion(3))
+    );
+    assert_eq!(load_error(root.path()), LoaderError::UnsupportedVersion(3));
+    assert!(
+        !module_is_loaded(&dll),
+        "the version guard must run before LoadLibraryExW"
+    );
+}
+
+#[test]
+fn a_missing_driver_is_rejected_before_the_module_is_loaded() {
+    let root = TempDir::new("driver-missing");
+    let dll = write_dll(root.path(), &EXPORT_NAMES);
+    fs::remove_file(root.path().join(DRIVER_FILE_NAME)).expect("remove the driver");
+
+    assert_eq!(
+        verify_file_version(&root.path().join(DRIVER_FILE_NAME)),
+        Err(LoaderError::Missing)
+    );
+    assert_eq!(load_error(root.path()), LoaderError::Missing);
+    assert!(
+        !module_is_loaded(&dll),
+        "a missing driver must fail before LoadLibraryExW"
+    );
+}
+
+#[test]
+fn a_driver_without_a_version_resource_fails_closed() {
+    let root = TempDir::new("version-missing");
+    let dll = write_dll(root.path(), &EXPORT_NAMES);
+    let driver = write_driver_without_version(root.path());
+
+    assert!(
+        matches!(
+            verify_file_version(&driver),
+            Err(LoaderError::VersionUnavailable(_))
+        ),
+        "a resource section without RT_VERSION must not be accepted"
+    );
+    assert!(matches!(
+        load_error(root.path()),
+        LoaderError::VersionUnavailable(_)
+    ));
+    assert!(
+        !module_is_loaded(&dll),
+        "a missing version resource must fail before LoadLibraryExW"
+    );
+}
+
+#[test]
+fn the_official_package_shape_loads_without_a_dll_version_resource() {
+    let root = TempDir::new("official-shape");
+    let dll = write_dll(root.path(), &EXPORT_NAMES);
+
+    // The real WinDivert.dll has no version resource; only the driver does.
+    assert!(matches!(
+        verify_file_version(&dll),
+        Err(LoaderError::VersionUnavailable(_))
+    ));
+    assert_eq!(
+        verify_file_version(&root.path().join(DRIVER_FILE_NAME)),
+        Ok(())
+    );
+    let loaded = load_from_install_root(root.path()).expect("2.2 driver + unversioned DLL loads");
+    drop(loaded);
+}
+
+#[test]
+fn a_plain_text_driver_is_not_accepted_by_the_version_guard() {
+    let root = TempDir::new("version-text");
+    write_dll(root.path(), &EXPORT_NAMES);
+    let driver = root.path().join(DRIVER_FILE_NAME);
+    fs::write(&driver, b"not a PE image").expect("text file");
+
+    assert!(matches!(
+        verify_file_version(&driver),
+        Err(LoaderError::VersionUnavailable(_))
+    ));
+    assert!(matches!(
+        load_error(root.path()),
+        LoaderError::VersionUnavailable(_)
+    ));
+}
+
+#[test]
+fn a_truncated_driver_is_not_accepted_by_the_version_guard() {
+    let root = TempDir::new("version-truncated");
+    let dll = write_dll(root.path(), &EXPORT_NAMES);
+    let mut image = synthetic_dll(&[], Some(FIXTURE_VERSION));
+    // Cut the image before the .rsrc payload, so the PE header may parse but
+    // the version resource cannot be read completely.
+    image.truncate(0x250);
+    let driver = root.path().join(DRIVER_FILE_NAME);
+    fs::write(&driver, image).expect("truncated image");
+
+    assert!(matches!(
+        verify_file_version(&driver),
+        Err(LoaderError::VersionUnavailable(_))
+    ));
+    assert!(matches!(
+        load_error(root.path()),
+        LoaderError::VersionUnavailable(_)
+    ));
+    assert!(!module_is_loaded(&dll));
+}
+
+#[test]
+fn a_missing_file_is_reported_as_missing_by_the_version_guard() {
+    let root = TempDir::new("version-missing-file");
+    assert_eq!(
+        verify_file_version(&root.path().join(DRIVER_FILE_NAME)),
+        Err(LoaderError::Missing)
+    );
+}
+
+#[test]
+fn an_interior_nul_in_the_install_root_is_rejected_before_resolution() {
+    let root = TempDir::new("nul-root");
+    // std::path::absolute truncates at NUL, so the loader must reject the raw
+    // root before it resolves anything against the truncated path.
+    let mut raw = root.path().as_os_str().to_os_string();
+    raw.push("\u{0}C:\\evil");
+    let hostile = PathBuf::from(raw);
+
+    assert_eq!(load_error(&hostile), LoaderError::LoadLibrary(123));
+}
+
+#[test]
 fn a_dll_without_the_windivert_exports_is_rejected() {
     let root = TempDir::new("exports-missing");
     let dll = write_dll(root.path(), &[]);
@@ -487,8 +670,15 @@ fn a_dll_without_the_windivert_exports_is_rejected() {
 fn the_exported_fixture_loads_and_resolves_every_export() {
     let root = TempDir::new("exports-ok");
     let dll = write_dll(root.path(), &EXPORT_NAMES);
+    let canonical = fs::canonicalize(&dll).expect("canonical DLL path");
 
     let loaded = load_from_install_root(root.path()).expect("the fixture loads");
+    assert_eq!(loaded.module_path(), canonical);
+    assert!(loaded.module_path().is_absolute());
+    assert_eq!(
+        loaded.module_path().file_name(),
+        Some(std::ffi::OsStr::new(DLL_FILE_NAME))
+    );
     // SAFETY: both copies are read while the loader is alive, and the loader is
     // dropped only after the last read.
     let first = pointers(&unsafe { loaded.binding() });
