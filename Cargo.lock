@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "adpi-cli"
+version = "0.1.0"
+dependencies = [
+ "adpi-config",
+ "adpi-ipc",
+ "serde_json",
+]
+
+[[package]]
 name = "adpi-config"
 version = "0.1.0"
 dependencies = [

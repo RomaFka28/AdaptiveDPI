@@ -1,0 +1,64 @@
+//! CLI parser contract tests.
+
+use adpi_cli::{parse, render_help, CliCommand};
+
+#[test]
+fn help_lists_only_implemented_commands() {
+    let help = render_help();
+    for command in [
+        "status",
+        "doctor",
+        "config",
+        "domains",
+        "pause",
+        "resume",
+        "probe",
+        "log-tail",
+        "shutdown",
+        "install",
+        "uninstall",
+    ] {
+        assert!(help.contains(command), "missing {command}");
+    }
+    assert!(!help.contains("start-service"));
+}
+
+#[test]
+fn parses_read_only_and_mutating_commands() {
+    let cases = vec![
+        ("status", CliCommand::Status),
+        ("doctor", CliCommand::Doctor),
+        ("pause", CliCommand::Pause),
+        ("resume", CliCommand::Resume),
+        ("shutdown", CliCommand::Shutdown),
+        ("install", CliCommand::Install),
+        ("uninstall", CliCommand::Uninstall),
+    ];
+    for (args, expected) in cases {
+        assert_eq!(parse(["adpi", args]).unwrap().command, expected);
+    }
+    assert_eq!(
+        parse(["adpi", "config", "validate", "config"])
+            .unwrap()
+            .command,
+        CliCommand::ConfigValidate("config".to_owned())
+    );
+    assert_eq!(
+        parse(["adpi", "domains", "add", "example.com"])
+            .unwrap()
+            .command,
+        CliCommand::DomainsAdd("example.com".to_owned())
+    );
+    assert_eq!(
+        parse(["adpi", "probe", "example.com"]).unwrap().command,
+        CliCommand::Probe("example.com".to_owned())
+    );
+}
+
+#[test]
+fn malformed_arguments_are_usage_errors() {
+    assert!(parse(["adpi", "unknown"]).is_err());
+    assert!(parse(["adpi", "config"]).is_err());
+    assert!(parse(["adpi", "domains", "add"]).is_err());
+    assert!(parse(["adpi", "log-tail", "not-a-number"]).is_err());
+}
