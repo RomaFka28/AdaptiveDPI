@@ -303,14 +303,16 @@ where
             let _ = self.flows.get_or_create(key, started);
             return self.forward(packet);
         }
+        let seq = if tcp.header.is_syn() {
+            tcp.header.seq.wrapping_add(1)
+        } else {
+            tcp.header.seq
+        };
         let mut update = match self.flows.get_or_create(key, started) {
             Some(entry) => {
-                let seq = if tcp.header.is_syn() {
+                if tcp.header.is_syn() {
                     entry.observe_syn(tcp.header.seq);
-                    tcp.header.seq.wrapping_add(1)
-                } else {
-                    tcp.header.seq
-                };
+                }
                 entry.observe_segment(seq, payload)
             }
             None => {
@@ -321,12 +323,22 @@ where
 
         let tracked = self.flows.lookup(&key, started);
         let mut domain = tracked.and_then(|entry| entry.domain()).cloned();
-        let origin_known = tracked.is_some_and(|entry| entry.origin().is_some());
+        // Resolver — резервный источник, SNI и Host всегда важнее. Поэтому он
+        // применяется только к первому сегменту данных потока (seq == origin) и
+        // только пока пересборка handshake не начата. Средний сегмент
+        // ClientHello сам по себе Unclassified, и без этих условий кэш
+        // закрепил бы за потоком чужой домен навсегда.
+        let resolver_eligible = tracked.is_some_and(|entry| {
+            entry
+                .origin()
+                .is_some_and(|origin| seq.wrapping_sub(origin) == 0)
+                && !entry.has_pending_handshake()
+        });
         let incomplete = matches!(
             segment_outcome(key.dst_port, payload),
             SegmentOutcome::Incomplete
         );
-        if domain.is_none() && origin_known && !payload.is_empty() && !incomplete {
+        if domain.is_none() && resolver_eligible && !payload.is_empty() && !incomplete {
             let cached = classify_by_ip(&self.resolver, IpAddr::V4(view.ipv4().dst));
             if cached.is_known() {
                 domain = cached.domain().cloned();

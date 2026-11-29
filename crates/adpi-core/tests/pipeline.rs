@@ -1,14 +1,15 @@
 //! Integration-тесты сквозного fail-open packet pipeline.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::rc::Rc;
 use std::time::Duration;
 
 use adpi_core::pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineStep, SinkDelivery};
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
-use adpi_core::traits::{Controller, PacketSink};
+use adpi_core::traits::{Controller, DomainResolver, PacketSink};
 use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, PacketRecord, StrategyId};
 use adpi_strategies::Strategy;
 
@@ -899,34 +900,224 @@ fn partial_transform_send_does_not_resend_the_original() {
     ));
     assert_eq!(pipeline.sink().packets.len(), 2);
 }
+
+/// Resolver с управляемым ответом и счётчиком обращений.
+///
+/// Счётчик показывает, спрашивал ли pipeline кэш вообще: если by_ip не
+/// вызывался, домен пришёл из SNI или Host, а не из resolver.
+struct CountingResolver {
+    domain: DomainName,
+    enabled: Rc<Cell<bool>>,
+    calls: Rc<Cell<usize>>,
+}
+
+impl DomainResolver for CountingResolver {
+    fn by_ip(&self, _ip: IpAddr) -> Option<DomainName> {
+        self.calls.set(self.calls.get() + 1);
+        if self.enabled.get() {
+            Some(self.domain.clone())
+        } else {
+            None
+        }
+    }
+}
+
+fn counting_resolver(
+    domain: &str,
+    enabled: bool,
+) -> (CountingResolver, Rc<Cell<bool>>, Rc<Cell<usize>>) {
+    let enabled = Rc::new(Cell::new(enabled));
+    let calls = Rc::new(Cell::new(0));
+    let resolver = CountingResolver {
+        domain: DomainName::parse(domain).unwrap(),
+        enabled: Rc::clone(&enabled),
+        calls: Rc::clone(&calls),
+    };
+    (resolver, enabled, calls)
+}
+
 #[test]
 fn resolver_does_not_preempt_later_sni_or_host() {
-    let syn = generate::tcp_packet(80, 1, 0x02, b"");
-    let request = generate::http_get(generate::ALLOWED_HOST, 2);
-    let mut resolver = InMemoryResolver::new();
-    resolver.insert(
-        IpAddr::V4(generate::SERVER_IP.into()),
-        DomainName::parse(generate::ALLOWED_HOST).unwrap(),
+    let request = generate::http_request_payload(generate::ALLOWED_HOST);
+    let segments = generate::tcp_segments(&request, generate::HTTP_PORT, 2, 13);
+    assert_eq!(
+        segments.len(),
+        3,
+        "the request is spread over three segments"
     );
+    let (resolver, _, calls) = counting_resolver("cdn.example", true);
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn];
+    packets.extend(segments);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([syn, request]),
+        FakePacketSource::new(packets),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
         resolver,
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(RecordingController::default());
 
-    match pipeline.run_next().unwrap() {
-        PipelineStep::Forwarded(_) => {}
-        PipelineStep::Injected(plan) => assert!(plan.is_fail_open()),
-        PipelineStep::Shutdown => panic!("SYN must be processed"),
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    for index in 0..3 {
+        assert!(
+            matches!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(_)),
+            "segment {index} alone cannot be transformed and must fail open"
+        );
     }
-    match pipeline.run_next().unwrap() {
-        PipelineStep::Injected(plan) => assert_eq!(plan.outputs.len(), 2),
-        other => panic!("expected HTTP request transform, got {other:?}"),
+
+    let events = pipeline.controller().events.borrow();
+    assert_eq!(
+        events.len(),
+        1,
+        "the reassembled Host classifies the flow once"
+    );
+    assert_eq!(
+        events[0].domain.as_ref().map(DomainName::as_str),
+        Some(generate::ALLOWED_HOST),
+        "Host must beat the resolver cache for the same IP"
+    );
+    assert_eq!(
+        calls.get(),
+        0,
+        "resolver must not preempt a request that is still being reassembled"
+    );
+}
+
+#[test]
+fn segmented_client_hello_keeps_sni_over_resolver_for_the_same_ip() {
+    let hello = generate::tls_client_hello_payload("real.example");
+    let segments = generate::tcp_segments(&hello, generate::HTTPS_PORT, 2, 25);
+    assert_eq!(
+        segments.len(),
+        3,
+        "the ClientHello is spread over three segments"
+    );
+    let (resolver, _, calls) = counting_resolver("cdn.example", true);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn];
+    packets.extend(segments);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        resolver,
+    )
+    .with_controller(RecordingController::default());
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    for index in 0..3 {
+        assert!(
+            matches!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(_)),
+            "segment {index} alone is not a complete ClientHello and must fail open"
+        );
     }
+
+    let events = pipeline.controller().events.borrow();
+    assert_eq!(
+        events.len(),
+        1,
+        "the reassembled SNI classifies the flow once"
+    );
+    assert_eq!(
+        events[0].domain.as_ref().map(DomainName::as_str),
+        Some("real.example"),
+        "SNI must beat the resolver cache for the same IP"
+    );
+    assert_eq!(
+        calls.get(),
+        0,
+        "resolver must not preempt a ClientHello that is still being reassembled"
+    );
+}
+
+#[test]
+fn segmented_client_hello_keeps_sni_without_resolver_cache() {
+    let hello = generate::tls_client_hello_payload("real.example");
+    let segments = generate::tcp_segments(&hello, generate::HTTPS_PORT, 2, 25);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn];
+    packets.extend(segments);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(RecordingController::default());
+
+    for index in 0..4 {
+        assert!(
+            matches!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(_)),
+            "segment {index} alone cannot be transformed and must fail open"
+        );
+    }
+
+    let events = pipeline.controller().events.borrow();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].domain.as_ref().map(DomainName::as_str),
+        Some("real.example")
+    );
+}
+
+#[test]
+fn resolver_filled_mid_stream_does_not_classify_later_segments() {
+    let (resolver, enabled, calls) = counting_resolver("cdn.example", false);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 100, 0x02, b"");
+    let application_data = [0x17, 0x03, 0x03, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8];
+    let first = generate::tcp_packet(generate::HTTPS_PORT, 101, 0x18, &application_data);
+    let second = generate::tcp_packet(generate::HTTPS_PORT, 114, 0x18, &[0xaa; 16]);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, first, second.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        resolver,
+    )
+    .with_controller(RecordingController::default());
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert_eq!(
+        calls.get(),
+        1,
+        "only the first data segment may consult the resolver"
+    );
+
+    enabled.set(true);
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(second),
+        "a resolver entry that appeared mid-stream must not mutate the flow"
+    );
+    assert_eq!(
+        calls.get(),
+        1,
+        "later segments must not consult the resolver"
+    );
+    let events = pipeline.controller().events.borrow();
+    assert!(
+        events.is_empty(),
+        "no decision, transform or fail-open audit may fire from a later segment: {events:?}"
+    );
+    assert_eq!(pipeline.sink().len(), 3);
 }
