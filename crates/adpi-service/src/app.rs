@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_ipc::{
@@ -23,6 +23,58 @@ use crate::shutdown::ShutdownSignal;
 
 /// Результат команды `App`.
 pub type AppResult = Result<Value, ErrorPayload>;
+
+/// Уровень прав IPC-клиента, проверенный impersonation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// Владелец без членства в Administrators: только чтение.
+    ReadOnly,
+    /// Член Administrators: чтение и мутирующие команды.
+    Administrator,
+}
+
+impl Authority {
+    /// Строит authority из признака членства в Administrators.
+    #[must_use]
+    pub const fn from_admin(is_admin: bool) -> Self {
+        if is_admin {
+            Self::Administrator
+        } else {
+            Self::ReadOnly
+        }
+    }
+
+    /// Разрешены ли мутирующие команды.
+    #[must_use]
+    pub const fn can_mutate(self) -> bool {
+        matches!(self, Self::Administrator)
+    }
+}
+
+/// Возвращает true для команд, меняющих состояние или конфигурацию.
+#[must_use]
+pub fn command_requires_admin(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Config(ConfigCommand::Apply(_))
+            | Command::Domains(DomainCommand::Add(_) | DomainCommand::Remove(_))
+            | Command::Pause
+            | Command::Resume
+            | Command::Shutdown
+    )
+}
+
+/// Порт maintenance-переходов через SCM loop.
+///
+/// Реализация в сервисном бинарнике отправляет pause/resume в
+/// `adpi_win::service::ControlHandle`, поэтому `SetServiceStatus` и
+/// `ServiceHost` меняются одним `LifecycleDriver`.
+pub trait MaintenanceControl: Send + Sync {
+    /// Включает maintenance direct mode.
+    fn pause(&self) -> Result<(), String>;
+    /// Выключает maintenance direct mode.
+    fn resume(&self) -> Result<(), String>;
+}
 
 /// Порт команд сервиса.
 ///
@@ -88,16 +140,19 @@ fn error_bytes(request_id: u64, code: &str, message: &str) -> Vec<u8> {
 }
 
 fn response_bytes(response: &Response) -> Vec<u8> {
-    response.to_json().map_or_else(
-        |_| {
-            error_bytes(
-                response.request_id,
-                "internal",
-                "response serialization failed",
-            )
-        },
-        String::into_bytes,
-    )
+    match response.to_json() {
+        Ok(json) if json.len() <= MAX_FRAME_SIZE => json.into_bytes(),
+        Ok(_) => error_bytes(
+            response.request_id,
+            "response_too_large",
+            &format!("IPC response exceeds {MAX_FRAME_SIZE} bytes"),
+        ),
+        Err(_) => error_bytes(
+            response.request_id,
+            "internal",
+            "response serialization failed",
+        ),
+    }
 }
 
 fn peek_request_id(payload: &[u8]) -> Option<u64> {
@@ -107,9 +162,26 @@ fn peek_request_id(payload: &[u8]) -> Option<u64> {
         .as_u64()
 }
 
-/// Выполняет одну команду и возвращает коррелированный ответ.
+/// Выполняет одну команду с полными правами (локальный CLI и тесты).
 #[must_use]
 pub fn dispatch(app: &dyn App, request: &Request) -> Response {
+    dispatch_for(app, request, Authority::Administrator)
+}
+
+/// Выполняет команду с учётом прав IPC-клиента.
+///
+/// Read-only владелец получает `access_denied` на config apply, мутации
+/// доменов, pause, resume и shutdown; сам `App` для запрещённой команды не
+/// вызывается.
+#[must_use]
+pub fn dispatch_for(app: &dyn App, request: &Request, authority: Authority) -> Response {
+    if command_requires_admin(&request.command) && !authority.can_mutate() {
+        return Response::error(
+            request.request_id,
+            "access_denied",
+            "command requires administrator rights",
+        );
+    }
     let result = match &request.command {
         Command::Status => app.status(),
         Command::Doctor => app.doctor(),
@@ -138,6 +210,12 @@ pub fn dispatch(app: &dyn App, request: &Request) -> Response {
 /// `request_id`, если его удалось прочитать.
 #[must_use]
 pub fn dispatch_payload(app: &dyn App, payload: &[u8]) -> Vec<u8> {
+    dispatch_payload_for(app, payload, Authority::Administrator)
+}
+
+/// Как `dispatch_payload`, но с учётом authority клиента.
+#[must_use]
+pub fn dispatch_payload_for(app: &dyn App, payload: &[u8], authority: Authority) -> Vec<u8> {
     if payload.len() > MAX_FRAME_SIZE {
         return error_bytes(
             0,
@@ -160,7 +238,7 @@ pub fn dispatch_payload(app: &dyn App, payload: &[u8]) -> Vec<u8> {
             )
         }
     };
-    response_bytes(&dispatch(app, &request))
+    response_bytes(&dispatch_for(app, &request, authority))
 }
 
 /// Детерминированный fake для тестов диспетчеризации.
@@ -168,6 +246,7 @@ pub fn dispatch_payload(app: &dyn App, payload: &[u8]) -> Vec<u8> {
 pub struct FakeApp {
     calls: Mutex<Vec<String>>,
     domains: Mutex<BTreeSet<String>>,
+    oversized_status: bool,
 }
 
 impl FakeApp {
@@ -175,6 +254,15 @@ impl FakeApp {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Возвращает fake, чей status превышает лимит ответного кадра.
+    #[must_use]
+    pub fn with_oversized_status() -> Self {
+        Self {
+            oversized_status: true,
+            ..Self::default()
+        }
     }
 
     /// Возвращает команды в порядке вызова.
@@ -196,6 +284,9 @@ impl FakeApp {
 impl App for FakeApp {
     fn status(&self) -> AppResult {
         self.record("status");
+        if self.oversized_status {
+            return Ok(json!({ "payload": "x".repeat(MAX_FRAME_SIZE + 1) }));
+        }
         Ok(json!({ "state": "running" }))
     }
 
@@ -282,6 +373,7 @@ impl ServiceControl for LocalControl {
 /// Реализация `App` для сервисного процесса.
 pub struct ServiceApp {
     host: Mutex<ServiceHost<LocalControl>>,
+    maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
     domains: Mutex<BTreeSet<String>>,
     log: Mutex<VecDeque<String>>,
     shutdown: ShutdownSignal,
@@ -296,6 +388,7 @@ impl ServiceApp {
     pub fn new(pipe: Option<String>) -> Self {
         Self {
             host: Mutex::new(ServiceHost::new(LocalControl::default())),
+            maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
             log: Mutex::new(VecDeque::new()),
             shutdown: ShutdownSignal::new(),
@@ -303,6 +396,15 @@ impl ServiceApp {
             pipe,
             ipc_requests: AtomicUsize::new(0),
         }
+    }
+
+    /// Подключает SCM-backed maintenance control.
+    ///
+    /// Вызывается сервисным бинарником до начала IPC-обслуживания. Без него
+    /// pause/resume меняют только локальное состояние (тесты и локальный
+    /// режим), что честно отражено в статусе.
+    pub fn attach_maintenance(&self, control: Arc<dyn MaintenanceControl>) {
+        *lock(&self.maintenance) = Some(control);
     }
 
     /// Возвращает сигнал остановки, который наблюдает IPC-сервер.
@@ -459,12 +561,24 @@ impl App for ServiceApp {
     }
 
     fn pause(&self) -> AppResult {
-        self.service_pause().map_err(Self::lifecycle_error)?;
+        let control = lock(&self.maintenance).clone();
+        match control {
+            Some(control) => control
+                .pause()
+                .map_err(|message| error("service_state", message))?,
+            None => self.service_pause().map_err(Self::lifecycle_error)?,
+        }
         Ok(self.status_json())
     }
 
     fn resume(&self) -> AppResult {
-        self.service_resume().map_err(Self::lifecycle_error)?;
+        let control = lock(&self.maintenance).clone();
+        match control {
+            Some(control) => control
+                .resume()
+                .map_err(|message| error("service_state", message))?,
+            None => self.service_resume().map_err(Self::lifecycle_error)?,
+        }
         Ok(self.status_json())
     }
 

@@ -1,8 +1,39 @@
 //! Behaviour of the production `ServiceApp` behind the IPC dispatch layer.
 
+use std::sync::{Arc, Mutex};
+
 use adpi_ipc::{Command, DomainCommand, Request, PROTOCOL_VERSION};
-use adpi_service::app::dispatch;
+use adpi_service::app::{dispatch, MaintenanceControl};
 use adpi_service::ServiceApp;
+
+#[derive(Default)]
+struct RecordingMaintenance {
+    calls: Mutex<Vec<String>>,
+}
+
+impl RecordingMaintenance {
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("calls lock").clone()
+    }
+}
+
+impl MaintenanceControl for RecordingMaintenance {
+    fn pause(&self) -> Result<(), String> {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push("pause".to_owned());
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push("resume".to_owned());
+        Ok(())
+    }
+}
 
 fn request(id: u64, command: Command) -> Request {
     Request {
@@ -80,4 +111,20 @@ fn doctor_and_log_tail_report_local_state_without_a_driver() {
     let lines = tail["lines"].as_array().expect("lines array");
     assert!(!lines.is_empty());
     assert!(lines[0].as_str().unwrap().starts_with("t="));
+}
+
+#[test]
+fn ipc_pause_and_resume_are_routed_through_the_attached_control() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+    let control = Arc::new(RecordingMaintenance::default());
+    app.attach_maintenance(control.clone());
+
+    assert!(dispatch(&app, &request(8, Command::Pause)).result.is_ok());
+    assert!(dispatch(&app, &request(9, Command::Resume)).result.is_ok());
+
+    assert_eq!(
+        control.calls(),
+        vec!["pause".to_owned(), "resume".to_owned()]
+    );
 }

@@ -203,6 +203,19 @@ impl Drop for WindowsEventLog {
     }
 }
 
+/// Записывает отказ запуска службы с `SERVICE_ERROR_EVENT_ID`.
+pub fn log_startup_failure(
+    sink: &mut dyn EventLogSink,
+    message: &str,
+) -> Result<(), EventLogError> {
+    sink.write(EventLevel::Error, SERVICE_ERROR_EVENT_ID, message)
+}
+
+/// Записывает отказ IPC-сервера с `IPC_ERROR_EVENT_ID`.
+pub fn log_ipc_failure(sink: &mut dyn EventLogSink, message: &str) -> Result<(), EventLogError> {
+    sink.write(EventLevel::Error, IPC_ERROR_EVENT_ID, message)
+}
+
 /// Форматирует момент времени как UTC без внешних зависимостей.
 #[must_use]
 pub fn format_utc(time: SystemTime) -> String {

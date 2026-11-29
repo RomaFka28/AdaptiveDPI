@@ -20,20 +20,23 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 mod windows {
+    use std::path::PathBuf;
     use std::process::ExitCode;
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
 
-    use adpi_ipc::PipeAcl;
-    use adpi_service::app::{dispatch_payload, ServiceApp};
+    use adpi_ipc::LocalEndpoint;
+    use adpi_service::app::{dispatch_payload_for, Authority, MaintenanceControl, ServiceApp};
+    use adpi_service::owner::{resolve_owner_sid, OWNER_SID_ENV, OWNER_SID_FILE};
     use adpi_win::eventlog::{
-        EventLevel, EventLogSink, WindowsEventLog, EVENT_SOURCE, SERVICE_PAUSED_EVENT_ID,
-        SERVICE_RESUMED_EVENT_ID, SERVICE_STARTED_EVENT_ID, SERVICE_STOPPED_EVENT_ID,
+        log_ipc_failure, log_startup_failure, EventLevel, EventLogSink, WindowsEventLog,
+        EVENT_SOURCE, SERVICE_ERROR_EVENT_ID, SERVICE_PAUSED_EVENT_ID, SERVICE_RESUMED_EVENT_ID,
+        SERVICE_STARTED_EVENT_ID, SERVICE_STOPPED_EVENT_ID,
     };
     use adpi_win::ipc_server::{
         current_user_sid, PipeServer, PipeStopHandle, DEFAULT_MAX_INSTANCES,
     };
-    use adpi_win::service::{self, Lifecycle, ServiceRunError, SERVICE_NAME};
+    use adpi_win::service::{self, ControlHandle, Lifecycle, ServiceRunError, SERVICE_NAME};
 
     pub(super) fn main() -> ExitCode {
         match service::start_dispatcher(SERVICE_NAME, service_body) {
@@ -54,18 +57,49 @@ mod windows {
     fn service_body() {
         if let Err(error) = run() {
             eprintln!("AdaptiveDPI service failed: {error}");
+            if let Ok(mut log) = WindowsEventLog::open_source(EVENT_SOURCE) {
+                let _ = log_startup_failure(&mut log, &format!("startup failed: {error}"));
+            }
         }
     }
 
     fn run() -> Result<(), Box<dyn std::error::Error>> {
-        let owner_sid = current_user_sid()?;
-        let acl = PipeAcl::new(owner_sid)?;
-        let server = PipeServer::bind(acl, DEFAULT_MAX_INSTANCES)?;
-        let pipe = server.name().to_owned();
-        let app = Arc::new(ServiceApp::new(Some(pipe)));
+        let process_sid = current_user_sid()?;
+        let explicit = std::env::var(OWNER_SID_ENV).ok();
+        let installer_file = read_owner_sid_file();
+        let owner_sid =
+            resolve_owner_sid(explicit.as_deref(), installer_file.as_deref(), &process_sid)?;
+
+        let endpoint = LocalEndpoint::new(owner_sid)?;
+        let server = PipeServer::bind_endpoint(&endpoint, DEFAULT_MAX_INSTANCES)?;
+        let app = Arc::new(ServiceApp::new(Some(endpoint.pipe_name().to_owned())));
         let lifecycle = WindowsLifecycle::new(Arc::clone(&app), server);
-        service::serve(SERVICE_NAME, lifecycle)?;
+
+        service::serve_with_control(SERVICE_NAME, lifecycle, move |control| {
+            app.attach_maintenance(Arc::new(ControlMaintenance { handle: control }));
+        })?;
         Ok(())
+    }
+
+    fn read_owner_sid_file() -> Option<String> {
+        let root = std::env::var_os("ProgramData")?;
+        let path = PathBuf::from(root).join("AdaptiveDPI").join(OWNER_SID_FILE);
+        std::fs::read_to_string(path).ok()
+    }
+
+    /// Адаптер SCM loop для IPC pause/resume.
+    struct ControlMaintenance {
+        handle: ControlHandle,
+    }
+
+    impl MaintenanceControl for ControlMaintenance {
+        fn pause(&self) -> Result<(), String> {
+            self.handle.pause().map_err(|error| error.to_string())
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            self.handle.resume().map_err(|error| error.to_string())
+        }
     }
 
     /// SCM lifecycle поверх `ServiceHost`, IPC-сервера и Event Log.
@@ -102,6 +136,12 @@ mod windows {
             }
         }
 
+        fn fail(&mut self, message: impl Into<String>) -> Result<(), String> {
+            let message = message.into();
+            self.event(EventLevel::Error, SERVICE_ERROR_EVENT_ID, &message);
+            Err(message)
+        }
+
         fn stop_server(&mut self) {
             if let Some(stop) = self.stop.take() {
                 stop.request();
@@ -114,34 +154,50 @@ mod windows {
 
     impl Lifecycle for WindowsLifecycle {
         fn start(&mut self) -> Result<(), String> {
-            self.app
-                .service_start()
-                .map_err(|error| error.to_string())?;
+            if let Err(error) = self.app.service_start() {
+                return self.fail(format!("service start failed: {error}"));
+            }
 
-            let server = self
-                .server
-                .take()
-                .ok_or_else(|| "IPC server is already started".to_owned())?;
+            let Some(server) = self.server.take() else {
+                return self.fail("IPC server is already started");
+            };
             let app = Arc::clone(&self.app);
             let handler_app = Arc::clone(&self.app);
-            let handler_stop = self
-                .stop
-                .clone()
-                .ok_or_else(|| "IPC stop handle is missing".to_owned())?;
-            let thread = thread::spawn(move || {
-                let result = server.run(move |payload| {
-                    handler_app.note_ipc_request();
-                    let response = dispatch_payload(handler_app.as_ref(), payload);
-                    if handler_app.shutdown_requested() {
-                        handler_stop.request();
+            let handler_stop = match self.stop.clone() {
+                Some(stop) => stop,
+                None => return self.fail("IPC stop handle is missing"),
+            };
+            let spawned = thread::Builder::new()
+                .name("adpi-ipc-server".to_owned())
+                .spawn(move || {
+                    let result = server.run(move |payload, identity| {
+                        handler_app.note_ipc_request();
+                        let authority = if identity.may_mutate() {
+                            Authority::Administrator
+                        } else {
+                            Authority::ReadOnly
+                        };
+                        let response =
+                            dispatch_payload_for(handler_app.as_ref(), payload, authority);
+                        if handler_app.shutdown_requested() {
+                            handler_stop.request();
+                        }
+                        response
+                    });
+                    if let Err(error) = result {
+                        app.record(format!("IPC server stopped: {error}"));
+                        if let Ok(mut log) = WindowsEventLog::open_source(EVENT_SOURCE) {
+                            let _ =
+                                log_ipc_failure(&mut log, &format!("IPC server stopped: {error}"));
+                        }
                     }
-                    response
                 });
-                if let Err(error) = result {
-                    app.record(format!("IPC server stopped: {error}"));
+            match spawned {
+                Ok(thread) => self.thread = Some(thread),
+                Err(error) => {
+                    return self.fail(format!("IPC server thread failed: {error}"));
                 }
-            });
-            self.thread = Some(thread);
+            }
 
             self.event(
                 EventLevel::Information,

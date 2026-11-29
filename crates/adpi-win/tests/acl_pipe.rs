@@ -6,7 +6,7 @@
 
 #![cfg(windows)]
 
-use adpi_ipc::PipeAcl;
+use adpi_ipc::{LocalEndpoint, PipeAcl};
 use adpi_win::ipc_server::{
     current_user_sid, pipe_name, security_descriptor_sddl, PipeServer, DEFAULT_MAX_INSTANCES,
 };
@@ -80,4 +80,19 @@ fn ipc_source_contains_no_network_listener_or_driver_call() {
             "ipc_server.rs must stay local to named pipes: found {forbidden}"
         );
     }
+}
+
+#[test]
+fn service_bind_uses_the_shared_endpoint_name() {
+    let sid = current_user_sid().expect("current user SID");
+    let server = PipeServer::bind(
+        PipeAcl::new(sid.clone()).expect("valid ACL"),
+        DEFAULT_MAX_INSTANCES,
+    )
+    .expect("canonical pipe binds");
+
+    assert_eq!(
+        server.name(),
+        LocalEndpoint::new(sid).expect("valid SID").pipe_name()
+    );
 }

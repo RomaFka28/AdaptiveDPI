@@ -252,3 +252,200 @@ cargo test --workspace --all-targets --locked --offline
 cargo build --workspace --locked --target x86_64-pc-windows-gnu
 cargo metadata --offline --locked --format-version 1
 ```
+
+---
+
+# Fix round 1 — hardening после независимого review
+
+**Status:** READY_FOR_REVIEW (fix round 1), база — `bcdf250`, коммит
+`fix(service): harden ipc authorization and shutdown`.
+**Тема:** frame tail loss, overlapped I/O с таймаутами, авторизация IPC,
+явный owner SID, SCM-статус maintenance mode, Event Log отказов.
+
+## 1. FrameDecoder и склеенные кадры (Important 1)
+
+Найден и исправлен реальный дефект pure framing: `FrameDecoder::push` декодировал
+один кадр, но терял хвост входного среза, если в одном `ReadFile` пришли кадры
+A+B. Теперь декодер сначала добавляет весь вход в буфер, затем отдаёт не более
+одного полного кадра; остаток, включая частично пришедший следующий кадр,
+сохраняется.
+
+Регрессии:
+- `adpi-ipc/tests/framing.rs::decoder_preserves_trailing_bytes_after_a_frame` —
+  один `push` с A+B, затем `push(&[])` отдаёт B.
+- `decoder_keeps_a_frame_split_across_the_trailing_tail` — A + первые 5 байт B
+  в одном вызове, остаток B приходит позже.
+- `adpi-win/tests/ipc_pipe.rs::two_frames_in_one_write_are_both_answered` —
+  реальный pipe, один `write_raw` с двумя кадрами, два коррелированных ответа.
+- `serve_connection` прогоняет `push(&[])` в цикле, поэтому все
+  коалесцированные кадры из одного чтения обрабатываются.
+
+## 2. Overlapped I/O, таймауты, остановка (Important 2)
+
+- Серверные экземпляры pipe создаются с `PIPE_ACCESS_DUPLEX |
+  FILE_FLAG_OVERLAPPED`; клиент открывается с `FILE_FLAG_OVERLAPPED`.
+- `ConnectNamedPipe`, `ReadFile`, `WriteFile` идут через OVERLAPPED;
+  `wait_overlapped` опрашивает `GetOverlappedResult(..., bWait=0)`, проверяет
+  stop-флаг/deadline каждые `poll_interval` и при отмене вызывает `CancelIoEx` +
+  дожидается завершения операции.
+- `PipeLimits { client_idle_timeout, write_timeout, poll_interval }`,
+  defaults: 30 s idle, 5 s write, 10 ms poll. Тесты используют 150/500/5 ms.
+- Клиент: `set_timeouts(read, write)`, defaults 30 s/5 s; `recv_frame` и
+  `write_raw` возвращают `IpcServerError::Timeout { operation }`.
+- `run` больше не возвращается с живыми потоками: он собирает `JoinHandle`
+  всех соединений и выполняет `join` после остановки; connection-потоки
+  отменяют свои overlapped-операции по stop-флагу. `ActiveGuard` удалён —
+  двойного decrement при ошибке spawn больше нет.
+- EOF-коды `ERROR_BROKEN_PIPE`, `ERROR_NO_DATA`, `ERROR_PIPE_NOT_CONNECTED`
+  нормализуются и при немедленном завершении, и при завершении overlapped
+  операции.
+
+Детерминированные тесты без SCM:
+- `silent_client_is_disconnected_by_the_idle_timeout` — клиент подключается и
+  молчит; сервер закрывает соединение, следующий клиент обслуживается.
+- `stop_joins_every_connection_before_returning` — stop при открытом клиенте
+  завершается < 2 s и закрывает handle.
+- `client_read_timeout_is_bounded` — сервер задерживает ответ, клиент получает
+  `Timeout { operation: "ReadFile" }`.
+- `client_write_timeout_is_bounded` — сервер занят, клиент пишет больше буфера
+  и получает `Timeout { operation: "WriteFile" }`.
+
+## 3. Авторизация мутирующих команд (Important 3)
+
+- `verify_client` теперь возвращает `ClientIdentity { sid, is_owner, is_admin }`;
+  owner определяется точным SID, admin — `CheckTokenMembership` для
+  Administrators. Impersonation снимается `RevertToSelf` в любом исходе.
+- Handler pipe получает `&ClientIdentity`; сервисный бинарник строит
+  `Authority::from_admin(identity.may_mutate())`.
+- `adpi-service::app::dispatch_for` / `dispatch_payload_for`:
+  read-only клиент получает `access_denied` до вызова `App` для
+  `config apply`, `domains add/remove`, `pause`, `resume`, `shutdown`.
+  Read-only: `status`, `doctor`, `config validate`, `domains list`,
+  `probe`, `log-tail`.
+- `dispatch`/`dispatch_payload` сохраняют полные права для локального CLI и
+  тестов; pipe всегда использует `*_for`.
+- Политика покрыта `adpi-service/tests/authorization.rs` (5 тестов);
+  `ipc_pipe.rs::identity_is_propagated_to_the_handler` проверяет реальный SID и
+  owner-признак. Admin-флаг не фиксируется в тесте, потому что CI-runner может
+  быть администратором; политика проверяется детерминированно на уровне
+  `Authorization`.
+
+## 4. Явный owner SID и единый источник имени (Important 4)
+
+- `adpi-ipc::endpoint`: `PIPE_NAME_PREFIX`, `LocalEndpoint { owner_sid,
+  pipe_name }` и `pipe_name()`. Имя всегда `\\.\pipe\AdaptiveDPI.<SID>`.
+- Сервис: `adpi_service::owner::resolve_owner_sid(explicit, file, process_sid)`.
+  Приоритет: `ADPI_OWNER_SID` → `%ProgramData%\AdaptiveDPI\owner.sid` →
+  SID токена процесса. Если fallback — `S-1-5-18`/`-19`/`-20`, запуск
+  завершается ошибкой: установщик обязан записать SID пользователя.
+- `PipeServer::bind_endpoint` использует имя и ACL из одного `LocalEndpoint`;
+  `PipeServer::bind` тоже строит endpoint, а не отдельное имя.
+- CLI/installer contract: `ServiceInstallPlan::pipe_endpoint(owner_sid)`
+  возвращает тот же `LocalEndpoint`; установщик должен писать `owner.sid`.
+- Тесты: одинаковый SID → одинаковое имя (`adpi-ipc/tests/endpoint.rs`,
+  `adpi-cli/tests/endpoint.rs`, `acl_pipe.rs::service_bind_uses_the_shared_endpoint_name`),
+  разные SID → разные имена и недоступный чужой pipe
+  (`ipc_pipe.rs::different_owner_sid_is_isolated`, `owner_sid.rs`).
+
+## 5. SCM-статус maintenance mode (Important 5)
+
+- `adpi-win::service::ControlHandle` + `serve_with_control`: IPC pause/resume
+  ставится в очередь сервисного цикла, применяется тем же `LifecycleDriver`,
+  который вызывает `SetServiceStatus`, и только затем подтверждается вызывающему.
+- `ServiceApp::MaintenanceControl` — порт; в бинарнике реализован
+  `ControlMaintenance` поверх `ControlHandle`. Без подключённого контроля
+  (unit/локальный режим) pause/resume меняют только `ServiceHost`, и статус
+  честно это отражает.
+- SCM-события и IPC-запросы обрабатываются одним `handle_message`; nonterminal
+  события (Interrogate/Pause/Continue/Unsupported) не завершают цикл, ошибка
+  IPC pause/resume не роняет сервис (ответ ошибкой, цикл продолжает работу).
+- Тесты: `control_handle_pause_reaches_the_driver_and_reporter`,
+  `nonterminal_scm_events_do_not_terminate_the_service`,
+  `failed_ipc_control_does_not_terminate_the_service`,
+  `ipc_pause_and_resume_are_routed_through_the_attached_control`.
+
+## 6. Event Log отказов (Important 6)
+
+- `log_startup_failure` → `SERVICE_ERROR_EVENT_ID` (1004);
+  `log_ipc_failure` → `IPC_ERROR_EVENT_ID` (1005). Обе функции принимают
+  `&mut dyn EventLogSink`, поэтому тестируются на `MemoryEventLog`.
+- `service_body` пишет отказ startup (owner SID, bind, serve) в Event Log;
+  `WindowsLifecycle::start` пишет отказ старта/потока IPC;
+  поток IPC-сервера при ошибке открывает writer и пишет `log_ipc_failure`.
+- Тест `eventlog.rs::startup_and_ipc_failures_use_the_existing_event_ids`.
+
+## 7. Cheap minors
+
+- `LifecycleDriver::finish` пробрасывает ошибку `stop` и не публикует ложный
+  `Stopped`; тест `finish_propagates_a_stop_failure`.
+- Ответ IPC проверяется на `MAX_FRAME_SIZE`; слишком большой ответ заменяется
+  ошибкой `response_too_large` с сохранением `request_id`
+  (`dispatch.rs::oversized_response_is_replaced_by_a_structured_error`).
+- `StartPending` публикуется до `Running`, checkpoint ≥ 1
+  (`start_reports_start_pending_before_running`).
+- Nonterminal SCM events и ошибки IPC control не завершают цикл (см. п. 5).
+- `ActiveGuard`/двойной decrement удалены вместе с переходом на join.
+
+## 8. Новые/изменённые файлы fix round 1
+
+Новые:
+- `crates/adpi-ipc/src/endpoint.rs`, `crates/adpi-ipc/tests/endpoint.rs`
+- `crates/adpi-service/src/owner.rs`, `crates/adpi-service/tests/owner_sid.rs`
+- `crates/adpi-service/tests/authorization.rs`
+- `crates/adpi-cli/tests/endpoint.rs`
+
+Существенно изменённые:
+- `crates/adpi-ipc/src/framing.rs` (+ tests)
+- `crates/adpi-win/src/ipc_server.rs` (overlapped I/O, identity, limits, join)
+- `crates/adpi-win/src/service.rs` (ControlHandle, serve_with_control,
+  handle_message, finish, unit tests)
+- `crates/adpi-win/src/eventlog.rs` (failure helpers)
+- `crates/adpi-service/src/app.rs` (Authority, policy, maintenance port,
+  response limit), `src/main.rs` (owner SID, control, Event Log),
+  `src/lib.rs`
+- `crates/adpi-cli/src/commands.rs` (pipe_endpoint)
+- `crates/adpi-win/tests/{ipc_pipe,acl_pipe,eventlog}.rs`
+
+## 9. Полная проверка fix round 1
+
+| Команда | Результат |
+|---|---|
+| `cargo test -p adpi-ipc -p adpi-win -p adpi-service -p adpi-cli` (×5) | ok, 0 failures |
+| `cargo test --workspace --all-targets --locked` | exit 0, 52 binaries, 373 passed |
+| `cargo test --workspace --all-targets --locked --offline` | exit 0, 373 passed |
+| `cargo fmt --all -- --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo build --workspace --locked --target x86_64-pc-windows-gnu` | exit 0 |
+| `cargo metadata --offline --locked --format-version 1` | exit 0 |
+| `git diff --check` | exit 0 |
+| `adpi-service.exe` из консоли | exit 1, сообщение про SCM (ожидаемо) |
+
+Прирост: 34 новых теста к 339 (итого 373); focused-набор 4 crates — 35 binaries,
+167 tests.
+
+## 10. Остаточные runtime/wiring blockers после fix round 1
+
+1. **Реальный SCM lifecycle** (install → demand start → stop → uninstall)
+   по-прежнему не выполнялся: запрещён рамками задачи. Проверены state machine,
+   control loop, overlapped pipes и консольный путь 1063.
+2. **Установщик обязан записать SID владельца.** Под LocalSystem без
+   `ADPI_OWNER_SID` или `%ProgramData%\AdaptiveDPI\owner.sid` сервис
+   завершает startup с ошибкой (событие 1004). Это осознанный fail-closed,
+   а не fallback на SYSTEM.
+3. **Event Log source `AdaptiveDPI`** всё ещё регистрируется установщиком
+   (HKLM, admin); без регистрации writer работает через fallback/пишет stderr.
+4. **CLI, installer execution и pipeline wiring остаются заблокированы явно.**
+   `WindowsPipeClient` реализован и протестирован, но CLI всё ещё использует
+   `MemoryTransport`; `config apply` и `probe` возвращают
+   `unavailable`. Второй транспорт и fake runtime не добавлялись.
+5. **Cross-user ACL** (второй обычный пользователь и член Administrators) не
+   проверен на живой системе; тесты читают DACL bound pipe и проверяют
+   impersonation на текущем пользователе.
+6. **Idle timeout 30 s** ограничивает молчащего клиента, но per-operation
+   timeout сбрасывается на каждом чтении: клиент, присылающий байты реже
+   таймаута, может удерживать соединение. Нужен общий idle deadline в
+   hardening.
+7. **Write timeout 5 s** ограничивает клиента, который не читает ответ; при
+   SCM stop операция отменяется по stop-флагу, но реальный SCM stop не
+   прогонялся.
+8. MSVC target, soak/fuzz и живое окно WinDivert (Task 14) не затрагивались.

@@ -7,19 +7,21 @@
 #![cfg(windows)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use adpi_ipc::{
-    decode_frame, encode_frame, Command, PipeAcl, RecvFrame, Request, Response, PROTOCOL_VERSION,
+    decode_frame, encode_frame, Command, LocalEndpoint, PipeAcl, RecvFrame, Request, Response,
+    PROTOCOL_VERSION,
 };
 use adpi_win::ipc_server::{
-    current_user_sid, pipe_name, IpcServerError, PipeServer, PipeStopHandle, WindowsPipeClient,
-    DEFAULT_MAX_INSTANCES,
+    current_user_sid, pipe_name, ClientIdentity, IpcServerError, PipeLimits, PipeServer,
+    PipeStopHandle, WindowsPipeClient, DEFAULT_MAX_INSTANCES,
 };
 
-type Handler = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+type Handler = Arc<dyn Fn(&[u8], &ClientIdentity) -> Vec<u8> + Send + Sync>;
 
 fn unique_name() -> String {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -31,7 +33,15 @@ fn unique_name() -> String {
     )
 }
 
-fn echo(payload: &[u8]) -> Vec<u8> {
+fn fast_limits() -> PipeLimits {
+    PipeLimits {
+        client_idle_timeout: Duration::from_millis(150),
+        write_timeout: Duration::from_millis(500),
+        poll_interval: Duration::from_millis(5),
+    }
+}
+
+fn echo(payload: &[u8], _identity: &ClientIdentity) -> Vec<u8> {
     let text = std::str::from_utf8(payload).expect("request is UTF-8");
     let request = Request::from_json(text).expect("valid request");
     let command = match request.command {
@@ -63,13 +73,17 @@ impl TestServer {
     }
 
     fn start_with(handler: Handler) -> Self {
+        Self::start_with_limits(handler, PipeLimits::default())
+    }
+
+    fn start_with_limits(handler: Handler, limits: PipeLimits) -> Self {
         let name = unique_name();
         let acl = PipeAcl::new(current_user_sid().expect("current user SID")).expect("valid ACL");
-        let server = PipeServer::bind_with_name(&name, acl, DEFAULT_MAX_INSTANCES)
+        let server = PipeServer::bind_with_name_limits(&name, acl, DEFAULT_MAX_INSTANCES, limits)
             .expect("pipe instance is created");
         let stop = server.stop_handle();
         let thread = thread::spawn(move || {
-            let result = server.run(move |payload| handler(payload));
+            let result = server.run(move |payload, identity| handler(payload, identity));
             if let Err(error) = &result {
                 eprintln!("server error: {error:?}");
             }
@@ -116,6 +130,10 @@ fn request_bytes(id: u64, command: &str) -> Vec<u8> {
 fn round_trip(client: &mut WindowsPipeClient, id: u64, command: &str) -> Response {
     let frame = encode_frame(&request_bytes(id, command)).expect("frame fits");
     client.send_frame(&frame).expect("request is written");
+    recv_response(client)
+}
+
+fn recv_response(client: &mut WindowsPipeClient) -> Response {
     let response_frame = match client.recv_frame().expect("response frame") {
         RecvFrame::Frame(frame) => frame,
         other => panic!("expected a frame, got {other:?}"),
@@ -158,13 +176,7 @@ fn two_clients_are_isolated_and_correlated() {
     first
         .write_raw(&first_frame[5..])
         .expect("rest of the frame is written");
-    let first_response = match first.recv_frame().expect("response frame") {
-        RecvFrame::Frame(frame) => frame,
-        other => panic!("expected a frame, got {other:?}"),
-    };
-    let first_response =
-        Response::from_json(std::str::from_utf8(decode_frame(&first_response).unwrap()).unwrap())
-            .unwrap();
+    let first_response = recv_response(&mut first);
     assert_eq!(first_response.request_id, 11);
     assert_eq!(
         first_response.result.unwrap()["command"],
@@ -175,6 +187,67 @@ fn two_clients_are_isolated_and_correlated() {
         !server.is_finished(),
         "both connections leave the server alive"
     );
+}
+
+#[test]
+fn two_frames_in_one_write_are_both_answered() {
+    let server = TestServer::start();
+    let mut client = server.client();
+
+    // A single local write containing A+B; a correct streaming decoder must not
+    // lose the trailing frame.
+    let mut combined = encode_frame(&request_bytes(31, r#""status""#)).expect("frame A");
+    combined.extend_from_slice(&encode_frame(&request_bytes(32, r#""doctor""#)).expect("frame B"));
+    client
+        .write_raw(&combined)
+        .expect("both frames are written");
+
+    let first = recv_response(&mut client);
+    let second = recv_response(&mut client);
+    assert_eq!(first.request_id, 31);
+    assert_eq!(second.request_id, 32);
+    assert_eq!(
+        first.result.unwrap()["command"],
+        serde_json::json!("status")
+    );
+    assert_eq!(
+        second.result.unwrap()["command"],
+        serde_json::json!("doctor")
+    );
+}
+
+#[test]
+fn silent_client_is_disconnected_by_the_idle_timeout() {
+    let server = TestServer::start_with_limits(Arc::new(echo), fast_limits());
+    let mut silent = server.client();
+    silent.set_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+
+    // The client never writes a frame; the server must close the connection.
+    assert_eq!(silent.recv_frame().unwrap(), RecvFrame::Closed);
+
+    let mut next = server.client();
+    let response = round_trip(&mut next, 7, r#""status""#);
+    assert_eq!(response.request_id, 7);
+    assert!(!server.is_finished());
+}
+
+#[test]
+fn stop_joins_every_connection_before_returning() {
+    let mut server = TestServer::start();
+    let mut client = server.client();
+    assert_eq!(round_trip(&mut client, 1, r#""status""#).request_id, 1);
+
+    let started = Instant::now();
+    server.shutdown().expect("server stops cleanly");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stop must not wait for the client to disconnect"
+    );
+
+    client.set_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+    if matches!(client.recv_frame(), Ok(RecvFrame::Frame(_))) {
+        panic!("the pipe handle must be closed after stop");
+    }
 }
 
 #[test]
@@ -220,13 +293,55 @@ fn server_stops_on_request_and_releases_the_pipe() {
     server.shutdown().expect("server stops cleanly");
 
     assert!(
-        WindowsPipeClient::connect_name_timeout(
-            &server.name,
-            std::time::Duration::from_millis(100)
-        )
-        .is_err(),
+        WindowsPipeClient::connect_name_timeout(&server.name, Duration::from_millis(100)).is_err(),
         "the pipe is gone after shutdown"
     );
+}
+
+#[test]
+fn identity_is_propagated_to_the_handler() {
+    let seen: Arc<Mutex<Option<ClientIdentity>>> = Arc::new(Mutex::new(None));
+    let handler_seen = Arc::clone(&seen);
+    let server = TestServer::start_with(Arc::new(
+        move |payload: &[u8], identity: &ClientIdentity| {
+            *handler_seen.lock().expect("identity lock") = Some(identity.clone());
+            echo(payload, identity)
+        },
+    ));
+
+    let mut client = server.client();
+    assert_eq!(round_trip(&mut client, 5, r#""status""#).request_id, 5);
+
+    let identity = seen
+        .lock()
+        .expect("identity lock")
+        .clone()
+        .expect("identity seen");
+    assert_eq!(identity.sid, current_user_sid().expect("current user SID"));
+    assert!(identity.is_owner, "the test client owns the pipe");
+}
+
+#[test]
+fn different_owner_sid_is_isolated() {
+    let first = LocalEndpoint::new("S-1-5-21-1111-2222-3333-1001").expect("valid SID");
+    let second = LocalEndpoint::new("S-1-5-21-4444-5555-6666-1002").expect("valid SID");
+    assert_ne!(first.pipe_name(), second.pipe_name());
+
+    let acl = PipeAcl::new(current_user_sid().expect("current user SID")).expect("valid ACL");
+    let name = unique_name();
+    let server =
+        PipeServer::bind_with_name_limits(&name, acl, 2, fast_limits()).expect("pipe is bound");
+    let stop = server.stop_handle();
+    let thread = thread::spawn(move || server.run(echo));
+
+    assert!(
+        WindowsPipeClient::connect_name_timeout(second.pipe_name(), Duration::from_millis(100))
+            .is_err(),
+        "a different SID must not reach the first pipe"
+    );
+
+    stop.request();
+    let _ = thread.join();
 }
 
 #[test]
@@ -236,4 +351,50 @@ fn pipe_names_must_be_local_named_pipes() {
         PipeServer::bind_with_name(r"\\.\pipe\AdaptiveDPI.test.invalid", acl.clone(), 2).is_ok()
     );
     assert!(PipeServer::bind_with_name(r"\\.\tcp\AdaptiveDPI", acl, 2).is_err());
+}
+
+#[test]
+fn client_read_timeout_is_bounded() {
+    let server = TestServer::start_with(Arc::new(|payload: &[u8], identity: &ClientIdentity| {
+        thread::sleep(Duration::from_millis(300));
+        echo(payload, identity)
+    }));
+    let mut client = server.client();
+    client.set_timeouts(Duration::from_millis(50), Duration::from_secs(1));
+
+    let frame = encode_frame(&request_bytes(41, r#""status""#)).expect("frame fits");
+    client.send_frame(&frame).expect("request is written");
+    let error = client.recv_frame().expect_err("client read times out");
+
+    assert!(matches!(
+        error,
+        IpcServerError::Timeout {
+            operation: "ReadFile"
+        }
+    ));
+}
+
+#[test]
+fn client_write_timeout_is_bounded() {
+    let server = TestServer::start_with(Arc::new(|payload: &[u8], identity: &ClientIdentity| {
+        thread::sleep(Duration::from_millis(800));
+        echo(payload, identity)
+    }));
+    let mut client = server.client();
+    client.set_timeouts(Duration::from_secs(1), Duration::from_millis(50));
+
+    // The server is busy in the handler and does not read; a payload larger
+    // than the pipe buffer must hit the client write timeout.
+    let frame = encode_frame(&request_bytes(42, r#""status""#)).expect("frame fits");
+    client.send_frame(&frame).expect("request is written");
+    let error = client
+        .write_raw(&vec![0u8; 256 * 1024])
+        .expect_err("client write times out");
+
+    assert!(matches!(
+        error,
+        IpcServerError::Timeout {
+            operation: "WriteFile"
+        }
+    ));
 }

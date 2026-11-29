@@ -10,7 +10,7 @@ use std::thread;
 use std::thread::JoinHandle;
 
 use adpi_ipc::{decode_frame, encode_frame, PipeAcl, RecvFrame, Response, PROTOCOL_VERSION};
-use adpi_service::app::dispatch_payload;
+use adpi_service::app::{dispatch_payload_for, Authority};
 use adpi_service::FakeApp;
 use adpi_win::ipc_server::{
     current_user_sid, IpcServerError, PipeServer, PipeStopHandle, WindowsPipeClient,
@@ -41,7 +41,10 @@ impl TestServer {
             PipeServer::bind_with_name(&name, acl, DEFAULT_MAX_INSTANCES).expect("pipe is bound");
         let stop = server.stop_handle();
         let thread = thread::spawn(move || {
-            server.run(move |payload| dispatch_payload(app.as_ref(), payload))
+            server.run(move |payload, identity| {
+                let authority = Authority::from_admin(identity.may_mutate());
+                dispatch_payload_for(app.as_ref(), payload, authority)
+            })
         });
         Self {
             name,

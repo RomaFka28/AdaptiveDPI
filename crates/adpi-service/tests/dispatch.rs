@@ -226,3 +226,17 @@ fn concurrent_requests_keep_distinct_ids() {
     first.expect_for(11).unwrap();
     second.expect_for(22).unwrap();
 }
+
+#[test]
+fn oversized_response_is_replaced_by_a_structured_error() {
+    let app = FakeApp::with_oversized_status();
+    let payload = envelope(88, r#""status""#);
+
+    let response = decode(&dispatch_payload(&app, &payload));
+
+    assert_eq!(response.request_id, 88);
+    assert_eq!(
+        response.result.expect_err("response is too large").code,
+        "response_too_large"
+    );
+}

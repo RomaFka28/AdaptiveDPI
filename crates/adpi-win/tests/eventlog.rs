@@ -6,7 +6,8 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use adpi_win::eventlog::{
-    format_utc, EventLevel, EventLogSink, MemoryEventLog, EVENT_SOURCE, SERVICE_STARTED_EVENT_ID,
+    format_utc, log_ipc_failure, log_startup_failure, EventLevel, EventLogSink, MemoryEventLog,
+    EVENT_SOURCE, IPC_ERROR_EVENT_ID, SERVICE_ERROR_EVENT_ID, SERVICE_STARTED_EVENT_ID,
 };
 
 #[test]
@@ -57,4 +58,20 @@ fn memory_sink_keeps_records_in_order() {
     let ids: Vec<u32> = log.records().iter().map(|record| record.event_id).collect();
     assert_eq!(ids, vec![1000, 1002, 1003]);
     assert_eq!(log.records()[2].level, EventLevel::Error);
+}
+
+#[test]
+fn startup_and_ipc_failures_use_the_existing_event_ids() {
+    let mut log = MemoryEventLog::default();
+
+    log_startup_failure(&mut log, "startup failed: owner SID is missing").unwrap();
+    log_ipc_failure(&mut log, "IPC server stopped: read timed out").unwrap();
+
+    let records = log.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].event_id, SERVICE_ERROR_EVENT_ID);
+    assert_eq!(records[0].level, EventLevel::Error);
+    assert!(records[0].message.contains("owner SID"));
+    assert_eq!(records[1].event_id, IPC_ERROR_EVENT_ID);
+    assert!(records[1].message.contains("read timed out"));
 }

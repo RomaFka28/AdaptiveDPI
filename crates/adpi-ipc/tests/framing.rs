@@ -40,3 +40,28 @@ fn incremental_decoder_handles_fragmented_reads() {
         b"{\"ok\":true}"
     );
 }
+
+#[test]
+fn decoder_preserves_trailing_bytes_after_a_frame() {
+    let first = encode_frame(b"A").unwrap();
+    let second = encode_frame(b"B").unwrap();
+    let mut input = first.clone();
+    input.extend_from_slice(&second);
+
+    let mut decoder = FrameDecoder::new();
+    assert_eq!(decoder.push(&input).unwrap().unwrap(), b"A");
+    assert_eq!(decoder.push(&[]).unwrap().unwrap(), b"B");
+    assert_eq!(decoder.push(&[]).unwrap(), None);
+}
+
+#[test]
+fn decoder_keeps_a_frame_split_across_the_trailing_tail() {
+    let first = encode_frame(b"first").unwrap();
+    let second = encode_frame(b"second").unwrap();
+
+    let mut decoder = FrameDecoder::new();
+    let combined = [first.as_slice(), &second[..5]].concat();
+    assert_eq!(decoder.push(&combined).unwrap().unwrap(), b"first");
+    assert_eq!(decoder.push(&second[5..9]).unwrap(), None);
+    assert_eq!(decoder.push(&second[9..]).unwrap().unwrap(), b"second");
+}

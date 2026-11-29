@@ -389,6 +389,17 @@ impl ServiceInstallPlan {
     pub const fn installs_windivert(&self) -> bool {
         false
     }
+
+    /// Возвращает канонический локальный endpoint для SID владельца.
+    ///
+    /// Сервис, установщик и CLI используют один источник имени канала;
+    /// вычисление имени из токена процесса запрещено.
+    pub fn pipe_endpoint(
+        &self,
+        owner_sid: &str,
+    ) -> Result<adpi_ipc::LocalEndpoint, adpi_ipc::AclError> {
+        adpi_ipc::LocalEndpoint::new(owner_sid)
+    }
 }
 
 /// Неизменяемый безопасный план удаления только AdaptiveDPI.
