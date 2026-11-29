@@ -20,7 +20,14 @@ fn service_sources_never_load_the_driver_or_install_services() {
         for forbidden in [
             "WinDivertBinding",
             "WinDivertOpen",
+            "WinDivertRecv",
+            "WinDivertSend",
+            "WinDivertClose",
+            "WinDivertShutdown",
+            "WinDivertHelper",
             "adpi_win::divert",
+            "adpi_win::windivert_loader",
+            "load_from_install_root",
             "CreateServiceW",
             "DeleteService",
             "StartServiceW",
@@ -36,6 +43,30 @@ fn service_sources_never_load_the_driver_or_install_services() {
                 "{name} must not contain {forbidden}"
             );
         }
+    }
+}
+
+#[test]
+fn service_sources_reach_the_data_path_only_through_production() {
+    let windows = include_str!("../src/windows.rs");
+    assert!(
+        windows.contains("adpi_win::production::start") || windows.contains("production::start"),
+        "windows.rs must start the data path through adpi_win::production"
+    );
+    for forbidden in [
+        "adpi_win::divert",
+        "adpi_win::windivert_loader",
+        "WinDivertOpen",
+        "WinDivertRecv",
+        "WinDivertSend",
+        "WinDivertClose",
+        "WinDivertShutdown",
+        "WinDivertBinding",
+    ] {
+        assert!(
+            !windows.contains(forbidden),
+            "windows.rs must not call the raw WinDivert surface: found {forbidden}"
+        );
     }
 }
 

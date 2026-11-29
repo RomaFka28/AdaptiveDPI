@@ -15,11 +15,11 @@
 //! pause/resume падают. Поэтому старт хоста и старт транспорта — один
 //! проверяемый шаг (`WindowsLifecycle::start_bound`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use adpi_config::{FileConfigStore, SystemClock};
+use adpi_config::{ConfigStore, FileConfigStore, SystemClock};
 use adpi_ipc::LocalEndpoint;
 use adpi_win::eventlog::{
     log_ipc_failure, log_startup_failure, EventLevel, EventLogSink, WindowsEventLog, EVENT_SOURCE,
@@ -29,9 +29,10 @@ use adpi_win::eventlog::{
 use adpi_win::ipc_server::{
     current_user_sid, ClientIdentity, PipeServer, PipeStopHandle, DEFAULT_MAX_INSTANCES,
 };
+use adpi_win::production::{self, DataPathConfig};
 use adpi_win::service::{self, ControlHandle, Lifecycle, SERVICE_NAME};
 
-use crate::app::{dispatch_payload_for, Authority, MaintenanceControl, ServiceApp};
+use crate::app::{dispatch_payload_for, Authority, DataPathOwner, MaintenanceControl, ServiceApp};
 use crate::owner::{resolve_validated_owner_sid, OWNER_SID_ENV};
 
 /// Тело сервиса, которое передаётся в `StartServiceCtrlDispatcherW`.
@@ -165,6 +166,10 @@ impl WindowsLifecycle {
             FileConfigStore::open(data_dir, Arc::new(SystemClock::new()))
                 .map_err(|error| format!("configuration store: {error}"))?,
         );
+        // The data path starts from exactly the bundle the store opened with.
+        // A later config apply is a separate control-plane step.
+        let bundle = (*config_store.current()).clone();
+        let install_root = Self::data_path_install_root()?;
 
         let endpoint =
             LocalEndpoint::new(owner_sid).map_err(|error| format!("owner SID: {error}"))?;
@@ -184,12 +189,36 @@ impl WindowsLifecycle {
                 .with_config_store(config_store)
                 .with_log_dir(adpi_win::audit::default_log_directory()),
         );
-        self.start_bound(
+        let metrics = app.metrics();
+        self.start_bound_with_data_path(
             app,
             server,
             Some(Arc::new(ControlMaintenance { handle: control })),
+            move || {
+                let config = DataPathConfig {
+                    config: bundle,
+                    install_root,
+                };
+                let path = production::start(config, metrics)
+                    .map_err(|error| format!("data path: {error}"))?;
+                Ok(Some(Box::new(path) as Box<dyn DataPathOwner>))
+            },
             serve_request,
         )
+    }
+
+    /// Возвращает install root сервиса: каталог, из которого запущен бинарь.
+    ///
+    /// Именно туда installer кладёт WinDivert.dll и WinDivert64.sys; путь не
+    /// берётся из конфигурации, чтобы конфиг не мог подменить доверенный
+    /// каталог драйвера.
+    fn data_path_install_root() -> Result<PathBuf, String> {
+        let executable =
+            std::env::current_exe().map_err(|error| format!("service executable path: {error}"))?;
+        executable
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "service executable has no parent directory".to_owned())
     }
 
     /// Привязывает запущенный хост к уже созданному каналу и стартует IPC.
@@ -199,6 +228,7 @@ impl WindowsLifecycle {
     /// проверяются на production-коде, а не на копии. `handler` — та же
     /// `serve_request`, которой пользуется бинарник; тест оборачивает её,
     /// чтобы наблюдать состояние хоста изнутри обработки первого запроса.
+    #[cfg(test)]
     fn start_bound<H>(
         &mut self,
         app: Arc<ServiceApp>,
@@ -209,15 +239,48 @@ impl WindowsLifecycle {
     where
         H: Fn(&Arc<ServiceApp>, &[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
     {
+        self.start_bound_with_data_path(app, server, maintenance, || Ok(None), handler)
+    }
+
+    /// Как [`WindowsLifecycle::start_bound`], но сначала запускает data path.
+    ///
+    /// Data path стартует после открытия config store и привязки pipe, но до
+    /// `ServiceHost::start`: пока SCM не получил Running, IPC-поток не создан.
+    /// Если data path не стартовал, возвращается ошибка, pipe закрывается
+    /// вместе с локальным `server`, а хост остаётся Stopped. Наоборот, после
+    /// успешного старта stop закрывает handle и joins packet thread до Stopped.
+    fn start_bound_with_data_path<H, D>(
+        &mut self,
+        app: Arc<ServiceApp>,
+        server: PipeServer,
+        maintenance: Option<Arc<dyn MaintenanceControl>>,
+        start_data_path: D,
+        handler: H,
+    ) -> Result<(), String>
+    where
+        H: Fn(&Arc<ServiceApp>, &[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
+        D: FnOnce() -> Result<Option<Box<dyn DataPathOwner>>, String>,
+    {
         if let Some(control) = maintenance {
             app.attach_maintenance(control);
+        }
+        // A failure here drops `server` without an IPC thread, so the pipe is
+        // closed and the host never leaves Stopped. The caller reports the
+        // error and the SCM sees a failed start, not a Running service.
+        if let Some(data_path) = start_data_path()? {
+            app.attach_owned_data_path(data_path);
         }
         // C-1: SCM reports Running as soon as `Lifecycle::start` returns, so the
         // host must be Running before the transport can accept a client.
         // Starting IPC first leaves ServiceHost in Stopped while SCM allows
         // pause/resume, and both transitions fail.
-        app.service_start()
-            .map_err(|error| format!("service state: {error}"))?;
+        if let Err(error) = app.service_start() {
+            let cleanup = app.service_stop();
+            return Err(match cleanup {
+                Ok(()) => format!("service state: {error}"),
+                Err(cleanup) => format!("service state: {error}; {cleanup}"),
+            });
+        }
 
         let stop = server.stop_handle();
         let handler_app = Arc::clone(&app);
@@ -256,8 +319,15 @@ impl WindowsLifecycle {
                 Ok(())
             }
             Err(error) => {
-                let _ = app.service_stop();
-                Err(format!("IPC server thread failed: {error}"))
+                // Close the handle and join the packet thread before the start
+                // error is reported: a failed transport must not leave capture
+                // running behind a Stopped service.
+                let cleanup = app.service_stop();
+                let mut message = format!("IPC server thread failed: {error}");
+                if let Err(cleanup) = cleanup {
+                    message.push_str(&format!("; {cleanup}"));
+                }
+                Err(message)
             }
         }
     }
@@ -324,7 +394,7 @@ impl Lifecycle for WindowsLifecycle {
     fn shutdown_requested(&self) -> bool {
         self.app
             .as_ref()
-            .is_some_and(|app| app.shutdown_requested())
+            .is_some_and(|app| app.shutdown_requested() || app.data_path_failed())
     }
 }
 
@@ -339,7 +409,7 @@ mod tests {
     use adpi_win::eventlog::EventRecord;
     use adpi_win::ipc_server::WindowsPipeClient;
 
-    use crate::app::App;
+    use crate::app::{App, DataPathOwner};
 
     #[derive(Clone, Default)]
     struct SharedEventLog(Arc<Mutex<Vec<EventRecord>>>);
@@ -555,5 +625,82 @@ mod tests {
                 .is_some_and(std::thread::JoinHandle::is_finished),
             "the server must stop only after the acknowledgement is written"
         );
+    }
+
+    #[test]
+    fn the_data_path_starts_before_the_host_is_running() {
+        let sid = current_user_sid().expect("current user SID");
+        let endpoint = LocalEndpoint::new(sid.clone()).expect("valid endpoint");
+        let name = unique_name(&sid);
+        let server = PipeServer::bind_with_name(&name, endpoint.acl(), DEFAULT_MAX_INSTANCES)
+            .expect("pipe instance is created");
+        let app = Arc::new(ServiceApp::new(Some(name.clone())));
+        let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+
+        let observed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let start_app = Arc::clone(&app);
+        let start_observed = Arc::clone(&observed);
+        let start = move || -> Result<Option<Box<dyn DataPathOwner>>, String> {
+            let state = App::status(start_app.as_ref()).expect("status succeeds")["state"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned();
+            *start_observed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(state);
+            Ok(None)
+        };
+        lifecycle
+            .start_bound_with_data_path(app.clone(), server, None, start, serve_request)
+            .expect("startup succeeds");
+
+        assert_eq!(
+            observed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_deref(),
+            Some("stopped"),
+            "the data path must start before the host reports Running"
+        );
+        assert_eq!(
+            App::status(app.as_ref()).expect("status succeeds")["state"],
+            serde_json::json!("running")
+        );
+
+        lifecycle.stop().expect("service stops");
+    }
+
+    #[test]
+    fn a_data_path_start_failure_never_publishes_running_or_keeps_the_pipe() {
+        let sid = current_user_sid().expect("current user SID");
+        let endpoint = LocalEndpoint::new(sid.clone()).expect("valid endpoint");
+        let name = unique_name(&sid);
+        let server = PipeServer::bind_with_name(&name, endpoint.acl(), DEFAULT_MAX_INSTANCES)
+            .expect("pipe instance is created");
+        let app = Arc::new(ServiceApp::new(Some(name.clone())));
+        let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+
+        let start = || -> Result<Option<Box<dyn DataPathOwner>>, String> {
+            Err("fake data path start failure".to_owned())
+        };
+        let error = lifecycle
+            .start_bound_with_data_path(app.clone(), server, None, start, serve_request)
+            .expect_err("a data path start failure must fail the service start");
+        assert!(
+            error.contains("fake data path start failure"),
+            "the data path error must be surfaced: {error}"
+        );
+
+        let status = App::status(app.as_ref()).expect("status succeeds");
+        assert_eq!(status["state"], serde_json::json!("stopped"));
+        assert_eq!(status["pipeline"], serde_json::json!("not_attached"));
+        assert_eq!(status["windivert"], serde_json::json!("not_loaded"));
+        assert_eq!(status["applied"], serde_json::json!(false));
+        assert!(lifecycle.thread.is_none(), "no IPC thread is started");
+        assert!(lifecycle.app.is_none(), "the host is not published");
+
+        // The failed start dropped its server and left the pipe name free.
+        let rebound = PipeServer::bind_with_name(&name, endpoint.acl(), DEFAULT_MAX_INSTANCES);
+        assert!(rebound.is_ok(), "the failed start must release the pipe");
     }
 }
