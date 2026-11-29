@@ -33,15 +33,29 @@ pub use windows_service::service::{
 };
 pub use windows_service::service_manager::ServiceManagerAccess;
 
-/// Права менеджера SCM для чтения состояния и управления службой.
-pub const MANAGER_ACCESS: ServiceManagerAccess = ServiceManagerAccess::CONNECT;
+/// Назначение менеджера SCM, от которого зависят запрашиваемые права.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagerScope {
+    /// Чтение состояния и управление уже установленной службой.
+    Existing,
+    /// Регистрация новой службы.
+    Create,
+}
 
-/// Права менеджера SCM для регистрации службы.
+/// Возвращает права менеджера SCM для указанного назначения.
 ///
-/// `SC_MANAGER_CREATE_SERVICE` запрашивается только здесь, чтобы остальные
-/// операции оставались доступны без прав администратора.
-pub const CREATE_MANAGER_ACCESS: ServiceManagerAccess =
-    ServiceManagerAccess::CONNECT.union(ServiceManagerAccess::CREATE_SERVICE);
+/// `SC_MANAGER_CREATE_SERVICE` запрашивается только для
+/// [`ManagerScope::Create`], поэтому query/start/stop/delete и проверка
+/// доступности SCM остаются доступны без прав администратора.
+#[must_use]
+pub const fn manager_access(scope: ManagerScope) -> ServiceManagerAccess {
+    match scope {
+        ManagerScope::Existing => ServiceManagerAccess::CONNECT,
+        ManagerScope::Create => {
+            ServiceManagerAccess::CONNECT.union(ServiceManagerAccess::CREATE_SERVICE)
+        }
+    }
+}
 
 /// Права handle-а службы, который возвращает [`Scm::create`].
 const SERVICE_ACCESS: ServiceAccess = ServiceAccess::QUERY_STATUS
@@ -104,7 +118,7 @@ impl WindowsScm {
     /// Возвращает [`ServiceControlError::Scm`], если `OpenSCManagerW` завершился
     /// ошибкой. Права `SC_MANAGER_CREATE_SERVICE` здесь не запрашиваются.
     pub fn new() -> Result<Self, ServiceControlError> {
-        let _manager = manager(MANAGER_ACCESS)?;
+        let _manager = manager(manager_access(ManagerScope::Existing))?;
         Ok(Self)
     }
 }
@@ -122,7 +136,7 @@ impl Scm for WindowsScm {
     }
 
     fn create(&self, executable_path: &Path) -> Result<(), ServiceControlError> {
-        let manager = manager(CREATE_MANAGER_ACCESS)?;
+        let manager = manager(manager_access(ManagerScope::Create))?;
         manager
             .create_service(&service_info(executable_path), SERVICE_ACCESS)
             .map_err(map_scm_error)?;
@@ -158,20 +172,24 @@ fn manager(access: ServiceManagerAccess) -> Result<ServiceManager, ServiceContro
 ///
 /// Менеджер закрывается сразу: handle службы живёт независимо от него.
 fn open_service(access: ServiceAccess) -> Result<Service, ServiceControlError> {
-    manager(MANAGER_ACCESS)?
+    manager(manager_access(ManagerScope::Existing))?
         .open_service(SERVICE_NAME, access)
         .map_err(map_scm_error)
 }
 
 /// Отсутствие службы — наблюдаемое `NotFound`; прочие ошибки WinAPI остаются
-/// `Scm`, чтобы вызывающий видел исходный код.
+/// `Scm`, причём числовой код и текст источника сохраняются в сообщении:
+/// `windows-service` печатает для `Winapi` только общее «IO error in winapi
+/// call».
 fn map_scm_error(error: ScmError) -> ServiceControlError {
     match error {
-        ScmError::Winapi(source)
-            if source.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
-        {
-            ServiceControlError::NotFound
-        }
+        ScmError::Winapi(source) => match source.raw_os_error() {
+            Some(code) if code == ERROR_SERVICE_DOES_NOT_EXIST as i32 => {
+                ServiceControlError::NotFound
+            }
+            Some(code) => ServiceControlError::Scm(format!("win32 error {code}: {source}")),
+            None => ServiceControlError::Scm(format!("winapi error: {source}")),
+        },
         other => ServiceControlError::Scm(other.to_string()),
     }
 }
@@ -216,4 +234,72 @@ fn win32_error(operation: &str) -> ServiceControlError {
         "{operation} failed: {}",
         io::Error::last_os_error()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use windows_service::Error as ScmError;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+    };
+
+    use super::map_scm_error;
+    use crate::service_manager::ServiceControlError;
+
+    fn winapi_error(code: u32) -> ScmError {
+        ScmError::Winapi(io::Error::from_raw_os_error(code as i32))
+    }
+
+    #[test]
+    fn missing_service_error_becomes_not_found() {
+        assert_eq!(
+            map_scm_error(winapi_error(ERROR_SERVICE_DOES_NOT_EXIST)),
+            ServiceControlError::NotFound
+        );
+    }
+
+    #[test]
+    fn other_winapi_errors_stay_scm_and_keep_the_numeric_code() {
+        for code in [ERROR_ACCESS_DENIED, ERROR_SERVICE_EXISTS] {
+            let source = io::Error::from_raw_os_error(code as i32).to_string();
+            match map_scm_error(winapi_error(code)) {
+                ServiceControlError::Scm(message) => {
+                    assert!(
+                        message.starts_with(&format!("win32 error {code}")),
+                        "code {code} is missing from {message}"
+                    );
+                    assert!(
+                        message.contains(&source),
+                        "source text is missing from {message}"
+                    );
+                }
+                other => panic!("win32 error {code} must stay Scm, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn winapi_errors_without_a_numeric_code_keep_the_source_text() {
+        let error = ScmError::Winapi(io::Error::other("descriptor unavailable"));
+        match map_scm_error(error) {
+            ServiceControlError::Scm(message) => assert!(
+                message.contains("descriptor unavailable"),
+                "source text is missing from {message}"
+            ),
+            other => panic!("expected Scm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_winapi_errors_stay_scm() {
+        match map_scm_error(ScmError::LaunchArgumentsNotSupported) {
+            ServiceControlError::Scm(message) => assert!(
+                message.contains("kernel drivers do not support launch arguments"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("expected Scm, got {other:?}"),
+        }
+    }
 }
