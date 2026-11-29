@@ -2,7 +2,8 @@
 
 use adpi_ipc::LocalEndpoint;
 use adpi_service::{
-    resolve_owner_sid, OwnerSidError, LOCAL_SERVICE_SID, OWNER_SID_FILE, SYSTEM_SID,
+    is_service_account, resolve_owner_sid, OwnerSidError, LOCAL_SERVICE_SID, NETWORK_SERVICE_SID,
+    OWNER_SID_FILE, SYSTEM_SID,
 };
 
 const OWNER: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -32,18 +33,127 @@ fn interactive_process_token_is_a_fallback() {
 }
 
 #[test]
-fn service_account_requires_an_explicit_owner() {
-    for sid in [SYSTEM_SID, LOCAL_SERVICE_SID] {
+fn service_account_is_rejected_as_the_process_fallback() {
+    for sid in [SYSTEM_SID, LOCAL_SERVICE_SID, NETWORK_SERVICE_SID] {
         let error = resolve_owner_sid(None, None, sid).expect_err("service account is rejected");
         assert!(matches!(
             error,
-            OwnerSidError::ServiceAccountRequiresExplicit(ref found) if found == sid
+            OwnerSidError::ServiceAccountNotAllowed(ref found) if found == sid
         ));
         assert_eq!(
             resolve_owner_sid(Some(OWNER), None, sid).unwrap(),
             OWNER,
-            "explicit SID overrides {sid}"
+            "an explicit user SID overrides the {sid} process token"
         );
+    }
+}
+
+#[test]
+fn service_accounts_are_rejected_even_when_the_owner_is_explicit() {
+    for sid in [SYSTEM_SID, LOCAL_SERVICE_SID, NETWORK_SERVICE_SID] {
+        for (explicit, file) in [
+            (Some(sid), None),
+            (None, Some(sid)),
+            (Some(sid), Some(OWNER)),
+        ] {
+            let error = resolve_owner_sid(explicit, file, OWNER)
+                .expect_err("a service account cannot be the configured pipe owner");
+            assert!(
+                matches!(
+                    error,
+                    OwnerSidError::ServiceAccountNotAllowed(ref found) if found == sid
+                ),
+                "expected ServiceAccountNotAllowed for {sid}, got {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn virtual_service_accounts_are_rejected_as_the_configured_owner() {
+    let virtual_accounts = [
+        "S-1-5-80-0-0-0-0-0-5",
+        "S-1-5-80-3880718306-3832830129-1677859214-2598158968-1052248003",
+        "S-1-5-80-0000-0000-0000-0000-1",
+    ];
+    for sid in virtual_accounts {
+        assert!(
+            is_service_account(sid),
+            "{sid} is a virtual service account"
+        );
+        let canonical = adpi_ipc::canonicalize_sid(sid).expect("valid SID");
+        for (explicit, file) in [(Some(sid), None), (None, Some(sid))] {
+            let error = resolve_owner_sid(explicit, file, OWNER)
+                .expect_err("a virtual service account cannot own the user pipe");
+            assert!(
+                matches!(
+                    error,
+                    OwnerSidError::ServiceAccountNotAllowed(ref found) if *found == canonical
+                ),
+                "expected ServiceAccountNotAllowed for {sid}, got {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_bare_nt_service_authority_is_a_service_account() {
+    // Structural rule: S-1-5-80 is the NT SERVICE authority itself and is not
+    // a user account even without subauthorities. Every textual form of that
+    // SID must be rejected as a configured owner, not just "S-1-5-80-...".
+    for sid in ["S-1-5-80", "S-1-5-080", "s-1-5-80"] {
+        assert!(is_service_account(sid), "{sid} must be a service account");
+        let canonical = adpi_ipc::canonicalize_sid(sid).expect("valid SID");
+        assert_eq!(canonical, "S-1-5-80");
+
+        for (explicit, file) in [(Some(sid), None), (None, Some(sid))] {
+            let error = resolve_owner_sid(explicit, file, OWNER)
+                .expect_err("the NT SERVICE authority cannot own the user pipe");
+            assert!(
+                matches!(
+                    error,
+                    OwnerSidError::ServiceAccountNotAllowed(ref found) if *found == canonical
+                ),
+                "expected ServiceAccountNotAllowed for {sid}, got {error:?}"
+            );
+        }
+        assert!(matches!(
+            resolve_owner_sid(None, None, sid),
+            Err(OwnerSidError::ServiceAccountNotAllowed(found)) if found == canonical
+        ));
+    }
+}
+
+#[test]
+fn neighbouring_authorities_are_not_matched_by_prefix() {
+    for sid in ["S-1-5-81", "S-1-5-800", "S-1-5-801", "S-1-5-8"] {
+        assert!(
+            !is_service_account(sid),
+            "{sid} is not an NT SERVICE account and must not be classified by prefix"
+        );
+    }
+    assert!(is_service_account("S-1-5-80-1"));
+    assert!(is_service_account("S-1-5-80-0000-0000-0000-0000-5"));
+}
+
+#[test]
+fn group_sids_are_rejected_even_when_the_owner_is_explicit() {
+    for sid in [
+        "S-1-5-32-544",
+        "S-1-5-32-545",
+        "S-1-5-32-546",
+        "S-1-5-11",
+        "S-1-1-0",
+    ] {
+        assert!(!is_service_account(sid), "{sid} is not a service account");
+        for (explicit, file) in [(Some(sid), None), (None, Some(sid))] {
+            let error = resolve_owner_sid(explicit, file, OWNER)
+                .expect_err("a group SID cannot own the user pipe");
+            assert!(
+                matches!(error, OwnerSidError::Invalid(_)),
+                "expected Invalid for {sid}, got {error:?}"
+            );
+        }
     }
 }
 

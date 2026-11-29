@@ -36,3 +36,33 @@ fn endpoint_rejects_malformed_and_broad_sids() {
     assert!(LocalEndpoint::new("S-1-1-0").is_err());
     assert!(LocalEndpoint::new("S-1-5-11").is_err());
 }
+
+#[test]
+fn endpoint_rejects_builtin_group_owners() {
+    for sid in [
+        "S-1-5-32-544",
+        "S-1-5-32-545",
+        "S-1-5-32-546",
+        "S-1-5-32-547",
+    ] {
+        assert!(
+            LocalEndpoint::new(sid).is_err(),
+            "{sid} must not become a pipe owner"
+        );
+    }
+}
+
+#[test]
+fn endpoint_canonicalizes_the_owner_sid() {
+    let endpoint = LocalEndpoint::new("S-1-5-21-0001-0002-0003-1001").expect("valid SID");
+
+    assert_eq!(endpoint.owner_sid(), "S-1-5-21-1-2-3-1001");
+    assert_eq!(
+        endpoint.pipe_name(),
+        format!("{PIPE_NAME_PREFIX}S-1-5-21-1-2-3-1001")
+    );
+    assert_eq!(
+        endpoint.pipe_name(),
+        pipe_name("S-1-5-21-1-2-3-1001").expect("canonical SID")
+    );
+}

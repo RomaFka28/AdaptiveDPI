@@ -28,9 +28,12 @@ Scope: pure core, mock adapter, IPC, CLI и release scaffolding.
 
 ## ACL / named pipe
 
-- Pure PipeAcl фиксирует Administrators SID и отклоняет широкие owner SID.
-- Реальный Windows security descriptor, impersonation и pipe server ещё не реализованы.
-- Release gate: проверить DACL на обычном пользователе и Administrators, без Everyone.
+- Pure PipeAcl допускает только SID пользовательского аккаунта и Administrators; групповые well-known SID (Everyone, Authenticated Users, BUILTIN Users/Power Users) отклоняются, SID канонизируется перед сравнением. Сервисные аккаунты (S-1-5-18..20, S-1-5-80 и S-1-5-80-*) не принимаются как настроенный owner.sid даже при явном ADPI_OWNER_SID/owner.sid.
+- Pipe server создаёт protected DACL owner+Administrators, включает PIPE_REJECT_REMOTE_CLIENTS и проверяет impersonation token клиента; клиент перед использованием канала проверяет точный набор ACE и объектный owner. Owner принимается только для ожидаемого пользователя или доверенного сервисного владельца (SYSTEM, LocalService, NetworkService, Administrators): под LocalSystem объект принадлежит SYSTEM, хотя DACL разрешает пользователя.
+- Порядок старта службы: ServiceHost переходит в Running до запуска IPC-потока, иначе SCM считает службу работающей, а pause/resume падают на Stopped-состоянии.
+- owner.sid читается через handle после проверки владельца (SYSTEM/Administrators) и write-ACE; файл с чужим владельцем или широкой записью отклоняется. Production installer, создающий файл с этими атрибутами, остаётся BLOCKED.
+- Release gate: cross-user ACL (второй обычный пользователь и член Administrators) на живой системе не проверен; SCM install/stop/uninstall не выполнялся.
+- Release gate: реальный объект pipe, созданный службой под LocalSystem, не проверялся; тесты покрывают реальный DACL с синтетическим SYSTEM-owner и owner=создатель тестового процесса.
 
 ## Fail-open
 

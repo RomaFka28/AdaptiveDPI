@@ -12,6 +12,8 @@ pub mod owner;
 mod service;
 mod shutdown;
 pub mod update;
+#[cfg(windows)]
+pub mod windows;
 
 pub use app::{
     command_requires_admin, dispatch, dispatch_for, dispatch_payload, dispatch_payload_for, App,

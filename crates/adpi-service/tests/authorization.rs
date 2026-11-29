@@ -109,3 +109,113 @@ fn payload_path_applies_the_same_policy() {
         .result
         .is_ok());
 }
+#[cfg(windows)]
+mod identity_policy {
+    use adpi_ipc::{Command, ConfigCommand, DomainCommand, Request, PROTOCOL_VERSION};
+    use adpi_service::app::{dispatch_for, Authority};
+    use adpi_service::FakeApp;
+    use adpi_win::ipc_server::ClientIdentity;
+
+    const OWNER: &str = "S-1-5-21-1111-2222-3333-1001";
+    const ADMIN: &str = "S-1-5-21-1111-2222-3333-1002";
+
+    fn identity(sid: &str, is_owner: bool, is_admin: bool) -> ClientIdentity {
+        ClientIdentity {
+            sid: sid.to_owned(),
+            is_owner,
+            is_admin,
+        }
+    }
+
+    fn authority(identity: &ClientIdentity) -> Authority {
+        Authority::from_identity(identity.is_owner, identity.is_admin)
+    }
+
+    fn request(id: u64, command: Command) -> Request {
+        Request {
+            version: PROTOCOL_VERSION,
+            request_id: id,
+            command,
+        }
+    }
+
+    fn mutating() -> Vec<Command> {
+        vec![
+            Command::Config(ConfigCommand::Apply("C:\\cfg".to_owned())),
+            Command::Domains(DomainCommand::Add("example.com".to_owned())),
+            Command::Domains(DomainCommand::Remove("example.com".to_owned())),
+            Command::Pause,
+            Command::Resume,
+            Command::Shutdown,
+        ]
+    }
+
+    #[test]
+    fn owner_membership_never_grants_mutation() {
+        let owner = identity(OWNER, true, false);
+        assert!(!authority(&owner).can_mutate());
+        assert_eq!(authority(&owner), Authority::ReadOnly);
+    }
+
+    #[test]
+    fn mutation_results_follow_administrator_membership_only() {
+        let cases = [
+            (identity(OWNER, true, false), false),
+            (identity(OWNER, true, true), true),
+            (identity(ADMIN, false, true), true),
+        ];
+
+        for (identity, allowed) in cases {
+            let app = FakeApp::new();
+            for (index, command) in mutating().into_iter().enumerate() {
+                let response = dispatch_for(
+                    &app,
+                    &request(index as u64, command.clone()),
+                    authority(&identity),
+                );
+                if allowed {
+                    assert!(
+                        response.result.is_ok(),
+                        "{command:?} must be accepted for admin identity {identity:?}"
+                    );
+                } else {
+                    let error = response
+                        .result
+                        .expect_err("non-admin identity must be denied");
+                    assert_eq!(error.code, "access_denied", "{command:?}");
+                }
+            }
+            if allowed {
+                assert_eq!(app.calls().len(), mutating().len());
+            } else {
+                assert!(
+                    app.calls().is_empty(),
+                    "a denied command must not reach the App"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn read_commands_stay_available_to_the_non_admin_owner() {
+        let identity = identity(OWNER, true, false);
+        let app = FakeApp::new();
+        let read_only = [
+            Command::Status,
+            Command::Doctor,
+            Command::Config(ConfigCommand::Validate),
+            Command::Domains(DomainCommand::List),
+            Command::Probe("example.com".to_owned()),
+            Command::LogTail { lines: 10 },
+        ];
+
+        for (index, command) in read_only.into_iter().enumerate() {
+            let response = dispatch_for(
+                &app,
+                &request(index as u64, command.clone()),
+                authority(&identity),
+            );
+            assert!(response.result.is_ok(), "{command:?} must stay read-only");
+        }
+    }
+}
