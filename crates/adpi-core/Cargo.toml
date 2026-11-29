@@ -24,8 +24,9 @@ name = "replay"
 path = "../../tests/replay/harness.rs"
 
 # Task 14 live scaffolding stays at the repository root next to the replay
-# harness. Both targets are pure: they parse the four-site evidence matrix and
-# never open a browser, a socket or the kernel packet driver.
+# harness. Three pure targets: site_matrix and browser_baseline parse the
+# four-site evidence matrix; mock_soak does not parse evidence at all. None of
+# them opens a browser, a socket or the kernel packet driver.
 [[test]]
 name = "live_site_matrix"
 path = "../../tests/live/site_matrix.rs"

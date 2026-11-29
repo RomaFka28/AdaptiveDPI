@@ -145,9 +145,8 @@ fn blocked(error: &EvidenceError) -> ! {
         "BLOCKED: {error}\n\
          This test is Task 14 scaffolding. It validates only the shape and \
          completeness of the A/B matrix, not the authenticity of the rows. \
-         Browser evidence is currently unavailable: the Browser MCP is not \
-         reachable and no maintenance window is approved. Do not fabricate rows, \
-         and do not replace this test with a no-op."
+         The evidence is missing, unreadable or invalid; inspect the error above. \
+         Do not fabricate rows, and do not replace this test with a no-op."
     )
 }
 

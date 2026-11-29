@@ -18,8 +18,9 @@
    `pause`, `resume`, `doctor` используют закрытый in-memory транспорт, печатают
    `IPC transport is closed` и возвращают код 1. Локальная проверка
    `config validate config` при этом работает и возвращает код 0.
-4. Browser MCP недоступен, поэтому browser A/B из
-   [live-runbook.md](live-runbook.md) тоже не выполнен.
+4. Browser A/B из [live-runbook.md](live-runbook.md) не выполнялся: нет
+   собранных доказательств и согласованного окна. Наличие browser-инструмента
+   само по себе не является approval на прогон.
 5. Изолированной VM нет; используется основная машина, поэтому цена ошибки —
    потеря сети у владельца.
 
@@ -64,7 +65,6 @@ sc.exe query WinDivert
 sc.exe query state= all | findstr /I "<ZAPRET_SERVICE>"
 ping -n 4 1.1.1.1
 curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
-cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu
 ```
 
 Ожидается:
@@ -74,12 +74,24 @@ cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu
   невозможно, шаг фиксируется как BLOCKED;
 - `WinDivert` — состояние драйвера до окна, его нужно сравнить после;
 - `ping` без потерь, HTTPS возвращает `200` (допустим другой 2xx/3xx);
-- состояние zapret записано дословно;
-- `target\x86_64-pc-windows-gnu\debug\adpi-cli.exe` собран заранее: внутри
-  окна компиляция не запускается, используется только готовый бинарь.
+- состояние zapret записано дословно.
 
 `sc.exe start WinDivert` и любые команды, меняющие состояние драйвера, до
 разрешения не выполняются.
+
+## 2.1 Подготовка (до окна, запись)
+
+Эти шаги меняют рабочее дерево и выполняются заранее, не в окне:
+
+```powershell
+cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu
+cargo test -p adpi-win --test filter
+git diff --exit-code -- config/
+```
+
+В журнал записываются: путь к `target\x86_64-pc-windows-gnu\debug\adpi-cli.exe`,
+вывод фильтр-теста и точная строка production-фильтра. Внутри окна
+`cargo build` и `cargo test` не запускаются.
 
 ## 3. Порядок окна
 
@@ -139,11 +151,9 @@ Production-фильтр не меняется. Для текущего `config/s
 ip and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443) and !loopback and !impostor
 ```
 
-Это проверяется тестом:
-
-```powershell
-cargo test -p adpi-win --test filter
-```
+Строка фиксируется в журнале и проверяется до окна тестом
+`cargo test -p adpi-win --test filter`; внутри окна тесты и сборка не
+запускаются.
 
 Запрещено: убирать `!loopback` из production, добавлять loopback в production,
 ставить фильтр на весь TCP, подменять порт «на лету» без записи в журнал.
@@ -179,9 +189,9 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 3. Выполнить `<RESTORE_COMMAND>` для zapret.
 4. `sc.exe query <ZAPRET_SERVICE>` — компонент снова работает.
 5. `ping -n 4 1.1.1.1` и HTTPS-проверка — сеть восстановлена.
-6. Убедиться, что production-фильтр не изменён:
-   `git status --short` не показывает изменений в `config/`, а
-   `cargo test -p adpi-win --test filter` зелёный.
+6. Убедиться, что production-фильтр не изменён: `git diff --exit-code -- config/`
+   не показывает изменений, а текущая строка фильтра совпадает с записанной в
+   журнале до окна. Внутри окна `cargo test` и `cargo build` не запускаются.
 7. Записать T1 UTC, сработавший порог и выполненные команды.
 
 Во время rollback запрещено: удалять драйвер WinDivert без отдельного разрешения,

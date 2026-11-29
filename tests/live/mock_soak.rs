@@ -5,9 +5,10 @@
 //! source, a fake sink and fake metrics: no sleep, no thread, no socket, no
 //! driver and no user traffic. Latency and throughput are derived from a fixed
 //! synthetic cost per packet, so two runs on any machine produce identical
-//! numbers. The point is to exercise the reporting path, the bounded capture
+//! numbers. The point is to exercise the reporting path, a bounded producer
 //! queue and the no-drop accounting over a long run, not to publish real
-//! performance figures.
+//! performance figures. The queue is filled by the test producer itself, so the
+//! occupancy check proves the producer's bound, not pipeline backpressure.
 //!
 //! The runbook treats these numbers as informational and keeps the driver-level
 //! performance/soak gate open until an approved window measures real traffic.
@@ -24,6 +25,7 @@ use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink};
 use adpi_core::traits::{Controller, PacketSource};
 use adpi_core::PipelineConfig;
 use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, PacketRecord, StrategyId};
+use adpi_packet::fix_tcp_checksum;
 use adpi_strategies::Strategy;
 
 #[allow(dead_code)]
@@ -68,11 +70,22 @@ impl PacketSource for QueueSource {
     }
 }
 
+/// Allowed packet with its own source port, so each group of six allowed
+/// packets forms a new flow and the injection path runs many times instead of
+/// once. The HTTP host is the only classification signal; the port is not.
+fn allowed_packet(index: usize, seq: u32) -> PacketRecord {
+    let mut record = generate::http_get(generate::ALLOWED_HOST, seq);
+    let source_port = 20_000 + u16::try_from(index / 10).expect("source port fits u16");
+    record.bytes[20..22].copy_from_slice(&source_port.to_be_bytes());
+    fix_tcp_checksum(&mut record.bytes).expect("fixture TCP segment is valid");
+    record
+}
+
 /// One packet of the fixed mix: allowed, unknown, truncated, garbage.
 fn packet(index: usize) -> PacketRecord {
     let seq = u32::try_from(index).expect("packet index fits in u32");
     match index % 10 {
-        0..=5 => generate::http_get(generate::ALLOWED_HOST, seq),
+        0..=5 => allowed_packet(index, seq),
         6..=7 => generate::http_get(generate::UNKNOWN_HOST, seq),
         8 => generate::truncated_tcp(),
         _ => generate::not_ip(),
@@ -173,6 +186,10 @@ fn run_soak() -> SoakReport {
     );
     assert_eq!(processed, TOTAL_PACKETS, "every packet must be processed");
     assert_eq!(forwarded + injected, TOTAL_PACKETS, "no packet may vanish");
+    assert!(
+        injected > 100,
+        "the allowed mix must exercise the injection path more than once, got {injected}"
+    );
     assert_eq!(
         pipeline.sink().len(),
         expected_sends,
@@ -188,7 +205,7 @@ fn run_soak() -> SoakReport {
     );
     assert_eq!(
         peak_occupancy, QUEUE_CAPACITY,
-        "backpressure must keep the bounded queue near capacity"
+        "the test producer must fill its bound; this is not pipeline backpressure"
     );
 
     let mut sorted = durations.clone();
@@ -225,7 +242,7 @@ fn mock_soak_is_deterministic_and_lossless() {
     let second = run_soak();
 
     println!(
-        "mock soak: processed={} forwarded={} injected={} sent={} queue={}/{} synthetic_elapsed_ms={} p50_us={} p95_us={} throughput_pps={}",
+        "mock soak: processed={} forwarded={} injected={} sent={} queue={}/{} synthetic_elapsed_ms={} synthetic_p50_us={} synthetic_p95_us={} synthetic_throughput_pps={}",
         first.processed,
         first.forwarded,
         first.injected,

@@ -10,7 +10,7 @@
 
 | Шаг | Статус |
 |---|---|
-| Baseline Discord, YouTube, Twitter/X, GitHub через Browser MCP | **BLOCKED** — Browser MCP недоступен |
+| Baseline Discord, YouTube, Twitter/X, GitHub через Browser MCP | **BLOCKED** — live-прогон не выполнялся, доказательств нет |
 | Browser A/B с включённым AdaptiveDPI | **NOT RUN** — нужен согласованный драйверный прогон |
 | Mock/replay suite | выполняется локально и в CI, команды ниже |
 | Реальный WinDivert | **NOT RUN** — окно не согласовано |
@@ -22,7 +22,8 @@ Browser-результат подтверждает только доступн�
 ## 1. Предусловия
 
 - Windows 10/11 x64, сеть Дом.ру, системные часы синхронизированы (все времена — UTC).
-- Browser MCP доступен. Если он недоступен, шаги 5–6 не выполняются: пишется
+- Browser-прогон разрешён владельцем и инструмент доступен. Если прогон не
+  разрешён или инструмент недоступен, шаги 5–6 не выполняются: пишется
   `status=not_run`, а не выдуманный результат.
 - Для колонки `adaptive` окно должно быть согласовано по
   [maintenance-window.md](maintenance-window.md). Без approval колонка остаётся
@@ -102,13 +103,24 @@ cargo test -p adpi-core --test live_mock_soak -- --nocapture
 
 Тест прогоняет 10 000 синтетических пакетов через чистый pipeline с `FakeClock`,
 ограниченной очередью на 128 пакетов, fake source/sink и fake metrics. Нет сна,
-потоков, сети, драйвера и пользовательского трафика. Тест печатает processed,
-forwarded, injected, sent, заполнение очереди, синтетические p50/p95 и throughput.
+потоков, сети, драйвера и пользовательского трафика. Разрешённые пакеты получают
+разные source port, поэтому injection path срабатывает сотни раз, а не один.
+Тест печатает processed, forwarded, injected, sent, заполнение очереди,
+`synthetic_p50_us`, `synthetic_p95_us` и `synthetic_throughput_pps`.
+
+Фактический вывод на коммите с этим runbook:
+
+```text
+mock soak: processed=10000 forwarded=8999 injected=1001 sent=11001 queue=128/128
+  synthetic_elapsed_ms=40 synthetic_p50_us=4 synthetic_p95_us=6
+  synthetic_throughput_pps=250000
+```
 
 Числа выведены из фиксированной синтетической стоимости пакета (2–6 µs), поэтому
-одинаковы на любой машине. Это проверка отсутствия потерь, ограниченности очереди
-и корректности отчётности, а не измерение реального драйвера. Driver-level
-performance/soak gate остаётся открытым до согласованного окна.
+одинаковы на любой машине. Заполнение очереди доказывает только границу,
+которую держит тестовый producer, а не backpressure pipeline. Это проверка
+отсутствия потерь и корректности отчётности, а не измерение реального драйвера.
+Driver-level performance/soak gate остаётся открытым до согласованного окна.
 
 ## 4. Что считается результатом
 
