@@ -142,6 +142,11 @@ extern "C" fn mock_get_param(_handle: Handle, param: Param, value: *mut u64) -> 
     binding::TRUE
 }
 
+/// `GetLastError`-заглушка: в этих тестах ни один сбой не проверяется.
+extern "system" fn no_win32_error() -> u32 {
+    0
+}
+
 fn mock_binding() -> WinDivertBinding {
     WinDivertBinding::new(
         mock_open,
@@ -151,6 +156,7 @@ fn mock_binding() -> WinDivertBinding {
         mock_close,
         mock_set_param,
         mock_get_param,
+        no_win32_error,
     )
 }
 
@@ -549,6 +555,7 @@ fn gate_binding() -> WinDivertBinding {
         gate_close,
         gate_set_param,
         gate_get_param,
+        no_win32_error,
     )
 }
 
@@ -810,6 +817,7 @@ fn barrier_binding() -> WinDivertBinding {
         barrier_close,
         barrier_set_param,
         barrier_get_param,
+        no_win32_error,
     )
 }
 

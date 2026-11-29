@@ -77,9 +77,16 @@ Escape hatch на `windivert-sys` описан ниже.
   нет. Строка передаётся как `CString` и обязана быть NUL-терминированной.
 - `BOOL` — это `i32`, а не Rust `bool`; `HANDLE` — `*mut c_void`; C `enum` —
   `i32`; `UINT` — `u32`, `INT16` — `i16`, `UINT64` — `u64`.
-- Ошибки не маппятся в binding: адаптер читает `GetLastError` сразу после
-  `FALSE` и переводит, как минимум, 5 (`access denied`), 577 (`invalid image
-  hash`) и 1060 (`service does not exist`) в диагностические сообщения.
+- Ошибки не маппятся в binding: адаптер (`crates/adpi-win/src/divert.rs`)
+  читает `GetLastError` сразу после `FALSE` и кладёт код в
+  `DivertError::{Open, Param, Recv, Send}`. `win32_reason` переводит 5
+  (`access denied`), 577 (`invalid image hash`) и 1060 (`service does
+  not exist`) в диагностическое сообщение; остальные коды остаются числом.
+- `WINDIVERT_PARAM_QUEUE_LENGTH` драйвер принимает только в 32..=16384
+  (`WINDIVERT_PARAM_QUEUE_LENGTH_MIN/MAX`), а конфигурация разрешает
+  64..=65536. Адаптер зажимает эффективное значение перед `WinDivertSetParam`
+  (`effective_queue_length`), а не отказывает в открытии handle: отказ
+  оставил бы перехваченные пакеты без обработки.
 
 ### 5. Layout `WINDIVERT_ADDRESS`
 
@@ -94,7 +101,15 @@ reqrypt.org: HTML-документация может отставать от т
 | 12 | `Reserved2` | `UINT32` |
 | 16 | анонимный union (Network/Flow/Socket/Reflect/`Reserved3[64]`) | 64 байта, align 8 |
 
-Анонимный union в Rust представлен именованным полем `body: AddressBody`; смещение и размер совпадают с C-версией. Битфилды MSVC и MinGW размещают от младшего бита: `Layer` — биты 0–7, `Event` —
+Анонимный union в Rust представлен именованным полем `body: AddressBody`;
+смещение и размер совпадают с C-версией.
+
+`Reserved2` — резерв: заголовок не придаёт ему смысла и не требует переносить
+захваченное значение при reinject, поэтому адаптер его не читает и всегда пишет
+ноль; `Address::for_send` заполняет только биты из `address_flag::SEND_MASK`
+и не может занести данные в `Reserved1`.
+
+Битфилды MSVC и MinGW размещают от младшего бита: `Layer` — биты 0–7, `Event` —
 8–15, далее `Sniffed`, `Outbound`, `Loopback`, `Impostor`, `IPv6`,
 `IPChecksum`, `TCPChecksum`, `UDPChecksum`, затем `Reserved1`. Rust не имеет
 битфилдов, поэтому слово хранится как `u32`, а доступ идёт через `const fn`
@@ -114,7 +129,7 @@ overlapped I/O не завершён.
 
 ## Unsafe-инварианты
 
-`binding.rs` не даёт безопасных обёрток. Вызывающий код (Task 10+) обязан:
+`binding.rs` не даёт безопасных обёрток. Вызывающий код обязан:
 
 1. Передавать NUL-терминированную ANSI-строку, живущую на время вызова
    (`CString`); интерьерный NUL — ошибка (`NulError`), а не обрезание фильтра.
@@ -144,7 +159,8 @@ overlapped I/O не завершён.
    завершения I/O: ядро асинхронно пишет в `Internal`/`InternalHigh` и читает
    `h_event`. Копировать или перемещать значение после передачи нельзя,
    поэтому binding намеренно не реализует для `Overlapped` `Copy`/`Clone`;
-   тест `overlapped_is_not_copy` это фиксирует.
+   тесты `overlapped_is_not_copy` и `overlapped_is_not_clone`
+   это фиксируют.
 
 ## Лицензия
 
@@ -188,7 +204,7 @@ GPLv2 потребовал бы совместимой лицензии для �
 функций, но фактическая резолюция символов GNU `ld` не проверена, и DLL не
 загружалась.
 
-Task 10 должен:
+Task 14 должен:
 
 1. Взять официальную импорт-библиотеку из официального пакета либо сгенерировать
    `libwindivert.a` из официального `windivert.def` через `dlltool` в
@@ -206,10 +222,12 @@ Task 10 должен:
 
 **Обновление Task 10 (2026-11-29).** Адаптер реализован без реальной загрузки
 драйвера. `crates/adpi-win/src/divert.rs` принимает таблицу
-`WinDivertBinding` из семи указателей на функции; production-загрузчик
-`LoadLibraryW`/`GetProcAddress` остаётся в сервисном слое, тесты подставляют
-mock. Крейт по-прежнему не содержит `#[link]` и не ссылается на символы
-WinDivert, поэтому тестовые бинарники линкуются без импорт-библиотеки и DLL
+`WinDivertBinding` из восьми указателей на функции: семь функций WinDivert и
+`GetLastError` из `kernel32` для кода отказа. Production-загрузчик
+`LoadLibraryW`/`GetProcAddress` будет реализован в сервисном слое
+(Task 14), тесты подставляют mock. Крейт по-прежнему не содержит `#[link]` и
+не ссылается на символы WinDivert, поэтому тестовые бинарники линкуются без
+импорт-библиотеки и DLL
 (`objdump -p mock_ffi.exe`: `WINDIVERT_IMPORTS=0`). Пункты 1–4 этого раздела
 (официальная импорт-библиотека, `#[link]`/загрузчик, `objdump`/`nm`,
 согласованное окно с драйвером) переносятся на Task 14 и остаются
@@ -240,7 +258,7 @@ WinDivert, поэтому тестовые бинарники линкуются
 DLL и импорт-библиотеки; явная LGPL-позиция; `unsafe` локализован и описан.
 
 **Минусы:** объявления сопровождаются вручную; нет safe-обёрток; GNU-линковка
-отложена до Task 10; при смене версии WinDivert нужно править layout-тесты.
+отложена до Task 14; при смене версии WinDivert нужно править layout-тесты.
 
 **Нейтрально:** MSVC остаётся best-effort; ABI x64 одинаков, но приоритет и
 проверки — за GNU-сборкой. Джоб `build-msvc` идёт с `continue-on-error`, не

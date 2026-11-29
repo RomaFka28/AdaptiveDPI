@@ -29,8 +29,16 @@
 //!
 //! Все вызовы WinDivert идут через таблицу `WinDivertBinding`, поэтому тесты
 //! подставляют mock и не загружают драйвер. Крейт не ссылается на символы
-//! WinDivert: таблицу собирает загрузчик `WinDivert.dll` в сервисном слое.
-//! Каждый `unsafe`-блок сопровождается SAFETY-комментарием.
+//! WinDivert: таблицу будет собирать загрузчик `WinDivert.dll` в сервисном
+//! слое (Task 14). Каждый `unsafe`-блок сопровождается SAFETY-комментарием.
+//!
+//! # Диагностика
+//!
+//! Каждый отказ WinDivert превращается в `DivertError` с кодом Win32,
+//! прочитанным из `GetLastError` сразу после `FALSE`: shutdown и close
+//! в пути очистки перезаписали бы код, и `access denied` (5), `invalid
+//! image hash` (577) и `service does not exist` (1060) стали бы
+//! неразличимы.
 
 use std::ffi::CString;
 use std::fmt;
@@ -42,8 +50,8 @@ use adpi_model::{PacketAddr, PacketDirection, PacketRecord};
 
 use crate::addr;
 use crate::binding::{
-    self, Address, Handle, Param, WinDivertCloseFn, WinDivertGetParamFn, WinDivertOpenFn,
-    WinDivertRecvFn, WinDivertSendFn, WinDivertSetParamFn, WinDivertShutdownFn,
+    self, Address, Handle, Param, WinDivertCloseFn, WinDivertGetLastErrorFn, WinDivertGetParamFn,
+    WinDivertOpenFn, WinDivertRecvFn, WinDivertSendFn, WinDivertSetParamFn, WinDivertShutdownFn,
 };
 use crate::checksum;
 use crate::filter::build_filter;
@@ -70,6 +78,13 @@ pub const SUPPORTED_VERSION_MINOR: u64 = 2;
 /// поведение не зависело от версии драйвера.
 pub const QUEUE_TIME_MS: u64 = 2_000;
 
+/// Код, который попадает в [`DivertError`], если сбой произошёл до вызова
+/// WinDivert (например, пакет длиннее `UINT`).
+///
+/// `GetLastError` в этом случае не читается, поэтому код равен нулю и
+/// причиной Win32 не является.
+pub const NO_WIN32_CODE: u32 = 0;
+
 /// Сколько пакетов `recv` может вернуть direct за один вызов.
 ///
 /// Предел не даёт перегруженному источнику крутиться бесконечно: после него
@@ -78,12 +93,19 @@ pub const QUEUE_TIME_MS: u64 = 2_000;
 pub const MAX_DIRECT_DRAIN: usize = 64;
 
 /// Ошибка адаптера WinDivert.
+///
+/// Каждый отказ Win32 несёт код `GetLastError`, снятый сразу после
+/// неудачного вызова: без него `access denied`, `invalid image hash`
+/// и отсутствующая служба драйвера выглядели бы одинаково.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DivertError {
     /// В фильтре есть внутренний NUL: строка не станет ANSI-фильтром.
     FilterNul,
     /// `WinDivertOpen` вернул null или `INVALID_HANDLE_VALUE`.
-    Open,
+    Open {
+        /// Код `GetLastError`.
+        code: u32,
+    },
     /// Драйвер сообщает версию, отличную от поддерживаемой.
     Version {
         /// Major-версия драйвера.
@@ -92,29 +114,82 @@ pub enum DivertError {
         minor: u64,
     },
     /// `WinDivertGetParam` или `WinDivertSetParam` вернул FALSE.
-    Param(Param),
+    Param {
+        /// Параметр, который не принят.
+        param: Param,
+        /// Код `GetLastError`.
+        code: u32,
+    },
     /// `WinDivertRecv` вернул FALSE.
-    Recv,
+    Recv {
+        /// Код `GetLastError`; `NO_WIN32_CODE`, если драйвер не вызывался.
+        code: u32,
+    },
     /// `WinDivertSend` вернул FALSE.
-    Send,
+    Send {
+        /// Код `GetLastError`; `NO_WIN32_CODE`, если драйвер не вызывался.
+        code: u32,
+    },
     /// Handle уже закрыт.
     Closed,
     /// Очередь in-flight переполнена; источник уступает драйверу.
     Overloaded,
 }
 
+/// Причина Win32-кода в терминах действия оператора.
+///
+/// WinDivert возвращает системные `ERROR_*`, поэтому переводятся три кода,
+/// которые ADR требует различать: права, подпись драйвера и отсутствующая
+/// служба. Для остальных кодов остаётся только число.
+#[must_use]
+pub const fn win32_reason(code: u32) -> Option<&'static str> {
+    match code {
+        binding::win32_error::ACCESS_DENIED => {
+            Some("access denied: the driver requires administrator rights")
+        }
+        binding::win32_error::INVALID_IMAGE_HASH => {
+            Some("invalid image hash: the driver signature is not trusted")
+        }
+        binding::win32_error::SERVICE_DOES_NOT_EXIST => {
+            Some("service does not exist: the WinDivert driver is not installed")
+        }
+        _ => None,
+    }
+}
+
+/// Дописывает `Win32 error N` и, если код известен, его причину.
+fn write_win32_code(f: &mut fmt::Formatter<'_>, code: u32) -> fmt::Result {
+    write!(f, ": Win32 error {code}")?;
+    match win32_reason(code) {
+        Some(reason) => write!(f, " ({reason})"),
+        None => Ok(()),
+    }
+}
+
 impl fmt::Display for DivertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::FilterNul => f.write_str("WinDivert filter contains an interior NUL byte"),
-            Self::Open => f.write_str("WinDivertOpen failed"),
+            Self::Open { code } => {
+                f.write_str("WinDivertOpen failed")?;
+                write_win32_code(f, *code)
+            }
             Self::Version { major, minor } => write!(
                 f,
                 "WinDivert {major}.{minor} is not the supported {SUPPORTED_VERSION_MAJOR}.{SUPPORTED_VERSION_MINOR}"
             ),
-            Self::Param(param) => write!(f, "WinDivert parameter {param} failed"),
-            Self::Recv => f.write_str("WinDivertRecv failed"),
-            Self::Send => f.write_str("WinDivertSend failed"),
+            Self::Param { param, code } => {
+                write!(f, "WinDivert parameter {param} failed")?;
+                write_win32_code(f, *code)
+            }
+            Self::Recv { code } => {
+                f.write_str("WinDivertRecv failed")?;
+                write_win32_code(f, *code)
+            }
+            Self::Send { code } => {
+                f.write_str("WinDivertSend failed")?;
+                write_win32_code(f, *code)
+            }
             Self::Closed => f.write_str("WinDivert handle is closed"),
             Self::Overloaded => f.write_str("WinDivert adapter is overloaded"),
         }
@@ -140,10 +215,10 @@ pub struct AdapterStats {
 
 /// Таблица функций WinDivert, которую внедряет вызывающий код.
 ///
-/// Production-загрузчик (`LoadLibraryW`/`GetProcAddress`) живёт в сервисном
-/// слое: этот крейт объявляет только сигнатуры и никогда не ссылается на
-/// символы WinDivert, поэтому тестовые бинарники линкуются без
-/// `WinDivert.lib` и без `WinDivert.dll`.
+/// Production-загрузчик (`LoadLibraryW`/`GetProcAddress`) будет
+/// реализован в сервисном слое (Task 14): этот крейт объявляет только
+/// сигнатуры и никогда не ссылается на символы WinDivert, поэтому тестовые
+/// бинарники линкуются без `WinDivert.lib` и без `WinDivert.dll`.
 #[derive(Clone, Copy)]
 pub struct WinDivertBinding {
     /// `WinDivertOpen`.
@@ -160,10 +235,19 @@ pub struct WinDivertBinding {
     pub set_param: WinDivertSetParamFn,
     /// `WinDivertGetParam`.
     pub get_param: WinDivertGetParamFn,
+    /// `GetLastError` из `kernel32`, а не WinDivert.
+    ///
+    /// Адаптер читает код через этот указатель сразу после `FALSE`:
+    /// Win32 хранит код в потоке и перезаписывает его следующим вызовом.
+    pub get_last_error: WinDivertGetLastErrorFn,
 }
 
 impl WinDivertBinding {
     /// Собирает таблицу из уже загруженных указателей на функции.
+    ///
+    /// Последний указатель — `GetLastError` из `kernel32`: загрузчик берёт
+    /// его адрес так же, как адреса функций драйвера.
+    #[allow(clippy::too_many_arguments)] // Таблица ровно из восьми C-указателей.
     #[must_use]
     pub const fn new(
         open: WinDivertOpenFn,
@@ -173,6 +257,7 @@ impl WinDivertBinding {
         close: WinDivertCloseFn,
         set_param: WinDivertSetParamFn,
         get_param: WinDivertGetParamFn,
+        get_last_error: WinDivertGetLastErrorFn,
     ) -> Self {
         Self {
             open,
@@ -182,6 +267,7 @@ impl WinDivertBinding {
             close,
             set_param,
             get_param,
+            get_last_error,
         }
     }
 }
@@ -345,12 +431,19 @@ impl WindowsPacketSource {
     ///
     /// Порядок вызовов: `WinDivertOpen` с фильтром, чтение версии драйвера,
     /// запись `QUEUE_LENGTH` и `QUEUE_TIME`. Любая ошибка открытия закрывает
-    /// уже полученный handle.
+    /// уже полученный handle, а код `GetLastError` сохраняется в ошибке.
+    ///
+    /// Длина очереди зажимается в диапазон драйвера
+    /// ([`binding::param_range`]): конфигурация разрешает до 65 536 пакетов, а
+    /// WinDivert 2.2.2 принимает `WINDIVERT_PARAM_QUEUE_LENGTH` только в
+    /// 32..=16 384. Предел in-flight очереди адаптера остаётся по
+    /// конфигурации: драйвер ограничивает только собственную очередь.
     ///
     /// # Errors
     ///
-    /// `DivertError::Open` — драйвер не открылся; `DivertError::Version` —
-    /// версия отличается от 2.2; `DivertError::Param` — параметр не принят;
+    /// `DivertError::Open` — драйвер не открылся (с кодом Win32);
+    /// `DivertError::Version` — версия отличается от 2.2;
+    /// `DivertError::Param` — параметр не принят (с кодом Win32);
     /// `DivertError::FilterNul` — в фильтре есть NUL.
     pub fn open(ffi: WinDivertBinding, config: &ServiceConfig) -> Result<Self, DivertError> {
         let filter = build_filter(config);
@@ -441,7 +534,7 @@ impl WindowsPacketSink {
         let mut channel = self.shared.lock();
         let result = match send_one(&mut channel, packet) {
             Ok(()) => Ok(()),
-            Err(DivertError::Send) if packet != original => send_one(&mut channel, original),
+            Err(DivertError::Send { .. }) if packet != original => send_one(&mut channel, original),
             Err(error) => Err(error),
         };
         // Сторож мог начать закрытие под мьютексом; разбудить close, который
@@ -484,7 +577,7 @@ fn open_channel(
     filter: &str,
     config: &ServiceConfig,
 ) -> Result<Channel, DivertError> {
-    let filter_c = CString::new(filter).map_err(|_| DivertError::FilterNul)?;
+    let filter_c = filter_cstring(filter)?;
 
     // SAFETY: filter_c — NUL-терминированная ANSI-строка, живущая до конца
     // вызова; сигнатура и типы совпадают с WinDivertOpen из binding.rs.
@@ -497,7 +590,10 @@ fn open_channel(
         )
     };
     if handle.is_null() || handle as usize == usize::MAX {
-        return Err(DivertError::Open);
+        // Код читается до drop_handle: shutdown/close перезаписали бы его.
+        return Err(DivertError::Open {
+            code: last_error(ffi),
+        });
     }
 
     let mut channel = Channel {
@@ -520,13 +616,13 @@ fn open_channel(
     for (param, value) in [
         (
             binding::param::QUEUE_LENGTH,
-            u64::from(config.queue.capacity.max(1)),
+            effective_queue_length(config.queue.capacity),
         ),
         (binding::param::QUEUE_TIME, QUEUE_TIME_MS),
     ] {
-        if !set_param(&channel, param, value) {
+        if let Err(error) = set_param(&channel, param, value) {
             drop_handle(&mut channel, false);
-            return Err(DivertError::Param(param));
+            return Err(error);
         }
     }
 
@@ -534,28 +630,78 @@ fn open_channel(
 }
 
 fn verify_version(channel: &Channel) -> Result<(), DivertError> {
-    let mut major = 0;
-    let mut minor = 0;
-    if !get_param(channel, binding::param::VERSION_MAJOR, &mut major) {
-        return Err(DivertError::Param(binding::param::VERSION_MAJOR));
-    }
-    if !get_param(channel, binding::param::VERSION_MINOR, &mut minor) {
-        return Err(DivertError::Param(binding::param::VERSION_MINOR));
-    }
+    let major = get_param(channel, binding::param::VERSION_MAJOR)?;
+    let minor = get_param(channel, binding::param::VERSION_MINOR)?;
     if major != SUPPORTED_VERSION_MAJOR || minor != SUPPORTED_VERSION_MINOR {
         return Err(DivertError::Version { major, minor });
     }
     Ok(())
 }
 
-fn get_param(channel: &Channel, param: Param, value: &mut u64) -> bool {
-    // SAFETY: value — валидный указатель на u64, handle открыт.
-    (unsafe { (channel.ffi.get_param)(channel.handle as Handle, param, value) }) == binding::TRUE
+/// Читает Win32-код последнего отказа.
+///
+/// Вызывать разрешено только сразу после `FALSE`: Win32 хранит код в
+/// потоке, и любой следующий вызов перезапишет его.
+fn last_error(ffi: WinDivertBinding) -> u32 {
+    // SAFETY: GetLastError не принимает аргументов и не трогает память
+    // вызывающего.
+    unsafe { (ffi.get_last_error)() }
 }
 
-fn set_param(channel: &Channel, param: Param, value: u64) -> bool {
+fn get_param(channel: &Channel, param: Param) -> Result<u64, DivertError> {
+    let mut value = 0u64;
+    // SAFETY: value — валидный указатель на u64, handle открыт.
+    let ok = unsafe { (channel.ffi.get_param)(channel.handle as Handle, param, &mut value) };
+    if ok == binding::TRUE {
+        Ok(value)
+    } else {
+        // Код читается сразу: дальнейшая очистка перезаписала бы его.
+        Err(DivertError::Param {
+            param,
+            code: last_error(channel.ffi),
+        })
+    }
+}
+
+fn set_param(channel: &Channel, param: Param, value: u64) -> Result<(), DivertError> {
     // SAFETY: handle открыт, типы параметров совпадают с WinDivertSetParam.
-    (unsafe { (channel.ffi.set_param)(channel.handle as Handle, param, value) }) == binding::TRUE
+    let ok = unsafe { (channel.ffi.set_param)(channel.handle as Handle, param, value) };
+    if ok == binding::TRUE {
+        Ok(())
+    } else {
+        Err(DivertError::Param {
+            param,
+            code: last_error(channel.ffi),
+        })
+    }
+}
+
+/// Преобразует ANSI-фильтр в `CString` для `WinDivertOpen`.
+///
+/// Единственное место, где строка фильтра становится C-строкой: интерьерный
+/// NUL — это [`DivertError::FilterNul`], а не обрезанный фильтр.
+///
+/// # Errors
+///
+/// `DivertError::FilterNul`, если внутри фильтра есть NUL.
+pub fn filter_cstring(filter: &str) -> Result<CString, DivertError> {
+    CString::new(filter).map_err(|_| DivertError::FilterNul)
+}
+
+/// Приводит длину очереди из конфигурации к диапазону драйвера.
+///
+/// Конфигурация разрешает `64..=65 536`, а WinDivert 2.2.2 принимает
+/// `WINDIVERT_PARAM_QUEUE_LENGTH` только в `32..=16 384`: значение вне
+/// диапазона заставляет `WinDivertSetParam` вернуть `FALSE`
+/// (`ERROR_INVALID_PARAMETER`), и handle не открывается. Значение поэтому
+/// зажимается, а не отклоняется: отказ открыть handle означал бы, что трафик
+/// пойдёт без обработки.
+#[must_use]
+pub fn effective_queue_length(requested: u32) -> u64 {
+    u64::from(requested).clamp(
+        binding::param_range::QUEUE_LENGTH_MIN,
+        binding::param_range::QUEUE_LENGTH_MAX,
+    )
 }
 
 /// Итог фазы 3 `recv`: вернуть результат или продолжить direct-разгрузку.
@@ -572,21 +718,24 @@ enum Absorbed {
 /// отбрасывается: `finish_close` переинжектирует его после возврата из FFI.
 fn absorb_recv(
     channel: &mut Channel,
-    received: Option<(usize, Address)>,
+    received: Result<(usize, Address), u32>,
     buffer: &[u8],
     drained: &mut usize,
 ) -> Absorbed {
-    let Some((len, address)) = received else {
-        if channel.closed || channel.closing {
-            // Штатное завершение: WinDivertShutdown разбудил recv, и драйвер
-            // вернул FALSE. Это не ошибка драйвера.
-            return Absorbed::Done(Ok(None));
+    let (len, address) = match received {
+        Ok(packet) => packet,
+        Err(code) => {
+            if channel.closed || channel.closing {
+                // Штатное завершение: WinDivertShutdown разбудил recv, и
+                // драйвер вернул FALSE. Это не ошибка драйвера.
+                return Absorbed::Done(Ok(None));
+            }
+            channel.stats.errors += 1;
+            if channel.watchdog.feed(false) {
+                close_channel(channel, false);
+            }
+            return Absorbed::Done(Err(DivertError::Recv { code }));
         }
-        channel.stats.errors += 1;
-        if channel.watchdog.feed(false) {
-            close_channel(channel, false);
-        }
-        return Absorbed::Done(Err(DivertError::Recv));
     };
 
     channel.watchdog.feed(true);
@@ -628,16 +777,17 @@ fn absorb_recv(
 
 /// Выполняет один блокирующий `WinDivertRecv` без мьютекса состояния.
 ///
-/// Возвращает `None`, если драйвер вернул FALSE. Вызывающий сам решает, была
-/// это ошибка или штатное завершение после `WinDivertShutdown`.
+/// Возвращает код `GetLastError`, если драйвер вернул FALSE. Вызывающий
+/// сам решает, была это ошибка или штатное завершение после
+/// `WinDivertShutdown`.
 fn receive_ffi(
     ffi: WinDivertBinding,
     handle: Handle,
     buffer: &mut [u8],
-) -> Option<(usize, Address)> {
+) -> Result<(usize, Address), u32> {
     let mut address = Address::default();
     let mut recv_len: u32 = 0;
-    let buffer_len = u32::try_from(buffer.len()).ok()?;
+    let buffer_len = u32::try_from(buffer.len()).map_err(|_| NO_WIN32_CODE)?;
 
     // SAFETY: buffer доступен для записи на buffer_len байт, recv_len и address
     // — валидные out-указатели, buffer живёт до конца вызова. handle не
@@ -655,9 +805,10 @@ fn receive_ffi(
     };
 
     if ok != binding::TRUE {
-        return None;
+        // Код читается сразу: close в пути очистки перезаписал бы его.
+        return Err(last_error(ffi));
     }
-    Some((recv_len as usize, address))
+    Ok((recv_len as usize, address))
 }
 
 /// Отправляет один пакет без учёта ошибок и очереди.
@@ -666,7 +817,9 @@ fn transmit(channel: &Channel, packet: &PacketRecord) -> Result<(), DivertError>
         return Err(DivertError::Closed);
     }
 
-    let len = u32::try_from(packet.bytes.len()).map_err(|_| DivertError::Send)?;
+    let len = u32::try_from(packet.bytes.len()).map_err(|_| DivertError::Send {
+        code: NO_WIN32_CODE,
+    })?;
     let checksums = checksum::inspect(&packet.bytes);
     let address = addr::from_packet_addr(&packet.addr, checksums);
     let mut send_len: u32 = 0;
@@ -686,7 +839,11 @@ fn transmit(channel: &Channel, packet: &PacketRecord) -> Result<(), DivertError>
     if ok == binding::TRUE {
         Ok(())
     } else {
-        Err(DivertError::Send)
+        // Код читается сразу: следующий send, shutdown или close
+        // перезаписал бы его.
+        Err(DivertError::Send {
+            code: last_error(channel.ffi),
+        })
     }
 }
 

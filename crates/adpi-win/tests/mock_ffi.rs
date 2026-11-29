@@ -19,11 +19,24 @@ use adpi_core::{PacketSink, PacketSource};
 use adpi_model::{PacketDirection, PacketRecord};
 use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
 use adpi_win::binding::{self, Address, AddressBody, Bool, DataNetwork, Handle, Layer, Param};
-use adpi_win::divert::{DivertError, WinDivertBinding, WindowsPacketSource};
+use adpi_win::divert::{
+    effective_queue_length, filter_cstring, win32_reason, DivertError, WinDivertBinding,
+    WindowsPacketSource,
+};
 use adpi_win::filter::build_filter;
 
 /// Значение handle, которое возвращает mock: не null и не INVALID_HANDLE_VALUE.
 const MOCK_HANDLE: usize = 0x1000;
+
+/// Код, который mock кладёт в `GetLastError`, если план не задаёт другой.
+///
+/// `ERROR_ACCESS_DENIED` — самый частый отказ WinDivert: драйверу нужны права
+/// администратора.
+const DEFAULT_FAIL_CODE: u32 = 5;
+
+/// `ERROR_INVALID_PARAMETER`: им отвечает `WinDivertSetParam` на значение вне
+/// `WINDIVERT_PARAM_QUEUE_LENGTH_MIN..=WINDIVERT_PARAM_QUEUE_LENGTH_MAX`.
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Один вызов, который адаптер сделал в mock-таблицу функций.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +80,8 @@ enum Event {
     Shutdown(i32),
     /// Закрытие handle.
     Close,
+    /// Чтение `GetLastError` сразу после сбоя.
+    GetLastError,
 }
 
 /// План ответов mock'а.
@@ -92,6 +107,8 @@ struct Plan {
     fail_recv_forever: bool,
     /// Все send завершаются ошибкой.
     fail_send_forever: bool,
+    /// Код, который mock кладёт в `GetLastError` при сбое.
+    fail_code: u32,
 }
 
 impl Plan {
@@ -107,6 +124,7 @@ impl Plan {
             send_failures: 0,
             fail_recv_forever: false,
             fail_send_forever: false,
+            fail_code: DEFAULT_FAIL_CODE,
         }
     }
 }
@@ -117,11 +135,19 @@ struct Mock {
     events: Vec<Event>,
     /// План ответов.
     plan: Plan,
+    /// Текущее значение `GetLastError`.
+    ///
+    /// Как и настоящий поток Win32, mock перезаписывает его при каждом
+    /// следующем вызове: успешный вызов обнуляет код, неудачный ставит
+    /// `plan.fail_code`. Адаптер обязан прочитать код до любого другого
+    /// вызова, иначе тест увидит 0.
+    last_error: u32,
 }
 
 static MOCK: Mutex<Mock> = Mutex::new(Mock {
     events: Vec::new(),
     plan: Plan::new(),
+    last_error: 0,
 });
 
 /// Тесты делят одно состояние mock'а, поэтому выполняются по одному.
@@ -140,6 +166,7 @@ fn reset() -> MutexGuard<'static, ()> {
     let mut state = mock();
     state.events.clear();
     state.plan = Plan::new();
+    state.last_error = 0;
     serial
 }
 
@@ -160,8 +187,10 @@ extern "C" fn mock_open(filter: *const c_char, layer: Layer, priority: i16, flag
         filter,
     });
     if state.plan.open_fails {
+        state.last_error = state.plan.fail_code;
         return usize::MAX as Handle;
     }
+    state.last_error = 0;
     state.plan.handle as Handle
 }
 
@@ -174,17 +203,26 @@ extern "C" fn mock_recv(
 ) -> Bool {
     let mut state = mock();
     state.events.push(Event::Recv);
-    if state.plan.fail_recv_forever {
-        return binding::FALSE;
-    }
-    if state.plan.recv_failures > 0 {
+    let planned_failure = if state.plan.fail_recv_forever {
+        true
+    } else if state.plan.recv_failures > 0 {
         state.plan.recv_failures -= 1;
+        true
+    } else {
+        false
+    };
+    if planned_failure {
+        state.last_error = state.plan.fail_code;
         return binding::FALSE;
     }
     let Some((bytes, address)) = state.plan.recv_queue.pop_front() else {
+        // Настоящий драйвер заблокировал бы вызов, но mock сообщает сбой,
+        // чтобы тест не завис.
+        state.last_error = state.plan.fail_code;
         return binding::FALSE;
     };
     if bytes.len() > packet_len as usize {
+        state.last_error = state.plan.fail_code;
         return binding::FALSE;
     }
     // SAFETY: адаптер передал буфер длиной не меньше bytes.len() и валидные
@@ -194,6 +232,7 @@ extern "C" fn mock_recv(
         *recv_len = bytes.len() as u32;
         *addr = address;
     }
+    state.last_error = 0;
     binding::TRUE
 }
 
@@ -219,43 +258,63 @@ extern "C" fn mock_send(
         tcp_checksum: address.tcp_checksum(),
     });
     if state.plan.fail_send_forever {
+        state.last_error = state.plan.fail_code;
         return binding::FALSE;
     }
     if state.plan.send_failures > 0 {
         state.plan.send_failures -= 1;
+        state.last_error = state.plan.fail_code;
         return binding::FALSE;
     }
     // SAFETY: адаптер передал валидный out-указатель send_len.
     unsafe {
         *send_len = packet_len;
     }
+    state.last_error = 0;
     binding::TRUE
 }
 
 extern "C" fn mock_shutdown(_handle: Handle, how: i32) -> Bool {
-    mock().events.push(Event::Shutdown(how));
+    let mut state = mock();
+    state.events.push(Event::Shutdown(how));
+    // Настоящий Win32-вызов перезаписал бы GetLastError — тест ловит адаптер,
+    // который читает код уже после shutdown/close.
+    state.last_error = 0;
     binding::TRUE
 }
 
 extern "C" fn mock_close(_handle: Handle) -> Bool {
-    mock().events.push(Event::Close);
+    let mut state = mock();
+    state.events.push(Event::Close);
+    state.last_error = 0;
     binding::TRUE
 }
 
 extern "C" fn mock_set_param(_handle: Handle, param: Param, value: u64) -> Bool {
     let mut state = mock();
     state.events.push(Event::SetParam { param, value });
-    if state.plan.set_param_fails {
-        binding::FALSE
-    } else {
-        binding::TRUE
+    let queue_length_out_of_range = param == binding::param::QUEUE_LENGTH
+        && !(binding::param_range::QUEUE_LENGTH_MIN..=binding::param_range::QUEUE_LENGTH_MAX)
+            .contains(&value);
+    if queue_length_out_of_range {
+        // Настоящий WinDivertSetParam отвечает FALSE и ERROR_INVALID_PARAMETER
+        // на значение вне WINDIVERT_PARAM_QUEUE_LENGTH_MIN..=..._MAX.
+        state.last_error = ERROR_INVALID_PARAMETER;
+        return binding::FALSE;
     }
+    if state.plan.set_param_fails {
+        state.last_error = state.plan.fail_code;
+        return binding::FALSE;
+    }
+    state.last_error = 0;
+    binding::TRUE
 }
 
 extern "C" fn mock_get_param(_handle: Handle, param: Param, value: *mut u64) -> Bool {
     let mut state = mock();
     state.events.push(Event::GetParam(param));
     if state.plan.version_fails {
+        state.last_error = state.plan.fail_code;
         return binding::FALSE;
     }
     let version = match param {
@@ -267,7 +326,14 @@ extern "C" fn mock_get_param(_handle: Handle, param: Param, value: *mut u64) -> 
     unsafe {
         *value = version;
     }
+    state.last_error = 0;
     binding::TRUE
+}
+
+extern "system" fn mock_get_last_error() -> u32 {
+    let mut state = mock();
+    state.events.push(Event::GetLastError);
+    state.last_error
 }
 
 fn mock_binding() -> WinDivertBinding {
@@ -279,6 +345,7 @@ fn mock_binding() -> WinDivertBinding {
         mock_close,
         mock_set_param,
         mock_get_param,
+        mock_get_last_error,
     )
 }
 
@@ -570,7 +637,12 @@ fn queue_limit_reinjects_the_overflow_packet_direct() {
 
     // Второй пакет не помещается в очередь in-flight и уходит direct, после
     // чего mock сообщает, что пакетов больше нет.
-    assert_eq!(source.recv(), Err(DivertError::Recv));
+    assert_eq!(
+        source.recv(),
+        Err(DivertError::Recv {
+            code: DEFAULT_FAIL_CODE
+        })
+    );
 
     let stats = source.stats();
     assert_eq!(stats.captured, 2);
@@ -665,7 +737,12 @@ fn open_failure_is_reported_without_close() {
 
     let config = ServiceConfig::default();
     let error = WindowsPacketSource::open(mock_binding(), &config).expect_err("open must fail");
-    assert_eq!(error, DivertError::Open);
+    assert_eq!(
+        error,
+        DivertError::Open {
+            code: DEFAULT_FAIL_CODE
+        }
+    );
 
     let state = mock();
     assert!(matches!(state.events[0], Event::Open { .. }));
@@ -703,7 +780,13 @@ fn version_read_failure_is_reported_and_closed() {
 
     let config = ServiceConfig::default();
     let error = WindowsPacketSource::open(mock_binding(), &config).expect_err("version read");
-    assert_eq!(error, DivertError::Param(binding::param::VERSION_MAJOR));
+    assert_eq!(
+        error,
+        DivertError::Param {
+            param: binding::param::VERSION_MAJOR,
+            code: DEFAULT_FAIL_CODE,
+        }
+    );
 
     let state = mock();
     assert!(state
@@ -719,7 +802,13 @@ fn set_param_failure_closes_the_handle() {
 
     let config = ServiceConfig::default();
     let error = WindowsPacketSource::open(mock_binding(), &config).expect_err("set param");
-    assert_eq!(error, DivertError::Param(binding::param::QUEUE_LENGTH));
+    assert_eq!(
+        error,
+        DivertError::Param {
+            param: binding::param::QUEUE_LENGTH,
+            code: DEFAULT_FAIL_CODE,
+        }
+    );
 
     let state = mock();
     let closes = state
@@ -739,10 +828,20 @@ fn systematic_recv_errors_close_the_handle() {
     let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
 
     for _ in 0..7 {
-        assert_eq!(source.recv(), Err(DivertError::Recv));
+        assert_eq!(
+            source.recv(),
+            Err(DivertError::Recv {
+                code: DEFAULT_FAIL_CODE
+            })
+        );
         assert!(source.is_open(), "transient errors keep the handle");
     }
-    assert_eq!(source.recv(), Err(DivertError::Recv));
+    assert_eq!(
+        source.recv(),
+        Err(DivertError::Recv {
+            code: DEFAULT_FAIL_CODE
+        })
+    );
     assert!(!source.is_open(), "systematic errors close the handle");
     assert!(source.recv().expect("closed source").is_none());
 
@@ -768,4 +867,268 @@ fn synthetic_record_without_capture_is_still_sent() {
     let state = mock();
     assert_eq!(sends(&state.events).len(), 1);
     assert_eq!(source.stats().sent, 1);
+}
+
+/// Индекс первого события, удовлетворяющего предикату.
+fn position(events: &[Event], matches: impl Fn(&Event) -> bool) -> usize {
+    events
+        .iter()
+        .position(matches)
+        .expect("the event must be logged")
+}
+
+#[test]
+fn queue_length_from_config_is_clamped_before_set_param() {
+    for (requested, expected) in [
+        (1u32, 32u64),
+        (31, 32),
+        (32, 32),
+        (4_096, 4_096),
+        (16_384, 16_384),
+        (16_385, 16_384),
+        (65_536, 16_384),
+    ] {
+        let _serial = reset();
+        let mut config = ServiceConfig::default();
+        config.queue.capacity = requested;
+
+        let source = WindowsPacketSource::open(mock_binding(), &config).unwrap_or_else(|error| {
+            panic!("capacity {requested} must be clamped and accepted, got {error}")
+        });
+        assert!(source.is_open());
+
+        let passed = {
+            let state = mock();
+            state
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::SetParam { param, value } if *param == binding::param::QUEUE_LENGTH => {
+                        Some(*value)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<u64>>()
+        };
+        assert_eq!(
+            passed,
+            vec![expected],
+            "capacity {requested} must reach SetParam as {expected}"
+        );
+        source.close();
+    }
+}
+
+#[test]
+fn effective_queue_length_is_clamped_to_the_driver_range() {
+    assert_eq!(
+        effective_queue_length(0),
+        binding::param_range::QUEUE_LENGTH_MIN
+    );
+    assert_eq!(effective_queue_length(31), 32);
+    assert_eq!(effective_queue_length(32), 32);
+    assert_eq!(effective_queue_length(16_384), 16_384);
+    assert_eq!(effective_queue_length(16_385), 16_384);
+    assert_eq!(effective_queue_length(65_536), 16_384);
+}
+
+#[test]
+fn open_failure_carries_access_denied_before_cleanup() {
+    let _serial = reset();
+    {
+        let mut state = mock();
+        state.plan.open_fails = true;
+        state.plan.fail_code = 5;
+    }
+
+    let config = ServiceConfig::default();
+    let error = WindowsPacketSource::open(mock_binding(), &config).expect_err("open must fail");
+    assert_eq!(error, DivertError::Open { code: 5 });
+    assert!(
+        error.to_string().contains("access denied"),
+        "the operator needs the reason, got: {error}"
+    );
+
+    let state = mock();
+    let failed = position(&state.events, |event| matches!(event, Event::Open { .. }));
+    assert_eq!(
+        state.events.get(failed + 1),
+        Some(&Event::GetLastError),
+        "GetLastError must be read straight after the failing call"
+    );
+}
+
+#[test]
+fn invalid_image_hash_from_open_is_reported() {
+    let _serial = reset();
+    {
+        let mut state = mock();
+        state.plan.open_fails = true;
+        state.plan.fail_code = 577;
+    }
+
+    let config = ServiceConfig::default();
+    let error = WindowsPacketSource::open(mock_binding(), &config).expect_err("open must fail");
+    assert_eq!(error, DivertError::Open { code: 577 });
+    assert!(
+        error.to_string().contains("invalid image hash"),
+        "a bad driver signature must be named, got: {error}"
+    );
+}
+
+#[test]
+fn set_param_failure_keeps_its_code_through_shutdown_and_close() {
+    let _serial = reset();
+    {
+        let mut state = mock();
+        state.plan.set_param_fails = true;
+        state.plan.fail_code = 5;
+    }
+
+    let config = ServiceConfig::default();
+    let error = WindowsPacketSource::open(mock_binding(), &config).expect_err("set param");
+    assert_eq!(
+        error,
+        DivertError::Param {
+            param: binding::param::QUEUE_LENGTH,
+            code: 5,
+        }
+    );
+
+    let state = mock();
+    let failed = position(&state.events, |event| {
+        matches!(
+            event,
+            Event::SetParam { param, .. } if *param == binding::param::QUEUE_LENGTH
+        )
+    });
+    assert_eq!(
+        state.events.get(failed + 1),
+        Some(&Event::GetLastError),
+        "the code must be read before shutdown/close overwrite it"
+    );
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Close))
+            .count(),
+        1,
+        "the failed handle is still released exactly once"
+    );
+}
+
+#[test]
+fn missing_driver_service_is_reported_for_recv() {
+    let _serial = reset();
+    {
+        let mut state = mock();
+        state.plan.fail_recv_forever = true;
+        state.plan.fail_code = 1060;
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let error = source.recv().expect_err("recv must fail");
+    assert_eq!(error, DivertError::Recv { code: 1060 });
+    assert!(
+        error.to_string().contains("service does not exist"),
+        "a missing driver service must be named, got: {error}"
+    );
+
+    let state = mock();
+    let failed = position(&state.events, |event| matches!(event, Event::Recv));
+    assert_eq!(
+        state.events.get(failed + 1),
+        Some(&Event::GetLastError),
+        "GetLastError must be read straight after the failing recv"
+    );
+}
+
+#[test]
+fn send_failure_carries_the_win32_code() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"denied");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((packet.clone(), capture_address(81, 0)));
+        state.plan.send_failures = 1;
+        state.plan.fail_code = 5;
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let captured = source.recv().expect("recv").expect("packet");
+    let mut sink = source.sink();
+    let error = sink.send(&captured).expect_err("send must fail");
+    assert_eq!(error, DivertError::Send { code: 5 });
+    assert!(
+        error.to_string().contains("access denied"),
+        "the operator needs the reason, got: {error}"
+    );
+
+    let state = mock();
+    let failed = position(&state.events, |event| matches!(event, Event::Send { .. }));
+    assert_eq!(
+        state.events.get(failed + 1),
+        Some(&Event::GetLastError),
+        "GetLastError must be read straight after the failing send"
+    );
+}
+
+#[test]
+fn win32_reason_names_the_documented_codes() {
+    for (code, expected) in [
+        (5, "access denied"),
+        (577, "invalid image hash"),
+        (1060, "service does not exist"),
+    ] {
+        let reason = win32_reason(code).unwrap_or_else(|| panic!("code {code} must be described"));
+        assert!(reason.contains(expected), "code {code}: {reason}");
+    }
+    assert_eq!(
+        win32_reason(0),
+        None,
+        "zero is not a WinDivert failure code"
+    );
+}
+
+#[test]
+fn generated_filter_reaches_the_driver_as_a_nul_terminated_c_string() {
+    let _serial = reset();
+    let config = ServiceConfig::default();
+    let filter = build_filter(&config);
+    let c_string = filter_cstring(&filter).expect("the generated filter contains no interior NUL");
+
+    assert_eq!(c_string.as_bytes(), filter.as_bytes());
+    assert_eq!(c_string.as_bytes_with_nul().last(), Some(&0));
+
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let passed = {
+        let state = mock();
+        state.events.iter().find_map(|event| match event {
+            Event::Open { filter, .. } => Some(filter.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        passed.as_deref(),
+        Some(c_string.to_str().expect("the generated filter is ASCII")),
+        "the driver receives exactly the CString bytes"
+    );
+    source.close();
+}
+
+#[test]
+fn interior_nul_filter_is_rejected_before_the_driver_call() {
+    let _serial = reset();
+    let error = filter_cstring("tcp.DstPort == 80\0 and tcp.Syn").expect_err("interior NUL");
+    assert_eq!(error, DivertError::FilterNul);
+    assert!(
+        mock().events.is_empty(),
+        "a rejected filter must not reach the driver"
+    );
 }
