@@ -4,7 +4,9 @@
 //! пакет без изменений. Pipeline не знает о Windows, драйвере, сети и времени
 //! ожидания: все порты приходят из traits, поэтому тесты полностью детерминированы.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use adpi_model::{
     AuditCategory, AuditEvent, Decision, DomainName, FlowKey, PacketAddr, PacketDirection,
@@ -39,6 +41,7 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     resolver: Resolver,
     controller: Policy,
     flows: FlowTable,
+    direct_flows: HashMap<FlowKey, Duration>,
     paused: bool,
     shutdown: bool,
 }
@@ -71,6 +74,7 @@ where
             resolver,
             controller: DirectController,
             flows,
+            direct_flows: HashMap::new(),
             paused: false,
             shutdown: false,
         }
@@ -101,6 +105,7 @@ where
             resolver: self.resolver,
             controller,
             flows: self.flows,
+            direct_flows: self.direct_flows,
             paused: self.paused,
             shutdown: self.shutdown,
         }
@@ -172,11 +177,24 @@ where
         }
 
         let key = view.flow_key();
+        if self
+            .direct_flows
+            .get(&key)
+            .copied()
+            .is_some_and(|until| until > started)
+        {
+            self.metrics.increment("pipeline.sticky_direct", 1);
+            return self.forward(packet);
+        }
+        if self.direct_flows.contains_key(&key) {
+            self.direct_flows.remove(&key);
+        }
+
         let (seq, payload) = match view.tcp() {
             Some(tcp) => (tcp.header.seq, tcp.payload),
             None => return self.forward(packet),
         };
-        let update = match self.flows.get_or_create(key, started) {
+        let mut update = match self.flows.get_or_create(key, started) {
             Some(entry) => entry.observe_segment(seq, payload),
             None => {
                 self.metrics.increment("pipeline.flow_overflow", 1);
@@ -184,17 +202,18 @@ where
             }
         };
 
-        let domain = self
+        let mut domain = self
             .flows
             .lookup(&key, started)
             .and_then(|entry| entry.domain())
-            .cloned()
-            .or_else(
-                || match classify_by_ip(&self.resolver, IpAddr::V4(view.ipv4().dst)) {
-                    classification if classification.is_known() => classification.domain().cloned(),
-                    _ => None,
-                },
-            );
+            .cloned();
+        if domain.is_none() {
+            let cached = classify_by_ip(&self.resolver, IpAddr::V4(view.ipv4().dst));
+            if cached.is_known() {
+                domain = cached.domain().cloned();
+                update = self.flows.update(key, started, cached);
+            }
+        }
 
         let Some(domain) = domain else {
             return self.forward(packet);
@@ -207,6 +226,18 @@ where
         if self.config.handshake_budget.is_zero() || elapsed > self.config.handshake_budget {
             self.metrics.increment("pipeline.time_budget_exceeded", 1);
             self.flows.remove(&key);
+            if self.config.flow_capacity > 0
+                && !self.direct_flows.contains_key(&key)
+                && self.direct_flows.len() >= self.config.flow_capacity
+            {
+                if let Some((oldest, _)) = self.direct_flows.iter().min_by_key(|(_, until)| **until)
+                {
+                    let oldest = *oldest;
+                    self.direct_flows.remove(&oldest);
+                }
+            }
+            self.direct_flows
+                .insert(key, started.saturating_add(self.config.flow_ttl));
             return self.forward(packet);
         }
 
@@ -247,14 +278,17 @@ where
             return self.forward(plan.original);
         }
 
-        for output in &plan.outputs {
+        for (index, output) in plan.outputs.iter().enumerate() {
             let packet = packet_from_output(output);
-            if let Err(_error) = self.sink.send(&packet) {
+            if let Err(error) = self.sink.send(&packet) {
                 self.metrics.increment("pipeline.sink_errors", 1);
-                if let Err(fallback) = self.sink.send(&plan.original) {
-                    return Err(PipelineError::Sink(fallback));
+                if index == 0 {
+                    if let Err(fallback) = self.sink.send(&plan.original) {
+                        return Err(PipelineError::Sink(fallback));
+                    }
+                    return Ok(PipelineStep::Forwarded(plan.original));
                 }
-                return Ok(PipelineStep::Forwarded(plan.original));
+                return Err(PipelineError::Sink(error));
             }
         }
         for output in &plan.fake_packets {

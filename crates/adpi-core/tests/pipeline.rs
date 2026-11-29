@@ -1,5 +1,7 @@
 //! Integration-тесты сквозного fail-open packet pipeline.
 
+use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use adpi_core::pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineStep};
@@ -263,4 +265,229 @@ fn shutdown_stops_reading_the_source() {
         PipelineStep::Shutdown
     );
     assert!(pipeline.sink().is_empty());
+}
+
+struct ScriptedClock {
+    times: std::cell::RefCell<VecDeque<Duration>>,
+}
+
+impl ScriptedClock {
+    fn new(times: impl IntoIterator<Item = Duration>) -> Self {
+        Self {
+            times: std::cell::RefCell::new(times.into_iter().collect()),
+        }
+    }
+}
+
+impl adpi_core::Clock for ScriptedClock {
+    fn now(&self) -> Duration {
+        self.times
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        1_700_000_000_000
+    }
+}
+
+struct FailAtSink {
+    fail_at: usize,
+    calls: usize,
+    packets: Vec<PacketRecord>,
+}
+
+impl PacketSink for FailAtSink {
+    type Error = ();
+
+    fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+        self.calls += 1;
+        if self.calls == self.fail_at {
+            return Err(());
+        }
+        self.packets.push(packet.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn timeout_keeps_the_whole_flow_direct() {
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            handshake_budget: Duration::from_millis(5),
+            ..config()
+        },
+        FakePacketSource::new([input.clone(), input]),
+        FakePacketSink::new(),
+        ScriptedClock::new([
+            Duration::ZERO,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        ]),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(AllowController {
+        strategy: StrategyId::new("split"),
+    });
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert_eq!(pipeline.sink().len(), 2);
+}
+
+#[test]
+fn resolver_cache_can_classify_a_flow_without_sni_or_host() {
+    let input = generate::tcp_packet(80, 1, 0x18, b"GET / HTTP/1.1\r\n\r\n");
+    let mut resolver = InMemoryResolver::new();
+    resolver.insert(
+        IpAddr::V4(generate::SERVER_IP.into()),
+        DomainName::parse(generate::ALLOWED_HOST).unwrap(),
+    );
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        resolver,
+    )
+    .with_controller(AllowController {
+        strategy: StrategyId::new("split"),
+    });
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+}
+
+#[test]
+fn known_domain_with_direct_decision_is_forwarded() {
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let expected = input.clone();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(adpi_core::pipeline::DirectController);
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(expected.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[expected]);
+}
+
+#[test]
+fn probe_decision_applies_the_strategy() {
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(ProbeController);
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+}
+
+#[test]
+fn flow_overflow_and_unknown_strategy_fail_open() {
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let expected = input.clone();
+    let mut overflow = Pipeline::new(
+        PipelineConfig {
+            flow_capacity: 0,
+            ..config()
+        },
+        FakePacketSource::new([input.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(AllowController {
+        strategy: StrategyId::new("split"),
+    });
+    assert_eq!(
+        overflow.run_next().unwrap(),
+        PipelineStep::Forwarded(expected.clone())
+    );
+
+    let mut unknown = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(UnknownStrategyController);
+    assert_eq!(
+        unknown.run_next().unwrap(),
+        PipelineStep::Forwarded(expected)
+    );
+}
+
+#[test]
+fn partial_transform_send_does_not_resend_the_original() {
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FailAtSink {
+            fail_at: 2,
+            calls: 0,
+            packets: Vec::new(),
+        },
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(AllowController {
+        strategy: StrategyId::new("split"),
+    });
+
+    assert!(matches!(pipeline.run_next(), Err(PipelineError::Sink(_))));
+    assert_eq!(pipeline.sink().packets.len(), 1);
+}
+
+struct ProbeController;
+
+impl Controller for ProbeController {
+    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+        Decision::Probe(StrategyId::new("split"))
+    }
+
+    fn observe(&self, _event: &AuditEvent) {}
+}
+
+struct UnknownStrategyController;
+
+impl Controller for UnknownStrategyController {
+    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+        Decision::Apply(StrategyId::new("missing"))
+    }
+
+    fn observe(&self, _event: &AuditEvent) {}
 }
