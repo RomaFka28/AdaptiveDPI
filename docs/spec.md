@@ -156,6 +156,12 @@ WinDivert по умолчанию удаляет перехваченный па
 - `pipeline.fail_open.reassembled` — домен получен пересборкой, преобразование недоступно;
 - `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open.
 
+Аудит-записи получают `timestamp_ms` из wall clock. Значение `0` — существующий
+sentinel «время неизвестно»: pipeline пишет его, когда clock паникует, вместо
+выдуманного текущего момента. Такие записи нельзя упорядочивать по timestamp —
+порядок задаёт append-порядок журнала, а число неизвестных времён видно по
+`pipeline.clock_errors`.
+
 ## 9. Acceptance criteria MVP
 
 - fmt, clippy, unit, integration, property и contract тесты зелёные.

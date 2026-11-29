@@ -1401,6 +1401,119 @@ fn ip_literal_sni_is_not_replaced_by_resolver_cache() {
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
 }
 
+#[test]
+fn ip_literal_host_forms_never_reach_resolver_or_strategy() {
+    for host in [
+        "1.2.3.4.",
+        "[::1]",
+        "[2001:db8::1]",
+        "[2001:db8::1]:8443",
+        "2001:db8::1",
+        "::1",
+    ] {
+        let (resolver, _, calls) = counting_resolver(generate::ALLOWED_HOST, true);
+        let syn = generate::tcp_packet(generate::HTTP_PORT, 1, 0x02, b"");
+        let input = generate::http_get(host, 2);
+        let expected = input.clone();
+        let mut pipeline = Pipeline::new(
+            config(),
+            FakePacketSource::new([syn.clone(), input]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            resolver,
+        )
+        .with_controller(TestController::apply("split"));
+
+        assert_eq!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(syn.clone())
+        );
+        assert_eq!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(expected.clone()),
+            "Host {host} is an IP literal, not a domain strategy target"
+        );
+        assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+        assert_eq!(
+            calls.get(),
+            0,
+            "Host {host} must not trigger resolver fallback"
+        );
+        assert_eq!(pipeline.controller().decisions(), 0);
+        assert!(pipeline.controller().events().is_empty());
+    }
+}
+
+#[test]
+fn ip_literal_sni_forms_never_reach_resolver_or_strategy() {
+    for host in ["1.2.3.4.", "[::1]", "[2001:db8::1]:8443", "2001:db8::1"] {
+        let (resolver, _, calls) = counting_resolver(generate::ALLOWED_HOST, true);
+        let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+        let input = generate::tls_client_hello(host, 2);
+        let expected = input.clone();
+        let mut pipeline = Pipeline::new(
+            config(),
+            FakePacketSource::new([syn.clone(), input]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            resolver,
+        )
+        .with_controller(TestController::apply("split"));
+
+        assert_eq!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(syn.clone())
+        );
+        assert_eq!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(expected.clone()),
+            "SNI {host} is an IP literal, not a domain strategy target"
+        );
+        assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+        assert_eq!(
+            calls.get(),
+            0,
+            "SNI {host} must not trigger resolver fallback"
+        );
+        assert_eq!(pipeline.controller().decisions(), 0);
+        assert!(pipeline.controller().events().is_empty());
+    }
+}
+
+#[test]
+fn trailing_dot_fqdn_still_beats_the_resolver_cache() {
+    let (resolver, _, calls) = counting_resolver("cdn.example", true);
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1, 0x02, b"");
+    let input = generate::http_get("Example.COM.", 2);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        resolver,
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    let events = pipeline.controller().events();
+    assert_eq!(
+        events[0].domain.as_ref().map(DomainName::as_str),
+        Some(generate::ALLOWED_HOST)
+    );
+    assert_eq!(
+        calls.get(),
+        0,
+        "a trailing-dot FQDN is a domain and must beat the cache"
+    );
+}
+
 /// Копирует пакет на другой клиентский порт, сохраняя остальной пятикортеж.
 fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
     packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());

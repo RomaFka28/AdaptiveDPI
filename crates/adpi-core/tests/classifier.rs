@@ -299,6 +299,24 @@ fn ipv4_literal_host_is_not_a_domain() {
 }
 
 #[test]
+fn ip_literal_authority_forms_report_a_distinct_error() {
+    for host in [
+        "1.2.3.4.",
+        "[::1]",
+        "[2001:db8::1]:8443",
+        "2001:db8::1",
+        "::1",
+    ] {
+        let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        assert_eq!(
+            extract_http_host(request.as_bytes()),
+            Err(HttpError::IpLiteral),
+            "Host {host} must be reported as an IP literal"
+        );
+    }
+}
+
+#[test]
 fn unknown_port_is_never_classified() {
     assert_eq!(
         classify_payload(8443, &client_hello("example.com")).domain,

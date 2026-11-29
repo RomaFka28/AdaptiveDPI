@@ -238,6 +238,7 @@ pub(crate) fn segment_outcome(dst_port: u16, payload: &[u8]) -> SegmentOutcome {
         HTTP_PORT => match extract_http_host(payload) {
             Ok(host) => known(host, ClassificationEvidence::HttpHost),
             Err(HttpError::Truncated) => SegmentOutcome::Incomplete,
+            Err(HttpError::IpLiteral) => SegmentOutcome::NonDomain,
             Err(_) => SegmentOutcome::Unclassified,
         },
         _ => SegmentOutcome::Unclassified,
@@ -249,13 +250,39 @@ pub(crate) fn segment_outcome(dst_port: u16, payload: &[u8]) -> SegmentOutcome {
 /// IP-литерал — это не «мусор», а законченный ответ без домена, поэтому он
 /// получает отдельный исход NonDomain.
 fn known(host: &str, evidence: ClassificationEvidence) -> SegmentOutcome {
-    if host.parse::<IpAddr>().is_ok() {
+    if is_ip_literal(host) {
         return SegmentOutcome::NonDomain;
     }
     match DomainName::parse(host) {
         Ok(domain) => SegmentOutcome::Known(Classification::known(domain, evidence)),
         Err(_) => SegmentOutcome::Unclassified,
     }
+}
+
+/// true, когда имя хоста — IP-литерал в одной из authority-форм.
+///
+/// Хвостовая точка допустима и в FQDN, и в записи адреса, а IPv6-литерал может
+/// прийти в скобках и с портом: "1.2.3.4.", "[::1]", "[2001:db8::1]:8443".
+/// Такие значения не домены, хотя DomainName::parse способен принять
+/// "1.2.3.4." за имя.
+fn is_ip_literal(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let candidate = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((inner, tail)) => {
+                let port = tail.strip_prefix(':').unwrap_or(tail);
+                if !tail.is_empty()
+                    && (port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
+                {
+                    return false;
+                }
+                inner
+            }
+            None => return false,
+        },
+        None => host,
+    };
+    candidate.parse::<IpAddr>().is_ok()
 }
 
 /// Один фрагмент handshake: байты и их смещение от origin.
@@ -419,18 +446,34 @@ mod tests {
     }
 
     #[test]
-    fn ip_literal_names_are_non_domain() {
-        for evidence in [
-            ClassificationEvidence::TlsSni,
-            ClassificationEvidence::HttpHost,
+    fn ip_literal_authority_forms_are_non_domain() {
+        for host in [
+            "1.2.3.4",
+            "1.2.3.4.",
+            "[::1]",
+            "[2001:db8::1]",
+            "[2001:db8::1]:8443",
+            "2001:db8::1",
+            "::1",
         ] {
+            let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
             assert!(
-                matches!(known("1.2.3.4", evidence), SegmentOutcome::NonDomain),
-                "an IP literal under {evidence:?} must not look like garbage"
+                matches!(
+                    segment_outcome(HTTP_PORT, request.as_bytes()),
+                    SegmentOutcome::NonDomain
+                ),
+                "Host {host} must be a non-domain segment"
+            );
+            assert!(
+                matches!(
+                    known(host, ClassificationEvidence::TlsSni),
+                    SegmentOutcome::NonDomain
+                ),
+                "SNI {host} must be a non-domain segment"
             );
         }
         assert!(matches!(
-            known("example.com", ClassificationEvidence::HttpHost),
+            known("example.com.", ClassificationEvidence::HttpHost),
             SegmentOutcome::Known(_)
         ));
         assert!(matches!(
