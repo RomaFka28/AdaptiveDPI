@@ -14,7 +14,7 @@ use adpi_win::service_manager::{
     SERVICE_WAIT_TIMEOUT,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FakeScm {
     elevated: bool,
     state: Mutex<ServiceState>,
@@ -22,6 +22,19 @@ struct FakeScm {
     on_start: Option<ServiceState>,
     on_stop: Option<ServiceState>,
     query_error: Option<ServiceControlError>,
+}
+
+impl Default for FakeScm {
+    fn default() -> Self {
+        Self {
+            elevated: false,
+            state: Mutex::new(ServiceState::Stopped),
+            calls: Mutex::new(Vec::new()),
+            on_start: None,
+            on_stop: None,
+            query_error: None,
+        }
+    }
 }
 
 impl FakeScm {
@@ -115,13 +128,12 @@ fn start_reaches_running() {
     let scm = FakeScm::starting_at(ServiceState::Stopped).starting_to(ServiceState::Running);
     let control = ServiceControl::new(&scm);
 
-    let state = control.start(Duration::from_secs(1)).expect("start succeeds");
+    let state = control
+        .start(Duration::from_secs(1))
+        .expect("start succeeds");
 
     assert_eq!(state, ServiceState::Running);
-    assert_eq!(
-        scm.calls(),
-        vec!["is_elevated", "query", "start", "query"]
-    );
+    assert_eq!(scm.calls(), vec!["is_elevated", "query", "start", "query"]);
 }
 
 #[test]
@@ -147,10 +159,7 @@ fn stop_reaches_stopped() {
     let state = control.stop(Duration::from_secs(1)).expect("stop succeeds");
 
     assert_eq!(state, ServiceState::Stopped);
-    assert_eq!(
-        scm.calls(),
-        vec!["is_elevated", "query", "stop", "query"]
-    );
+    assert_eq!(scm.calls(), vec!["is_elevated", "query", "stop", "query"]);
 }
 
 #[test]
@@ -173,7 +182,9 @@ fn start_when_already_running_is_noop() {
     let scm = FakeScm::starting_at(ServiceState::Running);
     let control = ServiceControl::new(&scm);
 
-    let state = control.start(Duration::from_secs(1)).expect("start is a no-op");
+    let state = control
+        .start(Duration::from_secs(1))
+        .expect("start is a no-op");
 
     assert_eq!(state, ServiceState::Running);
     assert_eq!(scm.calls(), vec!["is_elevated", "query"]);
@@ -184,7 +195,9 @@ fn stop_when_already_stopped_is_noop() {
     let scm = FakeScm::starting_at(ServiceState::Stopped);
     let control = ServiceControl::new(&scm);
 
-    let state = control.stop(Duration::from_secs(1)).expect("stop is a no-op");
+    let state = control
+        .stop(Duration::from_secs(1))
+        .expect("stop is a no-op");
 
     assert_eq!(state, ServiceState::Stopped);
     assert_eq!(scm.calls(), vec!["is_elevated", "query"]);
