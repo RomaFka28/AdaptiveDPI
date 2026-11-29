@@ -72,3 +72,13 @@ fn rejects_empty_domains_and_oversized_log_tail() {
     assert!(parse(["adpi", "log-tail", "0"]).is_err());
     assert!(parse(["adpi", "log-tail", "10001"]).is_err());
 }
+
+#[test]
+fn wildcard_domain_patterns_are_canonicalized() {
+    assert_eq!(
+        parse(["adpi", "domains", "add", "*.Example.COM."])
+            .unwrap()
+            .command,
+        CliCommand::DomainsAdd("*.example.com".to_owned())
+    );
+}

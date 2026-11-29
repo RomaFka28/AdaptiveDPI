@@ -132,7 +132,46 @@ fn config_apply_sends_the_validated_path() {
     assert_eq!(run_with_transport(&cli, &mut transport), ExitCode::Ok);
     assert_eq!(transport.requests.len(), 1);
     match &transport.requests[0].command {
-        Command::Config(ConfigCommand::Apply(path)) => assert_eq!(path, dir.to_str().unwrap()),
+        Command::Config(ConfigCommand::Apply(path)) => {
+            assert_eq!(
+                path,
+                &std::fs::canonicalize(&dir).unwrap().to_string_lossy()
+            )
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn install_and_uninstall_do_not_report_false_success() {
+    let (mut transport, _server) = MemoryTransport::pair();
+    transport.close();
+    assert_eq!(
+        run_with_transport(&parse(["adpi", "install"]).unwrap(), &mut transport),
+        ExitCode::Runtime
+    );
+    assert_eq!(
+        run_with_transport(&parse(["adpi", "uninstall"]).unwrap(), &mut transport),
+        ExitCode::Runtime
+    );
+}
+
+#[test]
+fn config_apply_sends_a_canonical_path() {
+    let dir = temp_dir();
+    copy_valid_config(&dir);
+    let noncanonical = dir.join(".").join("..").join(dir.file_name().unwrap());
+    let cli = parse(["adpi", "config", "apply", noncanonical.to_str().unwrap()]).unwrap();
+    let mut transport = AutoReplyTransport::new();
+    assert_eq!(run_with_transport(&cli, &mut transport), ExitCode::Ok);
+    match &transport.requests[0].command {
+        Command::Config(ConfigCommand::Apply(path)) => {
+            assert_eq!(
+                path,
+                &std::fs::canonicalize(&dir).unwrap().to_string_lossy()
+            )
+        }
         other => panic!("unexpected command: {other:?}"),
     }
     let _ = fs::remove_dir_all(dir);

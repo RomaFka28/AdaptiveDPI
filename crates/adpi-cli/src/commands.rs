@@ -181,9 +181,17 @@ where
 }
 
 fn validate_domain(value: &str) -> Result<String, CliError> {
-    DomainName::parse(value)
-        .map(|domain| domain.as_str().to_owned())
-        .map_err(|error| CliError::Usage(format!("invalid domain: {error}")))
+    let normalized = if let Some(suffix) = value.strip_prefix("*.") {
+        let suffix = DomainName::parse(suffix)
+            .map_err(|error| CliError::Usage(format!("invalid domain pattern: {error}")))?;
+        format!("*.{}", suffix.as_str())
+    } else {
+        DomainName::parse(value)
+            .map_err(|error| CliError::Usage(format!("invalid domain: {error}")))?
+            .as_str()
+            .to_owned()
+    };
+    Ok(normalized)
 }
 
 /// Возвращает справку только по реализованным командам.
@@ -252,24 +260,41 @@ pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode
         CliCommand::Help => return (ExitCode::Ok, render_help()),
         CliCommand::Install => {
             return (
-                ExitCode::Ok,
-                "install plan: AdaptiveDPI, demand start, WinDivert unchanged".to_owned(),
+                ExitCode::Runtime,
+                "install execution not implemented; plan: AdaptiveDPI, demand start, WinDivert unchanged".to_owned(),
             )
         }
         CliCommand::Uninstall => {
             return (
-                ExitCode::Ok,
-                "uninstall plan: AdaptiveDPI only; WinDivert/zapret/routes/DNS unchanged"
-                    .to_owned(),
+                ExitCode::Runtime,
+                "uninstall execution not implemented; plan: AdaptiveDPI only; WinDivert/zapret/routes/DNS unchanged".to_owned(),
             )
         }
         CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) => {
-            if let Err(error) = validate_local_config(Path::new(path)) {
+            let canonical = match std::fs::canonicalize(path) {
+                Ok(path) => path,
+                Err(error) => return (ExitCode::Usage, error.to_string()),
+            };
+            if let Err(error) = validate_local_config(&canonical) {
                 return (ExitCode::Usage, error.to_string());
             }
             if matches!(cli.command, CliCommand::ConfigValidate(_)) {
-                return (ExitCode::Ok, "configuration valid".to_owned());
+                let output = if cli.json {
+                    serde_json::to_string(&serde_json::json!({"status":"valid"}))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                } else {
+                    "configuration valid".to_owned()
+                };
+                return (ExitCode::Ok, output);
             }
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                request_id: REQUEST_ID,
+                command: Command::Config(ConfigCommand::Apply(
+                    canonical.to_string_lossy().into_owned(),
+                )),
+            };
+            return execute_request(request, transport, cli.json);
         }
         _ => {}
     }
@@ -320,7 +345,7 @@ fn execute_request(
         Ok(RecvFrame::WouldBlock) => {
             return (ExitCode::Runtime, "service did not respond".to_owned())
         }
-        Ok(RecvFrame::Closed) => return (ExitCode::Runtime, "service is not running".to_owned()),
+        Ok(RecvFrame::Closed) => return (ExitCode::Runtime, "IPC transport is closed".to_owned()),
         Err(error) => return (ExitCode::Runtime, error.to_string()),
     };
     match response.result {
