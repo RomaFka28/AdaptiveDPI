@@ -10,16 +10,20 @@
 //! embedded copy and checks its shape without touching any binary.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use adpi_win::installer_windows::{
-    pinned_windivert_trust_anchor, read_windivert_record, sha256_file_hex, uninstall_windivert,
-    VerifiedWindivertFile, VerifiedWindivertPackage, WindivertInstallOptions, WindivertInstaller,
+    pinned_windivert_trust_anchor, read_windivert_record, sha256_file_hex, system_powershell_path,
+    uninstall_windivert_with_anchor, ScriptWindivertVerifier, VerifiedWindivertFile,
+    VerifiedWindivertPackage, WindivertInstallOptions, WindivertInstallRecord, WindivertInstaller,
     WindivertPackageKind, WindivertPackageVerifier, WindivertSelfTest, WindivertTrustAnchor,
-    WINDIVERT_DLL_FILE, WINDIVERT_LICENSE_FILE, WINDIVERT_NOTICE_FILE, WINDIVERT_RECORD_FILE,
-    WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SYS_FILE,
+    WINDIVERT_DLL_FILE, WINDIVERT_LICENSE_FILE, WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT,
+    WINDIVERT_RECORD_FILE, WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT,
+    WINDIVERT_SYS_FILE,
 };
+use adpi_win::installer_windows::{set_dacl_sddl, INSTALL_ROOT_SDDL};
 use adpi_win::ServiceControlError;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -32,26 +36,41 @@ fn temp_dir(tag: &str) -> PathBuf {
     ))
 }
 
-const PACKAGE_FILES: [(&str, &[u8]); 5] = [
+const PACKAGE_FILES: [(&str, &[u8]); 3] = [
     (WINDIVERT_DLL_FILE, b"synthetic user-mode DLL bytes"),
     (WINDIVERT_SYS_FILE, b"synthetic driver image bytes"),
     (
         WINDIVERT_LICENSE_FILE,
         b"GNU Lesser General Public License, version 3",
     ),
-    (
-        WINDIVERT_NOTICE_FILE,
-        b"WinDivert notice, synthetic fixture",
-    ),
+];
+
+const DOCUMENT_FILES: [(&str, &[u8]); 2] = [
+    (WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT.as_bytes()),
     (
         WINDIVERT_SOURCE_OFFER_FILE,
-        b"written offer for source, synthetic fixture",
+        WINDIVERT_SOURCE_OFFER_TEXT.as_bytes(),
     ),
 ];
+
+const INSTALL_FILES: [&str; 5] = [
+    WINDIVERT_DLL_FILE,
+    WINDIVERT_SYS_FILE,
+    WINDIVERT_LICENSE_FILE,
+    WINDIVERT_NOTICE_FILE,
+    WINDIVERT_SOURCE_OFFER_FILE,
+];
+
+const TEST_PACKAGE_SIZE: u64 = 4242;
+
+fn test_package_sha256() -> String {
+    "0".repeat(64)
+}
 
 struct Fixture {
     root: PathBuf,
     package: PathBuf,
+    documents: PathBuf,
     install_root: PathBuf,
     data_root: PathBuf,
 }
@@ -60,17 +79,23 @@ impl Fixture {
     fn new(tag: &str) -> Self {
         let root = temp_dir(tag);
         let package = root.join("package");
+        let documents = root.join("documents");
         let install_root = root.join("ProgramFiles").join("AdaptiveDPI");
         let data_root = root.join("ProgramData").join("AdaptiveDPI");
         std::fs::create_dir_all(&package).expect("package directory");
+        std::fs::create_dir_all(&documents).expect("document staging directory");
         std::fs::create_dir_all(&install_root).expect("install root");
         std::fs::create_dir_all(&data_root).expect("data root");
         for (name, bytes) in PACKAGE_FILES {
             std::fs::write(package.join(name), bytes).expect("package fixture file");
         }
+        for (name, bytes) in DOCUMENT_FILES {
+            std::fs::write(documents.join(name), bytes).expect("staged document");
+        }
         Self {
             root,
             package,
+            documents,
             install_root,
             data_root,
         }
@@ -109,28 +134,43 @@ impl Fixture {
                 anchor.x64.sys_size = size;
             }
         }
+        anchor.package_sha256 = test_package_sha256();
+        anchor.package_size = TEST_PACKAGE_SIZE;
         anchor
     }
 
     fn verified(&self) -> VerifiedWindivertPackage {
-        let files = PACKAGE_FILES
+        let files = INSTALL_FILES
             .iter()
-            .map(|(name, _)| self.verified_file(name))
+            .map(|name| self.verified_file(name))
             .collect();
         VerifiedWindivertPackage::new(
-            WindivertPackageKind::Directory,
-            None,
-            None,
+            WindivertPackageKind::Zip,
+            Some(test_package_sha256()),
+            Some(TEST_PACKAGE_SIZE),
             self.package.clone(),
             files,
             "043589F75FCE2795E7F2CC3E526D46784D5DDAB3".to_owned(),
         )
+        .with_documents_root(self.documents.clone())
     }
 
     fn verified_file(&self, name: &str) -> VerifiedWindivertFile {
-        let path = self.package.join(name);
+        let path = if name == WINDIVERT_NOTICE_FILE || name == WINDIVERT_SOURCE_OFFER_FILE {
+            self.documents.join(name)
+        } else {
+            self.package.join(name)
+        };
         let (sha256, size) = sha256_file_hex(&path).expect("synthetic file digest");
         VerifiedWindivertFile::new(name.to_owned(), path, sha256, size)
+    }
+
+    fn source_file(&self, name: &str) -> PathBuf {
+        if name == WINDIVERT_NOTICE_FILE || name == WINDIVERT_SOURCE_OFFER_FILE {
+            self.documents.join(name)
+        } else {
+            self.package.join(name)
+        }
     }
 
     fn install_file(&self, name: &str) -> PathBuf {
@@ -329,7 +369,7 @@ fn a_mismatched_archive_publisher_or_binary_is_refused_before_any_write() {
         match variant {
             "archive" => {
                 verified.kind = WindivertPackageKind::Zip;
-                verified.package_sha256 = Some("0".repeat(64));
+                verified.package_sha256 = Some("1".repeat(64));
                 verified.package_size = Some(anchor.package_size);
             }
             "publisher" => {
@@ -367,7 +407,7 @@ fn a_missing_licence_notice_or_source_offer_is_refused() {
     ] {
         let fixture = Fixture::new("missing-document");
         let verified = fixture.verified();
-        std::fs::remove_file(fixture.package.join(missing)).expect("document is removed");
+        std::fs::remove_file(fixture.source_file(missing)).expect("document is removed");
         let verifier = FakeVerifier::accepting(verified);
         let self_test = FakeSelfTest::new(SelfTestMode::Accept);
         let anchor = fixture.anchor();
@@ -455,17 +495,21 @@ fn install_records_names_and_hashes() {
     let record = read_windivert_record(&fixture.record_path()).expect("record parses");
     assert_eq!(record.product, "WinDivert");
     assert_eq!(record.version, anchor.version);
-    assert_eq!(record.package_kind, "directory");
-    assert!(record.package_sha256.is_none());
+    assert_eq!(record.package_kind, "zip");
+    assert_eq!(
+        record.package_sha256.as_deref(),
+        Some(test_package_sha256().as_str())
+    );
+    assert_eq!(record.package_size, Some(TEST_PACKAGE_SIZE));
     assert_eq!(record.files.len(), 5);
-    for (name, bytes) in PACKAGE_FILES {
+    for name in INSTALL_FILES {
         let entry = record
             .files
             .iter()
             .find(|file| file.name == name)
             .unwrap_or_else(|| panic!("{name} is recorded"));
-        assert_eq!(entry.size, bytes.len() as u64);
-        let (expected, _) = sha256_file_hex(&fixture.install_file(name)).expect("digest");
+        let (expected, size) = sha256_file_hex(&fixture.install_file(name)).expect("digest");
+        assert_eq!(entry.size, size);
         assert_eq!(entry.sha256, expected);
     }
 }
@@ -483,7 +527,8 @@ fn uninstall_removes_only_recorded_files_and_preserves_a_foreign_dll() {
         .expect("foreign DLL is added after install");
 
     let report =
-        uninstall_windivert(&fixture.install_root, &fixture.data_root).expect("uninstall succeeds");
+        uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+            .expect("uninstall succeeds");
 
     assert_eq!(report.removed.len(), 5);
     assert_eq!(report.preserved, vec!["Foreign.dll".to_owned()]);
@@ -492,7 +537,7 @@ fn uninstall_removes_only_recorded_files_and_preserves_a_foreign_dll() {
         b"foreign DLL"
     );
     assert!(!fixture.record_path().exists(), "the record is removed");
-    for (name, _) in PACKAGE_FILES {
+    for name in INSTALL_FILES {
         assert!(
             !fixture.install_file(name).exists(),
             "{name} is removed by uninstall"
@@ -516,7 +561,8 @@ fn uninstall_preserves_a_recorded_name_with_foreign_content() {
     .expect("foreign DLL replaces the recorded one");
 
     let report =
-        uninstall_windivert(&fixture.install_root, &fixture.data_root).expect("uninstall succeeds");
+        uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+            .expect("uninstall succeeds");
 
     assert_eq!(report.preserved, vec![WINDIVERT_DLL_FILE.to_owned()]);
     assert_eq!(
@@ -582,4 +628,305 @@ fn fixture_bytes_look_like_a_real_binary() -> bool {
     PACKAGE_FILES
         .iter()
         .any(|(_, bytes)| bytes.starts_with(b"MZ"))
+}
+
+#[test]
+fn a_directory_package_is_refused_by_install() {
+    let fixture = Fixture::new("directory-refused");
+    let anchor = fixture.anchor();
+    let mut verified = fixture.verified();
+    verified.kind = WindivertPackageKind::Directory;
+    verified.package_sha256 = None;
+    verified.package_size = None;
+    let verifier = FakeVerifier::accepting(verified);
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+
+    let error = installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect_err("an extracted directory must never be installed");
+
+    assert!(
+        error.to_string().contains("zip") || error.to_string().contains("directory"),
+        "{error}"
+    );
+    fixture.assert_no_install_files();
+}
+
+#[test]
+fn an_unverified_zip_package_is_refused() {
+    let fixture = Fixture::new("unverified-zip");
+    let anchor = fixture.anchor();
+    let mut verified = fixture.verified();
+    verified.package_sha256 = None;
+    verified.package_size = None;
+    let verifier = FakeVerifier::accepting(verified);
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+
+    let error = installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect_err("a zip without a verified archive digest must be refused");
+
+    assert!(error.to_string().contains("SHA-256"), "{error}");
+    fixture.assert_no_install_files();
+}
+
+#[test]
+fn authored_notice_and_source_offer_are_copied_from_staging() {
+    let fixture = Fixture::new("authored-documents");
+    assert!(
+        !fixture.package.join(WINDIVERT_NOTICE_FILE).exists(),
+        "the synthetic archive deliberately has no notice"
+    );
+    assert!(
+        !fixture.package.join(WINDIVERT_SOURCE_OFFER_FILE).exists(),
+        "the synthetic archive deliberately has no source offer"
+    );
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("staged authored documents install");
+
+    assert_eq!(
+        std::fs::read_to_string(fixture.install_file(WINDIVERT_NOTICE_FILE)).expect("notice"),
+        WINDIVERT_NOTICE_TEXT
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.install_file(WINDIVERT_SOURCE_OFFER_FILE))
+            .expect("source offer"),
+        WINDIVERT_SOURCE_OFFER_TEXT
+    );
+    let record = read_windivert_record(&fixture.record_path()).expect("record");
+    for name in [WINDIVERT_NOTICE_FILE, WINDIVERT_SOURCE_OFFER_FILE] {
+        let entry = record
+            .files
+            .iter()
+            .find(|file| file.name == name)
+            .unwrap_or_else(|| panic!("{name} is recorded"));
+        let (sha256, size) = sha256_file_hex(&fixture.install_file(name)).expect("digest");
+        assert_eq!(entry.sha256, sha256);
+        assert_eq!(entry.size, size);
+    }
+}
+
+#[test]
+fn a_license_without_the_lgpl_marker_is_refused() {
+    let fixture = Fixture::new("license-marker");
+    std::fs::write(fixture.package.join(WINDIVERT_LICENSE_FILE), b"proprietary")
+        .expect("replace the license");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+
+    let error = installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect_err("a non-LGPL license must be refused");
+
+    assert!(error.to_string().contains("LGPL"), "{error}");
+    fixture.assert_no_install_files();
+}
+
+#[test]
+fn uninstall_preserves_a_tampered_record_for_a_pinned_file() {
+    let fixture = Fixture::new("tampered-record");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    std::fs::write(
+        fixture.install_file(WINDIVERT_DLL_FILE),
+        b"foreign replacement",
+    )
+    .expect("foreign DLL replaces the recorded one");
+    let (foreign_hash, foreign_size) =
+        sha256_file_hex(&fixture.install_file(WINDIVERT_DLL_FILE)).expect("foreign digest");
+
+    let mut record: WindivertInstallRecord =
+        read_windivert_record(&fixture.record_path()).expect("record");
+    let entry = record
+        .files
+        .iter_mut()
+        .find(|file| file.name == WINDIVERT_DLL_FILE)
+        .expect("DLL entry");
+    entry.sha256 = foreign_hash;
+    entry.size = foreign_size;
+    std::fs::write(
+        fixture.record_path(),
+        serde_json::to_vec_pretty(&record).expect("tampered record"),
+    )
+    .expect("tampered record is written");
+
+    let report =
+        uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+            .expect("uninstall");
+    assert!(
+        report.preserved.contains(&WINDIVERT_DLL_FILE.to_owned()),
+        "the tampered record must not authorize deleting a pinned file: {report:?}"
+    );
+    assert_eq!(
+        std::fs::read(fixture.install_file(WINDIVERT_DLL_FILE)).expect("foreign DLL survives"),
+        b"foreign replacement"
+    );
+}
+
+#[test]
+fn the_system_powershell_path_is_fixed() {
+    let path = system_powershell_path().expect("the fixed PowerShell path exists");
+    assert!(path.is_absolute(), "{}", path.display());
+    assert!(path.is_file(), "{}", path.display());
+    let text = path.to_string_lossy().replace('/', "\\");
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("\\system32\\windowspowershell\\v1.0\\powershell.exe"),
+        "{}",
+        path.display()
+    );
+}
+
+#[test]
+fn the_authored_license_documents_name_the_upstream_project() {
+    let notice = WINDIVERT_NOTICE_TEXT.to_ascii_lowercase();
+    assert!(
+        notice.contains("windivert 2.2.2"),
+        "{WINDIVERT_NOTICE_TEXT}"
+    );
+    assert!(notice.contains("lgpl"), "{WINDIVERT_NOTICE_TEXT}");
+    assert!(
+        notice.contains("github.com/basil00/windivert"),
+        "{WINDIVERT_NOTICE_TEXT}"
+    );
+    assert!(notice.contains("unmodified"), "{WINDIVERT_NOTICE_TEXT}");
+    let offer = WINDIVERT_SOURCE_OFFER_TEXT.to_ascii_lowercase();
+    assert!(offer.contains("source"), "{WINDIVERT_SOURCE_OFFER_TEXT}");
+    assert!(
+        offer.contains("https://github.com/basil00/windivert"),
+        "{WINDIVERT_SOURCE_OFFER_TEXT}"
+    );
+    assert!(
+        offer.contains("written offer"),
+        "{WINDIVERT_SOURCE_OFFER_TEXT}"
+    );
+}
+
+#[test]
+fn the_script_verifier_refuses_a_directory_before_running_powershell() {
+    let root = temp_dir("script-directory-refusal");
+    let protected = root.join("protected");
+    std::fs::create_dir_all(&protected).expect("protected root");
+    let script = protected.join("verify-windivert-package.ps1");
+    std::fs::write(&script, b"# never executed in this test").expect("synthetic verifier");
+    set_dacl_sddl(&script, INSTALL_ROOT_SDDL).expect("script ACL");
+    set_dacl_sddl(&protected, INSTALL_ROOT_SDDL).expect("root ACL");
+    let package = root.join("package");
+    std::fs::create_dir_all(&package).expect("package directory");
+    let verifier =
+        ScriptWindivertVerifier::new(script, protected).expect("protected verifier script");
+    assert_eq!(
+        verifier.powershell(),
+        system_powershell_path().expect("fixed PowerShell")
+    );
+    let anchor = pinned_windivert_trust_anchor().expect("pinned anchor");
+
+    let error = verifier
+        .verify(&package, &anchor)
+        .expect_err("a directory must be refused by the install verifier");
+
+    assert!(error.to_string().contains("directory"), "{error}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_synthetic_zip_without_documents_uses_the_staged_authored_documents() {
+    let root = temp_dir("zip-staged-documents");
+    let package = root.join("package");
+    let install_root = root.join("ProgramFiles").join("AdaptiveDPI");
+    let data_root = root.join("ProgramData").join("AdaptiveDPI");
+    let protected = root.join("protected");
+    std::fs::create_dir_all(&package).expect("package directory");
+    std::fs::create_dir_all(&install_root).expect("install root");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    std::fs::create_dir_all(&protected).expect("protected root");
+    for (name, bytes) in PACKAGE_FILES {
+        std::fs::write(package.join(name), bytes).expect("package file");
+    }
+
+    let mut anchor = pinned_windivert_trust_anchor().expect("pinned anchor");
+    for name in [WINDIVERT_DLL_FILE, WINDIVERT_SYS_FILE] {
+        let (sha256, size) = sha256_file_hex(&package.join(name)).expect("digest");
+        if name == WINDIVERT_DLL_FILE {
+            anchor.x64.dll_sha256 = sha256;
+            anchor.x64.dll_size = size;
+        } else {
+            anchor.x64.sys_sha256 = sha256;
+            anchor.x64.sys_size = size;
+        }
+    }
+    anchor.package_sha256 = test_package_sha256();
+    anchor.package_size = TEST_PACKAGE_SIZE;
+
+    let script = protected.join("verify-windivert-package.ps1");
+    std::fs::write(
+        &script,
+        r#"param($PackagePath, $TrustAnchorPath, $InstallRoot, [switch]$AllowUnverifiedDirectory)
+$anchor = Get-Content -Raw -LiteralPath $TrustAnchorPath | ConvertFrom-Json
+if (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'WinDivert-NOTICE.txt'))) { throw 'notice missing' }
+if (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'WinDivert-SOURCE-OFFER.txt'))) { throw 'offer missing' }
+[ordered]@{
+    ok = $true
+    package_type = 'zip'
+    package_sha256 = $anchor.package_sha256
+    package_size = [uint64]$anchor.package_size
+    package_sha256_verified = $true
+    files = @(
+        [ordered]@{ name = $anchor.x64.dll_name; relative_path = $anchor.x64.dll_name; sha256 = $anchor.x64.dll_sha256; size = [uint64]$anchor.x64.dll_size },
+        [ordered]@{ name = $anchor.x64.sys_name; relative_path = $anchor.x64.sys_name; sha256 = $anchor.x64.sys_sha256; size = [uint64]$anchor.x64.sys_size }
+    )
+    documents = [ordered]@{ license = $anchor.license_file; source_offer = $anchor.source_offer_file; notice = $anchor.notice_file }
+} | ConvertTo-Json -Depth 6
+"#,
+    )
+    .expect("synthetic verifier script");
+    set_dacl_sddl(&script, INSTALL_ROOT_SDDL).expect("script ACL");
+    set_dacl_sddl(&protected, INSTALL_ROOT_SDDL).expect("root ACL");
+
+    let zip = root.join("synthetic-package.zip");
+    let status = Command::new(system_powershell_path().expect("PowerShell"))
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Compress-Archive -Path (Join-Path $env:ADPI_PKG '*') -DestinationPath $env:ADPI_ZIP -Force",
+        ])
+        .env("ADPI_PKG", &package)
+        .env("ADPI_ZIP", &zip)
+        .status()
+        .expect("synthetic zip command");
+    assert!(status.success(), "the synthetic zip is created");
+
+    let verifier = ScriptWindivertVerifier::new(script, protected).expect("protected verifier");
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    WindivertInstaller::new(&verifier, &self_test, anchor.clone())
+        .install(&WindivertInstallOptions {
+            package: zip,
+            install_root: install_root.clone(),
+            data_root,
+        })
+        .expect("the staged authored documents install");
+
+    assert_eq!(
+        std::fs::read_to_string(install_root.join(WINDIVERT_NOTICE_FILE)).expect("notice"),
+        WINDIVERT_NOTICE_TEXT
+    );
+    assert_eq!(
+        std::fs::read_to_string(install_root.join(WINDIVERT_SOURCE_OFFER_FILE))
+            .expect("source offer"),
+        WINDIVERT_SOURCE_OFFER_TEXT
+    );
+    assert!(!package.join(WINDIVERT_NOTICE_FILE).exists());
+    assert!(!package.join(WINDIVERT_SOURCE_OFFER_FILE).exists());
+    let _ = std::fs::remove_dir_all(root);
 }

@@ -74,7 +74,7 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 | Driver soak/performance | BLOCKED | p50/p95, throughput, CPU, memory, queue drops, stop/kill/overflow |
 | Release signature | BLOCKED | pinned key и криптографический verifier |
 | HTTPS release transport | BLOCKED | production client с pinned policy |
-| Installer / WinDivert trust | BLOCKED | publisher thumbprint, версия и SHA-256 закреплены в installer/windivert-trust.json и проверены на реальном архиве; BLOCKED — подключение verifier к installer и отсутствующие файлы WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt |
+| Installer / WinDivert trust | PARTIAL / BLOCKED | Task 15 подключил Task 8 verifier к installer: принимается только локальный ZIP с package_sha256_verified=true, проверяются DLL/SYS, подпись и publisher thumbprint, копируются LICENSE и авторские WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt, пишется windivert.json, loader self-test и откат покрыты тестами. BLOCKED: официальный downloader, реальная admin-установка/удаление, loopback self-test и release-доставка verifier/assets |
 | Publication | DISABLED | release.ps1 -Publish всегда отклоняется |
 
 ## Остаточные риски

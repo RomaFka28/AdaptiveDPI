@@ -103,11 +103,15 @@ protected main и сборка релиза в CI по тегу.
 ## Installer / licence / supply chain
 
 - [ ] Production installer (служба + WinDivert) реализован и протестирован.
-      BLOCKED: control-plane install/uninstall реализованы и покрыты
-      детерминированными тестами, но WinDivert-части нет, а реальная установка
-      на Windows не выполнялась.
+      PARTIAL / BLOCKED: control-plane install/uninstall и WinDivert-часть
+      (проверка ZIP, копирование DLL/SYS/LICENSE/NOTICE/SOURCE-OFFER,
+      windivert.json, loader self-test, откат) реализованы и покрыты
+      детерминированными тестами. Реальная admin-установка/удаление на Windows
+      не выполнялась, loopback self-test и официальный downloader остаются
+      за release gate.
 - [ ] Installer скачивает официальный WinDivert только с официального сайта.
-      BLOCKED: загрузчика нет; verifier готов, но в installer не подключён.
+      BLOCKED: загрузчика нет; verifier Task 8 подключён к installer в Task 15
+      для локального ZIP, но сетевой загрузки нет.
 - [x] Pinned publisher thumbprint, версия и SHA-256 официального WinDivert-пакета
       зафиксированы в installer/windivert-trust.json и проверяются
       scripts/verify-windivert-package.ps1 (Task 8). Все исходные значения
@@ -118,8 +122,11 @@ protected main и сборка релиза в CI по тегу.
       ok=true, SYS Authenticode Valid, thumbprint
       043589F75FCE2795E7F2CC3E526D46784D5DDAB3, source-offer и notice найдены
       в подготовленном install root. Драйвер не загружался и не устанавливался.
-      BLOCKED только подключение verifier к installer (Task 15) и создание
-      самих файлов WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt.
+      Task 15 подключил verifier к installer и добавил авторские
+      installer/WinDivert-NOTICE.txt и installer/WinDivert-SOURCE-OFFER.txt:
+      они встраиваются в бинарник, stage-ятся в защищённый install root,
+      проверяются verifier-ом и копируются вместе с LICENSE. Реальная
+      admin-установка не выполнялась.
 - [x] Fail-closed verifier локального WinDivert-пакета реализован и покрыт
       fixture-тестами без драйвера: package SHA-256/size, version, DLL/SYS
       SHA-256/size, Authenticode SYS и thumbprint издателя, отсутствие или
@@ -139,10 +146,12 @@ protected main и сборка релиза в CI по тегу.
     скопировать из проверенного архива.
     Отложено (Minor M1): в directory-режиме allowlist исполняемых расширений
     шире .dll/.sys не реализован; режим не применяется для установки.
-- [ ] LGPL notice и source offer для WinDivert поставляются.
-      Task 8: имена закреплены в trust anchor (source_offer_file, notice_file) и
-      их наличие проверяется verifier в пакете или install root. Сами файлы ещё
-      не созданы и не поставляются. BLOCKED до installer Task 15.
+- [x] LGPL notice и source offer для WinDivert поставляются.
+      Task 15: авторские installer/WinDivert-NOTICE.txt и
+      installer/WinDivert-SOURCE-OFFER.txt встроены в бинарник, stage-ятся в
+      защищённый временный install root, проверяются verifier-ом с -InstallRoot
+      и копируются в реальный install root с записью SHA-256/размера в
+      windivert.json. Release-доставка этих assets остаётся за release gate.
 - [ ] Self-test failure откатывает previous version на реальной установке.
       BLOCKED: реальный update/rollback не выполнялся.
 - [ ] WinDivert не обновляется auto-updater.

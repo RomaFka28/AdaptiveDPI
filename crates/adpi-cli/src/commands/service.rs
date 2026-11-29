@@ -261,58 +261,85 @@ fn windows_install_host() -> Result<adpi_win::WindowsInstallerHost, ServiceContr
             "{WINDIVERT_PACKAGE_ENV} is empty"
         )));
     }
-    let verifier = windivert_verifier_script(&package)?;
-    Ok(host.with_windivert(package, verifier))
-}
-
-#[cfg(windows)]
-fn windivert_verifier_script(package: &Path) -> Result<PathBuf, ServiceControlError> {
-    if let Some(configured) = std::env::var_os(WINDIVERT_VERIFIER_ENV) {
-        let configured = PathBuf::from(configured);
-        if configured.is_file() {
-            return Ok(configured);
-        }
-        return Err(ServiceControlError::Io(format!(
-            "{WINDIVERT_VERIFIER_ENV} points at {}, which is not a file",
-            configured.display()
-        )));
-    }
-
-    let mut candidates = Vec::new();
-    if let Some(directory) = std::env::current_exe()
+    let protected_root = std::env::current_exe()
         .ok()
         .and_then(|executable| executable.parent().map(Path::to_path_buf))
-    {
-        candidates.push(
-            directory
-                .join("scripts")
-                .join("verify-windivert-package.ps1"),
-        );
-        candidates.push(directory.join("verify-windivert-package.ps1"));
-    }
-    if let Ok(directory) = std::env::current_dir() {
-        candidates.push(
-            directory
-                .join("scripts")
-                .join("verify-windivert-package.ps1"),
-        );
-        candidates.push(directory.join("verify-windivert-package.ps1"));
-    }
-    if let Some(directory) = package.parent() {
-        candidates.push(
-            directory
-                .join("scripts")
-                .join("verify-windivert-package.ps1"),
-        );
-    }
-    candidates
-        .into_iter()
-        .find(|candidate| candidate.is_file())
         .ok_or_else(|| {
-            ServiceControlError::Io(format!(
-                "the WinDivert verifier script was not found; set {WINDIVERT_VERIFIER_ENV}"
-            ))
-        })
+            ServiceControlError::Io(
+                "the CLI executable has no protected install directory".to_owned(),
+            )
+        })?;
+    let configured = std::env::var_os(WINDIVERT_VERIFIER_ENV).map(PathBuf::from);
+    let cwd = std::env::current_dir().ok();
+    let verifier =
+        resolve_windivert_verifier_script(configured.as_deref(), &protected_root, cwd.as_deref())?;
+    Ok(host.with_windivert(package, verifier, protected_root))
+}
+
+/// Resolves the Task 8 verifier script in the administrator-protected CLI root.
+///
+/// Only an explicit absolute path or the two fixed locations below the
+/// protected root are accepted. The current working directory and the package
+/// parent are never searched, and PowerShell is not resolved through PATH.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for a relative, missing, unprotected or
+/// outside-root script, or for a script below a writable working directory.
+#[cfg(windows)]
+pub fn resolve_windivert_verifier_script(
+    configured: Option<&Path>,
+    protected_root: &Path,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, ServiceControlError> {
+    let script = match configured {
+        Some(configured) => {
+            if !configured.is_absolute() {
+                return Err(ServiceControlError::Io(format!(
+                    "{WINDIVERT_VERIFIER_ENV} must be an absolute path, found {}",
+                    configured.display()
+                )));
+            }
+            configured.to_path_buf()
+        }
+        None => {
+            let candidates = [
+                protected_root
+                    .join("scripts")
+                    .join("verify-windivert-package.ps1"),
+                protected_root.join("verify-windivert-package.ps1"),
+            ];
+            candidates
+                .into_iter()
+                .find(|candidate| candidate.is_file())
+                .ok_or_else(|| {
+                    ServiceControlError::Io(format!(
+                        "the WinDivert verifier script was not found below the protected install root {}; set {WINDIVERT_VERIFIER_ENV} or ship the verifier with the release",
+                        protected_root.display()
+                    ))
+                })?
+        }
+    };
+
+    if let Some(cwd) = cwd {
+        if let (Ok(cwd), Ok(root)) = (
+            std::fs::canonicalize(cwd),
+            std::fs::canonicalize(protected_root),
+        ) {
+            if cwd != root {
+                if let Ok(script) = std::fs::canonicalize(&script) {
+                    if script.starts_with(&cwd) {
+                        return Err(ServiceControlError::Io(format!(
+                            "the WinDivert verifier script {} is below the writable working directory; ship it in the protected install root",
+                            script.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    adpi_win::installer_windows::validate_verifier_script(&script, protected_root)
 }
 
 #[cfg(test)]

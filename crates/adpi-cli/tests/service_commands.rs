@@ -362,3 +362,128 @@ fn a_non_service_command_does_not_call_the_runner() {
     );
     assert!(runner.calls.borrow().is_empty());
 }
+
+#[cfg(windows)]
+mod windivert_verifier_location {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use adpi_cli::resolve_windivert_verifier_script;
+    use adpi_win::installer_windows::{set_dacl_sddl, INSTALL_ROOT_SDDL};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "adpi-verifier-location-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("temp root");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn protected_root(root: &Path) -> PathBuf {
+        let directory = root.join("protected");
+        std::fs::create_dir_all(&directory).expect("protected root");
+        directory
+    }
+
+    fn script_in(directory: &Path) -> PathBuf {
+        std::fs::create_dir_all(directory).expect("script directory");
+        let script = directory.join("verify-windivert-package.ps1");
+        std::fs::write(&script, b"# synthetic verifier").expect("synthetic verifier");
+        set_dacl_sddl(&script, INSTALL_ROOT_SDDL).expect("script DACL");
+        script
+    }
+
+    fn protect_root(directory: &Path) {
+        set_dacl_sddl(directory, INSTALL_ROOT_SDDL).expect("protected root DACL");
+    }
+
+    #[test]
+    fn a_relative_verifier_path_is_rejected() {
+        let root = TempRoot::new("relative");
+        let protected = protected_root(&root.0);
+        let error = resolve_windivert_verifier_script(
+            Some(Path::new("scripts/verify-windivert-package.ps1")),
+            &protected,
+            None,
+        )
+        .expect_err("a relative path must be rejected");
+        assert!(error.to_string().contains("absolute"), "{error}");
+    }
+
+    #[test]
+    fn a_script_under_the_working_directory_is_rejected() {
+        let root = TempRoot::new("cwd");
+        let protected = protected_root(&root.0);
+        let cwd = root.0.join("writable-cwd");
+        let script = script_in(&cwd);
+        let error = resolve_windivert_verifier_script(Some(&script), &protected, Some(&cwd))
+            .expect_err("a script under the working directory must be rejected");
+        assert!(
+            error.to_string().contains("working directory")
+                || error.to_string().contains("protected"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_package_parent_script_is_not_a_fallback() {
+        let root = TempRoot::new("package-parent");
+        let protected = protected_root(&root.0);
+        let package = root.0.join("package");
+        script_in(&package);
+        let error = resolve_windivert_verifier_script(None, &protected, None)
+            .expect_err("the package parent must never supply the verifier");
+        assert!(error.to_string().contains("not found"), "{error}");
+    }
+
+    #[test]
+    fn a_script_outside_the_protected_root_is_rejected() {
+        let root = TempRoot::new("outside");
+        let protected = protected_root(&root.0);
+        let outside = root.0.join("outside");
+        let script = script_in(&outside);
+        let error = resolve_windivert_verifier_script(Some(&script), &protected, None)
+            .expect_err("a script outside the protected root must be rejected");
+        assert!(error.to_string().contains("protected root"), "{error}");
+    }
+
+    #[test]
+    fn an_unprotected_script_is_rejected() {
+        let root = TempRoot::new("unprotected");
+        let protected = protected_root(&root.0);
+        let script = protected.join("verify-windivert-package.ps1");
+        std::fs::write(&script, b"# unprotected verifier").expect("synthetic verifier");
+        protect_root(&protected);
+        let error = resolve_windivert_verifier_script(Some(&script), &protected, None)
+            .expect_err("a script without a protected DACL must be rejected");
+        assert!(
+            error.to_string().contains("ACL") || error.to_string().contains("protected"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_protected_absolute_script_is_accepted() {
+        let root = TempRoot::new("accepted");
+        let protected = protected_root(&root.0);
+        let script = script_in(&protected);
+        protect_root(&protected);
+        let resolved = resolve_windivert_verifier_script(Some(&script), &protected, None)
+            .expect("a protected absolute script is accepted");
+        assert_eq!(resolved, std::fs::canonicalize(&script).expect("canonical"));
+    }
+}

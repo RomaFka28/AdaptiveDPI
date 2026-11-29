@@ -1,0 +1,24 @@
+Written offer for WinDivert source code
+=======================================
+
+AdaptiveDPI distributes unmodified WinDivert 2.2.2 binaries (WinDivert.dll and
+WinDivert64.sys) under the GNU Lesser General Public License, version 3.
+
+Complete corresponding source code for WinDivert 2.2.2 is available from the
+official upstream project:
+
+  Source repository: https://github.com/basil00/WinDivert
+  Release tag:       https://github.com/basil00/WinDivert/tree/v2.2.2
+  Release asset:     https://github.com/basil00/WinDivert/releases/tag/v2.2.2
+
+Written offer: for at least three years from the date AdaptiveDPI distributed
+these binaries, the AdaptiveDPI maintainers will provide the complete
+corresponding source code for WinDivert 2.2.2 on a physical medium for no more
+than the cost of performing the source distribution. Requests can be made
+through the AdaptiveDPI project issue tracker:
+
+  https://github.com/RomaFka28/AdaptiveDPI/issues
+
+State the WinDivert version (2.2.2) and the AdaptiveDPI version in the request.
+This offer is made in accordance with LGPLv3 section 4(d) and applies only to
+the WinDivert components, not to AdaptiveDPI itself.

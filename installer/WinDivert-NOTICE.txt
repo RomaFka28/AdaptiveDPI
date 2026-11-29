@@ -1,0 +1,25 @@
+WinDivert notice
+===============
+
+AdaptiveDPI includes WinDivert 2.2.2 (WinDivert.dll and WinDivert64.sys),
+Copyright (c) 2012-2024 Basil L. Contovounesios and contributors.
+
+WinDivert is free software distributed under the GNU Lesser General Public
+License, version 3 (LGPLv3). A copy of the license text is installed next to
+this notice as LICENSE, taken unmodified from the official WinDivert release
+archive. The LGPL also applies to the WinDivert DLL and driver installed by
+AdaptiveDPI.
+
+Official upstream project and source code:
+  https://github.com/basil00/WinDivert
+
+Official 2.2.2 release:
+  https://github.com/basil00/WinDivert/releases/tag/v2.2.2
+
+The WinDivert.dll and WinDivert64.sys files installed next to this notice are
+unmodified copies from the official WinDivert-2.2.2-A.zip release asset.
+AdaptiveDPI does not patch, recompile or relicense them. AdaptiveDPI itself is
+a separate work and is not derived from WinDivert.
+
+No warranty is provided by the WinDivert authors for this integration. See the
+LGPLv3 text in LICENSE for the rights and obligations that apply to WinDivert.

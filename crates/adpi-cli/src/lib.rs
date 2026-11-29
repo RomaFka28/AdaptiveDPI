@@ -8,6 +8,8 @@ mod pipe_transport;
 
 pub use commands::doctor;
 #[cfg(windows)]
+pub use commands::service::resolve_windivert_verifier_script;
+#[cfg(windows)]
 pub use commands::service::WindowsServiceRunner;
 pub use commands::service::{
     run_service_command, InstallOptions, InstallReport, ScmState, ServiceCommandRunner,

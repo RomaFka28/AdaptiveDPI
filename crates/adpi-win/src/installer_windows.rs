@@ -42,7 +42,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
-    BCryptGetProperty, BCryptHashData, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE,
+    BCryptGetProperty, BCryptHash, BCryptHashData, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE,
     BCRYPT_HASH_HANDLE, BCRYPT_OBJECT_LENGTH, BCRYPT_SHA256_ALGORITHM,
 };
 use windows_sys::Win32::Security::{
@@ -446,10 +446,12 @@ pub fn verify_owner_sid_file(path: &Path, expected: &str) -> Result<(), ServiceC
 /// service.
 #[derive(Clone, Debug)]
 pub struct WindowsWindivertConfig {
-    /// Caller-supplied local .zip archive or extracted package directory.
+    /// Caller-supplied local .zip archive.
     pub package: PathBuf,
     /// Task 8 verifier script that performs archive, file and signature checks.
     pub verifier_script: PathBuf,
+    /// Administrator-protected root that must contain the verifier script.
+    pub verifier_root: PathBuf,
 }
 
 /// Windows installer host: SCM backend plus ACL, owner.sid and Event Log
@@ -487,10 +489,16 @@ impl WindowsInstallerHost {
     /// option an install behaves exactly as before and leaves WinDivert
     /// untouched.
     #[must_use]
-    pub fn with_windivert(mut self, package: PathBuf, verifier_script: PathBuf) -> Self {
+    pub fn with_windivert(
+        mut self,
+        package: PathBuf,
+        verifier_script: PathBuf,
+        verifier_root: PathBuf,
+    ) -> Self {
         self.windivert = Some(WindowsWindivertConfig {
             package,
             verifier_script,
+            verifier_root,
         });
         self
     }
@@ -543,7 +551,10 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
             return Ok(());
         };
         let anchor = pinned_windivert_trust_anchor()?;
-        let verifier = ScriptWindivertVerifier::new(config.verifier_script.clone());
+        let verifier = ScriptWindivertVerifier::new(
+            config.verifier_script.clone(),
+            config.verifier_root.clone(),
+        )?;
         WindivertInstaller::new(&verifier, &LoaderWindivertSelfTest, anchor).install(
             &WindivertInstallOptions {
                 package: config.package.clone(),
@@ -996,6 +1007,16 @@ pub const WINDIVERT_NOTICE_FILE: &str = "WinDivert-NOTICE.txt";
 /// LGPL written-offer document copied into the install root.
 pub const WINDIVERT_SOURCE_OFFER_FILE: &str = "WinDivert-SOURCE-OFFER.txt";
 
+/// Authored notice staged into the install root and copied by the installer.
+///
+/// The official archive does not contain this file, so it is committed here
+/// and embedded in the binary.
+pub const WINDIVERT_NOTICE_TEXT: &str = include_str!("../../../installer/WinDivert-NOTICE.txt");
+
+/// Authored LGPL written offer staged into the install root.
+pub const WINDIVERT_SOURCE_OFFER_TEXT: &str =
+    include_str!("../../../installer/WinDivert-SOURCE-OFFER.txt");
+
 /// Install record for the WinDivert files, stored in the data root.
 pub const WINDIVERT_RECORD_FILE: &str = "windivert.json";
 
@@ -1322,6 +1343,8 @@ pub struct VerifiedWindivertPackage {
     pub files: Vec<VerifiedWindivertFile>,
     /// Publisher thumbprint observed by the signature verifier.
     pub publisher_thumbprint: String,
+    /// Directory that holds the authored notice and source offer.
+    pub documents_root: PathBuf,
     staging: Option<PathBuf>,
 }
 
@@ -1343,11 +1366,22 @@ impl VerifiedWindivertPackage {
             kind,
             package_sha256,
             package_size,
+            documents_root: root.clone(),
             root,
             files,
             publisher_thumbprint,
             staging: None,
         }
+    }
+
+    /// Points notice and source-offer files at a separate staging root.
+    ///
+    /// Production verification stages the authored documents outside the
+    /// package root, exactly like the verifier install-root input.
+    #[must_use]
+    pub fn with_documents_root(mut self, documents_root: PathBuf) -> Self {
+        self.documents_root = documents_root;
+        self
     }
 
     fn with_staging_opt(mut self, staging: Option<PathBuf>) -> Self {
@@ -1383,29 +1417,384 @@ pub trait WindivertPackageVerifier {
     ) -> Result<VerifiedWindivertPackage, ServiceControlError>;
 }
 
+/// Resolves the fixed system PowerShell executable.
+///
+/// PATH is deliberately not consulted: an elevated install must not execute a
+/// caller-supplied or PATH-shadowed interpreter.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] when SystemRoot is missing or the fixed
+/// path is not a regular file below the system root.
+pub fn system_powershell_path() -> Result<PathBuf, ServiceControlError> {
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| io_error("SystemRoot is not set; the system PowerShell is unavailable"))?;
+    let system_root = PathBuf::from(system_root);
+    let powershell = system_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    require_regular_file_path(&powershell, "the system PowerShell")?;
+    let canonical_root = std::fs::canonicalize(&system_root).map_err(|error| {
+        io_error(format!(
+            "the system root {} cannot be resolved: {error}",
+            system_root.display()
+        ))
+    })?;
+    let canonical = std::fs::canonicalize(&powershell).map_err(|error| {
+        io_error(format!(
+            "the system PowerShell {} cannot be resolved: {error}",
+            powershell.display()
+        ))
+    })?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(io_error(
+            "the system PowerShell resolves outside the system root",
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Validates that a verifier script lives in an administrator-protected root.
+///
+/// The script must be an absolute regular file without reparse points, under
+/// protected_root, and both paths must have a protected DACL that grants write
+/// access only to SYSTEM and Administrators.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for any shape or ACL mismatch.
+pub fn validate_verifier_script(
+    script: &Path,
+    protected_root: &Path,
+) -> Result<PathBuf, ServiceControlError> {
+    if !script.is_absolute() {
+        return Err(io_error(format!(
+            "the WinDivert verifier script {} must be an absolute path",
+            script.display()
+        )));
+    }
+    if !protected_root.is_absolute() {
+        return Err(io_error(format!(
+            "the WinDivert verifier protected root {} must be an absolute path",
+            protected_root.display()
+        )));
+    }
+    require_regular_file_path(script, "the WinDivert verifier script")?;
+    if !is_plain_directory(protected_root)? {
+        return Err(io_error(format!(
+            "the WinDivert verifier protected root {} must be a plain directory",
+            protected_root.display()
+        )));
+    }
+    let canonical_root = std::fs::canonicalize(protected_root).map_err(|error| {
+        io_error(format!(
+            "the WinDivert verifier protected root {} cannot be resolved: {error}",
+            protected_root.display()
+        ))
+    })?;
+    let canonical_script = std::fs::canonicalize(script).map_err(|error| {
+        io_error(format!(
+            "the WinDivert verifier script {} cannot be resolved: {error}",
+            script.display()
+        ))
+    })?;
+    if !canonical_script.starts_with(&canonical_root) || canonical_script == canonical_root {
+        return Err(io_error(format!(
+            "the WinDivert verifier script {} is outside the protected root {}",
+            script.display(),
+            protected_root.display()
+        )));
+    }
+    require_protected_acl(&canonical_root, true)?;
+    // The script may inherit a safe DACL from the protected root, so its own
+    // SE_DACL_PROTECTED flag is not required; only unprivileged write ACEs are
+    // forbidden.
+    require_protected_acl(&canonical_script, false)?;
+    Ok(canonical_script)
+}
+
+fn require_protected_acl(
+    path: &Path,
+    require_protected_flag: bool,
+) -> Result<(), ServiceControlError> {
+    const WRITE_ACCESS_MASK: u32 = 0x4000_0000
+        | 0x1000_0000
+        | 0x0000_0002
+        | 0x0000_0004
+        | 0x0000_0010
+        | 0x0000_0040
+        | 0x0000_0100
+        | 0x0001_0000
+        | 0x0004_0000
+        | 0x0008_0000;
+    let security = read_path_security(path)?;
+    if require_protected_flag && !security.protected {
+        return Err(io_error(format!(
+            "{} must have a protected ACL before an elevated verifier runs from it",
+            path.display()
+        )));
+    }
+    for ace in &security.aces {
+        if ace.mask & WRITE_ACCESS_MASK == 0 {
+            continue;
+        }
+        if ace.sid != "S-1-5-18" && ace.sid != "S-1-5-32-544" {
+            return Err(io_error(format!(
+                "{} grants write access to {}; the verifier root must be administrator-protected",
+                path.display(),
+                ace.sid
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Runs the Task 8 PowerShell verifier and unpacks the accepted archive.
 #[derive(Clone, Debug)]
 pub struct ScriptWindivertVerifier {
     script: PathBuf,
+    protected_root: PathBuf,
     powershell: PathBuf,
 }
 
 impl ScriptWindivertVerifier {
-    /// Creates a verifier around the Task 8 script.
-    #[must_use]
-    pub fn new(script: PathBuf) -> Self {
-        Self {
+    /// Creates a verifier around a protected Task 8 script.
+    ///
+    /// The script path and its ACL are validated before the first use and
+    /// again before every verification. PowerShell is always the fixed
+    /// system path under System32.
+    ///
+    /// # Errors
+    ///
+    /// Returns [ServiceControlError::Io] for an unprotected script or a
+    /// missing fixed PowerShell.
+    pub fn new(script: PathBuf, protected_root: PathBuf) -> Result<Self, ServiceControlError> {
+        let script = validate_verifier_script(&script, &protected_root)?;
+        Ok(Self {
             script,
-            powershell: PathBuf::from("powershell.exe"),
-        }
+            protected_root,
+            powershell: system_powershell_path()?,
+        })
     }
 
-    /// Overrides the PowerShell executable, for diagnostics only.
+    /// Returns the fixed PowerShell executable used by this verifier.
     #[must_use]
-    pub fn with_powershell(mut self, powershell: PathBuf) -> Self {
-        self.powershell = powershell;
-        self
+    pub fn powershell(&self) -> &Path {
+        &self.powershell
     }
+
+    /// Returns the validated verifier script.
+    #[must_use]
+    pub fn script(&self) -> &Path {
+        &self.script
+    }
+
+    /// Diagnostic-only directory verification.
+    ///
+    /// Accepts an extracted directory with -AllowUnverifiedDirectory. The
+    /// result must never be written as an install record and is not reachable
+    /// from [WindivertPackageVerifier::verify] or the service install path.
+    ///
+    /// # Errors
+    ///
+    /// Forwards [ScriptWindivertVerifier::verify_with_mode].
+    pub fn verify_directory_diagnostic(
+        &self,
+        package: &Path,
+        anchor: &WindivertTrustAnchor,
+    ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
+        self.verify_with_mode(package, anchor, true)
+    }
+
+    fn verify_with_mode(
+        &self,
+        package: &Path,
+        anchor: &WindivertTrustAnchor,
+        allow_directory: bool,
+    ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
+        validate_windivert_anchor(anchor)?;
+        let script = validate_verifier_script(&self.script, &self.protected_root)?;
+        require_regular_file_path(&self.powershell, "the system PowerShell")?;
+
+        let kind = package_kind(package)?;
+        if kind == WindivertPackageKind::Directory && !allow_directory {
+            return Err(io_error(format!(
+                "{} is an extracted directory; installation accepts only a .zip archive with a verified SHA-256",
+                package.display()
+            )));
+        }
+
+        let staging = new_staging_directory()?;
+        let result = self.verify_staged(package, anchor, kind, &staging, &script);
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        result
+    }
+
+    fn verify_staged(
+        &self,
+        package: &Path,
+        anchor: &WindivertTrustAnchor,
+        kind: WindivertPackageKind,
+        staging: &Path,
+        script: &Path,
+    ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
+        let documents = staging.join("install-root");
+        std::fs::create_dir(&documents).map_err(|error| {
+            io_error(format!(
+                "the temporary WinDivert install root {} cannot be created: {error}",
+                documents.display()
+            ))
+        })?;
+        write_new_file(
+            &documents.join(WINDIVERT_NOTICE_FILE),
+            WINDIVERT_NOTICE_TEXT.as_bytes(),
+        )?;
+        write_new_file(
+            &documents.join(WINDIVERT_SOURCE_OFFER_FILE),
+            WINDIVERT_SOURCE_OFFER_TEXT.as_bytes(),
+        )?;
+        // Protect the staged documents before the elevated verifier reads
+        // them. Writing first keeps the staging usable by a non-elevated test
+        // process; the DACL is already restrictive when PowerShell starts.
+        set_dacl_sddl(&documents, INSTALL_ROOT_SDDL)?;
+
+        let package_root = match kind {
+            WindivertPackageKind::Zip => {
+                let root = staging.join("package");
+                extract_zip(&self.powershell, package, &root)?;
+                root
+            }
+            WindivertPackageKind::Directory => std::fs::canonicalize(package).map_err(|error| {
+                io_error(format!(
+                    "WinDivert package {} cannot be resolved: {error}",
+                    package.display()
+                ))
+            })?,
+        };
+        let package_root = std::fs::canonicalize(&package_root).map_err(|error| {
+            io_error(format!(
+                "WinDivert package root {} cannot be resolved: {error}",
+                package_root.display()
+            ))
+        })?;
+        if !is_plain_directory(&package_root)? {
+            return Err(io_error(format!(
+                "WinDivert package root {} must be a plain directory",
+                package_root.display()
+            )));
+        }
+
+        let anchor_file = TempAnchor::write(anchor)?;
+        let mut command = Command::new(&self.powershell);
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(script)
+            .arg("-PackagePath")
+            .arg(package)
+            .arg("-TrustAnchorPath")
+            .arg(anchor_file.path())
+            .arg("-InstallRoot")
+            .arg(&documents);
+        if kind == WindivertPackageKind::Directory {
+            command.arg("-AllowUnverifiedDirectory");
+        }
+        let output = command.output().map_err(|error| {
+            io_error(format!(
+                "the WinDivert verifier cannot be started with {}: {error}",
+                self.powershell.display()
+            ))
+        })?;
+        if !output.status.success() {
+            return Err(io_error(format!(
+                "WinDivert package verification failed: {}",
+                short_process_message(&output.stderr, &output.stdout)
+            )));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json = stdout.trim().trim_start_matches('\u{feff}').trim();
+        let result: ScriptOutput = serde_json::from_str(json).map_err(|error| {
+            io_error(format!(
+                "the WinDivert verifier returned unreadable JSON: {error}"
+            ))
+        })?;
+        validate_script_result(&result, kind, anchor)?;
+
+        let dll = verified_binary(&package_root, &result, &anchor.x64.dll_name, anchor)?;
+        let sys = verified_binary(&package_root, &result, &anchor.x64.sys_name, anchor)?;
+        let license = verified_document(&package_root, &result.documents.license)?;
+        let notice = verified_document(&documents, &anchor.notice_file)?;
+        let source_offer = verified_document(&documents, &anchor.source_offer_file)?;
+        let notice_pin = sha256_bytes_hex(WINDIVERT_NOTICE_TEXT.as_bytes())?;
+        let offer_pin = sha256_bytes_hex(WINDIVERT_SOURCE_OFFER_TEXT.as_bytes())?;
+        if !notice.sha256.eq_ignore_ascii_case(&notice_pin.0)
+            || !source_offer.sha256.eq_ignore_ascii_case(&offer_pin.0)
+        {
+            return Err(io_error(
+                "the staged WinDivert notice or source offer changed during verification",
+            ));
+        }
+        let files = vec![dll, sys, license, notice, source_offer];
+        reject_unexpected_binaries(&package_root, anchor)?;
+
+        Ok(VerifiedWindivertPackage::new(
+            kind,
+            if kind == WindivertPackageKind::Zip {
+                Some(anchor.package_sha256.to_ascii_lowercase())
+            } else {
+                None
+            },
+            if kind == WindivertPackageKind::Zip {
+                Some(anchor.package_size)
+            } else {
+                None
+            },
+            package_root,
+            files,
+            anchor.x64.publisher_thumbprint.clone(),
+        )
+        .with_documents_root(documents)
+        .with_staging_opt(Some(staging.to_path_buf())))
+    }
+}
+
+impl WindivertPackageVerifier for ScriptWindivertVerifier {
+    fn verify(
+        &self,
+        package: &Path,
+        anchor: &WindivertTrustAnchor,
+    ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
+        self.verify_with_mode(package, anchor, false)
+    }
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), ServiceControlError> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| io_error(format!("{} cannot be created: {error}", path.display())))?;
+    let written = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(path);
+        return Err(io_error(format!(
+            "{} cannot be written: {error}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1432,113 +1821,6 @@ struct ScriptDocuments {
     license: String,
     source_offer: String,
     notice: String,
-}
-
-impl WindivertPackageVerifier for ScriptWindivertVerifier {
-    fn verify(
-        &self,
-        package: &Path,
-        anchor: &WindivertTrustAnchor,
-    ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
-        validate_windivert_anchor(anchor)?;
-        require_regular_file_path(&self.script, "WinDivert verifier script")?;
-
-        let kind = package_kind(package)?;
-        let anchor_file = TempAnchor::write(anchor)?;
-        let mut command = Command::new(&self.powershell);
-        command
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&self.script)
-            .arg("-PackagePath")
-            .arg(package)
-            .arg("-TrustAnchorPath")
-            .arg(anchor_file.path());
-        if kind == WindivertPackageKind::Directory {
-            command.arg("-AllowUnverifiedDirectory");
-        }
-        let output = command.output().map_err(|error| {
-            io_error(format!(
-                "the WinDivert verifier cannot be started with {}: {error}",
-                self.powershell.display()
-            ))
-        })?;
-        if !output.status.success() {
-            return Err(io_error(format!(
-                "WinDivert package verification failed: {}",
-                short_process_message(&output.stderr, &output.stdout)
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json = stdout.trim().trim_start_matches('\u{feff}').trim();
-        let result: ScriptOutput = serde_json::from_str(json).map_err(|error| {
-            io_error(format!(
-                "the WinDivert verifier returned unreadable JSON: {error}"
-            ))
-        })?;
-        validate_script_result(&result, kind, anchor)?;
-
-        let (root, staging) = match kind {
-            WindivertPackageKind::Zip => {
-                let staging = new_staging_directory()?;
-                extract_zip(&self.powershell, package, &staging)?;
-                (staging.clone(), Some(staging))
-            }
-            WindivertPackageKind::Directory => {
-                let root = std::fs::canonicalize(package).map_err(|error| {
-                    io_error(format!(
-                        "WinDivert package {} cannot be resolved: {error}",
-                        package.display()
-                    ))
-                })?;
-                (root, None)
-            }
-        };
-        let root = std::fs::canonicalize(&root).map_err(|error| {
-            io_error(format!(
-                "WinDivert package root {} cannot be resolved: {error}",
-                root.display()
-            ))
-        })?;
-        if !is_plain_directory(&root)? {
-            return Err(io_error(format!(
-                "WinDivert package root {} must be a plain directory",
-                root.display()
-            )));
-        }
-
-        let dll = verified_binary(&root, &result, &anchor.x64.dll_name, anchor)?;
-        let sys = verified_binary(&root, &result, &anchor.x64.sys_name, anchor)?;
-        let license = verified_document(&root, &result.documents.license)?;
-        let notice = verified_document(&root, &result.documents.notice)?;
-        let source_offer = verified_document(&root, &result.documents.source_offer)?;
-        let files = vec![dll, sys, license, notice, source_offer];
-        reject_unexpected_binaries(&root, anchor)?;
-
-        Ok(VerifiedWindivertPackage::new(
-            kind,
-            if kind == WindivertPackageKind::Zip {
-                Some(anchor.package_sha256.to_ascii_lowercase())
-            } else {
-                None
-            },
-            if kind == WindivertPackageKind::Zip {
-                Some(anchor.package_size)
-            } else {
-                None
-            },
-            root,
-            files,
-            anchor.x64.publisher_thumbprint.clone(),
-        )
-        .with_staging_opt(staging))
-    }
 }
 
 fn package_kind(package: &Path) -> Result<WindivertPackageKind, ServiceControlError> {
@@ -2104,6 +2386,46 @@ pub fn sha256_file_hex(path: &Path) -> Result<(String, u64), ServiceControlError
     Ok((hex_lower(&digest), size))
 }
 
+/// Computes the SHA-256 of an in-memory byte slice through Windows CNG.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] when a CNG call fails or the input is too
+/// large for a single BCryptHash call.
+pub fn sha256_bytes_hex(bytes: &[u8]) -> Result<(String, u64), ServiceControlError> {
+    let length =
+        u32::try_from(bytes.len()).map_err(|_| io_error("the SHA-256 input is too large"))?;
+    let mut algorithm: BCRYPT_ALG_HANDLE = null_mut();
+    // SAFETY: the algorithm name is a static NUL-terminated wide string and the
+    // out-handle is valid. The handle is closed by the guard below.
+    let status =
+        unsafe { BCryptOpenAlgorithmProvider(&mut algorithm, BCRYPT_SHA256_ALGORITHM, null(), 0) };
+    if status < 0 {
+        return Err(io_error(format!(
+            "BCryptOpenAlgorithmProvider failed with status {status}"
+        )));
+    }
+    let algorithm = AlgorithmGuard(algorithm);
+    let mut digest = [0u8; 32];
+    // SAFETY: the algorithm handle is open, the input buffer holds length
+    // bytes and the output buffer is 32 bytes.
+    let status = unsafe {
+        BCryptHash(
+            algorithm.0,
+            null(),
+            0,
+            bytes.as_ptr(),
+            length,
+            digest.as_mut_ptr(),
+            digest.len() as u32,
+        )
+    };
+    if status < 0 {
+        return Err(io_error(format!("BCryptHash failed with status {status}")));
+    }
+    Ok((hex_lower(&digest), u64::from(length)))
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(bytes.len() * 2);
@@ -2294,6 +2616,12 @@ impl<'a> WindivertInstaller<'a> {
     ) -> Result<WindivertInstallReport, ServiceControlError> {
         validate_windivert_anchor(&self.anchor)?;
         let verified = self.verifier.verify(&options.package, &self.anchor)?;
+        if verified.kind != WindivertPackageKind::Zip {
+            return Err(io_error(format!(
+                "{} must be a .zip archive with a verified SHA-256; extracted directories are diagnostic-only",
+                options.package.display()
+            )));
+        }
         self.validate_verified(&verified)?;
 
         if !is_plain_directory(&options.install_root)? {
@@ -2405,26 +2733,20 @@ impl<'a> WindivertInstaller<'a> {
         &self,
         verified: &VerifiedWindivertPackage,
     ) -> Result<(), ServiceControlError> {
-        match verified.kind {
-            WindivertPackageKind::Zip => {
-                if verified
-                    .package_sha256
-                    .as_deref()
-                    .is_none_or(|hash| !hash.eq_ignore_ascii_case(&self.anchor.package_sha256))
-                    || verified.package_size != Some(self.anchor.package_size)
-                {
-                    return Err(io_error(
-                        "the verified archive does not match the pinned SHA-256 or size",
-                    ));
-                }
-            }
-            WindivertPackageKind::Directory => {
-                if verified.package_sha256.is_some() || verified.package_size.is_some() {
-                    return Err(io_error(
-                        "an extracted directory cannot claim a verified archive digest",
-                    ));
-                }
-            }
+        if verified.kind != WindivertPackageKind::Zip {
+            return Err(io_error(
+                "the WinDivert installer accepts only a .zip archive with a verified SHA-256",
+            ));
+        }
+        if verified
+            .package_sha256
+            .as_deref()
+            .is_none_or(|hash| !hash.eq_ignore_ascii_case(&self.anchor.package_sha256))
+            || verified.package_size != Some(self.anchor.package_size)
+        {
+            return Err(io_error(
+                "the verified archive does not match the pinned SHA-256 or size",
+            ));
         }
         if !verified
             .publisher_thumbprint
@@ -2456,12 +2778,24 @@ impl<'a> WindivertInstaller<'a> {
                 "the verified package root must be a plain directory",
             ));
         }
+        if !is_plain_directory(&verified.documents_root)? {
+            return Err(io_error(
+                "the verified document root must be a plain directory",
+            ));
+        }
         let canonical_root = std::fs::canonicalize(&verified.root).map_err(|error| {
             io_error(format!(
                 "the verified package root {} cannot be resolved: {error}",
                 verified.root.display()
             ))
         })?;
+        let canonical_documents =
+            std::fs::canonicalize(&verified.documents_root).map_err(|error| {
+                io_error(format!(
+                    "the verified document root {} cannot be resolved: {error}",
+                    verified.documents_root.display()
+                ))
+            })?;
         for file in &verified.files {
             require_regular_file_path(&file.path, "verified package file")?;
             let canonical = std::fs::canonicalize(&file.path).map_err(|error| {
@@ -2470,9 +2804,26 @@ impl<'a> WindivertInstaller<'a> {
                     file.path.display()
                 ))
             })?;
-            if !canonical.starts_with(&canonical_root) {
+            let binary = file.name.eq_ignore_ascii_case(&self.anchor.x64.dll_name)
+                || file.name.eq_ignore_ascii_case(&self.anchor.x64.sys_name);
+            let document = file.name.eq_ignore_ascii_case(&self.anchor.notice_file)
+                || file
+                    .name
+                    .eq_ignore_ascii_case(&self.anchor.source_offer_file);
+            let allowed_root = if document {
+                &canonical_documents
+            } else {
+                &canonical_root
+            };
+            if !canonical.starts_with(allowed_root) {
                 return Err(io_error(format!(
-                    "{} resolves outside the verified package",
+                    "{} resolves outside its verified staging root",
+                    file.path.display()
+                )));
+            }
+            if binary && !canonical.starts_with(&canonical_root) {
+                return Err(io_error(format!(
+                    "{} must come from the verified package root",
                     file.path.display()
                 )));
             }
@@ -2500,7 +2851,53 @@ impl<'a> WindivertInstaller<'a> {
                 ));
             }
         }
+        self.validate_document_contents(verified)?;
         reject_unexpected_binaries(&verified.root, &self.anchor)?;
+        Ok(())
+    }
+
+    fn validate_document_contents(
+        &self,
+        verified: &VerifiedWindivertPackage,
+    ) -> Result<(), ServiceControlError> {
+        let license = verified
+            .files
+            .iter()
+            .find(|file| file.name.eq_ignore_ascii_case(&self.anchor.license_file))
+            .ok_or_else(|| io_error("the verified package is missing the LGPL license"))?;
+        let text = std::fs::read_to_string(&license.path).map_err(|error| {
+            io_error(format!(
+                "the LGPL license {} cannot be read: {error}",
+                license.path.display()
+            ))
+        })?;
+        let lower = text.to_ascii_lowercase();
+        if !lower.contains("lesser general public license") && !lower.contains("lgpl") {
+            return Err(io_error(format!(
+                "{} does not contain an LGPL marker",
+                license.path.display()
+            )));
+        }
+
+        for (name, expected) in [
+            (WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT),
+            (WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT),
+        ] {
+            let file = verified
+                .files
+                .iter()
+                .find(|file| file.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| io_error(format!("the verified package is missing {name}")))?;
+            let actual = std::fs::read(&file.path).map_err(|error| {
+                io_error(format!("{} cannot be read: {error}", file.path.display()))
+            })?;
+            if actual != expected.as_bytes() {
+                return Err(io_error(format!(
+                    "{} does not match the authored LGPL document",
+                    file.path.display()
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -2603,23 +3000,19 @@ fn validate_windivert_record(record: &WindivertInstallRecord) -> Result<(), Serv
     if !valid_version(&record.version, 3) {
         return Err(record_error("the WinDivert record version is invalid"));
     }
-    if !matches!(record.package_kind.as_str(), "zip" | "directory") {
-        return Err(record_error("the WinDivert record package_kind is invalid"));
-    }
-    if record.package_kind == "zip" {
-        if record
-            .package_sha256
-            .as_deref()
-            .is_none_or(|hash| !is_sha256_hex(hash))
-            || record.package_size.is_none_or(|size| size == 0)
-        {
-            return Err(record_error(
-                "the WinDivert record archive digest is invalid",
-            ));
-        }
-    } else if record.package_sha256.is_some() || record.package_size.is_some() {
+    if record.package_kind != "zip" {
         return Err(record_error(
-            "a directory record cannot name an archive digest",
+            "the WinDivert record must describe a verified zip archive",
+        ));
+    }
+    if record
+        .package_sha256
+        .as_deref()
+        .is_none_or(|hash| !is_sha256_hex(hash))
+        || record.package_size.is_none_or(|size| size == 0)
+    {
+        return Err(record_error(
+            "the WinDivert record archive digest is invalid",
         ));
     }
     if !is_thumbprint_hex(&record.publisher_thumbprint) {
@@ -2696,6 +3089,26 @@ pub fn uninstall_windivert(
     install_root: &Path,
     data_root: &Path,
 ) -> Result<WindivertUninstallReport, ServiceControlError> {
+    let anchor = pinned_windivert_trust_anchor()?;
+    uninstall_windivert_with_anchor(install_root, data_root, &anchor)
+}
+
+/// Removes recorded files after validating their pins against an explicit
+/// anchor.
+///
+/// Production callers use [uninstall_windivert] with the embedded anchor.
+/// Tests use this entry point to exercise the same validation with synthetic
+/// package bytes.
+///
+/// # Errors
+///
+/// Forwards [uninstall_windivert].
+pub fn uninstall_windivert_with_anchor(
+    install_root: &Path,
+    data_root: &Path,
+    anchor: &WindivertTrustAnchor,
+) -> Result<WindivertUninstallReport, ServiceControlError> {
+    validate_windivert_anchor(anchor)?;
     let record_path = data_root.join(WINDIVERT_RECORD_FILE);
     match std::fs::symlink_metadata(&record_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2744,6 +3157,19 @@ pub fn uninstall_windivert(
                     report.preserved.push(file.name.clone());
                     continue;
                 }
+                // A tampered record must not authorize deleting a pinned
+                // file. The record entry has to agree with the embedded
+                // anchor (or the authored LGPL documents) before its hash is
+                // allowed to match the file on disk.
+                if let Some((expected_hash, expected_size)) = anchored_file_pin(&file.name, anchor)?
+                {
+                    if !file.sha256.eq_ignore_ascii_case(&expected_hash)
+                        || file.size != expected_size
+                    {
+                        report.preserved.push(file.name.clone());
+                        continue;
+                    }
+                }
                 let (sha256, size) = sha256_file_hex(&path)?;
                 if !sha256.eq_ignore_ascii_case(&file.sha256) || size != file.size {
                     report.preserved.push(file.name.clone());
@@ -2767,6 +3193,33 @@ pub fn uninstall_windivert(
         ))
     })?;
     Ok(report)
+}
+
+fn anchored_file_pin(
+    name: &str,
+    anchor: &WindivertTrustAnchor,
+) -> Result<Option<(String, u64)>, ServiceControlError> {
+    if name.eq_ignore_ascii_case(&anchor.x64.dll_name) {
+        return Ok(Some((
+            anchor.x64.dll_sha256.to_ascii_lowercase(),
+            anchor.x64.dll_size,
+        )));
+    }
+    if name.eq_ignore_ascii_case(&anchor.x64.sys_name) {
+        return Ok(Some((
+            anchor.x64.sys_sha256.to_ascii_lowercase(),
+            anchor.x64.sys_size,
+        )));
+    }
+    if name.eq_ignore_ascii_case(&anchor.notice_file) {
+        return Ok(Some(sha256_bytes_hex(WINDIVERT_NOTICE_TEXT.as_bytes())?));
+    }
+    if name.eq_ignore_ascii_case(&anchor.source_offer_file) {
+        return Ok(Some(sha256_bytes_hex(
+            WINDIVERT_SOURCE_OFFER_TEXT.as_bytes(),
+        )?));
+    }
+    Ok(None)
 }
 
 fn collect_foreign_binaries(
