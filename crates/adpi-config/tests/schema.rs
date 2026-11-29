@@ -232,6 +232,7 @@ fn unsupported_versions_are_rejected() {
 fn invalid_thresholds_are_rejected() {
     let cases = [
         ("capacity = 1024", "capacity = 0", "queue.capacity"),
+        ("capacity = 1024", "capacity = 65537", "queue.capacity"),
         ("batch_size = 32", "batch_size = 0", "queue.batch_size"),
         ("batch_size = 32", "batch_size = 2048", "queue.batch_size"),
         (
@@ -240,8 +241,18 @@ fn invalid_thresholds_are_rejected() {
             "queue.max_wait_micros",
         ),
         (
+            "max_wait_micros = 2000",
+            "max_wait_micros = 20001",
+            "queue.max_wait_micros",
+        ),
+        (
             "max_switches_per_domain_per_hour = 6",
             "max_switches_per_domain_per_hour = 0",
+            "limits.max_switches_per_domain_per_hour",
+        ),
+        (
+            "max_switches_per_domain_per_hour = 6",
+            "max_switches_per_domain_per_hour = 61",
             "limits.max_switches_per_domain_per_hour",
         ),
         (
@@ -250,11 +261,22 @@ fn invalid_thresholds_are_rejected() {
             "limits.min_dwell_seconds",
         ),
         (
+            "min_dwell_seconds = 60",
+            "min_dwell_seconds = 3601",
+            "limits.min_dwell_seconds",
+        ),
+        (
             "handshake_budget_micros = 5000",
             "handshake_budget_micros = 0",
             "limits.handshake_budget_micros",
         ),
+        (
+            "handshake_budget_micros = 5000",
+            "handshake_budget_micros = 50001",
+            "limits.handshake_budget_micros",
+        ),
         ("failures = 3", "failures = 0", "breaker.failures"),
+        ("failures = 3", "failures = 21", "breaker.failures"),
         (
             "window_seconds = 60",
             "window_seconds = 0",
@@ -263,6 +285,11 @@ fn invalid_thresholds_are_rejected() {
         (
             "cooldown_seconds = 60",
             "cooldown_seconds = 0",
+            "breaker.cooldown_seconds",
+        ),
+        (
+            "cooldown_seconds = 60",
+            "cooldown_seconds = 3601",
             "breaker.cooldown_seconds",
         ),
     ];
@@ -860,5 +887,37 @@ fn non_integer_version_diagnostic_keeps_its_span() {
             assert!(column.is_some(), "the parser must report a column");
         }
         other => panic!("expected a parse error, got {other}"),
+    }
+}
+
+#[test]
+fn ip_literals_and_tld_wildcards_are_not_domain_policy_patterns() {
+    for pattern in ["127.0.0.1", "*.com", "localhost"] {
+        let domains = DOMAINS.replacen("discord.com", pattern, 1);
+        let bundle = parse(SERVICE, &domains, STRATEGIES);
+        let error = validate_bundle(&bundle).expect_err("unsafe domain pattern must fail");
+        assert_issue(&error, ValidationCode::InvalidPattern, "pattern");
+    }
+}
+
+#[test]
+fn ipv6_literal_is_rejected_during_domain_canonicalization() {
+    let domains = DOMAINS.replacen("discord.com", "::1", 1);
+    assert!(matches!(
+        ConfigBundle::from_toml_strs(SERVICE, &domains, STRATEGIES),
+        Err(ConfigError::Parse { .. })
+    ));
+}
+
+#[test]
+fn partial_filter_section_requires_its_fields() {
+    let service = r#"version = 1
+
+[filter]
+ipv4 = true
+"#;
+    match ConfigBundle::from_toml_strs(service, DOMAINS, STRATEGIES).unwrap_err() {
+        ConfigError::Parse { message, .. } => assert!(message.contains("missing field")),
+        other => panic!("expected a missing-field parse error, got {other}"),
     }
 }

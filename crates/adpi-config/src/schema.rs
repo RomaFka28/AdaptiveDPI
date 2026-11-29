@@ -3,9 +3,11 @@
 //! The three documents share one schema version. Parsing is strict: every
 //! struct denies unknown fields so a typo cannot silently fall back to a
 //! default. Missing sections take the safe defaults implemented by
-//! ServiceConfig::default.
+//! ServiceConfig::default; fields inside a present section remain required
+//! unless that field explicitly declares a serde default.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::Path;
 
 use adpi_model::{DomainName, StrategyId};
@@ -447,10 +449,16 @@ fn read_document(directory: &Path, name: &'static str) -> ConfigResult<String> {
     std::fs::read_to_string(&path).map_err(|source| ConfigError::Io { path, source })
 }
 
-/// Returns true when the pattern can be normalized to an exact or wildcard form.
+/// Returns true for a canonical exact domain or wildcard suffix that is
+/// suitable for DPI domain policy. IP literals and single-label/TLD wildcards
+/// are rejected even though DomainName can parse some of them syntactically.
 #[must_use]
 pub(crate) fn valid_domain_pattern(pattern: &str) -> bool {
-    canonical_domain_pattern(pattern).is_ok()
+    let Ok(canonical) = canonical_domain_pattern(pattern) else {
+        return false;
+    };
+    let host = canonical.strip_prefix("*.").unwrap_or(&canonical);
+    host.parse::<IpAddr>().is_err() && host.contains('.')
 }
 
 /// Normalizes an exact domain or leading wildcard suffix to canonical form.
