@@ -400,3 +400,44 @@ fn install_holds_the_lock_until_the_installer_is_dropped() {
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(staging);
 }
+
+#[test]
+fn install_rejects_corrupt_previous_install_state() {
+    let (root, staging) = prepare("corrupt-state", b"new-exe", new_version());
+    fs::write(root.join("install.json"), b"not-json").unwrap();
+
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let mut installer = InstallRoot::new(&root);
+    let error = installer.install(&plan).unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::Parse(message) if message.contains("install state")),
+        "unexpected error: {error}"
+    );
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+    assert!(!root.join(".update-backup").exists());
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn install_fails_closed_when_previous_install_state_is_unreadable() {
+    let (root, staging) = prepare("unreadable-state", b"new-exe", new_version());
+    fs::remove_file(root.join("install.json")).unwrap();
+    fs::create_dir(root.join("install.json")).unwrap();
+
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+    let mut installer = InstallRoot::new(&root);
+    let error = installer.install(&plan).unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::Io { .. }),
+        "unexpected error: {error}"
+    );
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+    assert!(!root.join(".update-backup").exists());
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}

@@ -29,6 +29,13 @@ fn temp_dir(tag: &str) -> PathBuf {
     path
 }
 
+fn is_empty_dir(path: &std::path::Path) -> bool {
+    match fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => true,
+    }
+}
+
 fn asset_url(version: &str, name: &str) -> String {
     format!("https://github.com/RomaFka28/AdaptiveDPI/releases/download/v{version}/{name}")
 }
@@ -298,7 +305,7 @@ fn wrong_checksum_is_rejected_before_any_file_is_written() {
         matches!(&error, UpdateError::ChecksumMismatch { name, .. } if name == "adpi-service.exe"),
         "unexpected error: {error}"
     );
-    assert!(!staging.join(version).exists());
+    assert!(is_empty_dir(&staging));
     let _ = fs::remove_dir_all(staging);
 }
 
@@ -429,7 +436,7 @@ fn release_with_driver_asset_is_rejected_before_download() {
         "unexpected error: {error}"
     );
     assert!(client.transport().downloaded().is_empty());
-    assert!(!staging.join(version).exists());
+    assert!(is_empty_dir(&staging));
     let _ = fs::remove_dir_all(staging);
 }
 
@@ -718,5 +725,71 @@ fn objects_githubusercontent_asset_url_is_accepted() {
         staged.asset("adpi-service.exe").unwrap().sha256,
         sha256(b"exe-v2")
     );
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn concurrent_staging_uses_isolated_directories() {
+    let version = "0.2.0";
+    let staging = temp_dir("staging-race");
+    let fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+
+    let mut first = ReleaseClient::new(transport_for(&fixture, version));
+    let first_meta = first.latest_stable().unwrap();
+    let first_staged = first
+        .stage(&first_meta, &staging, &TestTrust::default())
+        .unwrap();
+
+    let mut second = ReleaseClient::new(transport_for(&fixture, version));
+    let second_meta = second.latest_stable().unwrap();
+    let second_staged = second
+        .stage(&second_meta, &staging, &TestTrust::default())
+        .unwrap();
+
+    assert_ne!(first_staged.directory, second_staged.directory);
+    assert!(first_staged
+        .asset("adpi-service.exe")
+        .unwrap()
+        .path
+        .is_file());
+    assert!(second_staged
+        .asset("adpi-service.exe")
+        .unwrap()
+        .path
+        .is_file());
+
+    // Installing the first attempt must not disturb the second attempt.
+    let root = temp_dir("staging-race-root");
+    fs::write(root.join("adpi-service.exe"), b"old-exe").unwrap();
+    let plan = first_staged.plan(ReleaseVersion::new(0, 1, 0)).unwrap();
+    let mut installer = InstallRoot::new(&root);
+    installer.install(&plan).unwrap();
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"exe-v2");
+    assert!(second_staged
+        .asset("adpi-service.exe")
+        .unwrap()
+        .path
+        .is_file());
+
+    drop(installer);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn persisted_plan_does_not_carry_verified_digests() {
+    // UpdatePlan is serialize-only (no Deserialize) and its digest map is
+    // skipped, so a stored plan cannot be turned back into an installable one.
+    let staging = temp_dir("plan-serialize");
+    let plan = UpdatePlan::new(
+        ReleaseVersion::new(0, 1, 0),
+        ReleaseVersion::new(0, 2, 0),
+        staging.clone(),
+    )
+    .unwrap();
+    let encoded = serde_json::to_value(&plan).unwrap();
+    assert!(encoded.get("verified").is_none());
+    assert_eq!(encoded["target"], "0.2.0");
+
     let _ = fs::remove_dir_all(staging);
 }

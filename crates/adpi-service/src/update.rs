@@ -32,6 +32,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use adpi_config::{ConfigBundle, DomainsFile, ServiceConfig, StrategiesFile, SCHEMA_VERSION};
 use serde::de::DeserializeOwned;
@@ -972,7 +973,17 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
 
         validate_config_assets(&downloads)?;
 
-        let directory = staging_root.join(metadata.version.to_string());
+        // Per-attempt directory: two updaters staging the same version never
+        // share a path, so neither can remove or overwrite the other's files.
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let directory = staging_root.join(format!(
+            "{}-{}-{sequence}-{stamp}",
+            metadata.version,
+            std::process::id()
+        ));
         if directory.exists() {
             fs::remove_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
         }
@@ -1135,8 +1146,11 @@ fn parse_document<T: DeserializeOwned>(name: &str, body: &[u8]) -> Result<T, Upd
 }
 
 /// Staged update from the installed version to the released one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// The plan is intentionally serialize-only: verified digests live in memory
+/// and are never persisted or accepted from disk, so a restored plan cannot
+/// claim trust it did not earn in this process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UpdatePlan {
     /// Version currently installed.
     pub current: ReleaseVersion,
@@ -1148,8 +1162,9 @@ pub struct UpdatePlan {
     ///
     /// The staged directory and its staged.json are attacker-writable, so they
     /// are never consulted for trust. A plan without digests cannot install.
-    #[serde(default)]
-    pub verified: BTreeMap<String, Sha256Digest>,
+    /// The map is not serialized.
+    #[serde(skip)]
+    verified: BTreeMap<String, Sha256Digest>,
 }
 
 impl UpdatePlan {
@@ -1546,6 +1561,12 @@ impl InstallRoot {
         }
         reject_unrecorded_files(&plan.staged_path, plan)?;
 
+        let state_path = self.root.join(INSTALL_STATE_FILE);
+        // Missing state is normal; unreadable or corrupt state is not, because
+        // rollback would silently restore or drop an install record it cannot
+        // interpret.
+        let previous_state = read_previous_install_state(&state_path)?;
+
         fs::create_dir_all(&self.root).map_err(|source| io_error(&self.root, source))?;
         let backup_dir = self
             .root
@@ -1562,8 +1583,6 @@ impl InstallRoot {
                 existed.push(name.clone());
             }
         }
-        let state_path = self.root.join(INSTALL_STATE_FILE);
-        let previous_state = fs::read(&state_path).ok();
         let installed: Vec<String> = verified.iter().map(|(name, _)| name.clone()).collect();
         self.backup = Some(InstallBackup {
             directory: backup_dir,
@@ -1623,6 +1642,26 @@ impl InstallRoot {
                 Ok(())
             }
         }
+    }
+}
+
+/// Reads the install record that a rollback must restore.
+///
+/// A missing file means "nothing installed"; any other read failure or a
+/// corrupt document fails the install instead of silently dropping the record.
+fn read_previous_install_state(path: &Path) -> Result<Option<Vec<u8>>, UpdateError> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice::<InstallState>(&bytes).map_err(|error| {
+                UpdateError::Parse(format!(
+                    "{} is not a valid install state: {error}",
+                    path.display()
+                ))
+            })?;
+            Ok(Some(bytes))
+        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(io_error(path, source)),
     }
 }
 

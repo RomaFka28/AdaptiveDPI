@@ -462,6 +462,33 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_install_state_blocks_update() {
+        let root = temp_dir("corrupt-state");
+        fs::write(root.join("install.json"), b"not-json").unwrap();
+        let options = options(&root, false);
+
+        let error = run_update(
+            &options,
+            FakeTransport {
+                routes: routes(false),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, UpdateError::Parse(message) if message.contains("install state")),
+            "unexpected error: {error}"
+        );
+        assert!(!root.join(UPDATE_LOCK_FILE).exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn check_mode_does_not_touch_the_installation() {
         let root = temp_dir("check-root");
         let options = options(&root, true);
