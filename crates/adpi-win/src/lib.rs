@@ -11,8 +11,9 @@
 //! and test binaries link without `WinDivert.lib` or `WinDivert.dll`.
 //! See `docs/adr/0001-windivert-binding.md`.
 //!
-//! `unsafe` is denied crate-wide and allowed only in the two modules that must
-//! call the C ABI or read a C union, where every block carries a SAFETY comment.
+//! `unsafe` is denied crate-wide and allowed only in the modules that must
+//! call the C ABI, the Win32 service/pipe/Event Log API or read a C union,
+//! where every block carries a SAFETY comment.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -23,7 +24,16 @@ pub mod binding;
 pub mod checksum;
 #[allow(unsafe_code)]
 pub mod divert;
+pub mod dns_cache;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod eventlog;
 pub mod filter;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod ipc_server;
+#[cfg(windows)]
+pub mod service;
 pub mod watchdog;
 
 pub use addr::{from_packet_addr, to_packet_addr};
@@ -31,5 +41,8 @@ pub use checksum::{inspect as inspect_checksums, ChecksumState};
 pub use divert::{
     AdapterStats, DivertError, WinDivertBinding, WindowsPacketSink, WindowsPacketSource,
 };
+pub use dns_cache::{DnsCache, DEFAULT_TTL_MS};
 pub use filter::build_filter;
+#[cfg(windows)]
+pub use ipc_server::{IpcServerError, PipeServer, WindowsPipeClient};
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};

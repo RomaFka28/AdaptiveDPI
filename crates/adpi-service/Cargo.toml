@@ -1,11 +1,21 @@
 [package]
 name = "adpi-service"
-description = "Pure service lifecycle contracts for AdaptiveDPI"
+description = "Service lifecycle contracts and Windows service entrypoint for AdaptiveDPI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+adpi-ipc = { path = "../adpi-ipc" }
+adpi-model.workspace = true
+serde_json.workspace = true
+
+# The library keeps the lifecycle contracts on every platform; the Windows
+# glue is compiled only for the service binary and Windows integration tests.
+[target.'cfg(windows)'.dependencies]
+adpi-win = { path = "../adpi-win" }
 
 [lints]
 workspace = true
