@@ -30,6 +30,18 @@
 //! attempt, no duplicates); the loop keeps running because the adapter closes
 //! the handle itself when send failures become systematic.
 //!
+//! # Fatal close
+//!
+//! The first close outcome is sticky and is recorded by whichever side closes
+//! first, stop or the packet thread. [CloseOutcome::Failed] means recv did not
+//! leave the driver within the fail-open budget and captured packets may be
+//! lost. That state is exposed through [DataPath::is_failed] and
+//! [DataPath::close_outcome] (and the same methods on [DataPathControl]);
+//! pause and resume return [DataPathError::CloseFailed] instead of the normal
+//! [DataPathError::Stopped]. The loader and the packet thread stay alive on
+//! purpose, so the module is never released under a live call; the caller must
+//! terminate the process (docs/spec.md 6.3).
+//!
 //! # Pause and resume
 //!
 //! [DataPath::pause] sets the pipeline maintenance mode through an atomic flag
@@ -53,7 +65,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -106,6 +118,13 @@ pub enum DataPathError {
     Policy(String),
     /// The packet thread could not be spawned.
     Thread(io::Error),
+    /// Closing the handle failed and the data path is fatally degraded.
+    ///
+    /// The driver did not leave recv within the fail-open budget, so captured
+    /// packets may still be held and the module may still be in use. The
+    /// composition keeps the loader and the packet thread alive on purpose; the
+    /// caller must terminate the process (docs/spec.md 6.3).
+    CloseFailed,
     /// The data path is already stopped; pause and resume are refused.
     Stopped,
 }
@@ -117,6 +136,9 @@ impl fmt::Display for DataPathError {
             Self::Adapter(error) => write!(f, "WinDivert adapter failed: {error}"),
             Self::Policy(message) => write!(f, "runtime policy is invalid: {message}"),
             Self::Thread(error) => write!(f, "packet thread could not start: {error}"),
+            Self::CloseFailed => {
+                f.write_str("the WinDivert handle failed to close; the process must terminate")
+            }
             Self::Stopped => f.write_str("the data path is stopped"),
         }
     }
@@ -128,7 +150,7 @@ impl std::error::Error for DataPathError {
             Self::Loader(error) => Some(error),
             Self::Adapter(error) => Some(error),
             Self::Thread(error) => Some(error),
-            Self::Policy(_) | Self::Stopped => None,
+            Self::Policy(_) | Self::CloseFailed | Self::Stopped => None,
         }
     }
 }
@@ -244,6 +266,21 @@ pub trait DataPathFactory {
         config: &DataPathConfig,
         metrics: &LocalMetrics,
     ) -> Result<OpenedAdapter<Self::Source, Self::Sink>, DataPathError>;
+
+    /// Runs the pipeline job on a new thread.
+    ///
+    /// The default spawns a named std thread. Tests override it to force a
+    /// spawn failure or to hold the job until the test has changed state; the
+    /// composition root treats an error exactly like a real spawn failure.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the operating-system thread creation error.
+    fn spawn(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name(PACKET_THREAD_NAME.to_owned())
+            .spawn(job)
+    }
 }
 
 /// Shared state between [DataPath] and the packet thread.
@@ -253,7 +290,10 @@ struct DataPathState {
     metrics: LocalMetrics,
     paused: AtomicBool,
     stopping: AtomicBool,
-    closed: AtomicBool,
+    /// Serializes the actual close call without blocking outcome readers.
+    close_gate: Mutex<()>,
+    /// First close outcome. Sticky and never replaced by a later close.
+    outcome: Mutex<Option<CloseOutcome>>,
 }
 
 impl DataPathState {
@@ -263,7 +303,8 @@ impl DataPathState {
             metrics,
             paused: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            close_gate: Mutex::new(()),
+            outcome: Mutex::new(None),
         }
     }
 
@@ -279,12 +320,25 @@ impl DataPathState {
         self.stopping.store(true, Ordering::SeqCst);
     }
 
-    /// Closes the adapter exactly once and publishes its final counters.
+    /// Closes the adapter exactly once and keeps the first outcome.
+    ///
+    /// The outcome is sticky: a later close never replaces a Failed result with
+    /// AlreadyClosed, because stop has to decide whether the module may be
+    /// released from the first, real answer. Any thread may be the first
+    /// closer, including the packet loop on a source error.
     fn close(&self) -> CloseOutcome {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return CloseOutcome::AlreadyClosed;
+        let _gate = self
+            .close_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sticky) = self.close_outcome() {
+            return sticky;
         }
-        let outcome = self.handle.close();
+        let closed = self.handle.close();
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(closed);
         if let Some(stats) = self.handle.stats() {
             for (name, value) in stats.adapter_metrics() {
                 if value != 0 {
@@ -292,7 +346,18 @@ impl DataPathState {
                 }
             }
         }
-        outcome
+        closed
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_failed(&self) -> bool {
+        self.close_outcome().is_some_and(CloseOutcome::is_failed)
     }
 }
 
@@ -311,8 +376,14 @@ impl DataPathControl {
     ///
     /// # Errors
     ///
-    /// Returns [DataPathError::Stopped] when the data path already stopped.
+    /// Returns [DataPathError::CloseFailed] when an earlier close failed: that
+    /// state is fatal and the caller must terminate the process.
+    /// Returns [DataPathError::Stopped] when the data path already stopped
+    /// normally.
     pub fn pause(&self) -> Result<(), DataPathError> {
+        if self.state.is_failed() {
+            return Err(DataPathError::CloseFailed);
+        }
         if self.state.is_stopping() {
             return Err(DataPathError::Stopped);
         }
@@ -324,8 +395,14 @@ impl DataPathControl {
     ///
     /// # Errors
     ///
-    /// Returns [DataPathError::Stopped] when the data path already stopped.
+    /// Returns [DataPathError::CloseFailed] when an earlier close failed: that
+    /// state is fatal and the caller must terminate the process.
+    /// Returns [DataPathError::Stopped] when the data path already stopped
+    /// normally.
     pub fn resume(&self) -> Result<(), DataPathError> {
+        if self.state.is_failed() {
+            return Err(DataPathError::CloseFailed);
+        }
         if self.state.is_stopping() {
             return Err(DataPathError::Stopped);
         }
@@ -345,7 +422,32 @@ impl DataPathControl {
         self.state.is_stopping()
     }
 
+    /// Returns true when the handle close failed and the process must terminate.
+    ///
+    /// This is the sticky fatal signal for Task 4: once true it never goes back
+    /// to false, even when stop is called again or a later close call is
+    /// short-circuited by the stored outcome.
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.state.is_failed()
+    }
+
+    /// Returns the first close outcome, or None while the handle is still open.
+    ///
+    /// [CloseOutcome::Failed] means captured packets may be lost and the module
+    /// may still be in use; the service must stop or terminate. The value is
+    /// sticky and is written by whichever side closes first: stop or the
+    /// packet thread.
+    #[must_use]
+    pub fn close_outcome(&self) -> Option<CloseOutcome> {
+        self.state.close_outcome()
+    }
+
     /// Returns true while the adapter handle accepts packets.
+    ///
+    /// After a failed close this is false even though the module is still
+    /// loaded: check [DataPathControl::is_failed] to tell a fatal close from a
+    /// normal stop.
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.state.handle.is_open()
@@ -353,8 +455,10 @@ impl DataPathControl {
 
     /// Closes the adapter handle without joining the packet thread.
     ///
-    /// Idempotent. A service that owns the thread through [DataPath] should use
-    /// [DataPath::stop] instead, which also joins and releases the loader.
+    /// Idempotent and sticky: the first outcome is returned by every later call
+    /// and a Failed result is never replaced by AlreadyClosed. A service that
+    /// owns the thread through [DataPath] should use [DataPath::stop] instead,
+    /// which also joins and releases the loader.
     pub fn close(&self) -> CloseOutcome {
         self.state.close()
     }
@@ -395,6 +499,18 @@ impl<L> DataPath<L> {
         self.control.is_paused()
     }
 
+    /// Returns true when the handle close failed and the process must terminate.
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.control.is_failed()
+    }
+
+    /// Returns the sticky first close outcome, or None while still open.
+    #[must_use]
+    pub fn close_outcome(&self) -> Option<CloseOutcome> {
+        self.control.close_outcome()
+    }
+
     /// Puts the packet pipeline into maintenance direct mode.
     ///
     /// # Errors
@@ -417,23 +533,27 @@ impl<L> DataPath<L> {
     ///
     /// Idempotent. The handle is closed first (which wakes a blocked recv and
     /// reinjects pending packets), then the thread is joined, then the module
-    /// reference is released. If the close reports CloseOutcome::Failed, the
-    /// loader and the thread are leaked on purpose: recv may still be inside
-    /// the module, and docs/spec.md requires the process to terminate instead
-    /// of continuing with a handle nobody reads.
+    /// reference is released.
+    ///
+    /// If the sticky close outcome is [CloseOutcome::Failed], the loader and the
+    /// thread are leaked on purpose and the data path stays in the fatal state
+    /// reported by [DataPath::is_failed] and [DataPath::close_outcome]. Recv may
+    /// still be inside the module, so releasing it would be undefined; the
+    /// caller must terminate the process (docs/spec.md 6.3). A later stop never
+    /// frees the module, even if its own close call would return AlreadyClosed.
     pub fn stop(&mut self) {
         self.control.state.mark_stopping();
-        if self.handle.is_none() && self.thread.is_none() {
-            return;
-        }
         let outcome = self.control.close();
-        if outcome.is_failed() {
+        if outcome.is_failed() || self.control.is_failed() {
             if let Some(loader) = self.handle.take() {
                 std::mem::forget(loader);
             }
             if let Some(thread) = self.thread.take() {
                 std::mem::forget(thread);
             }
+            return;
+        }
+        if self.handle.is_none() && self.thread.is_none() {
             return;
         }
         if let Some(thread) = self.thread.take() {
@@ -506,20 +626,19 @@ where
         handle: _,
     } = opened;
     let shutdown = Arc::clone(&state);
-    let spawned = std::thread::Builder::new()
-        .name(PACKET_THREAD_NAME.to_owned())
-        .spawn(move || {
-            let mut pipeline = Pipeline::new(
-                pipeline,
-                source,
-                sink,
-                SystemClock::new(),
-                metrics,
-                InMemoryResolver::new(),
-            )
-            .with_controller(SelectorController::new(selection, candidates));
-            run_packet_loop(&mut pipeline, &state);
-        });
+    let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+        let mut pipeline = Pipeline::new(
+            pipeline,
+            source,
+            sink,
+            SystemClock::new(),
+            metrics,
+            InMemoryResolver::new(),
+        )
+        .with_controller(SelectorController::new(selection, candidates));
+        run_packet_loop(&mut pipeline, &state);
+    });
+    let spawned = factory.spawn(job);
     match spawned {
         Ok(thread) => Ok(DataPath {
             control,
@@ -570,7 +689,9 @@ fn run_packet_loop<Source, Sink>(
         }
     }
     pipeline.shutdown();
-    let _ = state.close();
+    // Record the close outcome in the sticky state: the packet thread may be
+    // the first closer on a source error, and stop must see the same answer.
+    state.close();
     state.mark_stopping();
 }
 
@@ -732,54 +853,66 @@ fn domain_parameter(config: &StrategyConfig, name: &str) -> Result<DomainName, D
 
 /// Turns exact allow rules into the selector candidate map.
 ///
-/// Rules are evaluated in file order, so a later exclude removes an earlier
-/// allow. Wildcard rules cannot be keyed in an exact-domain map; they are
-/// recorded and stay direct, which is the safe direction: an allow wildcard
-/// loses transformation, an exclude wildcard keeps traffic direct because an
-/// excluded domain has no allow entry.
+/// The allow stage keeps only exact patterns the selector can look up; a
+/// wildcard allow is recorded in the diagnostics and stays direct, because
+/// expanding it would silently widen transformation. Each allow rule is
+/// evaluated through [DomainRule::matches], so the rule's own exclusions also
+/// remove a candidate.
+///
+/// Every exclude rule - exact or wildcard - is then applied to the collected
+/// exact domains through the same [DomainRule::matches] semantics. Exclusions
+/// always win over allow rules, independent of file order: transforming a
+/// domain the operator excluded would violate the allowlist boundary.
 fn build_candidates(
     rules: &[DomainRule],
     strategies: &[Strategy],
     skipped: &mut Vec<String>,
 ) -> BTreeMap<DomainName, Vec<StrategyId>> {
     let mut candidates = BTreeMap::new();
-    for rule in rules {
+    for rule in rules.iter().filter(|rule| rule.action == RuleAction::Allow) {
         let Some(domain) = exact_domain(&rule.pattern) else {
             skipped.push(format!(
-                "{}: wildcard rules are not represented by the exact-domain selector; the rule keeps the affected traffic direct",
+                "{}: wildcard allow rules are not represented by the exact-domain selector; the affected traffic stays direct",
                 rule.pattern
             ));
             continue;
         };
-        match rule.action {
-            RuleAction::Exclude => {
-                candidates.remove(&domain);
-            }
-            RuleAction::Allow => {
-                let mut enabled = Vec::new();
-                for candidate in &rule.strategy_candidates {
-                    if strategies.iter().any(|strategy| strategy.id == *candidate) {
-                        if !enabled.contains(candidate) {
-                            enabled.push(candidate.clone());
-                        }
-                    } else {
-                        skipped.push(format!(
-                            "{}: candidate {} is not an enabled strategy; it is not selectable",
-                            rule.pattern, candidate
-                        ));
-                    }
+        if !rule.matches(&domain) {
+            skipped.push(format!(
+                "{}: the allowed domain is removed by the rule exclusions; it stays direct",
+                rule.pattern
+            ));
+            continue;
+        }
+        let mut enabled = Vec::new();
+        for candidate in &rule.strategy_candidates {
+            if strategies.iter().any(|strategy| strategy.id == *candidate) {
+                if !enabled.contains(candidate) {
+                    enabled.push(candidate.clone());
                 }
-                if enabled.is_empty() {
-                    skipped.push(format!(
-                        "{}: allow rule has no enabled strategy candidate; the domain stays direct",
-                        rule.pattern
-                    ));
-                    candidates.remove(&domain);
-                } else {
-                    candidates.insert(domain, enabled);
-                }
+            } else {
+                skipped.push(format!(
+                    "{}: candidate {} is not an enabled strategy; it is not selectable",
+                    rule.pattern, candidate
+                ));
             }
         }
+        if enabled.is_empty() {
+            skipped.push(format!(
+                "{}: allow rule has no enabled strategy candidate; the domain stays direct",
+                rule.pattern
+            ));
+            candidates.remove(&domain);
+        } else {
+            candidates.insert(domain, enabled);
+        }
+    }
+
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Exclude)
+    {
+        candidates.retain(|domain, _| !rule.matches(domain));
     }
     candidates
 }
