@@ -14,8 +14,8 @@ const FILE_SHARE_READ: u32 = 0x0000_0001;
 
 use adpi_win::installer::{
     install_record_temporary_path, read_install_record, write_install_record, InstallOptions,
-    InstallRecord, Installer, InstallerHost, INSTALL_RECORD_FILE, INSTALL_RECORD_SCHEMA_VERSION,
-    MAX_INSTALL_ID_BYTES, OWNER_SID_FILE, SERVICE_BINARY_FILE,
+    InstallRecord, Installer, InstallerHost, WindivertRemoval, INSTALL_RECORD_FILE,
+    INSTALL_RECORD_SCHEMA_VERSION, MAX_INSTALL_ID_BYTES, OWNER_SID_FILE, SERVICE_BINARY_FILE,
 };
 use adpi_win::{Scm, ServiceControlError, ServiceState};
 
@@ -194,6 +194,7 @@ struct FakeHost {
     registered: Arc<Mutex<Option<RegisteredSource>>>,
     register_mode: RegisterMode,
     record_conflict: RecordConflict,
+    preserved: Arc<Mutex<Vec<String>>>,
 }
 
 const TEST_USER_SID: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -209,7 +210,13 @@ impl FakeHost {
             registered: Arc::new(Mutex::new(None)),
             register_mode: RegisterMode::Complete,
             record_conflict: RecordConflict::None,
+            preserved: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn set_preserved(&self, names: &[&str]) {
+        *self.preserved.lock().expect("preserved lock") =
+            names.iter().map(|name| (*name).to_owned()).collect();
     }
 
     fn with_record_conflict(mut self) -> Self {
@@ -362,6 +369,17 @@ impl InstallerHost for FakeHost {
                 ))
             }
         }
+    }
+
+    fn uninstall_windivert(
+        &self,
+        _install_root: &Path,
+        _data_root: &Path,
+    ) -> Result<WindivertRemoval, ServiceControlError> {
+        Ok(WindivertRemoval {
+            removed: Vec::new(),
+            preserved: self.preserved.lock().expect("preserved lock").clone(),
+        })
     }
 
     fn unregister_event_log(
@@ -1259,4 +1277,43 @@ fn rollback_keeps_the_original_error_when_cleanup_fails() {
         "files are still removed when Event Log cleanup fails"
     );
     assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_preserves_foreign_install_root_entries_and_stops_the_service() {
+    let fixture = Fixture::new("uninstall-foreign-install-root");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    std::fs::write(fixture.install_root().join("Foreign.dll"), b"foreign DLL")
+        .expect("foreign DLL");
+    std::fs::write(
+        fixture.install_root().join("Foreign-NOTICE.txt"),
+        b"foreign document",
+    )
+    .expect("foreign document");
+    host.set_preserved(&["Foreign.dll", "Foreign-NOTICE.txt"]);
+    host.clear_calls();
+
+    let report = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("foreign entries do not abort uninstall");
+
+    assert_eq!(
+        report.preserved_files,
+        vec!["Foreign.dll".to_owned(), "Foreign-NOTICE.txt".to_owned()]
+    );
+    assert_eq!(
+        std::fs::read(fixture.install_root().join("Foreign.dll")).expect("foreign DLL survives"),
+        b"foreign DLL"
+    );
+    assert_eq!(
+        std::fs::read(fixture.install_root().join("Foreign-NOTICE.txt"))
+            .expect("foreign document survives"),
+        b"foreign document"
+    );
+    assert!(!fixture.install_root().join(SERVICE_BINARY_FILE).exists());
+    assert!(!fixture.data_root().exists());
+    assert!(!host.event_log_registered());
+    let calls = host.calls();
+    assert!(calls.iter().any(|call| call == "delete"));
 }

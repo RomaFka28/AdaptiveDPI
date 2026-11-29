@@ -14,19 +14,20 @@ pub use adpi_win::{InstallOptions, InstallReport, ServiceControlError, Uninstall
 
 use crate::{Cli, CliCommand, ExitCode, RunResult};
 
-/// Optional environment variable with a local WinDivert package (.zip or
-/// extracted directory).
+/// Optional environment variable with a local WinDivert .zip package.
 ///
-/// When unset, install leaves WinDivert untouched and keeps the existing
-/// control-plane semantics. When set, the package is verified against the
-/// pinned Task 8 trust anchor before any file is written.
+/// Only a ZIP whose pinned SHA-256/size and package_sha256_verified flag pass
+/// is installed. Extracted directories are diagnostic-only and are rejected by
+/// service install. When unset, install leaves WinDivert untouched.
 pub const WINDIVERT_PACKAGE_ENV: &str = "ADPI_WINDIVERT_PACKAGE";
 
-/// Optional environment variable with the Task 8 verifier script path.
+/// Optional absolute path to the Task 8 verifier script.
 ///
-/// Without it the command looks for scripts/verify-windivert-package.ps1 next
-/// to the CLI package and in the current directory. A missing verifier makes a
-/// requested WinDivert install fail before any write.
+/// The script must be in the CLI's protected install root (the executable
+/// directory). Without this variable the command looks only for
+/// scripts/verify-windivert-package.ps1 or verify-windivert-package.ps1 below
+/// that root; the current directory and package parent are never searched. A
+/// missing verifier makes a requested WinDivert install fail before any write.
 pub const WINDIVERT_VERIFIER_ENV: &str = "ADPI_WINDIVERT_VERIFIER";
 
 /// SCM state, kept distinct from the service lifecycle state used by IPC.
@@ -285,13 +286,47 @@ fn windows_install_host() -> Result<adpi_win::WindowsInstallerHost, ServiceContr
 /// # Errors
 ///
 /// Returns [ServiceControlError::Io] for a relative, missing, unprotected or
-/// outside-root script, or for a script below a writable working directory.
+/// outside-root script, or for a script below the current working directory.
 #[cfg(windows)]
 pub fn resolve_windivert_verifier_script(
     configured: Option<&Path>,
     protected_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<PathBuf, ServiceControlError> {
+    resolve_windivert_verifier_script_inner(
+        configured,
+        protected_root,
+        cwd,
+        adpi_win::installer_windows::validate_verifier_script,
+    )
+}
+
+/// Test-only resolver that skips the real ancestor walk.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn resolve_windivert_verifier_script_for_test(
+    configured: Option<&Path>,
+    protected_root: &Path,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, ServiceControlError> {
+    resolve_windivert_verifier_script_inner(
+        configured,
+        protected_root,
+        cwd,
+        adpi_win::installer_windows::validate_verifier_script_for_test,
+    )
+}
+
+#[cfg(windows)]
+fn resolve_windivert_verifier_script_inner<Validate>(
+    configured: Option<&Path>,
+    protected_root: &Path,
+    cwd: Option<&Path>,
+    validate: Validate,
+) -> Result<PathBuf, ServiceControlError>
+where
+    Validate: Fn(&Path, &Path) -> Result<PathBuf, ServiceControlError>,
+{
     let script = match configured {
         Some(configured) => {
             if !configured.is_absolute() {
@@ -339,7 +374,7 @@ pub fn resolve_windivert_verifier_script(
         }
     }
 
-    adpi_win::installer_windows::validate_verifier_script(&script, protected_root)
+    validate(&script, protected_root)
 }
 
 #[cfg(test)]

@@ -360,12 +360,7 @@ impl<'a> Installer<'a> {
         let data_root = options.data_root();
         let record = read_install_record(&data_root.join(INSTALL_RECORD_FILE))?;
         record.validate(options)?;
-        verify_removable(
-            &install_root,
-            &data_root,
-            self.host.install_root_extra_entries(),
-            self.host.data_root_extra_entries(),
-        )?;
+        verify_data_root_removable(&data_root, self.host.data_root_extra_entries())?;
 
         let installed = match self.host.scm().query() {
             Ok(state) => Some(state),
@@ -382,6 +377,11 @@ impl<'a> Installer<'a> {
         self.host
             .unregister_event_log(&install_root, &record.install_id)?;
         let windivert = self.host.uninstall_windivert(&install_root, &data_root)?;
+        verify_install_root_removable(
+            &install_root,
+            self.host.install_root_extra_entries(),
+            &windivert.preserved,
+        )?;
 
         remove_owned_file(&install_root.join(SERVICE_BINARY_FILE))?;
         for name in data_root_files_without_record() {
@@ -916,20 +916,15 @@ fn copy_file_new(source: &Path, destination: &Path) -> Result<(), ServiceControl
     Ok(())
 }
 
-fn verify_removable(
-    install_root: &Path,
+fn verify_data_root_removable(
     data_root: &Path,
-    install_extra: &[&str],
     data_extra: &[&str],
 ) -> Result<(), ServiceControlError> {
-    let mut install_allowed: Vec<&str> = vec![SERVICE_BINARY_FILE];
-    install_allowed.extend_from_slice(install_extra);
-    verify_root_entries(install_root, &install_allowed, None)?;
     let mut allowed: Vec<String> = data_root_files();
     allowed.push(LOG_DIRECTORY.to_owned());
     allowed.extend(data_extra.iter().map(ToString::to_string));
     let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    verify_root_entries(data_root, &allowed, Some(LOG_DIRECTORY))?;
+    verify_root_entries(data_root, &allowed, Some(LOG_DIRECTORY), &[])?;
 
     let logs = data_root.join(LOG_DIRECTORY);
     match fs::symlink_metadata(&logs) {
@@ -949,10 +944,21 @@ fn verify_removable(
         Ok(_) => {
             let names = log_file_names();
             let allowed: Vec<&str> = names.iter().map(String::as_str).collect();
-            verify_root_entries(&logs, &allowed, None)?;
+            verify_root_entries(&logs, &allowed, None, &[])?;
         }
     }
     Ok(())
+}
+
+fn verify_install_root_removable(
+    install_root: &Path,
+    install_extra: &[&str],
+    preserved: &[String],
+) -> Result<(), ServiceControlError> {
+    let mut install_allowed: Vec<&str> = vec![SERVICE_BINARY_FILE];
+    install_allowed.extend_from_slice(install_extra);
+    install_allowed.extend(preserved.iter().map(String::as_str));
+    verify_root_entries(install_root, &install_allowed, None, preserved)
 }
 
 /// Refuses to continue when a root contains an entry this install did not
@@ -961,6 +967,7 @@ fn verify_root_entries(
     root: &Path,
     allowed: &[&str],
     directory_entry: Option<&str>,
+    preserved: &[String],
 ) -> Result<(), ServiceControlError> {
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -997,6 +1004,14 @@ fn verify_root_entries(
                 "{} contains {name:?}, which this install did not create",
                 root.display()
             )));
+        }
+        if preserved
+            .iter()
+            .any(|preserved_name| preserved_name.eq_ignore_ascii_case(name))
+        {
+            // A foreign entry reported by the optional payload is preserved;
+            // the install root stays in place and the report names it.
+            continue;
         }
         let metadata = fs::symlink_metadata(entry.path()).map_err(|error| {
             ServiceControlError::Io(format!(
