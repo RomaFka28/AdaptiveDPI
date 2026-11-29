@@ -1,4 +1,9 @@
-//! Минимальный CLI entrypoint; Windows named pipe transport подключается в Task 11.
+//! Точка входа CLI: разбирает аргументы, выполняет одну команду через
+//! настроенный транспорт и раскладывает результат в stdout, а ошибки в stderr.
+//!
+//! Named pipe транспорт ещё не влит в эту ветку, поэтому бинарь подключает
+//! закрытый in-memory транспорт: команды сервиса честно сообщают
+//! `IPC transport is closed`, а не делают вид, что опросили службу.
 
 use std::process::ExitCode;
 
@@ -55,7 +60,9 @@ fn main() -> ExitCode {
         }
     }
 
+    // The hint is plain text: never append it to a JSON error document.
     if !local_doctor
+        && !cli.json
         && matches!(&cli.command, adpi_cli::CliCommand::Doctor)
         && !result.stderr.is_empty()
         && !result.stderr.contains("doctor --local")

@@ -21,11 +21,12 @@ const REQUEST_ID: u64 = 1;
 
 /// Бюджет ожидания ответа сервиса.
 ///
-/// Сервис пишет ответ не дольше `adpi_win::ipc_server::SERVER_WRITE_TIMEOUT`
-/// (5 s). CLI ждёт вдвое дольше, чтобы таймаут означал, что сервис сам
-/// сдался, а не что CLI поспешил. Бюджет обязан оставаться строго больше
-/// серверного; это проверяет контрактный тест.
-pub const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Худший штатный ответ сервиса —
+/// `adpi_win::ipc_server::MAX_SERVER_RESPONSE_TIME`: control-loop ждёт до 5 s,
+/// затем ответ пишется ещё до 5 s. CLI ждёт 15 s, то есть строго больше
+/// худшего случая с запасом 5 s: таймаут означает, что сервис сам сдался,
+/// а не что CLI поспешил. Запас проверяет контрактный тест.
+pub const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub mod doctor;
 
@@ -149,6 +150,39 @@ impl CliFailure {
 
     fn render(&self, json: bool) -> String {
         error_output(json, &self.payload.code, &self.payload.message)
+    }
+
+    /// Как [`Self::render`], но сохраняет предупреждения конфигурации.
+    fn render_with_warnings(&self, json: bool, warnings: &[ConfigWarning]) -> String {
+        if !json {
+            return format!("{}{}", config_warning_text(warnings), self.payload.message);
+        }
+        let mut document = json!({
+            "status": "error",
+            "code": self.payload.code,
+            "message": self.payload.message,
+        });
+        if !warnings.is_empty() {
+            document["warnings"] = json!(warnings);
+        }
+        document.to_string()
+    }
+}
+
+/// Добавляет предупреждения к JSON-результату apply.
+///
+/// Если сервис вернул объект, предупреждения становятся полем
+/// `warnings`; иначе ответ оборачивается, чтобы не потерять ни одно из двух.
+fn attach_config_warnings(value: Value, warnings: &[ConfigWarning]) -> Value {
+    if warnings.is_empty() {
+        return value;
+    }
+    match value {
+        Value::Object(mut map) => {
+            map.insert("warnings".to_owned(), json!(warnings));
+            Value::Object(map)
+        }
+        other => json!({"result": other, "warnings": warnings}),
     }
 }
 
@@ -369,7 +403,8 @@ pub fn render_help() -> String {
 Not implemented in this build:
   install                    prints the safe install plan only
   uninstall                  prints the safe uninstall plan only
-  update [--check]           needs a pinned release transport and verifier
+  update --check             needs a pinned release transport
+  update                     needs a pinned release transport and verifier
 
 Output: results go to stdout and errors or config warnings go to stderr.
 Doctor reports stay on stdout for every verdict. JSON errors keep their code:
@@ -483,7 +518,7 @@ pub fn run_with_streams_timeout(
     }
     if let CliCommand::Update { check } = &cli.command {
         let message = if *check {
-            "update --check needs a pinned release transport; this build ships no pinned transport or verifier"
+            "update --check needs a pinned release transport; this build ships no pinned transport"
         } else {
             "update needs a pinned release transport and verifier; this build ships neither"
         };
@@ -536,9 +571,21 @@ pub fn run_with_streams_timeout(
         let deadline = Instant::now() + budget;
         return match exchange(&request, transport, deadline, budget) {
             Ok(value) => {
-                RunResult::ok(ExitCode::Ok, render_success(&cli.command, &value, cli.json))
+                if cli.json {
+                    return RunResult::ok(
+                        ExitCode::Ok,
+                        attach_config_warnings(value, &warnings).to_string(),
+                    );
+                }
+                let mut result =
+                    RunResult::ok(ExitCode::Ok, render_success(&cli.command, &value, false));
+                result.stderr = config_warning_text(&warnings);
+                result
             }
-            Err(failure) => RunResult::failed(failure.code, failure.render(cli.json)),
+            Err(failure) => RunResult::failed(
+                failure.code,
+                failure.render_with_warnings(cli.json, &warnings),
+            ),
         };
     }
 
@@ -628,6 +675,13 @@ fn exchange(
         )
     })?;
     transport.send_frame(&frame).map_err(|error| {
+        if matches!(error, ProtocolError::Closed) {
+            return CliFailure::new(
+                ExitCode::Runtime,
+                "transport_closed",
+                "IPC transport is closed: the AdaptiveDPI service is not reachable",
+            );
+        }
         CliFailure::new(
             ExitCode::Runtime,
             "transport",
