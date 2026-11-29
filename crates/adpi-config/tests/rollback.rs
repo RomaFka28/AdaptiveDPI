@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use adpi_config::{
     ConfigBundle, ConfigError, ConfigStore, FileConfigStore, SystemClock, ValidationCode,
-    ACTIVE_FILE_NAME,
+    ACTIVE_FILE_NAME, LOCK_FILE_NAME,
 };
 use adpi_core::{Clock, ConfigStore as CoreConfigStore};
 use adpi_model::ConfigVersion;
@@ -343,6 +343,10 @@ fn failed_atomic_write_keeps_the_previous_config() {
         temp_files(dir.path()).is_empty(),
         "failed apply must remove its temporary file"
     );
+    assert!(
+        !dir.path().join(LOCK_FILE_NAME).exists(),
+        "failed apply must release the cooperative lock"
+    );
 
     fs::remove_dir_all(&active_path).expect("clear the snapshot path");
     let report = store
@@ -513,4 +517,144 @@ fn another_writer_replacing_the_snapshot_is_a_stale_state_error() {
     let reopened = FileConfigStore::open(dir.path(), fake_clock()).expect("newer snapshot reopens");
     assert_eq!(reopened.current_version(), ConfigVersion::new(3));
     assert_eq!(reopened.current().as_ref(), &second_candidate);
+}
+
+#[test]
+fn legacy_service_sources_load_and_reload_with_a_migration_warning() {
+    let dir = TestDir::new("legacy");
+    let legacy = SERVICE
+        .strip_prefix("version = 1\n")
+        .expect("fixture starts with a version line");
+    fs::write(dir.path().join("service.toml"), legacy).expect("write legacy service.toml");
+    fs::write(dir.path().join("domains.toml"), DOMAINS).expect("write domains.toml");
+    fs::write(dir.path().join("strategies.toml"), STRATEGIES).expect("write strategies.toml");
+
+    let (store, warnings) = FileConfigStore::open_with_warnings(dir.path(), fake_clock())
+        .expect("legacy sources must load with a warning");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, "schema.version_defaulted");
+    assert_eq!(store.current_version(), ConfigVersion::INITIAL);
+
+    let report = store
+        .reload_from_sources()
+        .expect("unchanged legacy sources reload");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "schema.version_defaulted"),
+        "reload report must carry the migration warning: {:?}",
+        report.warnings
+    );
+    assert_eq!(report.old_version, ConfigVersion::INITIAL);
+}
+
+#[test]
+fn apply_fails_closed_when_the_cooperative_lock_is_held() {
+    let dir = TestDir::new("locked");
+    let store = open(&dir);
+    let before = store.current().as_ref().clone();
+    let lock_path = dir.path().join(LOCK_FILE_NAME);
+    fs::write(&lock_path, b"held by another process").expect("create lock file");
+
+    let error = store
+        .apply(changed(&before))
+        .expect_err("the lock must exclude other writers");
+    assert!(matches!(error, ConfigError::Locked { .. }), "got {error}");
+    assert_eq!(store.current_version(), ConfigVersion::INITIAL);
+    assert_eq!(store.current().as_ref(), &before);
+    assert!(
+        !dir.path().join(ACTIVE_FILE_NAME).exists(),
+        "a locked apply must not write a snapshot"
+    );
+    assert!(lock_path.is_file(), "a foreign lock must not be removed");
+
+    fs::remove_file(&lock_path).expect("release the foreign lock");
+    let report = store
+        .apply(changed(&before))
+        .expect("apply succeeds once the lock is free");
+    assert_eq!(report.new_version, ConfigVersion::new(2));
+    assert!(!lock_path.exists(), "our lock must be removed after apply");
+}
+
+#[test]
+fn stale_snapshot_is_detected_after_acquiring_the_lock() {
+    let dir = TestDir::new("stale-lock");
+    let store = open(&dir);
+    store
+        .apply(changed(store.current().as_ref()))
+        .expect("first apply");
+    let active_path = dir.path().join(ACTIVE_FILE_NAME);
+
+    // A non-cooperative writer changes the bytes without taking the lock.
+    let mut rewritten = fs::read(&active_path).expect("read active snapshot");
+    rewritten.extend_from_slice(b"\n# external writer\n");
+    fs::write(&active_path, &rewritten).expect("rewrite active snapshot");
+
+    let error = store
+        .apply(changed(store.current().as_ref()))
+        .expect_err("stale store must not overwrite the snapshot");
+    assert!(
+        matches!(error, ConfigError::StaleState { .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        fs::read(&active_path).expect("read active snapshot after stale apply"),
+        rewritten,
+        "stale apply must leave the external snapshot untouched"
+    );
+    assert!(
+        !dir.path().join(LOCK_FILE_NAME).exists(),
+        "the lock must be released after a stale-state error"
+    );
+}
+
+#[test]
+fn non_finite_parameters_never_activate() {
+    let dir = TestDir::new("nan");
+    let store = open(&dir);
+    let before = store.current().as_ref().clone();
+    let mut candidate = changed(&before);
+    candidate
+        .strategies
+        .get_mut(0)
+        .expect("fixture has a strategy")
+        .parameters
+        .insert("repeat".to_owned(), toml::Value::Float(f64::NAN));
+
+    let error = store
+        .apply(candidate)
+        .expect_err("non-finite parameters must not activate");
+    assert!(matches!(error, ConfigError::Validation(_)), "got {error}");
+    assert_eq!(store.current_version(), ConfigVersion::INITIAL);
+    assert_eq!(store.current().as_ref(), &before);
+    assert!(!dir.path().join(ACTIVE_FILE_NAME).exists());
+}
+
+#[test]
+fn persisted_snapshot_with_an_unsupported_service_version_fails_to_open() {
+    let dir = TestDir::new("snapshot-version");
+    let store = open(&dir);
+    store
+        .apply(changed(store.current().as_ref()))
+        .expect("valid candidate applies");
+
+    let active_path = dir.path().join(ACTIVE_FILE_NAME);
+    let snapshot = fs::read_to_string(&active_path).expect("read active snapshot");
+    let edited = snapshot.replacen(
+        "[config.service]\nversion = 1",
+        "[config.service]\nversion = 9",
+        1,
+    );
+    assert_ne!(edited, snapshot, "snapshot must contain a service version");
+    fs::write(&active_path, edited).expect("rewrite the snapshot");
+
+    match FileConfigStore::open(dir.path(), fake_clock()) {
+        Err(ConfigError::UnsupportedVersion { file, found }) => {
+            assert_eq!(file, "service.toml");
+            assert_eq!(found, 9);
+        }
+        Ok(_) => panic!("unsupported service version must not open"),
+        Err(other) => panic!("expected an unsupported version error, got {other}"),
+    }
 }

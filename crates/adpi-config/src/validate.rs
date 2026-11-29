@@ -7,6 +7,8 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use adpi_model::DomainName;
+
 use crate::schema::{
     valid_domain_pattern, ConfigBundle, DomainRule, StrategyConfig, UpdateMode, UpdateSource,
     MVP_TCP_PORTS, SCHEMA_VERSION,
@@ -42,6 +44,14 @@ pub enum ValidationCode {
     MissingStrategyCandidates,
     /// A domain pattern is not a valid exact domain or wildcard suffix.
     InvalidPattern,
+    /// A strategy identifier has no registered parameter schema.
+    UnknownStrategyId,
+    /// A required parameter is absent from a strategy profile.
+    MissingStrategyParameter,
+    /// A strategy profile declares a parameter its schema does not define.
+    UnknownStrategyParameter,
+    /// A parameter has the wrong type, an invalid value or a value out of range.
+    InvalidStrategyParameter,
 }
 
 /// One rejected property of a candidate configuration.
@@ -299,7 +309,7 @@ fn validate_strategies(strategies: &[StrategyConfig], issues: &mut Vec<Validatio
             push(
                 issues,
                 ValidationCode::DuplicateStrategy,
-                field,
+                field.clone(),
                 format!("strategy id {} is declared more than once", strategy.id),
             );
         }
@@ -312,6 +322,256 @@ fn validate_strategies(strategies: &[StrategyConfig], issues: &mut Vec<Validatio
                 100,
             );
         }
+        if valid_strategy_id(strategy.id.as_str()) {
+            match parameter_specs(strategy.id.as_str()) {
+                Some(specs) => validate_parameters(index, strategy, specs, issues),
+                None => push(
+                    issues,
+                    ValidationCode::UnknownStrategyId,
+                    field,
+                    format!(
+                        "strategy id {} has no registered parameter schema",
+                        strategy.id
+                    ),
+                ),
+            }
+        }
+    }
+}
+
+/// Ranges mirrored from the Task 6 profile constructors.
+///
+/// The configuration crate does not depend on adpi-strategies; these constants
+/// track TlsRecordSplitProfile::MAX_SPLIT_AT, TcpSplitProfile::MAX_SPLIT_AT and
+/// FakeTlsProfile::MAX_TTL.
+const TLS_RECORD_SPLIT_MAX: u64 = 16_384;
+const TCP_SPLIT_MAX: u64 = 65_495;
+const FAKE_TLS_MAX_TTL: u64 = 8;
+/// Bound on repeated application so one profile cannot multiply work without
+/// limit.
+const MAX_REPEAT: u64 = 8;
+
+enum ParameterKind {
+    Integer { min: u64, max: u64 },
+    Domain,
+}
+
+struct ParameterSpec {
+    name: &'static str,
+    kind: ParameterKind,
+    required: bool,
+}
+
+const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "split_offset",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: TLS_RECORD_SPLIT_MAX,
+        },
+        required: true,
+    },
+    ParameterSpec {
+        name: "repeat",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: MAX_REPEAT,
+        },
+        required: false,
+    },
+];
+
+const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "fake_host",
+        kind: ParameterKind::Domain,
+        required: true,
+    },
+    ParameterSpec {
+        name: "ttl",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_TTL,
+        },
+        required: true,
+    },
+    ParameterSpec {
+        name: "repeat",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: MAX_REPEAT,
+        },
+        required: false,
+    },
+];
+
+const TLS_DISORDER_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "first_segment",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: TCP_SPLIT_MAX,
+        },
+        required: true,
+    },
+    ParameterSpec {
+        name: "second_segment",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: TCP_SPLIT_MAX,
+        },
+        required: true,
+    },
+];
+
+const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
+    name: "split_offset",
+    kind: ParameterKind::Integer {
+        min: 1,
+        max: TCP_SPLIT_MAX,
+    },
+    required: true,
+}];
+
+fn parameter_specs(id: &str) -> Option<&'static [ParameterSpec]> {
+    match id {
+        "tls_split" => Some(TLS_SPLIT_PARAMETERS),
+        "tls_fake_sni" => Some(TLS_FAKE_SNI_PARAMETERS),
+        "tls_disorder" => Some(TLS_DISORDER_PARAMETERS),
+        "http_host_split" => Some(HTTP_HOST_SPLIT_PARAMETERS),
+        _ => None,
+    }
+}
+
+fn validate_parameters(
+    index: usize,
+    strategy: &StrategyConfig,
+    specs: &[ParameterSpec],
+    issues: &mut Vec<ValidationIssue>,
+) {
+    for (name, value) in &strategy.parameters {
+        if contains_non_finite(value) {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                parameter_field(index, name),
+                format!("parameter {name} must be a finite value"),
+            );
+        }
+        if !specs.iter().any(|spec| spec.name == name) {
+            let expected: Vec<&str> = specs.iter().map(|spec| spec.name).collect();
+            push(
+                issues,
+                ValidationCode::UnknownStrategyParameter,
+                parameter_field(index, name),
+                format!(
+                    "parameter {name} is not supported by {}; expected {}",
+                    strategy.id,
+                    expected.join(", ")
+                ),
+            );
+        }
+    }
+
+    for spec in specs {
+        match strategy.parameters.get(spec.name) {
+            None if spec.required => push(
+                issues,
+                ValidationCode::MissingStrategyParameter,
+                parameter_field(index, spec.name),
+                format!(
+                    "required parameter {} is missing for strategy {}",
+                    spec.name, strategy.id
+                ),
+            ),
+            None => {}
+            Some(value) => validate_parameter_value(index, spec, value, issues),
+        }
+    }
+}
+
+fn validate_parameter_value(
+    index: usize,
+    spec: &ParameterSpec,
+    value: &toml::Value,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let field = parameter_field(index, spec.name);
+    match &spec.kind {
+        ParameterKind::Integer { min, max } => match value {
+            toml::Value::Integer(number) => {
+                let in_range =
+                    u64::try_from(*number).is_ok_and(|number| (*min..=*max).contains(&number));
+                if !in_range {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field,
+                        format!(
+                            "parameter {} must be an integer between {min} and {max}, found {number}",
+                            spec.name
+                        ),
+                    );
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be an integer between {min} and {max}, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::Domain => match value {
+            toml::Value::String(text) => {
+                if let Err(error) = DomainName::parse(text) {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field,
+                        format!("parameter {} is not a valid domain: {error}", spec.name),
+                    );
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be a domain string, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+    }
+}
+
+fn parameter_field(index: usize, name: &str) -> String {
+    format!("strategies[{index}].parameters.{name}")
+}
+
+fn toml_type(value: &toml::Value) -> &'static str {
+    match value {
+        toml::Value::String(_) => "a string",
+        toml::Value::Integer(_) => "an integer",
+        toml::Value::Float(_) => "a float",
+        toml::Value::Boolean(_) => "a boolean",
+        toml::Value::Datetime(_) => "a datetime",
+        toml::Value::Array(_) => "an array",
+        toml::Value::Table(_) => "a table",
+    }
+}
+
+fn contains_non_finite(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Float(number) => !number.is_finite(),
+        toml::Value::Array(items) => items.iter().any(contains_non_finite),
+        toml::Value::Table(table) => table.values().any(contains_non_finite),
+        _ => false,
     }
 }
 

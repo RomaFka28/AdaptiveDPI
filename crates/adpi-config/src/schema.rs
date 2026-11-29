@@ -11,7 +11,8 @@ use std::path::Path;
 use adpi_model::{DomainName, StrategyId};
 use serde::{Deserialize, Serialize};
 
-use crate::{check_file_version, ConfigError, ConfigResult};
+use crate::migrate::migrate_service_toml;
+use crate::{check_file_version, ConfigError, ConfigResult, ConfigWarning};
 
 /// Schema version understood by this build.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -365,37 +366,61 @@ pub struct ConfigBundle {
 impl ConfigBundle {
     /// Parses a bundle from the three TOML documents.
     ///
-    /// Domain and strategy documents must already declare the supported schema
-    /// version. The service document version is checked by validation together
-    /// with its thresholds and transport settings.
+    /// Every document must declare the supported schema version. The service
+    /// document is migrated first: a missing version defaults to the current
+    /// schema with a warning, while any other version fails as
+    /// `ConfigError::UnsupportedVersion` before validation runs.
     pub fn from_toml_strs(
         service_toml: &str,
         domains_toml: &str,
         strategies_toml: &str,
     ) -> ConfigResult<Self> {
-        let service: ServiceConfig = toml::from_str(service_toml)
-            .map_err(|error| ConfigError::parse(SERVICE_FILE, error))?;
+        Self::from_toml_strs_with_warnings(service_toml, domains_toml, strategies_toml)
+            .map(|(bundle, _)| bundle)
+    }
+
+    /// Parses a bundle and returns the warnings produced by migration.
+    ///
+    /// The service document is migrated first, so a legacy file without a
+    /// version field loads with a `schema.version_defaulted` warning instead
+    /// of failing as a parse error.
+    pub fn from_toml_strs_with_warnings(
+        service_toml: &str,
+        domains_toml: &str,
+        strategies_toml: &str,
+    ) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
+        let (service, warnings) = migrate_service_toml(service_toml)?;
+        check_file_version(SERVICE_FILE, service.version)?;
+
         let domains: DomainsFile = toml::from_str(domains_toml)
-            .map_err(|error| ConfigError::parse(DOMAINS_FILE, error))?;
+            .map_err(|error| ConfigError::parse(DOMAINS_FILE, error, domains_toml))?;
         let strategies: StrategiesFile = toml::from_str(strategies_toml)
-            .map_err(|error| ConfigError::parse(STRATEGIES_FILE, error))?;
+            .map_err(|error| ConfigError::parse(STRATEGIES_FILE, error, strategies_toml))?;
 
         check_file_version(DOMAINS_FILE, domains.version)?;
         check_file_version(STRATEGIES_FILE, strategies.version)?;
 
-        Ok(Self {
-            service,
-            domains: domains.rules,
-            strategies: strategies.strategies,
-        })
+        Ok((
+            Self {
+                service,
+                domains: domains.rules,
+                strategies: strategies.strategies,
+            },
+            warnings,
+        ))
     }
 
     /// Loads the three documents from a configuration directory.
     pub fn load(directory: &Path) -> ConfigResult<Self> {
+        Self::load_with_warnings(directory).map(|(bundle, _)| bundle)
+    }
+
+    /// Loads the three documents and returns migration warnings.
+    pub fn load_with_warnings(directory: &Path) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
         let service = read_document(directory, SERVICE_FILE)?;
         let domains = read_document(directory, DOMAINS_FILE)?;
         let strategies = read_document(directory, STRATEGIES_FILE)?;
-        Self::from_toml_strs(&service, &domains, &strategies)
+        Self::from_toml_strs_with_warnings(&service, &domains, &strategies)
     }
 
     /// Normalizes every domain pattern to its canonical form.
@@ -414,10 +439,7 @@ impl ConfigBundle {
 }
 
 fn canonical_error(message: String) -> ConfigError {
-    ConfigError::Parse {
-        file: DOMAINS_FILE,
-        message,
-    }
+    ConfigError::parse_message(DOMAINS_FILE, message)
 }
 
 fn read_document(directory: &Path, name: &'static str) -> ConfigResult<String> {

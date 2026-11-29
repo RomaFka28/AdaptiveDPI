@@ -19,12 +19,18 @@ use adpi_core::{Clock, ConfigStore as CoreConfigStore};
 use adpi_model::ConfigVersion;
 use serde::{Deserialize, Serialize};
 
-use crate::schema::ConfigBundle;
+use crate::schema::{ConfigBundle, SERVICE_FILE};
 use crate::validate::ValidationError;
-use crate::{validate_bundle, ConfigError, ConfigResult, ConfigWarning};
+use crate::{check_file_version, validate_bundle, ConfigError, ConfigResult, ConfigWarning};
 
 /// File name of the persisted active snapshot.
 pub const ACTIVE_FILE_NAME: &str = "active.toml";
+
+/// File name of the cooperative writer lock.
+///
+/// The lock is fail-closed: an existing lock file is never taken over, so an
+/// operator must remove a lock left behind by a crashed process.
+pub const LOCK_FILE_NAME: &str = ".config.lock";
 
 /// Outcome of a successful apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,9 +122,11 @@ struct ActiveSnapshot {
 
 /// File-backed configuration store.
 ///
-/// The store is single-writer: Task 11 must serialize applies through the IPC
-/// service. It detects an external replacement of active.toml and returns
-/// ConfigError::StaleState instead of overwriting the newer snapshot.
+/// Writers of one directory are serialized by a cooperative lock file
+/// (LOCK_FILE_NAME) held across the stale-state check and the snapshot rename.
+/// The lock excludes other AdaptiveDPI processes but not an arbitrary writer:
+/// a non-cooperative replacement of active.toml still returns
+/// ConfigError::StaleState instead of being overwritten.
 pub struct FileConfigStore {
     directory: PathBuf,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -135,47 +143,70 @@ impl FileConfigStore {
         directory: impl Into<PathBuf>,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> ConfigResult<Self> {
+        Self::open_with_warnings(directory, clock).map(|(store, _)| store)
+    }
+
+    /// Opens the store and returns warnings produced while loading sources.
+    ///
+    /// A legacy service.toml without a version field loads successfully and
+    /// reports a schema.version_defaulted warning; callers should log it before
+    /// the first apply or reload.
+    pub fn open_with_warnings(
+        directory: impl Into<PathBuf>,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
         let directory = directory.into();
         let active_path = directory.join(ACTIVE_FILE_NAME);
 
-        let (version, bundle, persisted) = if active_path.is_file() {
+        let (version, bundle, persisted, mut warnings) = if active_path.is_file() {
             let raw = fs::read_to_string(&active_path).map_err(|source| ConfigError::Io {
                 path: active_path.clone(),
                 source,
             })?;
             let snapshot: PersistedSnapshot = toml::from_str(&raw)
-                .map_err(|error| ConfigError::parse(ACTIVE_FILE_NAME, error))?;
+                .map_err(|error| ConfigError::parse(ACTIVE_FILE_NAME, error, &raw))?;
             if snapshot.version.get() == 0 {
                 return Err(ConfigError::UnsupportedVersion {
                     file: ACTIVE_FILE_NAME,
                     found: 0,
                 });
             }
-            (snapshot.version, snapshot.config, Some(raw.into_bytes()))
-        } else {
+            check_file_version(SERVICE_FILE, snapshot.config.service.version)?;
             (
-                ConfigVersion::INITIAL,
-                ConfigBundle::load(&directory)?,
-                None,
+                snapshot.version,
+                snapshot.config,
+                Some(raw.into_bytes()),
+                Vec::new(),
             )
+        } else {
+            let (bundle, warnings) = ConfigBundle::load_with_warnings(&directory)?;
+            (ConfigVersion::INITIAL, bundle, None, warnings)
         };
 
-        validate_bundle(&bundle).map_err(ConfigError::Validation)?;
+        warnings.extend(validate_bundle(&bundle).map_err(ConfigError::Validation)?);
 
-        Ok(Self {
-            directory,
-            clock,
-            active: RwLock::new(ActiveSnapshot {
-                version,
-                bundle: Arc::new(bundle),
-                persisted,
-            }),
-        })
+        Ok((
+            Self {
+                directory,
+                clock,
+                active: RwLock::new(ActiveSnapshot {
+                    version,
+                    bundle: Arc::new(bundle),
+                    persisted,
+                }),
+            },
+            warnings,
+        ))
     }
 
-    fn activate(&self, mut candidate: ConfigBundle) -> ConfigResult<ReloadReport> {
+    /// Validates and persists a candidate while the caller holds the lock.
+    fn activate(
+        &self,
+        mut candidate: ConfigBundle,
+        mut warnings: Vec<ConfigWarning>,
+    ) -> ConfigResult<ReloadReport> {
         candidate.canonicalize()?;
-        let warnings = validate_bundle(&candidate).map_err(ConfigError::Validation)?;
+        warnings.extend(validate_bundle(&candidate).map_err(ConfigError::Validation)?);
         let mut active = self.write_active();
         self.verify_persisted(&active)?;
         let applied_at_ms = self.clock.wall_clock_ms();
@@ -200,14 +231,10 @@ impl FileConfigStore {
             version: new_version,
             config: candidate.clone(),
         };
-        let document = toml::Value::try_from(&snapshot).map_err(|error| ConfigError::Parse {
-            file: ACTIVE_FILE_NAME,
-            message: error.to_string(),
-        })?;
-        let encoded = toml::to_string_pretty(&document).map_err(|error| ConfigError::Parse {
-            file: ACTIVE_FILE_NAME,
-            message: error.to_string(),
-        })?;
+        let document = toml::Value::try_from(&snapshot)
+            .map_err(|error| ConfigError::parse_message(ACTIVE_FILE_NAME, error.to_string()))?;
+        let encoded = toml::to_string_pretty(&document)
+            .map_err(|error| ConfigError::parse_message(ACTIVE_FILE_NAME, error.to_string()))?;
 
         write_atomic(&self.directory.join(ACTIVE_FILE_NAME), encoded.as_bytes())?;
 
@@ -289,12 +316,46 @@ impl ConfigStore for FileConfigStore {
     }
 
     fn apply(&self, candidate: ConfigBundle) -> ConfigResult<ReloadReport> {
-        self.activate(candidate)
+        let _lock = DirectoryLock::acquire(&self.directory)?;
+        self.activate(candidate, Vec::new())
     }
 
     fn reload_from_sources(&self) -> ConfigResult<ReloadReport> {
-        let bundle = ConfigBundle::load(&self.directory)?;
-        self.activate(bundle)
+        let _lock = DirectoryLock::acquire(&self.directory)?;
+        let (bundle, warnings) = ConfigBundle::load_with_warnings(&self.directory)?;
+        self.activate(bundle, warnings)
+    }
+}
+
+/// Cooperative lock file serializing writers of one configuration directory.
+///
+/// Acquisition uses create_new, so it is atomic across processes. A lock file
+/// left by a crash is never stolen: every writer fails closed until an operator
+/// removes it. The lock is released by Drop, including on validation errors,
+/// stale-state detection and failed renames.
+struct DirectoryLock {
+    path: PathBuf,
+}
+
+impl DirectoryLock {
+    fn acquire(directory: &Path) -> ConfigResult<Self> {
+        let path = directory.join(LOCK_FILE_NAME);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let _ = writeln!(file, "pid {}", process::id());
+                Ok(Self { path })
+            }
+            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                Err(ConfigError::Locked { path })
+            }
+            Err(source) => Err(ConfigError::Io { path, source }),
+        }
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
