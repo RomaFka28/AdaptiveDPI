@@ -245,7 +245,7 @@ where
             return self.forward(packet);
         }
 
-        let decision = self.controller.decide(&key, Some(&domain));
+        let decision = self.controller.decide_at(&key, Some(&domain), started);
         let strategy_id = match decision {
             Decision::Direct | Decision::Quarantine(_) => return self.forward(packet),
             Decision::Apply(id) | Decision::Probe(id) => id,

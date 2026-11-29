@@ -39,7 +39,9 @@ pub use scoring::{
     AttemptOutcome, StrategyScore, LATENCY_BUDGET, LATENCY_PENALTY_WEIGHT, MIN_SCORE_SAMPLES,
     WILSON_Z,
 };
-pub use selection::{SelectionPolicy, Selector, DEFAULT_HYSTERESIS, DEFAULT_MIN_DWELL};
+pub use selection::{
+    SelectionPolicy, Selector, SelectorController, DEFAULT_HYSTERESIS, DEFAULT_MIN_DWELL,
+};
 pub use traits::{
     Clock, ConfigStore, Controller, DomainResolver, Metrics, PacketSink, PacketSource,
 };

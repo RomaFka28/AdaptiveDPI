@@ -76,6 +76,20 @@ pub trait Controller {
     /// The domain is None when classification produced no SNI or Host.
     fn decide(&self, flow: &FlowKey, domain: Option<&DomainName>) -> Decision;
 
+    /// Принимает решение с явным monotonic timestamp.
+    ///
+    /// Адаптивные политики переопределяют метод; старые controller'ы сохраняют
+    /// прежнее поведение через default implementation.
+    fn decide_at(
+        &mut self,
+        flow: &FlowKey,
+        domain: Option<&DomainName>,
+        now: Duration,
+    ) -> Decision {
+        let _ = now;
+        self.decide(flow, domain)
+    }
+
     /// Records an audit event produced while handling a flow.
     fn observe(&self, event: &AuditEvent);
 }

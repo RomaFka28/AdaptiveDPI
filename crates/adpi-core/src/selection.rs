@@ -13,7 +13,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use adpi_model::{Decision, DomainName, FlowKey, StrategyId};
+use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, StrategyId};
+
+use crate::traits::Controller;
 
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
@@ -243,4 +245,49 @@ impl Selector {
             self.global.record_failure(now);
         }
     }
+}
+
+/// Adapter, который подключает Selector к Controller pipeline.
+#[derive(Debug)]
+pub struct SelectorController {
+    selector: Selector,
+    candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+}
+
+impl SelectorController {
+    /// Создаёт adapter с точным сопоставлением домен и кандидатов.
+    #[must_use]
+    pub fn new(policy: SelectionPolicy, candidates: BTreeMap<DomainName, Vec<StrategyId>>) -> Self {
+        Self {
+            selector: Selector::new(policy),
+            candidates,
+        }
+    }
+
+    /// Снимает pin после завершения handshake.
+    pub fn complete_handshake(&mut self, flow: &FlowKey) -> bool {
+        self.selector.complete_handshake(flow)
+    }
+}
+
+impl Controller for SelectorController {
+    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+        Decision::Direct
+    }
+
+    fn decide_at(
+        &mut self,
+        flow: &FlowKey,
+        domain: Option<&DomainName>,
+        now: Duration,
+    ) -> Decision {
+        let Some(domain) = domain else {
+            return Decision::Direct;
+        };
+        let empty = Vec::new();
+        let candidates = self.candidates.get(domain).unwrap_or(&empty);
+        self.selector.decide(flow, domain, candidates, now)
+    }
+
+    fn observe(&self, _event: &AuditEvent) {}
 }
