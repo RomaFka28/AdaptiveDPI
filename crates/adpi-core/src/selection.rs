@@ -284,9 +284,7 @@ impl Selector {
             now,
         );
 
-        if self.global.state() == CircuitBreaker::HalfOpen {
-            self.global.record_success(now);
-        }
+        self.global.record_success(now);
     }
 
     /// Учитывает неуспешное завершение handshake.
@@ -301,6 +299,33 @@ impl Selector {
         latency: Duration,
         now: Duration,
     ) {
+        self.record_failure_internal(domain, strategy, latency, now, true);
+    }
+
+    /// Учитывает отказ конкретного потока, не считая пробу глобальной деградацией.
+    pub fn record_failure_for_flow(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+    ) {
+        let is_probe = self
+            .pins
+            .get(flow)
+            .is_some_and(|pin| pin.probe && pin.strategy == *strategy);
+        self.record_failure_internal(domain, strategy, latency, now, !is_probe);
+    }
+
+    fn record_failure_internal(
+        &mut self,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+        count_global: bool,
+    ) {
         let _ = self.ensure_domain(domain, &[], now).observe(
             strategy,
             AttemptOutcome::Failure,
@@ -308,7 +333,9 @@ impl Selector {
             now,
         );
 
-        self.global.record_failure(now);
+        if count_global {
+            self.global.record_failure(now);
+        }
     }
 }
 
@@ -317,7 +344,7 @@ impl Selector {
 pub struct SelectorController {
     selector: Mutex<Selector>,
     candidates: Mutex<BTreeMap<DomainName, Vec<StrategyId>>>,
-    last_now: Mutex<Duration>,
+    last_now: Mutex<Option<Duration>>,
 }
 
 impl SelectorController {
@@ -327,7 +354,7 @@ impl SelectorController {
         Self {
             selector: Mutex::new(Selector::new(policy)),
             candidates: Mutex::new(candidates),
-            last_now: Mutex::new(Duration::ZERO),
+            last_now: Mutex::new(None),
         }
     }
 
@@ -399,6 +426,9 @@ impl Controller for SelectorController {
             .last_now
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(now) = now else {
+            return Decision::Direct;
+        };
         self.decide_with_now(flow, domain, now)
     }
 
@@ -411,7 +441,7 @@ impl Controller for SelectorController {
         *self
             .last_now
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
         self.decide_with_now(flow, domain, now)
     }
 
@@ -440,7 +470,7 @@ impl Controller for SelectorController {
 
     fn record_failure(
         &mut self,
-        _flow: &FlowKey,
+        flow: &FlowKey,
         domain: &DomainName,
         strategy: &StrategyId,
         latency: Duration,
@@ -449,6 +479,6 @@ impl Controller for SelectorController {
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_failure(domain, strategy, latency, now);
+            .record_failure_for_flow(flow, domain, strategy, latency, now);
     }
 }

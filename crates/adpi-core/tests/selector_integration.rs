@@ -71,6 +71,18 @@ fn config() -> PipelineConfig {
 }
 
 #[test]
+fn controller_without_timestamp_fails_open() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["split"]));
+    assert_eq!(
+        controller.decide(&flow_of(&input), Some(&domain)),
+        Decision::Direct
+    );
+}
+
+#[test]
 fn pipeline_uses_selector_controller() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let controller =

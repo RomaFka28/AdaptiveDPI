@@ -620,6 +620,207 @@ fn diffuse_failures_open_global_breaker_after_twelve() {
 }
 
 #[test]
+fn failed_probe_does_not_count_as_global_degradation() {
+    let policy = SelectionPolicy {
+        global_breaker: BreakerConfig {
+            failures: 1,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[0], millis(1), Duration::ZERO);
+    }
+
+    let probe = flow(79);
+    assert_eq!(
+        selector.decide(&probe, &example, &candidates, Duration::from_secs(60)),
+        Decision::Probe(candidates[1].clone())
+    );
+    selector.record_failure_for_flow(
+        &probe,
+        &example,
+        &candidates[1],
+        millis(5),
+        Duration::from_secs(61),
+    );
+
+    assert_eq!(selector.global_breaker().state(), CircuitBreaker::Closed);
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .unwrap()
+            .breaker(&candidates[1])
+            .unwrap()
+            .failures_in_window(Duration::from_secs(61)),
+        1
+    );
+}
+
+#[test]
+fn global_success_resets_the_diffuse_failure_window() {
+    let policy = SelectionPolicy {
+        global_breaker: BreakerConfig {
+            failures: 2,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let first = domain("a.example");
+    let second = domain("b.example");
+    let candidates = [strategy("tcp_split")];
+    selector.ensure_domain(&first, &candidates, Duration::ZERO);
+    selector.ensure_domain(&second, &candidates, Duration::ZERO);
+
+    selector.record_failure(&first, &candidates[0], millis(5), Duration::ZERO);
+    selector.record_success(&first, &candidates[0], millis(5), Duration::from_secs(1));
+    selector.record_failure(&second, &candidates[0], millis(5), Duration::from_secs(2));
+
+    assert_eq!(selector.global_breaker().state(), CircuitBreaker::Closed);
+}
+
+#[test]
+fn recovery_does_not_switch_to_a_zero_success_candidate() {
+    let policy = SelectionPolicy {
+        breaker: BreakerConfig {
+            failures: 10,
+            ..BreakerConfig::default()
+        },
+        global_breaker: BreakerConfig {
+            failures: 1_000,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for second in 0..10 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+    for second in 0..5 {
+        selector.record_failure(
+            &example,
+            &candidates[1],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(80), &example, &candidates, Duration::from_secs(10)),
+        Decision::Probe(candidates[1].clone()),
+        "an eligible but never-successful fallback must remain a probe"
+    );
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .and_then(DomainState::current),
+        Some(&candidates[0])
+    );
+}
+
+#[test]
+fn fallback_switch_requires_hysteresis_and_dwell() {
+    let policy = SelectionPolicy {
+        hysteresis: 10.0,
+        min_dwell: Duration::from_secs(1_000),
+        global_breaker: BreakerConfig {
+            failures: 1_000,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    for _ in 0..5 {
+        selector.record_success(&example, &candidates[0], millis(20), Duration::ZERO);
+        selector.record_success(&example, &candidates[1], millis(1), Duration::ZERO);
+    }
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(81), &example, &candidates, Duration::from_secs(63)),
+        Decision::Probe(candidates[0].clone())
+    );
+    assert_eq!(
+        selector.decide(&flow(82), &example, &candidates, Duration::from_secs(64)),
+        Decision::Probe(candidates[1].clone()),
+        "a fallback probe must not bypass hysteresis/dwell"
+    );
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .and_then(DomainState::current),
+        Some(&candidates[0])
+    );
+}
+
+#[test]
+fn fallback_probe_is_single_flight() {
+    let policy = SelectionPolicy {
+        hysteresis: 10.0,
+        min_dwell: Duration::from_secs(1_000),
+        global_breaker: BreakerConfig {
+            failures: 1_000,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    for _ in 0..5 {
+        selector.record_success(&example, &candidates[0], millis(20), Duration::ZERO);
+        selector.record_success(&example, &candidates[1], millis(1), Duration::ZERO);
+    }
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(83), &example, &candidates, Duration::from_secs(63)),
+        Decision::Probe(candidates[0].clone())
+    );
+    assert_eq!(
+        selector.decide(&flow(84), &example, &candidates, Duration::from_secs(63)),
+        Decision::Probe(candidates[1].clone())
+    );
+    assert_eq!(
+        selector.decide(&flow(85), &example, &candidates, Duration::from_secs(63)),
+        Decision::Direct,
+        "only one fallback probe may be in flight"
+    );
+}
+
+#[test]
 fn expired_global_probe_reopens_the_global_breaker() {
     let policy = SelectionPolicy {
         global_breaker: BreakerConfig {

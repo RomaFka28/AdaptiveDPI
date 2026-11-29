@@ -32,6 +32,7 @@ pub struct DomainState {
     budget: SwitchBudget,
     breaker_config: BreakerConfig,
     breakers: BTreeMap<StrategyId, Breaker>,
+    probe_deadlines: BTreeMap<StrategyId, Duration>,
 }
 
 impl DomainState {
@@ -66,6 +67,7 @@ impl DomainState {
             ),
             breaker_config: policy.breaker,
             breakers,
+            probe_deadlines: BTreeMap::new(),
         }
     }
 
@@ -165,6 +167,7 @@ impl DomainState {
             .entry(strategy.clone())
             .or_default()
             .record(outcome, latency, now);
+        self.probe_deadlines.remove(strategy);
 
         let breaker = self
             .breakers
@@ -219,18 +222,9 @@ impl DomainState {
             .get(&current)
             .is_some_and(|breaker| matches!(breaker.state(), CircuitBreaker::Open(_)));
         if current_recovering {
-            if let Some((best, _)) = self.best_eligible_candidate(candidates, policy, now) {
-                if best != current && self.budget.allows(now) {
-                    if let Some(half_open) = self.permit_strategy(&best, now) {
-                        let _ = self.budget.record(now);
-                        self.current = Some(best.clone());
-                        self.last_switch = now;
-                        return if half_open {
-                            Decision::Probe(best)
-                        } else {
-                            Decision::Apply(best)
-                        };
-                    }
+            if let Some((best, score)) = self.best_eligible_candidate(candidates, policy, now) {
+                if let Some(decision) = self.switch_to_candidate(best, score, policy, now) {
+                    return decision;
                 }
             }
         }
@@ -238,11 +232,14 @@ impl DomainState {
         if self.strategy_ready(&current, now) {
             if let Some(half_open) = self.permit_strategy(&current, now) {
                 if half_open {
-                    return Decision::Probe(current);
+                    return if self.prepare_probe(&current, policy, now) {
+                        Decision::Probe(current)
+                    } else {
+                        Decision::Direct
+                    };
                 }
                 if let Some(candidate) = self.exploration_candidate(candidates, policy, now) {
-                    if self.permit_strategy(&candidate, now).is_some() {
-                        self.last_probe = now;
+                    if self.prepare_probe(&candidate, policy, now) {
                         return Decision::Probe(candidate);
                     }
                 }
@@ -253,18 +250,9 @@ impl DomainState {
             }
         }
 
-        if let Some((best, _)) = self.best_eligible_candidate(candidates, policy, now) {
-            if best != current && self.budget.allows(now) {
-                if let Some(half_open) = self.permit_strategy(&best, now) {
-                    let _ = self.budget.record(now);
-                    self.current = Some(best.clone());
-                    self.last_switch = now;
-                    return if half_open {
-                        Decision::Probe(best)
-                    } else {
-                        Decision::Apply(best)
-                    };
-                }
+        if let Some((best, score)) = self.best_eligible_candidate(candidates, policy, now) {
+            if let Some(decision) = self.switch_to_candidate(best, score, policy, now) {
+                return decision;
             }
         }
 
@@ -272,20 +260,53 @@ impl DomainState {
             if candidate == &current || !self.strategy_ready(candidate, now) {
                 continue;
             }
-            if self.permit_strategy(candidate, now).is_some() {
-                self.last_probe = now;
+            if self.prepare_probe(candidate, policy, now) {
                 return Decision::Probe(candidate.clone());
             }
         }
         Decision::Direct
     }
 
+    fn prepare_probe(
+        &mut self,
+        strategy: &StrategyId,
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> bool {
+        if self.probe_deadlines.contains_key(strategy) {
+            return false;
+        }
+        if !self.budget.record(now) {
+            return false;
+        }
+        self.probe_deadlines.insert(
+            strategy.clone(),
+            now.saturating_add(policy.breaker.probe_timeout),
+        );
+        true
+    }
+
     fn strategy_ready(&mut self, strategy: &StrategyId, now: Duration) -> bool {
+        self.expire_probe(strategy, now);
         let Some(breaker) = self.breakers.get_mut(strategy) else {
             return false;
         };
         breaker.refresh(now);
         breaker.ready(now)
+    }
+
+    fn expire_probe(&mut self, strategy: &StrategyId, now: Duration) {
+        let expired = self
+            .probe_deadlines
+            .get(strategy)
+            .is_some_and(|deadline| now >= *deadline);
+        if !expired {
+            return;
+        }
+        self.probe_deadlines.remove(strategy);
+        if let Some(breaker) = self.breakers.get_mut(strategy) {
+            breaker.record_failure(now);
+        }
     }
 
     fn permit_strategy(&mut self, strategy: &StrategyId, now: Duration) -> Option<bool> {
@@ -359,7 +380,17 @@ impl DomainState {
         policy: &SelectionPolicy,
         now: Duration,
     ) -> Option<Decision> {
-        let (best, best_score) = self.best_eligible_candidate(candidates, policy, now)?;
+        let (best, score) = self.best_eligible_candidate(candidates, policy, now)?;
+        self.switch_to_candidate(best, score, policy, now)
+    }
+
+    fn switch_to_candidate(
+        &mut self,
+        best: StrategyId,
+        best_score: f64,
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Option<Decision> {
         let current = self.current.as_ref()?;
         if best == *current
             || !self.is_sustained_advantage(best_score, policy)
@@ -368,10 +399,21 @@ impl DomainState {
         {
             return None;
         }
+        if self.scores.get(&best).map_or(0, StrategyScore::successes) == 0 {
+            return None;
+        }
         let half_open = self.permit_strategy(&best, now)?;
-        let _ = self.budget.record(now);
+        if !self.budget.record(now) {
+            return None;
+        }
         self.current = Some(best.clone());
         self.last_switch = now;
+        if half_open {
+            self.probe_deadlines.insert(
+                best.clone(),
+                now.saturating_add(policy.breaker.probe_timeout),
+            );
+        }
         Some(if half_open {
             Decision::Probe(best)
         } else {
