@@ -13,9 +13,10 @@ adpi-model.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 
-# The replay harness is shared with Task 8 and lives at the repository root so
-# later crates can reuse the same fixtures. It is declared explicitly instead of
-# adding a root package or a new crate.
+# Fixture-driven replay tests live at the repository root so later crates can
+# reuse the same synthetic packets. The reusable scenario, report and runner are
+# library code in adpi_core::testing, not part of this test target. The target is
+# declared explicitly instead of adding a root package or a new crate.
 [[test]]
 name = "replay"
 path = "../../tests/replay/harness.rs"

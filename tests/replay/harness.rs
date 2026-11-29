@@ -1,143 +1,29 @@
 //! Deterministic replay tests for the pure core ports.
 //!
-//! The runner below is the harness Task 8 reuses: packets come from
-//! `tests/fixtures/generate.rs`, time comes from `FakeClock` and nothing here
-//! opens a socket, starts a thread, sleeps or loads a driver.
+//! The reusable runner, scenario and report live in adpi_core::testing, so
+//! Task 8 can drive the same egress contract from the library instead of
+//! copying a test target. This file keeps only what belongs to fixtures: the
+//! synthetic packets, a stand-in classifier and the scenarios under test.
 //!
-//! `StandInPipeline` is a local stand-in for the Task 8 pipeline. It classifies
-//! packets by the synthetic `Host: `/`SNI:` marker the fixtures embed, because
+//! StandInPipeline is a local stand-in for the Task 8 pipeline. It classifies
+//! packets by the Host header of synthetic HTTP requests and by the
+//! server_name extension of structurally valid ClientHello fixtures, because
 //! real SNI and Host extraction belongs to Task 5. Everything the harness itself
-//! guarantees - ordering, counting, fail-open, determinism - is independent of
-//! that stand-in.
+//! guarantees - ordering, egress, counting, fail-open, determinism - is
+//! independent of that stand-in.
 
 #[path = "../fixtures/generate.rs"]
 mod generate;
-mod scenario;
 
-use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::time::Duration;
 
 use adpi_core::testing::{
-    FakeClock, FakeMetrics, FakePacketSink, FakePacketSource, ReplayContext, ReplayDisposition,
-    ReplayHandler,
+    run_replay, run_replay_with_source, run_replay_with_source_and_sink, FakePacketSink,
+    FakePacketSource, ReplayContext, ReplayDisposition, ReplayHandler, ReplayScenario, REPLAY_TICK,
 };
-use adpi_core::{Clock, Metrics, PacketSource};
+use adpi_core::PacketSource;
 use adpi_model::PacketRecord;
-
-use scenario::ReplayScenario;
-
-/// Fake-clock advance applied before every packet.
-///
-/// A fixed tick keeps handlers that read time deterministic: the same scenario
-/// always observes the same timestamps without any real sleep.
-const REPLAY_TICK: Duration = Duration::from_millis(1);
-
-/// Observed outcome of one replay run.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ReplayReport {
-    /// Packets delivered by the source before it shut down.
-    pub processed: usize,
-    /// Packets the handler reported as forwarded unchanged.
-    pub forwarded: usize,
-    /// Packets the handler reported as reinjected.
-    pub injected: usize,
-    /// Packets the handler reported as dropped.
-    pub dropped: usize,
-    /// Source failures observed before the source shut down.
-    pub source_errors: usize,
-    /// Packets actually written to the sink, in injection order.
-    pub injected_packets: Vec<PacketRecord>,
-    /// Final counter values, harness counters included.
-    pub metrics: BTreeMap<String, u64>,
-    /// Duration observations recorded during the run, in order.
-    pub observations: Vec<(String, Duration)>,
-    /// Monotonic time spent in the run, measured on the fake clock.
-    pub elapsed: Duration,
-}
-
-impl ReplayReport {
-    /// Returns true when the run matches the scenario and stayed self-consistent.
-    ///
-    /// The run must be complete before the counters mean anything: every
-    /// scenario packet replayed and no capture failure. Otherwise a source that
-    /// shut down early produces perfect-looking zero counters, which is exactly
-    /// the silent truncation this gate exists to catch.
-    ///
-    /// On top of completeness the injected counter must equal both the
-    /// expectation and the number of packets in the sink, so a handler that
-    /// claims an injection without writing to the sink fails here instead of
-    /// passing silently.
-    #[must_use]
-    pub fn expectations_met(&self, scenario: &ReplayScenario) -> bool {
-        self.processed == scenario.len()
-            && self.source_errors == 0
-            && self.injected == scenario.expected_injections
-            && self.dropped == scenario.expected_drops
-            && self.injected == self.injected_packets.len()
-    }
-}
-
-/// Replays `scenario` through `handler` and returns the observed counters.
-///
-/// The handler sees the fakes through `ReplayContext`, so only packets the
-/// handler explicitly reinjects reach the sink. A source error stops the run and
-/// is counted instead of being turned into a drop: capture failures fail open.
-pub fn run_replay(scenario: &ReplayScenario, handler: &mut dyn ReplayHandler) -> ReplayReport {
-    run_replay_with_source(
-        scenario,
-        handler,
-        &mut FakePacketSource::new(scenario.packets.iter().cloned()),
-    )
-}
-
-/// Replays `scenario` through `handler` using an explicit packet source.
-///
-/// The runner owns the clock, the metrics and the sink but not the source, so a
-/// test can supply one that fails, stalls or shuts down early. The declared
-/// scenario size is recorded as `replay.scenario_packets` next to the observed
-/// `replay.packets`, so a truncated run is visible in metrics as well as in
-/// `ReplayReport::expectations_met`.
-pub fn run_replay_with_source<S: PacketSource>(
-    scenario: &ReplayScenario,
-    handler: &mut dyn ReplayHandler,
-    source: &mut S,
-) -> ReplayReport {
-    let clock = FakeClock::new();
-    let metrics = FakeMetrics::new();
-    let mut sink = FakePacketSink::new();
-    metrics.increment("replay.scenario_packets", scenario.len() as u64);
-    let started = clock.now();
-    let mut report = ReplayReport::default();
-
-    loop {
-        let packet = match source.recv() {
-            Ok(Some(packet)) => packet,
-            Ok(None) => break,
-            Err(_) => {
-                report.source_errors += 1;
-                metrics.increment("replay.source_errors", 1);
-                break;
-            }
-        };
-
-        clock.advance(REPLAY_TICK);
-        report.processed += 1;
-        metrics.increment("replay.packets", 1);
-
-        let mut context = ReplayContext::new(&clock, &metrics, &mut sink);
-        match handler.handle(&packet, &mut context) {
-            ReplayDisposition::Forwarded => report.forwarded += 1,
-            ReplayDisposition::Injected => report.injected += 1,
-            ReplayDisposition::Dropped => report.dropped += 1,
-        }
-    }
-
-    report.injected_packets = sink.into_sent();
-    report.metrics = metrics.counters();
-    report.observations = metrics.observations();
-    report.elapsed = clock.now() - started;
-    report
-}
 
 /// Handler that treats the allowlist as configuration and mutates matches.
 struct StandInPipeline {
@@ -150,6 +36,15 @@ impl StandInPipeline {
             allowed: allowed.to_vec(),
         }
     }
+
+    /// Forwards the captured record unchanged, as a real pipeline must.
+    ///
+    /// A failed sink write is left to the runner, which fail-opens the original
+    /// packet after observing the sink error.
+    fn forward(packet: &PacketRecord, context: &mut ReplayContext<'_>) -> ReplayDisposition {
+        let _ = context.inject(packet);
+        ReplayDisposition::Forwarded
+    }
 }
 
 impl ReplayHandler for StandInPipeline {
@@ -159,13 +54,13 @@ impl ReplayHandler for StandInPipeline {
         context: &mut ReplayContext<'_>,
     ) -> ReplayDisposition {
         let Some(payload) = tcp_payload(&packet.bytes) else {
-            return ReplayDisposition::Forwarded;
+            return Self::forward(packet, context);
         };
         let Some(host) = classified_host(payload) else {
-            return ReplayDisposition::Forwarded;
+            return Self::forward(packet, context);
         };
         if !self.allowed.contains(&host) {
-            return ReplayDisposition::Forwarded;
+            return Self::forward(packet, context);
         }
 
         let at = find(&packet.bytes, host.as_bytes()).expect("the host token is in the packet");
@@ -177,8 +72,10 @@ impl ReplayHandler for StandInPipeline {
         context
             .metrics()
             .observe("stand_in.handle_latency", Duration::from_micros(5));
-        context.inject(&mutated);
-        ReplayDisposition::Injected
+        match context.inject(&mutated) {
+            Ok(()) => ReplayDisposition::Injected,
+            Err(_) => ReplayDisposition::Forwarded,
+        }
     }
 }
 
@@ -195,9 +92,128 @@ impl ReplayHandler for DropAll {
     }
 }
 
+/// Handler that claims a forward but writes nothing: the egress gate must fail.
+struct ForwardWithoutEgress;
+
+impl ReplayHandler for ForwardWithoutEgress {
+    fn handle(
+        &mut self,
+        _packet: &PacketRecord,
+        _context: &mut ReplayContext<'_>,
+    ) -> ReplayDisposition {
+        ReplayDisposition::Forwarded
+    }
+}
+
+/// Handler that claims a forward but emits changed bytes.
+struct ForwardWithMutation;
+
+impl ReplayHandler for ForwardWithMutation {
+    fn handle(
+        &mut self,
+        packet: &PacketRecord,
+        context: &mut ReplayContext<'_>,
+    ) -> ReplayDisposition {
+        let mut mutated = packet.clone();
+        mutated.bytes[0] ^= 0xff;
+        context
+            .inject(&mutated)
+            .expect("the clean sink accepts the write");
+        ReplayDisposition::Forwarded
+    }
+}
+
+/// Handler that claims an injection but writes nothing.
+struct InjectedWithoutEgress;
+
+impl ReplayHandler for InjectedWithoutEgress {
+    fn handle(
+        &mut self,
+        _packet: &PacketRecord,
+        _context: &mut ReplayContext<'_>,
+    ) -> ReplayDisposition {
+        ReplayDisposition::Injected
+    }
+}
+
+/// Handler that splits one input into two injected outputs.
+struct SplitEmission;
+
+impl ReplayHandler for SplitEmission {
+    fn handle(
+        &mut self,
+        packet: &PacketRecord,
+        context: &mut ReplayContext<'_>,
+    ) -> ReplayDisposition {
+        let mut first = packet.clone();
+        let last = first.bytes.len() - 1;
+        first.bytes[last] ^= 0x01;
+        let mut second = packet.clone();
+        second.bytes[last] ^= 0x02;
+        context
+            .inject(&first)
+            .expect("the clean sink accepts the first output");
+        context
+            .inject(&second)
+            .expect("the clean sink accepts the second output");
+        ReplayDisposition::Injected
+    }
+}
+
+/// Handler that claims a drop but still writes to the sink.
+struct DroppedWithEgress;
+
+impl ReplayHandler for DroppedWithEgress {
+    fn handle(
+        &mut self,
+        packet: &PacketRecord,
+        context: &mut ReplayContext<'_>,
+    ) -> ReplayDisposition {
+        let mut mutated = packet.clone();
+        mutated.bytes[0] ^= 0xff;
+        context
+            .inject(&mutated)
+            .expect("the clean sink accepts the write");
+        ReplayDisposition::Dropped
+    }
+}
+
+/// Handler that injects a mutation and reports the sink error instead of a
+/// successful injection, so the runner has to fail open the original.
+struct InjectOrForward;
+
+impl ReplayHandler for InjectOrForward {
+    fn handle(
+        &mut self,
+        packet: &PacketRecord,
+        context: &mut ReplayContext<'_>,
+    ) -> ReplayDisposition {
+        let mut mutated = packet.clone();
+        mutated.bytes[0] ^= 0xff;
+        match context.inject(&mutated) {
+            Ok(()) => ReplayDisposition::Injected,
+            Err(_) => ReplayDisposition::Forwarded,
+        }
+    }
+}
+
+/// Source that never shuts down, used to prove the packet limit bounds a run.
+struct PerpetualSource {
+    packet: PacketRecord,
+}
+
+impl PacketSource for PerpetualSource {
+    type Error = Infallible;
+
+    fn recv(&mut self) -> Result<Option<PacketRecord>, Self::Error> {
+        Ok(Some(self.packet.clone()))
+    }
+}
+
 #[test]
 fn unknown_domain_passes_without_mutation() {
-    let scenario = ReplayScenario::new(vec![generate::http_get(generate::UNKNOWN_HOST, 1)]);
+    let original = generate::http_get(generate::UNKNOWN_HOST, 1);
+    let scenario = ReplayScenario::new(vec![original.clone()]);
     let report = run_replay(
         &scenario,
         &mut StandInPipeline::new(&[generate::ALLOWED_HOST]),
@@ -207,7 +223,8 @@ fn unknown_domain_passes_without_mutation() {
     assert_eq!(report.forwarded, 1);
     assert_eq!(report.injected, 0);
     assert_eq!(report.dropped, 0);
-    assert!(report.injected_packets.is_empty());
+    assert_eq!(report.emitted, 1);
+    assert_eq!(report.emitted_packets, vec![original]);
     assert!(!report.metrics.contains_key("stand_in.injections"));
     assert_eq!(report.metrics.get("replay.packets"), Some(&1));
     assert!(report.expectations_met(&scenario));
@@ -227,7 +244,7 @@ fn malformed_packets_are_forwarded_not_dropped() {
         );
     }
 
-    let scenario = ReplayScenario::new(packets);
+    let scenario = ReplayScenario::new(packets.clone());
     let report = run_replay(
         &scenario,
         &mut StandInPipeline::new(&[generate::ALLOWED_HOST]),
@@ -238,7 +255,8 @@ fn malformed_packets_are_forwarded_not_dropped() {
     assert_eq!(report.dropped, 0);
     assert_eq!(report.injected, 0);
     assert_eq!(report.source_errors, 0);
-    assert!(report.injected_packets.is_empty());
+    assert_eq!(report.emitted, 3);
+    assert_eq!(report.emitted_packets, packets);
     assert!(report.expectations_met(&scenario));
 }
 
@@ -256,9 +274,10 @@ fn known_domain_is_mutated_and_injected() {
     assert_eq!(report.injected, 1);
     assert_eq!(report.forwarded, 0);
     assert_eq!(report.dropped, 0);
-    assert_eq!(report.injected_packets.len(), 1);
+    assert_eq!(report.emitted, 1);
+    assert_eq!(report.emitted_packets.len(), 1);
 
-    let injected = &report.injected_packets[0];
+    let injected = &report.emitted_packets[0];
     assert_ne!(injected.bytes, original.bytes);
     assert_eq!(injected.bytes.len(), original.bytes.len());
     assert_eq!(injected.addr, original.addr);
@@ -287,8 +306,9 @@ fn duplicate_packets_are_replayed_without_drops() {
     assert_eq!(report.processed, 2);
     assert_eq!(report.injected, 2);
     assert_eq!(report.dropped, 0);
-    assert_eq!(report.injected_packets.len(), 2);
-    assert_eq!(report.injected_packets[0], report.injected_packets[1]);
+    assert_eq!(report.emitted, 2);
+    assert_eq!(report.emitted_packets.len(), 2);
+    assert_eq!(report.emitted_packets[0], report.emitted_packets[1]);
     assert!(report.expectations_met(&scenario));
 }
 
@@ -298,6 +318,7 @@ fn identical_scenarios_produce_identical_reports() {
         generate::http_get(generate::ALLOWED_HOST, 21),
         generate::http_get(generate::UNKNOWN_HOST, 22),
         generate::tls_client_hello(generate::ALLOWED_HOST, 23),
+        generate::tls_client_hello(generate::UNKNOWN_HOST, 24),
         generate::not_ip(),
     ])
     .expecting(2, 0);
@@ -312,7 +333,10 @@ fn identical_scenarios_produce_identical_reports() {
     );
 
     assert_eq!(first, second);
-    assert_eq!(first.elapsed, REPLAY_TICK * 4);
+    assert_eq!(first.elapsed, REPLAY_TICK * 5);
+    assert_eq!(first.forwarded, 3);
+    assert_eq!(first.injected, 2);
+    assert_eq!(first.emitted, 5);
     assert!(first.expectations_met(&scenario));
 }
 
@@ -332,7 +356,7 @@ fn out_of_order_packets_keep_capture_order() {
     assert_eq!(report.processed, 3);
     assert_eq!(report.dropped, 0);
     assert_eq!(report.injected, 3);
-    let sequence: Vec<u32> = report.injected_packets.iter().map(tcp_sequence).collect();
+    let sequence: Vec<u32> = report.emitted_packets.iter().map(tcp_sequence).collect();
     assert_eq!(sequence, vec![3_000, 1_000, 2_000]);
     assert!(report.expectations_met(&scenario));
 }
@@ -354,6 +378,7 @@ fn segmented_client_hello_is_forwarded_without_reassembly() {
     assert_eq!(report.forwarded, count);
     assert_eq!(report.injected, 0);
     assert_eq!(report.dropped, 0);
+    assert_eq!(report.emitted, count);
     assert!(report.expectations_met(&scenario));
 }
 
@@ -367,8 +392,122 @@ fn explicit_policy_drop_is_counted() {
     assert_eq!(report.dropped, 1);
     assert_eq!(report.injected, 0);
     assert_eq!(report.forwarded, 0);
-    assert!(report.injected_packets.is_empty());
+    assert_eq!(report.emitted, 0);
+    assert!(report.emitted_packets.is_empty());
     assert!(report.expectations_met(&scenario));
+}
+
+#[test]
+fn forwarded_handler_without_egress_fails_the_gate() {
+    let scenario = ReplayScenario::new(vec![generate::http_get(generate::UNKNOWN_HOST, 61)]);
+    let report = run_replay(&scenario, &mut ForwardWithoutEgress);
+
+    assert_eq!(report.processed, 1);
+    assert_eq!(
+        report.forwarded, 0,
+        "a forward without a write is not a forward"
+    );
+    assert_eq!(report.egress_violations, 1);
+    assert_eq!(report.emitted, 0);
+    assert!(report.emitted_packets.is_empty());
+    assert!(!report.expectations_met(&scenario));
+}
+
+#[test]
+fn forwarded_handler_must_emit_the_original_bytes() {
+    let scenario = ReplayScenario::new(vec![generate::http_get(generate::UNKNOWN_HOST, 62)]);
+    let report = run_replay(&scenario, &mut ForwardWithMutation);
+
+    assert_eq!(report.forwarded, 0, "changed bytes are not a forward");
+    assert_eq!(report.egress_violations, 1);
+    assert_eq!(report.emitted, 1);
+    assert!(!report.expectations_met(&scenario));
+}
+
+#[test]
+fn injected_handler_without_egress_fails_the_gate() {
+    let scenario = ReplayScenario::new(vec![generate::http_get(generate::ALLOWED_HOST, 63)]);
+    let report = run_replay(&scenario, &mut InjectedWithoutEgress);
+
+    assert_eq!(report.injected, 0, "an injection must reach the sink");
+    assert_eq!(report.egress_violations, 1);
+    assert_eq!(report.emitted, 0);
+    assert!(!report.expectations_met(&scenario));
+}
+
+#[test]
+fn one_input_can_emit_multiple_injected_outputs() {
+    let scenario = ReplayScenario::new(vec![generate::http_get(generate::ALLOWED_HOST, 64)])
+        .expecting(/* injections */ 2, /* drops */ 0);
+    let report = run_replay(&scenario, &mut SplitEmission);
+
+    assert_eq!(report.processed, 1);
+    assert_eq!(report.injected, 2, "both sink writes must be counted");
+    assert_eq!(report.forwarded, 0);
+    assert_eq!(report.emitted, 2);
+    assert_eq!(report.emitted_packets.len(), 2);
+    assert_ne!(report.emitted_packets[0], report.emitted_packets[1]);
+    assert!(report.expectations_met(&scenario));
+}
+
+#[test]
+fn dropped_handler_that_emits_fails_the_gate() {
+    let scenario = ReplayScenario::new(vec![generate::http_get(generate::ALLOWED_HOST, 65)]);
+    let report = run_replay(&scenario, &mut DroppedWithEgress);
+
+    assert_eq!(report.dropped, 0, "a drop must not write to the sink");
+    assert_eq!(report.egress_violations, 1);
+    assert_eq!(report.emitted, 1);
+    assert!(!report.expectations_met(&scenario));
+}
+
+#[test]
+fn sink_failure_is_reported_and_fail_opens_the_original() {
+    let original = generate::http_get(generate::ALLOWED_HOST, 66);
+    let scenario = ReplayScenario::new(vec![original.clone()]);
+    let mut source = FakePacketSource::new(vec![original.clone()]);
+    let mut sink = FakePacketSink::failing_after(0);
+
+    let report =
+        run_replay_with_source_and_sink(&scenario, &mut InjectOrForward, &mut source, &mut sink);
+
+    assert_eq!(report.processed, 1);
+    assert_eq!(report.sink_errors, 1);
+    assert_eq!(report.fail_open, 1);
+    assert_eq!(report.forwarded, 1);
+    assert_eq!(report.injected, 0);
+    assert_eq!(report.emitted, 1);
+    assert_eq!(report.emitted_packets, vec![original.clone()]);
+    assert_eq!(sink.sent(), &[original]);
+    assert_eq!(sink.error_count(), 1);
+    assert!(
+        !report.expectations_met(&scenario),
+        "a sink failure is never a clean run"
+    );
+}
+
+#[test]
+fn perpetual_source_is_bounded_by_the_packet_limit() {
+    let packet = generate::http_get(generate::UNKNOWN_HOST, 70);
+    let scenario = ReplayScenario::new(vec![packet.clone()]).with_packet_limit(3);
+    let mut source = PerpetualSource {
+        packet: packet.clone(),
+    };
+    let mut sink = FakePacketSink::new();
+
+    let report = run_replay_with_source_and_sink(
+        &scenario,
+        &mut StandInPipeline::new(&[generate::ALLOWED_HOST]),
+        &mut source,
+        &mut sink,
+    );
+
+    assert_eq!(report.processed, 3);
+    assert!(report.packet_limit_reached);
+    assert_eq!(report.forwarded, 3);
+    assert_eq!(report.emitted, 3);
+    assert_eq!(report.metrics.get("replay.packet_limit_reached"), Some(&1));
+    assert!(!report.expectations_met(&scenario));
 }
 
 #[test]
@@ -376,6 +515,7 @@ fn fake_source_reports_configured_failure_then_shuts_down() {
     let mut source =
         FakePacketSource::failing_after(vec![generate::http_get(generate::UNKNOWN_HOST, 1)], 1);
 
+    assert!(source.failure_reachable());
     assert!(source.recv().expect("first packet is delivered").is_some());
     assert!(
         source.recv().is_err(),
@@ -388,6 +528,20 @@ fn fake_source_reports_configured_failure_then_shuts_down() {
     );
     assert_eq!(source.received(), 1);
     assert_eq!(source.remaining(), 0);
+}
+
+#[test]
+fn failing_after_past_the_source_length_is_not_reachable() {
+    let source =
+        FakePacketSource::failing_after(vec![generate::http_get(generate::UNKNOWN_HOST, 2)], 5);
+    assert!(
+        !source.failure_reachable(),
+        "a failure index past the queue can never fire; use failure_reachable to catch it"
+    );
+
+    let mut source = source;
+    assert!(source.recv().expect("packet is delivered").is_some());
+    assert_eq!(source.recv().expect("source shuts down cleanly"), None);
 }
 
 #[test]
@@ -410,6 +564,7 @@ fn incomplete_run_cannot_meet_expectations() {
     assert_eq!(report.source_errors, 0);
     assert_eq!(report.injected, 0);
     assert_eq!(report.dropped, 0);
+    assert_eq!(report.emitted, 1);
     assert!(
         !report.expectations_met(&scenario),
         "a run that skipped a packet must not pass the gate"
@@ -436,9 +591,9 @@ fn source_failure_stops_the_run_and_fails_the_gate() {
     assert_eq!(report.dropped, 0, "a source error is not a drop");
     assert_eq!(report.injected, 0);
     assert_eq!(report.forwarded, 1);
+    assert_eq!(report.emitted, 1);
     assert_eq!(report.metrics.get("replay.scenario_packets"), Some(&2));
     assert_eq!(report.metrics.get("replay.packets"), Some(&1));
-    assert!(report.injected_packets.is_empty());
     assert_eq!(
         source.remaining(),
         1,
@@ -447,6 +602,27 @@ fn source_failure_stops_the_run_and_fails_the_gate() {
     assert!(
         !report.expectations_met(&scenario),
         "a failed run must not pass the gate"
+    );
+}
+
+#[test]
+fn tls_client_hello_fixture_is_structurally_valid() {
+    let payload = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+
+    assert_eq!(payload[0], 0x16, "handshake content type");
+    assert_eq!(&payload[1..3], &[0x03, 0x01], "legacy record version");
+    let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+    assert_eq!(payload.len(), 5 + record_len, "record length is exact");
+
+    assert_eq!(payload[5], 0x01, "ClientHello handshake type");
+    let handshake_len =
+        (usize::from(payload[6]) << 16) | (usize::from(payload[7]) << 8) | usize::from(payload[8]);
+    assert_eq!(4 + handshake_len, record_len, "handshake length is exact");
+
+    assert_eq!(
+        client_hello_host(&payload),
+        Some(generate::ALLOWED_HOST),
+        "server_name must be extractable"
     );
 }
 
@@ -476,14 +652,13 @@ fn tcp_payload(bytes: &[u8]) -> Option<&[u8]> {
     Some(&bytes[ip_header_len + tcp_header_len..total_len])
 }
 
-/// Extracts the synthetic Host or SNI marker embedded by the fixtures.
+/// Extracts the Host header of a synthetic HTTP request or the SNI of a
+/// structurally valid ClientHello.
 fn classified_host(payload: &[u8]) -> Option<&str> {
-    [b"Host: ".as_slice(), b"SNI:".as_slice()]
-        .iter()
-        .find_map(|marker| token_after(payload, marker))
+    token_after(payload, b"Host: ").or_else(|| client_hello_host(payload))
 }
 
-/// Returns the UTF-8 token between `marker` and the next CRLF.
+/// Returns the UTF-8 token between marker and the next CRLF.
 fn token_after<'a>(payload: &'a [u8], marker: &[u8]) -> Option<&'a str> {
     let start = find(payload, marker)? + marker.len();
     let rest = &payload[start..];
@@ -491,7 +666,52 @@ fn token_after<'a>(payload: &'a [u8], marker: &[u8]) -> Option<&'a str> {
     std::str::from_utf8(&rest[..end]).ok()
 }
 
-/// Returns the offset of the first `needle` in `haystack`.
+/// Reads the server_name extension of a ClientHello payload.
+///
+/// This is a deliberately small stand-in for Task 5: it only understands the
+/// single host_name entry the fixture generator emits.
+fn client_hello_host(payload: &[u8]) -> Option<&str> {
+    if payload.len() < 5 || payload[0] != 0x16 {
+        return None;
+    }
+    let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+    let record = payload.get(5..5 + record_len)?;
+    if record.len() < 4 || record[0] != 0x01 {
+        return None;
+    }
+    let handshake_len =
+        (usize::from(record[1]) << 16) | (usize::from(record[2]) << 8) | usize::from(record[3]);
+    let body = record.get(4..4 + handshake_len)?;
+
+    let mut rest = body.get(2 + 32..)?;
+    let session_len = usize::from(*rest.first()?);
+    rest = rest.get(1 + session_len..)?;
+    let cipher_len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+    rest = rest.get(2 + cipher_len..)?;
+    let compression_len = usize::from(*rest.first()?);
+    rest = rest.get(1 + compression_len..)?;
+    let extensions_len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+    rest = rest.get(2..2 + extensions_len)?;
+
+    while rest.len() >= 4 {
+        let kind = u16::from_be_bytes([rest[0], rest[1]]);
+        let len = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+        let data = rest.get(4..4 + len)?;
+        if kind == 0 {
+            let list_len = usize::from(u16::from_be_bytes([data[0], data[1]]));
+            let list = data.get(2..2 + list_len)?;
+            if list.len() < 3 || list[0] != 0 {
+                return None;
+            }
+            let name_len = usize::from(u16::from_be_bytes([list[1], list[2]]));
+            return std::str::from_utf8(list.get(3..3 + name_len)?).ok();
+        }
+        rest = rest.get(4 + len..)?;
+    }
+    None
+}
+
+/// Returns the offset of the first needle in the haystack.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
