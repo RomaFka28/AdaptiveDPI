@@ -4,6 +4,7 @@
 
 mod commands;
 
+pub use commands::update::{run_update, UpdateOptions, UpdateOutcome};
 pub use commands::{
     parse, render_help, run_with_output, run_with_transport, Cli, CliCommand, CliError, ExitCode,
     ServiceInstallPlan, ServiceUninstallPlan,
