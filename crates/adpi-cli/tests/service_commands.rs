@@ -1,0 +1,363 @@
+//! Local service-command routing and output contracts.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use adpi_cli::{
+    parse, run_service_command, CliCommand, ExitCode, InstallOptions, InstallReport, RunResult,
+    ScmState, ServiceCommandRunner, ServiceControlError, UninstallReport,
+};
+
+#[derive(Default)]
+struct FakeRunner {
+    calls: RefCell<Vec<&'static str>>,
+    options: RefCell<Vec<InstallOptions>>,
+    install: RefCell<Option<Result<InstallReport, ServiceControlError>>>,
+    start: RefCell<Option<Result<ScmState, ServiceControlError>>>,
+    stop: RefCell<Option<Result<ScmState, ServiceControlError>>>,
+    uninstall: RefCell<Option<Result<UninstallReport, ServiceControlError>>>,
+}
+
+impl ServiceCommandRunner for FakeRunner {
+    fn install(&self, options: InstallOptions) -> Result<InstallReport, ServiceControlError> {
+        self.calls.borrow_mut().push("install");
+        self.options.borrow_mut().push(options);
+        self.install
+            .borrow_mut()
+            .take()
+            .expect("install response is scripted")
+    }
+
+    fn start(&self) -> Result<ScmState, ServiceControlError> {
+        self.calls.borrow_mut().push("start");
+        self.start
+            .borrow_mut()
+            .take()
+            .expect("start response is scripted")
+    }
+
+    fn stop(&self) -> Result<ScmState, ServiceControlError> {
+        self.calls.borrow_mut().push("stop");
+        self.stop
+            .borrow_mut()
+            .take()
+            .expect("stop response is scripted")
+    }
+
+    fn uninstall(&self, options: InstallOptions) -> Result<UninstallReport, ServiceControlError> {
+        self.calls.borrow_mut().push("uninstall");
+        self.options.borrow_mut().push(options);
+        self.uninstall
+            .borrow_mut()
+            .take()
+            .expect("uninstall response is scripted")
+    }
+}
+
+fn install_report() -> InstallReport {
+    InstallReport {
+        install_root: PathBuf::from("C:/Program Files/AdaptiveDPI"),
+        data_root: PathBuf::from("C:/ProgramData/AdaptiveDPI"),
+        service_state: ScmState::Stopped,
+    }
+}
+
+fn uninstall_report() -> UninstallReport {
+    UninstallReport {
+        install_root: PathBuf::from("C:/Program Files/AdaptiveDPI"),
+        data_root: PathBuf::from("C:/ProgramData/AdaptiveDPI"),
+    }
+}
+
+fn assert_ok(result: RunResult, expected_stdout: &str) {
+    assert_eq!(result.code, ExitCode::Ok, "{result:?}");
+    assert_eq!(result.stdout, expected_stdout);
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+}
+
+#[test]
+fn install_uses_package_paths_and_renders_the_report() {
+    let text_runner = FakeRunner::default();
+    text_runner
+        .install
+        .borrow_mut()
+        .replace(Ok(install_report()));
+    let text = run_service_command(&parse(["adpi", "install"]).unwrap(), &text_runner);
+    assert_ok(
+        text,
+        "service installed\ninstall_root: C:/Program Files/AdaptiveDPI\ndata_root: C:/ProgramData/AdaptiveDPI\nstate: stopped\n",
+    );
+    assert_eq!(*text_runner.calls.borrow(), ["install"]);
+
+    let options = text_runner.options.borrow()[0].clone();
+    assert_eq!(
+        options.source_dir,
+        std::env::current_exe()
+            .expect("test executable path")
+            .parent()
+            .expect("test executable has a parent")
+            .to_path_buf()
+    );
+    assert_eq!(
+        options.program_files_dir,
+        PathBuf::from(std::env::var_os("ProgramFiles").expect("ProgramFiles is set on Windows"))
+    );
+    assert_eq!(
+        options.program_data_dir,
+        PathBuf::from(std::env::var_os("ProgramData").expect("ProgramData is set on Windows"))
+    );
+
+    let json_runner = FakeRunner::default();
+    json_runner
+        .install
+        .borrow_mut()
+        .replace(Ok(install_report()));
+    let json = run_service_command(&parse(["adpi", "install", "--json"]).unwrap(), &json_runner);
+    assert_ok(
+        json,
+        &serde_json::json!({
+            "status": "installed",
+            "install_root": "C:/Program Files/AdaptiveDPI",
+            "data_root": "C:/ProgramData/AdaptiveDPI",
+            "state": "stopped",
+        })
+        .to_string(),
+    );
+    assert_eq!(*json_runner.calls.borrow(), ["install"]);
+}
+
+#[test]
+fn start_routes_locally_and_renders_the_running_state() {
+    let text_runner = FakeRunner::default();
+    text_runner
+        .start
+        .borrow_mut()
+        .replace(Ok(ScmState::Running));
+    let text = run_service_command(&parse(["adpi", "start"]).unwrap(), &text_runner);
+    assert_ok(text, "service state: running\n");
+    assert_eq!(*text_runner.calls.borrow(), ["start"]);
+    assert!(text_runner.options.borrow().is_empty());
+
+    let json_runner = FakeRunner::default();
+    json_runner
+        .start
+        .borrow_mut()
+        .replace(Ok(ScmState::Running));
+    let json = run_service_command(&parse(["adpi", "start", "--json"]).unwrap(), &json_runner);
+    assert_ok(
+        json,
+        &serde_json::json!({"status": "ok", "state": "running"}).to_string(),
+    );
+    assert_eq!(*json_runner.calls.borrow(), ["start"]);
+}
+
+#[test]
+fn stop_routes_locally_and_renders_the_stopped_state() {
+    let text_runner = FakeRunner::default();
+    text_runner.stop.borrow_mut().replace(Ok(ScmState::Stopped));
+    let text = run_service_command(&parse(["adpi", "stop"]).unwrap(), &text_runner);
+    assert_ok(text, "service state: stopped\n");
+    assert_eq!(*text_runner.calls.borrow(), ["stop"]);
+    assert!(text_runner.options.borrow().is_empty());
+
+    let json_runner = FakeRunner::default();
+    json_runner.stop.borrow_mut().replace(Ok(ScmState::Stopped));
+    let json = run_service_command(&parse(["adpi", "stop", "--json"]).unwrap(), &json_runner);
+    assert_ok(
+        json,
+        &serde_json::json!({"status": "ok", "state": "stopped"}).to_string(),
+    );
+    assert_eq!(*json_runner.calls.borrow(), ["stop"]);
+}
+
+#[test]
+fn uninstall_uses_package_paths_and_renders_the_report() {
+    let text_runner = FakeRunner::default();
+    text_runner
+        .uninstall
+        .borrow_mut()
+        .replace(Ok(uninstall_report()));
+    let text = run_service_command(&parse(["adpi", "uninstall"]).unwrap(), &text_runner);
+    assert_ok(
+        text,
+        "service uninstalled\ninstall_root: C:/Program Files/AdaptiveDPI\ndata_root: C:/ProgramData/AdaptiveDPI\n",
+    );
+    assert_eq!(*text_runner.calls.borrow(), ["uninstall"]);
+    let options = text_runner.options.borrow()[0].clone();
+    assert_eq!(
+        options.source_dir,
+        std::env::current_exe()
+            .expect("test executable path")
+            .parent()
+            .expect("test executable has a parent")
+            .to_path_buf()
+    );
+
+    let json_runner = FakeRunner::default();
+    json_runner
+        .uninstall
+        .borrow_mut()
+        .replace(Ok(uninstall_report()));
+    let json = run_service_command(
+        &parse(["adpi", "uninstall", "--json"]).unwrap(),
+        &json_runner,
+    );
+    assert_ok(
+        json,
+        &serde_json::json!({
+            "status": "uninstalled",
+            "install_root": "C:/Program Files/AdaptiveDPI",
+            "data_root": "C:/ProgramData/AdaptiveDPI",
+        })
+        .to_string(),
+    );
+    assert_eq!(*json_runner.calls.borrow(), ["uninstall"]);
+}
+
+fn runner_with_error(command: &CliCommand, error: ServiceControlError) -> FakeRunner {
+    let runner = FakeRunner::default();
+    match command {
+        CliCommand::Install => {
+            runner.install.borrow_mut().replace(Err(error));
+        }
+        CliCommand::Start => {
+            runner.start.borrow_mut().replace(Err(error));
+        }
+        CliCommand::Stop => {
+            runner.stop.borrow_mut().replace(Err(error));
+        }
+        CliCommand::Uninstall => {
+            runner.uninstall.borrow_mut().replace(Err(error));
+        }
+        other => panic!("not a service command: {other:?}"),
+    }
+    runner
+}
+
+#[test]
+fn json_errors_preserve_service_control_codes() {
+    let cases = [
+        (
+            "install",
+            ServiceControlError::AdminRequired,
+            "admin_required",
+        ),
+        (
+            "install",
+            ServiceControlError::AlreadyInstalled,
+            "already_installed",
+        ),
+        (
+            "start",
+            ServiceControlError::StartTimeout(ScmState::StartPending),
+            "start_timeout",
+        ),
+        (
+            "stop",
+            ServiceControlError::StopTimeout(ScmState::StopPending),
+            "stop_timeout",
+        ),
+        ("start", ServiceControlError::NotFound, "not_installed"),
+        (
+            "install",
+            ServiceControlError::InvalidConfig("bad bundle".to_owned()),
+            "invalid_config",
+        ),
+        (
+            "start",
+            ServiceControlError::InvalidState {
+                expected: ScmState::Stopped,
+                actual: ScmState::ContinuePending,
+            },
+            "invalid_state",
+        ),
+        (
+            "install",
+            ServiceControlError::Io("source is missing".to_owned()),
+            "io",
+        ),
+        (
+            "stop",
+            ServiceControlError::Scm("SCM is unavailable".to_owned()),
+            "scm",
+        ),
+        (
+            "uninstall",
+            ServiceControlError::InstallRecord("install.json is missing".to_owned()),
+            "install_record",
+        ),
+    ];
+
+    for (command, error, expected_code) in cases {
+        let cli = parse(["adpi", command, "--json"]).unwrap();
+        let runner = runner_with_error(&cli.command, error.clone());
+        let result = run_service_command(&cli, &runner);
+        assert_eq!(result.code, ExitCode::Runtime, "{command}: {result:?}");
+        assert!(result.stdout.is_empty(), "{command}: {}", result.stdout);
+        let value: serde_json::Value =
+            serde_json::from_str(result.stderr.trim_end()).expect("stderr is one JSON error");
+        assert_eq!(value["status"], "error", "{command}: {value}");
+        assert_eq!(value["code"], expected_code, "{command}: {value}");
+        assert_eq!(value["message"], error.to_string(), "{command}: {value}");
+    }
+}
+
+#[test]
+fn text_errors_stay_on_stderr_without_a_json_document() {
+    let cli = parse(["adpi", "install"]).unwrap();
+    let error = ServiceControlError::Io("adpi-service.exe is missing".to_owned());
+    let runner = runner_with_error(&cli.command, error.clone());
+    let result = run_service_command(&cli, &runner);
+    assert_eq!(result.code, ExitCode::Runtime);
+    assert!(result.stdout.is_empty(), "{}", result.stdout);
+    assert_eq!(result.stderr, error.to_string());
+    assert!(!result.stderr.starts_with('{'), "{}", result.stderr);
+}
+
+#[test]
+fn start_from_paused_explains_how_to_resume() {
+    let error = ServiceControlError::InvalidState {
+        expected: ScmState::Stopped,
+        actual: ScmState::Paused,
+    };
+    let cli = parse(["adpi", "start", "--json"]).unwrap();
+    let runner = runner_with_error(&cli.command, error);
+    let result = run_service_command(&cli, &runner);
+    assert_eq!(result.code, ExitCode::Runtime);
+    assert!(result.stdout.is_empty(), "{}", result.stdout);
+    let value: serde_json::Value =
+        serde_json::from_str(result.stderr.trim_end()).expect("stderr is one JSON error");
+    assert_eq!(value["code"], "invalid_state");
+    assert!(
+        value["message"]
+            .as_str()
+            .expect("error message is text")
+            .contains("adpi resume"),
+        "{value}"
+    );
+
+    let cli = parse(["adpi", "start"]).unwrap();
+    let runner = runner_with_error(
+        &cli.command,
+        ServiceControlError::InvalidState {
+            expected: ScmState::Stopped,
+            actual: ScmState::Paused,
+        },
+    );
+    let result = run_service_command(&cli, &runner);
+    assert!(result.stderr.contains("adpi resume"), "{}", result.stderr);
+}
+
+#[test]
+fn a_non_service_command_does_not_call_the_runner() {
+    let runner = FakeRunner::default();
+    let result = run_service_command(&parse(["adpi", "status"]).unwrap(), &runner);
+    assert_eq!(result.code, ExitCode::Usage);
+    assert!(result.stdout.is_empty(), "{}", result.stdout);
+    assert!(
+        result.stderr.contains("service command"),
+        "{}",
+        result.stderr
+    );
+    assert!(runner.calls.borrow().is_empty());
+}
