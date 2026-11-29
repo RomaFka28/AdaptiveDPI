@@ -1,10 +1,13 @@
 //! Zero-copy parsing of captured IPv4 packets and checksum repair.
 //!
 //! The MVP only mutates IPv4 TCP packets, so this crate is deliberately
-//! narrow: it parses IPv4 with TCP or UDP, refuses everything else with
-//! `ParseError::Unsupported`, and never allocates while parsing. The mutating
-//! checksum repair API (`fix_ipv4_checksum`, `fix_tcp_checksum`) is IPv4 TCP
-//! only; pure helpers like `ipv4_header_checksum` accept any IPv4 packet.
+//! narrow: it parses IPv4 with TCP or UDP and never allocates while parsing.
+//! `ParseError::Unsupported` means IPv6, a fragment, or a protocol other than
+//! TCP and UDP; `ParseError::Truncated` means the bytes ended before a
+//! declared length, and `ParseError::Malformed` means header fields contradict
+//! each other. The mutating checksum repair API (`fix_ipv4_checksum`,
+//! `fix_tcp_checksum`) is IPv4 TCP only; pure helpers like
+//! `ipv4_header_checksum` accept any IPv4 packet.
 //!
 //! Captured packets are untrusted input. Every failure is reported as a
 //! `ParseError` so callers can reinject the original bytes unchanged
@@ -31,6 +34,4 @@ pub use tcp::{
 };
 pub use tls::{extract_sni, TlsError, TLS_CONTENT_TYPE_HANDSHAKE};
 pub use udp::{UdpDatagram, UdpHeader, UDP_MIN_HEADER_LEN};
-pub use view::{
-    extract_tcp_payload, parse_for_classification, PacketView, ParseError, TransportView,
-};
+pub use view::{extract_tcp_payload, PacketView, ParseError, TransportView};

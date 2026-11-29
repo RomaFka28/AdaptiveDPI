@@ -6,10 +6,10 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use adpi_model::{FlowKey, PacketAddr, PacketRecord, Protocol};
+use adpi_model::{FlowKey, PacketAddr, PacketDirection, PacketRecord, Protocol};
 use adpi_packet::{
     checksum16, extract_tcp_payload, fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum,
-    parse_for_classification, sum16, tcp_checksum, PacketView, ParseError, TransportView,
+    sum16, tcp_checksum, PacketView, ParseError, TransportView,
 };
 
 /// TCP SYN: 192.0.2.10:51515 -> 93.184.216.34:443, TTL 64, no payload.
@@ -141,13 +141,25 @@ fn minimal_tcp_syn_is_parsed() {
 fn packet_addr_metadata_is_preserved() {
     let addr = PacketAddr::inbound()
         .with_loopback(true)
-        .with_impostor(true);
+        .with_impostor(true)
+        .with_if_idx(17)
+        .with_sub_if_idx(3)
+        .with_timestamp(1_700_000_000_123)
+        .with_ip_checksum(true)
+        .with_tcp_checksum(true);
     let view = PacketView::parse(&TCP_SYN, &addr).expect("well-formed packet parses");
 
     assert_eq!(view.addr(), &addr);
-    assert_eq!(view.addr().direction, addr.direction);
+    assert_eq!(view.addr().direction, PacketDirection::Inbound);
     assert!(view.addr().loopback);
     assert!(view.addr().impostor);
+    assert_eq!(view.addr().if_idx, 17);
+    assert_eq!(view.addr().sub_if_idx, 3);
+    assert_eq!(view.addr().timestamp, 1_700_000_000_123);
+    assert!(view.addr().ip_checksum);
+    assert!(view.addr().tcp_checksum);
+    assert!(!view.addr().udp_checksum);
+    assert!(!view.addr().ipv6);
 }
 
 #[test]
@@ -253,6 +265,17 @@ fn ipv6_is_unsupported() {
 }
 
 #[test]
+fn contradictory_ipv6_metadata_is_unsupported() {
+    let addr = PacketAddr::outbound().with_ipv6(true);
+
+    assert_eq!(
+        PacketView::parse(&TCP_SYN, &addr).err(),
+        Some(ParseError::Unsupported),
+        "IPv4 bytes marked as IPv6 contradict the capture metadata"
+    );
+}
+
+#[test]
 fn icmp_is_unsupported() {
     assert_eq!(parse_error(&ICMP_ECHO), Some(ParseError::Unsupported));
     assert_eq!(
@@ -327,14 +350,17 @@ fn truncated_udp_header_is_rejected() {
 }
 
 #[test]
-fn udp_length_mismatch_is_malformed() {
+fn udp_length_below_header_is_malformed() {
     let mut too_short = UDP_DNS.to_vec();
     too_short[24..26].copy_from_slice(&7u16.to_be_bytes());
     assert_eq!(parse_error(&too_short), Some(ParseError::Malformed));
+}
 
+#[test]
+fn udp_datagram_shorter_than_declared_length_is_truncated() {
     let mut too_long = UDP_DNS.to_vec();
     too_long[24..26].copy_from_slice(&100u16.to_be_bytes());
-    assert_eq!(parse_error(&too_long), Some(ParseError::Malformed));
+    assert_eq!(parse_error(&too_long), Some(ParseError::Truncated));
 }
 
 #[test]
@@ -379,6 +405,37 @@ fn fix_tcp_checksum_restores_a_corrupted_field() {
 
     assert_eq!(fix_tcp_checksum(&mut packet), Ok(()));
     assert_eq!(packet, TCP_PAYLOAD);
+    assert!(tcp_checksum_valid(&packet));
+}
+
+#[test]
+fn fix_tcp_checksum_writes_at_the_ip_option_adjusted_offset() {
+    // IHL is 6, so the TCP header starts at byte 24 and its checksum field is
+    // bytes 40..42. The window and TCP option bytes before it must stay intact.
+    let mut packet = TCP_OPTIONS;
+    packet[40..42].fill(0);
+    assert!(!tcp_checksum_valid(&packet));
+    let zeroed = packet;
+
+    let expected = !ones_sum(&pseudo_header_and_segment(&zeroed));
+    assert_eq!(
+        expected, 0xfe04,
+        "hand-checked RFC 1071 value for the fixture"
+    );
+
+    assert_eq!(fix_tcp_checksum(&mut packet), Ok(()));
+
+    assert_eq!(
+        &packet[40..42],
+        &[0xfe, 0x04][..],
+        "the checksum field follows the 24-byte IP header"
+    );
+    assert_eq!(
+        &packet[36..40],
+        &zeroed[36..40],
+        "the write must not spill into the TCP header bytes before the checksum"
+    );
+    assert_eq!(packet, TCP_OPTIONS);
     assert!(tcp_checksum_valid(&packet));
 }
 
@@ -485,11 +542,14 @@ fn malformed_packet_fails_open() {
 
     for (name, bytes, expected) in cases {
         let addr = PacketAddr::outbound().with_loopback(true);
-        let mut packet = PacketRecord::new(bytes, addr);
+        let packet = PacketRecord::new(bytes, addr);
         let snapshot = packet.clone();
 
+        // Parsing borrows the record immutably, so a failure cannot alter the
+        // bytes the pipeline forwards; the assertion guards that contract.
+        let error = PacketView::parse(&packet.bytes, &packet.addr).err();
         assert_eq!(
-            parse_for_classification(&mut packet).err(),
+            error,
             Some(expected),
             "{name} must be reported as {expected:?}"
         );
@@ -501,12 +561,12 @@ fn malformed_packet_fails_open() {
 }
 
 #[test]
-fn classification_boundary_parses_a_valid_packet_without_mutation() {
+fn parsing_a_valid_packet_leaves_the_record_intact() {
     let addr = PacketAddr::outbound().with_loopback(true);
-    let mut packet = PacketRecord::new(TCP_SYN.to_vec(), addr);
+    let packet = PacketRecord::new(TCP_SYN.to_vec(), addr);
     let snapshot = packet.clone();
 
-    let flow = parse_for_classification(&mut packet)
+    let flow = PacketView::parse(&packet.bytes, &packet.addr)
         .expect("a well-formed packet parses")
         .flow_key();
 

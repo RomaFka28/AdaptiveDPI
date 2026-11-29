@@ -39,7 +39,7 @@ pub(crate) fn parse_udp(datagram: &[u8]) -> Result<UdpDatagram<'_>, ParseError> 
         return Err(ParseError::Malformed);
     }
     if datagram.len() < len {
-        return Err(ParseError::Malformed);
+        return Err(ParseError::Truncated);
     }
 
     Ok(UdpDatagram {
