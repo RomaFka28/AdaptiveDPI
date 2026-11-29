@@ -90,6 +90,8 @@ fn install_and_uninstall_plans_do_not_touch_foreign_components() {
     assert_eq!(install.service_name(), "AdaptiveDPI");
     assert!(install.demand_start());
     assert!(!install.installs_windivert());
+    assert!(!install.render().contains("not implemented"));
+    assert!(install.render().contains("portable package"));
 
     let uninstall = ServiceUninstallPlan;
     assert_eq!(uninstall.service_name(), "AdaptiveDPI");
@@ -97,6 +99,10 @@ fn install_and_uninstall_plans_do_not_touch_foreign_components() {
     assert!(!uninstall.removes_zapret());
     assert!(!uninstall.removes_routes());
     assert!(!uninstall.removes_dns());
+    assert!(!uninstall.render().contains("not implemented"));
+    assert!(uninstall
+        .render()
+        .contains("recorded AdaptiveDPI installation"));
 }
 
 struct AutoReplyTransport {
