@@ -354,7 +354,7 @@ try {
         "AdaptiveDPI $Version release candidate. Publication is disabled.",
         'UNSIGNED: release.json carries the placeholder attestation signature; no release key exists and no signature is verified anywhere.',
         'BLOCKED: installer is not implemented.',
-        'BLOCKED: adpi-service.exe is not a built target yet; this release ships adpi-cli.exe and configs only.',
+        'Assets: executable names are limited to adpi-cli.exe (required) and adpi-service.exe; the set is whatever the current cargo build reports, plus service.toml, domains.toml and strategies.toml.',
         'BLOCKED: WinDivert publisher and package hash trust anchor is not pinned.',
         'BLOCKED: LGPL notice and source offer for WinDivert are not shipped.',
         'BLOCKED: HTTPS release transport and production attestation trust are FailClosedTrust stubs.',

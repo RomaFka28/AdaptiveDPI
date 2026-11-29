@@ -1,0 +1,191 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+Static contract test for the packaging policy and the generated
+release-blocked.txt wording in scripts/release.ps1.
+
+.DESCRIPTION
+The test parses scripts/release.ps1 with the PowerShell AST and reads the
+literal assignments that drive packaging and the blocked notice:
+
+  * allowedBinaries - the only executable names that may reach dist;
+  * configNames     - the flat configuration assets;
+  * blockedLines    - the notice written to dist/<version>/release-blocked.txt.
+
+It then fails when
+
+  * the allowed artifact set no longer contains both adpi-cli.exe and
+    adpi-service.exe, or when the asset set is not derived from cargo
+    compiler-artifact messages;
+  * the blocked notice claims that the service binary is not a build target or
+    that only the CLI and configs ship;
+  * one of the still-open gates (publication, unsigned attestation, installer,
+    trust anchor, LGPL, HTTPS transport, runtime gates) disappears from the
+    notice.
+
+No build and no release are performed; only the shipped script is inspected.
+#>
+$ErrorActionPreference = 'Stop'
+
+$releaseScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'release.ps1'
+if (-not (Test-Path -LiteralPath $releaseScript -PathType Leaf)) {
+    throw "release script not found: $releaseScript"
+}
+
+$script:passed = 0
+$script:failed = 0
+
+$tokens = $null
+$parseErrors = $null
+$script:ast = [System.Management.Automation.Language.Parser]::ParseFile($releaseScript, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors -and $parseErrors.Count -gt 0) {
+    throw "release.ps1 does not parse: $((@($parseErrors) | ForEach-Object { $_.Message }) -join '; ')"
+}
+
+function Get-LiteralText($Node) {
+    if ($Node -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $Node.Value
+    }
+    if ($Node -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+        $text = $Node.Value
+        for ($i = 0; $i -lt $Node.NestedExpressions.Count; $i++) {
+            $text = $text.Replace('{' + $i + '}', $Node.NestedExpressions[$i].Extent.Text)
+        }
+        return $text
+    }
+    throw "expected a string literal, found: $($Node.Extent.Text)"
+}
+
+function Get-Assignment($Name) {
+    $variable = '$' + $Name
+    $assignments = @($script:ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left.Extent.Text -ceq $variable
+    }, $true))
+    if ($assignments.Count -ne 1) {
+        throw "expected exactly one assignment to $variable, found $($assignments.Count)"
+    }
+    return $assignments[0]
+}
+
+function Get-AssignedStringArray([string]$Name) {
+    $assignment = Get-Assignment $Name
+    $arrays = @($assignment.Right.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.ArrayLiteralAst] -and $node.Elements.Count -gt 0
+    }, $true))
+    if ($arrays.Count -ne 1) {
+        throw "expected the assignment to $Name to hold one literal array, found $($arrays.Count)"
+    }
+    return @($arrays[0].Elements | ForEach-Object { Get-LiteralText $_ })
+}
+
+function Assert-True([bool]$Condition, [string]$Message) {
+    if (-not $Condition) {
+        throw $Message
+    }
+}
+
+function Assert-Case([string]$Name, [scriptblock]$Body) {
+    try {
+        & $Body
+        $script:passed++
+        Write-Output "ok   $Name"
+    }
+    catch {
+        $script:failed++
+        Write-Output "FAIL $Name : $($_.Exception.Message)"
+    }
+}
+
+$allowedBinaries = @(Get-AssignedStringArray 'allowedBinaries')
+$configNames = @(Get-AssignedStringArray 'configNames')
+$blockedLines = @(Get-AssignedStringArray 'blockedLines')
+$blockedText = $blockedLines -join [Environment]::NewLine
+$sourceText = $script:ast.Extent.Text
+
+Assert-Case 'release.ps1 parses and exposes the packaging policy' {
+    Assert-True ($allowedBinaries.Count -gt 0) 'allowedBinaries must not be empty'
+    Assert-True ($configNames.Count -gt 0) 'configNames must not be empty'
+    Assert-True ($blockedLines.Count -gt 0) 'blockedLines must not be empty'
+}
+
+Assert-Case 'allowed binaries are exactly the two release executables' {
+    $expected = @('adpi-cli.exe', 'adpi-service.exe')
+    Assert-True ($allowedBinaries.Count -eq 2) "expected 2 allowed binaries, found: $($allowedBinaries -join ', ')"
+    foreach ($name in $expected) {
+        Assert-True ($allowedBinaries -ccontains $name) "allowed binaries must include $name; found: $($allowedBinaries -join ', ')"
+    }
+    foreach ($name in $allowedBinaries) {
+        Assert-True ($expected -ccontains $name) "unexpected allowed binary: $name"
+    }
+}
+
+Assert-Case 'config assets are the three flat names' {
+    $expected = @('service.toml', 'domains.toml', 'strategies.toml')
+    foreach ($name in $expected) {
+        Assert-True ($configNames -ccontains $name) "config assets must include $name; found: $($configNames -join ', ')"
+    }
+    Assert-True ($configNames.Count -eq $expected.Count) "expected 3 config assets, found: $($configNames -join ', ')"
+}
+
+Assert-Case 'asset set comes from cargo compiler-artifact messages' {
+    Assert-True ($sourceText -match '--message-format=json') 'release.ps1 must build with --message-format=json'
+    Assert-True ($sourceText -match "reason -cne 'compiler-artifact'") 'release.ps1 must filter compiler-artifact messages'
+    $expectedText = (Get-Assignment 'expectedBinaries').Extent.Text
+    Assert-True ($expectedText -match '\$builtExecutables') 'expected binaries must come from the parsed build messages'
+    Assert-True ($expectedText -match '\$allowedBinaries') 'expected binaries must be constrained by the allowed binary set'
+    $binariesText = (Get-Assignment 'binaries').Extent.Text
+    Assert-True ($binariesText -match '\$expectedBinaries') 'packaged binaries must come from the expected (built) set'
+}
+
+Assert-Case 'blocked notice does not claim the service binary is missing' {
+    $stalePatterns = @(
+        'not a built target',
+        'not a bin target',
+        'is not a bin',
+        'bin target yet',
+        'bin-\u0446\u0435\u043b\u044c',
+        'configs only',
+        'and configs',
+        'only adpi-cli\.exe',
+        'adpi-cli\.exe and configs',
+        '\u043d\u0435 \u043f\u043e\u0441\u0442\u0430\u0432\u043b\u044f\u0435\u0442\u0441\u044f',
+        '\u043d\u0435 \u0443\u043f\u0430\u043a\u043e\u0432\u0430\u043d',
+        '\u043d\u0435 \u0441\u043e\u0431\u0438\u0440\u0430\u0435\u0442\u0441\u044f'
+    )
+    foreach ($pattern in $stalePatterns) {
+        Assert-True (-not ($blockedText -match $pattern)) "blocked notice still contains a claim matching '$pattern': $blockedText"
+    }
+}
+
+Assert-Case 'blocked notice names both permitted executables' {
+    foreach ($name in @('adpi-cli.exe', 'adpi-service.exe')) {
+        Assert-True ($blockedText -match [regex]::Escape($name)) "blocked notice must name $name as a permitted artifact"
+    }
+}
+
+Assert-Case 'blocked notice keeps every open gate' {
+    $gates = [ordered]@{
+        'publication disabled' = 'Publication is disabled'
+        'unsigned attestation' = 'UNSIGNED'
+        'installer' = 'installer is not implemented'
+        'signature verification' = 'signature'
+        'trust anchor' = 'trust anchor'
+        'LGPL notice' = 'LGPL'
+        'HTTPS transport' = 'HTTPS'
+        'runtime gates' = 'runtime gates'
+    }
+    foreach ($gate in $gates.Keys) {
+        Assert-True ($blockedText -match [regex]::Escape($gates[$gate])) "blocked notice must keep the $gate gate"
+    }
+    # installer, trust anchor, LGPL, HTTPS transport and runtime gates.
+    $blockedCount = @($blockedLines | Where-Object { $_ -match '^BLOCKED:' }).Count
+    Assert-True ($blockedCount -ge 5) "expected at least 5 BLOCKED lines, found $blockedCount"
+}
+
+Write-Output "release blocked-notice tests: $($script:passed) passed, $($script:failed) failed"
+if ($script:failed -gt 0) {
+    exit 1
+}

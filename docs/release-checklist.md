@@ -15,7 +15,7 @@ WinDivert trust anchor, LGPL-поставка и реальные runtime gates 
 - [ ] Все Phase 0–3 задач merged через PR.
 - [ ] fmt, clippy -D warnings, test и GNU build зелёные.
 - [ ] PowerShell-скрипты проверены: self-test валидатора, temp-repo тест
-      provenance и fake-root тест rollback.
+      provenance, fake-root тест rollback и static-тест release-blocked.txt.
 - [ ] Нет неизвестных Critical/Important findings.
 - [ ] README и CLI help соответствуют реализации.
 
@@ -26,6 +26,7 @@ WinDivert trust anchor, LGPL-поставка и реальные runtime gates 
     cargo metadata --offline --format-version 1 > $null
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate-release-manifest.ps1 -SelfTest
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-provenance.test.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-blocked.test.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/rollback-restore.test.ps1
 
 ## Live / driver
@@ -51,10 +52,11 @@ WinDivert trust anchor, LGPL-поставка и реальные runtime gates 
       в CI по тегу.
 - [ ] Дерево чистое, включая untracked files; тег ровно vX.Y.Z на HEAD.
 - [ ] Конфигурация провалидирована до упаковки.
-- [ ] Пакуются только артефакты текущего cargo build. Stale exe, включая
+- [ ] Пакуются только артефакты текущего cargo build: stale exe, включая
       adpi-service.exe от старой сборки, отклоняется, а не упаковывается.
-      adpi-service.exe пока не является bin-целью: релиз содержит adpi-cli.exe и
-      конфиги.
+      Исполняемые имена ограничены adpi-cli.exe (обязателен) и adpi-service.exe,
+      набор берётся из compiler-artifact сообщений cargo; к нему добавляются
+      service.toml, domains.toml и strategies.toml.
 - [ ] release.json собран и проверен валидатором.
 - [ ] docs/release-notes.md заполнен под эту версию, а не оставлен шаблоном:
       версия, дата, commit/tag, изменения, проверки, известные ограничения;

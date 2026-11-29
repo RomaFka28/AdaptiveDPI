@@ -156,7 +156,9 @@ notice/source offer; исправлена формулировка WinDivert-п�
   adpi-service.exe мог попасть в релиз, хотя сервисный bin не собирается. Теперь
   набор артефактов берётся из cargo --message-format=json compiler-artifact;
   stale-файл с разрешённым именем — ошибка, а не молчаливая упаковка. В
-  release-blocked.txt добавлено, что сервисный exe пока не поставляется.
+  release-blocked.txt тогда было добавлено, что сервисный exe пока не
+  поставляется; финальная очистка Task 16 заменила это утверждение описанием
+  набора артефактов (см. ниже).
 - R6 (dist cleanup): catch удалял dist с -Force и мог подменить исходную ошибку
   своей, а New-Item -Force позволял «усыновить» чужой каталог. Теперь каталог
   создаётся без -Force, удаляется только при $distCreated, ошибка очистки
@@ -213,6 +215,20 @@ Parser::ParseFile; cargo fmt/clippy/test/build/metadata и git diff --check — 
 прогресс cargo в stderr превращался в NativeCommandError и валил release.ps1 до
 конца сборки. Теперь cargo запускается через Start-Process с раздельными
 redirect-файлами, поэтому stderr больше не попадает в error stream PowerShell.
+
+## Финальная очистка Task 16
+
+- Утверждения «adpi-service.exe пока не является bin-целью» и «релиз содержит
+  adpi-cli.exe и конфиги» противоречили политике упаковки: dist собирается из
+  compiler-artifact сообщений cargo, а исполняемые имена ограничены adpi-cli.exe
+  (обязателен) и adpi-service.exe. Формулировка release-blocked.txt и checklist
+  заменена описанием набора артефактов; в дереве Task 16 bin-цели сервиса ещё
+  нет, после объединения с Task 11 adpi-service.exe пакуется тем же кодом.
+- Добавлен scripts/tests/release-blocked.test.ps1: static AST-проверка allowed set
+  (оба exe и три конфига), источника набора (compiler-artifact) и текста notice
+  (нет утверждений об отсутствии сервисного бинарника, все открытые gates
+  сохранены). RED до правки: "blocked notice still contains a claim matching
+  'not a built target'".
 
 ## Границы и blockers
 
