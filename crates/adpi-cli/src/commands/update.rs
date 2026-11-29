@@ -9,6 +9,12 @@
 //! and the staging directory. Staging defaults to a subdirectory of that
 //! protected root instead of a fixed user-writable temporary directory, and an
 //! explicit ADPI_STAGING_DIR must stay inside the same root.
+//!
+//! The consumed release is the final Task 16 contract: flat assets
+//! `adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml` and
+//! `strategies.toml`, with both binaries packaged from cargo
+//! `compiler-artifact` output by `scripts/release.ps1`. This module only
+//! downloads, verifies and installs those assets; it never repackages them.
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -336,16 +342,17 @@ mod tests {
     }
 
     const CLI_EXE: &[u8] = b"cli-exe-v2";
+    const CLI_SERVICE_EXE: &[u8] = b"service-exe-v2";
     const CLI_SERVICE: &str = "version = 1\n";
     const CLI_DOMAINS: &str = "version = 1\n\n[[rules]]\npattern = \"example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
     const CLI_STRATEGIES: &str = "version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\nsplit_offset = 1\nrepeat = 1\n";
 
-    /// Release shaped like the packaging script: flat configs, the CLI binary
-    /// from the build output and no adpi-service.exe while that binary is not a
-    /// built target.
+    /// Release shaped like the final packaging script: flat configs and both
+    /// binaries copied from the build output.
     fn cli_release_routes() -> BTreeMap<String, Vec<u8>> {
-        let files: [(&str, &[u8]); 4] = [
+        let files: [(&str, &[u8]); 5] = [
             ("adpi-cli.exe", CLI_EXE),
+            ("adpi-service.exe", CLI_SERVICE_EXE),
             ("service.toml", CLI_SERVICE.as_bytes()),
             ("domains.toml", CLI_DOMAINS.as_bytes()),
             ("strategies.toml", CLI_STRATEGIES.as_bytes()),
@@ -551,6 +558,10 @@ mod tests {
         let report = outcome.report.expect("update report");
         assert_eq!(report.status, UpdateStatus::Installed);
         assert_eq!(fs::read(root.join("adpi-cli.exe")).unwrap(), CLI_EXE);
+        assert_eq!(
+            fs::read(root.join("adpi-service.exe")).unwrap(),
+            CLI_SERVICE_EXE
+        );
         assert_eq!(
             fs::read_to_string(root.join("strategies.toml")).unwrap(),
             CLI_STRATEGIES

@@ -671,3 +671,28 @@ fn internal_restore_failure_preserves_the_backup_for_a_retry() {
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(staging);
 }
+
+#[test]
+fn write_failure_with_successful_internal_restore_keeps_the_root_intact() {
+    let (root, staging) = prepare("write-restore-ok", b"new-exe", new_version());
+    let mut installer = InstallRoot::new(&root);
+    installer.inject_fault(InstallFault::WriteAsset("adpi-service.exe".to_owned()));
+    let plan = plan_for(&staging, &[("adpi-service.exe", b"new-exe")]);
+
+    let error = installer.install(&plan).unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::Io { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !installer.has_backup(),
+        "the consumed backup was not dropped"
+    );
+    assert_eq!(fs::read(root.join("adpi-service.exe")).unwrap(), b"old-exe");
+    assert_eq!(installed_version(&root), old_version());
+    assert!(!root.join(".update-backup").join("0.2.0").exists());
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}

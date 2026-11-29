@@ -946,7 +946,7 @@ fn rollback_backups_are_bounded() {
     .unwrap();
 
     let mut current = ReleaseVersion::new(0, 1, 0);
-    for patch in 2..=5 {
+    for patch in 2..=4 {
         let target = ReleaseVersion::new(0, patch, 0);
         let staging = temp_dir(&format!("backup-bound-{patch}"));
         let body = format!("exe-v{patch}");
@@ -962,11 +962,32 @@ fn rollback_backups_are_bounded() {
         let _ = fs::remove_dir_all(staging);
     }
 
+    // The last install keeps its own backup plus at most MAX_BACKUP_VERSIONS
+    // orphan versions; a commit drops the active one again.
+    let last = ReleaseVersion::new(0, 5, 0);
+    let staging = temp_dir("backup-bound-5");
+    fs::write(staging.join("adpi-service.exe"), b"exe-v5").unwrap();
+    let plan = verified_plan(current, last, &staging, &[("adpi-service.exe", b"exe-v5")]);
+    let mut installer = InstallRoot::new(&root);
+    installer.install(&plan).unwrap();
+
     let backups = root.join(".update-backup");
     let count = fs::read_dir(&backups).unwrap().count();
-    assert!(count <= 2, "rollback backups kept {count} versions");
+    assert!(
+        count <= 3,
+        "rollback backups kept {count} versions while an update is active"
+    );
 
+    installer.commit().unwrap();
+    let count = fs::read_dir(&backups).unwrap().count();
+    assert!(
+        count <= 2,
+        "rollback backups kept {count} versions after commit"
+    );
+
+    drop(installer);
     let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
 }
 
 #[test]
@@ -1095,6 +1116,51 @@ fn running_image_that_cannot_be_moved_requires_a_restart() {
             .version,
         ReleaseVersion::new(0, 1, 0)
     );
+    assert!(
+        !root.join(".update-backup").exists(),
+        "a refused self-image rename left a backup directory behind"
+    );
+
+    drop(installer);
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn refused_self_image_rename_preserves_a_preexisting_backup() {
+    let root = temp_dir("cli-self-image-preexisting");
+    let cli = root.join("adpi-cli.exe");
+    fs::write(&cli, b"cli-running").unwrap();
+    fs::write(
+        root.join("install.json"),
+        json!({ "version": "0.1.0", "channel": "stable" }).to_string(),
+    )
+    .unwrap();
+    let evidence = root.join(".update-backup").join("0.2.0");
+    fs::create_dir_all(&evidence).unwrap();
+    fs::write(evidence.join("keep.txt"), b"earlier evidence").unwrap();
+    let staging = temp_dir("cli-self-image-preexisting-staging");
+    fs::write(staging.join("adpi-cli.exe"), b"cli-v2").unwrap();
+
+    let plan = verified_plan(
+        ReleaseVersion::new(0, 1, 0),
+        ReleaseVersion::new(0, 2, 0),
+        &staging,
+        &[("adpi-cli.exe", b"cli-v2")],
+    );
+    let mut installer = InstallRoot::new(&root).with_running_image(&cli);
+    installer.inject_fault(InstallFault::RunningImageRename("adpi-cli.exe".to_owned()));
+    let error = installer.install(&plan).unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::SelfUpdateRequiresRestart { .. }),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        fs::read(evidence.join("keep.txt")).unwrap(),
+        b"earlier evidence",
+        "a refused rename deleted a backup this attempt did not create"
+    );
 
     drop(installer);
     let _ = fs::remove_dir_all(root);
@@ -1103,13 +1169,13 @@ fn running_image_that_cannot_be_moved_requires_a_restart() {
 
 #[test]
 fn task16_release_manifest_is_consumable_by_the_updater() {
-    // Shape emitted by the final Task 16 scripts/release.ps1: flat asset names,
-    // binaries copied from cargo compiler-artifact messages, sizes taken from
-    // the packaged files and no adpi-service.exe while the service binary is
-    // not a built target.
+    // Shape emitted by the final Task 16 scripts/release.ps1: both binaries are
+    // copied from cargo compiler-artifact messages, the configs stay flat and
+    // every size is the packaged file length.
     let version = "0.2.0";
-    let files: [(&str, &[u8]); 4] = [
+    let files: [(&str, &[u8]); 5] = [
         ("adpi-cli.exe", b"cli-artifact"),
+        ("adpi-service.exe", b"service-artifact"),
         ("service.toml", SERVICE_V1),
         ("domains.toml", DOMAINS_V1),
         ("strategies.toml", STRATEGIES_V1_FULL),
@@ -1171,12 +1237,18 @@ fn task16_release_manifest_is_consumable_by_the_updater() {
         .stage(&metadata, &staging, &TestTrust::default())
         .unwrap();
 
-    assert_eq!(staged.assets.len(), 4);
+    assert_eq!(staged.assets.len(), 5);
     assert!(staged.asset("adpi-cli.exe").is_some());
     assert!(
-        staged.asset("adpi-service.exe").is_none(),
-        "a Task 16 release currently ships no service binary"
+        staged.asset("adpi-service.exe").is_some(),
+        "a final Task 16 release packages both binaries"
     );
+    for config in ["service.toml", "domains.toml", "strategies.toml"] {
+        assert!(
+            staged.asset(config).is_some(),
+            "flat config {config} is missing from the staged release"
+        );
+    }
     // The updater still refuses the unsigned placeholder with the production
     // trust anchor, so a Task 16 candidate can only be staged with a verifier.
     let mut fail_closed = ReleaseClient::new(FakeTransport::new());
@@ -1296,4 +1368,95 @@ fn leave_maintenance_failure_keeps_the_installed_report() {
         other => panic!("the installed report was discarded: {other}"),
     }
     let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn staging_prune_preserves_unknown_entries() {
+    let version = "0.2.0";
+    let staging = temp_dir("staging-unknown");
+    fs::create_dir_all(staging.join("operator-notes")).unwrap();
+    fs::write(staging.join("operator-notes").join("keep.txt"), b"keep").unwrap();
+    fs::create_dir_all(staging.join("0.2.0-not-an-attempt")).unwrap();
+
+    for _ in 0..6 {
+        let fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+        let mut client = ReleaseClient::new(transport_for(&fixture, version));
+        let metadata = client.latest_stable().unwrap();
+        client
+            .stage(&metadata, &staging, &TestTrust::default())
+            .unwrap();
+    }
+
+    assert!(
+        staging.join("operator-notes").join("keep.txt").is_file(),
+        "pruning deleted a directory that is not an update attempt"
+    );
+    assert!(staging.join("0.2.0-not-an-attempt").is_dir());
+    let attempts = fs::read_dir(&staging)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "operator-notes" && name != "0.2.0-not-an-attempt")
+        .count();
+    assert!(attempts <= 4, "staging kept {attempts} attempt directories");
+
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn orphan_backups_cannot_delete_the_active_backup() {
+    let root = temp_dir("backup-active");
+    fs::write(root.join("adpi-service.exe"), b"exe-v1").unwrap();
+    fs::write(
+        root.join("install.json"),
+        json!({ "version": "0.1.0", "channel": "stable" }).to_string(),
+    )
+    .unwrap();
+    let backups = root.join(".update-backup");
+    for orphan in ["0.7.0", "0.8.0", "0.9.0"] {
+        fs::create_dir_all(backups.join(orphan)).unwrap();
+        fs::write(backups.join(orphan).join("marker.txt"), orphan).unwrap();
+    }
+
+    let staging = temp_dir("backup-active-staging");
+    fs::write(staging.join("adpi-service.exe"), b"exe-v2").unwrap();
+    let plan = verified_plan(
+        ReleaseVersion::new(0, 1, 0),
+        ReleaseVersion::new(0, 2, 0),
+        &staging,
+        &[("adpi-service.exe", b"exe-v2")],
+    );
+    InstallRoot::new(&root).install(&plan).unwrap();
+
+    assert_eq!(
+        fs::read(backups.join("0.2.0").join("adpi-service.exe")).unwrap(),
+        b"exe-v1",
+        "orphan pruning deleted the active rollback backup"
+    );
+    assert!(backups.join("0.9.0").is_dir());
+    assert!(backups.join("0.8.0").is_dir());
+    assert!(!backups.join("0.7.0").exists());
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn manifest_asset_without_size_is_rejected() {
+    let version = "0.2.0";
+    let mut fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+    let mut manifest: Value = serde_json::from_str(&fixture.manifest).unwrap();
+    manifest["assets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("size");
+    fixture.manifest = manifest.to_string();
+
+    let mut client = ReleaseClient::new(transport_for(&fixture, version));
+    let error = client.latest_stable().unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::Parse(message) if message.contains("size")),
+        "unexpected error: {error}"
+    );
+    assert!(client.transport().downloaded().is_empty());
 }

@@ -26,14 +26,14 @@
 //! would require a new dependency and a pinned release key. Until the
 //! production verifier is wired, every update is refused before download.
 //!
-//! Asset contract (kept in sync with the final `scripts/release.ps1` of the
-//! packaging task): the manifest lists flat asset names only — `adpi-cli.exe`,
-//! `adpi-service.exe`, `service.toml`, `domains.toml`, `strategies.toml` — with
-//! the packaged file length as `size` and checksums over those exact bytes.
-//! Executables reach the release only through cargo `compiler-artifact`
-//! messages. A release may ship without `adpi-service.exe` while the service
-//! binary is not a built target; that remaining service-bin blocker is tracked
-//! in docs/release-checklist.md and is why a CLI-only release still stages.
+//! Asset contract: the manifest lists flat asset names only —
+//! `adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`,
+//! `strategies.toml`. Packaging is owned by the final Task 16
+//! `scripts/release.ps1`, which copies both executables from cargo
+//! `compiler-artifact` messages, declares every packaged file length as `size`
+//! and computes the checksums over exactly those bytes. This module only
+//! validates and consumes that contract; it never repackages, renames or
+//! rewrites the producer output, and a zero or missing size is refused.
 //!
 //! The updater owns the local install root, so it also has to survive
 //! `adpi-cli.exe` updating itself: the running image is renamed to a unique old
@@ -529,11 +529,11 @@ pub struct ReleaseAsset {
     pub name: String,
     /// HTTPS download location on GitHub.
     pub url: String,
-    /// Declared size in bytes.
+    /// Declared size in bytes; required in the manifest.
     ///
-    /// Zero is rejected: an unmeasured artifact cannot be verified against a
-    /// downloaded length, so a release that does not declare a real size fails
-    /// closed before download.
+    /// A missing field is a parse error and zero is rejected: an unmeasured
+    /// artifact cannot be verified against a downloaded length, so a release
+    /// without a real size fails closed before download.
     pub size: u64,
 }
 
@@ -940,7 +940,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
                     url: asset.url.clone(),
                 });
             }
-            if asset.size != 0 && indexed.size != 0 && asset.size != indexed.size {
+            if indexed.size != 0 && asset.size != indexed.size {
                 return Err(UpdateError::AssetSizeMismatch {
                     name: asset.name.clone(),
                     declared: indexed.size,
@@ -970,13 +970,10 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
 
         let mut downloads = Vec::with_capacity(metadata.assets.len());
         for asset in &metadata.assets {
-            if asset.size == 0 {
-                return Err(UpdateError::EmptyAsset(asset.name.clone()));
-            }
             let kind = classify_asset(&asset.name)?;
             let response = self.get_bytes(&asset.url, MAX_ASSET_BYTES)?;
             let actual = u64::try_from(response.len()).unwrap_or(u64::MAX);
-            if asset.size != 0 && asset.size != actual {
+            if asset.size != actual {
                 return Err(UpdateError::AssetSizeMismatch {
                     name: asset.name.clone(),
                     declared: asset.size,
@@ -1343,7 +1340,9 @@ pub trait UpdateHost {
     ///
     /// The default keeps hosts without file state unchanged. A leftover backup
     /// is safe, so a commit failure never turns an installed update into an
-    /// error; it is reported by the next run instead.
+    /// error; it is reported by the next run instead. Once committed, the
+    /// automatic rollback copy is gone and manual rollback relies on an
+    /// operator-made LKG backup.
     fn commit(&mut self) -> Result<(), UpdateError> {
         Ok(())
     }
@@ -1476,10 +1475,12 @@ struct InstallBackup {
 
 /// Internal failure injected into the file installer.
 ///
-/// Production code never injects a fault. The variants exist so tests can prove
-/// that a failed write, a failed restore and a refused self-image rename are
-/// reported instead of being hidden, and that the running image is never
-/// replaced blindly.
+/// Available only in debug builds and tests (`debug_assertions`), so a release
+/// binary exposes no fault-injection API. The variants let tests prove that a
+/// failed write, a failed restore and a refused self-image rename are reported
+/// instead of being hidden, and that the running image is never replaced
+/// blindly.
+#[cfg(debug_assertions)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallFault {
     /// Fail the atomic write of this asset.
@@ -1534,6 +1535,7 @@ pub struct InstallRoot {
     backup: Option<InstallBackup>,
     lock: Option<UpdateLock>,
     running_image: Option<PathBuf>,
+    #[cfg(debug_assertions)]
     faults: Vec<InstallFault>,
 }
 
@@ -1545,6 +1547,7 @@ impl InstallRoot {
             backup: None,
             lock: None,
             running_image: std::env::current_exe().ok(),
+            #[cfg(debug_assertions)]
             faults: Vec::new(),
         }
     }
@@ -1559,7 +1562,11 @@ impl InstallRoot {
         self
     }
 
-    /// Injects one internal failure. Only tests call this.
+    /// Injects one internal failure for tests.
+    ///
+    /// Compiled only with `debug_assertions`; a release binary has no way to
+    /// inject an install failure.
+    #[cfg(debug_assertions)]
     pub fn inject_fault(&mut self, fault: InstallFault) {
         self.faults.push(fault);
     }
@@ -1725,6 +1732,7 @@ impl InstallRoot {
             if !is_running_image(&target, self.running_image.as_deref()) {
                 continue;
             }
+            #[cfg(debug_assertions)]
             if self.take_fault(&InstallFault::RunningImageRename(name.clone())) {
                 discard_new_backup_dir(&backup_dir, backup_preexisted);
                 return Err(UpdateError::SelfUpdateRequiresRestart {
@@ -1756,6 +1764,7 @@ impl InstallRoot {
 
         let mut failure = None;
         for (name, body) in &verified {
+            #[cfg(debug_assertions)]
             if self.take_fault(&InstallFault::WriteAsset(name.clone())) {
                 failure = Some(UpdateError::Io {
                     path: self.root.join(name),
@@ -1818,6 +1827,9 @@ impl InstallRoot {
 
     /// Drops the rollback backup after a committed update.
     ///
+    /// A successful commit removes the automatic rollback backup: manual
+    /// recovery afterwards needs an operator-made LKG copy taken before the
+    /// update, because the install root no longer holds the previous version.
     /// A leftover backup is safe, so a removal failure is returned but never
     /// turns an installed update into a failed one.
     pub fn commit(&mut self) -> Result<(), UpdateError> {
@@ -1843,6 +1855,7 @@ impl InstallRoot {
 
     fn restore_backup(&mut self, backup: &InstallBackup) -> Result<(), UpdateError> {
         for name in &backup.existed {
+            #[cfg(debug_assertions)]
             if self.take_fault(&InstallFault::RestoreAsset(name.clone())) {
                 return Err(UpdateError::Io {
                     path: self.root.join(name),
@@ -1877,6 +1890,7 @@ impl InstallRoot {
         }
     }
 
+    #[cfg(debug_assertions)]
     fn take_fault(&mut self, fault: &InstallFault) -> bool {
         match self.faults.iter().position(|candidate| candidate == fault) {
             Some(index) => {
@@ -1918,16 +1932,21 @@ impl InstallRoot {
         }
     }
 
-    /// Keeps only the newest `keep` version backup directories.
+    /// Keeps only the newest `keep` orphan backup directories.
+    ///
+    /// The backup of the update being committed is never a pruning candidate:
+    /// it is the rollback evidence of this run, so orphan pruning must not be
+    /// able to delete it even when its version sorts below newer leftovers.
     fn prune_backups(&self, keep: usize) {
         let root = self.root.join(UPDATE_BACKUP_DIR);
         let Ok(entries) = fs::read_dir(&root) else {
             return;
         };
+        let active = self.backup.as_ref().map(|backup| backup.directory.clone());
         let mut versions = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            if !path.is_dir() || active.as_deref() == Some(path.as_path()) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -1970,8 +1989,10 @@ fn discard_new_backup_dir(backup_dir: &Path, existed: bool) {
     if existed {
         return;
     }
+    // The directory was created by this attempt, so its partial copies are
+    // ours to remove; only the now-empty backup root is dropped afterwards.
+    let _ = fs::remove_dir_all(backup_dir);
     if let Some(root) = backup_dir.parent() {
-        let _ = fs::remove_dir(backup_dir);
         let _ = fs::remove_dir(root);
     }
 }
@@ -1999,7 +2020,31 @@ fn old_image_path(root: &Path, name: &str) -> PathBuf {
     root.join(format!(".{name}.{}.{sequence}.old", std::process::id()))
 }
 
+/// Returns true for the per-attempt staging directory name.
+///
+/// stage() creates `<version>-<pid>-<sequence>-<nanosecond stamp>`. The check
+/// is structural, so an operator directory, another tool's output or an
+/// interrupted download with a different shape is never pruned.
+fn is_staging_attempt_name(name: &str) -> bool {
+    let mut parts = name.rsplitn(4, '-');
+    let (Some(stamp), Some(sequence), Some(pid), Some(version)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    ReleaseVersion::parse(version).is_ok()
+        && is_decimal(pid)
+        && is_decimal(sequence)
+        && is_decimal(stamp)
+}
+
+fn is_decimal(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Keeps at most `keep` staging attempts next to the install root.
+///
+/// Entries that do not match is_staging_attempt_name are always preserved.
 fn prune_staging_directories(root: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -2008,6 +2053,10 @@ fn prune_staging_directories(root: &Path, keep: usize) {
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_staging_attempt_name(&name) {
             continue;
         }
         let modified = entry
