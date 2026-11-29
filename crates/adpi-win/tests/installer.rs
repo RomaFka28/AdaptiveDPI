@@ -4,9 +4,13 @@
 //! registers a service, writes the registry or needs an elevated token. Real
 //! files are copied inside a per-test temporary directory only.
 
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+const FILE_SHARE_READ: u32 = 0x0000_0001;
 
 use adpi_win::installer::{
     install_record_temporary_path, read_install_record, write_install_record, InstallOptions,
@@ -778,6 +782,14 @@ fn event_log_marker_mismatch_is_not_deleted() {
     assert!(!fixture.data_root().exists());
 }
 
+fn open_without_delete_sharing(path: &Path) -> File {
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .expect("the log opens for reading without delete sharing")
+}
+
 #[test]
 fn log_cleanup_failure_keeps_the_install_record() {
     let fixture = Fixture::new("log-cleanup-failure");
@@ -788,19 +800,10 @@ fn log_cleanup_failure_keeps_the_install_record() {
     std::fs::create_dir(&logs).expect("log directory is created");
     let log = logs.join("adaptivedpi.log");
     std::fs::write(&log, b"entry\n").expect("log file is written");
-    let user = adpi_win::ipc_server::current_user_sid().expect("the test user SID is available");
-    // Read-only for this process, full control for the installer principals:
-    // the file can be inspected but not deleted, so log cleanup fails.
-    adpi_win::installer_windows::set_dacl_sddl(
-        &logs,
-        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GRGX;;;BU)",
-    )
-    .expect("the log directory no longer grants delete-child");
-    adpi_win::installer_windows::set_dacl_sddl(
-        &log,
-        &format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{user})"),
-    )
-    .expect("the restrictive log DACL is applied");
+    // Hold the log open without FILE_SHARE_DELETE. This blocks deletion
+    // deterministically even when the test runner is an administrator, unlike
+    // DACL-based obstruction that elevated CI can bypass.
+    let handle = open_without_delete_sharing(&log);
 
     let error = Installer::new(&host)
         .uninstall(&fixture.options())
@@ -817,11 +820,7 @@ fn log_cleanup_failure_keeps_the_install_record() {
     );
 
     // Retry after the obstruction is removed: the record is still there.
-    adpi_win::installer_windows::set_dacl_sddl(
-        &log,
-        &format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user})"),
-    )
-    .expect("the log can be deleted again");
+    drop(handle);
     Installer::new(&host)
         .uninstall(&fixture.options())
         .expect("uninstall retries from the retained record");
