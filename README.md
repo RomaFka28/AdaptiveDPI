@@ -6,7 +6,7 @@ AdaptiveDPI — локальный Windows-сервис для выборочн�
 
 ## Текущий статус
 
-Идёт реализация: pure core, packet parser, стратегии, replay, IPC, CLI и mock WinDivert adapter уже покрыты тестами. Реальный browser baseline, named pipe/SCM, GNU link и драйверное окно ещё не выполнены. Установленного драйвера и Windows-службы пока нет.
+Идёт реализация: pure core, packet parser, стратегии, replay, IPC, CLI и mock WinDivert adapter покрыты тестами. Named pipe IPC, service lifecycle и Windows security слой реализованы и покрыты тестами; install execution и реальное SCM-окно, browser baseline, GNU link и драйверное окно ещё не выполнены. Установленного драйвера и Windows-службы пока нет.
 
 ## Документы
 

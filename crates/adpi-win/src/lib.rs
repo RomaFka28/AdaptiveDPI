@@ -38,6 +38,9 @@ pub mod filter;
 pub mod ipc_server;
 pub mod metrics;
 #[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod owner_file;
+#[cfg(windows)]
 pub mod service;
 pub mod watchdog;
 
@@ -61,10 +64,12 @@ pub use doctor::{
 };
 pub use filter::build_filter;
 #[cfg(windows)]
-pub use ipc_server::{IpcServerError, PipeServer, WindowsPipeClient};
+pub use ipc_server::{IpcServerError, PipeServer, PipeStats, WindowsPipeClient};
 pub use metrics::{
     LatencySnapshot, LocalMetrics, MetricsSnapshot, FAILURE_METRIC, FAIL_OPEN_METRIC,
     LATENCY_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC,
     TELEMETRY_ENABLED,
 };
+#[cfg(windows)]
+pub use owner_file::{OwnerFileError, OwnerFilePolicy};
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};

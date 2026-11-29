@@ -110,7 +110,11 @@ WinDivert по умолчанию удаляет перехваченный па
 
 Канал: \\.\pipe\AdaptiveDPI.<SID>.
 
-Протокол: length-prefixed JSON, version, request_id. Команды: status, doctor, config validate/apply, domains add/remove, pause/resume, probe, log-tail, shutdown. ACL ограничивает доступ владельцем и Administrators.
+Протокол: length-prefixed JSON, version, request_id. Команды: status, doctor, config validate/apply, domains add/remove, pause/resume, probe, log-tail, shutdown. ACL ограничивает доступ владельцем и Administrators; владелец канала обязан быть пользовательским SID (групповые SID, включая BUILTIN Users/Power Users, отклоняются). Клиент проверяет owner и DACL подключённого канала, чтобы каноническое имя нельзя было подменить.
+
+Мутирующие команды (config apply, domains add/remove, pause, resume, shutdown) требуют членства в Administrators и возвращают access_denied остальным. Владение каналом не даёт права менять состояние: неадминистратор-владелец остаётся read-only.
+
+В этой сборке packet pipeline не подключён: domains add/remove меняют только in-memory набор (ответ содержит applied=false, storage=memory_only), probe возвращает probe_unavailable, config apply возвращает config_apply_unavailable.
 
 ## 7. Автовыбор стратегии
 

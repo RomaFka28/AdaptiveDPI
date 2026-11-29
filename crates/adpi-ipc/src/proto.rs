@@ -65,12 +65,10 @@ pub enum Command {
     Shutdown,
 }
 
-impl<'de> Deserialize<'de> for Command {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = Value::deserialize(deserializer)?;
+impl Command {
+    /// Decodes one command and distinguishes an unknown name from an invalid
+    /// shape, so the wire error code is the same on every transport.
+    fn from_value(value: Value) -> Result<Self, ProtocolError> {
         match value {
             Value::String(name) => match name.as_str() {
                 "status" => Ok(Self::Status),
@@ -78,7 +76,7 @@ impl<'de> Deserialize<'de> for Command {
                 "pause" => Ok(Self::Pause),
                 "resume" => Ok(Self::Resume),
                 "shutdown" => Ok(Self::Shutdown),
-                _ => Err(de::Error::custom(format!("unknown IPC command: {name}"))),
+                _ => Err(ProtocolError::UnknownCommand),
             },
             Value::Object(mut fields) if fields.len() == 1 => {
                 let (name, value) = fields.iter_mut().next().expect("one field");
@@ -87,21 +85,33 @@ impl<'de> Deserialize<'de> for Command {
                 match name.as_str() {
                     "config" => ConfigCommand::deserialize(value)
                         .map(Self::Config)
-                        .map_err(de::Error::custom),
+                        .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
                     "domains" => DomainCommand::deserialize(value)
                         .map(Self::Domains)
-                        .map_err(de::Error::custom),
+                        .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
                     "probe" => String::deserialize(value)
                         .map(Self::Probe)
-                        .map_err(de::Error::custom),
+                        .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
                     "log-tail" => LogTailWire::deserialize(value)
                         .map(|wire| Self::LogTail { lines: wire.lines })
-                        .map_err(de::Error::custom),
-                    _ => Err(de::Error::custom(format!("unknown IPC command: {name}"))),
+                        .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
+                    _ => Err(ProtocolError::UnknownCommand),
                 }
             }
-            _ => Err(de::Error::custom("invalid IPC command shape")),
+            _ => Err(ProtocolError::InvalidCommandShape(
+                "invalid IPC command shape".to_owned(),
+            )),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for Command {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Self::from_value(value).map_err(de::Error::custom)
     }
 }
 
@@ -144,7 +154,7 @@ impl TryFrom<RequestWire> for Request {
                 actual: version,
             });
         }
-        let command = serde_json::from_value(wire.command).map_err(ProtocolError::Json)?;
+        let command = Command::from_value(wire.command)?;
         if let Command::LogTail { lines } = command {
             if lines > MAX_LOG_TAIL_LINES {
                 return Err(ProtocolError::LimitExceeded {
@@ -277,15 +287,20 @@ impl PipeAcl {
     /// Создаёт политику для SID вызывающего пользователя и Administrators.
     ///
     /// Windows-слой обязан передать SID пользователя, а не SID процесса SYSTEM.
+    /// Групповые и широкие well-known SID (Everyone, Authenticated Users,
+    /// BUILTIN\\Users, BUILTIN\\Power Users, INTERACTIVE и т. п.) отклоняются:
+    /// иначе канал открыт целой группе. SID канонизируется, поэтому разные
+    /// текстовые формы одного SID сравниваются одинаково.
     pub fn new(owner_sid: impl Into<String>) -> Result<Self, AclError> {
         let owner_sid = owner_sid.into();
-        if owner_sid.is_empty() {
+        if owner_sid.trim().is_empty() {
             return Err(AclError::EmptyOwner);
         }
-        if !valid_sid(&owner_sid) {
+        let owner_sid = canonicalize_sid(&owner_sid).ok_or(AclError::InvalidOwner)?;
+        if !owner_sid.starts_with("S-1-") {
             return Err(AclError::InvalidOwner);
         }
-        if matches!(owner_sid.as_str(), "S-1-1-0" | "S-1-5-11" | "S-1-5-7") {
+        if !is_user_account_sid(&owner_sid) {
             return Err(AclError::BroadOwner);
         }
         Ok(Self { owner_sid })
@@ -310,25 +325,82 @@ impl PipeAcl {
     }
 
     /// Возвращает true только для точного владельца или Administrators.
+    ///
+    /// SID канонизируется перед сравнением, поэтому S-1-5-21-0001-... и
+    /// S-1-5-21-1-... — один и тот же владелец.
     #[must_use]
     pub fn allows(&self, sid: &str) -> bool {
-        sid == self.owner_sid || sid == ADMINISTRATORS_SID
+        let Some(candidate) = canonicalize_sid(sid) else {
+            return false;
+        };
+        candidate == self.owner_sid || candidate == ADMINISTRATORS_SID
     }
 }
 
-fn valid_sid(sid: &str) -> bool {
-    let mut parts = sid.split('-');
-    if parts.next() != Some("S") || parts.next() != Some("1") {
-        return false;
+/// Возвращает каноническую текстовую форму SID.
+///
+/// Канонизация убирает ведущие нули и нормализует префикс, чтобы один SID,
+/// записанный разными строками, сравнивался одинаково. None означает
+/// синтаксическую ошибку или переполнение компонента.
+#[must_use]
+pub fn canonicalize_sid(sid: &str) -> Option<String> {
+    let mut parts = sid.trim().split('-');
+    let prefix = parts.next()?;
+    if !prefix.eq_ignore_ascii_case("S") {
+        return None;
     }
-    let mut count = 0usize;
+    let revision = parse_sid_component(parts.next()?, u64::from(u8::MAX))?;
+    let authority = parse_sid_component(parts.next()?, (1u64 << 48) - 1)?;
+    let mut subauthorities = Vec::new();
     for part in parts {
-        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return false;
+        if subauthorities.len() == 15 {
+            return None;
         }
-        count += 1;
+        subauthorities.push(parse_sid_component(part, u64::from(u32::MAX))?);
     }
-    count >= 3
+    if subauthorities.is_empty() {
+        return None;
+    }
+
+    let mut canonical = format!("S-{revision}-{authority}");
+    for subauthority in subauthorities {
+        canonical.push('-');
+        canonical.push_str(&subauthority.to_string());
+    }
+    Some(canonical)
+}
+
+fn parse_sid_component(value: &str, max: u64) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: u64 = value.parse().ok()?;
+    (parsed <= max).then_some(parsed)
+}
+
+/// Возвращает true только для SID пользовательского аккаунта.
+///
+/// Домен BUILTIN (S-1-5-32-*) содержит только группы, а одиночные
+/// идентичности NT AUTHORITY вроде INTERACTIVE/AUTHENTICATED USERS — тоже
+/// группы или logon-идентичности. Владельцем канала может быть только
+/// локальный/доменный аккаунт (S-1-5-21-*), виртуальный сервисный аккаунт
+/// (S-1-5-80-*), встроенный сервисный аккаунт (S-1-5-18..20) или
+/// Azure AD аккаунт (S-1-12-*).
+fn is_user_account_sid(canonical: &str) -> bool {
+    let mut parts = canonical.split('-');
+    let (Some(_), Some("1"), Some(authority)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let Ok(authority) = authority.parse::<u64>() else {
+        return false;
+    };
+    let subauthorities: Vec<u64> = parts.filter_map(|part| part.parse().ok()).collect();
+    match (authority, subauthorities.as_slice()) {
+        (5, [first, ..]) if *first == 21 || *first == 80 => true,
+        (5, [single]) if (18..=20).contains(single) => true,
+        (12, _) => true,
+        _ => false,
+    }
 }
 
 /// Ошибка создания ACL policy.
@@ -338,7 +410,7 @@ pub enum AclError {
     EmptyOwner,
     /// Некорректный формат SID.
     InvalidOwner,
-    /// Широкий well-known SID запрещён.
+    /// Широкий или групповой well-known SID запрещён.
     BroadOwner,
 }
 
@@ -368,6 +440,8 @@ pub enum ProtocolError {
     InvalidVersion,
     /// Команда неизвестна.
     UnknownCommand,
+    /// Форма команды не соответствует протоколу.
+    InvalidCommandShape(String),
     /// Некорректный JSON.
     Json(serde_json::Error),
     /// Кадр превышает лимит.
@@ -410,6 +484,7 @@ impl fmt::Display for ProtocolError {
             }
             Self::InvalidVersion => f.write_str("invalid protocol version"),
             Self::UnknownCommand => f.write_str("unknown IPC command"),
+            Self::InvalidCommandShape(message) => write!(f, "invalid IPC command shape: {message}"),
             Self::Json(error) => write!(f, "invalid IPC JSON: {error}"),
             Self::FrameTooLarge { max, actual } => {
                 write!(f, "IPC frame too large: {actual} bytes (max {max})")

@@ -650,27 +650,49 @@ where
     on_control(ControlHandle { sender });
     driver.begin()?;
 
+    let mut outcome = Ok(());
     loop {
+        // An IPC shutdown request or an SCM stop can arrive while the loop is
+        // processing another message; check every iteration, not only on
+        // receive timeout.
+        if driver.shutdown_requested() {
+            if let Err(error) = driver.handle(ControlEvent::Shutdown) {
+                outcome = Err(error);
+            }
+            break;
+        }
         match receiver.recv_timeout(STATUS_POLL_INTERVAL) {
-            Ok(message) => {
-                let terminal = handle_message(&mut driver, message)?;
-                if terminal {
+            Ok(message) => match handle_message(&mut driver, message) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => {
+                    outcome = Err(error);
                     break;
                 }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if driver.shutdown_requested() {
-                    driver.handle(ControlEvent::Shutdown)?;
-                    break;
-                }
-            }
+            },
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                driver.finish()?;
+                if let Err(error) = driver.finish() {
+                    outcome = Err(error);
+                }
                 break;
             }
         }
     }
-    Ok(())
+    cancel_outstanding_controls(&receiver);
+    outcome
+}
+
+/// Отвечает ошибкой всем control-запросам, ожидающим ответа, когда сервисный
+/// цикл уже завершается. Иначе IPC-вызов висел бы до CONTROL_TIMEOUT.
+fn cancel_outstanding_controls(receiver: &mpsc::Receiver<ServiceMessage>) {
+    for message in receiver.try_iter() {
+        if let ServiceMessage::Ipc(request) = message {
+            let _ = request.reply.send(Err(ServiceRunError::Control(
+                "service is stopping".to_owned(),
+            )));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -836,6 +858,28 @@ mod tests {
 
         assert!(matches!(error, ServiceRunError::Lifecycle(_)));
         assert_eq!(driver.state(), RuntimeState::Running);
+    }
+
+    #[test]
+    fn outstanding_ipc_controls_are_cancelled_when_the_loop_stops() {
+        let (sender, receiver) = mpsc::channel();
+        let (reply, answered) = mpsc::channel();
+        sender
+            .send(ServiceMessage::Ipc(ControlRequest {
+                event: ControlEvent::Pause,
+                reply,
+            }))
+            .expect("request is queued");
+
+        cancel_outstanding_controls(&receiver);
+
+        let result = answered
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the pending caller is answered");
+        assert!(
+            result.is_err(),
+            "a cancelled control must not report success"
+        );
     }
 
     #[test]

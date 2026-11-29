@@ -181,7 +181,7 @@ fn unknown_command_keeps_the_request_id() {
     let response = decode(&bytes);
 
     assert_eq!(response.request_id, 5);
-    assert_eq!(error_code(&bytes), "invalid_request");
+    assert_eq!(error_code(&bytes), "unknown_command");
     assert!(
         response
             .result

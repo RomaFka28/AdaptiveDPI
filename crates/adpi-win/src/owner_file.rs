@@ -1,0 +1,372 @@
+//! Безопасное чтение installer-файла `owner.sid`.
+//!
+//! Файл задаёт SID пользователя, которому принадлежит named pipe. Если
+//! доверять произвольному файлу, непривилегированный процесс мог бы подменить
+//! владельца канала. Поэтому файл открывается по handle, и до чтения
+//! проверяются его тип, размер, владелец и write-ACE: владельцем обязан быть
+//! SYSTEM или Administrators, а писать в файл могут только доверенные
+//! principals. Установщик обязан задать protected DACL: write-ACE,
+//! унаследованные от CREATOR OWNER или BUILTIN\\Users, отклоняются.
+//!
+//! Production установщик, который создаёт файл с этими атрибутами, остаётся
+//! BLOCKED: код установки в этом репозитории не реализован.
+
+use std::ffi::{c_void, OsStr};
+use std::fmt;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+
+use adpi_ipc::{canonicalize_sid, ADMINISTRATORS_SID};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::{
+    AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileInformationByHandle, ReadFile, BY_HANDLE_FILE_INFORMATION, DELETE,
+    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING, WRITE_DAC, WRITE_OWNER,
+};
+use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+/// Well-known SID LocalSystem.
+pub const SYSTEM_SID: &str = "S-1-5-18";
+
+/// Максимальный размер файла: SID заметно короче.
+pub const MAX_OWNER_SID_BYTES: u64 = 256;
+
+const WRITE_ACCESS_MASK: u32 = FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | WRITE_DAC
+    | WRITE_OWNER
+    | DELETE
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+/// Политика доверия к владельцу и write-ACE файла.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerFilePolicy {
+    trusted_owners: Vec<String>,
+}
+
+impl Default for OwnerFilePolicy {
+    fn default() -> Self {
+        Self::new([SYSTEM_SID, ADMINISTRATORS_SID])
+    }
+}
+
+impl OwnerFilePolicy {
+    /// Создаёт политику из доверенных SID (канонизируются).
+    #[must_use]
+    pub fn new<I, S>(owners: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut trusted_owners: Vec<String> = owners
+            .into_iter()
+            .filter_map(|owner| canonicalize_sid(owner.as_ref()))
+            .collect();
+        trusted_owners.sort_unstable();
+        trusted_owners.dedup();
+        Self { trusted_owners }
+    }
+
+    /// Возвращает канонические доверенные SID.
+    #[must_use]
+    pub fn trusted_owners(&self) -> &[String] {
+        &self.trusted_owners
+    }
+
+    fn trusts(&self, sid: &str) -> bool {
+        canonicalize_sid(sid)
+            .is_some_and(|canonical| self.trusted_owners.binary_search(&canonical).is_ok())
+    }
+}
+
+/// ACE файла в упрощённом виде.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileAce {
+    /// SID trustee.
+    pub sid: String,
+    /// Маска доступа ACE.
+    pub mask: u32,
+}
+
+/// Ошибка чтения owner.sid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerFileError {
+    /// Файл не читается или не является UTF-8.
+    Io(String),
+    /// Файл больше допустимого.
+    TooLarge(u64),
+    /// Путь не является обычным файлом (каталог, reparse point).
+    NotRegularFile,
+    /// Владелец файла не входит в политику доверия.
+    UntrustedOwner(String),
+    /// Write-ACE выдан недоверенному principal.
+    UntrustedAcl {
+        /// SID из ACE.
+        sid: String,
+        /// Маска доступа ACE.
+        mask: u32,
+    },
+}
+
+impl fmt::Display for OwnerFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(message) => write!(f, "owner.sid cannot be read: {message}"),
+            Self::TooLarge(size) => write!(f, "owner.sid is too large: {size} bytes"),
+            Self::NotRegularFile => {
+                f.write_str("owner.sid must be a regular file, not a directory or reparse point")
+            }
+            Self::UntrustedOwner(sid) => write!(
+                f,
+                "owner.sid is owned by {sid}; the installer must create it as SYSTEM or Administrators"
+            ),
+            Self::UntrustedAcl { sid, mask } => write!(
+                f,
+                "owner.sid write ACE for {sid} (mask {mask:#x}) is not installer-owned"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OwnerFileError {}
+
+/// Проверяет owner и write-ACE по уже прочитанному security descriptor.
+///
+/// Read-only ACE для BUILTIN\\Users допустимы; запись разрешена только
+/// доверенным SID (по умолчанию SYSTEM и Administrators).
+pub fn owner_file_acl_is_trusted(
+    owner_sid: &str,
+    aces: &[FileAce],
+    policy: &OwnerFilePolicy,
+) -> Result<(), OwnerFileError> {
+    let owner = canonicalize_sid(owner_sid)
+        .ok_or_else(|| OwnerFileError::UntrustedOwner(owner_sid.to_owned()))?;
+    if !policy.trusts(&owner) {
+        return Err(OwnerFileError::UntrustedOwner(owner));
+    }
+    for ace in aces {
+        if ace.mask & WRITE_ACCESS_MASK == 0 {
+            continue;
+        }
+        if !policy.trusts(&ace.sid) {
+            return Err(OwnerFileError::UntrustedAcl {
+                sid: ace.sid.clone(),
+                mask: ace.mask,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Читает owner.sid через handle после проверки owner/ACL.
+///
+/// Проверка и чтение выполняются на одном handle, поэтому подмена файла между
+/// ними невозможна; путь с reparse point отклоняется.
+pub fn read_owner_sid(path: &Path, policy: &OwnerFilePolicy) -> Result<String, OwnerFileError> {
+    let wide_path: Vec<u16> = OsStr::new(path.as_os_str())
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: путь NUL-terminated; handle закрывается guard-ом.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io_error("CreateFileW"));
+    }
+    let _handle = HandleGuard(handle);
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: handle открыт на чтение, структура принадлежит этому вызову.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(io_error("GetFileInformationByHandle"));
+    }
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(OwnerFileError::NotRegularFile);
+    }
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    if size > MAX_OWNER_SID_BYTES {
+        return Err(OwnerFileError::TooLarge(size));
+    }
+
+    let (owner_sid, aces) = read_security(handle)?;
+    owner_file_acl_is_trusted(&owner_sid, &aces, policy)?;
+    read_text(handle)
+}
+
+fn read_security(handle: HANDLE) -> Result<(String, Vec<FileAce>), OwnerFileError> {
+    let mut owner: PSID = null_mut();
+    let mut dacl: *mut ACL = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+
+    // SAFETY: descriptor выделяется GetSecurityInfo и освобождается guard-ом.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(OwnerFileError::Io(format!(
+            "GetSecurityInfo failed with Win32 error {status}"
+        )));
+    }
+    let _descriptor = OwnedDescriptor(descriptor);
+    if owner.is_null() {
+        return Err(OwnerFileError::Io("owner.sid has no owner".to_owned()));
+    }
+    if dacl.is_null() {
+        return Err(OwnerFileError::Io("owner.sid has no DACL".to_owned()));
+    }
+
+    let owner_sid = sid_to_string(owner)?;
+    let mut info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    // SAFETY: dacl валиден до LocalFree в guard-е.
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(io_error("GetAclInformation"));
+    }
+
+    let mut aces = Vec::new();
+    for index in 0..info.AceCount {
+        let mut ace: *mut c_void = null_mut();
+        // SAFETY: index внутри AceCount, указатель живёт до LocalFree.
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+            return Err(io_error("GetAce"));
+        }
+        // SAFETY: ACE прочитан как ACCESS_ALLOWED_ACE только для allow-типа.
+        let ace = unsafe { &*(ace.cast::<ACCESS_ALLOWED_ACE>()) };
+        if u32::from(ace.Header.AceType) == ACCESS_ALLOWED_ACE_TYPE {
+            let sid = std::ptr::addr_of!(ace.SidStart).cast::<c_void>() as PSID;
+            aces.push(FileAce {
+                sid: sid_to_string(sid)?,
+                mask: ace.Mask,
+            });
+        }
+    }
+    Ok((owner_sid, aces))
+}
+
+fn read_text(handle: HANDLE) -> Result<String, OwnerFileError> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; MAX_OWNER_SID_BYTES as usize + 1];
+    loop {
+        let mut read = 0u32;
+        // SAFETY: буфер принадлежит этому вызову и достаточен для запроса.
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                &mut read,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io_error("ReadFile"));
+        }
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read as usize]);
+        if bytes.len() as u64 > MAX_OWNER_SID_BYTES {
+            return Err(OwnerFileError::TooLarge(bytes.len() as u64));
+        }
+    }
+
+    let text = String::from_utf8(bytes)
+        .map_err(|_| OwnerFileError::Io("owner.sid is not valid UTF-8".to_owned()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(OwnerFileError::Io("owner.sid is empty".to_owned()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn io_error(operation: &str) -> OwnerFileError {
+    // SAFETY: GetLastError не принимает аргументов.
+    let code = unsafe { GetLastError() };
+    OwnerFileError::Io(format!("{operation} failed with Win32 error {code}"))
+}
+
+fn sid_to_string(sid: PSID) -> Result<String, OwnerFileError> {
+    let mut raw = null_mut();
+    // SAFETY: SID валиден на время вызова, строка освобождается ниже.
+    unsafe {
+        if windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut raw) == 0 {
+            return Err(io_error("ConvertSidToStringSidW"));
+        }
+        let mut length = 0usize;
+        while *raw.add(length) != 0 {
+            length += 1;
+        }
+        let value = String::from_utf16_lossy(std::slice::from_raw_parts(raw, length));
+        LocalFree(raw.cast::<c_void>() as HLOCAL);
+        Ok(value)
+    }
+}
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+            // SAFETY: guard владеет handle и закрывает его один раз.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct OwnedDescriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for OwnedDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: descriptor выделен GetSecurityInfo и ещё не освобождён.
+            unsafe {
+                LocalFree(self.0 as HLOCAL);
+            }
+        }
+    }
+}

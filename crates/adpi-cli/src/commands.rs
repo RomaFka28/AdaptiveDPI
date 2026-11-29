@@ -288,6 +288,19 @@ pub fn render_help() -> String {
   log-tail [lines]
   shutdown
 
+Elevation:
+  Mutating commands (config apply, domains add/remove, pause, resume,
+  shutdown) require the IPC client to be a member of Administrators.
+  Owning the pipe is not enough: a non-admin owner stays read-only and
+  receives access_denied. Read-only commands: status, doctor,
+  config validate, domains list, probe, log-tail.
+
+Service composition:
+  This build does not attach the packet pipeline. domains add/remove only
+  change the service's in-memory rule set (responses report applied=false,
+  storage=memory_only); probe returns probe_unavailable and config apply
+  returns config_apply_unavailable.
+
 Not implemented:
   install
   uninstall

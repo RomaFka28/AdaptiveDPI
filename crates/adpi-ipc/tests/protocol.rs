@@ -79,6 +79,24 @@ fn unknown_command_is_rejected_by_deserialize() {
 }
 
 #[test]
+fn unknown_command_is_a_dedicated_protocol_error() {
+    let json =
+        format!(r#"{{"version":{PROTOCOL_VERSION},"request_id":1,"command":"future-command"}}"#);
+    assert!(matches!(
+        Request::from_json(&json),
+        Err(ProtocolError::UnknownCommand)
+    ));
+
+    let nested = format!(
+        r#"{{"version":{PROTOCOL_VERSION},"request_id":1,"command":{{"future-command":1}}}}"#
+    );
+    assert!(matches!(
+        Request::from_json(&nested),
+        Err(ProtocolError::UnknownCommand)
+    ));
+}
+
+#[test]
 fn malformed_json_is_rejected() {
     assert!(Request::from_json("{not-json").is_err());
 }

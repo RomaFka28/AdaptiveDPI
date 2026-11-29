@@ -128,3 +128,101 @@ fn ipc_pause_and_resume_are_routed_through_the_attached_control() {
         vec!["pause".to_owned(), "resume".to_owned()]
     );
 }
+#[test]
+fn domain_mutations_are_explicitly_in_memory_only() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+
+    let added = dispatch(
+        &app,
+        &request(
+            20,
+            Command::Domains(DomainCommand::Add("Example.COM.".to_owned())),
+        ),
+    )
+    .result
+    .expect("in-memory add is accepted");
+    assert_eq!(added["storage"], serde_json::json!("memory_only"));
+    assert_eq!(added["applied"], serde_json::json!(false));
+    assert!(
+        added["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("pipeline"),
+        "the response must explain why the change is not applied: {added}"
+    );
+
+    let removed = dispatch(
+        &app,
+        &request(
+            21,
+            Command::Domains(DomainCommand::Remove("example.com".to_owned())),
+        ),
+    )
+    .result
+    .expect("in-memory remove is accepted");
+    assert_eq!(removed["applied"], serde_json::json!(false));
+
+    let listed = dispatch(&app, &request(22, Command::Domains(DomainCommand::List)))
+        .result
+        .expect("list is accepted");
+    assert_eq!(listed["storage"], serde_json::json!("memory_only"));
+}
+
+#[test]
+fn pause_and_resume_report_the_real_maintenance_scope() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+
+    let paused = dispatch(&app, &request(23, Command::Pause))
+        .result
+        .expect("local pause is accepted");
+    assert_eq!(
+        paused["maintenance_scope"],
+        serde_json::json!("local_state_only")
+    );
+    assert_eq!(paused["paused"], serde_json::json!(true));
+
+    app.attach_maintenance(Arc::new(RecordingMaintenance::default()));
+    let resumed = dispatch(&app, &request(24, Command::Resume))
+        .result
+        .expect("SCM pause is accepted");
+    assert_eq!(resumed["maintenance_scope"], serde_json::json!("scm"));
+}
+
+#[test]
+fn pipeline_commands_fail_instead_of_reporting_false_success() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+
+    let probe = dispatch(&app, &request(25, Command::Probe("example.com".to_owned())))
+        .result
+        .expect_err("probe needs the packet pipeline");
+    assert_eq!(probe.code, "probe_unavailable");
+
+    let apply = dispatch(
+        &app,
+        &request(
+            26,
+            Command::Config(adpi_ipc::ConfigCommand::Apply("C:\\cfg".to_owned())),
+        ),
+    )
+    .result
+    .expect_err("config apply needs the pipeline");
+    assert_eq!(apply.code, "config_apply_unavailable");
+}
+
+#[test]
+fn doctor_does_not_defer_work_to_another_task() {
+    let app = ServiceApp::new(None);
+    let doctor = dispatch(&app, &request(27, Command::Doctor))
+        .result
+        .expect("doctor succeeds");
+
+    assert_eq!(doctor["conflicts"]["checked"], serde_json::json!(false));
+    assert!(
+        !doctor["conflicts"].to_string().contains("Task"),
+        "doctor must describe this build, not an external task: {}",
+        doctor["conflicts"]
+    );
+}

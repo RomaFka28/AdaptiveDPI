@@ -22,7 +22,7 @@ fn main() -> ExitCode {
 mod windows {
     use std::path::PathBuf;
     use std::process::ExitCode;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::{self, JoinHandle};
 
     use adpi_ipc::LocalEndpoint;
@@ -34,8 +34,10 @@ mod windows {
         SERVICE_STARTED_EVENT_ID, SERVICE_STOPPED_EVENT_ID,
     };
     use adpi_win::ipc_server::{
-        current_user_sid, PipeServer, PipeStopHandle, DEFAULT_MAX_INSTANCES,
+        current_user_sid, validate_owner_is_user_sid, PipeServer, PipeStopHandle,
+        DEFAULT_MAX_INSTANCES,
     };
+    use adpi_win::owner_file::{read_owner_sid, OwnerFilePolicy};
     use adpi_win::service::{self, ControlHandle, Lifecycle, ServiceRunError, SERVICE_NAME};
 
     pub(super) fn main() -> ExitCode {
@@ -54,8 +56,16 @@ mod windows {
         }
     }
 
+    /// The SCM loop owns the control handle from the moment the handler is
+    /// registered. The lifecycle stores it here and attaches it to the App
+    /// only after the fallible startup steps succeed.
     fn service_body() {
-        if let Err(error) = run() {
+        let control: Arc<Mutex<Option<ControlHandle>>> = Arc::new(Mutex::new(None));
+        let lifecycle = WindowsLifecycle::new(Arc::clone(&control));
+
+        if let Err(error) = service::serve_with_control(SERVICE_NAME, lifecycle, move |handle| {
+            *control.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        }) {
             eprintln!("AdaptiveDPI service failed: {error}");
             if let Ok(mut log) = WindowsEventLog::open_source(EVENT_SOURCE) {
                 let _ = log_startup_failure(&mut log, &format!("startup failed: {error}"));
@@ -63,28 +73,20 @@ mod windows {
         }
     }
 
-    fn run() -> Result<(), Box<dyn std::error::Error>> {
-        let process_sid = current_user_sid()?;
-        let explicit = std::env::var(OWNER_SID_ENV).ok();
-        let installer_file = read_owner_sid_file();
-        let owner_sid =
-            resolve_owner_sid(explicit.as_deref(), installer_file.as_deref(), &process_sid)?;
-
-        let endpoint = LocalEndpoint::new(owner_sid)?;
-        let server = PipeServer::bind_endpoint(&endpoint, DEFAULT_MAX_INSTANCES)?;
-        let app = Arc::new(ServiceApp::new(Some(endpoint.pipe_name().to_owned())));
-        let lifecycle = WindowsLifecycle::new(Arc::clone(&app), server);
-
-        service::serve_with_control(SERVICE_NAME, lifecycle, move |control| {
-            app.attach_maintenance(Arc::new(ControlMaintenance { handle: control }));
-        })?;
-        Ok(())
-    }
-
-    fn read_owner_sid_file() -> Option<String> {
-        let root = std::env::var_os("ProgramData")?;
+    /// Reads the installer file only when it exists; a present but untrusted
+    /// file aborts startup instead of silently falling back to the process SID.
+    fn configured_owner_sid() -> Result<Option<String>, String> {
+        let Some(root) = std::env::var_os("ProgramData") else {
+            return Ok(None);
+        };
         let path = PathBuf::from(root).join("AdaptiveDPI").join(OWNER_SID_FILE);
-        std::fs::read_to_string(path).ok()
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+            Ok(_) => read_owner_sid(&path, &OwnerFilePolicy::default())
+                .map(Some)
+                .map_err(|error| format!("{}: {error}", path.display())),
+        }
     }
 
     /// Адаптер SCM loop для IPC pause/resume.
@@ -102,18 +104,22 @@ mod windows {
         }
     }
 
-    /// SCM lifecycle поверх `ServiceHost`, IPC-сервера и Event Log.
+    /// SCM lifecycle поверх ServiceHost, IPC-сервера и Event Log.
+    ///
+    /// All fallible startup work (owner SID, pipe bind, IPC thread) runs inside
+    /// Lifecycle::start, i.e. after the handler is registered and SCM already
+    /// received StartPending. A failure is therefore reported as Stopped with
+    /// an exit code instead of a silent process exit.
     struct WindowsLifecycle {
-        app: Arc<ServiceApp>,
-        server: Option<PipeServer>,
+        control: Arc<Mutex<Option<ControlHandle>>>,
+        app: Option<Arc<ServiceApp>>,
         stop: Option<PipeStopHandle>,
         thread: Option<JoinHandle<()>>,
         event_log: Option<WindowsEventLog>,
     }
 
     impl WindowsLifecycle {
-        fn new(app: Arc<ServiceApp>, server: PipeServer) -> Self {
-            let stop = server.stop_handle();
+        fn new(control: Arc<Mutex<Option<ControlHandle>>>) -> Self {
             let event_log = match WindowsEventLog::open_source(EVENT_SOURCE) {
                 Ok(log) => Some(log),
                 Err(error) => {
@@ -122,9 +128,9 @@ mod windows {
                 }
             };
             Self {
-                app,
-                server: Some(server),
-                stop: Some(stop),
+                control,
+                app: None,
+                stop: None,
                 thread: None,
                 event_log,
             }
@@ -142,6 +148,13 @@ mod windows {
             Err(message)
         }
 
+        fn app(&self) -> Result<Arc<ServiceApp>, String> {
+            self.app
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(|| "service is not started".to_owned())
+        }
+
         fn stop_server(&mut self) {
             if let Some(stop) = self.stop.take() {
                 stop.request();
@@ -150,42 +163,54 @@ mod windows {
                 let _ = thread.join();
             }
         }
-    }
 
-    impl Lifecycle for WindowsLifecycle {
-        fn start(&mut self) -> Result<(), String> {
-            if let Err(error) = self.app.service_start() {
-                return self.fail(format!("service start failed: {error}"));
-            }
+        fn start_inner(&mut self) -> Result<(), String> {
+            let process_sid =
+                current_user_sid().map_err(|error| format!("process SID: {error}"))?;
+            let explicit = std::env::var(OWNER_SID_ENV).ok();
+            let installer = configured_owner_sid()?;
+            let owner_sid =
+                resolve_owner_sid(explicit.as_deref(), installer.as_deref(), &process_sid)
+                    .map_err(|error| format!("owner SID: {error}"))?;
+            validate_owner_is_user_sid(&owner_sid)
+                .map_err(|error| format!("owner SID: {error}"))?;
 
-            let Some(server) = self.server.take() else {
-                return self.fail("IPC server is already started");
-            };
-            let app = Arc::clone(&self.app);
-            let handler_app = Arc::clone(&self.app);
-            let handler_stop = match self.stop.clone() {
-                Some(stop) => stop,
-                None => return self.fail("IPC stop handle is missing"),
-            };
+            let endpoint =
+                LocalEndpoint::new(owner_sid).map_err(|error| format!("owner SID: {error}"))?;
+            let server = PipeServer::bind_endpoint(&endpoint, DEFAULT_MAX_INSTANCES)
+                .map_err(|error| format!("named pipe {}: {error}", endpoint.pipe_name()))?;
+
+            let app = Arc::new(ServiceApp::new(Some(endpoint.pipe_name().to_owned())));
+            let control = self
+                .control
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| "service control handle is missing".to_owned())?;
+            app.attach_maintenance(Arc::new(ControlMaintenance { handle: control }));
+
+            let stop = server.stop_handle();
+            self.stop = Some(stop.clone());
+            self.app = Some(Arc::clone(&app));
+
+            let handler_app = Arc::clone(&app);
+            let thread_app = Arc::clone(&app);
             let spawned = thread::Builder::new()
                 .name("adpi-ipc-server".to_owned())
                 .spawn(move || {
                     let result = server.run(move |payload, identity| {
                         handler_app.note_ipc_request();
-                        let authority = if identity.may_mutate() {
-                            Authority::Administrator
-                        } else {
-                            Authority::ReadOnly
-                        };
+                        let authority =
+                            Authority::from_identity(identity.is_owner, identity.is_admin);
                         let response =
                             dispatch_payload_for(handler_app.as_ref(), payload, authority);
                         if handler_app.shutdown_requested() {
-                            handler_stop.request();
+                            stop.request();
                         }
                         response
                     });
                     if let Err(error) = result {
-                        app.record(format!("IPC server stopped: {error}"));
+                        thread_app.record(format!("IPC server stopped: {error}"));
                         if let Ok(mut log) = WindowsEventLog::open_source(EVENT_SOURCE) {
                             let _ =
                                 log_ipc_failure(&mut log, &format!("IPC server stopped: {error}"));
@@ -193,23 +218,35 @@ mod windows {
                     }
                 });
             match spawned {
-                Ok(thread) => self.thread = Some(thread),
-                Err(error) => {
-                    return self.fail(format!("IPC server thread failed: {error}"));
+                Ok(thread) => {
+                    self.thread = Some(thread);
+                    Ok(())
                 }
+                Err(error) => Err(format!("IPC server thread failed: {error}")),
             }
+        }
+    }
 
-            self.event(
-                EventLevel::Information,
-                SERVICE_STARTED_EVENT_ID,
-                "service started",
-            );
-            Ok(())
+    impl Lifecycle for WindowsLifecycle {
+        fn start(&mut self) -> Result<(), String> {
+            match self.start_inner() {
+                Ok(()) => {
+                    self.event(
+                        EventLevel::Information,
+                        SERVICE_STARTED_EVENT_ID,
+                        "service started",
+                    );
+                    Ok(())
+                }
+                Err(message) => self.fail(format!("service start failed: {message}")),
+            }
         }
 
         fn stop(&mut self) -> Result<(), String> {
             self.stop_server();
-            self.app.service_stop().map_err(|error| error.to_string())?;
+            self.app()?
+                .service_stop()
+                .map_err(|error| error.to_string())?;
             self.event(
                 EventLevel::Information,
                 SERVICE_STOPPED_EVENT_ID,
@@ -220,7 +257,7 @@ mod windows {
 
         fn shutdown(&mut self) -> Result<(), String> {
             self.stop_server();
-            self.app
+            self.app()?
                 .service_shutdown()
                 .map_err(|error| error.to_string())?;
             self.event(
@@ -232,7 +269,7 @@ mod windows {
         }
 
         fn pause(&mut self) -> Result<(), String> {
-            self.app
+            self.app()?
                 .service_pause()
                 .map_err(|error| error.to_string())?;
             self.event(
@@ -244,7 +281,7 @@ mod windows {
         }
 
         fn resume(&mut self) -> Result<(), String> {
-            self.app
+            self.app()?
                 .service_resume()
                 .map_err(|error| error.to_string())?;
             self.event(
@@ -256,7 +293,9 @@ mod windows {
         }
 
         fn shutdown_requested(&self) -> bool {
-            self.app.shutdown_requested()
+            self.app
+                .as_ref()
+                .is_some_and(|app| app.shutdown_requested())
         }
     }
 }

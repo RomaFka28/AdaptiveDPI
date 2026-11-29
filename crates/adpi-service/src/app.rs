@@ -44,6 +44,16 @@ impl Authority {
         }
     }
 
+    /// Строит authority из проверенной идентичности IPC-клиента.
+    ///
+    /// Владение каналом не даёт права менять состояние: мутирующие команды
+    /// остаются доступны только членам Administrators. Отдельный конструктор
+    /// делает это правило явным и тестируемым на уровне identity -> policy.
+    #[must_use]
+    pub const fn from_identity(_is_owner: bool, is_admin: bool) -> Self {
+        Self::from_admin(is_admin)
+    }
+
     /// Разрешены ли мутирующие команды.
     #[must_use]
     pub const fn can_mutate(self) -> bool {
@@ -123,6 +133,7 @@ fn protocol_code(error: &ProtocolError) -> &'static str {
     match error {
         ProtocolError::VersionMismatch { .. } | ProtocolError::InvalidVersion => "version_mismatch",
         ProtocolError::UnknownCommand => "unknown_command",
+        ProtocolError::InvalidCommandShape(_) => "invalid_request",
         ProtocolError::LimitExceeded { .. } => "limit_exceeded",
         ProtocolError::FrameTooLarge { .. } => "frame_too_large",
         ProtocolError::RequestIdMismatch { .. } => "request_mismatch",
@@ -277,7 +288,13 @@ impl FakeApp {
 
     fn domains_json(&self) -> Value {
         let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
-        json!({ "domains": domains, "count": domains.len() })
+        json!({
+            "domains": domains,
+            "count": domains.len(),
+            "storage": "memory_only",
+            "applied": false,
+            "reason": "domain rules are stored in memory; the packet pipeline is not attached in this build"
+        })
     }
 }
 
@@ -490,11 +507,23 @@ impl ServiceApp {
 
     fn domains_json(&self) -> Value {
         let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
-        json!({ "domains": domains, "count": domains.len() })
+        json!({
+            "domains": domains,
+            "count": domains.len(),
+            "storage": "memory_only",
+            "applied": false,
+            "reason": "domain rules are stored in memory; the packet pipeline is not attached in this build"
+        })
     }
 
     fn lifecycle_error(failure: ServiceError) -> ErrorPayload {
         error("service_state", failure.to_string())
+    }
+
+    fn status_with_maintenance(&self, scope: &str) -> Value {
+        let mut status = self.status_json();
+        status["maintenance_scope"] = Value::String(scope.to_owned());
+        status
     }
 }
 
@@ -526,7 +555,10 @@ impl App for ServiceApp {
                 "requests": self.ipc_requests.load(Ordering::Relaxed)
             },
             "config": { "status": "not_validated" },
-            "conflicts": { "checked": false, "reason": "conflict probes are Task 13" }
+            "conflicts": {
+                "checked": false,
+                "reason": "conflict probes are not implemented in this build"
+            }
         }))
     }
 
@@ -562,24 +594,34 @@ impl App for ServiceApp {
 
     fn pause(&self) -> AppResult {
         let control = lock(&self.maintenance).clone();
+        let scope = if control.is_some() {
+            "scm"
+        } else {
+            "local_state_only"
+        };
         match control {
             Some(control) => control
                 .pause()
                 .map_err(|message| error("service_state", message))?,
             None => self.service_pause().map_err(Self::lifecycle_error)?,
         }
-        Ok(self.status_json())
+        Ok(self.status_with_maintenance(scope))
     }
 
     fn resume(&self) -> AppResult {
         let control = lock(&self.maintenance).clone();
+        let scope = if control.is_some() {
+            "scm"
+        } else {
+            "local_state_only"
+        };
         match control {
             Some(control) => control
                 .resume()
                 .map_err(|message| error("service_state", message))?,
             None => self.service_resume().map_err(Self::lifecycle_error)?,
         }
-        Ok(self.status_json())
+        Ok(self.status_with_maintenance(scope))
     }
 
     fn probe(&self, domain: &str) -> AppResult {

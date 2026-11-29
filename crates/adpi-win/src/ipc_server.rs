@@ -15,20 +15,20 @@ use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use adpi_ipc::{
-    decode_frame, encode_frame, AclError, FrameDecoder, LocalEndpoint, PipeAcl, ProtocolError,
-    RecvFrame, MAX_FRAME_SIZE, PIPE_NAME_PREFIX,
+    canonicalize_sid, decode_frame, encode_frame, AclError, FrameDecoder, LocalEndpoint, PipeAcl,
+    ProtocolError, RecvFrame, MAX_FRAME_SIZE, PIPE_NAME_PREFIX,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
-    ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
+    ERROR_FILE_NOT_FOUND, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -36,9 +36,11 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, CheckTokenMembership, GetAce, GetAclInformation,
-    GetSecurityDescriptorControl, GetTokenInformation, RevertToSelf, TokenUser, ACCESS_ALLOWED_ACE,
-    ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    GetSecurityDescriptorControl, GetTokenInformation, LookupAccountSidW, RevertToSelf,
+    SidTypeUser, TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED, SID_NAME_USE, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -145,6 +147,17 @@ pub enum IpcServerError {
     ClientRejected(String),
     /// Pipe ещё не создан или уже закрыт.
     NotBound,
+    /// Имя канала уже занято другим процессом или пользователем.
+    NameInUse {
+        /// Каноническое имя канала.
+        name: String,
+        /// Код Win32, с которым не удалось создать первый экземпляр.
+        code: u32,
+    },
+    /// Владелец или DACL подключённого канала не совпал с ожидаемым.
+    DaclMismatch(String),
+    /// Явный SID владельца не является пользовательским аккаунтом.
+    NotUserSid(String),
 }
 
 fn is_eof_code(code: u32) -> bool {
@@ -192,6 +205,14 @@ impl fmt::Display for IpcServerError {
             Self::Protocol(error) => write!(f, "pipe protocol error: {error}"),
             Self::ClientRejected(sid) => write!(f, "pipe client {sid} is not allowed"),
             Self::NotBound => f.write_str("pipe server is not bound"),
+            Self::NameInUse { name, code } => write!(
+                f,
+                "pipe name {name} is already occupied (Win32 error {code}); another process or user owns it"
+            ),
+            Self::DaclMismatch(message) => write!(f, "pipe security mismatch: {message}"),
+            Self::NotUserSid(sid) => {
+                write!(f, "owner SID {sid} is not a user account; group SIDs cannot own the user pipe")
+            }
         }
     }
 }
@@ -221,6 +242,8 @@ impl From<ProtocolError> for IpcServerError {
 /// DACL, прочитанный с реального pipe handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipeDacl {
+    /// SID владельца объекта pipe.
+    pub owner_sid: String,
     /// SID разрешённых ACE в порядке DACL.
     pub sids: Vec<String>,
     /// Число ACE.
@@ -394,6 +417,59 @@ impl PipeStopHandle {
     }
 }
 
+/// Счётчики соединений, по которым видно, что handles не накапливаются.
+#[derive(Debug, Default)]
+pub struct PipeStats {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    total: AtomicU64,
+    reaped: AtomicU64,
+}
+
+impl PipeStats {
+    /// Сколько соединений обслуживается прямо сейчас.
+    #[must_use]
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Максимум одновременно обслуживаемых соединений.
+    #[must_use]
+    pub fn peak(&self) -> usize {
+        self.peak.load(Ordering::Acquire)
+    }
+
+    /// Сколько соединений принято за время работы сервера.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// Сколько завершённых JoinHandle уже reap-нуто.
+    #[must_use]
+    pub fn reaped(&self) -> u64 {
+        self.reaped.load(Ordering::Relaxed)
+    }
+}
+
+struct ActiveConnection {
+    stats: Arc<PipeStats>,
+}
+
+impl ActiveConnection {
+    fn new(stats: Arc<PipeStats>) -> Self {
+        let active = stats.active.fetch_add(1, Ordering::AcqRel) + 1;
+        stats.peak.fetch_max(active, Ordering::AcqRel);
+        Self { stats }
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.stats.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Named pipe сервер с ACL владельца и Administrators.
 pub struct PipeServer {
     name: String,
@@ -401,6 +477,7 @@ pub struct PipeServer {
     max_instances: u32,
     limits: PipeLimits,
     stop: Arc<AtomicBool>,
+    stats: Arc<PipeStats>,
     first: Option<PipeHandle>,
 }
 
@@ -458,13 +535,25 @@ impl PipeServer {
             ));
         }
         let sddl = security_descriptor_sddl(&acl);
-        let first = create_instance(name, &sddl, max_instances, true)?;
+        let first = match create_instance(name, &sddl, max_instances, true) {
+            Ok(first) => first,
+            Err(IpcServerError::Win32 { code, .. })
+                if code == ERROR_ACCESS_DENIED || code == ERROR_PIPE_BUSY =>
+            {
+                return Err(IpcServerError::NameInUse {
+                    name: name.to_owned(),
+                    code,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             name: name.to_owned(),
             acl,
             max_instances,
             limits,
             stop: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(PipeStats::default()),
             first: Some(first),
         })
     }
@@ -481,6 +570,12 @@ impl PipeServer {
         PipeStopHandle {
             stop: Arc::clone(&self.stop),
         }
+    }
+
+    /// Возвращает счётчики соединений.
+    #[must_use]
+    pub fn stats(&self) -> Arc<PipeStats> {
+        Arc::clone(&self.stats)
     }
 
     /// Читает DACL с первого экземпляра канала.
@@ -517,8 +612,10 @@ impl PipeServer {
     {
         let sddl = security_descriptor_sddl(&self.acl);
         let mut pending = self.first.take();
+        let stats = Arc::clone(&self.stats);
 
         while !self.stop.load(Ordering::Acquire) {
+            reap_finished(connections, &stats);
             let instance = match pending.take() {
                 Some(instance) => instance,
                 None => {
@@ -544,13 +641,18 @@ impl PipeServer {
             let stop = Arc::clone(&self.stop);
             let acl = self.acl.clone();
             let limits = self.limits;
+            let connection_stats = Arc::clone(&stats);
             let spawned = thread::Builder::new()
                 .name("adpi-ipc-client".to_owned())
                 .spawn(move || {
+                    let _active = ActiveConnection::new(connection_stats);
                     serve_connection(instance, &acl, handler.as_ref(), &stop, limits);
                 });
             match spawned {
-                Ok(handle) => connections.push(handle),
+                Ok(handle) => {
+                    stats.total.fetch_add(1, Ordering::Relaxed);
+                    connections.push(handle);
+                }
                 Err(error) => {
                     return Err(IpcServerError::Win32 {
                         operation: "CreateThread",
@@ -563,6 +665,21 @@ impl PipeServer {
     }
 }
 
+/// Забирает завершённые connection-потоки, чтобы вектор handles не рос
+/// бесконечно в долгоживущей службе.
+fn reap_finished(connections: &mut Vec<JoinHandle<()>>, stats: &PipeStats) {
+    let mut index = 0;
+    while index < connections.len() {
+        if connections[index].is_finished() {
+            let handle = connections.swap_remove(index);
+            let _ = handle.join();
+            stats.reaped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            index += 1;
+        }
+    }
+}
+
 /// Клиент локального named pipe.
 pub struct WindowsPipeClient {
     handle: Option<PipeHandle>,
@@ -572,10 +689,11 @@ pub struct WindowsPipeClient {
 }
 
 impl WindowsPipeClient {
-    /// Подключается к каноническому каналу владельца.
+    /// Подключается к каноническому каналу владельца и проверяет, что
+    /// подключённый объект действительно принадлежит этому SID.
     pub fn connect(owner_sid: &str) -> Result<Self, IpcServerError> {
         let name = pipe_name(owner_sid)?;
-        Self::connect_name(&name)
+        Self::connect_name_verified(&name, owner_sid)
     }
 
     /// Подключается к явно заданному имени канала.
@@ -609,6 +727,18 @@ impl WindowsPipeClient {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Подключается к имени и проверяет owner/DACL канала.
+    ///
+    /// Клиент никогда не доверяет одному имени: процесс того же пользователя
+    /// (или администратор) мог заранее создать pipe с каноническим именем.
+    /// Проверка owner + точного набора ACE закрывает такую подмену.
+    pub fn connect_name_verified(name: &str, owner_sid: &str) -> Result<Self, IpcServerError> {
+        let acl = PipeAcl::new(owner_sid)?;
+        let client = Self::connect_name(name)?;
+        verify_pipe_security(client.raw()?, &acl)?;
+        Ok(client)
     }
 
     /// Задаёт таймауты чтения и записи клиента.
@@ -755,9 +885,8 @@ fn verify_client(handle: HANDLE, acl: &PipeAcl) -> Result<ClientIdentity, IpcSer
         let result = if opened {
             let _token = HandleGuard(token);
             client_identity(token).and_then(|(sid, is_admin)| {
-                let is_owner = sid == acl.owner_sid();
-                let admin_allowed = acl.allows(acl.administrators_sid());
-                if is_owner || (is_admin && admin_allowed) {
+                let is_owner = canonicalize_sid(&sid).as_deref() == Some(acl.owner_sid());
+                if is_owner || is_admin {
                     Ok(ClientIdentity {
                         sid,
                         is_owner,
@@ -836,7 +965,7 @@ fn read_dacl(handle: HANDLE) -> Result<PipeDacl, IpcServerError> {
         let status = GetSecurityInfo(
             handle,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             &mut group,
             &mut dacl,
@@ -850,9 +979,13 @@ fn read_dacl(handle: HANDLE) -> Result<PipeDacl, IpcServerError> {
             });
         }
         let _descriptor = OwnedSecurityDescriptor(descriptor);
+        if owner.is_null() {
+            return Err(IpcServerError::InvalidConfiguration("pipe has no owner"));
+        }
         if dacl.is_null() {
             return Err(IpcServerError::InvalidConfiguration("pipe has no DACL"));
         }
+        let owner_sid = sid_to_string(owner)?;
 
         let mut info = ACL_SIZE_INFORMATION {
             AceCount: 0,
@@ -888,11 +1021,78 @@ fn read_dacl(handle: HANDLE) -> Result<PipeDacl, IpcServerError> {
             return Err(IpcServerError::win32("GetSecurityDescriptorControl"));
         }
         Ok(PipeDacl {
+            owner_sid,
             sids,
             ace_count: info.AceCount,
             protected: control & SE_DACL_PROTECTED != 0,
         })
     }
+}
+
+fn verify_pipe_security(handle: HANDLE, acl: &PipeAcl) -> Result<PipeDacl, IpcServerError> {
+    let dacl = read_dacl(handle)?;
+    if dacl.owner_sid != acl.owner_sid() {
+        return Err(IpcServerError::DaclMismatch(format!(
+            "pipe owner is {}, expected {}",
+            dacl.owner_sid,
+            acl.owner_sid()
+        )));
+    }
+    if !dacl.protected {
+        return Err(IpcServerError::DaclMismatch(
+            "pipe DACL is not protected from inheritance".to_owned(),
+        ));
+    }
+
+    let mut expected: Vec<&str> = acl.allowed_sids();
+    expected.sort_unstable();
+    let mut actual: Vec<&str> = dacl.sids.iter().map(String::as_str).collect();
+    actual.sort_unstable();
+    if expected != actual {
+        return Err(IpcServerError::DaclMismatch(format!(
+            "pipe DACL allows {:?}, expected {:?}",
+            dacl.sids,
+            acl.allowed_sids()
+        )));
+    }
+    Ok(dacl)
+}
+
+/// Проверяет, что явный SID владельца — пользовательский аккаунт.
+///
+/// Установщик может записать в owner.sid групповой SID; тогда канал был бы
+/// открыт целой группе. Windows-слой разрешает SID через LookupAccountSidW и
+/// принимает только SidTypeUser; ненайденный или групповой SID — fail-closed.
+pub fn validate_owner_is_user_sid(sid: &str) -> Result<(), IpcServerError> {
+    let owned = OwnedSid::from_string(sid)?;
+    let mut name = [0u16; 1024];
+    let mut name_len = name.len() as u32;
+    let mut domain = [0u16; 1024];
+    let mut domain_len = domain.len() as u32;
+    let mut use_type: SID_NAME_USE = 0;
+
+    // SAFETY: SID живёт в guard-е, буферы имени и домена принадлежат этому
+    // вызову, длины переданы корректно.
+    let converted = unsafe {
+        LookupAccountSidW(
+            null(),
+            owned.0,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut use_type,
+        )
+    };
+    if converted == 0 {
+        return Err(IpcServerError::win32("LookupAccountSidW"));
+    }
+    if use_type != SidTypeUser {
+        return Err(IpcServerError::NotUserSid(
+            canonicalize_sid(sid).unwrap_or_else(|| sid.to_owned()),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_pipe_name(name: &str) -> Result<(), IpcServerError> {

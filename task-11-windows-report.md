@@ -449,3 +449,114 @@ A+B. Теперь декодер сначала добавляет весь вх
    SCM stop операция отменяется по stop-флагу, но реальный SCM stop не
    прогонялся.
 8. MSVC target, soak/fuzz и живое окно WinDivert (Task 14) не затрагивались.
+
+---
+
+# Fix round 2 — third review (ACL ownership + lifecycle)
+
+**Status:** READY_FOR_REVIEW (fix round 2).
+**Тема:** групповые owner SID, проверка user SID, identity→policy, reaping pipe
+handles, верификация канала клиентом, безопасное чтение owner.sid, lifecycle minors.
+
+## 1. ACL: только пользовательский SID
+
+- `PipeAcl::new` теперь канонизирует SID (`adpi_ipc::canonicalize_sid`) и
+  допускает только аккаунты: локальный/доменный `S-1-5-21-*`, виртуальный
+  `S-1-5-80-*`, встроенные сервисные `S-1-5-18..20`, Azure AD `S-1-12-*`.
+- Групповые и широкие SID отклоняются с `AclError::BroadOwner`, включая
+  `S-1-5-32-544/545/546/547` (Administrators/Users/Guests/Power Users),
+  `S-1-5-4`, `S-1-5-11`, `S-1-5-113`, `S-1-2-1`, `S-1-3-0`.
+- Разные текстовые формы одного SID (`S-1-5-21-0001-...` и `S-1-5-21-1-...`)
+  сравниваются одинаково; имя канала строится из канонического SID.
+- `adpi_win::ipc_server::validate_owner_is_user_sid` вызывает
+  `LookupAccountSidW` и принимает только `SidTypeUser`. Сервис вызывает его
+  для любого разрешённого SID владельца до bind канала; групповой или
+  ненайденный SID — fail-closed.
+
+## 2. Identity → policy (без расширения прав)
+
+- Политика остаётся admin-only: `Authority::from_identity(is_owner, is_admin)`
+  игнорирует владение каналом. Владелец без Administrators — read-only.
+- Тесты `authorization.rs::identity_policy` проверяют матрицу
+  owner/admin × pause/resume/config apply/domains add/remove/shutdown:
+  неадминистратор получает `access_denied` и `App` не вызывается;
+  администратор (в том числе не владелец) получает успешный результат.
+- Повышение прав задокументировано в `render_help()` и `docs/spec.md` §6.5.
+
+## 3. Ограниченная память pipe-сервера
+
+- `accept_loop` вызывает `reap_finished`: завершённые connection JoinHandle
+  удаляются и join-ятся на каждой итерации, поэтому вектор не растёт в
+  долгоживущей службе.
+- `PipeStats { active, peak, total, reaped }` доступен через
+  `PipeServer::stats()`.
+- Тест `ipc_pipe.rs::sequential_connections_are_reaped_and_bounded`: 40
+  последовательных клиентов, `total == 40`, `reaped >= 30`, `peak <=
+  DEFAULT_MAX_INSTANCES`, `active == 0` после отключений.
+
+## 4. Верификация канала клиентом и диагностика занятого имени
+
+- `WindowsPipeClient::connect(owner_sid)` подключается и проверяет owner +
+  точный DACL (owner + Administrators, protected) через
+  `connect_name_verified`. Подмена канонического имени чужим процессом
+  отклоняется с `IpcServerError::DaclMismatch`.
+- `PipeDacl` теперь содержит `owner_sid`.
+- Занятое имя при bind даёт `IpcServerError::NameInUse { name, code }` вместо
+  общего Win32-кода; тест `binding_an_occupied_name_reports_the_conflict`.
+
+## 5. owner.sid: доверие только проверенному файлу
+
+- Новый `adpi_win::owner_file` открывает файл по handle
+  (`FILE_FLAG_OPEN_REPARSE_POINT`), отклоняет каталоги/reparse points и файлы
+  >256 байт, проверяет владельца (по умолчанию SYSTEM/Administrators) и все
+  write-ACE (read-only ACE для Users допустимы), затем читает тот же handle.
+- Ошибка проверки не откатывается на SID процесса: сервис завершает startup
+  fail-closed и пишет событие 1004.
+- **Installation production остаётся BLOCKED:** установщик, который создаёт
+  `%ProgramData%\AdaptiveDPI\owner.sid` с owner SYSTEM/Administrators и
+  protected DACL, не реализован. Файл, унаследовавший write-ACE от
+  `CREATOR OWNER`/Users, будет отклонён.
+
+## 6. Lifecycle minors
+
+- `serve_with_control` проверяет `shutdown_requested` на каждой итерации, а не
+  только по таймауту; завершает цикл ошибкой/успехом и затем отвечает ошибкой
+  всем ожидающим IPC control-запросам (`cancel_outstanding_controls`), чтобы
+  вызов не висел до CONTROL_TIMEOUT.
+- Handler SCM регистрируется, StartPending публикуется, и только затем
+  выполняется fallible startup: разрешение owner SID, проверка user SID, bind
+  pipe, запуск IPC-потока. Ошибка старта видна SCM как Stopped(1), а не как
+  молчаливый выход процесса.
+- Удалён тавтологический `admin_allowed` в `verify_client`: авторизация —
+  `is_owner || is_admin` при уже проверенном DACL.
+- Неизвестная команда теперь всегда даёт `unknown_command` (и для строки, и
+  для `{unknown:...}`), форма команды — `invalid_request`.
+- Guard-тест расширен на все исходники сервиса и updater; проверяет отсутствие
+  driver/service/network API и ссылок на нереализованные задачи.
+- Тест последовательных соединений использует `wait_until` с дедлайном 10 s
+  вместо фиксированных sleep.
+
+## 7. Проверка fix round 2
+
+| Команда | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | ok |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | ok |
+| `cargo test --workspace --all-targets --locked` | 60 suites, 603 passed, 0 failed, 2 ignored |
+| `cargo test --workspace --all-targets --locked --offline` | 60 suites, 603 passed, 0 failed |
+| `cargo build --workspace --locked --target x86_64-pc-windows-gnu` | ok |
+| `cargo metadata --offline --locked --format-version 1` | ok |
+| `git diff --check` | ok |
+
+Focused-набор `adpi-ipc + adpi-service + adpi-win` зелёный; итог полного
+прогона — 603 passed, 0 failed, 2 ignored (60 suites).
+
+## 8. Остаточные блокеры
+
+1. Production installer (owner.sid + Event Log source) — BLOCKED, кода установки нет.
+2. Реальное SCM install/start/stop/uninstall окно не выполнялось.
+3. Cross-user ACL второго пользователя/администратора на живой системе не проверен.
+4. CLI всё ещё использует MemoryTransport; `WindowsPipeClient::connect` готов, но
+   не подключён к CLI.
+5. Pipeline composition отсутствует: domains — in-memory, probe/config apply —
+   явные unavailable.
