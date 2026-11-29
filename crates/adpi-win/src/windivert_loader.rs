@@ -37,21 +37,39 @@
 //! successful WinDivertOpen does that, and no code in this crate calls it
 //! outside an explicitly approved driver window.
 //!
-//! # Lifetime
+//! # Lifetime and why the accessor is unsafe
 //!
-//! LoadedWinDivert owns the module reference. Its Drop calls FreeLibrary after
-//! the caller has closed every handle. A WinDivertBinding copied out of the
-//! loader is only valid while the LoadedWinDivert that produced it is alive;
-//! the composition root must keep both together. Prefer
-//! `LoadedWinDivert::binding_ref`, whose borrow the compiler checks against the
-//! module lifetime, and use the copying `binding()` accessor only where the
-//! table has to be stored apart from the loader.
+//! LoadedWinDivert owns the module reference and its Drop calls FreeLibrary
+//! after the caller has closed every handle. The table it holds is a `Copy`
+//! struct of raw code pointers, so a safe copying accessor would let safe code
+//! carry the table past the module:
+//!
+//! ```text
+//! let table = loaded.binding(); // safe copy under the old signature
+//! drop(loaded);                 // FreeLibrary
+//! table.open(...);              // jumps into an unloaded module
+//! ```
+//!
+//! Returning a reference would not close that hole either: because the table is
+//! `Copy`, the caller can dereference-copy it out and the borrow ends
+//! immediately, which the compiler accepts. The only sound accessor in safe
+//! Rust is therefore an `unsafe fn` whose caller promises that every use of the
+//! returned table ends before the loader is dropped. Safe code cannot obtain the
+//! loaded table at all: it may only assemble one from its own function pointers
+//! (mocks) or opt into this contract.
+//!
+//! `WinDivertBinding` itself stays `Copy` because the adapter boundary takes it
+//! by value. That is a Task 3 composition concern: the composition root must
+//! keep the LoadedWinDivert alive for as long as any adapter built from its
+//! table, and must drop the adapter before the loader.
 //!
 //! # Unsafe
 //!
 //! The module contains the smallest possible unsafe surface: Win32 module
 //! loading, attribute queries, export resolution and module release. Every
-//! block carries a SAFETY comment.
+//! block carries a SAFETY comment. `LoadedWinDivert::binding` is itself unsafe for
+//! the lifetime reason above: it hands out code pointers whose validity is tied
+//! to a value that the type system cannot pin them to.
 
 use std::fmt;
 use std::io;
@@ -135,9 +153,9 @@ impl std::error::Error for LoaderError {}
 
 /// A loaded WinDivert module and the function table resolved from it.
 ///
-/// Keep the value alive for as long as any WinDivertBinding copied from it is
-/// used. Dropping it calls FreeLibrary; a copied table would then point into an
-/// unloaded module.
+/// Dropping the value calls FreeLibrary, so the table is valid only while the
+/// value is alive. Obtaining a copy is therefore an unsafe operation: see
+/// [`LoadedWinDivert::binding`].
 pub struct LoadedWinDivert {
     module: HMODULE,
     binding: WinDivertBinding,
@@ -160,25 +178,21 @@ impl fmt::Debug for LoadedWinDivert {
 }
 
 impl LoadedWinDivert {
-    /// Returns the resolved WinDivert function table.
+    /// Returns a copy of the resolved WinDivert function table.
     ///
-    /// The copy must not outlive `self`: Drop calls FreeLibrary, after which
-    /// every pointer in the returned table points into an unloaded module.
-    /// Prefer [`Self::binding_ref`], whose lifetime the compiler ties to this
-    /// value; use this copying accessor only when the table has to be stored
-    /// separately and the owner keeps the loader alive for the same span.
+    /// # Safety
+    ///
+    /// Every use of the returned table must end before `self` is dropped,
+    /// because Drop calls FreeLibrary and the table would then point into an
+    /// unloaded module. The table is `Copy` and carries no lifetime, so the
+    /// compiler cannot enforce that ordering: do not store it in a value that
+    /// can outlive this loader, do not move it into a task that may finish
+    /// later, and never call it after `drop(loaded)`. The composition root keeps
+    /// the LoadedWinDivert alive for the whole life of the adapter that uses its
+    /// table, and drops the adapter first.
     #[must_use]
-    pub fn binding(&self) -> WinDivertBinding {
+    pub unsafe fn binding(&self) -> WinDivertBinding {
         self.binding
-    }
-
-    /// Returns a reference to the resolved WinDivert function table.
-    ///
-    /// The borrow is tied to `self`, so the table cannot outlive the module
-    /// reference that keeps its code mapped. This is the preferred accessor.
-    #[must_use]
-    pub fn binding_ref(&self) -> &WinDivertBinding {
-        &self.binding
     }
 }
 

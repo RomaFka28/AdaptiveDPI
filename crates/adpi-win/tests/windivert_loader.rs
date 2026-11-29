@@ -13,9 +13,6 @@
 //! Neither fixture is a copy of any shipped DLL.
 
 #![cfg(windows)]
-// The module-release proof queries the loader directly; the workspace denies
-// unsafe code, so the single Win32 call is allowed here with a SAFETY comment.
-#![allow(unsafe_code)]
 
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
@@ -306,6 +303,7 @@ fn junction(link: &Path, target: &Path) -> bool {
 }
 
 /// True while the image at `path` is mapped into this process.
+#[allow(unsafe_code)] // one Win32 probe; the workspace denies unsafe otherwise
 fn module_is_loaded(path: &Path) -> bool {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut handle: HMODULE = std::ptr::null_mut();
@@ -461,14 +459,20 @@ fn a_dll_without_the_windivert_exports_is_rejected() {
 }
 
 #[test]
+#[allow(unsafe_code)] // the table accessor is unsafe by contract
 fn the_exported_fixture_loads_and_resolves_every_export() {
     let root = TempDir::new("exports-ok");
     let dll = write_dll(root.path(), &EXPORT_NAMES);
 
     let loaded = load_from_install_root(root.path()).expect("the fixture loads");
-    let first = pointers(&loaded.binding());
-    let second = pointers(&loaded.binding());
-    assert_eq!(first, second, "binding() must be stable");
+    // SAFETY: both copies are read while the loader is alive, and the loader is
+    // dropped only after the last read.
+    let first = pointers(&unsafe { loaded.binding() });
+    let second = pointers(&unsafe { loaded.binding() });
+    assert_eq!(
+        first, second,
+        "binding() must be stable while the loader lives"
+    );
     assert!(first.iter().all(|pointer| *pointer != 0));
     assert!(module_is_loaded(&dll));
 
@@ -476,15 +480,6 @@ fn the_exported_fixture_loads_and_resolves_every_export() {
     assert!(!module_is_loaded(&dll), "Drop must call FreeLibrary");
 }
 
-#[test]
-fn binding_ref_borrows_the_same_table_as_binding() {
-    let root = TempDir::new("exports-ref");
-    write_dll(root.path(), &EXPORT_NAMES);
-    let loaded = load_from_install_root(root.path()).expect("the fixture loads");
-
-    // binding_ref is the lifetime-safe accessor; it must expose the very table
-    // that the copying accessor returns.
-    let borrowed = pointers(loaded.binding_ref());
-    assert_eq!(borrowed, pointers(&loaded.binding()));
-    assert!(borrowed.iter().all(|pointer| *pointer != 0));
-}
+// The unsafety of the table accessor is pinned by the compiler at every call
+// site: this file calls it inside unsafe blocks, so making it safe again would
+// produce unused_unsafe warnings and fail the clippy gate.

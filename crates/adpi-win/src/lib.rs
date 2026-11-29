@@ -9,9 +9,13 @@
 //! compile time and has no `#[link]` attribute. The adapter calls through a
 //! [`WinDivertBinding`] table, which tests fill with mocks. The
 //! `windivert_loader` module is the only place that loads a module at run time:
-//! it validates the installer-provided install root and resolves the table with
-//! `LoadLibraryExW`/`GetProcAddress`. So no WinDivert symbol is imported through
-//! the linker and there is no `#[link]` attribute anywhere in the crate. No
+//! it validates the installer-provided install root, resolves the table with
+//! `LoadLibraryExW`/`GetProcAddress` and owns the module reference. Because the
+//! table is `Copy` and the loader's Drop calls `FreeLibrary`, its accessor is
+//! `unsafe`: the caller promises every use of the table ends before the loader
+//! is dropped, and the composition root keeps the loader alive for the adapter.
+//! So no WinDivert symbol is imported through the linker and there is no
+//! `#[link]` attribute anywhere in the crate. No
 //! test loads WinDivert either: the loader tests use a synthetic fixture DLL
 //! whose stubs are never called, and no driver is installed or started. Test
 //! binaries link without `WinDivert.lib` or `WinDivert.dll`. See
