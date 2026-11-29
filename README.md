@@ -6,7 +6,7 @@ AdaptiveDPI — локальный Windows-сервис для выборочн�
 
 ## Текущий статус
 
-Репозиторий создан, спецификация и план реализации готовы. Baseline и CI skeleton будут завершены в Task 0–1; production-код начнётся с Task 2. Установленного драйвера и Windows-службы пока нет.
+Идёт реализация: pure core, packet parser, стратегии, replay, IPC, CLI и mock WinDivert adapter уже покрыты тестами. Реальный browser baseline, named pipe/SCM, GNU link и драйверное окно ещё не выполнены. Установленного драйвера и Windows-службы пока нет.
 
 ## Документы
 
@@ -14,6 +14,8 @@ AdaptiveDPI — локальный Windows-сервис для выборочн�
 - [План реализации](docs/implementation-plan.md)
 - [Журнал решений](docs/decisions.md)
 - [Параллельная работа и GitHub](docs/parallel-workflow.md)
+- [Security review](docs/security-review.md)
+- [Release checklist](docs/release-checklist.md)
 - [Правила участия](CONTRIBUTING.md)
 
 ## Ключевые ограничения
