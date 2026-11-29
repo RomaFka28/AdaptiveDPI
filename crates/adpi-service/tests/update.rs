@@ -801,7 +801,7 @@ fn persisted_plan_does_not_carry_verified_digests() {
 
 const SERVICE_V1: &[u8] = b"version = 1\n";
 const DOMAINS_V1: &[u8] = b"version = 1\n\n[[rules]]\npattern = \"example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
-const STRATEGIES_V1_FULL: &[u8] = b"version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\nsplit_offset = 1\nrepeat = 1\n";
+const STRATEGIES_V1_FULL: &[u8] = b"version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\nsplit_offset = 1\n";
 
 /// План с digest-ами, проверенными в этом процессе.
 fn verified_plan(

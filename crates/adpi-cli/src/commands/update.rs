@@ -345,7 +345,7 @@ mod tests {
     const CLI_SERVICE_EXE: &[u8] = b"service-exe-v2";
     const CLI_SERVICE: &str = "version = 1\n";
     const CLI_DOMAINS: &str = "version = 1\n\n[[rules]]\npattern = \"example.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
-    const CLI_STRATEGIES: &str = "version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\nsplit_offset = 1\nrepeat = 1\n";
+    const CLI_STRATEGIES: &str = "version = 1\n\n[[strategies]]\nid = \"tls_split\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\nsplit_offset = 1\n";
 
     /// Release shaped like the final packaging script: flat configs and both
     /// binaries copied from the build output.
