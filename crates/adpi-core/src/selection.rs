@@ -151,6 +151,14 @@ struct FlowPin {
 /// поэтому срабатывает серия, а не разрозненные сбои. Отказы доменных проб
 /// исключены из глобального счёта, а отказ глобальной пробы — нет. При
 /// диффузной деградации все домены, включая здоровые, получают Direct.
+///
+/// # !Send
+///
+/// Селектор не является `Send` даже без приёмника метрик: поле хранит
+/// `Option<Arc<dyn MetricsDebug>>`, а порт намеренно без `Send`/`Sync` (R3),
+/// чтобы Rc-based `FakeMetrics` и существующие конструкторы оставались
+/// рабочими. Многопоточная композиция потребует отдельного `Send + Sync`
+/// порта; в этом проходе API не расширяется.
 #[derive(Debug)]
 pub struct Selector {
     policy: SelectionPolicy,
@@ -454,18 +462,20 @@ impl Selector {
 
     /// Публикует прирост strategy.switches ровно один раз за решение.
     ///
-    /// Метрика читается после решения: домен мог быть создан, вытеснен или
-    /// заменён кандидатами, и дельта берётся по фактическому состоянию, а не
-    /// по намерению. Паника приёмника не разворачивает селектор.
+    /// Метрика читается после решения: домен мог быть создан, вытеснен и
+    /// пересоздан, а кандидаты — заменены. Дельта считается по фактическому
+    /// состоянию, а не по намерению, поэтому новая генерация домена публикует
+    /// собственный счётчик целиком (см. switch_delta). Паника приёмника не
+    /// разворачивает селектор.
     fn publish_switches(&self, domain: &DomainName, before: u64) {
         let Some(metrics) = &self.metrics else {
             return;
         };
         let after = self.domains.get(domain).map_or(0, DomainState::switches);
-        if after <= before {
+        let delta = switch_delta(before, after);
+        if delta == 0 {
             return;
         }
-        let delta = after - before;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             metrics.increment(STRATEGY_SWITCH_METRIC, delta);
         }));
@@ -622,7 +632,30 @@ impl Selector {
     }
 }
 
+/// Возвращает прирост strategy.switches между двумя чтениями счётчика домена.
+///
+/// Обычно after >= before и публикуется разница. Если after < before, состояние
+/// домена было вытеснено (TTL или capacity) и пересоздано внутри одного
+/// решения: счётчик новой генерации начинается с нуля, поэтому публикуется он
+/// целиком. Saturating-ноль в этом случае потерял бы первую смену нового
+/// состояния. Ветка защитная: сегодняшний `decide` вытесняет только
+/// отсутствующий домен, но helper не даёт будущей эвикции молча потерять
+/// дельту.
+fn switch_delta(before: u64, after: u64) -> u64 {
+    if after >= before {
+        after - before
+    } else {
+        after
+    }
+}
+
 /// Adapter, который подключает Selector к Controller pipeline.
+///
+/// # !Send
+///
+/// Тот же предел, что у [`Selector`]: `Mutex<Selector>` не становится `Send`
+/// из-за порта метрик без `Send`/`Sync`. Перемещение adapter между потоками
+/// требует отдельного `Send + Sync` порта и не добавляется этим проходом.
 #[derive(Debug)]
 pub struct SelectorController {
     selector: Mutex<Selector>,
@@ -788,5 +821,23 @@ impl Controller for SelectorController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_failure_for_flow(flow, domain, strategy, latency, now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::switch_delta;
+
+    #[test]
+    fn switch_delta_publishes_the_recreated_state_count() {
+        assert_eq!(switch_delta(0, 1), 1);
+        assert_eq!(switch_delta(3, 5), 2, "normal deltas stay increments");
+        assert_eq!(switch_delta(3, 3), 0, "no change publishes nothing");
+
+        // after < before means the domain state was evicted and recreated
+        // inside one decision: the new generation starts its own count, so the
+        // whole new count is published instead of a saturating zero.
+        assert_eq!(switch_delta(3, 1), 1);
+        assert_eq!(switch_delta(3, 0), 0);
     }
 }

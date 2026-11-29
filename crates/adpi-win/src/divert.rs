@@ -614,8 +614,13 @@ fn count_lost_packet(channel: &Channel) {
     let Some(metrics) = &channel.metrics else {
         return;
     };
-    metrics.increment(ADAPTER_QUEUE_DROP_METRIC, 1);
+    // Метрики — внешний порт: паника sinks не должна разворачивать recv/close
+    // и оставлять мьютекс состояния отравленным на середине учёта пакета.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        metrics.increment(ADAPTER_QUEUE_DROP_METRIC, 1);
+    }));
 }
+
 /// Учитывает результат `WinDivertRecv`, уже удерживая мьютекс состояния.
 ///
 /// Пакет, успешно вернувшийся во время закрытия, кладётся в `pending`, а не
@@ -1047,5 +1052,38 @@ mod tests {
 
         assert!(matches!(absorbed, Absorbed::Done(Ok(None))));
         assert_eq!(channel.stats.captured, 1);
+    }
+
+    /// Метрики, которые паникуют на каждом счётчике.
+    struct PanicMetrics;
+
+    impl Metrics for PanicMetrics {
+        fn increment(&self, _metric: &str, _delta: u64) {
+            panic!("metrics sink must not escape the adapter")
+        }
+
+        fn observe(&self, _metric: &str, _value: Duration) {}
+    }
+
+    #[test]
+    fn a_panicking_metrics_sink_does_not_escape_recv_accounting() {
+        let metrics: Arc<dyn Metrics + Send + Sync> = Arc::new(PanicMetrics);
+        let mut channel = channel_with(Some(metrics), true);
+        let buffer = vec![0x45u8; 20];
+        let mut drained = 0;
+
+        let absorbed = absorb_recv(
+            &mut channel,
+            Some((20, Address::default())),
+            &buffer,
+            &mut drained,
+        );
+
+        assert!(
+            matches!(absorbed, Absorbed::Done(Ok(None))),
+            "a metric panic must not change the recv result"
+        );
+        assert_eq!(channel.stats.captured, 1);
+        assert!(!channel.recv_in_flight);
     }
 }

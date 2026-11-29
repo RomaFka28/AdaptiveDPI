@@ -609,6 +609,17 @@ impl Metrics for CountingMetrics {
     fn observe(&self, _metric: &str, _value: Duration) {}
 }
 
+/// Метрики, которые паникуют на каждом счётчике.
+struct PanicMetrics;
+
+impl Metrics for PanicMetrics {
+    fn increment(&self, _metric: &str, _delta: u64) {
+        panic!("metrics sink must not escape close")
+    }
+
+    fn observe(&self, _metric: &str, _value: Duration) {}
+}
+
 #[test]
 fn overflow_direct_is_not_a_queue_drop_with_opt_in_metrics() {
     let _serial = reset();
@@ -642,6 +653,44 @@ fn overflow_direct_is_not_a_queue_drop_with_opt_in_metrics() {
         counter.queue_drops(),
         0,
         "a packet reinjected direct after the queue limit is not lost"
+    );
+}
+
+#[test]
+fn a_panicking_metrics_sink_does_not_break_close_with_a_lost_packet() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"lost-on-close");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((packet, capture_address(9, 0)));
+        state.plan.fail_send_forever = true;
+    }
+
+    let config = ServiceConfig::default();
+    let mut source =
+        WindowsPacketSource::open_with_metrics(mock_binding(), &config, Arc::new(PanicMetrics))
+            .expect("open");
+    let _held = source.recv().expect("recv").expect("pending packet");
+
+    // Reinjection on close fails, so the pending packet is a true loss and the
+    // metrics sink panics. Close must still finish the handle accounting.
+    source.close();
+
+    assert!(!source.is_open());
+    assert_eq!(source.stats().reinjected_on_close, 0);
+    assert_eq!(source.stats().errors, 1);
+    let state = mock();
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Close))
+            .count(),
+        1,
+        "the handle is closed exactly once despite the metric panic"
     );
 }
 
