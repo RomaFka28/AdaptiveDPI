@@ -3,15 +3,25 @@
 //! Все проверки идут через `StaticProbes` или временные файлы: реальные SCM,
 //! драйвер, процессы и Event Log в тестах не опрашиваются и не регистрируются.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use adpi_cli::doctor::{exit_code, parse_json, render_json, render_text, run};
-use adpi_cli::ExitCode;
+use adpi_cli::doctor::{
+    exit_code, from_ipc_value, is_report_output, parse_json, render_json, render_text, run, run_ipc,
+};
+use adpi_cli::{parse, run_with_output, ExitCode};
+use adpi_config::{ConfigStore, FileConfigStore, SystemClock};
+use adpi_ipc::{
+    decode_frame, encode_frame, Command, IpcTransport, ProtocolError, RecvFrame, Request, Response,
+    PROTOCOL_VERSION,
+};
 use adpi_win::doctor::{
     run as run_doctor, CheckStatus, ConfigCheck, ConfigProblem, ConflictReport, DoctorProbes,
-    DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck, StaticProbes, SystemProbes,
+    DoctorReport, DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck, StaticProbes,
+    SystemProbes,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -25,7 +35,19 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn healthy() -> StaticProbes {
-    StaticProbes::test_fixture()
+    StaticProbes::new(
+        ServiceCheck::Running,
+        DriverCheck::Ready { major: 2, minor: 2 },
+        ConfigCheck::Valid,
+        ConflictReport::checked(),
+        FailOpenCheck::Ready {
+            queue_capacity: 4096,
+        },
+    )
+}
+
+fn healthy_report() -> DoctorReport {
+    run_doctor(&healthy())
 }
 
 #[test]
@@ -169,7 +191,7 @@ fn invalid_configuration_is_reported_without_domain_names() {
 }
 
 #[test]
-fn invalid_configuration_on_disk_is_detected_read_only() {
+fn invalid_configuration_on_disk_is_reported_without_domain_names() {
     let dir = temp_dir("config");
     fs::write(dir.join("service.toml"), "version = 1\n").unwrap();
     fs::write(
@@ -205,7 +227,31 @@ fn invalid_configuration_on_disk_is_detected_read_only() {
 }
 
 #[test]
-fn doctor_run_is_repeatable_and_read_only() {
+fn corrupt_active_snapshot_is_reported_instead_of_panicking() {
+    let dir = temp_dir("corrupt-active");
+    fs::write(dir.join(adpi_config::ACTIVE_FILE_NAME), "version = [").unwrap();
+
+    let probes = SystemProbes::new(&dir, dir.join("absent-driver.sys"));
+    let report = run_doctor(&probes);
+
+    match &report.config {
+        ConfigCheck::Invalid { problems } => {
+            // Битый active-снимок загрузчик помечает как IncompatibleSnapshot,
+            // а не общим Parse. Проверяется главное: отчёт есть, паники нет.
+            assert!(
+                problems.contains(&ConfigProblem::IncompatibleSnapshot),
+                "{problems:?}"
+            );
+        }
+        other => panic!("expected invalid config, got {other:?}"),
+    }
+    assert_eq!(report.verdict(), DoctorVerdict::Failed);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn doctor_report_is_repeatable_for_identical_probes() {
     let probes = healthy().with_service(ServiceCheck::Stopped);
     let first = run_doctor(&probes);
     let second = run_doctor(&probes);
@@ -228,6 +274,135 @@ fn report_json_round_trips_through_the_cli_contract() {
     assert_eq!(decoded, report);
     assert!(json.contains("\"driver\""), "{json}");
     assert!(json.contains("\"verdict\""), "{json}");
+}
+
+#[test]
+fn system_probes_inspect_the_active_snapshot_when_it_exists() {
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config");
+    let dir = temp_dir("active");
+    for name in ["service.toml", "domains.toml", "strategies.toml"] {
+        fs::copy(source.join(name), dir.join(name)).unwrap();
+    }
+
+    // Персистируем изменённый снимок: apply неизменного bundle не пишет
+    // active.toml, потому что это no-op.
+    let store = FileConfigStore::open(&dir, Arc::new(SystemClock::new())).unwrap();
+    let mut bundle = (*store.current()).clone();
+    bundle.service.queue.capacity += 1;
+    store.apply(bundle).unwrap();
+    assert!(dir.join(adpi_config::ACTIVE_FILE_NAME).is_file());
+
+    // Источники после apply намеренно ломаем: doctor обязан читать active.toml,
+    // иначе он покажет не ту конфигурацию, которая реально активна.
+    for name in ["service.toml", "domains.toml", "strategies.toml"] {
+        fs::write(dir.join(name), "not valid toml").unwrap();
+    }
+
+    let probes = SystemProbes::new(&dir, dir.join("absent-driver.sys"));
+    let report = run_doctor(&probes);
+
+    assert_eq!(report.config, ConfigCheck::Valid);
+    assert_eq!(report.driver, DriverCheck::Missing);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Транспорт, который отвечает заранее заданным значением и запоминает запрос.
+struct ReportReplyTransport {
+    requests: Vec<Request>,
+    value: serde_json::Value,
+    reply: VecDeque<Vec<u8>>,
+}
+
+impl ReportReplyTransport {
+    fn new(value: serde_json::Value) -> Self {
+        Self {
+            requests: Vec::new(),
+            value,
+            reply: VecDeque::new(),
+        }
+    }
+}
+
+impl IpcTransport for ReportReplyTransport {
+    fn send_frame(&mut self, frame: &[u8]) -> Result<(), ProtocolError> {
+        let payload = decode_frame(frame)?;
+        let request = Request::from_json(std::str::from_utf8(payload).unwrap())?;
+        let response = Response::success(request.request_id, self.value.clone());
+        self.requests.push(request);
+        self.reply
+            .push_back(encode_frame(response.to_json()?.as_bytes())?);
+        Ok(())
+    }
+
+    fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError> {
+        Ok(self
+            .reply
+            .pop_front()
+            .map_or(RecvFrame::WouldBlock, RecvFrame::Frame))
+    }
+
+    fn close(&mut self) {}
+}
+
+#[test]
+fn doctor_over_ipc_renders_the_report_and_uses_its_verdict() {
+    let cli = parse(["adpi", "doctor"]).unwrap();
+    let mut transport = ReportReplyTransport::new(serde_json::to_value(healthy_report()).unwrap());
+
+    let (code, output) = run_with_output(&cli, &mut transport);
+
+    assert_eq!(code, ExitCode::Ok);
+    assert!(output.contains("AdaptiveDPI doctor"), "{output}");
+    assert!(output.contains("verdict: healthy"), "{output}");
+    assert_eq!(transport.requests[0].command, Command::Doctor);
+    assert!(is_report_output(&output, false));
+}
+
+#[test]
+fn doctor_over_ipc_json_is_the_same_report_with_a_verdict() {
+    let cli = parse(["adpi", "doctor", "--json"]).unwrap();
+    let expected = healthy_report();
+    let mut transport = ReportReplyTransport::new(serde_json::to_value(&expected).unwrap());
+
+    let (code, output) = run_with_output(&cli, &mut transport);
+
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(parse_json(&output).unwrap(), expected);
+    assert!(output.contains("\"verdict\""), "{output}");
+    assert!(is_report_output(&output, true));
+}
+
+#[test]
+fn doctor_over_ipc_rejects_a_schema_mismatch_with_a_runtime_error() {
+    let cli = parse(["adpi", "doctor"]).unwrap();
+    let mut transport = ReportReplyTransport::new(serde_json::json!({ "service": "running" }));
+
+    let (code, output) = run_with_output(&cli, &mut transport);
+
+    assert_eq!(code, ExitCode::Runtime);
+    assert!(output.contains("DoctorReport"), "{output}");
+    assert!(!is_report_output(&output, false));
+}
+
+#[test]
+fn service_doctor_response_parses_through_the_cli_contract() {
+    let app = adpi_service::ServiceApp::new(None);
+    app.service_start().expect("service starts");
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        request_id: 9,
+        command: Command::Doctor,
+    };
+
+    let response = adpi_service::dispatch(&app, &request);
+    let report = from_ipc_value(response.result.unwrap()).expect("service returns a report");
+
+    assert_eq!(report.service, ServiceCheck::Running);
+    assert_eq!(report.verdict(), DoctorVerdict::Degraded);
+    let (code, text) = run_ipc(serde_json::to_value(&report).unwrap(), false).unwrap();
+    assert_eq!(code, ExitCode::Runtime);
+    assert!(text.contains("verdict: degraded"), "{text}");
 }
 
 #[test]

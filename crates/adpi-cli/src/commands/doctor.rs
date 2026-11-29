@@ -1,8 +1,9 @@
 //! Read-only doctor: сбор отчёта, текстовый/JSON вывод и exit code.
 //!
 //! Модуль не меняет систему и не обращается к сети: наблюдения приходят из
-//! `DoctorProbes`. JSON-отчёт можно передать по IPC и разобрать обратно
-//! через [`parse_json`].
+//! `DoctorProbes`. JSON-отчёт службы разбирается тем же типом
+//! [`DoctorReport`] через [`from_ipc_value`], поэтому вердикт и exit code
+//! считаются одинаково для локального и IPC-пути.
 
 use adpi_win::doctor::{DoctorProbes, DoctorReport};
 use serde_json::Value;
@@ -57,6 +58,47 @@ pub fn render_json(report: &DoctorReport) -> Result<String, serde_json::Error> {
 /// Ошибка разбора или несовпадение схемы.
 pub fn parse_json(json: &str) -> Result<DoctorReport, serde_json::Error> {
     serde_json::from_str(json)
+}
+
+/// Разбирает успешный результат IPC-команды doctor в отчёт.
+///
+/// Схема ответа службы и локального отчёта одна и та же; несовпадение схемы
+/// возвращается вызывающему коду как ошибка разбора, а не как пустой отчёт.
+///
+/// # Errors
+///
+/// Значение не соответствует схеме [`DoctorReport`].
+pub fn from_ipc_value(value: Value) -> Result<DoctorReport, serde_json::Error> {
+    serde_json::from_value(value)
+}
+
+/// Возвращает true, если вывод является отчётом doctor.
+///
+/// Это позволяет CLI печатать отчёт в stdout при любом вердикте и оставлять
+/// в stderr только ошибки транспорта и схемы.
+#[must_use]
+pub fn is_report_output(text: &str, json: bool) -> bool {
+    if json {
+        serde_json::from_str::<DoctorReport>(text).is_ok()
+    } else {
+        text.starts_with("AdaptiveDPI doctor")
+    }
+}
+
+/// Рендерит отчёт, полученный от службы по IPC, и вычисляет exit code.
+///
+/// # Errors
+///
+/// Ответ службы не соответствует схеме [`DoctorReport`].
+pub fn run_ipc(value: Value, json: bool) -> Result<(ExitCode, String), serde_json::Error> {
+    let report = from_ipc_value(value)?;
+    let code = exit_code(&report);
+    let output = if json {
+        render_json(&report)?
+    } else {
+        render_text(&report)
+    };
+    Ok((code, output))
 }
 
 /// Возвращает exit code: 0 только для полностью здоровой системы, иначе 1.

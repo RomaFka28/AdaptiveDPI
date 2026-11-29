@@ -17,6 +17,14 @@
 //! * `close` переинжектирует всё, что ещё не отправлено, и закрывает handle
 //!   ровно один раз; повторный вызов безопасен.
 //!
+//! # Метрики
+//!
+//! `open` не публикует метрики. `open_with_metrics` — opt-in путь для
+//! production-композиции: в общий sink уходит только `adapter.queue_drops`, и
+//! только для настоящих потерь (пакет, возвращённый драйвером после close, и
+//! неудачная переинжекция очереди при close). Пакет, вытесненный из очереди и
+//! отправленный direct, не считается потерей.
+//!
 //! Мьютекс состояния **не** удерживается во время блокирующего
 //! `WinDivertRecv`: `close` из другого потока сначала вызывает
 //! `WinDivertShutdown(RECV)` без мьютекса, чтобы разбудить recv, затем ждёт
@@ -64,7 +72,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use adpi_config::ServiceConfig;
-use adpi_core::{PacketSink, PacketSource};
+use adpi_core::metric_names::ADAPTER_QUEUE_DROP_METRIC;
+use adpi_core::{Metrics, PacketSink, PacketSource};
 use adpi_model::{PacketAddr, PacketDirection, PacketRecord};
 
 use crate::addr;
@@ -428,6 +437,8 @@ struct Channel {
     watchdog: Watchdog,
     /// Счётчики.
     stats: AdapterStats,
+    /// Opt-in приёмник настоящих потерь очереди.
+    metrics: Option<Arc<dyn Metrics + Send + Sync>>,
 }
 
 /// Разделяемое состояние источника и стока.
@@ -620,8 +631,34 @@ impl WindowsPacketSource {
     /// `DivertError::Param` — параметр не принят (с кодом Win32);
     /// `DivertError::FilterNul` — в фильтре есть NUL.
     pub fn open(ffi: WinDivertBinding, config: &ServiceConfig) -> Result<Self, DivertError> {
+        Self::open_inner(ffi, config, None)
+    }
+
+    /// Открывает handle и публикует настоящие потери очереди в metrics.
+    ///
+    /// Opt-in путь: обычный `open` остаётся без приёмника, поэтому
+    /// существующие вызовы и тесты не меняются. В metrics уходит только
+    /// `adapter.queue_drops`; overflow-direct потерей не считается.
+    ///
+    /// # Errors
+    ///
+    /// Те же, что у `open`: ошибка открытия, версии, параметра или NUL в
+    /// фильтре.
+    pub fn open_with_metrics(
+        ffi: WinDivertBinding,
+        config: &ServiceConfig,
+        metrics: Arc<dyn Metrics + Send + Sync>,
+    ) -> Result<Self, DivertError> {
+        Self::open_inner(ffi, config, Some(metrics))
+    }
+
+    fn open_inner(
+        ffi: WinDivertBinding,
+        config: &ServiceConfig,
+        metrics: Option<Arc<dyn Metrics + Send + Sync>>,
+    ) -> Result<Self, DivertError> {
         let filter = build_filter(config);
-        let channel = open_channel(ffi, &filter, config)?;
+        let channel = open_channel(ffi, &filter, config, metrics)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 inner: Mutex::new(channel),
@@ -809,6 +846,7 @@ fn open_channel(
     ffi: WinDivertBinding,
     filter: &str,
     config: &ServiceConfig,
+    metrics: Option<Arc<dyn Metrics + Send + Sync>>,
 ) -> Result<Channel, DivertError> {
     let filter_c = filter_cstring(filter)?;
 
@@ -841,6 +879,7 @@ fn open_channel(
         pending: Vec::new(),
         watchdog: Watchdog::default(),
         stats: AdapterStats::default(),
+        metrics,
     };
 
     if let Err(error) = verify_version(&channel) {
@@ -949,6 +988,22 @@ enum Absorbed {
     Again,
 }
 
+/// Публикует одну настоящую потерю пакета в opt-in metrics.
+///
+/// Вызывается только там, где пакет уже изъят у драйвера и не может быть
+/// доставлен. Overflow-direct сюда не относится: он пытается вернуть пакет в
+/// сеть и не является потерей очереди.
+fn count_lost_packet(channel: &Channel) {
+    let Some(metrics) = &channel.metrics else {
+        return;
+    };
+    // Метрики — внешний порт: паника sinks не должна разворачивать recv/close
+    // и оставлять мьютекс состояния отравленным на середине учёта пакета.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        metrics.increment(ADAPTER_QUEUE_DROP_METRIC, 1);
+    }));
+}
+
 /// Учитывает результат `WinDivertRecv`, уже удерживая мьютекс состояния.
 ///
 /// Пакет, успешно вернувшийся во время закрытия, кладётся в `pending`, а не
@@ -986,6 +1041,7 @@ fn absorb_recv(
         // Драйвер успел вернуть пакет уже после закрытия handle: вернуть его
         // в сеть нечем, но потеря не должна остаться незамеченной.
         channel.stats.lost_after_close += 1;
+        count_lost_packet(channel);
         return Absorbed::Done(Ok(None));
     }
     if channel.closing || channel.close_failed {
@@ -1197,6 +1253,9 @@ fn finish_close(channel: &mut Channel, already_shut_down: bool) {
             channel.stats.reinjected_on_close += 1;
         } else {
             channel.stats.errors += 1;
+            // Очередь уже изъята из драйвера, вернуть пакет не удалось:
+            // это настоящая потеря.
+            count_lost_packet(channel);
         }
     }
 
@@ -1300,8 +1359,41 @@ mod tests {
         )
     }
 
-    /// Канал без драйвера: handle освобождён, очередь пуста.
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Счётчик, который запоминает только потери очереди.
+    #[derive(Debug, Default)]
+    struct CountingMetrics {
+        queue_drops: AtomicU64,
+    }
+
+    impl CountingMetrics {
+        fn queue_drops(&self) -> u64 {
+            self.queue_drops.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Metrics for CountingMetrics {
+        fn increment(&self, metric: &str, delta: u64) {
+            if metric == ADAPTER_QUEUE_DROP_METRIC {
+                self.queue_drops.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+
+        fn observe(&self, _metric: &str, _value: Duration) {}
+    }
+
+    /// Канал без драйвера: handle освобождён, очередь пуста, метрик нет.
     fn closed_channel(closed: bool, close_failed: bool) -> Channel {
+        channel_with(None, closed, close_failed)
+    }
+
+    /// Канал без драйвера с opt-in приёмником потерь.
+    fn channel_with(
+        metrics: Option<Arc<dyn Metrics + Send + Sync>>,
+        closed: bool,
+        close_failed: bool,
+    ) -> Channel {
         Channel {
             ffi: unused_binding(),
             handle: 0,
@@ -1314,6 +1406,7 @@ mod tests {
             pending: Vec::new(),
             watchdog: Watchdog::default(),
             stats: AdapterStats::default(),
+            metrics,
         }
     }
 
@@ -1357,5 +1450,126 @@ mod tests {
             "the late packet is queued for the completion, not lost"
         );
         assert_eq!(channel.stats.lost_after_close, 0);
+    }
+
+    #[test]
+    fn a_packet_returned_by_ffi_after_close_counts_one_queue_drop() {
+        // close не может завершиться, пока recv в полёте, поэтому защитная
+        // ветка закрытого handle проверяется напрямую.
+        let counter = Arc::new(CountingMetrics::default());
+        let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
+        let mut channel = channel_with(Some(metrics), true, false);
+        let buffer = vec![0x45u8; 20];
+        let mut drained = 0;
+
+        let absorbed = absorb_recv(
+            &mut channel,
+            Ok((20, Address::default())),
+            &buffer,
+            &mut drained,
+        );
+
+        assert!(matches!(absorbed, Absorbed::Done(Ok(None))));
+        assert_eq!(channel.stats.captured, 1);
+        assert_eq!(channel.stats.lost_after_close, 1);
+        assert_eq!(counter.queue_drops(), 1);
+    }
+
+    #[test]
+    fn a_failed_pending_reinject_on_close_counts_one_queue_drop() {
+        let counter = Arc::new(CountingMetrics::default());
+        let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
+        let mut channel = channel_with(Some(metrics), false, false);
+        channel.capacity = 4;
+        channel
+            .pending
+            .push(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
+
+        // handle 0: transmit возвращает Closed, очередь вернуть нечем.
+        finish_close(&mut channel, true);
+
+        assert!(channel.closed);
+        assert!(channel.pending.is_empty());
+        assert_eq!(channel.stats.reinjected_on_close, 0);
+        assert_eq!(counter.queue_drops(), 1);
+    }
+
+    #[test]
+    fn an_overflow_direct_reinject_is_not_a_queue_drop() {
+        let counter = Arc::new(CountingMetrics::default());
+        let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
+        let mut channel = channel_with(Some(metrics), false, false);
+        channel.capacity = 1;
+        channel
+            .pending
+            .push(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
+        let buffer = vec![0x46u8; 20];
+        let mut drained = 0;
+
+        let absorbed = absorb_recv(
+            &mut channel,
+            Ok((20, Address::default())),
+            &buffer,
+            &mut drained,
+        );
+
+        assert!(matches!(absorbed, Absorbed::Again));
+        assert_eq!(channel.stats.direct, 1);
+        assert_eq!(
+            counter.queue_drops(),
+            0,
+            "overflow direct is a reinjection attempt, not a lost queue entry"
+        );
+    }
+
+    #[test]
+    fn without_metrics_a_lost_packet_stays_silent() {
+        let mut channel = channel_with(None, true, false);
+        let buffer = vec![0x45u8; 20];
+        let mut drained = 0;
+
+        let absorbed = absorb_recv(
+            &mut channel,
+            Ok((20, Address::default())),
+            &buffer,
+            &mut drained,
+        );
+
+        assert!(matches!(absorbed, Absorbed::Done(Ok(None))));
+        assert_eq!(channel.stats.captured, 1);
+        assert_eq!(channel.stats.lost_after_close, 1);
+    }
+
+    /// Метрики, которые паникуют на каждом счётчике.
+    struct PanicMetrics;
+
+    impl Metrics for PanicMetrics {
+        fn increment(&self, _metric: &str, _delta: u64) {
+            panic!("metrics sink must not escape the adapter")
+        }
+
+        fn observe(&self, _metric: &str, _value: Duration) {}
+    }
+
+    #[test]
+    fn a_panicking_metrics_sink_does_not_escape_recv_accounting() {
+        let metrics: Arc<dyn Metrics + Send + Sync> = Arc::new(PanicMetrics);
+        let mut channel = channel_with(Some(metrics), true, false);
+        let buffer = vec![0x45u8; 20];
+        let mut drained = 0;
+
+        let absorbed = absorb_recv(
+            &mut channel,
+            Ok((20, Address::default())),
+            &buffer,
+            &mut drained,
+        );
+
+        assert!(
+            matches!(absorbed, Absorbed::Done(Ok(None))),
+            "a metric panic must not change the recv result"
+        );
+        assert_eq!(channel.stats.captured, 1);
+        assert_eq!(channel.stats.lost_after_close, 1);
     }
 }

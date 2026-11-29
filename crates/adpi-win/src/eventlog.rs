@@ -1,13 +1,19 @@
-//! Windows Event Log writer с UTC-таймстампами.
+//! Windows Event Log writer и канонический UTC-формат.
 //!
 //! Источник `AdaptiveDPI` регистрируется установщиком, а не сервисом и не
 //! тестами. Тесты используют `MemoryEventLog`, поэтому не открывают Event Log
-//! handle и не требуют прав администратора.
+//! handle и не требуют прав администратора. Контракт sink, уровни и
+//! форматтер времени общие для сервисных событий и локального аудита.
+//!
+//! Модуль компилируется на любой платформе: Windows-часть
+//! (`WindowsEventLog`) включается только под `cfg(windows)`.
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+#[cfg(windows)]
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
     EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE,
@@ -40,6 +46,17 @@ pub enum EventLevel {
 }
 
 impl EventLevel {
+    /// Возвращает машинное имя уровня.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Information => "information",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+
+    #[cfg(windows)]
     fn native_type(self) -> u16 {
         match self {
             Self::Information => EVENTLOG_INFORMATION_TYPE,
@@ -54,11 +71,13 @@ impl EventLevel {
 pub struct EventRecord {
     /// Уровень.
     pub level: EventLevel,
+    /// Источник события; всегда [`EVENT_SOURCE`].
+    pub source: &'static str,
     /// Числовой Event ID.
     pub event_id: u32,
     /// Текст без payload и секретов.
     pub message: String,
-    /// Время в формате UTC `YYYY-MM-DDTHH:MM:SSZ`.
+    /// Время в каноническом UTC `YYYY-MM-DDTHH:MM:SS.mmmZ`.
     pub utc: String,
 }
 
@@ -71,6 +90,7 @@ pub struct EventLogError {
     pub code: u32,
 }
 
+#[cfg(windows)]
 impl EventLogError {
     fn new(operation: &'static str) -> Self {
         // SAFETY: GetLastError не принимает аргументов и безопасен в любом потоке.
@@ -127,6 +147,7 @@ impl EventLogSink for MemoryEventLog {
     ) -> Result<(), EventLogError> {
         self.records.push(EventRecord {
             level,
+            source: EVENT_SOURCE,
             event_id,
             message: message.to_owned(),
             utc: format_utc(SystemTime::now()),
@@ -137,10 +158,12 @@ impl EventLogSink for MemoryEventLog {
 
 /// Настоящий Event Log writer. Источник должен быть зарегистрирован
 /// установщиком; сервис не создаёт записи реестра.
+#[cfg(windows)]
 pub struct WindowsEventLog {
     handle: HANDLE,
 }
 
+#[cfg(windows)]
 impl WindowsEventLog {
     /// Открывает источник `AdaptiveDPI`.
     pub fn open() -> Result<Self, EventLogError> {
@@ -159,6 +182,7 @@ impl WindowsEventLog {
     }
 }
 
+#[cfg(windows)]
 impl EventLogSink for WindowsEventLog {
     fn write(
         &mut self,
@@ -192,6 +216,7 @@ impl EventLogSink for WindowsEventLog {
     }
 }
 
+#[cfg(windows)]
 impl Drop for WindowsEventLog {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -217,18 +242,29 @@ pub fn log_ipc_failure(sink: &mut dyn EventLogSink, message: &str) -> Result<(),
 }
 
 /// Форматирует момент времени как UTC без внешних зависимостей.
+///
+/// Единственный форматтер UTC в проекте: им пользуются сервисные события и
+/// строки локального аудита, поэтому метки времени сравнимы напрямую.
 #[must_use]
 pub fn format_utc(time: SystemTime) -> String {
-    let seconds = time
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
+    let millis = time.duration_since(UNIX_EPOCH).map_or(0, |duration| {
+        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+    });
+    format_utc_ms(millis)
+}
+
+/// Форматирует Unix-миллисекунды как UTC `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+#[must_use]
+pub fn format_utc_ms(timestamp_ms: u64) -> String {
+    let seconds = timestamp_ms / 1_000;
+    let millis = timestamp_ms % 1_000;
     let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX);
     let remainder = seconds % 86_400;
     let (year, month, day) = civil_from_days(days);
     let hour = remainder / 3_600;
     let minute = (remainder % 3_600) / 60;
     let second = remainder % 60;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 /// Howard Hinnant's civil-from-days algorithm for the proleptic Gregorian
@@ -252,6 +288,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+#[cfg(windows)]
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }

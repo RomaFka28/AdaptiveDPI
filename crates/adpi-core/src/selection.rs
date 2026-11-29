@@ -40,12 +40,13 @@
 //! M10 (quarantine).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 
-use crate::traits::Controller;
+use crate::metric_names::STRATEGY_SWITCH_METRIC;
+use crate::traits::{Controller, MetricsDebug};
 
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
@@ -150,6 +151,14 @@ struct FlowPin {
 /// поэтому срабатывает серия, а не разрозненные сбои. Отказы доменных проб
 /// исключены из глобального счёта, а отказ глобальной пробы — нет. При
 /// диффузной деградации все домены, включая здоровые, получают Direct.
+///
+/// # !Send
+///
+/// Селектор не является `Send` даже без приёмника метрик: поле хранит
+/// `Option<Arc<dyn MetricsDebug>>`, а порт намеренно без `Send`/`Sync` (R3),
+/// чтобы Rc-based `FakeMetrics` и существующие конструкторы оставались
+/// рабочими. Многопоточная композиция потребует отдельного `Send + Sync`
+/// порта; в этом проходе API не расширяется.
 #[derive(Debug)]
 pub struct Selector {
     policy: SelectionPolicy,
@@ -161,12 +170,30 @@ pub struct Selector {
     /// Нужен для TTL-проверки при чтении pinned_strategy: read-API не получает
     /// now параметром и не должен возвращать истёкшую привязку.
     last_now: Duration,
+    /// Необязательный приёмник strategy.switches.
+    ///
+    /// Порт без Send/Sync (R3): production LocalMetrics потокобезопасен, а
+    /// существующие Rc-based FakeMetrics и конструкторы остаются рабочими.
+    metrics: Option<Arc<dyn MetricsDebug>>,
 }
 
 impl Selector {
-    /// Создаёт селектор с заданной политикой.
+    /// Создаёт селектор с заданной политикой и без приёмника метрик.
     #[must_use]
     pub fn new(policy: SelectionPolicy) -> Self {
+        Self::build(policy, None)
+    }
+
+    /// Создаёт селектор, публикующий strategy.switches.
+    ///
+    /// Opt-in путь: старые конструкторы не меняются, а вызывающий сам решает,
+    /// нужен ли ему типизированный счётчик смен стратегии.
+    #[must_use]
+    pub fn with_metrics(policy: SelectionPolicy, metrics: Arc<dyn MetricsDebug>) -> Self {
+        Self::build(policy, Some(metrics))
+    }
+
+    fn build(policy: SelectionPolicy, metrics: Option<Arc<dyn MetricsDebug>>) -> Self {
         let global = Breaker::new(policy.global_breaker);
         Self {
             policy,
@@ -174,6 +201,7 @@ impl Selector {
             domains: BTreeMap::new(),
             pins: HashMap::new(),
             last_now: Duration::ZERO,
+            metrics,
         }
     }
 
@@ -296,7 +324,24 @@ impl Selector {
     /// ретранслированный пакет продолжает ту же стратегию, не расходуя новую
     /// пробу. HalfOpen сам по себе не переводит такой поток в Direct; это
     /// делают только открытый breaker или исчезновение стратегии из кандидатов.
+    ///
+    /// После решения публикуется прирост strategy.switches: смена текущей
+    /// стратегии считается один раз, а повторное применение текущей — нет.
     pub fn decide(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        candidates: &[StrategyId],
+        now: Duration,
+    ) -> Decision {
+        let before = self.switch_count(domain);
+        let decision = self.decide_flow(flow, domain, candidates, now);
+        self.publish_switches(domain, before);
+        decision
+    }
+
+    /// Решение без публикации метрики: публичный decide считает дельту один раз.
+    fn decide_flow(
         &mut self,
         flow: &FlowKey,
         domain: &DomainName,
@@ -408,6 +453,32 @@ impl Selector {
             }
             Decision::Quarantine(_) => Decision::Direct,
         }
+    }
+
+    /// Возвращает опубликованное число смен стратегии домена.
+    fn switch_count(&self, domain: &DomainName) -> u64 {
+        self.domains.get(domain).map_or(0, DomainState::switches)
+    }
+
+    /// Публикует прирост strategy.switches ровно один раз за решение.
+    ///
+    /// Метрика читается после решения: домен мог быть создан, вытеснен и
+    /// пересоздан, а кандидаты — заменены. Дельта считается по фактическому
+    /// состоянию, а не по намерению, поэтому новая генерация домена публикует
+    /// собственный счётчик целиком (см. switch_delta). Паника приёмника не
+    /// разворачивает селектор.
+    fn publish_switches(&self, domain: &DomainName, before: u64) {
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        let after = self.domains.get(domain).map_or(0, DomainState::switches);
+        let delta = switch_delta(before, after);
+        if delta == 0 {
+            return;
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metrics.increment(STRATEGY_SWITCH_METRIC, delta);
+        }));
     }
 
     /// Снимает привязку потока, освобождая её пробы без приговора.
@@ -561,7 +632,30 @@ impl Selector {
     }
 }
 
+/// Возвращает прирост strategy.switches между двумя чтениями счётчика домена.
+///
+/// Обычно after >= before и публикуется разница. Если after < before, состояние
+/// домена было вытеснено (TTL или capacity) и пересоздано внутри одного
+/// решения: счётчик новой генерации начинается с нуля, поэтому публикуется он
+/// целиком. Saturating-ноль в этом случае потерял бы первую смену нового
+/// состояния. Ветка защитная: сегодняшний `decide` вытесняет только
+/// отсутствующий домен, но helper не даёт будущей эвикции молча потерять
+/// дельту.
+fn switch_delta(before: u64, after: u64) -> u64 {
+    if after >= before {
+        after - before
+    } else {
+        after
+    }
+}
+
 /// Adapter, который подключает Selector к Controller pipeline.
+///
+/// # !Send
+///
+/// Тот же предел, что у [`Selector`]: `Mutex<Selector>` не становится `Send`
+/// из-за порта метрик без `Send`/`Sync`. Перемещение adapter между потоками
+/// требует отдельного `Send + Sync` порта и не добавляется этим проходом.
 #[derive(Debug)]
 pub struct SelectorController {
     selector: Mutex<Selector>,
@@ -573,8 +667,33 @@ impl SelectorController {
     /// Создаёт adapter с точным сопоставлением домен и кандидатов.
     #[must_use]
     pub fn new(policy: SelectionPolicy, candidates: BTreeMap<DomainName, Vec<StrategyId>>) -> Self {
+        Self::build(policy, candidates, None)
+    }
+
+    /// Создаёт adapter, который публикует strategy.switches из селектора.
+    ///
+    /// Opt-in путь нужен будущей production-композиции: конструктор по
+    /// умолчанию остаётся без приёмника метрик.
+    #[must_use]
+    pub fn with_metrics(
+        policy: SelectionPolicy,
+        candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+        metrics: Arc<dyn MetricsDebug>,
+    ) -> Self {
+        Self::build(policy, candidates, Some(metrics))
+    }
+
+    fn build(
+        policy: SelectionPolicy,
+        candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+        metrics: Option<Arc<dyn MetricsDebug>>,
+    ) -> Self {
+        let selector = match metrics {
+            Some(metrics) => Selector::with_metrics(policy, metrics),
+            None => Selector::new(policy),
+        };
         Self {
-            selector: Mutex::new(Selector::new(policy)),
+            selector: Mutex::new(selector),
             candidates: Mutex::new(candidates),
             last_now: Mutex::new(None),
         }
@@ -702,5 +821,23 @@ impl Controller for SelectorController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_failure_for_flow(flow, domain, strategy, latency, now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::switch_delta;
+
+    #[test]
+    fn switch_delta_publishes_the_recreated_state_count() {
+        assert_eq!(switch_delta(0, 1), 1);
+        assert_eq!(switch_delta(3, 5), 2, "normal deltas stay increments");
+        assert_eq!(switch_delta(3, 3), 0, "no change publishes nothing");
+
+        // after < before means the domain state was evicted and recreated
+        // inside one decision: the new generation starts its own count, so the
+        // whole new count is published instead of a saturating zero.
+        assert_eq!(switch_delta(3, 1), 1);
+        assert_eq!(switch_delta(3, 0), 0);
     }
 }

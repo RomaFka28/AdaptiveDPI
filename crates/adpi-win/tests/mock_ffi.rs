@@ -12,10 +12,12 @@
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use adpi_config::ServiceConfig;
-use adpi_core::{PacketSink, PacketSource};
+use adpi_core::{Metrics, PacketSink, PacketSource};
 use adpi_model::{PacketDirection, PacketRecord};
 use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
 use adpi_win::binding::{self, Address, AddressBody, Bool, DataNetwork, Handle, Layer, Param};
@@ -701,6 +703,118 @@ fn queue_limit_reinjects_the_overflow_packet_direct() {
     let direct = sends(&state.events);
     assert_eq!(direct.len(), 1);
     assert_eq!(direct[0].bytes, second);
+}
+
+/// Локальный счётчик для проверки opt-in метрик адаптера.
+#[derive(Debug, Default)]
+struct CountingMetrics {
+    queue_drops: AtomicU64,
+}
+
+impl CountingMetrics {
+    fn queue_drops(&self) -> u64 {
+        self.queue_drops.load(Ordering::Relaxed)
+    }
+}
+
+impl Metrics for CountingMetrics {
+    fn increment(&self, metric: &str, delta: u64) {
+        if metric == adpi_core::metric_names::ADAPTER_QUEUE_DROP_METRIC {
+            self.queue_drops.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    fn observe(&self, _metric: &str, _value: Duration) {}
+}
+
+/// Метрики, которые паникуют на каждом счётчике.
+struct PanicMetrics;
+
+impl Metrics for PanicMetrics {
+    fn increment(&self, _metric: &str, _delta: u64) {
+        panic!("metrics sink must not escape close")
+    }
+
+    fn observe(&self, _metric: &str, _value: Duration) {}
+}
+
+#[test]
+fn overflow_direct_is_not_a_queue_drop_with_opt_in_metrics() {
+    let _serial = reset();
+    let first = tcp_packet(443, b"first");
+    let second = tcp_packet(443, b"second");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((first.clone(), capture_address(1, 0)));
+        state
+            .plan
+            .recv_queue
+            .push_back((second.clone(), capture_address(2, 0)));
+    }
+
+    let mut config = ServiceConfig::default();
+    config.queue.capacity = 1;
+    let counter = Arc::new(CountingMetrics::default());
+    let mut source =
+        WindowsPacketSource::open_with_metrics(mock_binding(), &config, counter.clone())
+            .expect("open");
+
+    let held = source.recv().expect("recv").expect("first packet");
+    assert_eq!(held.bytes, first);
+    assert_eq!(
+        source.recv(),
+        Err(DivertError::Recv {
+            code: DEFAULT_FAIL_CODE
+        })
+    );
+
+    assert_eq!(source.stats().direct, 1);
+    assert_eq!(
+        counter.queue_drops(),
+        0,
+        "a packet reinjected direct after the queue limit is not lost"
+    );
+}
+
+#[test]
+fn a_panicking_metrics_sink_does_not_break_close_with_a_lost_packet() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"lost-on-close");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((packet, capture_address(9, 0)));
+        state.plan.fail_send_forever = true;
+    }
+
+    let config = ServiceConfig::default();
+    let mut source =
+        WindowsPacketSource::open_with_metrics(mock_binding(), &config, Arc::new(PanicMetrics))
+            .expect("open");
+    let _held = source.recv().expect("recv").expect("pending packet");
+
+    // Reinjection on close fails, so the pending packet is a true loss and the
+    // metrics sink panics. Close must still finish the handle accounting.
+    source.close();
+
+    assert!(!source.is_open());
+    assert_eq!(source.stats().reinjected_on_close, 0);
+    assert_eq!(source.stats().errors, 1);
+    let state = mock();
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Close))
+            .count(),
+        1,
+        "the handle is closed exactly once despite the metric panic"
+    );
 }
 
 #[test]

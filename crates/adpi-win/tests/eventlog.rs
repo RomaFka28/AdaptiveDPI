@@ -6,8 +6,9 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use adpi_win::eventlog::{
-    format_utc, log_ipc_failure, log_startup_failure, EventLevel, EventLogSink, MemoryEventLog,
-    EVENT_SOURCE, IPC_ERROR_EVENT_ID, SERVICE_ERROR_EVENT_ID, SERVICE_STARTED_EVENT_ID,
+    format_utc, format_utc_ms, log_ipc_failure, log_startup_failure, EventLevel, EventLogSink,
+    MemoryEventLog, EVENT_SOURCE, IPC_ERROR_EVENT_ID, SERVICE_ERROR_EVENT_ID,
+    SERVICE_STARTED_EVENT_ID,
 };
 
 #[test]
@@ -17,15 +18,16 @@ fn source_is_adaptivedpi() {
 
 #[test]
 fn utc_format_is_stable_and_zoned() {
-    assert_eq!(format_utc(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+    assert_eq!(format_utc(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
     assert_eq!(
         format_utc(UNIX_EPOCH + Duration::from_secs(1_795_947_825)),
-        "2026-11-29T10:23:45Z"
+        "2026-11-29T10:23:45.000Z"
     );
     assert_eq!(
         format_utc(UNIX_EPOCH + Duration::from_secs(1_795_910_400)),
-        "2026-11-29T00:00:00Z"
+        "2026-11-29T00:00:00.000Z"
     );
+    assert_eq!(format_utc_ms(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
 }
 
 #[test]
@@ -41,9 +43,10 @@ fn memory_sink_records_level_id_message_and_utc_timestamp() {
 
     let record = &log.records()[0];
     assert_eq!(record.level, EventLevel::Information);
+    assert_eq!(record.source, EVENT_SOURCE);
     assert_eq!(record.event_id, SERVICE_STARTED_EVENT_ID);
     assert_eq!(record.message, "service started");
-    assert_eq!(record.utc.len(), 20);
+    assert_eq!(record.utc.len(), 24);
     assert!(record.utc.ends_with('Z'));
     assert!(record.utc.contains('T'));
 }

@@ -4,35 +4,38 @@
 //! доступен только текущему процессу и CLI через IPC. Исходящая телеметрия не
 //! реализуется и не может быть включена флагом (см. [`TELEMETRY_ENABLED`]).
 //!
-//! Имена метрик зафиксированы константами, чтобы pipeline и адаптер писали в
-//! одни и те же счётчики. Незнакомые счётчики сохраняются в карте снимка, но не
-//! попадают в типизированные поля; незнакомые наблюдения задержки игнорируются.
+//! Имена метрик — канонические константы `adpi_core::metric_names`, чтобы
+//! pipeline, селектор и адаптер писали в одни и те же счётчики без дублирования
+//! литералов. Публичные алиасы ниже сохраняют прежние имена для вызывающих.
+//! Незнакомые счётчики сохраняются в карте снимка, но не попадают в
+//! типизированные поля; незнакомые наблюдения задержки игнорируются.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use adpi_core::Metrics;
 use serde::{Deserialize, Serialize};
 
-/// Счётчик успешно завершённых handshake.
-pub const SUCCESS_METRIC: &str = "handshake.success";
+/// Счётчик переходов в passthrough из-за внутренней ошибки (только доставленные).
+pub use adpi_core::metric_names::ADAPTER_FAIL_OPEN_METRIC as FAIL_OPEN_METRIC;
+/// Счётчик реально потерянных пакетов адаптера (не overflow-direct).
+pub use adpi_core::metric_names::ADAPTER_QUEUE_DROP_METRIC as QUEUE_DROP_METRIC;
 /// Счётчик неуспешных handshake.
-pub const FAILURE_METRIC: &str = "handshake.failure";
-/// Счётчик переходов в passthrough из-за внутренней ошибки.
-pub const FAIL_OPEN_METRIC: &str = "adapter.fail_open";
-/// Счётчик пакетов, вытесненных из ограниченной очереди.
-pub const QUEUE_DROP_METRIC: &str = "adapter.queue_drops";
+pub use adpi_core::metric_names::HANDSHAKE_FAILURE_METRIC as FAILURE_METRIC;
 /// Счётчик пакетов, потерянных при закрытии handle или после него.
 pub const LOST_PACKET_METRIC: &str = "adapter.lost_packets";
 /// Счётчик закрытий, сдавшихся по таймауту fail-open бюджета.
 pub const CLOSE_TIMEOUT_METRIC: &str = "adapter.close_timeouts";
 /// Счётчик неудачных `WinDivertShutdown`.
 pub const SHUTDOWN_FAILURE_METRIC: &str = "adapter.shutdown_failures";
-/// Счётчик смен стратегии.
-pub const STRATEGY_SWITCH_METRIC: &str = "strategy.switches";
 /// Наблюдение задержки handshake.
-pub const LATENCY_METRIC: &str = "handshake.latency";
+pub use adpi_core::metric_names::HANDSHAKE_LATENCY_METRIC as LATENCY_METRIC;
+/// Счётчик успешно завершённых handshake.
+pub use adpi_core::metric_names::HANDSHAKE_SUCCESS_METRIC as SUCCESS_METRIC;
+/// Счётчик настоящих смен стратегии.
+pub use adpi_core::metric_names::STRATEGY_SWITCH_METRIC;
+
 /// Сколько последних наблюдений задержки хранится для перцентилей.
 pub const MAX_LATENCY_SAMPLES: usize = 512;
 /// Исходящая телеметрия отключена на уровне контракта.
@@ -86,9 +89,14 @@ struct MetricsState {
 ///
 /// Все методы потокобезопасны; состояние защищено мьютексом, а снимок строится
 /// без блокировки сети и без обращения к файлам.
-#[derive(Debug, Default)]
+///
+/// Клоны разделяют одно состояние: сервис может сохранить handle и позже
+/// отдать его pipeline, а `status` увидит те же счётчики. Пока production
+/// композиция Pipeline/Selector/WinDivert не собрана, сервис показывает
+/// честные нули, а не данные драйвера.
+#[derive(Clone, Debug, Default)]
 pub struct LocalMetrics {
-    state: Mutex<MetricsState>,
+    state: Arc<Mutex<MetricsState>>,
 }
 
 impl LocalMetrics {
@@ -232,6 +240,52 @@ mod tests {
         metrics.reset();
 
         assert_eq!(metrics.snapshot(), MetricsSnapshot::default());
+    }
+
+    #[test]
+    fn public_aliases_point_at_the_canonical_core_names() {
+        use adpi_core::metric_names;
+
+        assert_eq!(SUCCESS_METRIC, metric_names::HANDSHAKE_SUCCESS_METRIC);
+        assert_eq!(FAILURE_METRIC, metric_names::HANDSHAKE_FAILURE_METRIC);
+        assert_eq!(LATENCY_METRIC, metric_names::HANDSHAKE_LATENCY_METRIC);
+        assert_eq!(FAIL_OPEN_METRIC, metric_names::ADAPTER_FAIL_OPEN_METRIC);
+        assert_eq!(STRATEGY_SWITCH_METRIC, metric_names::STRATEGY_SWITCH_METRIC);
+        assert_eq!(QUEUE_DROP_METRIC, metric_names::ADAPTER_QUEUE_DROP_METRIC);
+    }
+
+    #[test]
+    fn clones_share_state_and_fill_typed_fields_from_core_names() {
+        use adpi_core::metric_names::{
+            ADAPTER_FAIL_OPEN_METRIC as CORE_FAIL_OPEN,
+            ADAPTER_QUEUE_DROP_METRIC as CORE_QUEUE_DROP, HANDSHAKE_FAILURE_METRIC as CORE_FAILURE,
+            HANDSHAKE_LATENCY_METRIC as CORE_LATENCY, HANDSHAKE_SUCCESS_METRIC as CORE_SUCCESS,
+            STRATEGY_SWITCH_METRIC as CORE_SWITCH,
+        };
+
+        let metrics = LocalMetrics::new();
+        let handle = metrics.clone();
+
+        handle.increment(CORE_SUCCESS, 2);
+        handle.increment(CORE_FAILURE, 1);
+        handle.increment(CORE_FAIL_OPEN, 1);
+        handle.increment(CORE_QUEUE_DROP, 3);
+        handle.increment(CORE_SWITCH, 4);
+        handle.observe(CORE_LATENCY, Duration::from_micros(90));
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.success, 2);
+        assert_eq!(snapshot.failure, 1);
+        assert_eq!(snapshot.fail_open, 1);
+        assert_eq!(snapshot.queue_drops, 3);
+        assert_eq!(snapshot.strategy_switches, 4);
+        assert_eq!(snapshot.latency.samples, 1);
+        assert_eq!(snapshot.counters.get(CORE_SUCCESS), Some(&2));
+        assert_eq!(
+            handle.snapshot(),
+            snapshot,
+            "a clone must observe the same internal state"
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! service, a driver or administrator rights.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -16,6 +17,11 @@ use adpi_ipc::{
     MAX_FRAME_SIZE, PROTOCOL_VERSION,
 };
 use adpi_model::DomainName;
+use adpi_win::audit::{bound_tail, read_tail, LOG_TAIL_MAX_BYTES};
+use adpi_win::doctor::{
+    ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, ServiceCheck,
+};
+use adpi_win::metrics::LocalMetrics;
 use serde_json::{json, Value};
 
 use crate::service::{ServiceControl, ServiceError, ServiceHost, ServiceState};
@@ -384,10 +390,12 @@ pub struct ServiceApp {
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
     domains: Mutex<BTreeSet<String>>,
     log: Mutex<VecDeque<String>>,
+    log_dir: Option<PathBuf>,
     shutdown: ShutdownSignal,
     started: Instant,
     pipe: Option<String>,
     ipc_requests: AtomicUsize,
+    metrics: LocalMetrics,
 }
 
 impl ServiceApp {
@@ -399,10 +407,12 @@ impl ServiceApp {
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
             log: Mutex::new(VecDeque::new()),
+            log_dir: None,
             shutdown: ShutdownSignal::new(),
             started: Instant::now(),
             pipe,
             ipc_requests: AtomicUsize::new(0),
+            metrics: LocalMetrics::new(),
         }
     }
 
@@ -415,6 +425,22 @@ impl ServiceApp {
         *lock(&self.maintenance) = Some(control);
     }
 
+    /// Подключает каталог rolling-лога аудита.
+    ///
+    /// После этого `log_tail` читает тот же файл, в который пишет
+    /// [`adpi_win::audit::AuditLogger`], а не отдельный буфер процесса.
+    #[must_use]
+    pub fn with_log_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.log_dir = Some(directory.into());
+        self
+    }
+
+    /// Возвращает каталог rolling-лога, если он подключён.
+    #[must_use]
+    pub fn log_dir(&self) -> Option<&Path> {
+        self.log_dir.as_deref()
+    }
+
     /// Возвращает сигнал остановки, который наблюдает IPC-сервер.
     #[must_use]
     pub fn shutdown_signal(&self) -> ShutdownSignal {
@@ -425,6 +451,17 @@ impl ServiceApp {
     #[must_use]
     pub fn shutdown_requested(&self) -> bool {
         self.shutdown.is_requested()
+    }
+
+    /// Возвращает handle локальных метрик процесса.
+    ///
+    /// Клоны разделяют состояние, поэтому будущая production-композиция
+    /// сможет писать в тот же снимок, который отдаёт `status`. Сам сервис
+    /// Pipeline, Selector и WinDivert не создаёт: до появления композиции
+    /// счётчики остаются нулевыми и не выдаются за данные драйвера.
+    #[must_use]
+    pub fn metrics(&self) -> LocalMetrics {
+        self.metrics.clone()
     }
 
     /// Переводит сервис в Running по запросу SCM.
@@ -484,6 +521,10 @@ impl ServiceApp {
             paused = host.state() == ServiceState::Paused;
             state_name(host.state())
         };
+        // metrics — локальные счётчики процесса, а не свидетельство живого
+        // драйвера. driver_composition=false прямо говорит, что production
+        // Pipeline/Selector/WinDivert в этом билде не собраны, поэтому нули
+        // честны и не должны читаться как «потерь не было».
         json!({
             "service": "AdaptiveDPI",
             "version": env!("CARGO_PKG_VERSION"),
@@ -492,7 +533,13 @@ impl ServiceApp {
             "uptime_secs": self.started.elapsed().as_secs(),
             "domains": lock(&self.domains).len(),
             "ipc_requests": self.ipc_requests.load(Ordering::Relaxed),
+            "pipe": self.pipe,
             "windivert": "not_loaded",
+            "metrics": {
+                "scope": "local_counters",
+                "driver_composition": false,
+                "snapshot": self.metrics.snapshot(),
+            },
         })
     }
 
@@ -504,6 +551,24 @@ impl ServiceApp {
     fn lifecycle_error(failure: ServiceError) -> ErrorPayload {
         error("service_state", failure.to_string())
     }
+}
+
+/// Возвращает Unix-миллисекунды из строки `t=<secs> message`.
+fn memory_timestamp(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix("t=")?;
+    let (seconds, _) = rest.split_once(' ')?;
+    seconds
+        .parse::<u64>()
+        .ok()
+        .map(|value| value.saturating_mul(1_000))
+}
+
+/// Возвращает `timestamp_ms` из JSON-строки аудита, если она целая.
+fn json_timestamp(line: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(line)
+        .ok()?
+        .get("timestamp_ms")?
+        .as_u64()
 }
 
 fn state_name(state: ServiceState) -> &'static str {
@@ -521,21 +586,23 @@ impl App for ServiceApp {
     }
 
     fn doctor(&self) -> AppResult {
-        let status = self.status_json();
-        Ok(json!({
-            "service": status,
-            "driver": {
-                "status": "not_loaded",
-                "reason": "the service binary does not load a driver in this build"
-            },
-            "ipc": {
-                "pipe": self.pipe,
-                "acl": "owner_sid+administrators",
-                "requests": self.ipc_requests.load(Ordering::Relaxed)
-            },
-            "config": { "status": "not_validated" },
-            "conflicts": { "checked": false, "reason": "conflict probes are Task 13" }
-        }))
+        // Служба знает только собственное состояние. Драйвер, конфигурацию,
+        // конфликты и fail-open она не наблюдает, поэтому непроверенное
+        // остаётся неизвестным, а не выдаётся за успех.
+        let service = match lock(&self.host).state() {
+            ServiceState::Running => ServiceCheck::Running,
+            ServiceState::Paused => ServiceCheck::Paused,
+            ServiceState::Stopped | ServiceState::Stopping => ServiceCheck::Stopped,
+        };
+        let report = DoctorReport {
+            service,
+            driver: DriverCheck::Unknown,
+            config: ConfigCheck::Unknown,
+            conflicts: ConflictReport::default(),
+            fail_open: FailOpenCheck::Unknown,
+        };
+        serde_json::to_value(report)
+            .map_err(|_| error("internal", "doctor report serialization failed"))
     }
 
     fn config(&self, command: &ConfigCommand) -> AppResult {
@@ -603,10 +670,50 @@ impl App for ServiceApp {
     }
 
     fn log_tail(&self, lines: u32) -> AppResult {
-        let log = lock(&self.log);
         let requested = usize::try_from(lines).unwrap_or(usize::MAX);
-        let selected: Vec<String> = log.iter().rev().take(requested).rev().cloned().collect();
-        Ok(json!({ "lines": selected, "available": log.len() }))
+        let mut available = 0usize;
+        let mut unreadable = 0usize;
+        let mut merged: Vec<(Option<u64>, String)> = Vec::new();
+
+        let memory_used = {
+            let log = lock(&self.log);
+            available += log.len();
+            for line in log.iter().rev().take(requested).rev() {
+                merged.push((memory_timestamp(line), line.clone()));
+            }
+            !log.is_empty()
+        };
+
+        let rolling_used = match &self.log_dir {
+            Some(directory) => {
+                let tail = read_tail(directory, lines);
+                available += tail.available;
+                unreadable += tail.unreadable;
+                for line in tail.lines {
+                    merged.push((json_timestamp(&line), line));
+                }
+                tail.available > 0
+            }
+            None => false,
+        };
+
+        // Сначала известные метки времени по возрастанию, затем строки без
+        // метки (например, оборванный JSON) — они самые свежие в файле.
+        merged.sort_by_key(|(timestamp, _)| (timestamp.is_none(), timestamp.unwrap_or(0)));
+        let lines: Vec<String> = merged.into_iter().map(|(_, line)| line).collect();
+        let selected = bound_tail(&lines, requested, LOG_TAIL_MAX_BYTES);
+        let source = match (memory_used, rolling_used) {
+            (true, true) => "memory+rolling_log",
+            (false, true) => "rolling_log",
+            _ => "memory",
+        };
+
+        Ok(json!({
+            "lines": selected,
+            "available": available,
+            "source": source,
+            "unreadable": unreadable,
+        }))
     }
 
     fn shutdown(&self) -> AppResult {

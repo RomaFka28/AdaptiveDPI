@@ -53,6 +53,16 @@ pub trait Metrics {
     fn observe(&self, metric: &str, value: Duration);
 }
 
+/// Debug-форма порта `Metrics` для структур, которые держат его в поле.
+///
+/// Rust не разрешает `dyn Metrics + Debug`: второй не-auto trait в trait object
+/// запрещён (E0225). Этот supertrait сохраняет ровно то, что нужно селектору:
+/// `Selector` остаётся `Debug`, а порт остаётся без `Send`/`Sync`, поэтому
+/// существующий Rc-based `FakeMetrics` продолжает работать.
+pub trait MetricsDebug: Metrics + std::fmt::Debug {}
+
+impl<T: Metrics + std::fmt::Debug + ?Sized> MetricsDebug for T {}
+
 /// Отображает удалённый IP в ранее наблюдённый домен.
 pub trait DomainResolver {
     /// Возвращает канонический домен для IP, если он известен.
