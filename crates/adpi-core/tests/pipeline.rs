@@ -481,6 +481,46 @@ impl adpi_core::Metrics for PanicMetrics {
 }
 
 #[test]
+fn fail_open_plan_is_forwarded_without_pin_or_applied_audit() {
+    let syn = generate::tcp_packet(80, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let expected = input.clone();
+    let strategy = Strategy::tls_record_split(StrategyId::new("tls-split"), 5).unwrap();
+    let controller = RecordingController {
+        strategy: strategy.id.clone(),
+        ..RecordingController::default()
+    };
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+
+    pipeline.run_next().unwrap();
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(expected)
+    );
+    assert!(pipeline.controller().events.borrow()[0]
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason == "transform_fail_open"));
+    assert!(pipeline
+        .controller()
+        .events
+        .borrow()
+        .iter()
+        .all(|event| event.reason.as_deref() != Some("strategy_applied")));
+}
+
+#[test]
 fn audit_records_strategy_applied_only_after_success() {
     let syn = generate::tcp_packet(80, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
@@ -660,7 +700,7 @@ fn duplicate_tls_segment_is_forwarded_without_second_mutation() {
 }
 
 #[test]
-fn reordered_tls_tail_after_head_is_reassembled_once() {
+fn reordered_tls_tail_is_classified_and_fails_open_once() {
     let syn = generate::tcp_packet(443, 0, 0x02, b"");
     let payload = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
     let parts = generate::tcp_segments(&payload, 443, 1, 20);
@@ -695,9 +735,13 @@ fn reordered_tls_tail_after_head_is_reassembled_once() {
     }
     assert!(matches!(
         pipeline.run_next().unwrap(),
-        PipelineStep::Injected(_)
+        PipelineStep::Forwarded(_)
     ));
     assert_eq!(pipeline.controller().events.borrow().len(), 1);
+    assert_eq!(
+        pipeline.controller().events.borrow()[0].reason.as_deref(),
+        Some("transform_fail_open")
+    );
     assert_eq!(pipeline.sink().len(), 5);
 }
 

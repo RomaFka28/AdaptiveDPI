@@ -50,6 +50,8 @@ proptest! {
             generate::http_get(&host, seq)
         };
         let expected = input.clone();
+        let syn_seq = if malformed { 0 } else { seq.wrapping_sub(1) };
+        let syn = generate::tcp_packet(80, syn_seq, 0x02, b"");
         let selected = strategy(kind, &host);
         let id = selected.id.clone();
         let mut pipeline = Pipeline::new(
@@ -57,7 +59,7 @@ proptest! {
                 strategies: vec![selected],
                 ..PipelineConfig::default()
             },
-            FakePacketSource::new([input]),
+            FakePacketSource::new([syn, input]),
             FakePacketSink::new(),
             FakeClock::new(),
             FakeMetrics::new(),
@@ -65,6 +67,10 @@ proptest! {
         )
         .with_controller(ApplyController { strategy: id });
 
+        assert!(matches!(
+            pipeline.run_next().expect("SYN is handled"),
+            PipelineStep::Forwarded(_)
+        ));
         match pipeline.run_next().expect("pipeline handles valid and malformed packets") {
             PipelineStep::Forwarded(packet) => prop_assert_eq!(packet, expected),
             PipelineStep::Injected(plan) => {
