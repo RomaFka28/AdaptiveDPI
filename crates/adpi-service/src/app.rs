@@ -609,7 +609,7 @@ impl ServiceApp {
         let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
         let (storage, reason) = if self.config_store.is_some() {
             (
-                "file",
+                "config_store",
                 "domain rules are not applied to traffic; the packet pipeline is not attached in this build",
             )
         } else {

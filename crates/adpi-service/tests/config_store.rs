@@ -123,7 +123,7 @@ fn startup_store_loads_canonical_domain_patterns() {
         .expect("domains list succeeds");
 
     assert_eq!(listed["domains"], json!(["*.example.com", "discord.com"]));
-    assert_eq!(listed["storage"], json!("file"));
+    assert_eq!(listed["storage"], json!("config_store"));
     assert_eq!(listed["applied"], json!(false));
 }
 
