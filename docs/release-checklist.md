@@ -155,7 +155,9 @@ protected main и сборка релиза в CI по тегу.
 - [ ] Self-test failure откатывает previous version на реальной установке.
       BLOCKED: реальный update/rollback не выполнялся.
 - [ ] WinDivert не обновляется auto-updater.
-- [ ] Uninstall не удаляет WinDivert/zapret и не меняет routes/DNS.
+- [x] Uninstall удаляет только записанные WinDivert-файлы, сверяя их с
+      anchor, и сохраняет чужие/изменённые файлы в preserved_files; zapret,
+      routes и DNS не меняются.
 - [ ] MIT для собственного кода; в git нет DLL/SYS/LIB/exe/log/secret/temp files.
 
 ## Updates

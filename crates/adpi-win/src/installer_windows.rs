@@ -1376,6 +1376,8 @@ pub struct VerifiedWindivertPackage {
     pub publisher_thumbprint: String,
     /// Directory that holds the authored notice and source offer.
     pub documents_root: PathBuf,
+    /// Warnings reported by the verifier, decoded from console output.
+    warnings: Vec<String>,
     staging: Option<PathBuf>,
 }
 
@@ -1401,6 +1403,7 @@ impl VerifiedWindivertPackage {
             root,
             files,
             publisher_thumbprint,
+            warnings: Vec::new(),
             staging: None,
         }
     }
@@ -1412,6 +1415,17 @@ impl VerifiedWindivertPackage {
     #[must_use]
     pub fn with_documents_root(mut self, documents_root: PathBuf) -> Self {
         self.documents_root = documents_root;
+        self
+    }
+
+    /// Returns warnings reported by the verifier.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
         self
     }
 
@@ -2103,7 +2117,7 @@ impl ScriptWindivertVerifier {
             )));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = decode_console_output(&output.stdout);
         let json = stdout.trim().trim_start_matches('\u{feff}').trim();
         let result: ScriptOutput = serde_json::from_str(json).map_err(|error| {
             io_error(format!(
@@ -2146,6 +2160,7 @@ impl ScriptWindivertVerifier {
             anchor.x64.publisher_thumbprint.clone(),
         )
         .with_documents_root(documents)
+        .with_warnings(result.warnings.clone())
         .with_staging_opt(Some(staging.to_path_buf())))
     }
 }
@@ -2185,6 +2200,8 @@ struct ScriptOutput {
     package_sha256: Option<String>,
     package_size: Option<u64>,
     package_sha256_verified: bool,
+    #[serde(default)]
+    warnings: Vec<String>,
     files: Vec<ScriptFile>,
     documents: ScriptDocuments,
 }
@@ -2724,6 +2741,12 @@ fn sanitize_powershell_environment(
 pub fn decode_console_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
+    }
+    // PowerShell may be configured to emit UTF-8 even when redirected; accept
+    // a valid UTF-8 stream first and fall back to the OEM code page used by a
+    // default Windows PowerShell 5.1 console.
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
     }
     let Ok(length) = i32::try_from(bytes.len()) else {
         return String::from_utf8_lossy(bytes).into_owned();

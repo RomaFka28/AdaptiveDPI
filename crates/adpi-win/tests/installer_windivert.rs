@@ -1201,6 +1201,7 @@ $payload = [ordered]@{
     package_sha256 = $anchor.package_sha256
     package_size = [uint64]$anchor.package_size
     package_sha256_verified = $true
+    warnings = @($PackagePath)
     files = @(
         [ordered]@{ name = $anchor.x64.dll_name; relative_path = $anchor.x64.dll_name; sha256 = $anchor.x64.dll_sha256; size = [uint64]$anchor.x64.dll_size },
         [ordered]@{ name = $anchor.x64.sys_name; relative_path = $anchor.x64.sys_name; sha256 = $anchor.x64.sys_sha256; size = [uint64]$anchor.x64.sys_size }
@@ -1317,4 +1318,26 @@ fn oem_console_output_is_decoded_before_json_parsing() {
     };
     assert_eq!(written, needed);
     assert_eq!(decode_console_output(&bytes), text);
+}
+
+#[test]
+fn the_script_verifier_decodes_oem_stdout_for_a_non_ascii_package_path() {
+    let fixture = ScriptFixture::new("script-non-ascii");
+    let non_ascii = fixture.root.join("пакет");
+    std::fs::create_dir_all(&non_ascii).expect("non-ASCII directory");
+    let package = non_ascii.join("WinDivert-пакет.zip");
+    std::fs::copy(&fixture.zip, &package).expect("non-ASCII package");
+    let verifier = fixture.verifier();
+
+    let verified = verifier
+        .verify(&package, &fixture.anchor)
+        .expect("CP_OEMCP-decoded stdout must parse a non-ASCII package path");
+
+    assert_eq!(verified.kind, WindivertPackageKind::Zip);
+    assert_eq!(
+        verified.warnings(),
+        &[package.to_string_lossy().into_owned()],
+        "non-ASCII stdout fields must survive CP_OEMCP decoding"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
 }
