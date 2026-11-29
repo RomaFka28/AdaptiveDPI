@@ -6,11 +6,17 @@
 
 ## Текущий статус
 
+Task 8: **VERIFIER IMPLEMENTED / LIVE GATE BLOCKED**. Trust anchor зафиксирован,
+fail-closed verifier локального пакета и 34 fixture-теста зелёные. Реальный
+архив 2.2.2-A проверен локально с подготовленным install root (exit 0, JSON
+в evidence); установка и загрузка драйвера не выполнялись.
+
 Task 16: **PARTIAL / BLOCKED**. Подготовка unsigned-манифеста реализована и
 проверяется; control-plane install/start/stop/uninstall существуют, но
 production-installer с WinDivert, подпись релиза, HTTPS transport, production
-trust, WinDivert trust anchor, LGPL-поставка и реальные runtime gates не
-реализованы.
+trust, LGPL-поставка и реальные runtime gates не реализованы. WinDivert
+trust anchor и локальный verifier добавлены в Task 8, но в installer ещё
+не подключены.
 
 ## Code / CI
 
@@ -30,6 +36,7 @@ trust, WinDivert trust anchor, LGPL-поставка и реальные runtime
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-provenance.test.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-blocked.test.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/rollback-restore.test.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/windivert-trust.test.ps1
 
 ## Live / driver
 
@@ -100,11 +107,42 @@ protected main и сборка релиза в CI по тегу.
       детерминированными тестами, но WinDivert-части нет, а реальная установка
       на Windows не выполнялась.
 - [ ] Installer скачивает официальный WinDivert только с официального сайта.
-      BLOCKED: нет загрузчика и проверки пакета.
-- [ ] Pinned publisher thumbprint и SHA-256 официального WinDivert-пакета.
-      BLOCKED: trust anchor не зафиксирован.
+      BLOCKED: загрузчика нет; verifier готов, но в installer не подключён.
+- [x] Pinned publisher thumbprint, версия и SHA-256 официального WinDivert-пакета
+      зафиксированы в installer/windivert-trust.json и проверяются
+      scripts/verify-windivert-package.ps1 (Task 8). Все исходные значения
+      владельца сохранены; добавлены только имена source-offer/notice и
+      allowlist WinDivert32.sys, присутствующего в архиве, но не устанавливаемого.
+      Реальный архив WinDivert-2.2.2-A.zip проверен 2026-11-29: size 405137,
+      sha256 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15,
+      ok=true, SYS Authenticode Valid, thumbprint
+      043589F75FCE2795E7F2CC3E526D46784D5DDAB3, source-offer и notice найдены
+      в подготовленном install root. Драйвер не загружался и не устанавливался.
+      BLOCKED только подключение verifier к installer (Task 15) и создание
+      самих файлов WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt.
+- [x] Fail-closed verifier локального WinDivert-пакета реализован и покрыт
+      fixture-тестами без драйвера: package SHA-256/size, version, DLL/SYS
+      SHA-256/size, Authenticode SYS и thumbprint издателя, отсутствие или
+      неожиданные DLL/SYS, LGPL license и source-offer/notice, а также
+      traversal, absolute и duplicate ZIP-записи. Verifier не исполняет файлы
+      пакета и не выводит их содержимое. Повторная проверка (fix commit):
+      один элемент allowed_extra_binary_names, UTF-8 без BOM, выбор x64-копий
+      в архиве с x86/x64 деревьями.
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windivert-package.ps1 -PackagePath <zip> -TrustAnchorPath installer/windivert-trust.json [-InstallRoot <directory>]
+
+    Для установки допускается только архив с package_sha256_verified = true.
+    Каталог отклоняется по умолчанию; -AllowUnverifiedDirectory — только
+    диагностический режим с package_type = "unverified-directory" и
+    package_sha256_verified = false, installer обязан его отклонять. Поле
+    files[].relative_path задаёт точный путь, который installer должен
+    скопировать из проверенного архива.
+    Отложено (Minor M1): в directory-режиме allowlist исполняемых расширений
+    шире .dll/.sys не реализован; режим не применяется для установки.
 - [ ] LGPL notice и source offer для WinDivert поставляются.
-      BLOCKED: notice/source offer отсутствуют.
+      Task 8: имена закреплены в trust anchor (source_offer_file, notice_file) и
+      их наличие проверяется verifier в пакете или install root. Сами файлы ещё
+      не созданы и не поставляются. BLOCKED до installer Task 15.
 - [ ] Self-test failure откатывает previous version на реальной установке.
       BLOCKED: реальный update/rollback не выполнялся.
 - [ ] WinDivert не обновляется auto-updater.
