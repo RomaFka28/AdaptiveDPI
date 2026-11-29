@@ -175,6 +175,13 @@ enum RegisterMode {
     Partial,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordConflict {
+    None,
+    Record,
+    Temporary,
+}
+
 struct FakeHost {
     scm: FakeScm,
     sid: String,
@@ -182,7 +189,7 @@ struct FakeHost {
     calls: Arc<Mutex<Vec<String>>>,
     registered: Arc<Mutex<Option<RegisteredSource>>>,
     register_mode: RegisterMode,
-    inject_record_conflict: bool,
+    record_conflict: RecordConflict,
 }
 
 const TEST_USER_SID: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -197,12 +204,17 @@ impl FakeHost {
             calls,
             registered: Arc::new(Mutex::new(None)),
             register_mode: RegisterMode::Complete,
-            inject_record_conflict: false,
+            record_conflict: RecordConflict::None,
         }
     }
 
     fn with_record_conflict(mut self) -> Self {
-        self.inject_record_conflict = true;
+        self.record_conflict = RecordConflict::Record;
+        self
+    }
+
+    fn with_temporary_conflict(mut self) -> Self {
+        self.record_conflict = RecordConflict::Temporary;
         self
     }
 
@@ -286,11 +298,24 @@ impl InstallerHost for FakeHost {
             return Err(ServiceControlError::Io("fake data root failure".into()));
         }
         std::fs::create_dir(path).map_err(|error| ServiceControlError::Io(error.to_string()))?;
-        if self.inject_record_conflict {
-            // Simulates a file that appeared between the empty-root check and
-            // record publication; publishing must fail and roll back.
-            std::fs::write(path.join(INSTALL_RECORD_FILE), b"foreign")
+        match self.record_conflict {
+            RecordConflict::None => {}
+            RecordConflict::Record => {
+                // Simulates a file that appeared between the empty-root check
+                // and record publication; publishing must fail without
+                // deleting this foreign file.
+                std::fs::write(path.join(INSTALL_RECORD_FILE), b"foreign record")
+                    .map_err(|error| ServiceControlError::Io(error.to_string()))?;
+            }
+            RecordConflict::Temporary => {
+                // Simulates a foreign temporary file: it must survive the
+                // failed install untouched.
+                std::fs::write(
+                    path.join(format!("{INSTALL_RECORD_FILE}.tmp")),
+                    b"foreign temporary",
+                )
                 .map_err(|error| ServiceControlError::Io(error.to_string()))?;
+            }
         }
         Ok(())
     }
@@ -493,13 +518,13 @@ fn invalid_config_fails_before_scm_create() {
 }
 
 #[test]
-fn record_publication_conflict_fails_install_without_residue() {
+fn record_publication_conflict_preserves_the_foreign_record() {
     let fixture = Fixture::new("record-conflict");
     let host = FakeHost::new(true, ServiceState::NotInstalled).with_record_conflict();
 
     let error = Installer::new(&host)
         .install(&fixture.options())
-        .expect_err("a record path that cannot be published fails the install");
+        .expect_err("a foreign install.json fails the install");
 
     assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
     assert!(
@@ -507,8 +532,44 @@ fn record_publication_conflict_fails_install_without_residue() {
         "the install root is rolled back"
     );
     assert!(
-        !fixture.data_root().exists(),
-        "the data root is rolled back with the record and temporary file"
+        fixture.data_root().exists(),
+        "the data root stays because it holds a foreign file"
+    );
+    assert_eq!(
+        std::fs::read(fixture.data_root().join(INSTALL_RECORD_FILE))
+            .expect("the foreign record survives"),
+        b"foreign record",
+        "a record this install did not publish is never deleted"
+    );
+    assert!(
+        !install_record_temporary_path(&fixture.data_root().join(INSTALL_RECORD_FILE)).exists(),
+        "the temporary created by this attempt is cleaned up"
+    );
+}
+
+#[test]
+fn temporary_conflict_preserves_the_foreign_temporary() {
+    let fixture = Fixture::new("temporary-conflict");
+    let host = FakeHost::new(true, ServiceState::NotInstalled).with_temporary_conflict();
+
+    let error = Installer::new(&host)
+        .install(&fixture.options())
+        .expect_err("a foreign install.json.tmp fails the install");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert!(
+        !fixture.install_root().exists(),
+        "the install root is rolled back"
+    );
+    let temporary = install_record_temporary_path(&fixture.data_root().join(INSTALL_RECORD_FILE));
+    assert_eq!(
+        std::fs::read(&temporary).expect("the foreign temporary survives"),
+        b"foreign temporary",
+        "a temporary this install did not create is never deleted"
+    );
+    assert!(
+        !fixture.data_root().join(INSTALL_RECORD_FILE).exists(),
+        "no record is published over the foreign temporary"
     );
 }
 
