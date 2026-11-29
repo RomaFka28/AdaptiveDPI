@@ -83,8 +83,12 @@ Get-Content -LiteralPath .\checksums.txt | ForEach-Object {
 
 ## Ограничение: packet pipeline отсутствует
 
-Эта сборка не подключает packet pipeline и не загружает WinDivert. `status` и
-`doctor` честно сообщают `pipeline=not_attached` и `windivert=not_loaded`.
+Эта сборка не подключает packet pipeline и не загружает WinDivert. Поля
+`pipeline=not_attached`, `windivert=not_loaded` и `applied=false` есть в ответе
+`status`. У `doctor` таких полей нет: его `DoctorReport` состоит из проверок
+`service`, `driver`, `config`, `conflicts`, `fail_open` и добавленного CLI
+`verdict`. Отсутствие драйвера видно в проверке `driver`, а непроверенный
+fail-open — в `fail_open`.
 `config apply` и `probe` возвращают явный `unavailable`, `domains add/remove`
 меняют только in-memory правила сервиса (`applied=false`,
 `storage=memory_only`) и не влияют на трафик. `update` заблокирован до pinned
