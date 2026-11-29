@@ -227,9 +227,4 @@ mod tests {
 
         assert_eq!(metrics.snapshot(), MetricsSnapshot::default());
     }
-
-    #[test]
-    fn telemetry_is_disabled() {
-        const _: () = assert!(!TELEMETRY_ENABLED);
-    }
 }

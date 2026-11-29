@@ -5,27 +5,47 @@
 //! их может только оператор через [`PrivacyPolicy::operator_opted_in`]. Пакетных
 //! байтов, секретов и исходящей телеметрии здесь нет.
 //!
-//! Регистрация источника Event Log и вызов `ReportEventW` относятся к
-//! Windows-слою службы; этот модуль объявляет контракт записи
-//! (`EventLogWriter`), имя источника [`EVENT_LOG_SOURCE`] и тестовый
-//! [`FakeEventLog`]. Тесты не регистрируют источник в системе.
+//! События уходят в канонический [`crate::eventlog`]: тот же `EventLogSink`,
+//! [`EventLevel`] и форматтер UTC, что и у жизненного цикла службы. Аудит
+//! использует свои Event ID (2xxx), поэтому service-start 1000 не подменяет
+//! запись решения. Тесты не регистрируют источник в системе.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
-use adpi_model::{AuditCategory, AuditEvent, FlowKey};
+use adpi_core::traits::Controller;
+use adpi_model::{AuditCategory, AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 use serde::Serialize;
 
-/// Имя источника Windows Event Log.
-pub const EVENT_LOG_SOURCE: &str = "AdaptiveDPI";
+use crate::eventlog::{format_utc_ms, EventLevel, EventLogError, EventLogSink};
+
 /// Имя текущего лог-файла внутри каталога логов.
 pub const DEFAULT_LOG_FILE: &str = "adaptivedpi.log";
 /// Суффикс единственного ротированного файла.
 pub const ROTATED_SUFFIX: &str = ".1";
 /// Ограничение размера по умолчанию: 4 МиБ.
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+/// Имя межпроцессного lock-файла ротации.
+pub const ROTATION_LOCK_FILE: &str = "adaptivedpi.log.rotate";
+/// Возраст lock-файла, после которого его считают брошенным упавшим процессом.
+const ROTATION_LOCK_STALE: Duration = Duration::from_secs(30);
+
+/// Запись аудита: событие жизненного цикла.
+pub const AUDIT_SERVICE_EVENT_ID: u32 = 2_000;
+/// Запись аудита: конфигурация.
+pub const AUDIT_CONFIGURATION_EVENT_ID: u32 = 2_001;
+/// Запись аудита: классификация потока.
+pub const AUDIT_CLASSIFICATION_EVENT_ID: u32 = 2_002;
+/// Запись аудита: решение по потоку.
+pub const AUDIT_DECISION_EVENT_ID: u32 = 2_003;
+/// Запись аудита: наблюдение или проба.
+pub const AUDIT_OBSERVATION_EVENT_ID: u32 = 2_004;
+/// Запись аудита: отказ или fail-open.
+pub const AUDIT_FAULT_EVENT_ID: u32 = 2_005;
 
 /// Политика приватности для локальных записей.
 ///
@@ -61,49 +81,6 @@ impl PrivacyPolicy {
     }
 }
 
-/// Возвращает UTC-метку в формате ISO 8601 с миллисекундами.
-///
-/// Время берётся из `timestamp_ms` события; локальная зона не применяется.
-#[must_use]
-pub fn format_utc(timestamp_ms: u64) -> String {
-    let seconds = timestamp_ms / 1_000;
-    let millis = timestamp_ms % 1_000;
-    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX);
-    let seconds_of_day = seconds % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    let hour = seconds_of_day / 3_600;
-    let minute = (seconds_of_day % 3_600) / 60;
-    let second = seconds_of_day % 60;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
-}
-
-/// Переводит дни от 1970-01-01 в гражданскую дату UTC.
-///
-/// Алгоритм Howard Hinnant не использует таблицы и корректен для всего
-/// представимого диапазона.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let shifted = days + 719_468;
-    let era = if shifted >= 0 {
-        shifted
-    } else {
-        shifted - 146_096
-    } / 146_097;
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = if month <= 2 { year + 1 } else { year };
-    (year, month, day)
-}
-
 #[derive(Serialize)]
 struct AuditLine<'a> {
     timestamp: String,
@@ -129,7 +106,7 @@ pub fn render_event(
     policy: PrivacyPolicy,
 ) -> Result<String, serde_json::Error> {
     let line = AuditLine {
-        timestamp: format_utc(event.timestamp_ms),
+        timestamp: format_utc_ms(event.timestamp_ms),
         timestamp_ms: event.timestamp_ms,
         category: category_label(event.category),
         domain: if policy.includes_domain_details() {
@@ -170,9 +147,29 @@ fn event_level(category: AuditCategory) -> EventLevel {
     }
 }
 
+/// Возвращает Event ID для категории аудита.
+///
+/// Идентификаторы аудита лежат в диапазоне 2xxx и не пересекаются с
+/// жизненным циклом службы (1000-1005): событие service-start не должно
+/// подменять запись решения по потоку.
+#[must_use]
+pub const fn audit_event_id(category: AuditCategory) -> u32 {
+    match category {
+        AuditCategory::Service => AUDIT_SERVICE_EVENT_ID,
+        AuditCategory::Configuration => AUDIT_CONFIGURATION_EVENT_ID,
+        AuditCategory::Classification => AUDIT_CLASSIFICATION_EVENT_ID,
+        AuditCategory::Decision => AUDIT_DECISION_EVENT_ID,
+        AuditCategory::Observation => AUDIT_OBSERVATION_EVENT_ID,
+        AuditCategory::Fault => AUDIT_FAULT_EVENT_ID,
+    }
+}
+
 /// Куда пишется построчный локальный лог.
 pub trait LogSink {
-    /// Записывает одну строку без завершающего перевода.
+    /// Записывает одну строку.
+    ///
+    /// Завершающие `\n` и `\r` отбрасываются, затем добавляется ровно один
+    /// `\n`: каждая запись занимает ровно одну строку файла.
     ///
     /// # Errors
     ///
@@ -186,6 +183,10 @@ pub trait LogSink {
 /// на актуальном содержимом, а не на устаревшем handle. Если строка сама
 /// больше лимита, она всё равно записывается целиком: терять запись хуже, чем
 /// превысить лимит на одну строку.
+///
+/// Ротация сериализуется межпроцессным lock-файлом
+/// [`ROTATION_LOCK_FILE`], а rename выполняется best effort: если lock занят
+/// или rename не удался, запись дописывается в текущий файл и не теряется.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RollingFileLog {
     directory: PathBuf,
@@ -234,11 +235,11 @@ impl LogSink for RollingFileLog {
         let current_len = fs::metadata(&path).map_or(0, |metadata| metadata.len());
         let projected = current_len.saturating_add(u64::try_from(record.len()).unwrap_or(u64::MAX));
         if current_len > 0 && projected > self.max_bytes {
-            let rotated = self.rotated_path();
-            if rotated.exists() {
-                fs::remove_file(&rotated)?;
+            // Ротация best effort: при занятом lock или неудачном rename
+            // запись всё равно дописывается в текущий файл.
+            if let Some(_lock) = RotationLock::acquire(&self.directory) {
+                self.rotate_locked(&record)?;
             }
-            fs::rename(&path, &rotated)?;
         }
 
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -246,222 +247,127 @@ impl LogSink for RollingFileLog {
     }
 }
 
-/// Уровень записи Windows Event Log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EventLevel {
-    /// Обычное событие.
-    Information,
-    /// Предупреждение.
-    Warning,
-    /// Ошибка или отказ.
-    Error,
-}
+impl RollingFileLog {
+    /// Ротирует текущий файл под захваченным lock.
+    fn rotate_locked(&self, record: &str) -> io::Result<()> {
+        let path = self.path();
+        let current_len = fs::metadata(&path).map_or(0, |metadata| metadata.len());
+        let projected = current_len.saturating_add(u64::try_from(record.len()).unwrap_or(u64::MAX));
+        if current_len == 0 || projected <= self.max_bytes {
+            // Другой writer уже ротировал файл, пока мы ждали lock.
+            return Ok(());
+        }
 
-impl EventLevel {
-    /// Возвращает машинное имя уровня.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Information => "information",
-            Self::Warning => "warning",
-            Self::Error => "error",
+        let rotated = self.rotated_path();
+        match fs::remove_file(&rotated) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // Старый ротированный файл занят: не трогаем текущий.
+            Err(_) => return Ok(()),
+        }
+        match fs::rename(&path, &rotated) {
+            // Файл исчез или занят: ротация подождёт следующей записи,
+            // а эта запись не теряется.
+            Ok(()) | Err(_) => Ok(()),
         }
     }
 }
 
-/// Одна запись для Windows Event Log.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EventLogRecord {
-    /// Уровень события.
-    pub level: EventLevel,
-    /// Источник; всегда [`EVENT_LOG_SOURCE`] в текущем контракте.
-    pub source: &'static str,
-    /// Уже отредактированное однострочное сообщение.
-    pub message: String,
-}
-
-impl EventLogRecord {
-    /// Собирает запись источника AdaptiveDPI из уровня и сообщения.
-    #[must_use]
-    pub fn new(level: EventLevel, message: impl Into<String>) -> Self {
-        Self {
-            level,
-            source: EVENT_LOG_SOURCE,
-            message: message.into(),
-        }
-    }
-}
-
-/// Ошибка записи в Event Log.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EventLogError {
-    /// Нет прав на запись в журнал.
-    AccessDenied,
-    /// Источник AdaptiveDPI не зарегистрирован.
-    NotRegistered,
-    /// Прочая ошибка канала с сообщением без секретов.
-    Channel(String),
-}
-
-impl fmt::Display for EventLogError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AccessDenied => f.write_str("event log access denied"),
-            Self::NotRegistered => f.write_str("event log source is not registered"),
-            Self::Channel(message) => write!(f, "event log channel failed: {message}"),
-        }
-    }
-}
-
-impl std::error::Error for EventLogError {}
-
-/// Контракт записи в Windows Event Log.
+/// Межпроцессная блокировка ротации.
 ///
-/// Реальная реализация регистрирует источник [`EVENT_LOG_SOURCE`] и вызывает
-/// `ReportEventW` в сервисном слое. Тесты подставляют [`FakeEventLog`] и не
-/// создают записей в системе.
-pub trait EventLogWriter {
-    /// Записывает одно событие.
-    ///
-    /// # Errors
-    ///
-    /// Ошибка регистрации источника, прав или канала.
-    fn write(&mut self, record: &EventLogRecord) -> Result<(), EventLogError>;
+/// Блокировка берётся атомарно через `create_new`: второй процесс не ротирует
+/// файл, а просто дописывает запись. Lock, оставленный упавшим процессом,
+/// снимается после [`ROTATION_LOCK_STALE`], иначе ротация остановилась бы
+/// навсегда.
+struct RotationLock {
+    path: PathBuf,
 }
 
-/// Event Log sink, который складывает записи в память.
-///
-/// Это тестовый двойник: он никогда не регистрирует источник и не пишет в
-/// системный журнал.
-#[derive(Debug, Default)]
-pub struct FakeEventLog {
-    records: Vec<EventLogRecord>,
-}
-
-impl FakeEventLog {
-    /// Создаёт пустой sink.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Возвращает записанные события в порядке поступления.
-    #[must_use]
-    pub fn records(&self) -> &[EventLogRecord] {
-        &self.records
-    }
-}
-
-impl EventLogWriter for FakeEventLog {
-    fn write(&mut self, record: &EventLogRecord) -> Result<(), EventLogError> {
-        self.records.push(record.clone());
-        Ok(())
-    }
-}
-
-/// Production Event Log writer для источника AdaptiveDPI.
-///
-/// Регистрация источника выполняется установщиком; writer только открывает
-/// источник через `RegisterEventSourceW` и пишет одно сообщение
-/// через `ReportEventW`. Если источник не зарегистрирован или доступ запрещён,
-/// возвращается ошибка, а локальный лог остаётся доступным.
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WindowsEventLog;
-
-#[cfg(windows)]
-impl WindowsEventLog {
-    /// Создаёт writer.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-
-    /// Возвращает имя источника.
-    #[must_use]
-    pub const fn source(&self) -> &'static str {
-        EVENT_LOG_SOURCE
-    }
-}
-
-#[cfg(windows)]
-impl EventLogWriter for WindowsEventLog {
-    fn write(&mut self, record: &EventLogRecord) -> Result<(), EventLogError> {
-        use windows_sys::Win32::Foundation::GetLastError;
-        use windows_sys::Win32::System::EventLog::{
-            DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_ERROR_TYPE,
-            EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE,
-        };
-
-        let source = wide_utf16(record.source);
-        // SAFETY: lpUncServerName = null означает локальный компьютер,
-        // source — NUL-терминированная строка, живущая до конца вызова.
-        let handle = unsafe { RegisterEventSourceW(std::ptr::null(), source.as_ptr()) };
-        if handle.is_null() {
-            // SAFETY: GetLastError не принимает аргументов и безопасен сразу
-            // после неуспешного вызова Win32.
-            return Err(event_log_error(unsafe { GetLastError() }));
-        }
-
-        let message = wide_utf16(&record.message);
-        let strings = [message.as_ptr()];
-        let event_type = match record.level {
-            EventLevel::Information => EVENTLOG_INFORMATION_TYPE,
-            EventLevel::Warning => EVENTLOG_WARNING_TYPE,
-            EventLevel::Error => EVENTLOG_ERROR_TYPE,
-        };
-        // SAFETY: handle открыт выше; message — NUL-терминированная строка,
-        // массив strings состоит из одного указателя на неё и живёт до конца
-        // вызова; sid и raw data не передаются.
-        let written = unsafe {
-            ReportEventW(
-                handle,
-                event_type,
-                0,
-                DEFAULT_EVENT_ID,
-                std::ptr::null_mut(),
-                1,
-                0,
-                strings.as_ptr(),
-                std::ptr::null(),
-            )
-        };
-        let code = if written == 0 {
-            // SAFETY: GetLastError безопасен сразу после неуспешного вызова.
-            unsafe { GetLastError() }
-        } else {
-            0
-        };
-        // SAFETY: handle получен из RegisterEventSourceW выше и закрывается
-        // ровно один раз; после этого он не используется.
-        unsafe { DeregisterEventSource(handle) };
-        if written == 0 {
-            Err(event_log_error(code))
-        } else {
-            Ok(())
+impl RotationLock {
+    fn acquire(directory: &Path) -> Option<Self> {
+        let path = directory.join(ROTATION_LOCK_FILE);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let _ = writeln!(file, "pid {}", std::process::id());
+                Some(Self { path })
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !lock_is_stale(&path) {
+                    return None;
+                }
+                // Брошенный lock упавшего процесса: снимаем и пробуем один раз.
+                let _ = fs::remove_file(&path);
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .ok()
+                    .map(|_| Self { path })
+            }
+            Err(_) => None,
         }
     }
 }
 
-#[cfg(windows)]
-const DEFAULT_EVENT_ID: u32 = 1_000;
-
-#[cfg(windows)]
-fn wide_utf16(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
+impl Drop for RotationLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
-#[cfg(windows)]
-fn event_log_error(code: u32) -> EventLogError {
-    use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_EVENTLOG_FILE_CHANGED, ERROR_FILE_NOT_FOUND,
-    };
+fn lock_is_stale(path: &Path) -> bool {
+    let age = fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok());
+    age.is_some_and(is_stale_lock_age)
+}
 
-    match code {
-        ERROR_ACCESS_DENIED => EventLogError::AccessDenied,
-        ERROR_FILE_NOT_FOUND | ERROR_EVENTLOG_FILE_CHANGED => EventLogError::NotRegistered,
-        other => EventLogError::Channel(format!("Win32 error {other}")),
+fn is_stale_lock_age(age: Duration) -> bool {
+    age >= ROTATION_LOCK_STALE
+}
+
+/// Читает последние `lines` строк из ротированного и текущего файла.
+///
+/// Порядок — от старых к новым: сначала ротированный файл, затем текущий.
+/// Отсутствующие файлы дают пустой список.
+///
+/// # Errors
+///
+/// Ошибка чтения существующего файла.
+pub fn read_tail(directory: &Path, lines: u32) -> io::Result<Vec<String>> {
+    let mut selected = Vec::new();
+    for path in [
+        directory.join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}")),
+        directory.join(DEFAULT_LOG_FILE),
+    ] {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        selected.extend(
+            text.lines()
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned),
+        );
     }
+    let requested = usize::try_from(lines).unwrap_or(usize::MAX);
+    let start = selected.len().saturating_sub(requested);
+    Ok(selected.split_off(start))
+}
+
+/// Каталог rolling-лога по умолчанию.
+///
+/// `%ProgramData%\AdaptiveDPI\logs` — каталог установщика; без ProgramData
+/// используется временный каталог, чтобы локальный запуск всё равно имел
+/// место для записи.
+#[must_use]
+pub fn default_log_directory() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .map(|root| root.join("AdaptiveDPI").join("logs"))
+        .unwrap_or_else(|| std::env::temp_dir().join("AdaptiveDPI").join("logs"))
 }
 
 /// Ошибка аудита: файл или Event Log или сериализация.
@@ -512,14 +418,16 @@ impl std::error::Error for AuditError {
 /// Пишет одно событие в rolling-файл и в Event Log.
 ///
 /// Обе записи получают одну и ту же отредактированную JSON-строку, поэтому
-/// приватность не зависит от sink.
-pub struct AuditLogger<L: LogSink, E: EventLogWriter> {
+/// приватность не зависит от sink. Уровень и Event ID выбираются по
+/// категории; идентификаторы аудита не пересекаются с жизненным циклом
+/// службы.
+pub struct AuditLogger<L: LogSink, E: EventLogSink> {
     log: L,
     events: E,
     policy: PrivacyPolicy,
 }
 
-impl<L: LogSink, E: EventLogWriter> AuditLogger<L, E> {
+impl<L: LogSink, E: EventLogSink> AuditLogger<L, E> {
     /// Создаёт журнал с явной политикой приватности.
     pub fn new(log: L, events: E, policy: PrivacyPolicy) -> Self {
         Self {
@@ -535,6 +443,12 @@ impl<L: LogSink, E: EventLogWriter> AuditLogger<L, E> {
         self.policy
     }
 
+    /// Возвращает Event Log sink.
+    #[must_use]
+    pub const fn events(&self) -> &E {
+        &self.events
+    }
+
     /// Записывает событие в оба sink.
     ///
     /// Оба канала пробуются независимо: сбой файла не отменяет запись в Event
@@ -547,8 +461,11 @@ impl<L: LogSink, E: EventLogWriter> AuditLogger<L, E> {
     pub fn record(&mut self, event: &AuditEvent) -> Result<(), AuditError> {
         let line = render_event(event, self.policy).map_err(AuditError::Serialize)?;
         let log_result = self.log.write_line(&line);
-        let record = EventLogRecord::new(event_level(event.category), line);
-        let event_result = self.events.write(&record);
+        let event_result = self.events.write(
+            event_level(event.category),
+            audit_event_id(event.category),
+            &line,
+        );
 
         match (log_result, event_result) {
             (Ok(()), Ok(())) => Ok(()),
@@ -559,6 +476,107 @@ impl<L: LogSink, E: EventLogWriter> AuditLogger<L, E> {
     }
 }
 
+/// Адаптер [`Controller`], который дублирует события аудита в локальный лог.
+///
+/// Обёртка не меняет решения вложенного controller и не имеет собственной
+/// политики: события пишет [`AuditLogger`] с политикой из конструктора
+/// (production-путь — [`PrivacyPolicy::redacted`]). Ошибка записи аудита не
+/// прерывает обработку пакета: путь данных остаётся fail-open.
+///
+/// Это адаптер и общий путь лога, а не полная production-композиция
+/// Pipeline: селектор, адаптер и цикл обработки собираются отдельно.
+pub struct AuditController<C, L: LogSink, E: EventLogSink> {
+    inner: C,
+    logger: Mutex<AuditLogger<L, E>>,
+}
+
+impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
+    /// Создаёт адаптер с политикой [`PrivacyPolicy::redacted`].
+    ///
+    /// Redacted — единственный production-путь: домен, flow и свободный
+    /// `reason` не попадают в лог.
+    pub fn new(inner: C, log: L, events: E) -> Self {
+        Self::with_policy(inner, log, events, PrivacyPolicy::redacted())
+    }
+
+    /// Создаёт адаптер с явной политикой приватности.
+    ///
+    /// Opt-in политика допустима только по явной команде оператора.
+    pub fn with_policy(inner: C, log: L, events: E, policy: PrivacyPolicy) -> Self {
+        Self {
+            inner,
+            logger: Mutex::new(AuditLogger::new(log, events, policy)),
+        }
+    }
+
+    /// Пишет событие в журнал.
+    ///
+    /// # Errors
+    ///
+    /// Ошибка сериализации, локального файла или Event Log.
+    pub fn record(&self, event: &AuditEvent) -> Result<(), AuditError> {
+        self.lock().record(event)
+    }
+
+    /// Возвращает значение из Event Log sink под блокировкой.
+    pub fn with_events<T>(&self, read: impl FnOnce(&E) -> T) -> T {
+        read(self.lock().events())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AuditLogger<L, E>> {
+        self.logger.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<C, L, E> {
+    fn decide(&self, flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
+        self.inner.decide(flow, domain)
+    }
+
+    fn decide_at(
+        &mut self,
+        flow: &FlowKey,
+        domain: Option<&DomainName>,
+        now: Duration,
+    ) -> Decision {
+        self.inner.decide_at(flow, domain, now)
+    }
+
+    fn observe(&self, event: &AuditEvent) {
+        // Fail-open: сбой аудита не должен останавливать обработку трафика.
+        let _ = self.record(event);
+        self.inner.observe(event);
+    }
+
+    fn complete_flow(&mut self, flow: &FlowKey) {
+        self.inner.complete_flow(flow);
+    }
+
+    fn record_success(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+    ) {
+        self.inner
+            .record_success(flow, domain, strategy, latency, now);
+    }
+
+    fn record_failure(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+    ) {
+        self.inner
+            .record_failure(flow, domain, strategy, latency, now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
@@ -566,6 +584,7 @@ mod tests {
     use adpi_model::{DomainName, Protocol, StrategyId};
 
     use super::*;
+    use crate::eventlog::MemoryEventLog;
 
     fn sample_event(timestamp_ms: u64, category: AuditCategory) -> AuditEvent {
         AuditEvent::new(timestamp_ms, category)
@@ -595,9 +614,9 @@ mod tests {
 
     #[test]
     fn utc_timestamps_are_iso_8601() {
-        assert_eq!(format_utc(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(format_utc(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
-        assert_eq!(format_utc(1_709_164_800_000), "2024-02-29T00:00:00.000Z");
+        assert_eq!(format_utc_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_utc_ms(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
+        assert_eq!(format_utc_ms(1_709_164_800_000), "2024-02-29T00:00:00.000Z");
     }
 
     #[test]
@@ -679,7 +698,7 @@ mod tests {
     fn audit_logger_writes_redacted_lines_to_both_sinks() {
         let mut logger = AuditLogger::new(
             MemoryLog::default(),
-            FakeEventLog::new(),
+            MemoryEventLog::default(),
             PrivacyPolicy::redacted(),
         );
 
@@ -689,8 +708,8 @@ mod tests {
 
         let line = &logger.log.lines[0];
         assert!(!line.contains("example.com"), "{line}");
-        let record = &logger.events.records()[0];
-        assert_eq!(record.source, EVENT_LOG_SOURCE);
+        let record = &logger.events().records()[0];
+        assert_eq!(record.source, crate::eventlog::EVENT_SOURCE);
         assert_eq!(record.level, EventLevel::Information);
         assert_eq!(&record.message, line);
     }
@@ -699,7 +718,7 @@ mod tests {
     fn fault_events_are_written_at_error_level() {
         let mut logger = AuditLogger::new(
             MemoryLog::default(),
-            FakeEventLog::new(),
+            MemoryEventLog::default(),
             PrivacyPolicy::redacted(),
         );
 
@@ -707,12 +726,12 @@ mod tests {
             .record(&sample_event(1, AuditCategory::Fault))
             .unwrap();
 
-        assert_eq!(logger.events.records()[0].level, EventLevel::Error);
+        assert_eq!(logger.events().records()[0].level, EventLevel::Error);
     }
 
     #[test]
-    fn event_log_source_is_adaptive_dpi() {
-        assert_eq!(EVENT_LOG_SOURCE, "AdaptiveDPI");
+    fn event_log_source_is_shared_with_the_service_lifecycle() {
+        assert_eq!(crate::eventlog::EVENT_SOURCE, "AdaptiveDPI");
     }
 
     #[derive(Debug)]
@@ -727,9 +746,17 @@ mod tests {
     #[derive(Debug)]
     struct FailingEventLog;
 
-    impl EventLogWriter for FailingEventLog {
-        fn write(&mut self, _record: &EventLogRecord) -> Result<(), EventLogError> {
-            Err(EventLogError::NotRegistered)
+    impl EventLogSink for FailingEventLog {
+        fn write(
+            &mut self,
+            _level: EventLevel,
+            _event_id: u32,
+            _message: &str,
+        ) -> Result<(), EventLogError> {
+            Err(EventLogError {
+                operation: "ReportEventW",
+                code: 5,
+            })
         }
     }
 
@@ -747,15 +774,18 @@ mod tests {
 
     #[test]
     fn file_failure_does_not_lose_the_event_log_write() {
-        let mut logger =
-            AuditLogger::new(FailingLog, FakeEventLog::new(), PrivacyPolicy::redacted());
+        let mut logger = AuditLogger::new(
+            FailingLog,
+            MemoryEventLog::default(),
+            PrivacyPolicy::redacted(),
+        );
 
         let error = logger
             .record(&sample_event(1, AuditCategory::Fault))
             .unwrap_err();
 
         assert!(matches!(error, AuditError::Log(_)), "{error:?}");
-        assert_eq!(logger.events.records().len(), 1);
+        assert_eq!(logger.events().records().len(), 1);
     }
 
     #[test]
@@ -788,11 +818,12 @@ mod tests {
         assert!(text.contains("event log"), "{text}");
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_event_log_reports_the_adaptive_dpi_source() {
-        let writer = WindowsEventLog::new();
-        assert_eq!(writer.source(), EVENT_LOG_SOURCE);
+    fn rotation_lock_age_policy_reclaims_only_old_locks() {
+        assert!(!is_stale_lock_age(
+            ROTATION_LOCK_STALE - Duration::from_secs(1)
+        ));
+        assert!(is_stale_lock_age(ROTATION_LOCK_STALE));
     }
 
     fn line_unique() -> u64 {

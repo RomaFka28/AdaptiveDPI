@@ -276,7 +276,7 @@ pub fn render_help() -> String {
   --json
   status
   doctor
-  doctor --local  (local probes cannot verify fail-open; healthy requires the service)
+  doctor --local  (local probes cannot verify fail-open; a healthy verdict needs adapter evidence)
   config validate <dir>
   config apply <dir>
   domains list
@@ -426,6 +426,7 @@ fn execute_request(
     transport: &mut dyn IpcTransport,
     json: bool,
 ) -> (ExitCode, String) {
+    let doctor_request = matches!(&request.command, Command::Doctor);
     let request_json = match request.to_json() {
         Ok(json) => json,
         Err(error) => return (ExitCode::Usage, error_output(json, error.to_string())),
@@ -487,6 +488,20 @@ fn execute_request(
     };
     match response.result {
         Ok(value) => {
+            if doctor_request {
+                // Ответ службы — тот же DoctorReport, поэтому вердикт, exit
+                // code и текст считаются общим кодом, а не печатью сырого JSON.
+                return match doctor::run_ipc(value, json) {
+                    Ok(result) => result,
+                    Err(error) => (
+                        ExitCode::Runtime,
+                        error_output(
+                            json,
+                            format!("doctor response does not match DoctorReport: {error}"),
+                        ),
+                    ),
+                };
+            }
             let output = if json {
                 serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned())
             } else {

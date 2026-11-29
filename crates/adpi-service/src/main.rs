@@ -72,7 +72,11 @@ mod windows {
 
         let endpoint = LocalEndpoint::new(owner_sid)?;
         let server = PipeServer::bind_endpoint(&endpoint, DEFAULT_MAX_INSTANCES)?;
-        let app = Arc::new(ServiceApp::new(Some(endpoint.pipe_name().to_owned())));
+        // log-tail читает тот же rolling-лог, в который пишет AuditLogger.
+        let app = Arc::new(
+            ServiceApp::new(Some(endpoint.pipe_name().to_owned()))
+                .with_log_dir(adpi_win::audit::default_log_directory()),
+        );
         let lifecycle = WindowsLifecycle::new(Arc::clone(&app), server);
 
         service::serve_with_control(SERVICE_NAME, lifecycle, move |control| {

@@ -21,7 +21,6 @@
 
 #[allow(unsafe_code)]
 pub mod addr;
-#[allow(unsafe_code)]
 pub mod audit;
 pub mod binding;
 pub mod checksum;
@@ -29,7 +28,6 @@ pub mod checksum;
 pub mod divert;
 pub mod dns_cache;
 pub mod doctor;
-#[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod eventlog;
 pub mod filter;
@@ -42,12 +40,12 @@ pub mod service;
 pub mod watchdog;
 
 pub use addr::{from_packet_addr, to_packet_addr};
-#[cfg(windows)]
-pub use audit::WindowsEventLog;
 pub use audit::{
-    AuditError, AuditLogger, EventLevel, EventLogError, EventLogRecord, EventLogWriter,
-    FakeEventLog, LogSink, PrivacyPolicy, RollingFileLog, DEFAULT_LOG_FILE, DEFAULT_MAX_LOG_BYTES,
-    EVENT_LOG_SOURCE,
+    audit_event_id, default_log_directory, read_tail, AuditController, AuditError, AuditLogger,
+    LogSink, PrivacyPolicy, RollingFileLog, AUDIT_CLASSIFICATION_EVENT_ID,
+    AUDIT_CONFIGURATION_EVENT_ID, AUDIT_DECISION_EVENT_ID, AUDIT_FAULT_EVENT_ID,
+    AUDIT_OBSERVATION_EVENT_ID, AUDIT_SERVICE_EVENT_ID, DEFAULT_LOG_FILE, DEFAULT_MAX_LOG_BYTES,
+    ROTATION_LOCK_FILE,
 };
 pub use checksum::{inspect as inspect_checksums, ChecksumState};
 pub use divert::{
@@ -55,9 +53,16 @@ pub use divert::{
 };
 pub use dns_cache::{DnsCache, DEFAULT_TTL_MS};
 pub use doctor::{
-    run as run_doctor, CheckStatus, ConfigCheck, ConfigProblem, ConflictReport, DoctorProbes,
-    DoctorReport, DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck, StaticProbes,
-    SystemProbes, DRIVER_FILE, SERVICE_NAME, WINDIVERT_SERVICE_NAME, WINWS_PROCESS,
+    run as run_doctor, CheckStatus, ConfigCheck, ConfigObservation, ConfigProblem, ConflictReport,
+    DoctorProbes, DoctorReport, DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck,
+    StaticProbes, SystemProbes, DRIVER_FILE, SERVICE_NAME, WINDIVERT_SERVICE_NAME, WINWS_PROCESS,
+};
+#[cfg(windows)]
+pub use eventlog::WindowsEventLog;
+pub use eventlog::{
+    format_utc, format_utc_ms, EventLevel, EventLogError, EventLogSink, MemoryEventLog,
+    EVENT_SOURCE, IPC_ERROR_EVENT_ID, SERVICE_ERROR_EVENT_ID, SERVICE_PAUSED_EVENT_ID,
+    SERVICE_RESUMED_EVENT_ID, SERVICE_STARTED_EVENT_ID, SERVICE_STOPPED_EVENT_ID,
 };
 pub use filter::build_filter;
 #[cfg(windows)]

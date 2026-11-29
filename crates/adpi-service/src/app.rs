@@ -7,6 +7,7 @@
 //! service, a driver or administrator rights.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -16,6 +17,10 @@ use adpi_ipc::{
     MAX_FRAME_SIZE, PROTOCOL_VERSION,
 };
 use adpi_model::DomainName;
+use adpi_win::audit::read_tail;
+use adpi_win::doctor::{
+    ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, ServiceCheck,
+};
 use serde_json::{json, Value};
 
 use crate::service::{ServiceControl, ServiceError, ServiceHost, ServiceState};
@@ -376,6 +381,7 @@ pub struct ServiceApp {
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
     domains: Mutex<BTreeSet<String>>,
     log: Mutex<VecDeque<String>>,
+    log_dir: Option<PathBuf>,
     shutdown: ShutdownSignal,
     started: Instant,
     pipe: Option<String>,
@@ -391,6 +397,7 @@ impl ServiceApp {
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
             log: Mutex::new(VecDeque::new()),
+            log_dir: None,
             shutdown: ShutdownSignal::new(),
             started: Instant::now(),
             pipe,
@@ -405,6 +412,22 @@ impl ServiceApp {
     /// режим), что честно отражено в статусе.
     pub fn attach_maintenance(&self, control: Arc<dyn MaintenanceControl>) {
         *lock(&self.maintenance) = Some(control);
+    }
+
+    /// Подключает каталог rolling-лога аудита.
+    ///
+    /// После этого `log_tail` читает тот же файл, в который пишет
+    /// [`adpi_win::audit::AuditLogger`], а не отдельный буфер процесса.
+    #[must_use]
+    pub fn with_log_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.log_dir = Some(directory.into());
+        self
+    }
+
+    /// Возвращает каталог rolling-лога, если он подключён.
+    #[must_use]
+    pub fn log_dir(&self) -> Option<&Path> {
+        self.log_dir.as_deref()
     }
 
     /// Возвращает сигнал остановки, который наблюдает IPC-сервер.
@@ -484,6 +507,7 @@ impl ServiceApp {
             "uptime_secs": self.started.elapsed().as_secs(),
             "domains": lock(&self.domains).len(),
             "ipc_requests": self.ipc_requests.load(Ordering::Relaxed),
+            "pipe": self.pipe,
             "windivert": "not_loaded",
         })
     }
@@ -513,21 +537,22 @@ impl App for ServiceApp {
     }
 
     fn doctor(&self) -> AppResult {
-        let status = self.status_json();
-        Ok(json!({
-            "service": status,
-            "driver": {
-                "status": "not_loaded",
-                "reason": "the service binary does not load a driver in this build"
-            },
-            "ipc": {
-                "pipe": self.pipe,
-                "acl": "owner_sid+administrators",
-                "requests": self.ipc_requests.load(Ordering::Relaxed)
-            },
-            "config": { "status": "not_validated" },
-            "conflicts": { "checked": false, "reason": "conflict probes are Task 13" }
-        }))
+        // Служба знает только собственное состояние. Драйвер, конфигурацию,
+        // конфликты и fail-open она не наблюдает, поэтому непроверенное
+        // остаётся неизвестным, а не выдаётся за успех.
+        let service = match lock(&self.host).state() {
+            ServiceState::Running | ServiceState::Paused => ServiceCheck::Running,
+            ServiceState::Stopped | ServiceState::Stopping => ServiceCheck::Stopped,
+        };
+        let report = DoctorReport {
+            service,
+            driver: DriverCheck::Unknown,
+            config: ConfigCheck::Unknown,
+            conflicts: ConflictReport::default(),
+            fail_open: FailOpenCheck::Unknown,
+        };
+        serde_json::to_value(report)
+            .map_err(|_| error("internal", "doctor report serialization failed"))
     }
 
     fn config(&self, command: &ConfigCommand) -> AppResult {
@@ -595,10 +620,24 @@ impl App for ServiceApp {
     }
 
     fn log_tail(&self, lines: u32) -> AppResult {
+        if let Some(directory) = &self.log_dir {
+            let selected = read_tail(directory, lines)
+                .map_err(|failure| error("log_read_failed", failure.to_string()))?;
+            return Ok(json!({
+                "lines": selected,
+                "available": selected.len(),
+                "source": "rolling_log",
+            }));
+        }
+
         let log = lock(&self.log);
         let requested = usize::try_from(lines).unwrap_or(usize::MAX);
         let selected: Vec<String> = log.iter().rev().take(requested).rev().cloned().collect();
-        Ok(json!({ "lines": selected, "available": log.len() }))
+        Ok(json!({
+            "lines": selected,
+            "available": log.len(),
+            "source": "memory",
+        }))
     }
 
     fn shutdown(&self) -> AppResult {

@@ -1,10 +1,27 @@
 //! Behaviour of the production `ServiceApp` behind the IPC dispatch layer.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use adpi_ipc::{Command, DomainCommand, Request, PROTOCOL_VERSION};
+use adpi_model::{AuditCategory, AuditEvent};
 use adpi_service::app::{dispatch, MaintenanceControl};
 use adpi_service::ServiceApp;
+use adpi_win::audit::{AuditLogger, PrivacyPolicy, RollingFileLog, DEFAULT_MAX_LOG_BYTES};
+use adpi_win::doctor::{DoctorReport, DriverCheck, ServiceCheck};
+use adpi_win::eventlog::MemoryEventLog;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("adpi-service-{name}-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
 
 #[derive(Default)]
 struct RecordingMaintenance {
@@ -94,23 +111,53 @@ fn domains_are_normalized_and_invalid_domains_are_rejected() {
 }
 
 #[test]
-fn doctor_and_log_tail_report_local_state_without_a_driver() {
+fn doctor_returns_the_shared_report_shape_without_a_driver() {
     let app = ServiceApp::new(Some(r"\\.\pipe\AdaptiveDPI.test".to_owned()));
     app.service_start().expect("service starts");
 
     let doctor = dispatch(&app, &request(6, Command::Doctor)).result.unwrap();
-    assert_eq!(doctor["driver"]["status"], serde_json::json!("not_loaded"));
-    assert_eq!(
-        doctor["ipc"]["acl"],
-        serde_json::json!("owner_sid+administrators")
-    );
+    let report: DoctorReport = serde_json::from_value(doctor).expect("doctor report shape");
 
+    assert_eq!(report.service, ServiceCheck::Running);
+    assert_eq!(report.driver, DriverCheck::Unknown);
+    assert!(!report.conflicts.checked);
+
+    // Без каталога логов остаётся только in-memory буфер процесса.
     let tail = dispatch(&app, &request(7, Command::LogTail { lines: 5 }))
         .result
         .unwrap();
+    assert_eq!(tail["source"], serde_json::json!("memory"));
     let lines = tail["lines"].as_array().expect("lines array");
     assert!(!lines.is_empty());
     assert!(lines[0].as_str().unwrap().starts_with("t="));
+}
+
+#[test]
+fn log_tail_reads_the_same_rolling_log_as_the_audit_logger() {
+    let dir = temp_dir("rolling");
+    let mut logger = AuditLogger::new(
+        RollingFileLog::new(&dir, DEFAULT_MAX_LOG_BYTES),
+        MemoryEventLog::default(),
+        PrivacyPolicy::redacted(),
+    );
+    logger
+        .record(&AuditEvent::new(1_700_000_000_123, AuditCategory::Fault))
+        .unwrap();
+
+    let app = ServiceApp::new(None).with_log_dir(&dir);
+    let tail = dispatch(&app, &request(8, Command::LogTail { lines: 5 }))
+        .result
+        .unwrap();
+
+    assert_eq!(tail["source"], serde_json::json!("rolling_log"));
+    let lines = tail["lines"].as_array().expect("lines array");
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0]
+        .as_str()
+        .unwrap()
+        .contains("\"category\":\"fault\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

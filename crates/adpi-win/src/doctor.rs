@@ -11,8 +11,11 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use adpi_config::{validate_bundle, ConfigBundle, ConfigError, ValidationCode, ValidationIssue};
+use adpi_config::{
+    ConfigError, ConfigStore, FileConfigStore, SystemClock, ValidationCode, ValidationIssue,
+};
 use serde::{Deserialize, Serialize};
 
 /// Имя файла x64-драйвера WinDivert 2.2.
@@ -375,6 +378,8 @@ impl fmt::Display for ConfigProblem {
 pub enum ConfigCheck {
     /// Конфигурация загружается и проходит валидацию.
     Valid,
+    /// Состояние не проверялось (например, отчёт службы без валидации).
+    Unknown,
     /// Конфигурация отклонена; перечислены только коды проблем.
     Invalid {
         /// Уникальные коды проблем в стабильном порядке.
@@ -388,6 +393,7 @@ impl ConfigCheck {
     pub fn status(&self) -> CheckStatus {
         match self {
             Self::Valid => CheckStatus::Ok,
+            Self::Unknown => CheckStatus::Warning,
             Self::Invalid { .. } => CheckStatus::Error,
         }
     }
@@ -397,12 +403,25 @@ impl ConfigCheck {
     pub fn summary(&self) -> String {
         match self {
             Self::Valid => "configuration is valid".to_owned(),
+            Self::Unknown => "configuration was not validated".to_owned(),
             Self::Invalid { problems } => {
                 let labels: Vec<&str> = problems.iter().map(|problem| problem.label()).collect();
                 format!("configuration is invalid: {}", labels.join(", "))
             }
         }
     }
+}
+
+/// Результат проверки конфигурации вместе с ёмкостью очереди.
+///
+/// Обе величины получены из одного чтения, поэтому doctor не открывает файлы
+/// конфигурации дважды: второй read мог бы увидеть уже другой снимок.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigObservation {
+    /// Проверка схемы и валидация действующей конфигурации.
+    pub check: ConfigCheck,
+    /// Ёмкость ограниченной очереди из той же конфигурации.
+    pub queue_capacity: Option<u32>,
 }
 
 /// Найденные конфликты с другими DPI-компонентами.
@@ -578,28 +597,37 @@ pub trait DoctorProbes {
     /// Наблюдает состояние драйвера и подписи.
     fn driver(&self) -> DriverCheck;
     /// Загружает и валидирует конфигурацию без активации.
-    fn config(&self) -> ConfigCheck;
+    fn config(&self) -> ConfigObservation;
     /// Ищет конфликтующие службы и процессы.
     fn conflicts(&self) -> ConflictReport;
-    /// Наблюдает состояние fail-open пути.
-    fn fail_open(&self) -> FailOpenCheck;
+    /// Наблюдает состояние fail-open по уже собранным наблюдениям.
+    ///
+    /// Служба и ёмкость очереди передаются аргументами: doctor опрашивает их
+    /// один раз за запуск, а не повторно внутри fail-open.
+    fn fail_open(&self, service: ServiceCheck, queue_capacity: Option<u32>) -> FailOpenCheck;
 }
 
 /// Собирает отчёт, опрашивая каждую проверку ровно один раз.
+///
+/// Служба и конфигурация передаются в fail-open, поэтому второй запрос SCM и
+/// второе чтение конфигурации не выполняются.
 #[must_use]
 pub fn run(probes: &dyn DoctorProbes) -> DoctorReport {
+    let service = probes.service();
+    let config = probes.config();
     DoctorReport {
-        service: probes.service(),
+        service,
         driver: probes.driver(),
-        config: probes.config(),
+        config: config.check,
         conflicts: probes.conflicts(),
-        fail_open: probes.fail_open(),
+        fail_open: probes.fail_open(service, config.queue_capacity),
     }
 }
 
-/// Детерминированные наблюдения только для тестов.
+/// Набор заранее заданных наблюдений без опроса машины.
 ///
-/// Это fixture, а не доказательство состояния системы: production-пути
+/// Конструктор принимает наблюдения явно: это литеральный набор для тестов
+/// контрактов, а не доказательство состояния системы. Production-пути
 /// обязаны использовать [`SystemProbes`] или отчёт службы.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaticProbes {
@@ -611,20 +639,24 @@ pub struct StaticProbes {
 }
 
 impl StaticProbes {
-    /// Возвращает полностью исправный fixture для тестов.
+    /// Создаёт набор из явно переданных наблюдений.
     ///
     /// Значения не получены с машины и не являются evidence; production-код
-    /// не должен строить отчёт из этого метода.
+    /// не должен строить отчёт из этого конструктора.
     #[must_use]
-    pub fn test_fixture() -> Self {
+    pub fn new(
+        service: ServiceCheck,
+        driver: DriverCheck,
+        config: ConfigCheck,
+        conflicts: ConflictReport,
+        fail_open: FailOpenCheck,
+    ) -> Self {
         Self {
-            service: ServiceCheck::Running,
-            driver: DriverCheck::Ready { major: 2, minor: 2 },
-            config: ConfigCheck::Valid,
-            conflicts: ConflictReport::checked(),
-            fail_open: FailOpenCheck::Ready {
-                queue_capacity: 4096,
-            },
+            service,
+            driver,
+            config,
+            conflicts,
+            fail_open,
         }
     }
 
@@ -673,15 +705,18 @@ impl DoctorProbes for StaticProbes {
         self.driver
     }
 
-    fn config(&self) -> ConfigCheck {
-        self.config.clone()
+    fn config(&self) -> ConfigObservation {
+        ConfigObservation {
+            check: self.config.clone(),
+            queue_capacity: None,
+        }
     }
 
     fn conflicts(&self) -> ConflictReport {
         self.conflicts.clone()
     }
 
-    fn fail_open(&self) -> FailOpenCheck {
+    fn fail_open(&self, _service: ServiceCheck, _queue_capacity: Option<u32>) -> FailOpenCheck {
         self.fail_open
     }
 }
@@ -710,17 +745,21 @@ impl SystemProbes {
     }
 
     /// Подбирает пути рядом с бинарником и в системном каталоге драйверов.
+    ///
+    /// Конфигурация ищется рядом с бинарником, затем в
+    /// `%ProgramData%\AdaptiveDPI\config` (куда её кладёт установщик) и
+    /// только потом в текущем каталоге.
     #[must_use]
     pub fn discover() -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(Path::to_path_buf));
         let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let config_dir = exe_dir
-            .as_ref()
-            .map(|directory| directory.join("config"))
-            .filter(|directory| directory.is_dir())
-            .unwrap_or_else(|| current_dir.join("config"));
+        let config_dir = first_existing_config_dir(config_dir_candidates(
+            exe_dir.as_deref(),
+            program_data_config_dir(),
+            &current_dir,
+        ));
         let driver_path = exe_dir
             .as_ref()
             .map(|directory| directory.join(DRIVER_FILE))
@@ -763,8 +802,8 @@ impl DoctorProbes for SystemProbes {
         check
     }
 
-    fn config(&self) -> ConfigCheck {
-        config_check(&self.config_dir)
+    fn config(&self) -> ConfigObservation {
+        config_observation(&self.config_dir)
     }
 
     fn conflicts(&self) -> ConflictReport {
@@ -775,8 +814,8 @@ impl DoctorProbes for SystemProbes {
         conflicts
     }
 
-    fn fail_open(&self) -> FailOpenCheck {
-        local_fail_open(self.service(), queue_capacity(&self.config_dir))
+    fn fail_open(&self, service: ServiceCheck, queue_capacity: Option<u32>) -> FailOpenCheck {
+        local_fail_open(service, queue_capacity)
     }
 }
 
@@ -785,10 +824,40 @@ fn local_fail_open(service: ServiceCheck, capacity: Option<u32>) -> FailOpenChec
     fail_open_check(service, capacity, LOCAL_ADAPTER_OBSERVED)
 }
 
-fn queue_capacity(directory: &Path) -> Option<u32> {
-    let bundle = ConfigBundle::load(directory).ok()?;
-    validate_bundle(&bundle).ok()?;
-    Some(bundle.service.queue.capacity)
+/// Кандидаты каталога конфигурации в порядке приоритета.
+fn config_dir_candidates(
+    exe_dir: Option<&Path>,
+    program_data: Option<PathBuf>,
+    current_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(directory) = exe_dir {
+        candidates.push(directory.join("config"));
+    }
+    if let Some(directory) = program_data {
+        candidates.push(directory);
+    }
+    candidates.push(current_dir.join("config"));
+    candidates
+}
+
+/// Возвращает первый существующий каталог, иначе последний кандидат.
+fn first_existing_config_dir(candidates: Vec<PathBuf>) -> PathBuf {
+    let fallback = candidates
+        .last()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("config"));
+    candidates
+        .into_iter()
+        .find(|directory| directory.is_dir())
+        .unwrap_or(fallback)
+}
+
+/// Каталог конфигурации установщика в ProgramData.
+fn program_data_config_dir() -> Option<PathBuf> {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .map(|root| root.join("AdaptiveDPI").join("config"))
 }
 
 fn system_driver_path() -> Option<PathBuf> {
@@ -812,18 +881,29 @@ fn driver_file_state(path: &Path) -> DriverCheck {
     }
 }
 
-fn config_check(directory: &Path) -> ConfigCheck {
-    match ConfigBundle::load(directory) {
-        Ok(bundle) => match validate_bundle(&bundle) {
-            Ok(_) => ConfigCheck::Valid,
-            Err(error) => ConfigCheck::Invalid {
-                problems: validation_problems(error.issues()),
-            },
+/// Читает действующую конфигурацию один раз и отдаёт проверку вместе с ёмкостью.
+///
+/// `FileConfigStore::open` предпочитает `active.toml`, если снимок существует,
+/// и только иначе читает три исходных документа. Валидация выполняется тем же
+/// store, поэтому doctor не открывает конфигурацию повторно.
+fn config_observation(directory: &Path) -> ConfigObservation {
+    match FileConfigStore::open(directory, Arc::new(SystemClock::new())) {
+        Ok(store) => ConfigObservation {
+            check: ConfigCheck::Valid,
+            queue_capacity: Some(store.current().service.queue.capacity),
         },
-        Err(error) => ConfigCheck::Invalid {
-            problems: config_error_problems(&error),
+        Err(error) => ConfigObservation {
+            check: ConfigCheck::Invalid {
+                problems: config_error_problems(&error),
+            },
+            queue_capacity: None,
         },
     }
+}
+
+#[cfg(test)]
+fn config_check(directory: &Path) -> ConfigCheck {
+    config_observation(directory).check
 }
 
 fn validation_problems(issues: &[ValidationIssue]) -> Vec<ConfigProblem> {
@@ -1273,9 +1353,21 @@ mod windows_probe {
 mod tests {
     use super::*;
 
+    fn healthy_probes() -> StaticProbes {
+        StaticProbes::new(
+            ServiceCheck::Running,
+            DriverCheck::Ready { major: 2, minor: 2 },
+            ConfigCheck::Valid,
+            ConflictReport::checked(),
+            FailOpenCheck::Ready {
+                queue_capacity: 4096,
+            },
+        )
+    }
+
     #[test]
     fn verdict_uses_the_worst_status() {
-        let mut report = run(&StaticProbes::test_fixture());
+        let mut report = run(&healthy_probes());
         assert_eq!(report.verdict(), DoctorVerdict::Healthy);
 
         report.service = ServiceCheck::Stopped;
@@ -1310,6 +1402,50 @@ mod tests {
             }
             other => panic!("expected invalid config, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn config_directory_prefers_the_copy_next_to_the_binary() {
+        let root =
+            std::env::temp_dir().join(format!("adpi-doctor-discovery-exe-{}", std::process::id()));
+        let exe = root.join("exe");
+        let program_data = root.join("program-data");
+        let current = root.join("current");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(exe.join("config")).unwrap();
+        std::fs::create_dir_all(program_data.join("config")).unwrap();
+        std::fs::create_dir_all(current.join("config")).unwrap();
+
+        let selected = first_existing_config_dir(config_dir_candidates(
+            Some(&exe),
+            Some(program_data.join("config")),
+            &current,
+        ));
+
+        assert_eq!(selected, exe.join("config"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_directory_falls_back_to_program_data_when_present() {
+        let root =
+            std::env::temp_dir().join(format!("adpi-doctor-discovery-pd-{}", std::process::id()));
+        let exe = root.join("exe");
+        let program_data = root.join("program-data");
+        let current = root.join("current");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&exe).unwrap();
+        std::fs::create_dir_all(program_data.join("config")).unwrap();
+        std::fs::create_dir_all(current.join("config")).unwrap();
+
+        let selected = first_existing_config_dir(config_dir_candidates(
+            Some(&exe),
+            Some(program_data.join("config")),
+            &current,
+        ));
+
+        assert_eq!(selected, program_data.join("config"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]
@@ -1402,11 +1538,11 @@ mod tests {
         let driver = std::env::temp_dir().join("adpi-absent-driver-for-fail-open.sys");
         let probes = SystemProbes::new(config, driver);
 
-        let check = probes.fail_open();
+        let report = run(&probes);
+        let check = report.fail_open;
 
         assert!(!matches!(check, FailOpenCheck::Ready { .. }), "{check:?}");
         assert_ne!(check.status(), CheckStatus::Ok);
-        assert_ne!(run(&probes).fail_open.status(), CheckStatus::Ok);
     }
 
     #[cfg(windows)]
