@@ -73,3 +73,79 @@ fn framed_request_round_trips_end_to_end() {
         Request::from_json(std::str::from_utf8(decode_frame(received).unwrap()).unwrap()).unwrap();
     assert_eq!(decoded, request);
 }
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use adpi_ipc::IpcTransport;
+
+struct ScriptedTransport {
+    replies: VecDeque<RecvFrame>,
+    polls: usize,
+}
+
+impl IpcTransport for ScriptedTransport {
+    fn send_frame(&mut self, _frame: &[u8]) -> Result<(), adpi_ipc::ProtocolError> {
+        Ok(())
+    }
+
+    fn recv_frame(&mut self) -> Result<RecvFrame, adpi_ipc::ProtocolError> {
+        self.polls += 1;
+        Ok(self.replies.pop_front().unwrap_or(RecvFrame::WouldBlock))
+    }
+
+    fn close(&mut self) {}
+}
+
+#[test]
+fn recv_frame_until_polls_through_would_block() {
+    let mut transport = ScriptedTransport {
+        replies: VecDeque::from([
+            RecvFrame::WouldBlock,
+            RecvFrame::WouldBlock,
+            RecvFrame::Frame(encode_frame(b"ready").unwrap()),
+        ]),
+        polls: 0,
+    };
+
+    let frame = transport
+        .recv_frame_until(Instant::now() + Duration::from_secs(2))
+        .expect("no transport error");
+
+    assert_eq!(frame.frame().unwrap(), &encode_frame(b"ready").unwrap()[..]);
+    assert_eq!(transport.polls, 3);
+}
+
+#[test]
+fn recv_frame_until_returns_would_block_at_the_deadline() {
+    let mut transport = ScriptedTransport {
+        replies: VecDeque::new(),
+        polls: 0,
+    };
+
+    let started = Instant::now();
+    let frame = transport
+        .recv_frame_until(started + Duration::from_millis(50))
+        .expect("a deadline is not a transport error");
+
+    assert_eq!(frame, RecvFrame::WouldBlock);
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(transport.polls > 1, "the default implementation must poll");
+}
+
+#[test]
+fn recv_frame_until_reports_closed_without_waiting() {
+    let mut transport = ScriptedTransport {
+        replies: VecDeque::from([RecvFrame::Closed]),
+        polls: 0,
+    };
+
+    let started = Instant::now();
+    let frame = transport
+        .recv_frame_until(started + Duration::from_secs(5))
+        .expect("closed is a state, not an error");
+
+    assert_eq!(frame, RecvFrame::Closed);
+    assert!(started.elapsed() < Duration::from_millis(500));
+}

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use adpi_config::canonical_domain_pattern;
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
     MAX_FRAME_SIZE, PROTOCOL_VERSION,
@@ -107,6 +108,15 @@ fn error(code: &str, message: impl Into<String>) -> ErrorPayload {
         code: code.to_owned(),
         message: message.into(),
     }
+}
+
+/// Канонизирует домен или wildcard тем же правилом, что и config-файлы.
+///
+/// Список доменов и работающий pipeline обязаны сравнивать одинаковые ключи,
+/// поэтому exact-домен и ведущий wildcard ("*.suffix") проходят через
+/// `canonical_domain_pattern`, а не через строгий `DomainName::parse`.
+fn canonical_domain(value: &str) -> Result<String, ErrorPayload> {
+    canonical_domain_pattern(value).map_err(|message| error("invalid_domain", message))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -547,14 +557,12 @@ impl App for ServiceApp {
         match command {
             DomainCommand::List => {}
             DomainCommand::Add(domain) => {
-                let domain = DomainName::parse(domain)
-                    .map_err(|error| self::error("invalid_domain", error.to_string()))?;
-                lock(&self.domains).insert(domain.as_str().to_owned());
+                let domain = canonical_domain(domain)?;
+                lock(&self.domains).insert(domain);
             }
             DomainCommand::Remove(domain) => {
-                let domain = DomainName::parse(domain)
-                    .map_err(|error| self::error("invalid_domain", error.to_string()))?;
-                lock(&self.domains).remove(domain.as_str());
+                let domain = canonical_domain(domain)?;
+                lock(&self.domains).remove(&domain);
             }
         }
         Ok(self.domains_json())

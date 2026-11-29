@@ -6,7 +6,7 @@
 
 #![cfg(windows)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
@@ -84,6 +84,37 @@ impl TestServer {
         let stop = server.stop_handle();
         let thread = thread::spawn(move || {
             let result = server.run(move |payload, identity| handler(payload, identity));
+            if let Err(error) = &result {
+                eprintln!("server error: {error:?}");
+            }
+            result
+        });
+        Self {
+            name,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    fn start_until<P>(handler: Handler, predicate: P) -> Self
+    where
+        P: Fn() -> bool + Send + Sync + 'static,
+    {
+        let name = unique_name();
+        let acl = PipeAcl::new(current_user_sid().expect("current user SID")).expect("valid ACL");
+        let server = PipeServer::bind_with_name_limits(
+            &name,
+            acl,
+            DEFAULT_MAX_INSTANCES,
+            PipeLimits::default(),
+        )
+        .expect("pipe instance is created");
+        let stop = server.stop_handle();
+        let thread = thread::spawn(move || {
+            let result = server.run_until(
+                move |payload, identity| handler(payload, identity),
+                predicate,
+            );
             if let Err(error) = &result {
                 eprintln!("server error: {error:?}");
             }
@@ -397,4 +428,35 @@ fn client_write_timeout_is_bounded() {
             operation: "WriteFile"
         }
     ));
+}
+
+#[test]
+fn shutdown_ack_is_flushed_before_the_server_stops() {
+    let requested = Arc::new(AtomicBool::new(false));
+    let handler_flag = Arc::clone(&requested);
+    let handler: Handler = Arc::new(move |payload: &[u8], identity: &ClientIdentity| {
+        let response = echo(payload, identity);
+        handler_flag.store(true, Ordering::Release);
+        response
+    });
+    let predicate_flag = Arc::clone(&requested);
+    let server = TestServer::start_until(handler, move || predicate_flag.load(Ordering::Acquire));
+
+    let mut client = server.client();
+    let response = round_trip(&mut client, 61, r#""shutdown""#);
+
+    assert_eq!(response.request_id, 61);
+    assert_eq!(
+        response.result.expect("shutdown is acknowledged")["command"],
+        serde_json::json!("shutdown")
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !server.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        server.is_finished(),
+        "the server must stop only after the acknowledgement is written"
+    );
 }

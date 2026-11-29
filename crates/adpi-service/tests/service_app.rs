@@ -128,3 +128,52 @@ fn ipc_pause_and_resume_are_routed_through_the_attached_control() {
         vec!["pause".to_owned(), "resume".to_owned()]
     );
 }
+
+#[test]
+fn wildcard_domains_use_the_config_canonical_form() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+
+    let added = dispatch(
+        &app,
+        &request(
+            10,
+            Command::Domains(DomainCommand::Add("*.Example.COM.".to_owned())),
+        ),
+    );
+    let value = added.result.expect("wildcard is accepted");
+    assert_eq!(value["domains"], serde_json::json!(["*.example.com"]));
+    assert_eq!(value["count"], serde_json::json!(1));
+
+    let removed = dispatch(
+        &app,
+        &request(
+            11,
+            Command::Domains(DomainCommand::Remove("*.example.com".to_owned())),
+        ),
+    );
+    assert_eq!(removed.result.unwrap()["count"], serde_json::json!(0));
+}
+
+#[test]
+fn wildcard_domains_outside_the_canonical_form_are_rejected() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+
+    for (id, pattern) in [
+        (20, "*example.com"),
+        (21, "*."),
+        (22, "a.*.example.com"),
+        (23, "**.example.com"),
+    ] {
+        let response = dispatch(
+            &app,
+            &request(id, Command::Domains(DomainCommand::Add(pattern.to_owned()))),
+        );
+        assert_eq!(
+            response.result.expect_err("invalid wildcard").code,
+            "invalid_domain",
+            "{pattern} must be rejected",
+        );
+    }
+}
