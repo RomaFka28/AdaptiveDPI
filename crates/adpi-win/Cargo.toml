@@ -12,6 +12,8 @@ adpi-config.workspace = true
 adpi-core.workspace = true
 adpi-model.workspace = true
 adpi-packet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

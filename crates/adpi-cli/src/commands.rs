@@ -12,6 +12,8 @@ use adpi_model::DomainName;
 
 const REQUEST_ID: u64 = 1;
 
+pub mod doctor;
+
 /// Код выхода CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitCode {

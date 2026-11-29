@@ -9,6 +9,7 @@ dependencies = [
  "adpi-config",
  "adpi-ipc",
  "adpi-model",
+ "adpi-win",
  "serde_json",
 ]
 
@@ -78,6 +79,8 @@ dependencies = [
  "adpi-core",
  "adpi-model",
  "adpi-packet",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -19,17 +19,35 @@
 
 #[allow(unsafe_code)]
 pub mod addr;
+pub mod audit;
 pub mod binding;
 pub mod checksum;
 #[allow(unsafe_code)]
 pub mod divert;
+pub mod doctor;
 pub mod filter;
+pub mod metrics;
 pub mod watchdog;
 
 pub use addr::{from_packet_addr, to_packet_addr};
+pub use audit::{
+    AuditError, AuditLogger, EventLevel, EventLogError, EventLogRecord, EventLogWriter,
+    FakeEventLog, LogSink, PrivacyPolicy, RollingFileLog, DEFAULT_LOG_FILE, DEFAULT_MAX_LOG_BYTES,
+    EVENT_LOG_SOURCE,
+};
 pub use checksum::{inspect as inspect_checksums, ChecksumState};
 pub use divert::{
     AdapterStats, DivertError, WinDivertBinding, WindowsPacketSink, WindowsPacketSource,
 };
+pub use doctor::{
+    run as run_doctor, CheckStatus, ConfigCheck, ConfigProblem, ConflictReport, DoctorProbes,
+    DoctorReport, DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck, StaticProbes,
+    SystemProbes, DRIVER_FILE,
+};
 pub use filter::build_filter;
+pub use metrics::{
+    LatencySnapshot, LocalMetrics, MetricsSnapshot, FAILURE_METRIC, FAIL_OPEN_METRIC,
+    LATENCY_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC,
+    TELEMETRY_ENABLED,
+};
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};
