@@ -15,7 +15,7 @@ use adpi_model::{
 use adpi_packet::PacketView;
 use adpi_strategies::{OutPacket, TransformPlan};
 
-use crate::classify::{classify_by_ip, HTTP_PORT, TLS_PORT};
+use crate::classify::{classify_by_ip, segment_outcome, SegmentOutcome, HTTP_PORT, TLS_PORT};
 pub use crate::decision::{PipelineConfig, PipelineStep};
 use crate::flow_table::{FlowTable, FlowTableConfig, FlowUpdate};
 use crate::traits::{Clock, Controller, DomainResolver, Metrics, PacketSink, PacketSource};
@@ -207,7 +207,11 @@ where
             .lookup(&key, started)
             .and_then(|entry| entry.domain())
             .cloned();
-        if domain.is_none() {
+        let incomplete = matches!(
+            segment_outcome(key.dst_port, payload),
+            SegmentOutcome::Incomplete
+        );
+        if domain.is_none() && !payload.is_empty() && !incomplete {
             let cached = classify_by_ip(&self.resolver, IpAddr::V4(view.ipv4().dst));
             if cached.is_known() {
                 domain = cached.domain().cloned();

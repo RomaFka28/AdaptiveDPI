@@ -491,3 +491,35 @@ impl Controller for UnknownStrategyController {
 
     fn observe(&self, _event: &AuditEvent) {}
 }
+
+#[test]
+fn resolver_does_not_preempt_later_sni_or_host() {
+    let syn = generate::tcp_packet(80, 1, 0x02, b"");
+    let request = generate::http_get(generate::ALLOWED_HOST, 2);
+    let mut resolver = InMemoryResolver::new();
+    resolver.insert(
+        IpAddr::V4(generate::SERVER_IP.into()),
+        DomainName::parse(generate::ALLOWED_HOST).unwrap(),
+    );
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, request]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        resolver,
+    )
+    .with_controller(AllowController {
+        strategy: StrategyId::new("split"),
+    });
+
+    match pipeline.run_next().unwrap() {
+        PipelineStep::Forwarded(_) => {}
+        PipelineStep::Injected(plan) => assert!(plan.is_fail_open()),
+        PipelineStep::Shutdown => panic!("SYN must be processed"),
+    }
+    match pipeline.run_next().unwrap() {
+        PipelineStep::Injected(plan) => assert_eq!(plan.outputs.len(), 2),
+        other => panic!("expected HTTP request transform, got {other:?}"),
+    }
+}
