@@ -2151,6 +2151,12 @@ impl ScriptWindivertVerifier {
         let files = vec![dll, sys, license, notice, source_offer];
         reject_unexpected_binaries(&package_root, anchor)?;
 
+        let observed_thumbprint = result
+            .files
+            .iter()
+            .find(|file| file.name.eq_ignore_ascii_case(&anchor.x64.sys_name))
+            .and_then(|file| file.publisher_thumbprint.clone())
+            .ok_or_else(|| io_error("the WinDivert verifier reported no SYS thumbprint"))?;
         Ok(VerifiedWindivertPackage::new(
             kind,
             if kind == WindivertPackageKind::Zip {
@@ -2165,7 +2171,7 @@ impl ScriptWindivertVerifier {
             },
             package_root,
             files,
-            anchor.x64.publisher_thumbprint.clone(),
+            observed_thumbprint,
         )
         .with_documents_root(documents)
         .with_warnings(result.warnings.clone())
@@ -2220,6 +2226,10 @@ struct ScriptFile {
     relative_path: String,
     sha256: String,
     size: u64,
+    #[serde(default)]
+    authenticode: Option<String>,
+    #[serde(default)]
+    publisher_thumbprint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2308,6 +2318,34 @@ fn validate_script_result(
                 "the WinDivert verifier reported {matches} copies of {name:?}"
             )));
         }
+    }
+    let dll = result
+        .files
+        .iter()
+        .find(|file| file.name.eq_ignore_ascii_case(&anchor.x64.dll_name))
+        .ok_or_else(|| io_error("the WinDivert verifier reported no DLL"))?;
+    let sys = result
+        .files
+        .iter()
+        .find(|file| file.name.eq_ignore_ascii_case(&anchor.x64.sys_name))
+        .ok_or_else(|| io_error("the WinDivert verifier reported no SYS"))?;
+    // The protected Task 8 script is the signature authority. Rust checks its
+    // reported Authenticode state and publisher thumbprint against the pinned
+    // anchor instead of pretending to perform a second signature check.
+    if dll.authenticode.as_deref() != Some(anchor.x64.dll_authenticode.as_str()) {
+        return Err(io_error(
+            "the WinDivert verifier reported an unexpected DLL Authenticode state",
+        ));
+    }
+    if sys.authenticode.as_deref() != Some("Valid") {
+        return Err(io_error(
+            "the WinDivert verifier did not report a Valid SYS signature",
+        ));
+    }
+    if sys.publisher_thumbprint.as_deref() != Some(anchor.x64.publisher_thumbprint.as_str()) {
+        return Err(io_error(
+            "the WinDivert verifier reported a different publisher thumbprint",
+        ));
     }
     if !result
         .documents

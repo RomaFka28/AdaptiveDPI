@@ -146,6 +146,8 @@ function New-Anchor($Fixture, [byte[]]$DllBytes, [byte[]]$SysBytes, [byte[]]$Pac
             allowed_extra_binary_names = @()
         }
         license_file       = 'LICENSE'
+        license_size       = $licenseBytes.Length
+        license_sha256     = Get-Sha256Hex $licenseBytes
         source_offer_file  = 'SOURCE-OFFER.txt'
         notice_file        = 'NOTICE.txt'
         notes              = 'Synthetic fixture: no official WinDivert binary is used.'
@@ -543,14 +545,40 @@ try {
         Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'LGPL license file'
     }
 
+    Assert-Case 'LICENSE SHA-256 mismatch fails closed' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes)
+        $anchor = New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip))
+        $anchor['license_sha256'] = '0' * 64
+        $anchorPath = Write-Anchor $root $anchor
+        Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'LICENSE SHA-256 mismatch'
+    }
+
+    Assert-Case 'LICENSE size mismatch fails closed' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes)
+        $anchor = New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip))
+        $anchor['license_size'] = [uint64]$anchor['license_size'] + 1
+        $anchorPath = Write-Anchor $root $anchor
+        Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'LICENSE size mismatch'
+    }
+
     Assert-Case 'license without LGPL marker fails closed' {
         $fixture = Get-SignedFixture
         $root = New-TestRoot
         $zip = Join-Path $root 'package.zip'
         $entries = New-Entries $fixture.Bytes $fixture.Bytes @('license')
-        $entries += @{ Name = 'LICENSE'; Bytes = [System.Text.Encoding]::UTF8.GetBytes('proprietary license without the required notice') }
+        $proprietary = [System.Text.Encoding]::UTF8.GetBytes('proprietary license without the required notice')
+        $entries += @{ Name = 'LICENSE'; Bytes = $proprietary }
         New-Zip $zip $entries
-        $anchorPath = Write-Anchor $root (New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip)))
+        $anchor = New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip))
+        $anchor['license_size'] = $proprietary.Length
+        $anchor['license_sha256'] = Get-Sha256Hex $proprietary
+        $anchorPath = Write-Anchor $root $anchor
         Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'LGPL'
     }
 

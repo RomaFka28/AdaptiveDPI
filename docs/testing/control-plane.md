@@ -55,7 +55,7 @@ SCM; `uninstall` читает `install.json` и записанные пути, �
 | config validate | `.\adpi-cli.exe config validate .` | локальная схема и семантика трёх TOML; exit 0, предупреждения миграции в stderr |
 | config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML; служба применяет кандидат через FileConfigStore и возвращает `scope=control_plane`, `old_version`, `new_version`, `warnings`, `applied=false`. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Неверный кандидат сохраняет активный снимок и даёт `invalid_config` |
 | stop (SCM) | `.\adpi-cli.exe stop` | локальный SCM, требует администратора; ждёт `stopped`, exit 0, `service state: stopped`. `sc.exe stop AdaptiveDPI` — альтернатива; `shutdown` остаётся терминальной IPC-командой администратора |
-| uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером установки и только записанные файлы; exit 0, `service uninstalled` и пути. Без `install.json` — `install_record`. WinDivert/zapret/routes/DNS не трогаются |
+| uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером установки, записанные файлы AdaptiveDPI и WinDivert-файлы из `windivert.json` только после сверки с pinned anchor; чужие/изменённые файлы сохраняются в `preserved_files`. Без `install.json` — `install_record`. Zapret/routes/DNS не трогаются |
 | update | `.\adpi-cli.exe update --check` | exit 1, `update_unavailable`: pinned release transport и verifier не подключены |
 
 Схема `DoctorReport` одинакова для `doctor --local` и IPC-пути: `service`,

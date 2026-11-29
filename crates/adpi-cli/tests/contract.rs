@@ -89,13 +89,15 @@ fn install_and_uninstall_plans_do_not_touch_foreign_components() {
     let install = ServiceInstallPlan;
     assert_eq!(install.service_name(), "AdaptiveDPI");
     assert!(install.demand_start());
-    assert!(!install.installs_windivert());
+    assert!(install.installs_windivert());
+    assert!(!install.installs_windivert_by_default());
     assert!(!install.render().contains("not implemented"));
     assert!(install.render().contains("portable package"));
 
     let uninstall = ServiceUninstallPlan;
     assert_eq!(uninstall.service_name(), "AdaptiveDPI");
-    assert!(!uninstall.removes_windivert());
+    assert!(uninstall.removes_windivert());
+    assert!(!uninstall.removes_foreign_windivert());
     assert!(!uninstall.removes_zapret());
     assert!(!uninstall.removes_routes());
     assert!(!uninstall.removes_dns());

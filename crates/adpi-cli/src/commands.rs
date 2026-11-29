@@ -907,9 +907,18 @@ impl ServiceInstallPlan {
         true
     }
 
-    /// Установщик не трогает WinDivert.
+    /// Установщик поддерживает opt-in установку WinDivert из проверенного ZIP.
+    ///
+    /// Автоматически WinDivert не устанавливается: нужен явный
+    /// `ADPI_WINDIVERT_PACKAGE`.
     #[must_use]
     pub const fn installs_windivert(&self) -> bool {
+        true
+    }
+
+    /// По умолчанию WinDivert не трогается.
+    #[must_use]
+    pub const fn installs_windivert_by_default(&self) -> bool {
         false
     }
 
@@ -942,9 +951,16 @@ impl ServiceUninstallPlan {
         "AdaptiveDPI"
     }
 
-    /// Не удалять чужой WinDivert.
+    /// Удаляет только записанные этой установкой WinDivert-файлы; чужие
+    /// сохраняются.
     #[must_use]
     pub const fn removes_windivert(&self) -> bool {
+        true
+    }
+
+    /// Чужие WinDivert-компоненты не удаляются.
+    #[must_use]
+    pub const fn removes_foreign_windivert(&self) -> bool {
         false
     }
 

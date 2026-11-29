@@ -1393,3 +1393,22 @@ fn a_corrupt_windivert_record_blocks_before_service_or_event_log_deletion() {
     assert!(!fixture.install_root().exists());
     assert!(!fixture.data_root().exists());
 }
+
+#[test]
+fn uninstall_accepts_a_case_only_service_binary_rename() {
+    let fixture = Fixture::new("case-only-service-binary");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    let binary = fixture.install_root().join(SERVICE_BINARY_FILE);
+    let upper = fixture
+        .install_root()
+        .join(SERVICE_BINARY_FILE.to_ascii_uppercase());
+    std::fs::rename(&binary, &upper).expect("case-only rename");
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the case-only service binary belongs to this install");
+
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}

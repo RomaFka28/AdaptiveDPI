@@ -432,6 +432,8 @@ foreach ($name in $allowedExtra) {
 }
 
 $licenseName = Get-RequiredString $anchor 'license_file' 'trust anchor'
+$licenseSize = Get-PositiveSize (Get-Field $anchor 'license_size') 'trust anchor.license_size'
+$licenseHash = Assert-Sha256 (Get-RequiredString $anchor 'license_sha256' 'trust anchor') 'trust anchor.license_sha256'
 $offerName = Get-RequiredString $anchor 'source_offer_file' 'trust anchor'
 $noticeName = Get-RequiredString $anchor 'notice_file' 'trust anchor'
 Assert-FlatName $licenseName 'trust anchor.license_file' | Out-Null
@@ -529,6 +531,7 @@ try {
     # LGPL licence is part of the package and must not be substituted.
     $licenseDoc = Get-Document $licenseName $packageMap $null
     if ($null -eq $licenseDoc) { Fail "missing LGPL license file '$licenseName'" }
+    Assert-FilePin $licenseDoc $licenseHash $licenseSize $licenseName | Out-Null
     $licenseText = [System.IO.File]::ReadAllText($licenseDoc.FullName)
     if ($licenseText -notmatch 'lesser general public license|lgpl') {
         Fail "license file '$licenseName' does not contain an LGPL notice"

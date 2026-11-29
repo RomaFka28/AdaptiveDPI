@@ -1025,7 +1025,10 @@ fn verify_root_entries(
                 root.display()
             )));
         };
-        if !allowed.contains(&name) {
+        if !allowed
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
+        {
             return Err(record_error(format!(
                 "{} contains {name:?}, which this install did not create",
                 root.display()

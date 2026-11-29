@@ -1159,6 +1159,7 @@ impl ScriptFixture {
             "unverified-directory",
             "empty",
             "unverified-false",
+            "wrong-thumbprint",
         ] {
             let script = protected.join(format!("verify-{mode}.ps1"));
             std::fs::write(&script, SCRIPT_BODY.replace("__MODE__", mode))
@@ -1206,14 +1207,15 @@ $payload = [ordered]@{
     package_sha256_verified = $true
     warnings = @($PackagePath)
     files = @(
-        [ordered]@{ name = $anchor.x64.dll_name; relative_path = $anchor.x64.dll_name; sha256 = $anchor.x64.dll_sha256; size = [uint64]$anchor.x64.dll_size },
-        [ordered]@{ name = $anchor.x64.sys_name; relative_path = $anchor.x64.sys_name; sha256 = $anchor.x64.sys_sha256; size = [uint64]$anchor.x64.sys_size }
+        [ordered]@{ name = $anchor.x64.dll_name; relative_path = $anchor.x64.dll_name; sha256 = $anchor.x64.dll_sha256; size = [uint64]$anchor.x64.dll_size; authenticode = $anchor.x64.dll_authenticode },
+        [ordered]@{ name = $anchor.x64.sys_name; relative_path = $anchor.x64.sys_name; sha256 = $anchor.x64.sys_sha256; size = [uint64]$anchor.x64.sys_size; authenticode = $anchor.x64.sys_authenticode; publisher_thumbprint = $anchor.x64.publisher_thumbprint }
     )
     documents = [ordered]@{ license = $anchor.license_file; source_offer = $anchor.source_offer_file; notice = $anchor.notice_file }
 }
 if ($mode -eq 'unverified-directory') { $payload.package_type = 'unverified-directory'; $payload.package_sha256_verified = $false }
 if ($mode -eq 'empty') { $payload.files = @() }
 if ($mode -eq 'unverified-false') { $payload.package_sha256_verified = $false }
+if ($mode -eq 'wrong-thumbprint') { $payload.files[1].publisher_thumbprint = '0' * 40 }
 $payload | ConvertTo-Json -Depth 6
 "#;
 
@@ -1252,6 +1254,7 @@ fn the_production_script_verifier_fails_closed_on_bad_script_results() {
         "unverified-directory",
         "empty",
         "unverified-false",
+        "wrong-thumbprint",
     ] {
         let mut fixture = ScriptFixture::new("script-negative");
         fixture.set_mode(mode);
