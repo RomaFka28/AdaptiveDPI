@@ -7,7 +7,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use adpi_core::{CircuitBreaker, SelectionPolicy, Selector};
+use adpi_core::{Breaker, BreakerConfig, CircuitBreaker, SelectionPolicy, Selector};
 use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
 
 const ROUNDS: u16 = 40;
@@ -22,7 +22,9 @@ enum Signal {
 }
 
 /// Fixed noise cycle. Failures are isolated by successes so the breaker never
-/// sees three consecutive failures, which mirrors sparse RST or timeout noise.
+/// sees a series of three failures, which mirrors sparse RST, retransmission or
+/// timeout noise. RST, retransmission and timeout are all indirect failure
+/// signals, exactly as the spec warns.
 const NOISE: [Signal; 10] = [
     Signal::Ok,
     Signal::Rst,
@@ -54,18 +56,29 @@ fn flow(port: u16) -> FlowKey {
     )
 }
 
+/// Deterministic latency jitter: 3..=9 ms depending on round and position.
+///
+/// Real handshakes never report a constant latency, so the simulation must not
+/// either. No randomness is involved and every run is reproducible.
+fn jitter(round: u16, offset: usize) -> Duration {
+    Duration::from_millis(3 + (u64::from(round) + offset as u64) % 7)
+}
+
 fn apply(
     selector: &mut Selector,
     domain: &DomainName,
     strategy: &StrategyId,
     signal: Signal,
+    latency: Duration,
     now: Duration,
 ) {
     match signal {
-        Signal::Ok => selector.record_success(domain, strategy, Duration::from_millis(4), now),
-        Signal::Rst => selector.record_failure(domain, strategy, Duration::from_millis(4), now),
+        Signal::Ok => selector.record_success(domain, strategy, latency, now),
+        Signal::Rst => selector.record_failure(domain, strategy, latency, now),
+        // A retransmission means the first attempt was lost or filtered: it is
+        // a failure signal, not a slow success.
         Signal::Retransmission => {
-            selector.record_success(domain, strategy, Duration::from_millis(40), now);
+            selector.record_failure(domain, strategy, latency + Duration::from_millis(40), now);
         }
         Signal::Timeout => {
             selector.record_failure(domain, strategy, Duration::from_millis(200), now);
@@ -92,8 +105,23 @@ fn noisy_rst_retransmission_and_timeout_do_not_flap() {
                 // A small phase shift keeps the two strategies statistically
                 // similar without ever giving one a sustained advantage.
                 let shifted = NOISE[(offset + index) % NOISE.len()];
-                apply(&mut selector, example, &candidates[0], *signal, now);
-                apply(&mut selector, example, &candidates[1], shifted, now);
+                let latency = jitter(round, offset);
+                apply(
+                    &mut selector,
+                    example,
+                    &candidates[0],
+                    *signal,
+                    latency,
+                    now,
+                );
+                apply(
+                    &mut selector,
+                    example,
+                    &candidates[1],
+                    shifted,
+                    latency,
+                    now,
+                );
             }
 
             let decision = selector.decide(&flow(1_000 + round), example, &candidates, now);
@@ -170,5 +198,31 @@ fn global_degradation_moves_all_domains_to_direct() {
         selector.decide(&flow(16), &fresh, &candidates, Duration::from_secs(350)),
         Decision::Direct,
         "global degradation covers domains that never failed themselves"
+    );
+}
+
+#[test]
+fn failures_separated_by_success_do_not_open_the_breaker() {
+    // Starting hypothesis in the plan was "3 failures / 60 s". The implemented
+    // rule is a *series*: any success resets the failure window, so three
+    // failures scattered across the window with successes between them must not
+    // open the breaker. See breaker.rs for the documented deviation.
+    let mut breaker = Breaker::new(BreakerConfig::default());
+    breaker.record_failure(Duration::from_secs(1));
+    breaker.record_success(Duration::from_secs(2));
+    breaker.record_failure(Duration::from_secs(10));
+    breaker.record_success(Duration::from_secs(11));
+    breaker.record_failure(Duration::from_secs(20));
+
+    assert_eq!(breaker.state(), CircuitBreaker::Closed);
+    assert_eq!(breaker.failures_in_window(Duration::from_secs(20)), 1);
+    assert!(breaker.permits(Duration::from_secs(21)));
+
+    for second in 30..33 {
+        breaker.record_failure(Duration::from_secs(second));
+    }
+    assert!(
+        matches!(breaker.state(), CircuitBreaker::Open(_)),
+        "an unbroken series of three failures still opens the breaker"
     );
 }

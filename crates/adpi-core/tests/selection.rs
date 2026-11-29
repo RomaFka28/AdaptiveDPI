@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use adpi_core::{
     AttemptOutcome, Breaker, BreakerConfig, CircuitBreaker, DomainState, SelectionPolicy, Selector,
-    StrategyScore, SwitchBudget, LATENCY_BUDGET, MIN_SCORE_SAMPLES, WILSON_Z,
+    StrategyScore, SwitchBudget, DEFAULT_HYSTERESIS, LATENCY_BUDGET, MIN_SCORE_SAMPLES, WILSON_Z,
 };
 use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
 
@@ -232,6 +232,8 @@ fn selection_policy_defaults_match_the_starting_hypothesis() {
     assert_eq!(policy.global_breaker.failures, 12);
     assert_eq!(policy.pin_capacity, 4_096);
     assert_eq!(policy.pin_ttl, Duration::from_secs(120));
+    assert_eq!(policy.domain_capacity, 4_096);
+    assert_eq!(policy.domain_ttl, Duration::from_secs(3_600));
 }
 
 // ---------------------------------------------------------------------------
@@ -424,7 +426,7 @@ fn failed_strategy_does_not_block_alternative_candidates() {
     let candidates = [strategy("tcp_split"), strategy("fake_tls")];
     selector.ensure_domain(&example, &candidates, Duration::ZERO);
 
-    for second in 1..=3 {
+    for second in 110..=112 {
         selector.record_failure(
             &example,
             &candidates[0],
@@ -435,7 +437,7 @@ fn failed_strategy_does_not_block_alternative_candidates() {
 
     let probe = flow(70);
     assert_eq!(
-        selector.decide(&probe, &example, &candidates, Duration::from_secs(10)),
+        selector.decide(&probe, &example, &candidates, Duration::from_secs(120)),
         Decision::Probe(candidates[1].clone()),
         "a failed strategy must not block an untested alternative"
     );
@@ -516,7 +518,12 @@ fn low_sample_candidate_is_probed_without_switching_current() {
 
 #[test]
 fn per_flow_pin_holds_until_handshake_completion() {
-    let mut selector = Selector::new(SelectionPolicy::default());
+    // The scenario reaches t=120 s; the pin must stay live for the whole
+    // handshake, so the test opts out of the default 120 s read TTL.
+    let mut selector = Selector::new(SelectionPolicy {
+        pin_ttl: Duration::from_secs(3_600),
+        ..SelectionPolicy::default()
+    });
     let example = domain("example.com");
     let candidates = [strategy("tcp_split"), strategy("fake_tls")];
     selector.ensure_domain(&example, &candidates, Duration::ZERO);
@@ -847,7 +854,7 @@ fn recovery_promotes_a_proven_alternative_despite_stale_current_score() {
     for _ in 0..5 {
         selector.record_success(&example, &candidates[1], millis(2), Duration::ZERO);
     }
-    for second in 1..=3 {
+    for second in 118..=120 {
         selector.record_failure(
             &example,
             &candidates[0],
@@ -860,6 +867,16 @@ fn recovery_promotes_a_proven_alternative_despite_stale_current_score() {
         selector.decide(&flow(87), &example, &candidates, Duration::from_secs(120)),
         Decision::Apply(candidates[1].clone()),
         "an unavailable current strategy must not keep a stale high-score baseline"
+    );
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .unwrap()
+            .breaker(&candidates[0])
+            .unwrap()
+            .state(),
+        CircuitBreaker::Open(Duration::from_secs(180)),
+        "recovery only takes the fast path while the current cooldown still blocks"
     );
 }
 
@@ -1185,7 +1202,12 @@ fn a_pinned_flow_survives_a_half_open_probe_in_flight() {
 }
 #[test]
 fn a_pinned_flow_does_not_consume_the_global_probe() {
-    let mut selector = Selector::new(SelectionPolicy::default());
+    // The global cooldown ends at t=162 s, past the default pin TTL: the pin
+    // must stay live for the scenario, so this test uses a longer TTL.
+    let mut selector = Selector::new(SelectionPolicy {
+        pin_ttl: Duration::from_secs(3_600),
+        ..SelectionPolicy::default()
+    });
     let candidates = [strategy("tcp_split")];
     let healthy = domain("healthy.example");
     let pinned = flow(38);
@@ -1265,7 +1287,7 @@ fn a_pin_is_dropped_when_its_strategy_leaves_the_candidates() {
 }
 
 #[test]
-fn unknown_domain_returns_direct_without_state() {
+fn empty_candidates_do_not_create_domain_state() {
     let mut selector = Selector::new(SelectionPolicy::default());
     let unknown = domain("unknown.example");
 
@@ -1273,10 +1295,427 @@ fn unknown_domain_returns_direct_without_state() {
         selector.decide(&flow(14), &unknown, &[], Duration::ZERO),
         Decision::Direct
     );
+    assert!(
+        selector.domain_state(&unknown).is_none(),
+        "a Direct decision with no candidates must not allocate domain state"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Third-review regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn global_half_open_probe_does_not_reserve_domain_probes() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let candidates = [strategy("tcp_split")];
+    let domains = [
+        domain("a.example"),
+        domain("b.example"),
+        domain("c.example"),
+        domain("d.example"),
+    ];
+
+    for example in &domains {
+        selector.ensure_domain(example, &candidates, Duration::ZERO);
+        for second in 0..3 {
+            selector.record_failure(
+                example,
+                &candidates[0],
+                millis(5),
+                Duration::from_secs(100 + second),
+            );
+        }
+    }
+    assert_eq!(
+        selector.global_breaker().state(),
+        CircuitBreaker::Open(Duration::from_secs(162))
+    );
+
+    // The global cooldown expires: exactly one domain may take the global probe.
+    assert_eq!(
+        selector.decide(
+            &flow(90),
+            &domains[0],
+            &candidates,
+            Duration::from_secs(162)
+        ),
+        Decision::Probe(candidates[0].clone())
+    );
+    for (index, example) in domains.iter().enumerate().skip(1) {
+        assert_eq!(
+            selector.decide(
+                &flow(91 + index as u16),
+                example,
+                &candidates,
+                Duration::from_secs(162)
+            ),
+            Decision::Direct,
+            "{example} must not reserve a domain probe while the global probe is in flight"
+        );
+    }
+
+    // The global probe expires without an outcome; the global breaker reopens.
+    assert_eq!(
+        selector.decide(
+            &flow(95),
+            &domains[1],
+            &candidates,
+            Duration::from_secs(172)
+        ),
+        Decision::Direct
+    );
+    assert_eq!(
+        selector.global_breaker().state(),
+        CircuitBreaker::Open(Duration::from_secs(232))
+    );
+
+    // After the next cooldown the untouched domain gets a clean probe. A
+    // phantom reservation must not have reopened its breaker with a failure
+    // that no flow ever produced.
+    assert_eq!(
+        selector.decide(
+            &flow(96),
+            &domains[1],
+            &candidates,
+            Duration::from_secs(232)
+        ),
+        Decision::Probe(candidates[0].clone())
+    );
     assert_eq!(
         selector
-            .domain_state(&unknown)
-            .and_then(DomainState::current),
-        None
+            .domain_state(&domains[1])
+            .unwrap()
+            .breaker(&candidates[0])
+            .unwrap()
+            .state(),
+        CircuitBreaker::HalfOpen
     );
+}
+
+#[test]
+fn fresh_failures_outweigh_a_long_success_history() {
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        breaker: BreakerConfig {
+            failures: 100,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for _ in 0..100 {
+        selector.record_success(&example, &candidates[0], millis(1), Duration::ZERO);
+    }
+    for second in 100..103 {
+        // Fast RST-like failures: latency must not be what makes the history
+        // look stale, only the raw success count.
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    for second in 110..120 {
+        selector.record_success(
+            &example,
+            &candidates[1],
+            millis(1),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(97), &example, &candidates, Duration::from_secs(200)),
+        Decision::Apply(candidates[1].clone()),
+        "recent failures must outweigh a stale lifetime success count"
+    );
+}
+
+#[test]
+fn half_open_current_does_not_bypass_the_normal_comparison() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[0], millis(1), Duration::ZERO);
+    }
+    for _ in 0..10 {
+        selector.record_success(&example, &candidates[1], Duration::ZERO, Duration::ZERO);
+    }
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    // The cooldown has elapsed, so the current strategy is HalfOpen rather than
+    // blocked. A candidate above the bare hysteresis threshold must not skip
+    // the half-open probe of the current strategy.
+    assert_eq!(
+        selector.decide(&flow(98), &example, &candidates, Duration::from_secs(64)),
+        Decision::Probe(candidates[0].clone())
+    );
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .and_then(DomainState::current),
+        Some(&candidates[0])
+    );
+}
+
+#[test]
+fn failed_global_probe_reopens_the_global_breaker() {
+    let policy = SelectionPolicy {
+        global_breaker: BreakerConfig {
+            failures: 1,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    selector.record_failure(&example, &candidates[0], millis(5), Duration::ZERO);
+    assert_eq!(
+        selector.global_breaker().state(),
+        CircuitBreaker::Open(Duration::from_secs(60))
+    );
+
+    let probe = flow(99);
+    assert_eq!(
+        selector.decide(&probe, &example, &candidates, Duration::from_secs(60)),
+        Decision::Probe(candidates[0].clone())
+    );
+    selector.record_failure_for_flow(
+        &probe,
+        &example,
+        &candidates[0],
+        millis(5),
+        Duration::from_secs(61),
+    );
+
+    assert_eq!(
+        selector.global_breaker().state(),
+        CircuitBreaker::Open(Duration::from_secs(121)),
+        "a failed half-open probe is real global degradation"
+    );
+}
+
+#[test]
+fn last_change_tracks_only_real_transitions() {
+    let mut breaker = Breaker::new(BreakerConfig::default());
+    assert_eq!(breaker.last_change(), Duration::ZERO);
+
+    breaker.record_success(Duration::from_secs(5));
+    assert_eq!(
+        breaker.last_change(),
+        Duration::ZERO,
+        "a success on a closed breaker is not a transition"
+    );
+
+    for second in 1..=3 {
+        breaker.record_failure(Duration::from_secs(second));
+    }
+    assert_eq!(breaker.last_change(), Duration::from_secs(3));
+
+    breaker.record_failure(Duration::from_secs(4));
+    assert_eq!(
+        breaker.last_change(),
+        Duration::from_secs(3),
+        "an ignored failure while open is not a transition"
+    );
+
+    assert!(breaker.permits(Duration::from_secs(63)));
+    assert_eq!(breaker.last_change(), Duration::from_secs(63));
+
+    breaker.record_success(Duration::from_secs(64));
+    assert_eq!(breaker.last_change(), Duration::from_secs(64));
+
+    breaker.record_success(Duration::from_secs(70));
+    assert_eq!(
+        breaker.last_change(),
+        Duration::from_secs(64),
+        "repeated successes on a closed breaker keep the transition time"
+    );
+}
+
+#[test]
+fn domain_state_is_bounded_by_capacity_and_ttl() {
+    let capacity_policy = SelectionPolicy {
+        domain_capacity: 2,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(capacity_policy);
+    let candidates = [strategy("tcp_split")];
+    let first = domain("first.example");
+    let second = domain("second.example");
+    let third = domain("third.example");
+    selector.ensure_domain(&first, &candidates, Duration::ZERO);
+    selector.ensure_domain(&second, &candidates, Duration::from_secs(1));
+    selector.ensure_domain(&third, &candidates, Duration::from_secs(2));
+
+    assert!(
+        selector.domain_state(&first).is_none(),
+        "the least recently used domain is evicted at capacity"
+    );
+    assert!(selector.domain_state(&second).is_some());
+    assert!(selector.domain_state(&third).is_some());
+
+    let ttl_policy = SelectionPolicy {
+        domain_ttl: Duration::from_secs(10),
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(ttl_policy);
+    let stale = domain("stale.example");
+    let fresh = domain("fresh.example");
+    selector.ensure_domain(&stale, &candidates, Duration::ZERO);
+    selector.ensure_domain(&fresh, &candidates, Duration::from_secs(20));
+
+    assert!(
+        selector.domain_state(&stale).is_none(),
+        "an idle domain past the TTL is evicted"
+    );
+    assert!(selector.domain_state(&fresh).is_some());
+}
+
+#[test]
+fn expired_pins_are_not_used_on_read() {
+    let policy = SelectionPolicy {
+        pin_ttl: Duration::from_secs(10),
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    let pinned = flow(15);
+    assert_eq!(
+        selector.decide(&pinned, &example, &candidates, Duration::ZERO),
+        Decision::Apply(candidates[0].clone())
+    );
+    assert_eq!(
+        selector.decide(&flow(16), &example, &candidates, Duration::from_secs(9)),
+        Decision::Apply(candidates[0].clone())
+    );
+    assert!(
+        selector.pinned_strategy(&pinned).is_some(),
+        "the pin is still live nine seconds after it was created"
+    );
+    assert_eq!(
+        selector.decide(&flow(17), &example, &candidates, Duration::from_secs(12)),
+        Decision::Apply(candidates[0].clone())
+    );
+    assert!(
+        selector.pinned_strategy(&pinned).is_none(),
+        "a pin past its TTL must read as absent, not only be pruned at capacity"
+    );
+}
+
+#[test]
+fn hysteresis_default_is_exact_and_the_boundary_is_strict() {
+    assert_eq!(DEFAULT_HYSTERESIS, 0.05);
+    assert_eq!(SelectionPolicy::default().hysteresis, 0.05);
+
+    let policy = SelectionPolicy {
+        hysteresis: 0.0,
+        min_dwell: Duration::ZERO,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[0], millis(1), Duration::ZERO);
+        selector.record_success(&example, &candidates[1], millis(1), Duration::ZERO);
+    }
+
+    assert_eq!(
+        selector.decide(&flow(17), &example, &candidates, Duration::from_secs(120)),
+        Decision::Apply(candidates[0].clone()),
+        "equal scores must not cross even a zero hysteresis threshold"
+    );
+}
+
+#[test]
+fn complete_handshake_releases_a_live_domain_probe_without_a_failure() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    let probe = flow(18);
+    assert_eq!(
+        selector.decide(&probe, &example, &candidates, Duration::from_secs(63)),
+        Decision::Probe(candidates[0].clone())
+    );
+    assert!(selector.complete_handshake(&probe));
+
+    // The probe deadline was 73 s. Releasing the pin must not turn the live
+    // probe into a timeout failure once that deadline passes.
+    assert_eq!(
+        selector.decide(&flow(19), &example, &candidates, Duration::from_secs(80)),
+        Decision::Probe(candidates[0].clone())
+    );
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .unwrap()
+            .breaker(&candidates[0])
+            .unwrap()
+            .state(),
+        CircuitBreaker::HalfOpen
+    );
+}
+
+#[test]
+fn complete_handshake_releases_the_global_probe_too() {
+    let policy = SelectionPolicy {
+        global_breaker: BreakerConfig {
+            failures: 1,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    selector.record_failure(&example, &candidates[0], millis(5), Duration::ZERO);
+
+    let probe = flow(21);
+    assert_eq!(
+        selector.decide(&probe, &example, &candidates, Duration::from_secs(60)),
+        Decision::Probe(candidates[0].clone())
+    );
+    assert_eq!(selector.global_breaker().state(), CircuitBreaker::HalfOpen);
+    assert!(selector.complete_handshake(&probe));
+
+    assert_eq!(
+        selector.decide(&flow(22), &example, &candidates, Duration::from_secs(80)),
+        Decision::Probe(candidates[0].clone()),
+        "the global probe stays available after an outcome-less completion"
+    );
+    assert_eq!(selector.global_breaker().state(), CircuitBreaker::HalfOpen);
 }

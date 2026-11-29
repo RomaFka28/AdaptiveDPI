@@ -33,6 +33,7 @@ pub struct DomainState {
     breaker_config: BreakerConfig,
     breakers: BTreeMap<StrategyId, Breaker>,
     probe_deadlines: BTreeMap<StrategyId, Duration>,
+    last_seen: Duration,
 }
 
 impl DomainState {
@@ -68,7 +69,19 @@ impl DomainState {
             breaker_config: policy.breaker,
             breakers,
             probe_deadlines: BTreeMap::new(),
+            last_seen: now,
         }
+    }
+
+    /// Отмечает активность домена для TTL-эвикции.
+    pub(crate) fn touch(&mut self, now: Duration) {
+        self.last_seen = now;
+    }
+
+    /// Возвращает время последней активности домена.
+    #[must_use]
+    pub const fn last_seen(&self) -> Duration {
+        self.last_seen
     }
 
     /// Возвращает домен, которому принадлежит состояние.
@@ -105,15 +118,6 @@ impl DomainState {
     #[must_use]
     pub const fn last_switch(&self) -> Duration {
         self.last_switch
-    }
-
-    /// Возвращает true, когда breaker запрещает текущую стратегию.
-    #[must_use]
-    pub fn is_blocked(&self, now: Duration) -> bool {
-        self.current
-            .as_ref()
-            .and_then(|strategy| self.breakers.get(strategy))
-            .is_some_and(|breaker| breaker.state().blocks(now))
     }
 
     /// Возвращает true, когда breaker запрещает указанную стратегию.
@@ -217,11 +221,15 @@ impl DomainState {
             return Decision::Direct;
         };
 
-        let current_recovering = self
+        // «Recovering» — только пока cooldown реально блокирует текущую
+        // стратегию. Истёкший Open уже HalfOpen: там обязательна обычная
+        // half-open проба и сравнение с hysteresis, иначе новый поток обходил бы
+        // проверку восстановления текущей стратегии.
+        let current_blocked = self
             .breakers
             .get(&current)
-            .is_some_and(|breaker| matches!(breaker.state(), CircuitBreaker::Open(_)));
-        if current_recovering {
+            .is_some_and(|breaker| breaker.state().blocks(now));
+        if current_blocked {
             if let Some((best, score)) =
                 self.best_eligible_candidate(candidates, policy, now, Some(&current))
             {
@@ -255,7 +263,9 @@ impl DomainState {
         if let Some((best, score)) =
             self.best_eligible_candidate(candidates, policy, now, Some(&current))
         {
-            if let Some(decision) = self.switch_to_candidate(best, score, policy, now, true) {
+            if let Some(decision) =
+                self.switch_to_candidate(best, score, policy, now, current_blocked)
+            {
                 return decision;
             }
         }
@@ -295,6 +305,18 @@ impl DomainState {
         };
         breaker.refresh(now);
         breaker.ready(now)
+    }
+
+    /// Снимает выданную пробу стратегии без приговора.
+    ///
+    /// Используется, когда поток завершился без явного исхода: отсутствие
+    /// ответа не является отказом и не должно позже превратиться в
+    /// timeout-провал через expire_probe.
+    pub(crate) fn cancel_probe(&mut self, strategy: &StrategyId) {
+        self.probe_deadlines.remove(strategy);
+        if let Some(breaker) = self.breakers.get_mut(strategy) {
+            breaker.release_probe();
+        }
     }
 
     fn expire_probe(&mut self, strategy: &StrategyId, now: Duration) {
@@ -387,6 +409,12 @@ impl DomainState {
         self.switch_to_candidate(best, score, policy, now, false)
     }
 
+    /// Переключает домен на кандидата.
+    ///
+    /// recovering=true допустим только когда текущая стратегия заблокирована
+    /// breaker'ом: у неё нет пригодного baseline, поэтому достаточно
+    /// абсолютного порога hysteresis. Во всех остальных состояниях (Closed,
+    /// HalfOpen, проба в полёте) сравнение идёт с оценкой текущей стратегии.
     fn switch_to_candidate(
         &mut self,
         best: StrategyId,
@@ -444,5 +472,67 @@ impl DomainState {
     /// Возвращает true, когда с последней смены прошёл minimum dwell time.
     fn dwell_elapsed(&self, policy: &SelectionPolicy, now: Duration) -> bool {
         now.saturating_sub(self.last_switch) >= policy.min_dwell
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DomainState, SelectionPolicy};
+    use adpi_model::{DomainName, StrategyId};
+    use std::time::Duration;
+
+    #[test]
+    fn sustained_advantage_boundary_is_strict() {
+        let current = StrategyId::new("tcp_split");
+        let candidate = StrategyId::new("fake_tls");
+        let mut state = DomainState::new(
+            DomainName::parse("example.com").expect("valid domain"),
+            &[current.clone(), candidate.clone()],
+            SelectionPolicy::default(),
+            Duration::ZERO,
+        );
+        for _ in 0..20 {
+            state
+                .scores
+                .get_mut(&current)
+                .expect("current score")
+                .record_success(Duration::from_millis(1), Duration::ZERO);
+        }
+        for _ in 0..20 {
+            state
+                .scores
+                .get_mut(&candidate)
+                .expect("candidate score")
+                .record_success(Duration::ZERO, Duration::ZERO);
+        }
+
+        let current_score = state.scores[&current].score();
+        let candidate_score = state.scores[&candidate].score();
+        let exact_advantage = candidate_score - current_score;
+        assert!(
+            exact_advantage > 0.0 && exact_advantage < 1.0,
+            "test needs a real positive advantage, got {exact_advantage}"
+        );
+
+        let at_boundary = SelectionPolicy {
+            hysteresis: exact_advantage,
+            ..SelectionPolicy::default()
+        };
+        assert!(
+            !state.is_sustained_advantage(candidate_score, &at_boundary),
+            "an advantage exactly equal to hysteresis must not switch"
+        );
+
+        let below_boundary = SelectionPolicy {
+            hysteresis: exact_advantage - 1e-12,
+            ..SelectionPolicy::default()
+        };
+        assert!(
+            state.is_sustained_advantage(candidate_score, &below_boundary),
+            "an advantage just above hysteresis must switch"
+        );
+
+        // Guard against a silent change of the default threshold.
+        assert_eq!(SelectionPolicy::default().hysteresis, 0.05);
     }
 }
