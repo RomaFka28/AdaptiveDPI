@@ -2,6 +2,8 @@
 
 Дата: 2026-11-29
 Статус: **pre-release review, не release approval**.
+Scope: pure core, mock adapter, IPC, CLI и release scaffolding.
+Метод: статический review диффа, тесты и CI evidence; реальный драйвер/browser не проверялись.
 
 ## Проверенные области
 
@@ -14,7 +16,7 @@
 | IPC protocol | implemented + tests | version, request_id, frame limit, unknown command, ACL policy |
 | Service lifecycle | implemented + tests | demand-start state machine, duplicate start, shutdown rollback |
 | CLI | implemented + tests | exit codes, config validate/apply path, JSON output |
-| Updates | в работе | release metadata/checksum/rollback tests Task 15 |
+| Updates | не реализовано | Task 15 в работе; rollback-инструкция есть, update implementation/проверки отсутствуют |
 | Live/browser baseline | blocked | browser MCP недоступен |
 | Real driver window | blocked | требуется точное окно и approval владельца |
 
@@ -46,7 +48,7 @@
 
 ## Logs / privacy
 
-- Локальные логи без исходящей телеметрии.
+- Требование: локальные логи без исходящей телеметрии; реализация Task 13 в работе.
 - Не сохранять cookies, токены, payload и пользовательские домены без явного флага.
 - Event Log writer должен использовать source AdaptiveDPI и UTC timestamps.
 
