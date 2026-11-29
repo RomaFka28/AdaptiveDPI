@@ -42,13 +42,34 @@ fn duplicate_ports_are_listed_once() {
 }
 
 #[test]
-fn empty_port_list_keeps_tcp_without_a_port_clause() {
+fn empty_port_list_matches_nothing_instead_of_widening_tcp() {
     let mut config = ServiceConfig::default();
     config.filter.ports = Vec::new();
-    assert_eq!(
-        build_filter(&config),
-        "ip and tcp and !loopback and !impostor"
+    let filter = build_filter(&config);
+    assert!(
+        filter.contains("ip and ipv6"),
+        "empty ports must build a contradiction: {filter}"
     );
+    assert!(
+        !filter.contains("tcp"),
+        "empty ports must not broaden the capture to every TCP port: {filter}"
+    );
+    assert!(filter.contains("!loopback"));
+    assert!(filter.contains("!impostor"));
+}
+
+#[test]
+fn empty_port_list_with_udp_never_adds_a_tcp_branch() {
+    let mut config = ServiceConfig::default();
+    config.filter.ports = Vec::new();
+    config.filter.udp = true;
+    let filter = build_filter(&config);
+    assert!(
+        !filter.contains("tcp"),
+        "an empty TCP port list must not add a tcp branch: {filter}"
+    );
+    assert!(filter.contains("udp"), "{filter}");
+    assert!(filter.contains("ip and ipv6"), "{filter}");
 }
 
 #[test]

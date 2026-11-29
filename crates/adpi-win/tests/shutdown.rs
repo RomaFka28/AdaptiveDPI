@@ -8,7 +8,8 @@
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use adpi_config::ServiceConfig;
@@ -608,4 +609,325 @@ fn close_from_another_thread_wakes_a_blocked_recv() {
         "the wake shutdown is issued exactly once"
     );
     assert_eq!(state.close_called, 1, "the handle closes exactly once");
+}
+
+// ---------------------------------------------------------------------------
+// Barrier mock: recv is still inside FFI when close starts, and it returns a
+// real packet only after the test releases it. This pins the ordering
+// recv returns -> packet queued -> reinjected -> shutdown -> close.
+// ---------------------------------------------------------------------------
+
+/// Значение handle для barrier-mock'а.
+const BARRIER_HANDLE: usize = 0x3000;
+
+/// Состояние barrier-mock'а.
+struct Barrier {
+    /// Сколько раз драйвер вошёл в recv.
+    recv_entered: u32,
+    /// Сколько раз вызывался WinDivertShutdown.
+    shutdown_called: u32,
+    /// Тест разрешил recv вернуться.
+    release_recv: bool,
+    /// Сколько раз recv вернулся в адаптер.
+    recv_returned: u32,
+    /// Сколько раз вызывался WinDivertClose.
+    close_called: u32,
+    /// Сколько раз вызывался WinDivertSend.
+    send_called: u32,
+    /// Close случился раньше возврата recv.
+    close_before_recv_return: bool,
+    /// Close случился раньше переинжекции позднего пакета.
+    close_before_send: bool,
+    /// Байты переинжектированных пакетов.
+    sent: Vec<Vec<u8>>,
+}
+
+impl Barrier {
+    const fn new() -> Self {
+        Self {
+            recv_entered: 0,
+            shutdown_called: 0,
+            release_recv: false,
+            recv_returned: 0,
+            close_called: 0,
+            send_called: 0,
+            close_before_recv_return: false,
+            close_before_send: false,
+            sent: Vec::new(),
+        }
+    }
+}
+
+static BARRIER: Mutex<Barrier> = Mutex::new(Barrier::new());
+static BARRIER_CV: Condvar = Condvar::new();
+
+/// Пакет, который barrier-mock отдаст после пробуждения от shutdown.
+static BARRIER_PACKET: Mutex<Option<(Vec<u8>, Address)>> = Mutex::new(None);
+
+fn barrier() -> MutexGuard<'static, Barrier> {
+    BARRIER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Ждёт выполнения предиката на состоянии barrier-mock'а.
+fn barrier_wait_until(mut ready: impl FnMut(&Barrier) -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut state = barrier();
+    while !ready(&state) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "{what} did not happen in time");
+        state = BARRIER_CV
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+}
+
+extern "C" fn barrier_open(
+    _filter: *const c_char,
+    _layer: Layer,
+    _priority: i16,
+    _flags: u64,
+) -> Handle {
+    BARRIER_HANDLE as Handle
+}
+
+extern "C" fn barrier_recv(
+    _handle: Handle,
+    packet: *mut c_void,
+    packet_len: u32,
+    recv_len: *mut u32,
+    addr: *mut Address,
+) -> Bool {
+    let mut state = barrier();
+    state.recv_entered += 1;
+    BARRIER_CV.notify_all();
+
+    // Настоящий WinDivertRecv не возвращается, пока не придёт пакет или
+    // WinDivertShutdown. Здесь пакет уже «пришёл», но тест держит вызов внутри
+    // FFI, чтобы close успел начаться до возврата.
+    while state.shutdown_called == 0 {
+        state = BARRIER_CV
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    while !state.release_recv {
+        state = BARRIER_CV
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    state.recv_returned += 1;
+    BARRIER_CV.notify_all();
+    drop(state);
+
+    let payload = BARRIER_PACKET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let Some((bytes, address)) = payload else {
+        return binding::FALSE;
+    };
+    if bytes.len() > packet_len as usize {
+        return binding::FALSE;
+    }
+    // SAFETY: адаптер передал буфер длиной не меньше bytes.len() и валидные
+    // out-указатели recv_len и addr, живущие до конца вызова.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), packet.cast::<u8>(), bytes.len());
+        *recv_len = bytes.len() as u32;
+        *addr = address;
+    }
+    binding::TRUE
+}
+
+extern "C" fn barrier_send(
+    _handle: Handle,
+    packet: *const c_void,
+    packet_len: u32,
+    send_len: *mut u32,
+    _addr: *const Address,
+) -> Bool {
+    // SAFETY: адаптер передал буфер ровно на packet_len байт.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(packet.cast::<u8>(), packet_len as usize) }.to_vec();
+    let mut state = barrier();
+    state.send_called += 1;
+    if state.close_called > 0 {
+        state.close_before_send = true;
+    }
+    state.sent.push(bytes);
+    // SAFETY: адаптер передал валидный out-указатель send_len.
+    unsafe {
+        *send_len = packet_len;
+    }
+    binding::TRUE
+}
+
+extern "C" fn barrier_shutdown(_handle: Handle, _how: i32) -> Bool {
+    let mut state = barrier();
+    state.shutdown_called += 1;
+    BARRIER_CV.notify_all();
+    binding::TRUE
+}
+
+extern "C" fn barrier_close(_handle: Handle) -> Bool {
+    let mut state = barrier();
+    state.close_called += 1;
+    if state.recv_returned == 0 {
+        state.close_before_recv_return = true;
+    }
+    if state.send_called == 0 {
+        state.close_before_send = true;
+    }
+    BARRIER_CV.notify_all();
+    binding::TRUE
+}
+
+extern "C" fn barrier_set_param(_handle: Handle, _param: Param, _value: u64) -> Bool {
+    binding::TRUE
+}
+
+extern "C" fn barrier_get_param(_handle: Handle, param: Param, value: *mut u64) -> Bool {
+    let version = match param {
+        binding::param::VERSION_MAJOR => 2,
+        binding::param::VERSION_MINOR => 2,
+        _ => return binding::FALSE,
+    };
+    // SAFETY: адаптер передал валидный out-указатель value.
+    unsafe {
+        *value = version;
+    }
+    binding::TRUE
+}
+
+fn barrier_binding() -> WinDivertBinding {
+    WinDivertBinding::new(
+        barrier_open,
+        barrier_recv,
+        barrier_send,
+        barrier_shutdown,
+        barrier_close,
+        barrier_set_param,
+        barrier_get_param,
+    )
+}
+
+#[test]
+fn close_waits_for_recv_and_reinjects_the_packet_it_returned() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"late");
+    *barrier() = Barrier::new();
+    *BARRIER_PACKET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((packet.clone(), capture_address(71)));
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(barrier_binding(), &config).expect("open");
+    let stats_sink = source.sink();
+    let first_sink = source.sink();
+    let second_sink = source.sink();
+
+    let worker = std::thread::spawn(move || {
+        let mut source = source;
+        let result = source.recv();
+        (source.is_open(), result)
+    });
+
+    barrier_wait_until(|state| state.recv_entered == 1, "recv entering the driver");
+
+    let first = std::thread::spawn(move || first_sink.close());
+    barrier_wait_until(
+        |state| state.shutdown_called == 1,
+        "the first close waking recv",
+    );
+
+    // recv всё ещё внутри FFI: close не имеет права ни закрывать handle, ни
+    // переинжектировать очередь, пока пакет не вернулся и не лёг в pending.
+    {
+        let state = barrier();
+        assert_eq!(
+            state.close_called, 0,
+            "WinDivertClose ran before the in-flight recv returned"
+        );
+        assert_eq!(
+            state.send_called, 0,
+            "reinjection ran before the in-flight recv returned its packet"
+        );
+    }
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let entered_second = Arc::clone(&entered);
+    let done_second = Arc::clone(&done);
+    let second = std::thread::spawn(move || {
+        entered_second.store(true, Ordering::SeqCst);
+        second_sink.close();
+        done_second.store(true, Ordering::SeqCst);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !entered.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the second close never started");
+        std::thread::yield_now();
+    }
+    let second_returned_early = {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        done.load(Ordering::SeqCst)
+    };
+    assert!(
+        !second_returned_early,
+        "a second close must wait for the first close to finish"
+    );
+
+    {
+        let mut state = barrier();
+        state.release_recv = true;
+        BARRIER_CV.notify_all();
+    }
+
+    let (open_after_close, result) = worker.join().expect("recv thread must finish");
+    first.join().expect("first close thread must finish");
+    second.join().expect("second close thread must finish");
+
+    assert!(
+        result.expect("recv result").is_none(),
+        "a closing source returns no packet to the pipeline"
+    );
+    assert!(!open_after_close, "handle is closed after close()");
+
+    let state = barrier();
+    assert_eq!(state.recv_entered, 1, "one blocking recv call");
+    assert_eq!(state.recv_returned, 1, "recv returned exactly once");
+    assert_eq!(
+        state.shutdown_called, 1,
+        "the wake shutdown is issued exactly once"
+    );
+    assert_eq!(state.close_called, 1, "the handle closes exactly once");
+    assert_eq!(state.send_called, 1, "the late packet is sent exactly once");
+    assert!(
+        !state.close_before_recv_return,
+        "WinDivertClose ran before recv returned: handle closed under FFI"
+    );
+    assert!(
+        !state.close_before_send,
+        "handle closed before the packet returned by recv was reinjected"
+    );
+    assert_eq!(
+        state.sent,
+        vec![packet.clone()],
+        "the packet returned during close is reinjected unchanged"
+    );
+
+    let stats = stats_sink.stats();
+    assert_eq!(stats.captured, 1);
+    assert_eq!(stats.direct, 0);
+    assert_eq!(
+        stats.reinjected_on_close, 1,
+        "the packet returned during close is accounted as reinjected, not dropped"
+    );
 }

@@ -25,7 +25,8 @@ const MATCH_NOTHING: &str = "ip and ipv6";
 ///   `filter.quic` (UDP/443);
 /// * `!loopback` и `!impostor` добавляются всегда;
 /// * вырожденная конфигурация даёт фильтр, который не совпадает ни с одним
-///   пакетом.
+///   пакетом; пустой список TCP-портов тоже считается вырожденным и никогда
+///   не расширяется до «весь TCP».
 #[must_use]
 pub fn build_filter(config: &ServiceConfig) -> String {
     let filter = &config.filter;
@@ -89,6 +90,9 @@ fn group<S: AsRef<str>>(terms: &[S]) -> String {
 }
 
 /// Строит ветвь TCP: порт назначения из конфигурации, без дублей.
+///
+/// Пустой список портов не означает «любой TCP-порт»: такая ветвь вернула бы
+/// весь TCP в обход конфигурации, поэтому она вырождается в противоречие.
 fn tcp_clause(ports: &[u16]) -> String {
     let mut unique: Vec<u16> = Vec::with_capacity(ports.len());
     for port in ports {
@@ -101,7 +105,7 @@ fn tcp_clause(ports: &[u16]) -> String {
     unique.sort_unstable();
 
     match unique.as_slice() {
-        [] => "tcp".to_owned(),
+        [] => MATCH_NOTHING.to_owned(),
         [port] => format!("tcp and tcp.DstPort == {port}"),
         many => {
             let branches: Vec<String> = many

@@ -36,8 +36,8 @@ enum Event {
         priority: i16,
         /// Флаги открытия.
         flags: u64,
-        /// Указатель на фильтр не пустой.
-        filter_present: bool,
+        /// ANSI-фильтр, переданный в WinDivertOpen.
+        filter: String,
     },
     /// Чтение параметра handle.
     GetParam(Param),
@@ -144,12 +144,20 @@ fn reset() -> MutexGuard<'static, ()> {
 }
 
 extern "C" fn mock_open(filter: *const c_char, layer: Layer, priority: i16, flags: u64) -> Handle {
+    // SAFETY: WinDivertOpen получает NUL-терминированную ANSI-строку фильтра.
+    let filter = if filter.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(filter) }
+            .to_string_lossy()
+            .into_owned()
+    };
     let mut state = mock();
     state.events.push(Event::Open {
         layer,
         priority,
         flags,
-        filter_present: !filter.is_null(),
+        filter,
     });
     if state.plan.open_fails {
         return usize::MAX as Handle;
@@ -348,7 +356,7 @@ fn open_configures_handle_then_recv_send_and_idempotent_close() {
                     layer: binding::layer::NETWORK,
                     priority: 0,
                     flags: 0,
-                    filter_present: true,
+                    filter: build_filter(&config),
                 },
                 Event::GetParam(binding::param::VERSION_MAJOR),
                 Event::GetParam(binding::param::VERSION_MINOR),
@@ -436,6 +444,39 @@ fn open_configures_handle_then_recv_send_and_idempotent_close() {
     assert!(!source.is_open());
     assert!(source.recv().expect("recv after close").is_none());
     assert_eq!(sink.send(&captured), Err(DivertError::Closed));
+}
+
+#[test]
+fn empty_port_list_opens_a_contradiction_filter_instead_of_all_tcp() {
+    let _serial = reset();
+    let mut config = ServiceConfig::default();
+    config.filter.ports = Vec::new();
+
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let filter = source.filter().to_owned();
+
+    assert!(
+        filter.contains("ip and ipv6"),
+        "empty ports must open a contradiction: {filter}"
+    );
+    assert!(
+        !filter.contains("tcp"),
+        "empty ports must not widen capture to every TCP port: {filter}"
+    );
+
+    let state = mock();
+    let passed = state
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Open { filter, .. } => Some(filter.clone()),
+            _ => None,
+        })
+        .expect("WinDivertOpen event");
+    assert_eq!(
+        passed, filter,
+        "the driver receives the same contradiction filter the source reports"
+    );
 }
 
 #[test]
