@@ -1,0 +1,208 @@
+//! Оценка стратегий: EWMA задержки и успешности, Wilson lower bound.
+//!
+//! Оценка консервативна намеренно. Wilson lower bound наказывает малое число
+//! наблюдений, поэтому один удачный запуск не делает новую стратегию лидером.
+//! EWMA сглаживает шум задержки, а штраф за задержку ограничен сверху, чтобы
+//! медленная, но успешная стратегия не обнуляла счёт полностью.
+//!
+//! Модуль чистый: время приходит параметром, ни системных часов, ни sleep,
+//! ни случайности внутри нет.
+
+use std::time::Duration;
+
+/// Квантиль нормального распределения для 95% доверительного интервала.
+pub const WILSON_Z: f64 = 1.96;
+
+/// Минимум наблюдений, после которого стратегия участвует в выборе.
+///
+/// Ниже порога Wilson lower bound слишком широк, и стратегия считается
+/// недоказанной независимо от того, сколько у неё было успехов.
+pub const MIN_SCORE_SAMPLES: u64 = 5;
+
+/// Бюджет задержки handshake, соответствующий целевым p95 ≤ 20 ms.
+pub const LATENCY_BUDGET: Duration = Duration::from_millis(20);
+
+/// Максимальный штраф за задержку: половина единицы успешности.
+pub const LATENCY_PENALTY_WEIGHT: f64 = 0.5;
+
+/// Коэффициент EWMA успешности. Первое наблюдение задаёт значение напрямую.
+const SUCCESS_EWMA_ALPHA: f64 = 0.3;
+
+/// Коэффициент EWMA задержки. Задержка меняется медленнее успешности.
+const LATENCY_EWMA_ALPHA: f64 = 0.2;
+
+/// Исход одной попытки применить стратегию.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    /// Handshake завершился без ошибки.
+    Success,
+    /// Handshake не завершился: RST, timeout или ошибка преобразования.
+    Failure,
+}
+
+impl AttemptOutcome {
+    /// Возвращает true для успешной попытки.
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Success)
+    }
+}
+
+/// Накопленная оценка одной стратегии для одного домена.
+///
+/// Хранит сырые счётчики для Wilson lower bound, EWMA успешности и задержки,
+/// серию последовательных отказов и время последнего наблюдения. Значения
+/// сравниваются через StrategyScore::score, а не напрямую.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrategyScore {
+    attempts: u64,
+    successes: u64,
+    ewma_success: f64,
+    ewma_latency_micros: f64,
+    consecutive_failures: u32,
+    last_updated: Duration,
+}
+
+impl StrategyScore {
+    /// Создаёт пустую оценку без наблюдений.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            attempts: 0,
+            successes: 0,
+            ewma_success: 0.0,
+            ewma_latency_micros: 0.0,
+            consecutive_failures: 0,
+            last_updated: Duration::ZERO,
+        }
+    }
+
+    /// Учитывает одну попытку и её задержку.
+    pub fn record(&mut self, outcome: AttemptOutcome, latency: Duration, now: Duration) {
+        self.attempts = self.attempts.saturating_add(1);
+
+        if outcome.is_success() {
+            self.successes = self.successes.saturating_add(1);
+            self.consecutive_failures = 0;
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        }
+
+        let success_sample = if outcome.is_success() { 1.0 } else { 0.0 };
+        self.ewma_success = if self.attempts == 1 {
+            success_sample
+        } else {
+            SUCCESS_EWMA_ALPHA * success_sample + (1.0 - SUCCESS_EWMA_ALPHA) * self.ewma_success
+        };
+
+        let latency_sample = latency.as_secs_f64() * 1_000_000.0;
+        self.ewma_latency_micros = if self.attempts == 1 {
+            latency_sample
+        } else {
+            LATENCY_EWMA_ALPHA * latency_sample
+                + (1.0 - LATENCY_EWMA_ALPHA) * self.ewma_latency_micros
+        };
+
+        self.last_updated = now;
+    }
+
+    /// Учитывает успешную попытку.
+    pub fn record_success(&mut self, latency: Duration, now: Duration) {
+        self.record(AttemptOutcome::Success, latency, now);
+    }
+
+    /// Учитывает неуспешную попытку.
+    pub fn record_failure(&mut self, latency: Duration, now: Duration) {
+        self.record(AttemptOutcome::Failure, latency, now);
+    }
+
+    /// Возвращает число учтённых попыток.
+    #[must_use]
+    pub const fn attempts(&self) -> u64 {
+        self.attempts
+    }
+
+    /// Возвращает число успешных попыток.
+    #[must_use]
+    pub const fn successes(&self) -> u64 {
+        self.successes
+    }
+
+    /// Возвращает длину текущей серии отказов.
+    #[must_use]
+    pub const fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    /// Возвращает сглаженную успешность в диапазоне 0..=1.
+    #[must_use]
+    pub const fn ewma_success(&self) -> f64 {
+        self.ewma_success
+    }
+
+    /// Возвращает сглаженную задержку handshake.
+    #[must_use]
+    pub fn ewma_latency(&self) -> Duration {
+        let micros = self.ewma_latency_micros.round();
+        Duration::from_micros(if micros >= 0.0 { micros as u64 } else { 0 })
+    }
+
+    /// Возвращает время последнего наблюдения.
+    #[must_use]
+    pub const fn last_updated(&self) -> Duration {
+        self.last_updated
+    }
+
+    /// Возвращает нижнюю границу Wilson для доли успехов.
+    ///
+    /// При нуле попыток граница равна нулю: без наблюдений доказательств нет.
+    #[must_use]
+    pub fn wilson_lower_bound(&self) -> f64 {
+        if self.attempts == 0 {
+            return 0.0;
+        }
+
+        let n = self.attempts as f64;
+        let successes = self.successes as f64;
+        let p = successes / n;
+        let z_squared = WILSON_Z * WILSON_Z;
+        let denominator = 1.0 + z_squared / n;
+        let centre = p + z_squared / (2.0 * n);
+        let margin = WILSON_Z * (p * (1.0 - p) / n + z_squared / (4.0 * n * n)).sqrt();
+
+        ((centre - margin) / denominator).clamp(0.0, 1.0)
+    }
+
+    /// Возвращает штраф за сглаженную задержку в диапазоне 0..=0.5.
+    ///
+    /// Задержка ниже бюджета штрафуется пропорционально, выше бюджета — на
+    /// максимальную величину. Пустая оценка штрафа не имеет.
+    #[must_use]
+    pub fn latency_penalty(&self) -> f64 {
+        if self.attempts == 0 {
+            return 0.0;
+        }
+
+        let ratio =
+            (self.ewma_latency().as_secs_f64() / LATENCY_BUDGET.as_secs_f64()).clamp(0.0, 1.0);
+        ratio * LATENCY_PENALTY_WEIGHT
+    }
+
+    /// Возвращает итоговый счёт стратегии: Wilson lower bound минус штраф.
+    #[must_use]
+    pub fn score(&self) -> f64 {
+        (self.wilson_lower_bound() - self.latency_penalty()).max(0.0)
+    }
+
+    /// Возвращает true, когда наблюдений достаточно для участия в выборе.
+    #[must_use]
+    pub const fn is_eligible(&self, min_samples: u64) -> bool {
+        self.attempts >= min_samples
+    }
+}
+
+impl Default for StrategyScore {
+    fn default() -> Self {
+        Self::new()
+    }
+}

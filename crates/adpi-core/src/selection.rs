@@ -1,0 +1,232 @@
+//! Политика выбора стратегии и селектор на её основе.
+//!
+//! SelectionPolicy задаёт порог hysteresis, minimum dwell time, минимум
+//! наблюдений, часовой бюджет переключений и пороги breaker. Selector держит
+//! состояния доменов, глобальный breaker и привязку активных потоков.
+//!
+//! Привязка потока (pinning) не даёт сменить стратегию посреди handshake:
+//! решение фиксируется на первом пакете потока и снимается вызовом
+//! complete_handshake. Смена стратегии применяется только к новым потокам.
+//!
+//! Всё детерминировано: время приходит параметром, ввода-вывода нет.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use adpi_model::{Decision, DomainName, FlowKey, StrategyId};
+
+use crate::breaker::{
+    Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
+};
+use crate::domain_state::DomainState;
+use crate::scoring::{AttemptOutcome, MIN_SCORE_SAMPLES};
+
+/// Порог устойчивого преимущества по умолчанию.
+///
+/// Кандидат должен превышать текущую стратегию больше чем на эту величину.
+/// Значение — стартовая гипотеза до измерений на реальном трафике.
+pub const DEFAULT_HYSTERESIS: f64 = 0.05;
+
+/// Minimum dwell time по умолчанию: стратегия живёт не меньше минуты.
+pub const DEFAULT_MIN_DWELL: Duration = Duration::from_secs(60);
+
+/// Настройки адаптивного выбора стратегии.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionPolicy {
+    /// Минимальное преимущество кандидата над текущей стратегией.
+    pub hysteresis: f64,
+    /// Минимальное время жизни стратегии до следующей смены.
+    pub min_dwell: Duration,
+    /// Минимум наблюдений, после которого стратегия участвует в выборе.
+    pub min_samples: u64,
+    /// Максимум переключений на домен за окно.
+    pub max_switches_per_domain_per_hour: u32,
+    /// Окно бюджета переключений.
+    pub switch_window: Duration,
+    /// Пороги breaker домена и глобального breaker.
+    pub breaker: BreakerConfig,
+}
+
+impl Default for SelectionPolicy {
+    fn default() -> Self {
+        Self {
+            hysteresis: DEFAULT_HYSTERESIS,
+            min_dwell: DEFAULT_MIN_DWELL,
+            min_samples: MIN_SCORE_SAMPLES,
+            max_switches_per_domain_per_hour: DEFAULT_MAX_SWITCHES_PER_HOUR,
+            switch_window: DEFAULT_SWITCH_WINDOW,
+            breaker: BreakerConfig::default(),
+        }
+    }
+}
+
+/// Селектор стратегий для набора доменов.
+///
+/// Глобальный breaker открывается, когда breaker домена исчерпал серию отказов.
+/// Три таких события в окне означают деградацию, при которой все домены, включая
+/// здоровые, получают Direct.
+#[derive(Debug)]
+pub struct Selector {
+    policy: SelectionPolicy,
+    global: Breaker,
+    domains: BTreeMap<DomainName, DomainState>,
+    pins: HashMap<FlowKey, StrategyId>,
+}
+
+impl Selector {
+    /// Создаёт селектор с заданной политикой.
+    #[must_use]
+    pub fn new(policy: SelectionPolicy) -> Self {
+        let global = Breaker::new(policy.breaker);
+        Self {
+            policy,
+            global,
+            domains: BTreeMap::new(),
+            pins: HashMap::new(),
+        }
+    }
+
+    /// Возвращает действующую политику.
+    #[must_use]
+    pub const fn policy(&self) -> &SelectionPolicy {
+        &self.policy
+    }
+
+    /// Возвращает глобальный breaker.
+    #[must_use]
+    pub const fn global_breaker(&self) -> &Breaker {
+        &self.global
+    }
+
+    /// Возвращает состояние домена, если домен уже встречался.
+    #[must_use]
+    pub fn domain_state(&self, domain: &DomainName) -> Option<&DomainState> {
+        self.domains.get(domain)
+    }
+
+    /// Возвращает привязанную стратегию потока, пока handshake не завершён.
+    #[must_use]
+    pub fn pinned_strategy(&self, flow: &FlowKey) -> Option<&StrategyId> {
+        self.pins.get(flow)
+    }
+
+    /// Возвращает состояние домена, создавая его при необходимости.
+    ///
+    /// Создание не расходует бюджет: первый кандидат становится исходной
+    /// стратегией домена.
+    pub fn ensure_domain(
+        &mut self,
+        domain: &DomainName,
+        candidates: &[StrategyId],
+        now: Duration,
+    ) -> &mut DomainState {
+        let policy = self.policy;
+        let state = self
+            .domains
+            .entry(domain.clone())
+            .or_insert_with(|| DomainState::new(domain.clone(), &[], policy, now));
+        state.ensure_candidates(candidates, now);
+        state
+    }
+
+    /// Принимает решение по первому пакету потока.
+    ///
+    /// Поток привязывается к выбранной стратегии до complete_handshake. Если
+    /// глобальный или доменный breaker запрещает работу, возвращается Direct и
+    /// поток не привязывается. Отсутствие кандидатов также даёт Direct.
+    pub fn decide(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        candidates: &[StrategyId],
+        now: Duration,
+    ) -> Decision {
+        if !self.global.ready(now) {
+            return Decision::Direct;
+        }
+
+        if candidates.is_empty() {
+            self.ensure_domain(domain, candidates, now);
+            return Decision::Direct;
+        }
+
+        if let Some(pinned) = self.pins.get(flow).cloned() {
+            let domain_allows = self.ensure_domain(domain, candidates, now).permits(now);
+            if !domain_allows || !self.global.permits(now) {
+                return Decision::Direct;
+            }
+            return Decision::Apply(pinned);
+        }
+
+        let policy = self.policy;
+        let chosen = {
+            let state = self.ensure_domain(domain, candidates, now);
+            state.choose(candidates, &policy, now)
+        };
+
+        match chosen {
+            Some(strategy) => {
+                if !self.global.permits(now) {
+                    return Decision::Direct;
+                }
+                self.pins.insert(*flow, strategy.clone());
+                Decision::Apply(strategy)
+            }
+            None => Decision::Direct,
+        }
+    }
+
+    /// Снимает привязку потока после завершения handshake.
+    ///
+    /// Возвращает true, если привязка существовала.
+    pub fn complete_handshake(&mut self, flow: &FlowKey) -> bool {
+        self.pins.remove(flow).is_some()
+    }
+
+    /// Учитывает успешное завершение handshake.
+    ///
+    /// Успех может закрыть глобальный breaker, только если тот находится в
+    /// HalfOpen: пока breaker открыт, запоздавшие успехи игнорируются.
+    pub fn record_success(
+        &mut self,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+    ) {
+        self.ensure_domain(domain, &[], now).observe(
+            strategy,
+            AttemptOutcome::Success,
+            latency,
+            now,
+        );
+
+        if self.global.state() == CircuitBreaker::HalfOpen {
+            self.global.record_success(now);
+        }
+    }
+
+    /// Учитывает неуспешное завершение handshake.
+    ///
+    /// Если breaker домена открылся этим отказом, событие считается глобальным
+    /// отказом. Отказ во время half-open пробы глобального breaker снова
+    /// открывает его.
+    pub fn record_failure(
+        &mut self,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+    ) {
+        let tripped = self.ensure_domain(domain, &[], now).observe(
+            strategy,
+            AttemptOutcome::Failure,
+            latency,
+            now,
+        );
+
+        if tripped || self.global.state() == CircuitBreaker::HalfOpen {
+            self.global.record_failure(now);
+        }
+    }
+}

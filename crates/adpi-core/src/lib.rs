@@ -7,24 +7,39 @@
 
 #![forbid(unsafe_code)]
 
+pub mod breaker;
 pub mod classify;
 pub mod decision;
+pub mod domain_state;
 pub mod flow_table;
 pub mod pipeline;
 pub mod resolver;
+pub mod scoring;
+pub mod selection;
 pub mod testing;
 pub mod traits;
 
+pub use breaker::{
+    Breaker, BreakerConfig, CircuitBreaker, SwitchBudget, DEFAULT_BREAKER_COOLDOWN,
+    DEFAULT_BREAKER_FAILURES, DEFAULT_BREAKER_WINDOW, DEFAULT_MAX_SWITCHES_PER_HOUR,
+    DEFAULT_SWITCH_WINDOW,
+};
 pub use classify::{
     classify_by_ip, classify_payload, Classification, ClassificationEvidence, DomainMatch,
     HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
 pub use decision::{PipelineConfig, PipelineStep};
+pub use domain_state::DomainState;
 pub use flow_table::{
     FlowEntry, FlowTable, FlowTableConfig, FlowUpdate, DEFAULT_FLOW_CAPACITY, DEFAULT_FLOW_TTL,
 };
 pub use pipeline::{Pipeline, PipelineError};
 pub use resolver::InMemoryResolver;
+pub use scoring::{
+    AttemptOutcome, StrategyScore, LATENCY_BUDGET, LATENCY_PENALTY_WEIGHT, MIN_SCORE_SAMPLES,
+    WILSON_Z,
+};
+pub use selection::{SelectionPolicy, Selector, DEFAULT_HYSTERESIS, DEFAULT_MIN_DWELL};
 pub use traits::{
     Clock, ConfigStore, Controller, DomainResolver, Metrics, PacketSink, PacketSource,
 };
