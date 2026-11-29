@@ -9,6 +9,7 @@ Commit/tag: <!-- SHA / vX.Y.Z -->
 
 ## Проверки
 - CI:
+- Manifest: release.json (unsigned placeholder, publication disabled)
 - Mock/replay:
 - Live baseline:
 - WinDivert window:

@@ -6,7 +6,7 @@ AdaptiveDPI — локальный Windows-сервис для выборочн�
 
 ## Текущий статус
 
-Идёт реализация: pure core, packet parser, стратегии, replay, IPC, CLI и mock WinDivert adapter уже покрыты тестами. Реальный browser baseline, named pipe/SCM, GNU link и драйверное окно ещё не выполнены. Установленного драйвера и Windows-службы пока нет.
+Идёт реализация: pure core, packet parser, стратегии, replay, IPC, CLI и mock WinDivert adapter уже покрыты тестами. Код автообновления через GitHub Releases реализован отдельной задачей (Task 15), но релизный канал не включён: манифест готовится unsigned, публикация отключена, установщик и подпись отсутствуют. Реальный browser baseline, named pipe/SCM, GNU link и драйверное окно ещё не выполнены. Установленного драйвера и Windows-службы пока нет.
 
 ## Документы
 
@@ -18,6 +18,7 @@ AdaptiveDPI — локальный Windows-сервис для выборочн�
 - [Release checklist](docs/release-checklist.md)
 - [Release notes](docs/release-notes.md)
 - [Rollback](docs/rollback.md)
+- [Политика установщика](installer/README.md)
 - [Правила участия](CONTRIBUTING.md)
 
 ## Ключевые ограничения
@@ -36,4 +37,4 @@ AdaptiveDPI — локальный Windows-сервис для выборочн�
 
 ## Лицензия
 
-Лицензия: [MIT](LICENSE). Используется только официальный подписанный WinDivert. Установщик скачивает его с официального сайта и проверяет подпись/хэш; драйвер не коммитится в git и не переподписывается проектом.
+Лицензия: [MIT](LICENSE). WinDivert не входит в репозиторий и не распространяется этим проектом. Планируемая политика: установщик скачивает официальный пакет только с официального сайта WinDivert, проверяет Authenticode publisher по pinned thumbprint и SHA-256 пакета, а также поставляет LGPL notice и source offer. Установщик пока не реализован, поэтому драйвер сейчас не скачивается и не устанавливается; в git его нет.
