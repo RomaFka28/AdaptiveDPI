@@ -311,6 +311,75 @@ try {
         finally { Restore-CargoEnvironment }
     }
 
+    Assert-Case 'compression failure keeps the old ZIP and removes staging' {
+        $root = New-TestRoot
+        $bin = New-BinaryFixture $root
+        $config = New-ConfigFixture $root
+        $output = Join-Path $root 'out'
+        $first = Invoke-Package -OutputDir $output -BinaryDir $bin -ConfigDir $config -SkipBuild
+        Assert-Equal 0 $first.Exit "initial packaging should succeed: $($first.Output)"
+        $zip = Join-Path $output 'AdaptiveDPI-portable.zip'
+        $oldHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+
+        function global:Compress-Archive {
+            [CmdletBinding()]
+            param([string]$Path, [string]$DestinationPath, [string]$CompressionLevel, [switch]$Force)
+            throw 'simulated compression failure'
+        }
+        try {
+            $result = Invoke-Package -OutputDir $output -BinaryDir $bin -ConfigDir $config -SkipBuild
+        }
+        finally {
+            Remove-Item -LiteralPath 'Function:\Compress-Archive' -Force -ErrorAction SilentlyContinue
+        }
+        Assert-True ($result.Exit -ne 0) 'compression failure must fail packaging'
+        Assert-True ($result.Output -match 'simulated compression failure') "expected the injected failure: $($result.Output)"
+        Assert-Equal $oldHash (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash 'the previous valid ZIP must remain at the final path'
+        $leftovers = @(Get-ChildItem -LiteralPath $output -Force -File |
+            Where-Object { $_.Name -like '*staging*' -or $_.Name -like '*.old-*' -or $_.Name -like '*.tmp' })
+        Assert-Equal 0 $leftovers.Count "no staging artefact may remain: $(($leftovers.Name) -join ', ')"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $output 'AdaptiveDPI'))) 'a failed run must not leave a staged package directory'
+    }
+
+    Assert-Case 'publish failure restores the old ZIP and removes staging' {
+        $root = New-TestRoot
+        $bin = New-BinaryFixture $root
+        $config = New-ConfigFixture $root
+        $output = Join-Path $root 'out'
+        $first = Invoke-Package -OutputDir $output -BinaryDir $bin -ConfigDir $config -SkipBuild
+        Assert-Equal 0 $first.Exit "initial packaging should succeed: $($first.Output)"
+        $zip = Join-Path $output 'AdaptiveDPI-portable.zip'
+        $oldHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+
+        $global:publishFailureUsed = $false
+        function global:Move-Item {
+            [CmdletBinding()]
+            param([string]$LiteralPath, [string]$Path, [string]$Destination, [switch]$Force)
+            if ($Destination -like '*AdaptiveDPI-portable.zip' -and -not $global:publishFailureUsed) {
+                $global:publishFailureUsed = $true
+                throw 'simulated publish failure'
+            }
+            $source = if ($PSBoundParameters.ContainsKey('LiteralPath')) { $LiteralPath } else { $Path }
+            if (Test-Path -LiteralPath $Destination -PathType Leaf) {
+                Remove-Item -LiteralPath $Destination -Force
+            }
+            [System.IO.File]::Move($source, $Destination)
+        }
+        try {
+            $result = Invoke-Package -OutputDir $output -BinaryDir $bin -ConfigDir $config -SkipBuild
+        }
+        finally {
+            Remove-Item -LiteralPath 'Function:\Move-Item' -Force -ErrorAction SilentlyContinue
+        }
+        Assert-True ($result.Exit -ne 0) 'publish failure must fail packaging'
+        Assert-True ($result.Output -match 'simulated publish failure') "expected the injected failure: $($result.Output)"
+        Assert-True $global:publishFailureUsed 'the simulated publish failure must actually be reached'
+        Assert-Equal $oldHash (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash 'the old ZIP must be restored after a failed publish'
+        $leftovers = @(Get-ChildItem -LiteralPath $output -Force -File |
+            Where-Object { $_.Name -like '*staging*' -or $_.Name -like '*.old-*' -or $_.Name -like '*.tmp' })
+        Assert-Equal 0 $leftovers.Count "no staging or backup artefact may remain: $(($leftovers.Name) -join ', ')"
+    }
+
     Write-Output "portable packaging tests: $($script:passed) passed, $($script:failed) failed"
     if ($script:failed -gt 0) { exit 1 }
 }
