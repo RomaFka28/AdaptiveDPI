@@ -84,8 +84,8 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --locked --target x86_64-pc-windows-gnu
 
-  # MSVC stays best effort until the Task 9 ADR decides whether the project
-  # supports it. It must not block merges before then.
+  # MSVC remains best effort per the accepted Task 9 ADR: GNU is the primary
+  # target, this job runs with continue-on-error and must not block merges.
   build-msvc:
     name: build (x86_64-pc-windows-msvc, best effort)
     runs-on: windows-latest

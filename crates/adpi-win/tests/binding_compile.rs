@@ -202,6 +202,7 @@ fn constants_match_the_header() {
     assert_eq!(binding::param::QUEUE_SIZE, 2);
     assert_eq!(binding::param::VERSION_MAJOR, 3);
     assert_eq!(binding::param::VERSION_MINOR, 4);
+    assert_eq!(binding::param::MAX, binding::param::VERSION_MINOR);
 
     assert_eq!(binding::flag::SNIFF, 0x0001);
     assert_eq!(binding::flag::DROP, 0x0002);
@@ -213,6 +214,56 @@ fn constants_match_the_header() {
     assert_eq!(binding::shutdown::RECV, 0x1);
     assert_eq!(binding::shutdown::SEND, 0x2);
     assert_eq!(binding::shutdown::BOTH, 0x3);
+    assert_eq!(binding::shutdown::MAX, binding::shutdown::BOTH);
+
+    assert_eq!(binding::event::NETWORK_PACKET, 0);
+    assert_eq!(binding::event::FLOW_ESTABLISHED, 1);
+    assert_eq!(binding::event::FLOW_DELETED, 2);
+    assert_eq!(binding::event::SOCKET_BIND, 3);
+    assert_eq!(binding::event::SOCKET_CONNECT, 4);
+    assert_eq!(binding::event::SOCKET_LISTEN, 5);
+    assert_eq!(binding::event::SOCKET_ACCEPT, 6);
+    assert_eq!(binding::event::SOCKET_CLOSE, 7);
+    assert_eq!(binding::event::REFLECT_OPEN, 8);
+    assert_eq!(binding::event::REFLECT_CLOSE, 9);
+
+    assert_eq!(binding::helper_flag::NO_IP_CHECKSUM, 1);
+    assert_eq!(binding::helper_flag::NO_ICMP_CHECKSUM, 2);
+    assert_eq!(binding::helper_flag::NO_ICMPV6_CHECKSUM, 4);
+    assert_eq!(binding::helper_flag::NO_TCP_CHECKSUM, 8);
+    assert_eq!(binding::helper_flag::NO_UDP_CHECKSUM, 16);
+}
+
+/// Resolves to the inherent `true` only when `T: Copy`; otherwise the trait
+/// default `false` wins. This gives a compile-time negative assertion.
+struct CopyProbe<T>(core::marker::PhantomData<T>);
+
+trait CopyProbeFallback {
+    const IS_COPY: bool = false;
+}
+
+impl<T> CopyProbeFallback for CopyProbe<T> {}
+
+#[allow(dead_code)]
+impl<T: Copy> CopyProbe<T> {
+    const IS_COPY: bool = true;
+}
+
+#[test]
+fn overlapped_is_not_copy() {
+    // A pending overlapped I/O is owned by the kernel in place. Duplicating the
+    // value would let two owners believe they hold the same operation, so the
+    // binding must never implement Copy (or Clone).
+    const {
+        assert!(
+            !<CopyProbe<Overlapped>>::IS_COPY,
+            "Overlapped must not implement Copy"
+        );
+        assert!(
+            <CopyProbe<u32>>::IS_COPY,
+            "the Copy probe itself must detect Copy types"
+        );
+    }
 }
 
 #[test]
