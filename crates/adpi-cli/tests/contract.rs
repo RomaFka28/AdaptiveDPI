@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use adpi_cli::{
-    parse, platform_unavailable, run_with_output, run_with_streams, run_with_streams_timeout,
-    run_with_transport, Cli, CliCommand, ExitCode, ServiceInstallPlan, ServiceUninstallPlan,
-    IPC_RESPONSE_TIMEOUT,
+    parse, platform_unavailable, run_service_command, run_with_output, run_with_streams,
+    run_with_streams_timeout, run_with_transport, Cli, CliCommand, ExitCode, InstallOptions,
+    InstallReport, ScmState, ServiceCommandRunner, ServiceControlError, ServiceInstallPlan,
+    ServiceUninstallPlan, UninstallReport, IPC_RESPONSE_TIMEOUT,
 };
 use adpi_ipc::{
     decode_frame, encode_frame,
@@ -258,17 +259,19 @@ fn config_apply_sends_the_validated_path() {
 }
 
 #[test]
-fn install_and_uninstall_do_not_report_false_success() {
-    let (mut transport, _server) = MemoryTransport::pair();
-    transport.close();
-    let (install_code, install_output) =
-        run_with_output(&parse(["adpi", "install"]).unwrap(), &mut transport);
-    assert_eq!(install_code, ExitCode::Runtime);
-    assert_eq!(install_output, ServiceInstallPlan.render());
-    let (uninstall_code, uninstall_output) =
-        run_with_output(&parse(["adpi", "uninstall"]).unwrap(), &mut transport);
-    assert_eq!(uninstall_code, ExitCode::Runtime);
-    assert_eq!(uninstall_output, ServiceUninstallPlan.render());
+fn local_service_commands_have_no_ipc_request() {
+    for args in [
+        vec!["adpi", "install"],
+        vec!["adpi", "start"],
+        vec!["adpi", "stop"],
+        vec!["adpi", "uninstall"],
+    ] {
+        let cli = parse(args).expect("service command parses");
+        let error = cli
+            .to_request()
+            .expect_err("a local service command must not become an IPC request");
+        assert!(error.to_string().contains("no IPC request"), "{error}");
+    }
 }
 
 #[test]
@@ -867,23 +870,45 @@ fn update_check_wording_distinguishes_a_check_from_an_install() {
     assert!(install.stderr.contains("verifier"), "{}", install.stderr);
 }
 
+struct MissingArtifactRunner;
+
+impl ServiceCommandRunner for MissingArtifactRunner {
+    fn install(&self, _options: InstallOptions) -> Result<InstallReport, ServiceControlError> {
+        Err(ServiceControlError::Io(
+            "C:/package/adpi-service.exe is missing: the portable package is incomplete".to_owned(),
+        ))
+    }
+
+    fn start(&self) -> Result<ScmState, ServiceControlError> {
+        panic!("install error test must not start a service")
+    }
+
+    fn stop(&self) -> Result<ScmState, ServiceControlError> {
+        panic!("install error test must not stop a service")
+    }
+
+    fn uninstall(&self, _options: InstallOptions) -> Result<UninstallReport, ServiceControlError> {
+        Err(ServiceControlError::InstallRecord(
+            "C:/ProgramData/AdaptiveDPI/install.json cannot be read: no install record exists"
+                .to_owned(),
+        ))
+    }
+}
+
 #[test]
-fn install_and_uninstall_report_on_stderr_and_never_claim_success() {
-    let install = run_with_streams(
-        &parse(["adpi", "install"]).unwrap(),
-        &mut closed_transport(),
-    );
+fn install_and_uninstall_report_real_artifact_errors_on_stderr() {
+    let runner = MissingArtifactRunner;
+    let install = run_service_command(&parse(["adpi", "install"]).unwrap(), &runner);
     assert_eq!(install.code, ExitCode::Runtime);
     assert!(install.stdout.is_empty(), "{}", install.stdout);
-    assert_eq!(install.stderr, ServiceInstallPlan.render());
+    assert!(install.stderr.contains("adpi-service.exe is missing"));
+    assert!(!install.stderr.contains("not implemented"));
 
-    let uninstall = run_with_streams(
-        &parse(["adpi", "uninstall"]).unwrap(),
-        &mut closed_transport(),
-    );
+    let uninstall = run_service_command(&parse(["adpi", "uninstall"]).unwrap(), &runner);
     assert_eq!(uninstall.code, ExitCode::Runtime);
     assert!(uninstall.stdout.is_empty(), "{}", uninstall.stdout);
-    assert_eq!(uninstall.stderr, ServiceUninstallPlan.render());
+    assert!(uninstall.stderr.contains("install.json cannot be read"));
+    assert!(!uninstall.stderr.contains("not implemented"));
 }
 
 #[test]
@@ -922,13 +947,16 @@ fn process_exit_codes_follow_the_documented_contract() {
     assert_eq!(usage_error["status"], "error");
     assert_eq!(usage_error["code"], "usage");
 
-    let install = run(&["install"]);
-    assert_eq!(install.status.code(), Some(1));
-    assert!(install.stdout.is_empty());
+    // A local command with no external side effects still follows the same
+    // process exit/stdout/stderr contract. Service commands themselves are not
+    // launched here because their production runner opens the real SCM.
+    let update = run(&["update", "--check"]);
+    assert_eq!(update.status.code(), Some(1));
+    assert!(update.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&install.stderr).contains("not implemented"),
+        String::from_utf8_lossy(&update.stderr).contains("pinned release transport"),
         "{}",
-        String::from_utf8_lossy(&install.stderr)
+        String::from_utf8_lossy(&update.stderr)
     );
 
     let config_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
