@@ -40,12 +40,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 для `x86_64-pc-windows-gnu` и упаковывает именно собранные бинарники. Параметры
 `-SkipBuild -BinaryDir <path>` нужны только для фикстурных тестов; они не
 выполняют сборку. Дополнительный `-OutputDir <path>` задаёт другой каталог
-вывода. Никакие артефакты не публикуются.
+вывода. Переменная `CARGO_TARGET_DIR` учитывается: при её наличии бинарники
+берутся из неё (относительный путь — от корня репозитория), иначе из `target/`.
+Никакие артефакты не публикуются.
 
-Проверка целостности после распаковки:
+Проверка целостности после распаковки. Команды выполняются из каталога
+`dist/portable`, в котором лежит папка `AdaptiveDPI`; внутри `checksums.txt`
+имена файлов относительные:
 
 ```powershell
-Get-Content -LiteralPath .\AdaptiveDPI\checksums.txt | ForEach-Object {
+Set-Location AdaptiveDPI
+Get-Content -LiteralPath .\checksums.txt | ForEach-Object {
     $hash, $name = $_ -split '  ', 2
     $actual = (Get-FileHash -LiteralPath (Join-Path . $name) -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -cne $hash) { throw "checksum mismatch: $name" }
@@ -81,7 +86,7 @@ Get-Content -LiteralPath .\AdaptiveDPI\checksums.txt | ForEach-Object {
 Эта сборка не подключает packet pipeline и не загружает WinDivert. `status` и
 `doctor` честно сообщают `pipeline=not_attached` и `windivert=not_loaded`.
 `config apply` и `probe` возвращают явный `unavailable`, `domains add/remove`
-меняют только in-memory правилаправил сервиса (`applied=false`,
+меняют только in-memory правила сервиса (`applied=false`,
 `storage=memory_only`) и не влияют на трафик. `update` заблокирован до pinned
 release transport и verifier. Любой результат, похожий на применённое сетевое
 правило, в этой сборке был бы ложным.
