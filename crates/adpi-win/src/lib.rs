@@ -48,6 +48,9 @@ pub mod owner_file;
 #[cfg(windows)]
 pub mod service;
 pub mod service_manager;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod service_manager_windows;
 pub mod watchdog;
 
 pub use addr::{from_packet_addr, to_packet_addr};
