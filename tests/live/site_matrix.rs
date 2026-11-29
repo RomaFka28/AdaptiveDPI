@@ -5,6 +5,10 @@
 //! collected only in an approved run and saved as status, UTC time and error
 //! category. Cookies, tokens and page content never enter this format.
 //!
+//! These types check shape and completeness only. They cannot authenticate a
+//! record; proof that a run happened lives in the operator-attached evidence
+//! (MCP log, file hash, window id), as the runbook requires.
+//!
 //! Everything here is pure: no browser, socket or WinDivert call is made. The
 //! module is shared by the live_site_matrix and live_browser_baseline targets, so
 //! its tests run in both binaries; that is intentional and costs nothing.

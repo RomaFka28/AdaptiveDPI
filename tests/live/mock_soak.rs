@@ -1,0 +1,245 @@
+//! Deterministic mock performance/soak check for the pure pipeline.
+//!
+//! This is not driver-level proof and not a benchmark of real hardware. It runs
+//! synthetic packets through the pure `Pipeline` with a `FakeClock`, a fake
+//! source, a fake sink and fake metrics: no sleep, no thread, no socket, no
+//! driver and no user traffic. Latency and throughput are derived from a fixed
+//! synthetic cost per packet, so two runs on any machine produce identical
+//! numbers. The point is to exercise the reporting path, the bounded capture
+//! queue and the no-drop accounting over a long run, not to publish real
+//! performance figures.
+//!
+//! The runbook treats these numbers as informational and keeps the driver-level
+//! performance/soak gate open until an approved window measures real traffic.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::rc::Rc;
+use std::time::Duration;
+
+use adpi_core::pipeline::{Pipeline, PipelineStep};
+use adpi_core::resolver::InMemoryResolver;
+use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink};
+use adpi_core::traits::{Controller, PacketSource};
+use adpi_core::PipelineConfig;
+use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, PacketRecord, StrategyId};
+use adpi_strategies::Strategy;
+
+#[allow(dead_code)]
+#[path = "../fixtures/generate.rs"]
+mod generate;
+
+/// Packets processed per run. Divisible by five so the synthetic cost pattern
+/// has an exact mean of 4 microseconds.
+const TOTAL_PACKETS: usize = 10_000;
+
+/// Bounded capture queue. The test never lets occupancy exceed this value.
+const QUEUE_CAPACITY: usize = 128;
+
+const STRATEGY: &str = "split";
+
+struct AllowController {
+    strategy: StrategyId,
+}
+
+impl Controller for AllowController {
+    fn decide(&self, _flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
+        if domain.is_some() {
+            Decision::Apply(self.strategy.clone())
+        } else {
+            Decision::Direct
+        }
+    }
+
+    fn observe(&self, _event: &AuditEvent) {}
+}
+
+/// Packet source backed by the same bounded queue the test fills.
+struct QueueSource {
+    queue: Rc<RefCell<VecDeque<PacketRecord>>>,
+}
+
+impl PacketSource for QueueSource {
+    type Error = Infallible;
+
+    fn recv(&mut self) -> Result<Option<PacketRecord>, Self::Error> {
+        Ok(self.queue.borrow_mut().pop_front())
+    }
+}
+
+/// One packet of the fixed mix: allowed, unknown, truncated, garbage.
+fn packet(index: usize) -> PacketRecord {
+    let seq = u32::try_from(index).expect("packet index fits in u32");
+    match index % 10 {
+        0..=5 => generate::http_get(generate::ALLOWED_HOST, seq),
+        6..=7 => generate::http_get(generate::UNKNOWN_HOST, seq),
+        8 => generate::truncated_tcp(),
+        _ => generate::not_ip(),
+    }
+}
+
+/// Fixed synthetic handling cost for one packet: 2..=6 microseconds.
+fn synthetic_cost(index: usize) -> Duration {
+    Duration::from_micros(2 + u64::try_from(index % 5).expect("small remainder"))
+}
+
+/// Nearest-rank percentile over sorted durations.
+fn percentile(sorted: &[Duration], percent: u64) -> Duration {
+    assert!(!sorted.is_empty(), "percentile needs at least one sample");
+    let len = u64::try_from(sorted.len()).expect("sample count fits in u64");
+    let rank = (percent * len).div_ceil(100);
+    let index = usize::try_from(rank.max(1) - 1).expect("rank fits in usize");
+    sorted[index]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SoakReport {
+    processed: usize,
+    forwarded: usize,
+    injected: usize,
+    sent: usize,
+    peak_occupancy: usize,
+    capacity: usize,
+    synthetic_elapsed: Duration,
+    p50: Duration,
+    p95: Duration,
+    throughput_pps: u64,
+}
+
+fn run_soak() -> SoakReport {
+    let queue = Rc::new(RefCell::new(VecDeque::with_capacity(QUEUE_CAPACITY)));
+    let clock = FakeClock::new();
+    let config = PipelineConfig {
+        strategies: vec![
+            Strategy::tcp_split(StrategyId::new(STRATEGY), 5).expect("valid split profile")
+        ],
+        ..PipelineConfig::default()
+    };
+    let mut pipeline = Pipeline::new(
+        config,
+        QueueSource {
+            queue: Rc::clone(&queue),
+        },
+        FakePacketSink::new(),
+        clock.clone(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(AllowController {
+        strategy: StrategyId::new(STRATEGY),
+    });
+
+    let mut produced = 0usize;
+    let mut processed = 0usize;
+    let mut forwarded = 0usize;
+    let mut injected = 0usize;
+    let mut expected_sends = 0usize;
+    let mut peak_occupancy = 0usize;
+    let mut durations: Vec<Duration> = Vec::with_capacity(TOTAL_PACKETS);
+
+    loop {
+        {
+            let mut queue = queue.borrow_mut();
+            while produced < TOTAL_PACKETS && queue.len() < QUEUE_CAPACITY {
+                queue.push_back(packet(produced));
+                produced += 1;
+            }
+            peak_occupancy = peak_occupancy.max(queue.len());
+        }
+
+        match pipeline.run_next() {
+            Ok(PipelineStep::Forwarded(_)) => {
+                forwarded += 1;
+                expected_sends += 1;
+            }
+            Ok(PipelineStep::Injected(plan)) => {
+                injected += 1;
+                expected_sends += plan.outputs.len() + plan.fake_packets.len();
+            }
+            Ok(PipelineStep::Shutdown) => break,
+            Err(error) => panic!("soak pipeline failed: {error:?}"),
+        }
+
+        let index = processed;
+        durations.push(synthetic_cost(index));
+        clock.advance(synthetic_cost(index));
+        processed += 1;
+    }
+
+    assert_eq!(
+        produced, TOTAL_PACKETS,
+        "the producer must emit every packet"
+    );
+    assert_eq!(processed, TOTAL_PACKETS, "every packet must be processed");
+    assert_eq!(forwarded + injected, TOTAL_PACKETS, "no packet may vanish");
+    assert_eq!(
+        pipeline.sink().len(),
+        expected_sends,
+        "every forwarding and injection output must reach the sink"
+    );
+    assert!(
+        queue.borrow().is_empty(),
+        "the bounded queue must drain at the end of the run"
+    );
+    assert!(
+        peak_occupancy <= QUEUE_CAPACITY,
+        "queue occupancy must never exceed its bound"
+    );
+    assert_eq!(
+        peak_occupancy, QUEUE_CAPACITY,
+        "backpressure must keep the bounded queue near capacity"
+    );
+
+    let mut sorted = durations.clone();
+    sorted.sort_unstable();
+    let synthetic_elapsed: Duration = durations.iter().copied().sum();
+    let p50 = percentile(&sorted, 50);
+    let p95 = percentile(&sorted, 95);
+    let total_nanos = synthetic_elapsed.as_nanos();
+    let throughput_pps = (u128::try_from(TOTAL_PACKETS).expect("count fits u128") * 1_000_000_000
+        / total_nanos) as u64;
+
+    assert_eq!(synthetic_elapsed, Duration::from_millis(40));
+    assert_eq!(p50, Duration::from_micros(4));
+    assert_eq!(p95, Duration::from_micros(6));
+    assert_eq!(throughput_pps, 250_000);
+
+    SoakReport {
+        processed,
+        forwarded,
+        injected,
+        sent: pipeline.sink().len(),
+        peak_occupancy,
+        capacity: QUEUE_CAPACITY,
+        synthetic_elapsed,
+        p50,
+        p95,
+        throughput_pps,
+    }
+}
+
+#[test]
+fn mock_soak_is_deterministic_and_lossless() {
+    let first = run_soak();
+    let second = run_soak();
+
+    println!(
+        "mock soak: processed={} forwarded={} injected={} sent={} queue={}/{} synthetic_elapsed_ms={} p50_us={} p95_us={} throughput_pps={}",
+        first.processed,
+        first.forwarded,
+        first.injected,
+        first.sent,
+        first.peak_occupancy,
+        first.capacity,
+        first.synthetic_elapsed.as_millis(),
+        first.p50.as_micros(),
+        first.p95.as_micros(),
+        first.throughput_pps
+    );
+
+    assert_eq!(
+        first, second,
+        "the synthetic soak must be reproducible on any machine"
+    );
+}

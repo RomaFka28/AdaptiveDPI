@@ -17,8 +17,14 @@
 //! site=discord phase=baseline status=pass observed_at_utc=2026-11-29T10:00:00Z error_category=none
 //! ```
 //!
-//! Nothing else is accepted. Cookies, tokens, headers and page content have no
-//! field in the schema and make a line invalid.
+//! Nothing else is accepted, including comments. Cookies, tokens, headers and
+//! page content have no field in the schema and make a line invalid.
+//!
+//! Scope of the gate: it validates the shape and the completeness of the A/B
+//! matrix. It cannot prove that the rows came from a real browser run — a
+//! hand-written file with the same fields would pass. Authenticity rests on the
+//! operator-attached MCP log, the evidence file hash and the window id required
+//! by docs/testing/live-runbook.md, not on this test.
 
 #[path = "site_matrix.rs"]
 mod site_matrix;
@@ -37,8 +43,13 @@ const EVIDENCE_ENV: &str = "ADPI_LIVE_EVIDENCE";
 enum EvidenceError {
     /// No path was supplied.
     MissingInput,
-    /// The path cannot be read.
-    Unreadable,
+    /// The path cannot be read; the OS error kind and path are preserved.
+    Unreadable {
+        /// Kind reported by the operating system.
+        kind: std::io::ErrorKind,
+        /// Path that was read.
+        path: PathBuf,
+    },
     /// The file has no records.
     Empty,
     /// A line is outside the schema.
@@ -54,7 +65,11 @@ impl fmt::Display for EvidenceError {
                 formatter,
                 "no live evidence supplied: set {EVIDENCE_ENV} to a completed evidence file"
             ),
-            Self::Unreadable => formatter.write_str("the live evidence file cannot be read"),
+            Self::Unreadable { kind, path } => write!(
+                formatter,
+                "the live evidence file cannot be read ({kind:?}): {}",
+                path.display()
+            ),
             Self::Empty => formatter.write_str("the live evidence file has no records"),
             Self::Invalid(detail) => {
                 write!(formatter, "the live evidence file is invalid: {detail}")
@@ -72,10 +87,15 @@ fn parse_evidence(text: &str) -> Result<Vec<StatusRecord>, EvidenceError> {
     let mut records = Vec::new();
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
             continue;
         }
         let number = index + 1;
+        if line.starts_with('#') {
+            return Err(EvidenceError::Invalid(format!(
+                "line {number}: comments are not allowed in evidence files"
+            )));
+        }
         let record = StatusRecord::parse_line(line)
             .map_err(|error| EvidenceError::Invalid(format!("line {number}: {error}")))?;
         records.push(record);
@@ -93,7 +113,10 @@ fn load_evidence(path: Option<&Path>) -> Result<Vec<StatusRecord>, EvidenceError
     if path.as_os_str().is_empty() {
         return Err(EvidenceError::MissingInput);
     }
-    let text = fs::read_to_string(path).map_err(|_| EvidenceError::Unreadable)?;
+    let text = fs::read_to_string(path).map_err(|error| EvidenceError::Unreadable {
+        kind: error.kind(),
+        path: path.to_path_buf(),
+    })?;
     parse_evidence(&text)
 }
 
@@ -120,10 +143,11 @@ fn evidence_path() -> Option<PathBuf> {
 fn blocked(error: &EvidenceError) -> ! {
     panic!(
         "BLOCKED: {error}\n\
-         This test is Task 14 scaffolding and must not pass without a real \
-         approved browser run. Browser evidence is currently unavailable: \
-         the Browser MCP is not reachable and no maintenance window is approved. \
-         Do not fabricate rows and do not replace this test with a no-op."
+         This test is Task 14 scaffolding. It validates only the shape and \
+         completeness of the A/B matrix, not the authenticity of the rows. \
+         Browser evidence is currently unavailable: the Browser MCP is not \
+         reachable and no maintenance window is approved. Do not fabricate rows, \
+         and do not replace this test with a no-op."
     )
 }
 
@@ -180,7 +204,7 @@ mod tests {
     }
 
     fn complete_evidence() -> String {
-        let mut text = String::from("# synthetic fixture, not a live result\n");
+        let mut text = String::new();
         for site in SITES {
             for phase in PHASES {
                 text.push_str(&line(site, phase, "pass", "none"));
@@ -200,12 +224,36 @@ mod tests {
     }
 
     #[test]
-    fn blank_or_commented_evidence_is_rejected() {
+    fn blank_evidence_is_rejected() {
         assert_eq!(parse_evidence(""), Err(EvidenceError::Empty));
-        assert_eq!(
-            parse_evidence("\n# only a comment\n   \n"),
-            Err(EvidenceError::Empty)
+        assert_eq!(parse_evidence("\n   \n\t\n"), Err(EvidenceError::Empty));
+    }
+
+    #[test]
+    fn comments_are_rejected() {
+        let error = parse_evidence("# synthetic fixture, not a live result\n")
+            .expect_err("comments must not be accepted");
+        assert!(
+            matches!(&error, EvidenceError::Invalid(detail) if detail.contains("comments")),
+            "unexpected error: {error:?}"
         );
+    }
+
+    #[test]
+    fn unreadable_evidence_preserves_kind_and_path() {
+        let path =
+            std::env::temp_dir().join(format!("adpi-missing-evidence-{}.txt", std::process::id()));
+        let error = load_evidence(Some(&path)).expect_err("a missing file is not evidence");
+        match error {
+            EvidenceError::Unreadable {
+                kind,
+                path: reported,
+            } => {
+                assert_eq!(kind, std::io::ErrorKind::NotFound);
+                assert_eq!(reported, path);
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
     }
 
     #[test]

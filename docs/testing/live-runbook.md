@@ -40,6 +40,7 @@ cargo test -p adpi-core --test replay
 cargo test -p adpi-win --test filter
 cargo test -p adpi-core --test live_site_matrix
 cargo test -p adpi-core --test live_browser_baseline
+cargo test -p adpi-core --test live_mock_soak
 cargo build --workspace --locked --target x86_64-pc-windows-gnu
 ```
 
@@ -69,7 +70,9 @@ cargo test -p adpi-config --test schema
 
 ## 3. Mock/replay suite
 
-Каждое требование Task 14 закрывается конкретным тестом. Полный набор:
+Требования, которые проверяются без драйвера, закрываются конкретным тестом.
+Browser-доступность и driver-level поведение этими тестами не закрываются и
+остаются **BLOCKED / NOT RUN**. Полный набор:
 
 ```powershell
 cargo test --workspace --all-targets --locked
@@ -90,6 +93,22 @@ cargo test --workspace --all-targets --locked
 
 Все команды используют mock-биндинг WinDivert и синтетические пакеты: драйвер не
 загружается, пользовательский трафик не читается.
+
+### 3.1 Mock performance/soak
+
+```powershell
+cargo test -p adpi-core --test live_mock_soak -- --nocapture
+```
+
+Тест прогоняет 10 000 синтетических пакетов через чистый pipeline с `FakeClock`,
+ограниченной очередью на 128 пакетов, fake source/sink и fake metrics. Нет сна,
+потоков, сети, драйвера и пользовательского трафика. Тест печатает processed,
+forwarded, injected, sent, заполнение очереди, синтетические p50/p95 и throughput.
+
+Числа выведены из фиксированной синтетической стоимости пакета (2–6 µs), поэтому
+одинаковы на любой машине. Это проверка отсутствия потерь, ограниченности очереди
+и корректности отчётности, а не измерение реального драйвера. Driver-level
+performance/soak gate остаётся открытым до согласованного окна.
 
 ## 4. Что считается результатом
 
@@ -114,6 +133,25 @@ cargo test --workspace --all-targets --locked
 содержимое страниц, скриншоты ленты или профиля, URL с параметрами сессии.
 Логин и 2FA не выполняются. Если сайт требует вход, проверка для него
 записывается как `not_run` и выносится в отчёт как BLOCKED.
+
+Комментарии в evidence-файле запрещены: строки, начинающиеся с `#`, отклоняются
+парсером, а не игнорируются. Файл содержит только строки с пятью полями.
+
+### 4.1 Provenance
+
+Гейт `live_browser_baseline` проверяет только форму и полноту матрицы. Он не
+может доказать, что строки получены из реального прогона: вручную составленный
+файл с теми же полями пройдёт проверку. Поэтому к каждому реальному результату
+оператор прикладывает в отчёте:
+
+- `window_id` — идентификатор согласованного окна (или явная пометка, что
+  browser-baseline выполнялся без драйвера);
+- `mcp_log` — путь к журналу Browser MCP и его SHA-256;
+- `evidence_sha256` — SHA-256 самого evidence-файла;
+- `operator` и `recorded_at_utc` — кто и когда перенёс данные в отчёт.
+
+Эти вложения проверяет человек при review. Без них browser-строка считается
+неподтверждённой, даже если тест зелёный.
 
 ## 5. Browser A/B: порядок
 
@@ -163,11 +201,9 @@ cargo test --workspace --all-targets --locked
 данных.
 
 Шаблон (угловые скобки заменяются значениями, строки с `<` не являются
-доказательством):
+доказательством; комментарии запрещены, поэтому в файле только строки полей):
 
 ```text
-# Task 14 live browser evidence. Только 5 полей, без cookies и контента.
-# Одна строка на пару site/phase, всего 8 строк.
 site=discord phase=baseline status=<pass|fail|not_run> observed_at_utc=<YYYY-MM-DDTHH:MM:SSZ> error_category=<none|dns|tls|timeout|http_status|navigation|unknown>
 site=discord phase=adaptive status=<...> observed_at_utc=<...> error_category=<...>
 site=youtube phase=baseline status=<...> observed_at_utc=<...> error_category=<...>
@@ -189,6 +225,18 @@ Remove-Item Env:\ADPI_LIVE_EVIDENCE
 Без переменной окружения оба ignored-теста падают с сообщением `BLOCKED: no live
 evidence supplied`. Это ожидаемое поведение: scaffolding не должен проходить
 молча. С `not_run`-строками второй тест также падает — покрытие неполное.
+Зелёный тест подтверждает форму и полноту, но не подлинность: provenance-вложения
+из раздела 4.1 обязательны.
+
+Provenance-блок заполняется в отчёте (не в evidence-файле):
+
+```text
+window_id=<id согласованного окна или no-driver baseline>
+window_utc=<начало>..<конец>
+evidence_sha256=<sha256 evidence-файла>
+mcp_log=<путь> sha256=<sha256 журнала>
+operator=<имя/роль> recorded_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
+```
 
 Итоговая таблица для отчёта:
 
@@ -230,5 +278,7 @@ evidence supplied`. Это ожидаемое поведение: scaffolding н
 
 - Browser-проверка не измеряет RST/retransmission и не видит, какие пакеты ушли
   изменёнными.
+- Mock soak измеряет только чистый pipeline на синтетике; его p50/p95 и throughput
+  нельзя приводить как driver-level или сетевые показатели.
 - IP-блокировки не обходятся, ECH скрывает SNI, QUIC в MVP не обрабатывается.
 - Пока реальное окно не выполнено, продукт остаётся alpha.

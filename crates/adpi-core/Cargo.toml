@@ -34,5 +34,9 @@ path = "../../tests/live/site_matrix.rs"
 name = "live_browser_baseline"
 path = "../../tests/live/browser_baseline.rs"
 
+[[test]]
+name = "live_mock_soak"
+path = "../../tests/live/mock_soak.rs"
+
 [lints]
 workspace = true
