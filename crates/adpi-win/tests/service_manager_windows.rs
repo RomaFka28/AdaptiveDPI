@@ -11,16 +11,23 @@ use std::path::Path;
 
 use adpi_win::service_manager::ServiceState;
 use adpi_win::service_manager_windows::{
-    map_service_state, service_info, ScmServiceState, ServiceErrorControl, ServiceManagerAccess,
-    ServiceStartType, ServiceType, CREATE_MANAGER_ACCESS, MANAGER_ACCESS,
+    manager_access, map_service_state, service_info, ManagerScope, ScmServiceState,
+    ServiceErrorControl, ServiceManagerAccess, ServiceStartType, ServiceType,
 };
 
 #[test]
-fn only_service_creation_requests_the_create_service_manager_right() {
-    assert_eq!(MANAGER_ACCESS, ServiceManagerAccess::CONNECT);
-    assert!(!MANAGER_ACCESS.contains(ServiceManagerAccess::CREATE_SERVICE));
+fn existing_service_operations_request_connect_only() {
     assert_eq!(
-        CREATE_MANAGER_ACCESS,
+        manager_access(ManagerScope::Existing),
+        ServiceManagerAccess::CONNECT
+    );
+    assert!(!manager_access(ManagerScope::Existing).contains(ServiceManagerAccess::CREATE_SERVICE));
+}
+
+#[test]
+fn registration_requests_connect_and_create_service() {
+    assert_eq!(
+        manager_access(ManagerScope::Create),
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE
     );
 }
