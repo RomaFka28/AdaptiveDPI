@@ -19,9 +19,11 @@
 //!
 //! Мьютекс состояния **не** удерживается во время блокирующего
 //! `WinDivertRecv`: `close` из другого потока сначала вызывает
-//! `WinDivertShutdown(RECV)` без мьютекса, чтобы разбудить recv, и только
-//! потом переинжектирует очередь и закрывает handle. Поэтому остановка
-//! сервиса не зависает на простаивающей машине.
+//! `WinDivertShutdown(RECV)` без мьютекса, чтобы разбудить recv, затем ждёт
+//! на condvar, пока recv вернётся из FFI и положит пакет в очередь, и только
+//! после этого переинжектирует очередь и закрывает handle. Поэтому остановка
+//! сервиса не зависает на простаивающей машине, а handle не закрывается под
+//! выполняющимся `WinDivertRecv`.
 //!
 //! # Unsafe
 //!
@@ -32,7 +34,7 @@
 
 use std::ffi::CString;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use adpi_config::ServiceConfig;
 use adpi_core::{PacketSink, PacketSource};
@@ -201,7 +203,8 @@ struct Channel {
     /// Закрытие уже началось: повторный `close` и новые `recv`/`send`
     /// не должны трогать handle.
     closing: bool,
-    /// `WinDivertRecv` выполняется в прямо сейчас и мьютекс не удерживает.
+    /// `WinDivertRecv` выполняется прямо сейчас (мьютекс при этом не
+    /// удерживается). `close` ждёт снятия флага, прежде чем закрыть handle.
     recv_in_flight: bool,
     /// Сколько пакетов разрешено держать между `recv` и `send`.
     capacity: usize,
@@ -218,6 +221,9 @@ struct Shared {
     /// Само состояние под мьютексом: адаптер может использоваться из одного
     /// потока, но `Arc` требует `Send`, а вызовы не должны пересекаться.
     inner: Mutex<Channel>,
+    /// Сигнал о смене `recv_in_flight`/`closing`: будит `close`, который ждёт
+    /// возврата recv из FFI, и второй `close`, который ждёт первый.
+    settled: Condvar,
 }
 
 impl Shared {
@@ -247,57 +253,25 @@ impl Shared {
 
             // Фаза 3: учёт результата под мьютексом.
             let mut channel = self.lock();
+            let absorbed = absorb_recv(&mut channel, received, buffer, &mut drained);
+            // Флаг снимается последним: close, разбуженный condvar, увидит либо
+            // `true` (и продолжит ждать), либо уже переинжектированный пакет
+            // в pending.
             channel.recv_in_flight = false;
+            self.settled.notify_all();
 
-            let Some((len, address)) = received else {
-                if channel.closed || channel.closing {
-                    // Штатное завершение: WinDivertShutdown разбудил recv, и
-                    // драйвер вернул FALSE. Это не ошибка драйвера.
-                    return Ok(None);
-                }
-                channel.stats.errors += 1;
-                if channel.watchdog.feed(false) {
-                    close_channel(&mut channel, false);
-                }
-                return Err(DivertError::Recv);
-            };
-
-            channel.watchdog.feed(true);
-            channel.stats.captured += 1;
-            let len = len.min(buffer.len());
-            let packet = PacketRecord::new(&buffer[..len], addr::to_packet_addr(&address));
-
-            if channel.closed {
-                return Ok(None);
-            }
-            if channel.closing {
-                // close уже идёт: пакет попадёт в переинжекцию, если очередь
-                // ещё не забрана. После закрытия handle вернуть его нельзя,
-                // поэтому источник завершает работу.
-                channel.pending.push(packet);
-                return Ok(None);
-            }
-
-            let direct = channel.pending.len() >= channel.capacity
-                || packet.addr.impostor
-                || packet.addr.loopback
-                || packet.addr.direction != PacketDirection::Outbound;
-
-            if !direct {
-                channel.pending.push(packet.clone());
-                return Ok(Some(packet));
-            }
-
-            channel.stats.direct += 1;
-            // Пакет уже изъят из обычного пути, поэтому вернуть его нужно даже
-            // ценой игнорирования ошибки: потерю пакета здесь не исправить.
-            let _ = send_one(&mut channel, &packet);
-
-            drained += 1;
-            if drained >= MAX_DIRECT_DRAIN {
-                return Err(DivertError::Overloaded);
+            match absorbed {
+                Absorbed::Done(result) => return result,
+                Absorbed::Again => {}
             }
         }
+    }
+
+    /// Усыпляет вызывающего на `settled` до следующего изменения состояния.
+    fn wait<'a>(&self, guard: MutexGuard<'a, Channel>) -> MutexGuard<'a, Channel> {
+        self.settled
+            .wait(guard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Закрывает handle из любого потока, не удерживая мьютекс на блокирующем
@@ -311,8 +285,17 @@ impl Shared {
     fn close_shared(&self) -> bool {
         let (ffi, handle, wake) = {
             let mut channel = self.lock();
-            if channel.closed || channel.closing {
-                return false;
+            loop {
+                if channel.closed {
+                    return false;
+                }
+                if !channel.closing {
+                    break;
+                }
+                // Второй close ждёт завершения первого: иначе он вернётся,
+                // пока handle ещё открыт, и «ровно одно закрытие» перестанет
+                // быть наблюдаемым для вызывающего.
+                channel = self.wait(channel);
             }
             channel.closing = true;
             (channel.ffi, channel.handle, channel.recv_in_flight)
@@ -325,7 +308,15 @@ impl Shared {
         }
 
         let mut channel = self.lock();
+        // Барьер: WinDivertClose нельзя вызывать под выполняющимся
+        // WinDivertRecv — драйвер вернул бы пакет уже закрытому handle.
+        // Ждём, пока recv выйдет из FFI и положит пакет в pending; флаг
+        // снимается после push, поэтому переинжекция ниже увидит его.
+        while channel.recv_in_flight {
+            channel = self.wait(channel);
+        }
         finish_close(&mut channel, wake);
+        self.settled.notify_all();
         true
     }
 }
@@ -367,6 +358,7 @@ impl WindowsPacketSource {
         Ok(Self {
             shared: Arc::new(Shared {
                 inner: Mutex::new(channel),
+                settled: Condvar::new(),
             }),
             buffer: vec![0; RECV_BUFFER_LEN],
             filter,
@@ -447,11 +439,15 @@ impl WindowsPacketSink {
         packet: &PacketRecord,
     ) -> Result<(), DivertError> {
         let mut channel = self.shared.lock();
-        match send_one(&mut channel, packet) {
+        let result = match send_one(&mut channel, packet) {
             Ok(()) => Ok(()),
             Err(DivertError::Send) if packet != original => send_one(&mut channel, original),
             Err(error) => Err(error),
-        }
+        };
+        // Сторож мог начать закрытие под мьютексом; разбудить close, который
+        // ждёт завершения чужого закрытия.
+        self.shared.settled.notify_all();
+        result
     }
 
     /// Закрывает общий handle. Идемпотентен и безопасен из другого потока.
@@ -477,7 +473,9 @@ impl PacketSink for WindowsPacketSink {
 
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
         let mut channel = self.shared.lock();
-        send_one(&mut channel, packet)
+        let result = send_one(&mut channel, packet);
+        self.shared.settled.notify_all();
+        result
     }
 }
 
@@ -558,6 +556,74 @@ fn get_param(channel: &Channel, param: Param, value: &mut u64) -> bool {
 fn set_param(channel: &Channel, param: Param, value: u64) -> bool {
     // SAFETY: handle открыт, типы параметров совпадают с WinDivertSetParam.
     (unsafe { (channel.ffi.set_param)(channel.handle as Handle, param, value) }) == binding::TRUE
+}
+
+/// Итог фазы 3 `recv`: вернуть результат или продолжить direct-разгрузку.
+enum Absorbed {
+    /// Источник завершает вызов с этим результатом.
+    Done(Result<Option<PacketRecord>, DivertError>),
+    /// Пакет изъят и отправлен direct; цикл читает следующий.
+    Again,
+}
+
+/// Учитывает результат `WinDivertRecv`, уже удерживая мьютекс состояния.
+///
+/// Пакет, успешно вернувшийся во время закрытия, кладётся в `pending`, а не
+/// отбрасывается: `finish_close` переинжектирует его после возврата из FFI.
+fn absorb_recv(
+    channel: &mut Channel,
+    received: Option<(usize, Address)>,
+    buffer: &[u8],
+    drained: &mut usize,
+) -> Absorbed {
+    let Some((len, address)) = received else {
+        if channel.closed || channel.closing {
+            // Штатное завершение: WinDivertShutdown разбудил recv, и драйвер
+            // вернул FALSE. Это не ошибка драйвера.
+            return Absorbed::Done(Ok(None));
+        }
+        channel.stats.errors += 1;
+        if channel.watchdog.feed(false) {
+            close_channel(channel, false);
+        }
+        return Absorbed::Done(Err(DivertError::Recv));
+    };
+
+    channel.watchdog.feed(true);
+    channel.stats.captured += 1;
+    let len = len.min(buffer.len());
+    let packet = PacketRecord::new(&buffer[..len], addr::to_packet_addr(&address));
+
+    if channel.closed {
+        return Absorbed::Done(Ok(None));
+    }
+    if channel.closing {
+        // close уже начался и ждёт именно этот возврат: без push пакет был бы
+        // потерян, поэтому очередь переинжектируется в finish_close.
+        channel.pending.push(packet);
+        return Absorbed::Done(Ok(None));
+    }
+
+    let direct = channel.pending.len() >= channel.capacity
+        || packet.addr.impostor
+        || packet.addr.loopback
+        || packet.addr.direction != PacketDirection::Outbound;
+
+    if !direct {
+        channel.pending.push(packet.clone());
+        return Absorbed::Done(Ok(Some(packet)));
+    }
+
+    channel.stats.direct += 1;
+    // Пакет уже изъят из обычного пути, поэтому вернуть его нужно даже ценой
+    // игнорирования ошибки: потерю пакета здесь не исправить.
+    let _ = send_one(channel, &packet);
+
+    *drained += 1;
+    if *drained >= MAX_DIRECT_DRAIN {
+        return Absorbed::Done(Err(DivertError::Overloaded));
+    }
+    Absorbed::Again
 }
 
 /// Выполняет один блокирующий `WinDivertRecv` без мьютекса состояния.
