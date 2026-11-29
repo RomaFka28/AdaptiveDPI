@@ -403,10 +403,12 @@ pub fn render_help() -> String {
     "AdaptiveDPI commands (exit codes: 0 ok, 1 runtime, 2 usage):
   --json                     one JSON document per run
   status
+
   doctor                     reads a DoctorReport from the service
   doctor --local             local probes; cannot verify fail-open or a loaded driver
   config validate <dir>      local schema and semantic validation
   config apply <dir>         IPC; unavailable in this build (config_apply_unavailable)
+
   domains list
   domains add <domain>       exact domain or canonical *.suffix pattern
   domains remove <domain>
@@ -633,8 +635,9 @@ pub fn run_with_streams_timeout(
         Err(failure) => return RunResult::failed(failure.code, failure.render(cli.json)),
     };
 
+
     if matches!(&cli.command, CliCommand::Doctor) {
-        return render_doctor_response(&value, cli.json);
+        return render_doctor_response(value, cli.json);
     }
     RunResult::ok(ExitCode::Ok, render_success(&cli.command, &value, cli.json))
 }
@@ -642,40 +645,21 @@ pub fn run_with_streams_timeout(
 /// Переводит ответ сервиса на doctor в отчёт, вердикт и exit code.
 ///
 /// Контракт потребителя: Command::Doctor обязан вернуть ровно
-/// сериализованный DoctorReport. Форму производителя
-/// (ServiceApp::doctor) владеет Task 13; пока она не совпадает, CLI честно
-/// возвращает ошибку схемы, а не печатает чужой JSON как диагноз.
-fn render_doctor_response(value: &Value, json: bool) -> RunResult {
-    let report = match doctor::parse_response(value) {
-        Ok(report) => report,
+/// сериализованный DoctorReport. Если форма не совпала, CLI возвращает
+/// ошибку схемы, а не печатает чужой JSON как диагноз.
+fn render_doctor_response(value: Value, json: bool) -> RunResult {
+    match doctor::run_ipc(value, json) {
+        Ok((code, output)) => RunResult::ok(code, output),
         Err(error) => {
             let message = format!(
                 "service doctor response does not match the DoctorReport schema ({error}); run 'adpi doctor --local' for read-only probes"
             );
-            return RunResult::failed(
+            RunResult::failed(
                 ExitCode::Runtime,
                 error_output(json, "doctor_schema_mismatch", &message),
-            );
+            )
         }
-    };
-    let output = if json {
-        match doctor::render_json(&report) {
-            Ok(output) => output,
-            Err(error) => {
-                return RunResult::failed(
-                    ExitCode::Runtime,
-                    error_output(
-                        json,
-                        "doctor_report_failed",
-                        &format!("doctor report failed: {error}"),
-                    ),
-                )
-            }
-        }
-    } else {
-        doctor::render_text(&report)
-    };
-    RunResult::ok(doctor::exit_code(&report), output)
+    }
 }
 
 /// Отправляет запрос и ждёт ответ до deadline.
@@ -770,6 +754,7 @@ fn exchange(
         }
     };
 
+
     response
         .result
         .map_err(|payload| CliFailure::new(ExitCode::Runtime, &payload.code, payload.message))
@@ -778,6 +763,7 @@ fn exchange(
 fn render_valid_config(warnings: &[ConfigWarning], json: bool) -> String {
     if json {
         return json!({"status": "valid", "warnings": warnings}).to_string();
+
     }
     "configuration valid\n".to_owned()
 }

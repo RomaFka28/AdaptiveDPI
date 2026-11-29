@@ -184,7 +184,11 @@ impl WindowsLifecycle {
             .take()
             .ok_or_else(|| "service control handle is missing".to_owned())?;
 
-        let app = Arc::new(ServiceApp::new(Some(endpoint.pipe_name().to_owned())));
+        // log-tail reads the same rolling audit log the AuditLogger writes.
+        let app = Arc::new(
+            ServiceApp::new(Some(endpoint.pipe_name().to_owned()))
+                .with_log_dir(adpi_win::audit::default_log_directory()),
+        );
         self.start_bound(
             app,
             server,
@@ -366,6 +370,7 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(EventRecord {
                     level,
+                    source: EVENT_SOURCE,
                     event_id,
                     message: message.to_owned(),
                     utc: String::new(),

@@ -11,14 +11,13 @@ publish.workspace = true
 adpi-config = { path = "../adpi-config" }
 adpi-ipc = { path = "../adpi-ipc" }
 adpi-model.workspace = true
+# The library reports the shared doctor shape and reads the rolling audit log,
+# so the adapter contracts are available on every platform; its Windows-only
+# modules are compiled conditionally inside adpi-win.
+adpi-win = { path = "../adpi-win" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
-
-# The library keeps the lifecycle contracts on every platform; the Windows
-# glue is compiled only for the service binary and Windows integration tests.
-[target.'cfg(windows)'.dependencies]
-adpi-win = { path = "../adpi-win" }
 
 [lints]
 workspace = true

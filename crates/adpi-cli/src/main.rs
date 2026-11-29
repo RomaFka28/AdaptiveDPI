@@ -38,6 +38,7 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
 
+
     // Контракт потоков: результат (включая отчёт doctor с любым вердиктом)
     // идёт в stdout, а ошибки, предупреждения и подсказки — в stderr. Каждый поток
     // завершается ровно одним переводом строки.
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
     if !result.stdout.is_empty() {
         print!("{}", result.stdout);
         if !result.stdout.ends_with('\n') {
+
             println!();
         }
     }
@@ -57,6 +59,7 @@ fn main() -> ExitCode {
         }
     }
 
+
     // The hint is plain text: never append it to a JSON error document.
     if !local_doctor
         && !cli.json
@@ -64,6 +67,7 @@ fn main() -> ExitCode {
         && !result.stderr.is_empty()
         && !result.stderr.contains("doctor --local")
     {
+
         eprintln!("hint: run 'adpi doctor --local' for read-only diagnostics without the service");
     }
     ExitCode::from(result.code.code() as u8)
