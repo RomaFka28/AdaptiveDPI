@@ -94,7 +94,9 @@ struct SourceState {
 struct SourceInner {
     queue: VecDeque<PacketRecord>,
     closed: bool,
-    failed: bool,
+    terminal: Option<DivertError>,
+    recoverable: VecDeque<DivertError>,
+    panic_once: bool,
     announced: bool,
 }
 
@@ -102,7 +104,7 @@ struct SourceInner {
 enum RecvEvent {
     Packet(PacketRecord),
     Closed,
-    Failed,
+    Failed(DivertError),
 }
 
 impl SourceState {
@@ -124,12 +126,30 @@ impl SourceState {
         self.ready.notify_all();
     }
 
-    fn fail(&self) {
+    fn fail_terminal(&self) {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.failed = true;
+        inner.terminal = Some(DivertError::Closed);
+        self.ready.notify_all();
+    }
+
+    fn fail_next(&self, error: DivertError) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.recoverable.push_back(error);
+        self.ready.notify_all();
+    }
+
+    fn panic_next(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.panic_once = true;
         self.ready.notify_all();
     }
 
@@ -139,8 +159,16 @@ impl SourceState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if inner.failed {
-                return RecvEvent::Failed;
+            if inner.panic_once {
+                inner.panic_once = false;
+                drop(inner);
+                panic!("fake source panic");
+            }
+            if let Some(error) = inner.terminal {
+                return RecvEvent::Failed(error);
+            }
+            if let Some(error) = inner.recoverable.pop_front() {
+                return RecvEvent::Failed(error);
             }
             if let Some(packet) = inner.queue.pop_front() {
                 return RecvEvent::Packet(packet);
@@ -185,7 +213,7 @@ impl PacketSource for FakeSource {
         match self.state.recv() {
             RecvEvent::Packet(packet) => Ok(Some(packet)),
             RecvEvent::Closed => Ok(None),
-            RecvEvent::Failed => Err(DivertError::Recv { code: 109 }),
+            RecvEvent::Failed(error) => Err(error),
         }
     }
 }
@@ -678,7 +706,7 @@ fn a_packet_thread_close_failure_is_sticky_and_blocks_release() {
 
     // The packet thread exits through a source error and closes the handle
     // itself; that close is the first one and fails.
-    factory.source.fail();
+    factory.source.fail_terminal();
     factory.log.wait_for("thread.exit");
 
     assert!(data_path.control().is_failed());
@@ -727,7 +755,7 @@ fn a_source_error_closes_the_handle_and_restores_the_direct_path() {
     let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
     factory.log.wait_for("pipeline.recv");
 
-    factory.source.fail();
+    factory.source.fail_terminal();
     factory.log.wait_for("thread.exit");
 
     assert_eq!(factory.log.count("adapter.close"), 1);
@@ -866,6 +894,90 @@ action = "exclude"
     };
     assert!(kept("discord.com"));
     assert!(kept("example.com"));
+}
+
+#[test]
+fn a_recoverable_source_error_keeps_capture_alive() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory.source.fail_next(DivertError::Overloaded);
+    let packet = generate::tcp_packet(443, 1, 0x18, b"hello");
+    factory.source.push(packet.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while factory.sent().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        1,
+        "the packet after the error must be processed"
+    );
+    assert_eq!(sent[0].bytes, packet.bytes);
+    assert!(
+        data_path.close_outcome().is_none(),
+        "a recoverable source error must not close the handle"
+    );
+    assert!(!data_path.control().is_stopping());
+    assert_eq!(factory.log.count("adapter.close"), 0);
+    assert_eq!(
+        metrics.snapshot().counters.get("pipeline.source_errors"),
+        Some(&1)
+    );
+    drop(data_path);
+}
+
+#[test]
+fn a_panic_in_the_packet_loop_is_fatal_and_closes_the_handle() {
+    let factory = FakeFactory::new();
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory.source.panic_next();
+    factory.log.wait_for("thread.exit");
+
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(!data_path.control().is_open());
+    assert!(data_path.control().is_stopping());
+    assert!(data_path.is_failed(), "a panic must be a fatal signal");
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Closed));
+
+    data_path.stop();
+    assert_eq!(factory.log.count("loader.drop"), 1);
+    data_path.stop();
+    assert_eq!(factory.log.count("loader.drop"), 1);
+}
+
+#[test]
+fn the_data_path_exposes_the_policy_skip_list() {
+    let factory = FakeFactory::new();
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.doubleclick.net"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(STRATEGIES, domains);
+
+    let data_path =
+        start_with_factory(&factory, data_path_config, LocalMetrics::new()).expect("start");
+
+    let skipped = &data_path.policy().skipped_rules;
+    assert!(
+        skipped
+            .iter()
+            .any(|rule| rule.contains("*.doubleclick.net")),
+        "the wildcard allow must be visible in the policy snapshot: {skipped:?}"
+    );
+    assert!(data_path.policy().candidates.is_empty());
+    drop(data_path);
 }
 
 #[test]

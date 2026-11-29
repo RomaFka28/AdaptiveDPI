@@ -23,12 +23,16 @@
 //! # Fail-open
 //!
 //! The pipeline already sends the original packet when classification, policy
-//! or a strategy fails, and it never retries a partial delivery. The packet
-//! loop treats a source error as the end of capture: it closes the handle, which
-//! returns every pending packet to the network and restores the ordinary direct
-//! path. A sink error is already accounted for by the pipeline (one fallback
-//! attempt, no duplicates); the loop keeps running because the adapter closes
-//! the handle itself when send failures become systematic.
+//! or a strategy fails, and it never retries a partial delivery. Source errors
+//! follow the [RecoverableSourceError] contract: Overloaded and a single Recv
+//! failure keep the loop reading (the adapter watchdog closes the handle after
+//! a sustained series), while a terminal error ends capture. Ending capture
+//! closes the handle, which returns every pending packet to the network and
+//! restores the ordinary direct path; it is not a kill switch because a
+//! recoverable error never reaches that branch. A sink error is already
+//! accounted for by the pipeline (one fallback attempt, no duplicates); the
+//! loop keeps running because the adapter closes the handle itself when send
+//! failures become systematic.
 //!
 //! # Fatal close
 //!
@@ -53,6 +57,21 @@
 //! the previous mode; the state transition itself is immediate and observable.
 //! [DataPath::resume] clears the flag without reopening the handle or dropping
 //! flow state.
+//!
+//! # Resolver
+//!
+//! The composition starts with an empty [InMemoryResolver] as a fail-safe
+//! placeholder. No DNS data is consulted, so a packet whose domain was not
+//! classified from its own handshake stays direct. Wiring the DNS cache into
+//! the resolver is Task 10; this task deliberately does not add a resolver.
+//!
+//! # Packet-loop panic
+//!
+//! The packet loop catches a panic from pause/resume or run_next. A panic is a
+//! fatal data path state: the handle is closed in cleanup, the fatal flag is
+//! set so [DataPath::is_failed] reports it, and stop then releases the loader
+//! normally (the panic unwound the thread, so recv is not in flight). Cleanup
+//! is guarded by its own catch_unwind so a second panic cannot skip the close.
 //!
 //! # Testability
 //!
@@ -118,12 +137,12 @@ pub enum DataPathError {
     Policy(String),
     /// The packet thread could not be spawned.
     Thread(io::Error),
-    /// Closing the handle failed and the data path is fatally degraded.
+    /// The data path is fatally degraded and must be terminated.
     ///
-    /// The driver did not leave recv within the fail-open budget, so captured
-    /// packets may still be held and the module may still be in use. The
-    /// composition keeps the loader and the packet thread alive on purpose; the
-    /// caller must terminate the process (docs/spec.md 6.3).
+    /// Either the driver did not leave recv within the fail-open budget (the
+    /// module may still be in use, so the loader is kept alive on purpose), or
+    /// the packet loop panicked. Either way the service must stop or terminate
+    /// the process (docs/spec.md 6.3).
     CloseFailed,
     /// The data path is already stopped; pause and resume are refused.
     Stopped,
@@ -137,7 +156,7 @@ impl fmt::Display for DataPathError {
             Self::Policy(message) => write!(f, "runtime policy is invalid: {message}"),
             Self::Thread(error) => write!(f, "packet thread could not start: {error}"),
             Self::CloseFailed => {
-                f.write_str("the WinDivert handle failed to close; the process must terminate")
+                f.write_str("the data path is fatally degraded; the process must terminate")
             }
             Self::Stopped => f.write_str("the data path is stopped"),
         }
@@ -223,6 +242,37 @@ pub trait AdapterHandle: fmt::Debug + Send + Sync {
     }
 }
 
+/// Recoverability contract for errors returned by the packet source.
+///
+/// The composition root keeps reading after a recoverable error and lets the
+/// adapter watchdog and close logic handle a sustained series. A terminal error
+/// ends capture: the loop closes the handle so the ordinary direct path resumes.
+pub trait RecoverableSourceError {
+    /// Returns true when the packet loop may keep reading after this error.
+    fn is_recoverable(&self) -> bool;
+}
+
+impl RecoverableSourceError for DivertError {
+    /// Recoverable: Overloaded (the bounded direct drain yielded to the driver)
+    /// and Recv (one failed recv; the adapter watchdog closes the handle itself
+    /// after a sustained series).
+    ///
+    /// Terminal: Closed (no reader can succeed), Open, Version, Param,
+    /// FilterNul (the handle was never usable) and Send (a send failure is not
+    /// a valid recv result and means the handle state is unknown).
+    fn is_recoverable(&self) -> bool {
+        match self {
+            Self::Overloaded | Self::Recv { .. } => true,
+            Self::FilterNul
+            | Self::Open { .. }
+            | Self::Version { .. }
+            | Self::Param { .. }
+            | Self::Send { .. }
+            | Self::Closed => false,
+        }
+    }
+}
+
 /// One opened adapter: the packet ports plus the close handle they share.
 pub struct OpenedAdapter<Source, Sink> {
     /// Packet source consumed by the pipeline on the packet thread.
@@ -287,9 +337,12 @@ pub trait DataPathFactory {
 #[derive(Debug)]
 struct DataPathState {
     handle: Arc<dyn AdapterHandle>,
+    policy: Arc<RuntimePolicy>,
     metrics: LocalMetrics,
     paused: AtomicBool,
     stopping: AtomicBool,
+    /// Sticky fatal state: a failed close or a packet-loop panic.
+    fatal: AtomicBool,
     /// Serializes the actual close call without blocking outcome readers.
     close_gate: Mutex<()>,
     /// First close outcome. Sticky and never replaced by a later close.
@@ -297,12 +350,18 @@ struct DataPathState {
 }
 
 impl DataPathState {
-    fn new(handle: Arc<dyn AdapterHandle>, metrics: LocalMetrics) -> Self {
+    fn new(
+        handle: Arc<dyn AdapterHandle>,
+        policy: Arc<RuntimePolicy>,
+        metrics: LocalMetrics,
+    ) -> Self {
         Self {
             handle,
+            policy,
             metrics,
             paused: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            fatal: AtomicBool::new(false),
             close_gate: Mutex::new(()),
             outcome: Mutex::new(None),
         }
@@ -318,6 +377,10 @@ impl DataPathState {
 
     fn mark_stopping(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_fatal(&self) {
+        self.fatal.store(true, Ordering::SeqCst);
     }
 
     /// Closes the adapter exactly once and keeps the first outcome.
@@ -339,6 +402,9 @@ impl DataPathState {
             .outcome
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(closed);
+        if closed.is_failed() {
+            self.mark_fatal();
+        }
         if let Some(stats) = self.handle.stats() {
             for (name, value) in stats.adapter_metrics() {
                 if value != 0 {
@@ -356,8 +422,10 @@ impl DataPathState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Returns true for either fatal cause: a failed close or a loop panic.
     fn is_failed(&self) -> bool {
-        self.close_outcome().is_some_and(CloseOutcome::is_failed)
+        self.fatal.load(Ordering::SeqCst)
+            || self.close_outcome().is_some_and(CloseOutcome::is_failed)
     }
 }
 
@@ -422,14 +490,24 @@ impl DataPathControl {
         self.state.is_stopping()
     }
 
-    /// Returns true when the handle close failed and the process must terminate.
+    /// Returns true when the data path is fatally degraded.
     ///
-    /// This is the sticky fatal signal for Task 4: once true it never goes back
-    /// to false, even when stop is called again or a later close call is
-    /// short-circuited by the stored outcome.
+    /// Set by a failed close or by a panic in the packet loop. This is the
+    /// sticky fatal signal for Task 4: once true it never goes back to false,
+    /// even when stop is called again or a later close call is short-circuited
+    /// by the stored outcome.
     #[must_use]
     pub fn is_failed(&self) -> bool {
         self.state.is_failed()
+    }
+
+    /// Returns the immutable runtime policy snapshot this data path started with.
+    ///
+    /// Diagnostics can read the skipped rules and the effective candidates, and
+    /// Task 5 can use the same snapshot as the base for a runtime policy swap.
+    #[must_use]
+    pub fn policy(&self) -> &RuntimePolicy {
+        &self.state.policy
     }
 
     /// Returns the first close outcome, or None while the handle is still open.
@@ -499,7 +577,10 @@ impl<L> DataPath<L> {
         self.control.is_paused()
     }
 
-    /// Returns true when the handle close failed and the process must terminate.
+    /// Returns true when the data path is fatally degraded.
+    ///
+    /// Set by a failed close or by a panic in the packet loop; the process must
+    /// terminate in both cases.
     #[must_use]
     pub fn is_failed(&self) -> bool {
         self.control.is_failed()
@@ -509,6 +590,12 @@ impl<L> DataPath<L> {
     #[must_use]
     pub fn close_outcome(&self) -> Option<CloseOutcome> {
         self.control.close_outcome()
+    }
+
+    /// Returns the immutable runtime policy snapshot this data path started with.
+    #[must_use]
+    pub fn policy(&self) -> &RuntimePolicy {
+        self.control.policy()
     }
 
     /// Puts the packet pipeline into maintenance direct mode.
@@ -544,7 +631,10 @@ impl<L> DataPath<L> {
     pub fn stop(&mut self) {
         self.control.state.mark_stopping();
         let outcome = self.control.close();
-        if outcome.is_failed() || self.control.is_failed() {
+        // Only a Failed close forbids releasing the module: recv may still be
+        // inside it. A panic is fatal for reporting, but the thread unwound and
+        // recv is no longer in flight, so a clean close may release the loader.
+        if outcome.is_failed() {
             if let Some(loader) = self.handle.take() {
                 std::mem::forget(loader);
             }
@@ -597,6 +687,7 @@ pub fn start_with_factory<F>(
 ) -> Result<DataPath<F::Loader>, DataPathError>
 where
     F: DataPathFactory,
+    <F::Source as PacketSource>::Error: RecoverableSourceError,
 {
     let loader = factory.load(&config.install_root)?;
     let opened = factory.open(&loader, &config, &metrics)?;
@@ -607,14 +698,13 @@ where
             return Err(error);
         }
     };
-    let RuntimePolicy {
-        pipeline,
-        selection,
-        candidates,
-        ..
-    } = policy;
+    let policy = Arc::new(policy);
+    let pipeline = policy.pipeline.clone();
+    let selection = policy.selection;
+    let candidates = policy.candidates.clone();
     let state = Arc::new(DataPathState::new(
         Arc::clone(&opened.handle),
+        Arc::clone(&policy),
         metrics.clone(),
     ));
     let control = DataPathControl {
@@ -627,6 +717,10 @@ where
     } = opened;
     let shutdown = Arc::clone(&state);
     let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+        let controller =
+            SelectorController::with_metrics(selection, candidates, Arc::new(metrics.clone()));
+        // Fail-safe resolver placeholder: no DNS data is consulted, so an
+        // unclassified flow stays direct until Task 10 wires the DNS cache.
         let mut pipeline = Pipeline::new(
             pipeline,
             source,
@@ -635,7 +729,7 @@ where
             metrics,
             InMemoryResolver::new(),
         )
-        .with_controller(SelectorController::new(selection, candidates));
+        .with_controller(controller);
         run_packet_loop(&mut pipeline, &state);
     });
     let spawned = factory.spawn(job);
@@ -666,32 +760,53 @@ fn run_packet_loop<Source, Sink>(
 ) where
     Source: PacketSource,
     Sink: PacketSink,
+    Source::Error: RecoverableSourceError,
 {
+    let mut panicked = false;
     loop {
         if state.is_stopping() {
             break;
         }
-        if state.is_paused() {
-            pipeline.pause();
-        } else {
-            pipeline.resume();
-        }
-        match pipeline.run_next() {
-            Ok(PipelineStep::Shutdown) => break,
-            Ok(_) => {}
-            // Capture failed: nothing else can be read from the driver, so the
-            // handle is closed below and the ordinary direct path resumes.
-            Err(PipelineError::Source(_)) => break,
+        // A panic must not leave the handle open without a reader. The loop
+        // catches it here, marks the data path fatal and closes in cleanup.
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if state.is_paused() {
+                pipeline.pause();
+            } else {
+                pipeline.resume();
+            }
+            pipeline.run_next()
+        }));
+        match step {
+            Ok(Ok(PipelineStep::Shutdown)) => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(PipelineError::Source(error))) => {
+                if !error.is_recoverable() {
+                    break;
+                }
+                // Overloaded and a single Recv failure are normal: keep reading
+                // and let the adapter watchdog close after a sustained series.
+            }
             // The pipeline already tried the original once and does not retry a
             // partial delivery; the adapter closes the handle itself when send
             // failures become systematic.
-            Err(PipelineError::Sink { .. } | PipelineError::SinkPanic { .. }) => {}
+            Ok(Err(PipelineError::Sink { .. } | PipelineError::SinkPanic { .. })) => {}
+            Err(_) => {
+                panicked = true;
+                break;
+            }
         }
     }
-    pipeline.shutdown();
-    // Record the close outcome in the sticky state: the packet thread may be
-    // the first closer on a source error, and stop must see the same answer.
-    state.close();
+    if panicked {
+        state.mark_fatal();
+    }
+    // Cleanup runs under its own guard: a panic in shutdown must not skip the
+    // close, and a panicking close still leaves a fatal signal behind.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pipeline.shutdown()));
+    let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
+    if closed.is_err() {
+        state.mark_fatal();
+    }
     state.mark_stopping();
 }
 
@@ -1012,5 +1127,59 @@ mod tests {
         assert_eq!(policy.breaker.failures, 4);
         assert_eq!(policy.breaker.window, std::time::Duration::from_secs(11));
         assert_eq!(policy.breaker.cooldown, std::time::Duration::from_secs(13));
+    }
+
+    #[test]
+    fn selector_switches_are_published_to_local_metrics() {
+        use std::collections::BTreeMap;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use adpi_core::selection::{SelectionPolicy, SelectorController};
+        use adpi_core::Controller;
+        use adpi_model::{DomainName, FlowKey, Protocol};
+
+        use crate::metrics::LocalMetrics;
+
+        let domain = DomainName::parse("switch.example.com").expect("valid domain");
+        let candidates = vec![
+            adpi_model::StrategyId::new("tcp_split"),
+            adpi_model::StrategyId::new("fake_tls"),
+        ];
+        let mut by_domain = BTreeMap::new();
+        by_domain.insert(domain.clone(), candidates.clone());
+        let metrics = LocalMetrics::new();
+        let mut controller = SelectorController::with_metrics(
+            SelectionPolicy::default(),
+            by_domain,
+            Arc::new(metrics.clone()),
+        );
+        let flow = FlowKey::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            51_515,
+            443,
+            Protocol::Tcp,
+        );
+        let now = Duration::ZERO;
+
+        let _ = controller.decide_at(&flow, Some(&domain), now);
+        for _ in 0..20 {
+            controller.record_success(
+                &flow,
+                &domain,
+                &candidates[0],
+                Duration::from_millis(10),
+                now,
+            );
+            controller.record_success(&flow, &domain, &candidates[1], Duration::ZERO, now);
+        }
+        assert_eq!(metrics.snapshot().strategy_switches, 0);
+        assert_eq!(
+            controller.decide_at(&flow, Some(&domain), Duration::from_secs(120)),
+            adpi_model::Decision::Apply(candidates[1].clone())
+        );
+        assert_eq!(metrics.snapshot().strategy_switches, 1);
     }
 }
