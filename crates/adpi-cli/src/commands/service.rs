@@ -6,11 +6,28 @@
 //! installer and state transitions to the SCM controller.
 
 use std::ffi::OsString;
+#[cfg(windows)]
+use std::path::Path;
 use std::path::PathBuf;
 
 pub use adpi_win::{InstallOptions, InstallReport, ServiceControlError, UninstallReport};
 
 use crate::{Cli, CliCommand, ExitCode, RunResult};
+
+/// Optional environment variable with a local WinDivert package (.zip or
+/// extracted directory).
+///
+/// When unset, install leaves WinDivert untouched and keeps the existing
+/// control-plane semantics. When set, the package is verified against the
+/// pinned Task 8 trust anchor before any file is written.
+pub const WINDIVERT_PACKAGE_ENV: &str = "ADPI_WINDIVERT_PACKAGE";
+
+/// Optional environment variable with the Task 8 verifier script path.
+///
+/// Without it the command looks for scripts/verify-windivert-package.ps1 next
+/// to the CLI package and in the current directory. A missing verifier makes a
+/// requested WinDivert install fail before any write.
+pub const WINDIVERT_VERIFIER_ENV: &str = "ADPI_WINDIVERT_VERIFIER";
 
 /// SCM state, kept distinct from the service lifecycle state used by IPC.
 pub type ScmState = adpi_win::ServiceState;
@@ -108,18 +125,25 @@ impl ServiceOutput {
             }
             Self::Uninstall(report) => {
                 if json {
-                    serde_json::json!({
+                    let mut value = serde_json::json!({
                         "status": "uninstalled",
                         "install_root": report.install_root,
                         "data_root": report.data_root,
-                    })
-                    .to_string()
+                    });
+                    if !report.preserved_files.is_empty() {
+                        value["preserved_files"] = serde_json::json!(report.preserved_files);
+                    }
+                    value.to_string()
                 } else {
-                    format!(
+                    let mut text = format!(
                         "service uninstalled\ninstall_root: {}\ndata_root: {}\n",
                         report.install_root.display(),
                         report.data_root.display(),
-                    )
+                    );
+                    for name in &report.preserved_files {
+                        text.push_str(&format!("preserved (foreign or unreadable): {name}\n"));
+                    }
+                    text
                 }
             }
         }
@@ -201,7 +225,7 @@ pub struct WindowsServiceRunner;
 #[cfg(windows)]
 impl ServiceCommandRunner for WindowsServiceRunner {
     fn install(&self, options: InstallOptions) -> Result<InstallReport, ServiceControlError> {
-        let host = adpi_win::WindowsInstallerHost::new()?;
+        let host = windows_install_host()?;
         adpi_win::Installer::new(&host).install(&options)
     }
 
@@ -216,9 +240,79 @@ impl ServiceCommandRunner for WindowsServiceRunner {
     }
 
     fn uninstall(&self, options: InstallOptions) -> Result<UninstallReport, ServiceControlError> {
+        // Uninstall does not need the package or verifier: the record drives
+        // which files are removed.
         let host = adpi_win::WindowsInstallerHost::new()?;
         adpi_win::Installer::new(&host).uninstall(&options)
     }
+}
+
+/// Builds the production host, enabling WinDivert only when the caller
+/// supplied a package path.
+#[cfg(windows)]
+fn windows_install_host() -> Result<adpi_win::WindowsInstallerHost, ServiceControlError> {
+    let host = adpi_win::WindowsInstallerHost::new()?;
+    let Some(package) = std::env::var_os(WINDIVERT_PACKAGE_ENV) else {
+        return Ok(host);
+    };
+    let package = PathBuf::from(package);
+    if package.as_os_str().is_empty() {
+        return Err(ServiceControlError::Io(format!(
+            "{WINDIVERT_PACKAGE_ENV} is empty"
+        )));
+    }
+    let verifier = windivert_verifier_script(&package)?;
+    Ok(host.with_windivert(package, verifier))
+}
+
+#[cfg(windows)]
+fn windivert_verifier_script(package: &Path) -> Result<PathBuf, ServiceControlError> {
+    if let Some(configured) = std::env::var_os(WINDIVERT_VERIFIER_ENV) {
+        let configured = PathBuf::from(configured);
+        if configured.is_file() {
+            return Ok(configured);
+        }
+        return Err(ServiceControlError::Io(format!(
+            "{WINDIVERT_VERIFIER_ENV} points at {}, which is not a file",
+            configured.display()
+        )));
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(directory) = std::env::current_exe()
+        .ok()
+        .and_then(|executable| executable.parent().map(Path::to_path_buf))
+    {
+        candidates.push(
+            directory
+                .join("scripts")
+                .join("verify-windivert-package.ps1"),
+        );
+        candidates.push(directory.join("verify-windivert-package.ps1"));
+    }
+    if let Ok(directory) = std::env::current_dir() {
+        candidates.push(
+            directory
+                .join("scripts")
+                .join("verify-windivert-package.ps1"),
+        );
+        candidates.push(directory.join("verify-windivert-package.ps1"));
+    }
+    if let Some(directory) = package.parent() {
+        candidates.push(
+            directory
+                .join("scripts")
+                .join("verify-windivert-package.ps1"),
+        );
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| {
+            ServiceControlError::Io(format!(
+                "the WinDivert verifier script was not found; set {WINDIVERT_VERIFIER_ENV}"
+            ))
+        })
 }
 
 #[cfg(test)]

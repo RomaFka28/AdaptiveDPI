@@ -188,6 +188,17 @@ pub struct UninstallReport {
     pub install_root: PathBuf,
     /// Directory whose owned files were removed.
     pub data_root: PathBuf,
+    /// Files the host preserved because they are foreign or unreadable.
+    pub preserved_files: Vec<String>,
+}
+
+/// Files removed or preserved by a host-specific optional payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindivertRemoval {
+    /// Owned files removed by this call.
+    pub removed: Vec<String>,
+    /// Foreign or unreadable files left in place.
+    pub preserved: Vec<String>,
 }
 
 /// Platform operations the installer needs.
@@ -229,6 +240,34 @@ pub trait InstallerHost: Send + Sync {
         install_root: &Path,
         install_id: &str,
     ) -> Result<(), ServiceControlError>;
+    /// Installs an optional host-specific payload into the existing roots.
+    ///
+    /// The default leaves the roots untouched. An implementation must verify
+    /// its package before the first write and must itself roll back any files
+    /// created by a failed call.
+    fn install_windivert(
+        &self,
+        _install_root: &Path,
+        _data_root: &Path,
+    ) -> Result<(), ServiceControlError> {
+        Ok(())
+    }
+    /// Removes only payload files recorded by [InstallerHost::install_windivert].
+    fn uninstall_windivert(
+        &self,
+        _install_root: &Path,
+        _data_root: &Path,
+    ) -> Result<WindivertRemoval, ServiceControlError> {
+        Ok(WindivertRemoval::default())
+    }
+    /// Install-root entries the optional payload may add.
+    fn install_root_extra_entries(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Data-root entries the optional payload may add.
+    fn data_root_extra_entries(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// Installer orchestrator over an [InstallerHost].
@@ -321,7 +360,12 @@ impl<'a> Installer<'a> {
         let data_root = options.data_root();
         let record = read_install_record(&data_root.join(INSTALL_RECORD_FILE))?;
         record.validate(options)?;
-        verify_removable(&install_root, &data_root)?;
+        verify_removable(
+            &install_root,
+            &data_root,
+            self.host.install_root_extra_entries(),
+            self.host.data_root_extra_entries(),
+        )?;
 
         let installed = match self.host.scm().query() {
             Ok(state) => Some(state),
@@ -337,6 +381,7 @@ impl<'a> Installer<'a> {
 
         self.host
             .unregister_event_log(&install_root, &record.install_id)?;
+        let windivert = self.host.uninstall_windivert(&install_root, &data_root)?;
 
         remove_owned_file(&install_root.join(SERVICE_BINARY_FILE))?;
         for name in data_root_files_without_record() {
@@ -347,7 +392,12 @@ impl<'a> Installer<'a> {
             remove_owned_file(&logs.join(name))?;
         }
         remove_owned_directory(&logs)?;
-        remove_owned_directory(&install_root)?;
+        // A preserved foreign payload file keeps the install root alive; the
+        // report names it so the operator can inspect it. An empty preserved
+        // list means every entry this install recorded is gone.
+        if windivert.preserved.is_empty() {
+            remove_owned_directory(&install_root)?;
+        }
         // The record stays until every other artifact is gone, so a failure in
         // the log or install-root cleanup leaves a retryable uninstall behind.
         remove_owned_file(&data_root.join(INSTALL_RECORD_FILE))?;
@@ -356,6 +406,7 @@ impl<'a> Installer<'a> {
         Ok(UninstallReport {
             install_root,
             data_root,
+            preserved_files: windivert.preserved,
         })
     }
 
@@ -410,6 +461,12 @@ impl<'a> Installer<'a> {
         let owner_sid = data_root.join(OWNER_SID_FILE);
         self.host.write_owner_sid(&owner_sid, user_sid)?;
         created.data_files.push(owner_sid);
+
+        // The optional payload proves its own package before writing and rolls
+        // back its own partial files; only a success is recorded here so a
+        // later failure removes it through the host.
+        self.host.install_windivert(install_root, data_root)?;
+        created.windivert = true;
 
         // Record the attempt before the call: a partially registered source
         // (for example, the key exists but a value write failed) must still be
@@ -472,6 +529,14 @@ impl<'a> Installer<'a> {
         if let Some((install_root, install_id)) = created.event_log.take() {
             let _ = self.host.unregister_event_log(&install_root, &install_id);
         }
+        if created.windivert {
+            created.windivert = false;
+            if let (Some(install_root), Some(data_root)) =
+                (created.install_root.as_ref(), created.data_root.as_ref())
+            {
+                let _ = self.host.uninstall_windivert(install_root, data_root);
+            }
+        }
         while let Some(path) = created.data_files.pop() {
             let _ = remove_owned_file(&path);
         }
@@ -495,6 +560,7 @@ struct CreatedArtifacts {
     data_files: Vec<PathBuf>,
     event_log: Option<(PathBuf, String)>,
     service: bool,
+    windivert: bool,
     record: Option<RecordOwnership>,
 }
 
@@ -850,10 +916,18 @@ fn copy_file_new(source: &Path, destination: &Path) -> Result<(), ServiceControl
     Ok(())
 }
 
-fn verify_removable(install_root: &Path, data_root: &Path) -> Result<(), ServiceControlError> {
-    verify_root_entries(install_root, &[SERVICE_BINARY_FILE], None)?;
+fn verify_removable(
+    install_root: &Path,
+    data_root: &Path,
+    install_extra: &[&str],
+    data_extra: &[&str],
+) -> Result<(), ServiceControlError> {
+    let mut install_allowed: Vec<&str> = vec![SERVICE_BINARY_FILE];
+    install_allowed.extend_from_slice(install_extra);
+    verify_root_entries(install_root, &install_allowed, None)?;
     let mut allowed: Vec<String> = data_root_files();
     allowed.push(LOG_DIRECTORY.to_owned());
+    allowed.extend(data_extra.iter().map(ToString::to_string));
     let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
     verify_root_entries(data_root, &allowed, Some(LOG_DIRECTORY))?;
 

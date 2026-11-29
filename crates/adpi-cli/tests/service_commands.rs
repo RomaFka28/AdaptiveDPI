@@ -66,6 +66,7 @@ fn uninstall_report() -> UninstallReport {
     UninstallReport {
         install_root: PathBuf::from("C:/Program Files/AdaptiveDPI"),
         data_root: PathBuf::from("C:/ProgramData/AdaptiveDPI"),
+        preserved_files: Vec::new(),
     }
 }
 
