@@ -104,16 +104,15 @@ cargo test -p adpi-core --test live_mock_soak -- --nocapture
 Тест прогоняет 10 000 синтетических пакетов через чистый pipeline с `FakeClock`,
 ограниченной очередью на 128 пакетов, fake source/sink и fake metrics. Нет сна,
 потоков, сети, драйвера и пользовательского трафика. Разрешённые пакеты получают
-разные source port, поэтому injection path срабатывает сотни раз, а не один.
+разные source port; перед каждым allowed handshake идёт отдельный SYN, поэтому origin gate
+классифицирует поток и injection path срабатывает тысячу раз.
 Тест печатает processed, forwarded, injected, sent, заполнение очереди,
 `synthetic_p50_us`, `synthetic_p95_us` и `synthetic_throughput_pps`.
 
 Фактический вывод на коммите с этим runbook:
 
 ```text
-mock soak: processed=10000 forwarded=8999 injected=1001 sent=11001 queue=128/128
-  synthetic_elapsed_ms=40 synthetic_p50_us=4 synthetic_p95_us=6
-  synthetic_throughput_pps=250000
+mock soak: processed=10000 forwarded=9000 injected=1000 sent=11000 queue=128/128 synthetic_elapsed_ms=40 synthetic_p50_us=4 synthetic_p95_us=6 synthetic_throughput_pps=250000
 ```
 
 Числа выведены из фиксированной синтетической стоимости пакета (2–6 µs), поэтому

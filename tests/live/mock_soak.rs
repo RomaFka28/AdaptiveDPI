@@ -25,7 +25,7 @@ use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink};
 use adpi_core::traits::{Controller, PacketSource};
 use adpi_core::PipelineConfig;
 use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, PacketRecord, StrategyId};
-use adpi_packet::fix_tcp_checksum;
+use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
 use adpi_strategies::Strategy;
 
 #[allow(dead_code)]
@@ -81,12 +81,23 @@ fn allowed_packet(index: usize, seq: u32) -> PacketRecord {
     record
 }
 
-/// One packet of the fixed mix: allowed, unknown, truncated, garbage.
+/// SYN for the allowed flow in this ten-packet group.
+fn syn_packet(index: usize, seq: u32) -> PacketRecord {
+    let mut record = generate::tcp_packet(80, seq.wrapping_sub(1), 0x02, b"");
+    let source_port = 20_000 + u16::try_from(index / 10).expect("source port fits u16");
+    record.bytes[20..22].copy_from_slice(&source_port.to_be_bytes());
+    fix_ipv4_checksum(&mut record.bytes).expect("fixture IPv4 header is valid");
+    fix_tcp_checksum(&mut record.bytes).expect("fixture TCP segment is valid");
+    record
+}
+
+/// One packet of the fixed mix: SYN, allowed, unknown, truncated, garbage.
 fn packet(index: usize) -> PacketRecord {
     let seq = u32::try_from(index).expect("packet index fits in u32");
     match index % 10 {
-        0..=5 => allowed_packet(index, seq),
-        6..=7 => generate::http_get(generate::UNKNOWN_HOST, seq),
+        0 => syn_packet(index, seq + 1),
+        1 => allowed_packet(index, seq),
+        2..=7 => generate::http_get(generate::UNKNOWN_HOST, seq),
         8 => generate::truncated_tcp(),
         _ => generate::not_ip(),
     }

@@ -108,7 +108,10 @@ fn noisy_rst_retransmission_and_timeout_do_not_flap() {
         let state = selector.domain_state(example).expect("domain state");
         assert_eq!(state.current(), Some(&candidates[0]));
         assert_eq!(
-            state.breaker().state(),
+            state
+                .breaker(&candidates[0])
+                .expect("strategy breaker")
+                .state(),
             CircuitBreaker::Closed,
             "sparse noise must not open the breaker"
         );
@@ -130,6 +133,7 @@ fn global_degradation_moves_all_domains_to_direct() {
         domain("discord.com"),
         domain("youtube.com"),
         domain("github.com"),
+        domain("twitter.com"),
     ];
 
     for example in &domains {
@@ -149,7 +153,7 @@ fn global_degradation_moves_all_domains_to_direct() {
 
     assert!(
         matches!(selector.global_breaker().state(), CircuitBreaker::Open(_)),
-        "three degraded domains must open the global breaker"
+        "twelve diffuse failures must open the global breaker"
     );
 
     for example in &domains {

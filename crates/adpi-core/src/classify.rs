@@ -236,8 +236,8 @@ struct Fragment {
 /// хранятся по sequence number, поэтому перестановка и повторная доставка не
 /// меняют результат. Дубликат с тем же sequence number игнорируется: первый
 /// вариант выигрывает, второй не может переписать уже принятые байты. Когда
-/// лимит исчерпан, буфер освобождается и поток больше не пересобирается — он
-/// уходит direct.
+/// лимит исчерпан, буфер освобождается вместе с ёмкостью Vec и поток больше не
+/// пересобирается — он уходит direct.
 #[derive(Debug)]
 pub(crate) struct HandshakeBuffer {
     fragments: Vec<Fragment>,
@@ -309,10 +309,14 @@ impl HandshakeBuffer {
         true
     }
 
-    /// Освобождает накопленные байты.
+    /// Освобождает накопленные байты и ёмкость буферов.
+    ///
+    /// Именно Vec::new, а не Vec::clear: после успешной классификации или
+    /// отказа от пересборки запись не должна удерживать до 8 KiB capacity до
+    /// истечения TTL.
     pub(crate) fn clear(&mut self) {
-        self.fragments.clear();
-        self.merged.clear();
+        self.fragments = Vec::new();
+        self.merged = Vec::new();
         self.buffered = 0;
     }
 
@@ -346,5 +350,45 @@ impl HandshakeBuffer {
         }
 
         self.merged = merged;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_releases_handshake_capacity() {
+        let mut buffer = HandshakeBuffer::new();
+        assert!(buffer.insert(0, &[0u8; 1_024]));
+        assert!(buffer.fragments.capacity() >= 1);
+        assert!(buffer.merged.capacity() >= 1_024);
+
+        buffer.clear();
+
+        assert_eq!(buffer.buffered_len(), 0);
+        assert!(!buffer.has_pending());
+        assert_eq!(buffer.fragments.capacity(), 0);
+        assert_eq!(buffer.merged.capacity(), 0);
+    }
+
+    #[test]
+    fn give_up_releases_handshake_capacity() {
+        let mut buffer = HandshakeBuffer::new();
+        let payload = [0u8; 1_024];
+        for index in 0..8 {
+            assert!(buffer.insert(index * payload.len() as u32, &payload));
+        }
+        assert_eq!(buffer.buffered_len(), MAX_HANDSHAKE_BYTES);
+
+        assert!(
+            !buffer.insert(8 * payload.len() as u32, &payload),
+            "the byte limit is exceeded"
+        );
+        assert!(!buffer.accepting());
+        assert_eq!(buffer.buffered_len(), 0);
+        assert!(!buffer.has_pending());
+        assert_eq!(buffer.fragments.capacity(), 0);
+        assert_eq!(buffer.merged.capacity(), 0);
     }
 }
