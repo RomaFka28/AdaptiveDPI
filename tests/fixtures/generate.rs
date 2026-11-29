@@ -6,9 +6,9 @@
 //! replay-прогона воспроизводим.
 //!
 //! HTTP-запрос несёт настоящий заголовок Host, а TLS-запись - структурно
-//! корректный ClientHello с расширением server_name. Replay stand-in использует
-//! настоящие парсеры adpi-packet; здесь важна корректность байтов и
-//! воспроизводимость.
+//! корректный ClientHello с расширением server_name. Разбор этих фикстур
+//! выполняют production-парсеры `adpi_packet` (Task 5); генератор отвечает
+//! только за корректность байтов и воспроизводимость.
 
 use adpi_model::{PacketAddr, PacketRecord};
 
@@ -155,6 +155,56 @@ pub fn tls_client_hello_payload(host: &str) -> Vec<u8> {
 /// Один HTTP-запрос целиком.
 pub fn http_get(host: &str, seq: u32) -> PacketRecord {
     tcp_packet(HTTP_PORT, seq, TCP_PSH_ACK, &http_request_payload(host))
+}
+
+/// UDP DNS-запрос: 192.0.2.10:53000 -> 198.51.100.20:53.
+///
+/// MVP не мутирует UDP, поэтому фикстура нужна для проверки того, что датаграмма
+/// проходит pipeline байт в байт. Контрольные суммы IPv4 и UDP посчитаны здесь,
+/// независимо от кода разбора.
+pub fn udp_dns() -> PacketRecord {
+    const DNS_PORT: u16 = 53;
+    const UDP_SOURCE_PORT: u16 = 53_000;
+    const UDP_HEADER_LEN: usize = 8;
+    const DNS_QUERY: [u8; 8] = [0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00];
+
+    let udp_len = UDP_HEADER_LEN + DNS_QUERY.len();
+    let total_len = 20 + udp_len;
+    let mut packet = vec![0u8; total_len];
+
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    packet[4..6].copy_from_slice(&0x2345u16.to_be_bytes());
+    packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&CLIENT_IP);
+    packet[16..20].copy_from_slice(&SERVER_IP);
+    let ip_checksum = checksum16(&[&packet[..20]]);
+    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+
+    packet[20..22].copy_from_slice(&UDP_SOURCE_PORT.to_be_bytes());
+    packet[22..24].copy_from_slice(&DNS_PORT.to_be_bytes());
+    packet[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    packet[28..].copy_from_slice(&DNS_QUERY);
+
+    let mut pseudo_header = Vec::with_capacity(12);
+    pseudo_header.extend_from_slice(&CLIENT_IP);
+    pseudo_header.extend_from_slice(&SERVER_IP);
+    pseudo_header.push(0);
+    pseudo_header.push(17);
+    pseudo_header.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    let udp_checksum = checksum16(&[&pseudo_header, &packet[20..]]);
+    // Нулевая UDP-контрольная сумма в IPv4 означает «не проверять»; фикстура
+    // передаёт настоящее значение, чтобы байты были правдоподобными.
+    let udp_checksum = if udp_checksum == 0 {
+        0xffff
+    } else {
+        udp_checksum
+    };
+    packet[26..28].copy_from_slice(&udp_checksum.to_be_bytes());
+
+    PacketRecord::new(packet, PacketAddr::outbound())
 }
 
 /// Одна TLS-запись целиком.

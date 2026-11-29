@@ -9,6 +9,10 @@
 //! record; proof that a run happened lives in the operator-attached evidence
 //! (MCP log, file hash, window id), as the runbook requires.
 //!
+//! Rejection errors name a known field or the token position but never echo the
+//! rejected value or an unknown field name: a pasted credential must not
+//! surface in a log or a CI transcript.
+//!
 //! Everything here is pure: no browser, socket or WinDivert call is made. The
 //! module is shared by the live_site_matrix and live_browser_baseline targets, so
 //! its tests run in both binaries; that is intentional and costs nothing.
@@ -214,20 +218,28 @@ pub const STATUS_FIELDS: [&str; 5] = [
 /// Rejection reason for a live record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordError {
-    /// A token has no key=value shape.
-    MalformedToken(String),
+    /// A token has no key=value shape. The token itself is not stored: it may
+    /// contain a pasted credential, so only its position in the line is kept.
+    MalformedToken {
+        /// One-based position of the rejected token in the line.
+        position: usize,
+    },
     /// A required field is absent.
     MissingField(&'static str),
     /// A field appears twice.
     DuplicateField(String),
     /// A field outside STATUS_FIELDS appears, for example a cookie.
-    UnknownField(String),
-    /// A value is not accepted by its field.
+    /// Only its position is kept: an unknown key may itself be a pasted
+    /// credential (for example a base64 token with trailing '=' padding).
+    UnknownField {
+        /// One-based position of the rejected token in the line.
+        position: usize,
+    },
+    /// A value is not accepted by its field. The value is not stored or
+    /// rendered: a pasted token must not leak through an error message.
     InvalidValue {
         /// Field name.
         field: &'static str,
-        /// Rejected value.
-        value: String,
     },
     /// Status and error category contradict each other.
     Inconsistent {
@@ -241,14 +253,18 @@ pub enum RecordError {
 impl fmt::Display for RecordError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MalformedToken(token) => write!(formatter, "malformed token: {token}"),
+            Self::MalformedToken { position } => write!(
+                formatter,
+                "malformed token at position {position}: expected key=value (value redacted)"
+            ),
             Self::MissingField(field) => write!(formatter, "missing field: {field}"),
             Self::DuplicateField(field) => write!(formatter, "duplicate field: {field}"),
-            Self::UnknownField(field) => {
-                write!(formatter, "field outside the evidence schema: {field}")
-            }
-            Self::InvalidValue { field, value } => {
-                write!(formatter, "invalid value for {field}: {value}")
+            Self::UnknownField { position } => write!(
+                formatter,
+                "field outside the evidence schema at position {position} (name redacted)"
+            ),
+            Self::InvalidValue { field } => {
+                write!(formatter, "invalid value for {field} (value redacted)")
             }
             Self::Inconsistent {
                 status,
@@ -292,7 +308,6 @@ impl StatusRecord {
         if !is_utc_timestamp(observed_at_utc) {
             return Err(RecordError::InvalidValue {
                 field: "observed_at_utc",
-                value: observed_at_utc.to_owned(),
             });
         }
         match (status, error_category) {
@@ -342,46 +357,41 @@ impl StatusRecord {
         let mut status = None;
         let mut error_category = None;
 
-        for token in line.split_whitespace() {
+        for (index, token) in line.split_whitespace().enumerate() {
+            let position = index + 1;
             let Some((key, value)) = token.split_once('=') else {
-                return Err(RecordError::MalformedToken(token.to_owned()));
+                return Err(RecordError::MalformedToken { position });
             };
             if value.is_empty() {
-                return Err(RecordError::MalformedToken(token.to_owned()));
+                return Err(RecordError::MalformedToken { position });
             }
             match key {
                 "site" => {
                     if site.is_some() {
                         return Err(RecordError::DuplicateField(key.to_owned()));
                     }
-                    site = Some(SiteId::from_token(value).ok_or_else(|| {
-                        RecordError::InvalidValue {
-                            field: "site",
-                            value: value.to_owned(),
-                        }
-                    })?);
+                    site = Some(
+                        SiteId::from_token(value)
+                            .ok_or(RecordError::InvalidValue { field: "site" })?,
+                    );
                 }
                 "phase" => {
                     if phase.is_some() {
                         return Err(RecordError::DuplicateField(key.to_owned()));
                     }
-                    phase = Some(Phase::from_token(value).ok_or_else(|| {
-                        RecordError::InvalidValue {
-                            field: "phase",
-                            value: value.to_owned(),
-                        }
-                    })?);
+                    phase = Some(
+                        Phase::from_token(value)
+                            .ok_or(RecordError::InvalidValue { field: "phase" })?,
+                    );
                 }
                 "status" => {
                     if status.is_some() {
                         return Err(RecordError::DuplicateField(key.to_owned()));
                     }
-                    status = Some(Availability::from_token(value).ok_or_else(|| {
-                        RecordError::InvalidValue {
-                            field: "status",
-                            value: value.to_owned(),
-                        }
-                    })?);
+                    status = Some(
+                        Availability::from_token(value)
+                            .ok_or(RecordError::InvalidValue { field: "status" })?,
+                    );
                 }
                 "observed_at_utc" => {
                     if observed_at_utc.is_some() {
@@ -393,14 +403,13 @@ impl StatusRecord {
                     if error_category.is_some() {
                         return Err(RecordError::DuplicateField(key.to_owned()));
                     }
-                    error_category = Some(ErrorCategory::from_token(value).ok_or_else(|| {
+                    error_category = Some(ErrorCategory::from_token(value).ok_or(
                         RecordError::InvalidValue {
                             field: "error_category",
-                            value: value.to_owned(),
-                        }
-                    })?);
+                        },
+                    )?);
                 }
-                _ => return Err(RecordError::UnknownField(key.to_owned())),
+                _ => return Err(RecordError::UnknownField { position }),
             }
         }
 
@@ -652,10 +661,14 @@ mod tests {
         assert!(StatusRecord::parse_line(line).is_ok());
 
         let with_cookie = format!("{line} cookie=abc");
-        assert!(matches!(
-            StatusRecord::parse_line(&with_cookie),
-            Err(RecordError::UnknownField(field)) if field == "cookie"
-        ));
+        let error =
+            StatusRecord::parse_line(&with_cookie).expect_err("unknown fields are rejected");
+        assert!(matches!(&error, RecordError::UnknownField { .. }));
+        let rendered = error.to_string();
+        assert!(
+            !rendered.contains("cookie"),
+            "unknown field name leaked: {rendered}"
+        );
 
         let duplicated = "site=discord site=github phase=baseline status=pass observed_at_utc=2026-11-29T10:00:00Z error_category=none";
         assert!(matches!(
@@ -673,8 +686,55 @@ mod tests {
         let malformed = "site=discord phase baseline";
         assert!(matches!(
             StatusRecord::parse_line(malformed),
-            Err(RecordError::MalformedToken(_))
+            Err(RecordError::MalformedToken { .. })
         ));
+    }
+
+    #[test]
+    fn rejected_values_are_redacted_in_parser_errors() {
+        let secret = "SECRET-TOKEN-9f3a";
+
+        let bad_site = format!(
+            "site={secret} phase=baseline status=pass observed_at_utc=2026-11-29T10:00:00Z error_category=none"
+        );
+        let error = StatusRecord::parse_line(&bad_site).expect_err("unknown site is rejected");
+        let rendered = error.to_string();
+        assert!(
+            !rendered.contains(secret),
+            "parser error leaked a rejected value: {rendered}"
+        );
+        assert!(rendered.contains("site"), "error must name the field");
+        assert!(matches!(error, RecordError::InvalidValue { field: "site" }));
+
+        let malformed = format!("Authorization: Bearer {secret}");
+        let error = StatusRecord::parse_line(&malformed).expect_err("token without = is rejected");
+        let rendered = error.to_string();
+        assert!(
+            !rendered.contains(secret),
+            "parser error leaked a rejected token: {rendered}"
+        );
+        assert!(matches!(error, RecordError::MalformedToken { .. }));
+    }
+
+    #[test]
+    fn unknown_field_names_are_redacted_in_parser_errors() {
+        let secret = "TOPSECRET9f3a";
+        let line = format!(
+            "site=discord phase=baseline status=pass observed_at_utc=2026-11-29T10:00:00Z error_category=none {secret}=abc"
+        );
+        let error = StatusRecord::parse_line(&line).expect_err("unknown fields are rejected");
+        let rendered = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(
+            !rendered.contains(secret),
+            "parser error leaked an unknown field key: {rendered}"
+        );
+        assert!(
+            !debug.contains(secret),
+            "debug output leaked an unknown field key: {debug}"
+        );
+        assert!(rendered.contains("position"), "error must name a position");
+        assert!(matches!(error, RecordError::UnknownField { .. }));
     }
 
     #[test]

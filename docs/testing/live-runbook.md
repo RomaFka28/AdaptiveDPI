@@ -57,11 +57,20 @@ cargo run -p adpi-cli -- --help
 
 `--help` печатает список реализованных команд (включая `--json`) и завершается
 с кодом 0. `config validate config` проверяет поставляемую конфигурацию локально,
-печатает `configuration valid` и возвращает код 0. Команды, которым нужен сервис
-(`status`, `doctor`, `pause`, `resume`, `probe`), пока используют закрытый
-in-memory транспорт, печатают `IPC transport is closed` и возвращают код 1:
-named pipe транспорт в бинарь ещё не подключён. Это известное ограничение, а не
-результат проверки: такие live-команды считаются **BLOCKED**.
+печатает `configuration valid` и возвращает код 0.
+
+Состояние службы и CLI на этом коммите:
+
+- `adpi-service.exe` существует: бинарь содержит SCM lifecycle и named pipe
+  сервер. Но установщика нет — в `installer/` только политика, поэтому служба
+  ни разу не устанавливалась и SCM lifecycle не проверялся.
+- CLI ещё не подключает named pipe транспорт: `status`, `doctor`, `pause`,
+  `resume`, `probe` используют закрытый in-memory транспорт, печатают
+  `IPC transport is closed` и возвращают код 1. Это известное ограничение, а не
+  результат проверки: такие live-команды считаются **BLOCKED**.
+- `install` и `uninstall` печатают только план
+  (`install execution not implemented; ...`) и возвращают код 1; SCM не
+  вызывается.
 Контрактные тесты CLI и конфигурации:
 
 ```powershell
@@ -83,10 +92,13 @@ cargo test --workspace --all-targets --locked
 |---|---|---|
 | Неизвестный домен идёт direct | `unknown_domain_passes_without_mutation` | `cargo test -p adpi-core --test replay -- unknown_domain_passes_without_mutation` |
 | Malformed-пакеты не теряются | `malformed_packets_are_forwarded_not_dropped` | `cargo test -p adpi-core --test replay -- malformed_packets_are_forwarded_not_dropped` |
-| IPv4 SNI/Host распознаётся и мутируется только для allowlist | `known_domain_is_mutated_and_injected` | `cargo test -p adpi-core --test replay -- known_domain_is_mutated_and_injected` |
+| HTTP Host распознаётся и мутируется только для allowlist | `known_domain_is_mutated_and_injected` | `cargo test -p adpi-core --test replay -- known_domain_is_mutated_and_injected` |
+| TLS SNI извлекается без расшифровки (парсер Task 5) | `sni_is_extracted_without_decryption` | `cargo test -p adpi-core --test classifier -- sni_is_extracted_without_decryption` |
+| Разрезанный ClientHello не мутируется без reassembly | `segmented_client_hello_is_forwarded_without_reassembly` | `cargo test -p adpi-core --test replay -- segmented_client_hello_is_forwarded_without_reassembly` |
 | Duplicate не роняет счётчики | `duplicate_packets_are_replayed_without_drops` | `cargo test -p adpi-core --test replay -- duplicate_packets_are_replayed_without_drops` |
 | Out-of-order сохраняет порядок захвата | `out_of_order_packets_keep_capture_order` | `cargo test -p adpi-core --test replay -- out_of_order_packets_keep_capture_order` |
 | UDP только распознаётся, не мутируется | `udp_is_parsed_for_exclusion_only` | `cargo test -p adpi-packet --test parse -- udp_is_parsed_for_exclusion_only` |
+| UDP проходит pipeline байт в байт | `udp_packet_is_forwarded_byte_for_byte` | `cargo test -p adpi-core --test pipeline -- udp_packet_is_forwarded_byte_for_byte` |
 | Production-фильтр ловит только outbound и исключает UDP/loopback/impostor | `default_filter_excludes_loopback_impostor_and_udp` и `filter_narrows_capture_to_outbound_packets` | `cargo test -p adpi-win --test filter` |
 | Loopback/impostor уходят direct | `impostor_and_loopback_packets_are_reinjected_direct` | `cargo test -p adpi-win --test mock_ffi -- impostor_and_loopback_packets_are_reinjected_direct` |
 | Queue overflow уходит direct | `queue_limit_reinjects_the_overflow_packet_direct` | `cargo test -p adpi-win --test mock_ffi -- queue_limit_reinjects_the_overflow_packet_direct` |
@@ -98,7 +110,7 @@ cargo test --workspace --all-targets --locked
 Все команды используют mock-биндинг WinDivert и синтетические пакеты: драйвер не
 загружается, пользовательский трафик не читается.
 
-### 3.1 Mock performance/soak
+### 3.1 Mock synthetic accounting
 
 ```powershell
 cargo test -p adpi-core --test live_mock_soak -- --nocapture
@@ -111,18 +123,21 @@ cargo test -p adpi-core --test live_mock_soak -- --nocapture
 классифицирует поток и injection path срабатывает тысячу раз.
 Тест печатает processed, forwarded, injected, sent, заполнение очереди,
 `synthetic_p50_us`, `synthetic_p95_us` и `synthetic_throughput_pps`.
+Это синтетический учёт (synthetic accounting), а не soak и не benchmark: реальный
+`LocalMetrics` живёт в Windows-адаптере и в этот pure target не линкуется.
 
 Фактический вывод на коммите с этим runbook:
 
 ```text
-mock soak: processed=10000 forwarded=9000 injected=1000 sent=11000 queue=128/128 synthetic_elapsed_ms=40 synthetic_p50_us=4 synthetic_p95_us=6 synthetic_throughput_pps=250000
+synthetic accounting: processed=10000 forwarded=9000 injected=1000 sent=11000 queue=128/128 synthetic_elapsed_ms=40 synthetic_p50_us=4 synthetic_p95_us=6 synthetic_throughput_pps=250000
 ```
 
 Числа выведены из фиксированной синтетической стоимости пакета (2–6 µs), поэтому
-одинаковы на любой машине. Заполнение очереди доказывает только границу,
-которую держит тестовый producer, а не backpressure pipeline. Это проверка
-отсутствия потерь и корректности отчётности, а не измерение реального драйвера.
-Driver-level performance/soak gate остаётся открытым до согласованного окна.
+одинаковы на любой машине и описывают фикстуру, а не железо. Заполнение очереди
+доказывает только границу, которую держит тестовый producer, а не backpressure
+pipeline. Это проверка отсутствия потерь и корректности отчётности, а не
+измерение реального драйвера. Driver-level performance/soak gate остаётся
+открытым до согласованного окна.
 
 ## 4. Что считается результатом
 
@@ -145,18 +160,40 @@ Driver-level performance/soak gate остаётся открытым до сог
 
 Запрещено сохранять: cookies, токены, заголовки авторизации, localStorage, HAR,
 содержимое страниц, скриншоты ленты или профиля, URL с параметрами сессии.
-Логин и 2FA не выполняются. Если сайт требует вход, проверка для него
-записывается как `not_run` и выносится в отчёт как BLOCKED.
+Логин и 2FA не выполняются. Стена логина не делает строку `not_run`: правило
+одно и описано в 4.1 — загруженная страница входа считается `pass` за
+доступность, а непроверенный контент за ней помечается `not_run` отдельно в
+отчёте.
 
 Комментарии в evidence-файле запрещены: строки, начинающиеся с `#`, отклоняются
 парсером, а не игнорируются. Файл содержит только строки с пятью полями.
 
-### 4.1 Provenance
+### 4.1 Правило стены логина
 
-Гейт `live_browser_baseline` проверяет только форму и полноту матрицы. Он не
-может доказать, что строки получены из реального прогона: вручную составленный
-файл с теми же полями пройдёт проверку. Поэтому к каждому реальному результату
-оператор прикладывает в отчёте:
+Стена логина — одна ситуация и одно правило. Одна и та же попытка не может быть
+записана одновременно как `pass` и как `not_run`.
+
+- Навигация на probe URL загрузила основной документ, но вместо ленты показала
+  форму входа, cookie-consent или interstitial. Доступность (reachability)
+  подтверждена: строка evidence получает `status=pass`, `error_category=none`.
+  Содержимое за стеной в этом прогоне не проверялось.
+- Контент за аутентификацией (лента, профиль, поиск) не проверяется никогда:
+  логин, 2FA и капча не выполняются. Это отдельное наблюдение; в отчёте оно
+  помечается `not_run` в колонке покрытия контента, а не в evidence-строке.
+- Если не загрузилась даже страница входа (DNS, TLS, timeout, 4xx/5xx,
+  navigation), строка получает `fail` с конкретной категорией.
+- `not_run` в evidence-строке остаётся только для случая, когда попытка
+  навигации не выполнялась вообще: нет approval, нет MCP, окно не открыто.
+
+Итог: `pass` (reachability) и отдельная пометка `not_run` (authenticated
+content) относятся к разным наблюдениям и не противоречат друг другу. Если
+наблюдение одно и то же, записывается ровно один статус.
+
+### 4.2 Provenance
+
+Гейт `live_browser_baseline` проверяет форму, полноту и здоровый baseline, но
+не подлинность: вручную составленный файл с теми же полями пройдёт проверку.
+Поэтому к каждому реальному результату оператор прикладывает в отчёте:
 
 - `window_id` — идентификатор согласованного окна (или явная пометка, что
   browser-baseline выполнялся без драйвера);
@@ -187,10 +224,14 @@ Driver-level performance/soak gate остаётся открытым до сог
 
 - `pass` — навигация завершилась, основной документ отдан с 2xx/3xx, нет
   error-page, certificate warning или таймаута. Стена логина или cookie-consent
-  сама по себе не является сетевым отказом: страница загрузилась, значит `pass`.
+  сама по себе не является сетевым отказом: страница загрузилась, значит `pass`
+  за доступность. Контент за стеной не проверяется и помечается отдельно (4.1).
 - `fail` — DNS-ошибка, TLS-ошибка, таймаут, 4xx/5xx на основном документе или
   навигационная ошибка браузера.
-- `not_run` — попытка не выполнялась (нет MCP, нет approval, требуется логин).
+- `not_run` — попытка навигации не выполнялась (нет MCP, нет approval, окно не
+  открыто). Требование логина само по себе не делает строку `not_run`: по 4.1
+  загруженная стена логина — `pass`, а непроверенный контент — отдельная
+  пометка `not_run` в отчёте.
 
 ### 5.2 Adaptive (AdaptiveDPI включён)
 
@@ -206,7 +247,10 @@ Driver-level performance/soak gate остаётся открытым до сог
 - `adaptive` не хуже `baseline` — кандидат на продолжение, но не доказательство
   packet-level корректности;
 - `adaptive` хуже `baseline` хотя бы на двух целях — stop condition, rollback;
-- любые `not_run` — покрытие неполное, driver-level и browser-level gate открыты.
+- любые `not_run` в evidence-строках — покрытие неполное, driver-level и
+  browser-level gate открыты. Отдельная пометка «authenticated content:
+  `not_run`» в отчёте не блокирует сравнение доступности, но и не позволяет
+  утверждать, что контент за логином работает.
 
 ## 6. Evidence-файл
 
@@ -238,11 +282,40 @@ Remove-Item Env:\ADPI_LIVE_EVIDENCE
 
 Без переменной окружения оба ignored-теста падают с сообщением `BLOCKED: no live
 evidence supplied`. Это ожидаемое поведение: scaffolding не должен проходить
-молча. С `not_run`-строками второй тест также падает — покрытие неполное.
-Зелёный тест подтверждает форму и полноту, но не подлинность: provenance-вложения
-из раздела 4.1 обязательны.
+молча.
 
-Provenance-блок заполняется в отчёте (не в evidence-файле):
+Гейт требует:
+
+- полную матрицу 4×2 без дублей;
+- отсутствие `not_run` в evidence-строках — отложенный шаг не закрывает покрытие;
+- здоровый baseline: каждая baseline-строка обязана быть `pass` с
+  `error_category=none`. Baseline с `fail`/timeout не является контролем:
+  сравнивать не с чем, поэтому файл отклоняется, а не читается как «adaptive
+  лучше». Исключения «valid network control» в схеме нет — для него нужно
+  отдельное поле, и оно не принимается из комментария или свободного текста.
+
+Baseline-only прогон (без согласованного окна) проверяется отдельным
+ignored-тестом `live_baseline_only_evidence_covers_all_four_targets`
+(helper `ensure_baseline_is_usable`): он требует по одной baseline-строке на
+каждый из четырёх сайтов и здоровый baseline (`pass`/`none`). Baseline с
+`fail` или `not_run` отклоняется. Этот тест не заменяет A/B-гейт.
+
+```powershell
+$env:ADPI_LIVE_EVIDENCE = "$env:TEMP\adpi-baseline-only.txt"
+cargo test -p adpi-core --test live_browser_baseline -- --ignored --exact live_baseline_only_evidence_covers_all_four_targets
+Remove-Item Env:\ADPI_LIVE_EVIDENCE
+```
+
+Файл содержит только четыре `baseline`-строки; A/B-тесты при таком файле
+ожидаемо падают, поэтому запускается только baseline-тест по точному имени.
+
+Ошибки парсера называют известное поле или позицию токена; значения и имена
+неизвестных полей редактируются. Случайно вставленный токен не попадёт в лог
+или CI-транскрипт. Зелёный тест подтверждает форму, полноту и здоровый baseline,
+но не подлинность: provenance-вложения из раздела 4.2 обязательны.
+
+Provenance-блок заполняется в отчёте (не в evidence-файле). Без вложений из
+раздела 4.2 browser-строка считается неподтверждённой.
 
 ```text
 window_id=<id согласованного окна или no-driver baseline>
@@ -272,11 +345,14 @@ operator=<имя/роль> recorded_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
 1. Контрольный `ping` или HTTPS не проходит два раза подряд.
 2. `adaptive` падает на двух и более целях, где `baseline` был `pass`.
 3. Браузер показывает ошибку сертификата, подмену страницы или captive portal.
-4. Сайт требует логин, 2FA или капчу — данные не вводить, цель помечается `not_run`.
-5. Служба AdaptiveDPI не остановилась за 30 секунд или `sc.exe query` показывает
+4. Служба AdaptiveDPI не остановилась за 30 секунд или `sc.exe query` показывает
    промежуточное состояние.
-6. Растут queue drops, CPU занят на 100% дольше минуты, появляются BSOD/зависания.
-7. Потеряна связь с владельцем или истекло согласованное окно.
+5. Растут queue drops, CPU занят на 100% дольше минуты, появляются BSOD/зависания.
+6. Потеряна связь с владельцем или истекло согласованное окно.
+
+Стена логина сама по себе не является stop condition: по правилу 4.1 загруженная
+страница входа даёт `pass` за доступность, контент за ней помечается `not_run`,
+а логин, 2FA и капча не вводятся.
 
 После любого stop condition новые попытки не выполняются до отдельного approval.
 
@@ -292,7 +368,7 @@ operator=<имя/роль> recorded_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
 
 - Browser-проверка не измеряет RST/retransmission и не видит, какие пакеты ушли
   изменёнными.
-- Mock soak измеряет только чистый pipeline на синтетике; его p50/p95 и throughput
-  нельзя приводить как driver-level или сетевые показатели.
+- Mock synthetic accounting измеряет только чистый pipeline на синтетике; его
+  p50/p95 и throughput нельзя приводить как driver-level или сетевые показатели.
 - IP-блокировки не обходятся, ECH скрывает SNI, QUIC в MVP не обрабатывается.
 - Пока реальное окно не выполнено, продукт остаётся alpha.

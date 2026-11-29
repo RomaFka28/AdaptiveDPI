@@ -10,22 +10,32 @@
 
 Причины, по которым окно сейчас невозможно даже при approval:
 
-1. В ветке нет сервисного бинаря: `crates/adpi-service` содержит только чистую
-   state machine жизненного цикла.
-2. Адаптер `crates/adpi-win` не вызывает WinDivert через связанные символы:
-   функция-таблица передаётся снаружи, загрузчика драйвера нет.
-3. `adpi-cli` в чистой сборке не подключает named pipe транспорт: `status`,
+1. Поддерживаемого установщика нет: `installer/README.md` описывает только
+   политику, `scripts/release.ps1` — заготовку релиза, а `adpi-cli install`
+   печатает план и завершается кодом 1. Ручной `sc.exe create` находится вне
+   процедуры и не разрешён, поэтому `sc.exe query AdaptiveDPI` вернёт
+   «служба не установлена», и окно по предусловию не начинается.
+2. Сервисный бинарь `adpi-service.exe` уже собирается и содержит SCM lifecycle и
+   named pipe сервер, но CLI ещё не подключён к pipe-транспорту: `status`,
    `pause`, `resume`, `doctor` используют закрытый in-memory транспорт, печатают
-   `IPC transport is closed` и возвращают код 1. Локальная проверка
-   `config validate config` при этом работает и возвращает код 0.
-4. Browser A/B из [live-runbook.md](live-runbook.md) не выполнялся: нет
+   `IPC transport is closed` и возвращают код 1. Исправление транспорта ждёт
+   интеграции, поэтому шаг проверки IPC в окне выполнить нельзя.
+3. WinDivert не загружается и не работает в production-пути: `crates/adpi-win`
+   принимает таблицу функций снаружи, загрузчика драйвера
+   (`LoadLibrary`/`WinDivertOpen`/`WinDivertRecv`) в дереве нет, а pipeline,
+   который гоняет реальные пакеты через драйвер, не подключён.
+4. Runtime gates не выполнялись ни разу: SCM install/start/stop/uninstall, ACL
+   named pipe на реальной службе, регистрация Event Log source, синтетический
+   loopback-тест через драйвер, stop/kill и queue overflow.
+5. Browser A/B из [live-runbook.md](live-runbook.md) не выполнялся: нет
    собранных доказательств и согласованного окна. Наличие browser-инструмента
    само по себе не является approval на прогон.
-5. Изолированной VM нет; используется основная машина, поэтому цена ошибки —
+6. Изолированной VM нет; используется основная машина, поэтому цена ошибки —
    потеря сети у владельца.
 
-Вывод: до появления загружаемого сервиса и IPC любые «результаты окна» были бы
-выдуманными. Driver-level release gate остаётся открытым.
+Вывод: без установщика, подключённого pipe-транспорта и загрузчика WinDivert
+любые «результаты окна» были бы выдуманными. Driver-level release gate остаётся
+открытым.
 
 ## 1. Approval checklist
 
@@ -90,7 +100,8 @@ git diff --exit-code -- config/
 ```
 
 В журнал записываются: путь к `target\x86_64-pc-windows-gnu\debug\adpi-cli.exe`,
-вывод фильтр-теста и точная строка production-фильтра. Внутри окна
+вывод фильтр-теста и точная строка production-фильтра. Сборка бинаря не
+устанавливает службу: пока нет установщика, окно не начинается. Внутри окна
 `cargo build` и `cargo test` не запускаются.
 
 ## 3. Порядок окна
@@ -106,17 +117,22 @@ git diff --exit-code -- config/
    `tasklist | findstr /I "<ZAPRET_PROCESS>"` — компонент остановлен.
 4. **Сетевой контроль.** `ping -n 4 1.1.1.1` и HTTPS-команда из раздела 2.
    Два отказа подряд — rollback, окно прекращается.
-5. **Запуск AdaptiveDPI.** `sc.exe start AdaptiveDPI`. Затем проверить IPC
-   заранее собранным бинарём:
-   `target\x86_64-pc-windows-gnu\debug\adpi-cli.exe status`. Сейчас команда
-   печатает `IPC transport is closed` и возвращает код 1 — это BLOCKED, а не
-   успех: без рабочего IPC окно не продолжается.
+5. **Запуск AdaptiveDPI.** `sc.exe start AdaptiveDPI` возможен только если
+   установщик уже создал службу. Сейчас установщика нет, поэтому шаг BLOCKED:
+   `sc.exe start` вернёт ошибку «служба не установлена». После появления
+   установщика — проверить IPC заранее собранным бинарём:
+   `target\x86_64-pc-windows-gnu\debug\adpi-cli.exe status`. Пока CLI не
+   подключён к pipe, команда печатает `IPC transport is closed` и возвращает
+   код 1 — это BLOCKED, а не успех: без рабочего IPC окно не продолжается.
 6. **Синтетический тест.** Отдельный тестовый процесс (не служба) открывает
    test-only фильтр из раздела 4 и генерирует TCP-трафик на
    `127.0.0.1:<TEST_PORT>`. Проверяется, что пакеты доходят, а адаптер не
    теряет их и не мутирует чужие.
 7. **Stop/kill.** Остановить тестовый процесс, закрыть handle, повторить
-   сетевой контроль. Сеть обязана остаться рабочей.
+   сетевой контроль. Сеть обязана остаться рабочей. Записать PID; после
+   `taskkill` проверить, что процесс исчез:
+   `tasklist /FI "PID eq <PID>"` (или `Get-Process -Id <PID>` с ошибкой
+   «не найден»).
 8. **Queue overflow.** Заполнить очередь синтетикой до предела; overflow
    обязан уйти direct. В mock это уже покрыто тестом
    `queue_limit_reinjects_the_overflow_packet_direct`.
@@ -186,13 +202,19 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 1. `sc.exe stop AdaptiveDPI` (если служба запущена).
 2. Остановить тестовый процесс по PID из журнала:
    `taskkill /PID <PID> /T /F`.
-3. Выполнить `<RESTORE_COMMAND>` для zapret.
-4. `sc.exe query <ZAPRET_SERVICE>` — компонент снова работает.
-5. `ping -n 4 1.1.1.1` и HTTPS-проверка — сеть восстановлена.
-6. Убедиться, что production-фильтр не изменён: `git diff --exit-code -- config/`
+3. Проверить, что тестовый процесс и его фильтр действительно убраны:
+   `tasklist /FI "PID eq <PID>"` не показывает процесс, а журнал тестового
+   процесса содержит строку о закрытии handle (`WinDivertClose`).
+   `sc.exe query WinDivert` совпадает с pre-window: лишней загрузки драйвера не
+   осталось. Живой процесс или незакрытый handle — незавершённый rollback:
+   повторить `taskkill /PID <PID> /T /F` и проверить снова.
+4. Выполнить `<RESTORE_COMMAND>` для zapret.
+5. `sc.exe query <ZAPRET_SERVICE>` — компонент снова работает.
+6. `ping -n 4 1.1.1.1` и HTTPS-проверка — сеть восстановлена.
+7. Убедиться, что production-фильтр не изменён: `git diff --exit-code -- config/`
    не показывает изменений, а текущая строка фильтра совпадает с записанной в
    журнале до окна. Внутри окна `cargo test` и `cargo build` не запускаются.
-7. Записать T1 UTC, сработавший порог и выполненные команды.
+8. Записать T1 UTC, сработавший порог и выполненные команды.
 
 Во время rollback запрещено: удалять драйвер WinDivert без отдельного разрешения,
 перезагружать машину, менять DNS/маршруты/registry/firewall, отключать Defender
@@ -202,6 +224,8 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 
 - `sc.exe query AdaptiveDPI` — `STOPPED`, автозапуск не включён.
 - `sc.exe query WinDivert` — состояние совпадает с pre-window.
+- Тестового процесса нет: `tasklist /FI "PID eq <PID>"` пуст, handle/filter
+  закрыт (строка `WinDivertClose` в журнале теста), лишних фильтров не осталось.
 - `ping` и HTTPS проходят, записано время.
 - `git status --short` — без изменений `config/` и без новых бинарных файлов.
 - В журнале есть `window_id`, T0, T1, все контрольные точки, PID тестового
@@ -221,7 +245,9 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 
 - обход конкретного DPI у провайдера;
 - корректность на пользовательском трафике;
-- отсутствие BSOD при длительной нагрузке (для этого нужен soak).
+- отсутствие BSOD при длительной нагрузке (для этого нужен реальный soak;
+  mock synthetic accounting его не заменяет).
 
-Browser A/B не заменяет packet-level проверки. Если окно не согласовано, soak
-выполняется только в mock-режиме, а driver-level release gate остаётся открытым.
+Browser A/B не заменяет packet-level проверки. Если окно не согласовано,
+выполняется только mock synthetic accounting; driver-level performance/soak gate
+остаётся открытым.

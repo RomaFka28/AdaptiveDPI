@@ -20,8 +20,13 @@
 //! Nothing else is accepted, including comments. Cookies, tokens, headers and
 //! page content have no field in the schema and make a line invalid.
 //!
-//! Scope of the gate: it validates the shape and the completeness of the A/B
-//! matrix. It cannot prove that the rows came from a real browser run — a
+//! Scope of the gate: it validates the shape, the completeness and the
+//! baseline health of the A/B matrix. A baseline row that is not a pass makes
+//! the comparison meaningless, so the gate rejects it instead of accepting an
+//! "adaptive is better" reading. A baseline-only file can still be validated as
+//! baseline coverage through the separate baseline-only validator.
+//!
+//! The gate cannot prove that the rows came from a real browser run — a
 //! hand-written file with the same fields would pass. Authenticity rests on the
 //! operator-attached MCP log, the evidence file hash and the window id required
 //! by docs/testing/live-runbook.md, not on this test.
@@ -33,7 +38,9 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use site_matrix::{duplicate_records, missing_records, Availability, StatusRecord};
+use site_matrix::{
+    duplicate_records, missing_records, Availability, ErrorCategory, Phase, SiteId, StatusRecord,
+};
 
 /// Environment variable pointing at a completed evidence file.
 const EVIDENCE_ENV: &str = "ADPI_LIVE_EVIDENCE";
@@ -54,8 +61,12 @@ enum EvidenceError {
     Empty,
     /// A line is outside the schema.
     Invalid(String),
-    /// The A/B matrix is incomplete or has duplicates.
+    /// Coverage is incomplete, duplicated or deferred (A/B matrix or a
+    /// baseline-only run).
     Incomplete(String),
+    /// At least one baseline row is not a pass, so the A/B comparison has no
+    /// healthy reference. The detail lists site/status/category, never content.
+    BaselineNotHealthy(String),
 }
 
 impl fmt::Display for EvidenceError {
@@ -77,6 +88,12 @@ impl fmt::Display for EvidenceError {
             Self::Incomplete(detail) => {
                 write!(formatter, "the live evidence file is incomplete: {detail}")
             }
+            Self::BaselineNotHealthy(detail) => write!(
+                formatter,
+                "the baseline is not healthy, so there is nothing to compare against: {detail}. \
+                 A baseline row that is not pass/none is not a valid control; rerun the baseline \
+                 instead of recording an A/B result"
+            ),
         }
     }
 }
@@ -136,6 +153,109 @@ fn ensure_ab_complete(records: &[StatusRecord]) -> Result<(), EvidenceError> {
     Ok(())
 }
 
+/// Validates baseline-only coverage, for a run where no driver window was
+/// approved and only the baseline phase could be measured.
+///
+/// The A/B gate requires both phases; this validator answers a different
+/// question: does the baseline contain one row per target? It deliberately
+/// does not require adaptive rows. Coverage alone is not enough to use the
+/// baseline as a reference: pair it with [`ensure_baseline_healthy`] through
+/// [`ensure_baseline_is_usable`].
+fn ensure_baseline_complete(records: &[StatusRecord]) -> Result<(), EvidenceError> {
+    let duplicates: Vec<(SiteId, Phase)> = duplicate_records(records)
+        .into_iter()
+        .filter(|(_, phase)| *phase == Phase::Baseline)
+        .collect();
+    if !duplicates.is_empty() {
+        return Err(EvidenceError::Incomplete(format!(
+            "duplicate baseline pairs: {duplicates:?}"
+        )));
+    }
+    let missing: Vec<&str> = SiteId::ALL
+        .into_iter()
+        .filter(|site| {
+            !records
+                .iter()
+                .any(|record| record.site == *site && record.phase == Phase::Baseline)
+        })
+        .map(SiteId::slug)
+        .collect();
+    if !missing.is_empty() {
+        return Err(EvidenceError::Incomplete(format!(
+            "missing baseline sites: {missing:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Requires every baseline row to be a pass with no error category.
+///
+/// A failed, deferred or timed-out baseline cannot be used as a control: if
+/// baseline is broken, a green adaptive row proves nothing and must not be
+/// recorded as an improvement. There is no "network control" escape hatch in
+/// this schema; an explicit control would need a new field and is not accepted
+/// from a comment or free text. The detail names site/status/category only.
+fn ensure_baseline_healthy(records: &[StatusRecord]) -> Result<(), EvidenceError> {
+    let unhealthy: Vec<String> = records
+        .iter()
+        .filter(|record| {
+            record.phase == Phase::Baseline
+                && (record.status != Availability::Pass
+                    || record.error_category != ErrorCategory::None)
+        })
+        .map(|record| {
+            format!(
+                "{}={}/{}",
+                record.site.slug(),
+                record.status.as_str(),
+                record.error_category.as_str()
+            )
+        })
+        .collect();
+    if unhealthy.is_empty() {
+        Ok(())
+    } else {
+        Err(EvidenceError::BaselineNotHealthy(unhealthy.join(", ")))
+    }
+}
+
+/// Baseline-only gate: complete baseline coverage and a healthy baseline.
+///
+/// A four-row baseline file can be checked without an approved window, but it
+/// is only usable as a reference when every row is a pass with no error
+/// category. Adaptive rows, if present, are ignored here.
+fn ensure_baseline_is_usable(records: &[StatusRecord]) -> Result<(), EvidenceError> {
+    ensure_baseline_complete(records)?;
+    ensure_baseline_healthy(records)
+}
+
+/// Rejects deferred (not_run) rows: a deferred live step is still blocked.
+fn ensure_no_deferred(records: &[StatusRecord]) -> Result<(), EvidenceError> {
+    let deferred: Vec<&StatusRecord> = records
+        .iter()
+        .filter(|record| record.status == Availability::NotRun)
+        .collect();
+    if deferred.is_empty() {
+        Ok(())
+    } else {
+        Err(EvidenceError::Incomplete(format!(
+            "deferred rows: {}",
+            deferred
+                .iter()
+                .map(|record| format!("{}/{}", record.site.slug(), record.phase.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
+    }
+}
+
+/// Full A/B gate: complete matrix, no deferred rows and a healthy baseline.
+fn ensure_evidence_is_usable(records: &[StatusRecord]) -> Result<(), EvidenceError> {
+    ensure_ab_complete(records)?;
+    ensure_no_deferred(records)?;
+    ensure_baseline_healthy(records)
+}
+
 fn evidence_path() -> Option<PathBuf> {
     std::env::var_os(EVIDENCE_ENV).map(PathBuf::from)
 }
@@ -143,8 +263,9 @@ fn evidence_path() -> Option<PathBuf> {
 fn blocked(error: &EvidenceError) -> ! {
     panic!(
         "BLOCKED: {error}\n\
-         This test is Task 14 scaffolding. It validates only the shape and \
-         completeness of the A/B matrix, not the authenticity of the rows. \
+         This test is Task 14 scaffolding. It validates only the shape, \
+         completeness and baseline health of the evidence matrix, not the \
+         authenticity of the rows. \
          The evidence is missing, unreadable or invalid; inspect the error above. \
          Do not fabricate rows, and do not replace this test with a no-op."
     )
@@ -158,7 +279,7 @@ fn live_ab_evidence_covers_all_four_targets() {
         Ok(records) => records,
         Err(error) => blocked(&error),
     };
-    if let Err(error) = ensure_ab_complete(&records) {
+    if let Err(error) = ensure_evidence_is_usable(&records) {
         blocked(&error);
     }
     assert_eq!(
@@ -176,7 +297,7 @@ fn live_ab_evidence_has_no_deferred_rows() {
         Ok(records) => records,
         Err(error) => blocked(&error),
     };
-    if let Err(error) = ensure_ab_complete(&records) {
+    if let Err(error) = ensure_evidence_is_usable(&records) {
         blocked(&error);
     }
     let deferred: Vec<&StatusRecord> = records
@@ -187,6 +308,19 @@ fn live_ab_evidence_has_no_deferred_rows() {
         deferred.is_empty(),
         "not_run rows mean the live step is still blocked: {deferred:?}"
     );
+}
+
+#[test]
+#[ignore = "requires ADPI_LIVE_EVIDENCE with one baseline row per target"]
+fn live_baseline_only_evidence_covers_all_four_targets() {
+    let path = evidence_path();
+    let records = match load_evidence(path.as_deref()) {
+        Ok(records) => records,
+        Err(error) => blocked(&error),
+    };
+    if let Err(error) = ensure_baseline_is_usable(&records) {
+        blocked(&error);
+    }
 }
 
 #[cfg(test)]
@@ -278,6 +412,109 @@ mod tests {
     }
 
     #[test]
+    fn complete_pass_evidence_passes_every_gate() {
+        let records = parse_evidence(&complete_evidence()).expect("fixture parses");
+        assert!(ensure_evidence_is_usable(&records).is_ok());
+    }
+
+    #[test]
+    fn baseline_failure_is_rejected_even_when_the_matrix_is_full() {
+        let mut text = String::new();
+        for site in SITES {
+            text.push_str(&line(site, "baseline", "fail", "timeout"));
+            text.push('\n');
+            text.push_str(&line(site, "adaptive", "pass", "none"));
+            text.push('\n');
+        }
+        let records = parse_evidence(&text).expect("fixture parses");
+        assert_eq!(records.len(), 8);
+        let error = ensure_evidence_is_usable(&records)
+            .expect_err("a failed baseline cannot be compared against adaptive");
+        assert!(
+            matches!(&error, EvidenceError::BaselineNotHealthy(detail) if detail.contains("discord") && detail.contains("timeout")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn eight_fail_timeout_rows_cannot_pass_the_gate() {
+        let mut text = String::new();
+        for site in SITES {
+            for phase in PHASES {
+                text.push_str(&line(site, phase, "fail", "timeout"));
+                text.push('\n');
+            }
+        }
+        let records = parse_evidence(&text).expect("fixture parses");
+        assert_eq!(records.len(), 8, "the failing matrix is complete");
+        let error = ensure_evidence_is_usable(&records)
+            .expect_err("eight fail/timeout rows must never satisfy the A/B gate");
+        assert!(
+            matches!(error, EvidenceError::BaselineNotHealthy(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn baseline_only_pass_evidence_validates_as_a_baseline_run() {
+        let mut text = String::new();
+        for site in SITES {
+            text.push_str(&line(site, "baseline", "pass", "none"));
+            text.push('\n');
+        }
+        let records = parse_evidence(&text).expect("fixture parses");
+        assert!(ensure_baseline_is_usable(&records).is_ok());
+    }
+
+    #[test]
+    fn baseline_only_failure_is_rejected() {
+        let mut text = String::new();
+        for site in SITES {
+            text.push_str(&line(site, "baseline", "fail", "timeout"));
+            text.push('\n');
+        }
+        let records = parse_evidence(&text).expect("fixture parses");
+        let error = ensure_baseline_is_usable(&records)
+            .expect_err("a failed baseline-only file is not a reference");
+        assert!(
+            matches!(&error, EvidenceError::BaselineNotHealthy(detail) if detail.contains("discord") && detail.contains("timeout")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn baseline_only_not_run_is_rejected() {
+        let mut text = String::new();
+        for site in SITES {
+            text.push_str(&line(site, "baseline", "not_run", "none"));
+            text.push('\n');
+        }
+        let records = parse_evidence(&text).expect("fixture parses");
+        let error = ensure_baseline_is_usable(&records)
+            .expect_err("a deferred baseline-only file is not a reference");
+        assert!(
+            matches!(&error, EvidenceError::BaselineNotHealthy(detail) if detail.contains("discord") && detail.contains("not_run")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn baseline_only_validator_rejects_a_missing_target() {
+        let mut text = String::new();
+        for site in ["discord", "youtube", "twitter_x"] {
+            text.push_str(&line(site, "baseline", "pass", "none"));
+            text.push('\n');
+        }
+        let records = parse_evidence(&text).expect("fixture parses");
+        let error = ensure_baseline_complete(&records)
+            .expect_err("three baseline rows are not a baseline run");
+        assert!(
+            matches!(&error, EvidenceError::Incomplete(detail) if detail.contains("github")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
     fn duplicate_pairs_are_rejected() {
         let mut text = complete_evidence();
         text.push_str(&line("github", "adaptive", "pass", "none"));
@@ -297,7 +534,7 @@ mod tests {
         ));
         let error = parse_evidence(&text).expect_err("extra fields must not parse");
         assert!(
-            matches!(&error, EvidenceError::Invalid(detail) if detail.contains("cookie")),
+            matches!(&error, EvidenceError::Invalid(detail) if detail.contains("position") && !detail.contains("cookie") && !detail.contains("session")),
             "unexpected error: {error:?}"
         );
     }
