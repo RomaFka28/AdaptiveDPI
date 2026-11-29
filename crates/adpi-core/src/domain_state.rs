@@ -11,9 +11,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use adpi_model::{DomainName, StrategyId};
+use adpi_model::{Decision, DomainName, StrategyId};
 
-use crate::breaker::{Breaker, CircuitBreaker, SwitchBudget};
+use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, SwitchBudget};
 use crate::scoring::{AttemptOutcome, StrategyScore};
 use crate::selection::SelectionPolicy;
 
@@ -28,8 +28,10 @@ pub struct DomainState {
     current: Option<StrategyId>,
     scores: BTreeMap<StrategyId, StrategyScore>,
     last_switch: Duration,
+    last_probe: Duration,
     budget: SwitchBudget,
-    breaker: Breaker,
+    breaker_config: BreakerConfig,
+    breakers: BTreeMap<StrategyId, Breaker>,
 }
 
 impl DomainState {
@@ -46,8 +48,10 @@ impl DomainState {
     ) -> Self {
         let current = candidates.first().cloned();
         let mut scores = BTreeMap::new();
+        let mut breakers = BTreeMap::new();
         for candidate in candidates {
             scores.insert(candidate.clone(), StrategyScore::new());
+            breakers.insert(candidate.clone(), Breaker::new(policy.breaker));
         }
 
         Self {
@@ -55,11 +59,13 @@ impl DomainState {
             current,
             scores,
             last_switch: now,
+            last_probe: now,
             budget: SwitchBudget::new(
                 policy.max_switches_per_domain_per_hour,
                 policy.switch_window,
             ),
-            breaker: Breaker::new(policy.breaker),
+            breaker_config: policy.breaker,
+            breakers,
         }
     }
 
@@ -81,10 +87,10 @@ impl DomainState {
         self.scores.get(strategy)
     }
 
-    /// Возвращает breaker домена.
+    /// Возвращает breaker конкретной стратегии.
     #[must_use]
-    pub const fn breaker(&self) -> &Breaker {
-        &self.breaker
+    pub fn breaker(&self, strategy: &StrategyId) -> Option<&Breaker> {
+        self.breakers.get(strategy)
     }
 
     /// Возвращает бюджет переключений домена.
@@ -99,10 +105,21 @@ impl DomainState {
         self.last_switch
     }
 
-    /// Возвращает true, когда breaker запрещает работу домена.
+    /// Возвращает true, когда breaker запрещает текущую стратегию.
     #[must_use]
     pub fn is_blocked(&self, now: Duration) -> bool {
-        self.breaker.state().blocks(now)
+        self.current
+            .as_ref()
+            .and_then(|strategy| self.breakers.get(strategy))
+            .is_some_and(|breaker| breaker.state().blocks(now))
+    }
+
+    /// Возвращает true, когда breaker запрещает указанную стратегию.
+    #[must_use]
+    pub fn strategy_blocked(&self, strategy: &StrategyId, now: Duration) -> bool {
+        self.breakers
+            .get(strategy)
+            .is_some_and(|breaker| breaker.state().blocks(now))
     }
 
     /// Добавляет новых кандидатов и чинит текущую стратегию после смены правил.
@@ -117,6 +134,9 @@ impl DomainState {
 
         for candidate in candidates {
             self.scores.entry(candidate.clone()).or_default();
+            self.breakers
+                .entry(candidate.clone())
+                .or_insert_with(|| Breaker::new(self.breaker_config));
         }
 
         let current_is_valid = self
@@ -146,62 +166,217 @@ impl DomainState {
             .or_default()
             .record(outcome, latency, now);
 
+        let breaker = self
+            .breakers
+            .entry(strategy.clone())
+            .or_insert_with(|| Breaker::new(self.breaker_config));
         if outcome.is_success() {
-            if matches!(self.breaker.state(), CircuitBreaker::Open(_)) {
+            if matches!(breaker.state(), CircuitBreaker::Open(_)) {
                 return false;
             }
-            self.breaker.record_success(now);
+            breaker.record_success(now);
             false
         } else {
-            self.breaker.record_failure(now)
+            breaker.record_failure(now)
         }
     }
 
     /// Выбирает стратегию для нового потока.
     ///
-    /// Возвращает текущую стратегию, если преимущество кандидата недостаточно,
-    /// dwell time не выдержан, бюджет исчерпан или breaker запрещает работу.
-    /// None означает Direct: кандидатов нет либо домен заблокирован.
+    /// Apply использует текущую стратегию, Probe проверяет альтернативу или
+    /// восстанавливает стратегию после cooldown. Direct означает, что ни одна
+    /// стратегия сейчас не может быть safely использована.
     pub fn choose(
         &mut self,
         candidates: &[StrategyId],
         policy: &SelectionPolicy,
         now: Duration,
     ) -> Option<StrategyId> {
+        match self.choose_decision(candidates, policy, now) {
+            Decision::Direct => None,
+            Decision::Apply(strategy) | Decision::Probe(strategy) => Some(strategy),
+            Decision::Quarantine(_) => None,
+        }
+    }
+
+    /// Возвращает решение вместе с режимом пробы.
+    pub fn choose_decision(
+        &mut self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Decision {
         if candidates.is_empty() {
-            return None;
+            return Decision::Direct;
         }
-        if !self.breaker.permits(now) {
-            return None;
-        }
+        self.ensure_candidates(candidates, now);
+        let Some(current) = self.current.clone() else {
+            return Decision::Direct;
+        };
 
-        let best = candidates
-            .iter()
-            .filter_map(|candidate| {
-                let score = self.scores.get(candidate)?;
-                score
-                    .is_eligible(policy.min_samples)
-                    .then(|| (candidate, score.score()))
-            })
-            .max_by(|(left_id, left_score), (right_id, right_score)| {
-                left_score
-                    .total_cmp(right_score)
-                    .then_with(|| right_id.cmp(left_id))
-            });
-
-        if let Some((best_id, best_score)) = best {
-            let switch = self.current.as_ref() != Some(best_id)
-                && self.is_sustained_advantage(best_score, policy)
-                && self.dwell_elapsed(policy, now)
-                && self.budget.record(now);
-
-            if switch {
-                self.current = Some(best_id.clone());
-                self.last_switch = now;
+        let current_recovering = self
+            .breakers
+            .get(&current)
+            .is_some_and(|breaker| matches!(breaker.state(), CircuitBreaker::Open(_)));
+        if current_recovering {
+            if let Some((best, _)) = self.best_eligible_candidate(candidates, policy, now) {
+                if best != current && self.budget.allows(now) {
+                    if let Some(half_open) = self.permit_strategy(&best, now) {
+                        let _ = self.budget.record(now);
+                        self.current = Some(best.clone());
+                        self.last_switch = now;
+                        return if half_open {
+                            Decision::Probe(best)
+                        } else {
+                            Decision::Apply(best)
+                        };
+                    }
+                }
             }
         }
 
-        self.current.clone()
+        if self.strategy_ready(&current, now) {
+            if let Some(half_open) = self.permit_strategy(&current, now) {
+                if half_open {
+                    return Decision::Probe(current);
+                }
+                if let Some(candidate) = self.exploration_candidate(candidates, policy, now) {
+                    if self.permit_strategy(&candidate, now).is_some() {
+                        self.last_probe = now;
+                        return Decision::Probe(candidate);
+                    }
+                }
+                if let Some(decision) = self.best_switch_decision(candidates, policy, now) {
+                    return decision;
+                }
+                return Decision::Apply(current);
+            }
+        }
+
+        if let Some((best, _)) = self.best_eligible_candidate(candidates, policy, now) {
+            if best != current && self.budget.allows(now) {
+                if let Some(half_open) = self.permit_strategy(&best, now) {
+                    let _ = self.budget.record(now);
+                    self.current = Some(best.clone());
+                    self.last_switch = now;
+                    return if half_open {
+                        Decision::Probe(best)
+                    } else {
+                        Decision::Apply(best)
+                    };
+                }
+            }
+        }
+
+        for candidate in candidates {
+            if candidate == &current || !self.strategy_ready(candidate, now) {
+                continue;
+            }
+            if self.permit_strategy(candidate, now).is_some() {
+                self.last_probe = now;
+                return Decision::Probe(candidate.clone());
+            }
+        }
+        Decision::Direct
+    }
+
+    fn strategy_ready(&mut self, strategy: &StrategyId, now: Duration) -> bool {
+        let Some(breaker) = self.breakers.get_mut(strategy) else {
+            return false;
+        };
+        breaker.refresh(now);
+        breaker.ready(now)
+    }
+
+    fn permit_strategy(&mut self, strategy: &StrategyId, now: Duration) -> Option<bool> {
+        let breaker = self.breakers.get_mut(strategy)?;
+        if !breaker.permits(now) {
+            return None;
+        }
+        Some(breaker.state() == CircuitBreaker::HalfOpen)
+    }
+
+    fn exploration_candidate(
+        &mut self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        if !self.dwell_elapsed(policy, now)
+            || now.saturating_sub(self.last_probe) < policy.min_dwell
+        {
+            return None;
+        }
+        for candidate in candidates {
+            if self.current.as_ref() == Some(candidate) || !self.strategy_ready(candidate, now) {
+                continue;
+            }
+            let attempts = self
+                .scores
+                .get(candidate)
+                .map_or(0, StrategyScore::attempts);
+            if attempts < policy.min_samples {
+                return Some(candidate.clone());
+            }
+        }
+        None
+    }
+
+    fn best_eligible_candidate(
+        &mut self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Option<(StrategyId, f64)> {
+        let mut best: Option<(StrategyId, f64)> = None;
+        for candidate in candidates {
+            if !self.strategy_ready(candidate, now) {
+                continue;
+            }
+            let Some(score) = self.scores.get(candidate) else {
+                continue;
+            };
+            if !score.is_eligible(policy.min_samples) {
+                continue;
+            }
+            let value = score.score();
+            let replace = best.as_ref().is_none_or(|(best_id, best_score)| {
+                value
+                    .total_cmp(best_score)
+                    .then_with(|| best_id.cmp(candidate))
+                    == std::cmp::Ordering::Greater
+            });
+            if replace {
+                best = Some((candidate.clone(), value));
+            }
+        }
+        best
+    }
+
+    fn best_switch_decision(
+        &mut self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Option<Decision> {
+        let (best, best_score) = self.best_eligible_candidate(candidates, policy, now)?;
+        let current = self.current.as_ref()?;
+        if best == *current
+            || !self.is_sustained_advantage(best_score, policy)
+            || !self.dwell_elapsed(policy, now)
+            || !self.budget.allows(now)
+        {
+            return None;
+        }
+        let half_open = self.permit_strategy(&best, now)?;
+        let _ = self.budget.record(now);
+        self.current = Some(best.clone());
+        self.last_switch = now;
+        Some(if half_open {
+            Decision::Probe(best)
+        } else {
+            Decision::Apply(best)
+        })
     }
 
     /// Возвращает true, когда кандидат лучше текущей стратегии сверх порога.

@@ -78,6 +78,8 @@ pub struct BreakerConfig {
     pub window: Duration,
     /// Время Open до half-open пробы.
     pub cooldown: Duration,
+    /// Максимальное время жизни half-open пробы.
+    pub probe_timeout: Duration,
 }
 
 impl Default for BreakerConfig {
@@ -86,6 +88,7 @@ impl Default for BreakerConfig {
             failures: DEFAULT_BREAKER_FAILURES,
             window: DEFAULT_BREAKER_WINDOW,
             cooldown: DEFAULT_BREAKER_COOLDOWN,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
         }
     }
 }
@@ -152,13 +155,13 @@ impl Breaker {
     ///
     /// В отличие от permits не меняет состояние и не занимает half-open пробу.
     /// Нужен, чтобы не расходовать пробу на решение, которое всё равно станет
-    /// Direct. Истёкшая проба считается свободной.
+    /// Direct. Истёкшая проба запрещена и открывает breaker при refresh.
     #[must_use]
     pub fn ready(&self, now: Duration) -> bool {
         match self.state {
             CircuitBreaker::Closed => true,
             CircuitBreaker::HalfOpen => match self.probe_deadline {
-                Some(deadline) => now >= deadline,
+                Some(deadline) => now < deadline,
                 None => true,
             },
             CircuitBreaker::Open(until) => now >= until,
@@ -178,7 +181,7 @@ impl Breaker {
                 if self.probe_deadline.is_some_and(|deadline| now < deadline) {
                     false
                 } else {
-                    self.probe_deadline = Some(now.saturating_add(DEFAULT_PROBE_TIMEOUT));
+                    self.probe_deadline = Some(now.saturating_add(self.config.probe_timeout));
                     true
                 }
             }
@@ -228,8 +231,8 @@ impl Breaker {
         false
     }
 
-    /// Переводит истёкший Open в HalfOpen и освобождает истёкшую пробу.
-    fn refresh(&mut self, now: Duration) {
+    /// Переводит истёкший Open в HalfOpen и открывает истёкшую пробу заново.
+    pub(crate) fn refresh(&mut self, now: Duration) {
         match self.state {
             CircuitBreaker::Open(until) if now >= until => {
                 self.set_state(CircuitBreaker::HalfOpen, now);
@@ -238,7 +241,7 @@ impl Breaker {
             CircuitBreaker::HalfOpen
                 if self.probe_deadline.is_some_and(|deadline| now >= deadline) =>
             {
-                self.probe_deadline = None;
+                self.open(now);
             }
             _ => {}
         }
