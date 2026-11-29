@@ -10,9 +10,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use adpi_win::installer_windows::{
-    create_secured_directory, owner_sid_sddl, read_path_security, set_dacl_sddl,
-    validate_owner_sid_value, write_owner_sid_file, PathSecurity, DATA_ROOT_SDDL,
+    create_secured_directory, event_log_source_matches, owner_sid_sddl, read_path_security,
+    require_new_event_log_key, set_dacl_sddl, validate_owner_sid_value, verify_owner_sid_file,
+    write_owner_sid_file, PathSecurity, DATA_ROOT_SDDL, EVENT_LOG_MARKER_VALUE,
     EVENT_LOG_SOURCE_KEY, EVENT_LOG_SOURCE_SUBKEY, INSTALL_ROOT_SDDL, MAX_OWNER_SID_BYTES,
+    REG_CREATED_NEW_KEY, REG_OPENED_EXISTING_KEY,
 };
 use adpi_win::ipc_server::current_user_sid;
 use adpi_win::owner_file::{
@@ -342,6 +344,18 @@ fn created_owner_sid_is_sealed_for_the_default_policy() {
                 matches!(error, OwnerFileError::UntrustedAcl { .. }),
                 "{error:?}"
             );
+
+            // A sealed file with the wrong value fails read-back and is
+            // removed rather than left for the service to reject later.
+            let mismatched = root.join("owner-mismatched.sid");
+            write_owner_sid_file(&mismatched, &user).expect("the second owner.sid is sealed");
+            let error = verify_owner_sid_file(&mismatched, "S-1-5-21-1111-2222-3333-9999")
+                .expect_err("the read-back value must match exactly");
+            assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+            assert!(
+                !mismatched.exists(),
+                "a mismatched read-back removes owner.sid"
+            );
         }
         Err(error) => {
             // Sealing the file owner to Administrators needs an elevated token.
@@ -381,6 +395,67 @@ fn owner_sid_dacl_is_protected_when_applied() {
     assert_eq!(ace_mask(&security, ADMINISTRATORS_SID), FILE_ALL_ACCESS);
     assert_eq!(ace_mask(&security, user) & WRITE_ACCESS_MASK, 0);
     assert_ne!(ace_mask(&security, user), 0);
+}
+
+#[test]
+fn event_log_registration_accepts_only_a_new_key() {
+    require_new_event_log_key(REG_CREATED_NEW_KEY).expect("a newly created key is accepted");
+
+    let error = require_new_event_log_key(REG_OPENED_EXISTING_KEY)
+        .expect_err("an existing key is never modified");
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+
+    let error = require_new_event_log_key(0).expect_err("an unknown disposition is rejected");
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+}
+
+#[test]
+fn event_log_ownership_requires_the_marker_and_message_file() {
+    let root = TempRoot::new("event-log-owner");
+    let install_root = root.join("AdaptiveDPI");
+    let binary = install_root
+        .join("adpi-service.exe")
+        .to_string_lossy()
+        .into_owned();
+    let install_id = "1a2b3c-4d5e-6f70";
+
+    event_log_source_matches(&binary, install_id, &install_root, install_id)
+        .expect("matching marker and message file are owned by this install");
+
+    let error = event_log_source_matches(&binary, "another-install", &install_root, install_id)
+        .expect_err("a different marker is not ours");
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+
+    let error = event_log_source_matches(
+        r"C:\Program Files\Other\service.exe",
+        install_id,
+        &install_root,
+        install_id,
+    )
+    .expect_err("a different message file is not ours");
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+
+    let error = event_log_source_matches(&binary, "", &install_root, "")
+        .expect_err("an empty install id never matches");
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+
+    assert_eq!(EVENT_LOG_MARKER_VALUE, "AdpiInstallId");
+}
+
+#[test]
+fn unreadable_owner_sid_is_removed_after_read_back() {
+    let root = TempRoot::new("owner-readback-failure");
+    let path = root.join("owner.sid");
+    let user = current_user_sid().expect("the test user SID is available");
+    std::fs::write(&path, user.as_bytes()).expect("owner.sid fixture is written");
+
+    // The fixture is owned by the test process, not by the installer, so the
+    // default policy rejects it; the read-back still must not leave the file.
+    let error = verify_owner_sid_file(&path, &user)
+        .expect_err("a file the default policy rejects fails read-back");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert!(!path.exists(), "a failed read-back removes owner.sid");
 }
 
 #[test]

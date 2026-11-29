@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use adpi_win::installer::{
-    InstallOptions, InstallRecord, Installer, InstallerHost, INSTALL_RECORD_FILE,
-    INSTALL_RECORD_SCHEMA_VERSION, OWNER_SID_FILE, SERVICE_BINARY_FILE,
+    read_install_record, write_install_record, InstallOptions, InstallRecord, Installer,
+    InstallerHost, INSTALL_RECORD_FILE, INSTALL_RECORD_SCHEMA_VERSION, MAX_INSTALL_ID_BYTES,
+    OWNER_SID_FILE, SERVICE_BINARY_FILE,
 };
 use adpi_win::{Scm, ServiceControlError, ServiceState};
 
@@ -162,12 +163,25 @@ impl Scm for FakeScm {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegisteredSource {
+    install_root: PathBuf,
+    install_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegisterMode {
+    Complete,
+    Partial,
+}
+
 struct FakeHost {
     scm: FakeScm,
     sid: String,
     fail_at: Option<Stage>,
     calls: Arc<Mutex<Vec<String>>>,
-    event_log_registered: Arc<Mutex<bool>>,
+    registered: Arc<Mutex<Option<RegisteredSource>>>,
+    register_mode: RegisterMode,
 }
 
 const TEST_USER_SID: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -180,12 +194,18 @@ impl FakeHost {
             sid: TEST_USER_SID.to_owned(),
             fail_at: None,
             calls,
-            event_log_registered: Arc::new(Mutex::new(false)),
+            registered: Arc::new(Mutex::new(None)),
+            register_mode: RegisterMode::Complete,
         }
     }
 
     fn failing(mut self, stage: Stage) -> Self {
         self.fail_at = Some(stage);
+        self
+    }
+
+    fn with_register_mode(mut self, mode: RegisterMode) -> Self {
+        self.register_mode = mode;
         self
     }
 
@@ -202,7 +222,25 @@ impl FakeHost {
     }
 
     fn event_log_registered(&self) -> bool {
-        *self.event_log_registered.lock().expect("event log flag")
+        self.registered.lock().expect("event log state").is_some()
+    }
+
+    fn registered_source(&self) -> Option<RegisteredSource> {
+        self.registered.lock().expect("event log state").clone()
+    }
+
+    /// Replaces the registered source with a foreign one, as if another
+    /// install had claimed the fixed key.
+    fn replace_with_foreign_source(&self, install_root: PathBuf) {
+        *self.registered.lock().expect("event log state") = Some(RegisteredSource {
+            install_root,
+            install_id: "foreign-install".to_owned(),
+        });
+    }
+
+    /// Restores the marker of the most recent successful install.
+    fn restore_source(&self, source: RegisteredSource) {
+        *self.registered.lock().expect("event log state") = Some(source);
     }
 
     fn log(&self, call: impl Into<String>) {
@@ -251,24 +289,65 @@ impl InstallerHost for FakeHost {
         std::fs::write(path, sid).map_err(|error| ServiceControlError::Io(error.to_string()))
     }
 
-    fn register_event_log(&self) -> Result<(), ServiceControlError> {
-        self.log("register_event_log");
+    fn register_event_log(
+        &self,
+        install_root: &Path,
+        install_id: &str,
+    ) -> Result<(), ServiceControlError> {
+        self.log(format!(
+            "register_event_log:{}:{install_id}",
+            install_root.display()
+        ));
+        let source = RegisteredSource {
+            install_root: install_root.to_path_buf(),
+            install_id: install_id.to_owned(),
+        };
         if self.should_fail(Stage::RegisterEventLog) {
             return Err(ServiceControlError::Io("fake Event Log failure".into()));
         }
-        *self.event_log_registered.lock().expect("event log flag") = true;
-        Ok(())
+        match self.register_mode {
+            RegisterMode::Complete => {
+                *self.registered.lock().expect("event log state") = Some(source);
+                Ok(())
+            }
+            RegisterMode::Partial => {
+                // The marker was written, a later value failed: the key exists
+                // but the call reports an error.
+                *self.registered.lock().expect("event log state") = Some(source);
+                Err(ServiceControlError::Io(
+                    "fake partial Event Log registration".into(),
+                ))
+            }
+        }
     }
 
-    fn unregister_event_log(&self) -> Result<(), ServiceControlError> {
-        self.log("unregister_event_log");
+    fn unregister_event_log(
+        &self,
+        install_root: &Path,
+        install_id: &str,
+    ) -> Result<(), ServiceControlError> {
+        self.log(format!(
+            "unregister_event_log:{}:{install_id}",
+            install_root.display()
+        ));
         if self.should_fail(Stage::UnregisterEventLog) {
             return Err(ServiceControlError::Io(
                 "fake Event Log cleanup failure".into(),
             ));
         }
-        *self.event_log_registered.lock().expect("event log flag") = false;
-        Ok(())
+        let mut registered = self.registered.lock().expect("event log state");
+        match registered.as_ref() {
+            None => Ok(()),
+            Some(source)
+                if source.install_root == install_root && source.install_id == install_id =>
+            {
+                *registered = None;
+                Ok(())
+            }
+            Some(_) => Err(ServiceControlError::Io(
+                "fake Event Log marker mismatch; refusing to delete it".into(),
+            )),
+        }
     }
 }
 
@@ -308,7 +387,7 @@ fn existing_service_is_not_overwritten() {
     assert!(calls.iter().any(|call| call == "query"), "{calls:?}");
     assert!(
         !calls.iter().any(|call| call.starts_with("prepare_")
-            || call == "register_event_log"
+            || call.starts_with("register_event_log:")
             || call.starts_with("create:")),
         "no mutation happens before the duplicate check: {calls:?}"
     );
@@ -337,7 +416,7 @@ fn existing_install_or_data_root_is_not_overwritten() {
         let calls = host.calls();
         assert!(
             !calls.iter().any(|call| call.starts_with("create:")
-                || call == "register_event_log"
+                || call.starts_with("register_event_log:")
                 || call.starts_with("write_owner_sid")),
             "{calls:?}"
         );
@@ -362,7 +441,7 @@ fn missing_source_file_fails_before_scm_create() {
     let calls = host.calls();
     assert!(
         !calls.iter().any(|call| call.starts_with("prepare_")
-            || call == "register_event_log"
+            || call.starts_with("register_event_log:")
             || call.starts_with("create:")),
         "{calls:?}"
     );
@@ -391,12 +470,38 @@ fn invalid_config_fails_before_scm_create() {
     let calls = host.calls();
     assert!(
         !calls.iter().any(|call| call.starts_with("prepare_")
-            || call == "register_event_log"
+            || call.starts_with("register_event_log:")
             || call.starts_with("create:")),
         "{calls:?}"
     );
     assert!(!fixture.install_root().exists());
     assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn install_record_is_never_overwritten() {
+    let fixture = Fixture::new("record-overwrite");
+    let data_root = fixture.data_root();
+    std::fs::create_dir_all(&data_root).expect("data root is created");
+    let path = data_root.join(INSTALL_RECORD_FILE);
+    let record = InstallRecord {
+        schema_version: INSTALL_RECORD_SCHEMA_VERSION,
+        product_version: "0.1.0".to_owned(),
+        service_name: "AdaptiveDPI".to_owned(),
+        install_id: "test-install-id".to_owned(),
+        install_root: fixture.install_root(),
+        data_root: data_root.clone(),
+    };
+    write_install_record(&path, &record).expect("the first record is written");
+
+    let mut replacement = record.clone();
+    replacement.product_version = "9.9.9".to_owned();
+    let error = write_install_record(&path, &replacement)
+        .expect_err("an existing record is never replaced");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    let kept = read_install_record(&path).expect("the original record is intact");
+    assert_eq!(kept, record);
 }
 
 #[test]
@@ -438,6 +543,23 @@ fn install_succeeds_and_records_paths() {
     assert_eq!(recorded.product_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(recorded.install_root, fixture.install_root());
     assert_eq!(recorded.data_root, fixture.data_root());
+    assert!(recorded.install_id.len() <= MAX_INSTALL_ID_BYTES);
+    assert!(
+        recorded
+            .install_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "the install id is a marker, not a path: {:?}",
+        recorded.install_id
+    );
+    let source = host
+        .registered_source()
+        .expect("the Event Log source is registered");
+    assert_eq!(source.install_root, fixture.install_root());
+    assert_eq!(
+        source.install_id, recorded.install_id,
+        "the registry marker and the install record agree"
+    );
 
     let calls = host.calls();
     let create = calls
@@ -446,7 +568,7 @@ fn install_succeeds_and_records_paths() {
         .expect("service is registered");
     let event_log = calls
         .iter()
-        .position(|call| call == "register_event_log")
+        .position(|call| call.starts_with("register_event_log:"))
         .expect("Event Log source is registered");
     assert!(
         event_log < create,
@@ -475,17 +597,137 @@ fn create_failure_rolls_back_files_and_event_log() {
     let calls = host.calls();
     let register = calls
         .iter()
-        .position(|call| call == "register_event_log")
+        .position(|call| call.starts_with("register_event_log:"))
         .expect("Event Log source was registered");
     let unregister = calls
         .iter()
-        .position(|call| call == "unregister_event_log")
+        .position(|call| call.starts_with("unregister_event_log:"))
         .expect("Event Log source is rolled back");
     assert!(register < unregister, "{calls:?}");
     assert!(
         !calls.iter().any(|call| call == "delete"),
         "a failed create owns no service to delete: {calls:?}"
     );
+}
+
+#[test]
+fn partial_event_log_registration_is_rolled_back() {
+    let fixture = Fixture::new("partial-event-log");
+    let host =
+        FakeHost::new(true, ServiceState::NotInstalled).with_register_mode(RegisterMode::Partial);
+
+    let error = Installer::new(&host)
+        .install(&fixture.options())
+        .expect_err("a partial Event Log registration is reported");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert!(
+        !host.event_log_registered(),
+        "rollback removes the partially registered source"
+    );
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+
+    let calls = host.calls();
+    let register = calls
+        .iter()
+        .position(|call| call.starts_with("register_event_log:"))
+        .expect("registration was attempted");
+    let unregister = calls
+        .iter()
+        .position(|call| call.starts_with("unregister_event_log:"))
+        .expect("cleanup retried the registration");
+    assert!(register < unregister, "{calls:?}");
+    assert_eq!(
+        calls[register].replacen("register_event_log", "unregister_event_log", 1),
+        calls[unregister],
+        "cleanup uses the same install root and install id: {calls:?}"
+    );
+}
+
+#[test]
+fn event_log_marker_mismatch_is_not_deleted() {
+    let fixture = Fixture::new("event-log-foreign");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    let owned = host
+        .registered_source()
+        .expect("this install registered the source");
+    host.replace_with_foreign_source(fixture.install_root());
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a foreign Event Log marker blocks uninstall");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert!(
+        host.event_log_registered(),
+        "a source with another marker is never deleted"
+    );
+    assert!(
+        fixture.data_root().join(INSTALL_RECORD_FILE).is_file(),
+        "the record stays so the operator can retry"
+    );
+    assert!(fixture.install_root().join(SERVICE_BINARY_FILE).is_file());
+
+    host.restore_source(owned);
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("uninstall succeeds once the marker matches again");
+    assert!(!host.event_log_registered());
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn log_cleanup_failure_keeps_the_install_record() {
+    let fixture = Fixture::new("log-cleanup-failure");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+
+    let logs = fixture.data_root().join("logs");
+    std::fs::create_dir(&logs).expect("log directory is created");
+    let log = logs.join("adaptivedpi.log");
+    std::fs::write(&log, b"entry\n").expect("log file is written");
+    let user = adpi_win::ipc_server::current_user_sid().expect("the test user SID is available");
+    // Read-only for this process, full control for the installer principals:
+    // the file can be inspected but not deleted, so log cleanup fails.
+    adpi_win::installer_windows::set_dacl_sddl(
+        &logs,
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GRGX;;;BU)",
+    )
+    .expect("the log directory no longer grants delete-child");
+    adpi_win::installer_windows::set_dacl_sddl(
+        &log,
+        &format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{user})"),
+    )
+    .expect("the restrictive log DACL is applied");
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a log that cannot be removed blocks uninstall");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert!(
+        fixture.data_root().join(INSTALL_RECORD_FILE).is_file(),
+        "the record is only removed after logs and the install root are gone"
+    );
+    assert!(
+        fixture.install_root().exists(),
+        "the install root is cleaned after the logs"
+    );
+
+    // Retry after the obstruction is removed: the record is still there.
+    adpi_win::installer_windows::set_dacl_sddl(
+        &log,
+        &format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user})"),
+    )
+    .expect("the log can be deleted again");
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("uninstall retries from the retained record");
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
 }
 
 #[test]
@@ -511,6 +753,7 @@ fn uninstall_rejects_missing_or_mismatched_record() {
                 schema_version: 2,
                 product_version: "0.1.0".into(),
                 service_name: "AdaptiveDPI".into(),
+                install_id: "test-install-id".into(),
                 install_root: options.install_root(),
                 data_root: options.data_root(),
             })
@@ -522,6 +765,7 @@ fn uninstall_rejects_missing_or_mismatched_record() {
                 schema_version: 1,
                 product_version: "0.1.0".into(),
                 service_name: "OtherProduct".into(),
+                install_id: "test-install-id".into(),
                 install_root: options.install_root(),
                 data_root: options.data_root(),
             })
@@ -533,6 +777,7 @@ fn uninstall_rejects_missing_or_mismatched_record() {
                 schema_version: 1,
                 product_version: "0.1.0".into(),
                 service_name: "AdaptiveDPI".into(),
+                install_id: "test-install-id".into(),
                 install_root: options.install_root().join("elsewhere"),
                 data_root: options.data_root(),
             })
@@ -544,6 +789,7 @@ fn uninstall_rejects_missing_or_mismatched_record() {
                 schema_version: 1,
                 product_version: "0.1.0".into(),
                 service_name: "AdaptiveDPI".into(),
+                install_id: "test-install-id".into(),
                 install_root: options.install_root(),
                 data_root: options.data_root().join("elsewhere"),
             })
@@ -596,7 +842,9 @@ fn uninstall_without_service_cleans_owned_files() {
         "a missing service is not stopped: {calls:?}"
     );
     assert!(
-        calls.iter().any(|call| call == "unregister_event_log"),
+        calls
+            .iter()
+            .any(|call| call.starts_with("unregister_event_log:")),
         "{calls:?}"
     );
 }
@@ -758,7 +1006,7 @@ fn current_user_sid_failure_has_no_side_effects() {
     let calls = host.calls();
     assert!(
         !calls.iter().any(|call| call.starts_with("prepare_")
-            || call == "register_event_log"
+            || call.starts_with("register_event_log:")
             || call.starts_with("create:")),
         "{calls:?}"
     );
@@ -786,7 +1034,7 @@ fn service_account_owner_sid_is_rejected() {
     let calls = host.calls();
     assert!(
         !calls.iter().any(|call| call.starts_with("prepare_")
-            || call == "register_event_log"
+            || call.starts_with("register_event_log:")
             || call.starts_with("create:")),
         "{calls:?}"
     );
@@ -813,7 +1061,7 @@ fn install_root_creation_failure_has_no_side_effects() {
             .iter()
             .any(|call| call.starts_with("prepare_data_root")
                 || call.starts_with("create:")
-                || call == "register_event_log"),
+                || call.starts_with("register_event_log:")),
         "{calls:?}"
     );
 }
@@ -874,10 +1122,21 @@ fn event_log_failure_rolls_back_copied_files() {
     assert!(!fixture.data_root().exists());
     let calls = host.calls();
     assert!(
-        !calls
-            .iter()
-            .any(|call| call.starts_with("create:") || call == "unregister_event_log"),
-        "nothing was registered, so nothing is unregistered: {calls:?}"
+        !calls.iter().any(|call| call.starts_with("create:")),
+        "{calls:?}"
+    );
+    let register = calls
+        .iter()
+        .position(|call| call.starts_with("register_event_log:"))
+        .expect("registration was attempted");
+    let unregister = calls
+        .iter()
+        .position(|call| call.starts_with("unregister_event_log:"))
+        .expect("the attempt is tracked before the call, so cleanup retries it");
+    assert!(register < unregister, "{calls:?}");
+    assert!(
+        !host.event_log_registered(),
+        "the failed registration left no source behind"
     );
 }
 
