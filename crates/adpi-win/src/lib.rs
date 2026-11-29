@@ -14,6 +14,10 @@
 //! loads the driver at run time. Test binaries link without `WinDivert.lib` or
 //! `WinDivert.dll`. See `docs/adr/0001-windivert-binding.md`.
 //!
+//! Service installation and start/stop sit behind the pure [`Scm`] port in
+//! `service_manager`: that module makes no Win32 call, so its tests drive a fake
+//! backend and never register a real service.
+//!
 //! `unsafe` is denied crate-wide and allowed only in modules that must call
 //! the C ABI or Win32 service/pipe/Event Log/diagnostic APIs. Every unsafe
 //! block carries a SAFETY comment; no diagnostic path starts a service,
@@ -43,6 +47,7 @@ pub mod metrics;
 pub mod owner_file;
 #[cfg(windows)]
 pub mod service;
+pub mod service_manager;
 pub mod watchdog;
 
 pub use addr::{from_packet_addr, to_packet_addr};
@@ -87,4 +92,8 @@ pub use metrics::{
 pub use adpi_core::Metrics;
 #[cfg(windows)]
 pub use owner_file::{OwnerFileError, OwnerFilePolicy};
+pub use service_manager::{
+    Scm, ServiceControl, ServiceControlError, ServiceState, SERVICE_POLL_INTERVAL,
+    SERVICE_WAIT_TIMEOUT,
+};
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};
