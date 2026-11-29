@@ -18,7 +18,8 @@ use std::time::Duration;
 use adpi_model::{DomainName, FlowKey};
 
 use crate::classify::{
-    segment_outcome, Classification, HandshakeBuffer, SegmentOutcome, HTTP_PORT, TLS_PORT,
+    segment_outcome, Classification, HandshakeBuffer, SegmentOutcome, HTTP_PORT,
+    MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
 
 /// Ёмкость таблицы по умолчанию: примерно столько одновременных соединений
@@ -27,6 +28,13 @@ pub const DEFAULT_FLOW_CAPACITY: usize = 4_096;
 
 /// Idle TTL по умолчанию: поток без пакетов дольше двух минут считается закрытым.
 pub const DEFAULT_FLOW_TTL: Duration = Duration::from_secs(120);
+
+/// Окно sequence number от начала данных (ISN+1), в котором принимаются
+/// сегменты для классификации и пересборки.
+///
+/// Окно совпадает с лимитом буфера: ни один сегмент вне первых
+/// MAX_HANDSHAKE_BYTES байт потока не может попасть в пересборку.
+const MAX_SEQUENCE_WINDOW: u32 = MAX_HANDSHAKE_BYTES as u32;
 
 /// Настройки таблицы потоков.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +78,8 @@ pub struct FlowEntry {
     last_seen: Duration,
     segments: u64,
     classification: Option<Classification>,
+    /// Sequence number первого байта данных (ISN+1); None до наблюдения SYN.
+    origin: Option<u32>,
     handshake: HandshakeBuffer,
 }
 
@@ -82,6 +92,7 @@ impl FlowEntry {
             last_seen: now,
             segments: 0,
             classification: None,
+            origin: None,
             handshake: HandshakeBuffer::new(),
         }
     }
@@ -144,13 +155,45 @@ impl FlowEntry {
         self.handshake.has_pending()
     }
 
+    /// Запоминает ISN из SYN и вычисляет начало данных (ISN+1).
+    ///
+    /// Повторный SYN (ретрансмиссия) не сдвигает origin: байты уже принятого
+    /// потока остаются в том же диапазоне sequence number. Метод ничего не
+    /// классифицирует и не буферизует: SYN лишь разрешает последующую работу
+    /// с данными.
+    pub fn observe_syn(&mut self, seq: u32) -> FlowUpdate {
+        if self.origin.is_none() {
+            self.origin = Some(seq.wrapping_add(1));
+        }
+        FlowUpdate::Unchanged
+    }
+
+    /// Возвращает sequence number первого байта данных (ISN+1).
+    ///
+    /// None означает, что SYN не наблюдался: поток мог быть захвачен с
+    /// середины, и классифицировать его нельзя.
+    #[must_use]
+    pub const fn origin(&self) -> Option<u32> {
+        self.origin
+    }
+
     /// Обрабатывает один TCP-сегмент и возвращает итог для классификации.
     ///
-    /// Полный ClientHello или HTTP-запрос в одном сегменте классифицируется
-    /// сразу. Если сегмент — валидный префикс handshake, он попадает в
-    /// ограниченный буфер пересборки; домен появится, когда придут недостающие
-    /// сегменты. После первого известного домена поток не классифицируется
-    /// повторно: дубликат или ретрансмиссия не создают вторую мутацию.
+    /// Классификация возможна только после наблюдения SYN (observe_syn):
+    /// origin задаёт ISN+1, и только байты в окне
+    /// [origin, origin + MAX_HANDSHAKE_BYTES) участвуют в решении. Сегмент,
+    /// который начинается не с origin, не классифицируется и не открывает
+    /// новую пересборку: иначе потерянный первый сегмент позволил бы принять
+    /// середину потока за начало handshake. Unknown-origin capture поэтому
+    /// всегда даёт Unchanged, то есть direct.
+    ///
+    /// Полный ClientHello или HTTP-запрос, начинающийся ровно с origin,
+    /// классифицируется сразу. Только Incomplete (валидный префикс) может
+    /// начать пересборку; Unclassified payload в буфер не попадает. Уже
+    /// начатую пересборку могут продолжить любые сегменты внутри окна, в том
+    /// числе пришедшие не по порядку и не разбираемые по отдельности. После
+    /// первого известного домена поток не классифицируется повторно:
+    /// дубликат или ретрансмиссия не создают вторую мутацию.
     pub fn observe_segment(&mut self, seq: u32, payload: &[u8]) -> FlowUpdate {
         self.segments = self.segments.saturating_add(1);
 
@@ -158,15 +201,35 @@ impl FlowEntry {
             return FlowUpdate::Unchanged;
         }
 
-        let port = self.key.dst_port;
-
-        if let SegmentOutcome::Known(classification) = segment_outcome(port, payload) {
-            return self.record(classification);
+        let Some(origin) = self.origin else {
+            return FlowUpdate::Unchanged;
+        };
+        let offset = seq.wrapping_sub(origin);
+        if u64::from(offset).saturating_add(payload.len() as u64) > u64::from(MAX_SEQUENCE_WINDOW) {
+            return FlowUpdate::Unchanged;
         }
 
+        let port = self.key.dst_port;
         if !matches!(port, TLS_PORT | HTTP_PORT) || !self.handshake.accepting() {
             return FlowUpdate::Unchanged;
         }
+
+        let continuation = self.handshake.has_pending();
+        if offset != 0 && !continuation {
+            return FlowUpdate::Unchanged;
+        }
+
+        match segment_outcome(port, payload) {
+            SegmentOutcome::Known(classification) if offset == 0 => {
+                return self.record(classification);
+            }
+            // Полный handshake не с начала потока станет доказательством
+            // только после сборки непрерывного префикса от origin.
+            SegmentOutcome::Known(_) | SegmentOutcome::Incomplete => {}
+            SegmentOutcome::Unclassified if continuation => {}
+            SegmentOutcome::Unclassified => return FlowUpdate::Unchanged,
+        }
+
         if !self.handshake.insert(seq, payload) {
             return FlowUpdate::Unchanged;
         }
@@ -294,6 +357,11 @@ impl FlowTable {
     /// Известный домен записывается один раз: последующие вызовы не меняют
     /// решение. Неизвестная классификация может быть позже заменена известным
     /// доменом, но не наоборот.
+    ///
+    /// Это явная запись доверенного решения, а не вывод из capture: origin
+    /// здесь не проверяется. Pipeline (Task 8) обязан не вызывать update по
+    /// resolver-кэшу для потока без наблюдённого SYN; иначе mid-stream поток
+    /// получил бы домен и мутацию.
     pub fn update(
         &mut self,
         key: FlowKey,
