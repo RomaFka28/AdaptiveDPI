@@ -110,17 +110,19 @@ impl std::error::Error for ValidationError {}
 
 /// Validates a candidate bundle.
 ///
-/// Returns no warnings for schema version 1; warnings are reserved for future
-/// migration steps that preserve behaviour while modernising a document.
+/// Returns warnings for accepted settings that may be inert at runtime, such
+/// as a split offset larger than one typical MTU payload. Schema migration
+/// warnings are produced elsewhere and merged by the store.
 pub fn validate_bundle(bundle: &ConfigBundle) -> Result<Vec<ConfigWarning>, ValidationError> {
     let mut issues = Vec::new();
+    let mut warnings = Vec::new();
 
     validate_service(bundle, &mut issues);
-    validate_strategies(&bundle.strategies, &mut issues);
+    validate_strategies(&bundle.strategies, &mut issues, &mut warnings);
     validate_domains(&bundle.domains, &bundle.strategies, &mut issues);
 
     if issues.is_empty() {
-        Ok(Vec::new())
+        Ok(warnings)
     } else {
         Err(ValidationError { issues })
     }
@@ -290,7 +292,11 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
     }
 }
 
-fn validate_strategies(strategies: &[StrategyConfig], issues: &mut Vec<ValidationIssue>) {
+fn validate_strategies(
+    strategies: &[StrategyConfig],
+    issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
     let mut seen = BTreeSet::new();
     for (index, strategy) in strategies.iter().enumerate() {
         let field = format!("strategies[{index}].id");
@@ -324,7 +330,7 @@ fn validate_strategies(strategies: &[StrategyConfig], issues: &mut Vec<Validatio
         }
         if valid_strategy_id(strategy.id.as_str()) {
             match parameter_specs(strategy.id.as_str()) {
-                Some(specs) => validate_parameters(index, strategy, specs, issues),
+                Some(specs) => validate_parameters(index, strategy, specs, issues, warnings),
                 None => push(
                     issues,
                     ValidationCode::UnknownStrategyId,
@@ -347,9 +353,10 @@ fn validate_strategies(strategies: &[StrategyConfig], issues: &mut Vec<Validatio
 const TLS_RECORD_SPLIT_MAX: u64 = 16_384;
 const TCP_SPLIT_MAX: u64 = 65_495;
 const FAKE_TLS_MAX_TTL: u64 = 8;
-/// Bound on repeated application so one profile cannot multiply work without
-/// limit.
-const MAX_REPEAT: u64 = 8;
+/// Split offsets above the payload of one ordinary 1500-byte MTU frame are
+/// accepted, because a large ClientHello or HTTP head can exceed it, but on
+/// normal paths the profile never sees that much data and falls back to direct.
+const TYPICAL_SPLIT_OFFSET_MAX: u64 = 1_460;
 
 enum ParameterKind {
     Integer { min: u64, max: u64 },
@@ -362,24 +369,14 @@ struct ParameterSpec {
     required: bool,
 }
 
-const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[
-    ParameterSpec {
-        name: "split_offset",
-        kind: ParameterKind::Integer {
-            min: 1,
-            max: TLS_RECORD_SPLIT_MAX,
-        },
-        required: true,
+const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
+    name: "split_offset",
+    kind: ParameterKind::Integer {
+        min: 1,
+        max: TLS_RECORD_SPLIT_MAX,
     },
-    ParameterSpec {
-        name: "repeat",
-        kind: ParameterKind::Integer {
-            min: 1,
-            max: MAX_REPEAT,
-        },
-        required: false,
-    },
-];
+    required: true,
+}];
 
 const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec {
@@ -395,33 +392,6 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         },
         required: true,
     },
-    ParameterSpec {
-        name: "repeat",
-        kind: ParameterKind::Integer {
-            min: 1,
-            max: MAX_REPEAT,
-        },
-        required: false,
-    },
-];
-
-const TLS_DISORDER_PARAMETERS: &[ParameterSpec] = &[
-    ParameterSpec {
-        name: "first_segment",
-        kind: ParameterKind::Integer {
-            min: 1,
-            max: TCP_SPLIT_MAX,
-        },
-        required: true,
-    },
-    ParameterSpec {
-        name: "second_segment",
-        kind: ParameterKind::Integer {
-            min: 1,
-            max: TCP_SPLIT_MAX,
-        },
-        required: true,
-    },
 ];
 
 const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
@@ -433,11 +403,15 @@ const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
     required: true,
 }];
 
+/// Registry of profiles implemented by the adpi-strategies crate.
+///
+/// An id outside this list fails validation instead of being accepted and then
+/// silently ignored by the runtime. tls_disorder and repeat are therefore
+/// unavailable until a strategy actually consumes them.
 fn parameter_specs(id: &str) -> Option<&'static [ParameterSpec]> {
     match id {
         "tls_split" => Some(TLS_SPLIT_PARAMETERS),
         "tls_fake_sni" => Some(TLS_FAKE_SNI_PARAMETERS),
-        "tls_disorder" => Some(TLS_DISORDER_PARAMETERS),
         "http_host_split" => Some(HTTP_HOST_SPLIT_PARAMETERS),
         _ => None,
     }
@@ -448,6 +422,7 @@ fn validate_parameters(
     strategy: &StrategyConfig,
     specs: &[ParameterSpec],
     issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
 ) {
     for (name, value) in &strategy.parameters {
         if contains_non_finite(value) {
@@ -485,16 +460,20 @@ fn validate_parameters(
                 ),
             ),
             None => {}
-            Some(value) => validate_parameter_value(index, spec, value, issues),
+            Some(value) => {
+                validate_parameter_value(index, strategy, spec, value, issues, warnings);
+            }
         }
     }
 }
 
 fn validate_parameter_value(
     index: usize,
+    strategy: &StrategyConfig,
     spec: &ParameterSpec,
     value: &toml::Value,
     issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
 ) {
     let field = parameter_field(index, spec.name);
     match &spec.kind {
@@ -512,6 +491,16 @@ fn validate_parameter_value(
                             spec.name
                         ),
                     );
+                } else if spec.name == "split_offset"
+                    && u64::try_from(*number).is_ok_and(|offset| offset > TYPICAL_SPLIT_OFFSET_MAX)
+                {
+                    warnings.push(ConfigWarning::new(
+                        "strategy.split_offset_above_typical_mtu",
+                        format!(
+                            "strategy {} split_offset {number} exceeds one typical 1500-byte MTU payload; on ordinary paths the offset is inert and the strategy falls back to direct",
+                            strategy.id
+                        ),
+                    ));
                 }
             }
             other => push(

@@ -13,6 +13,11 @@ use crate::ProfileError;
 /// Поле закрыто: значение можно получить только через `new`. Профиль
 /// заполняется из валидированного `StrategyConfig`, отдельного парсера здесь
 /// нет.
+///
+/// `split_at` отсчитывается от начала TCP payload, а не от TLS record header
+/// и не от IP-пакета. Значение проверяется только на верхнюю границу профиля:
+/// если оно не меньше фактической длины payload, преобразование не применяется
+/// и план остаётся Direct (offset inert).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TcpSplitProfile {
     split_at: usize,
@@ -39,6 +44,10 @@ impl TcpSplitProfile {
     }
 
     /// Возвращает смещение от начала TCP payload.
+    ///
+    /// Смещение может быть больше длины конкретного ClientHello или HTTP
+    /// request head; тогда стратегия возвращает Direct и offset не влияет на
+    /// трафик.
     #[must_use]
     pub const fn split_at(&self) -> usize {
         self.split_at

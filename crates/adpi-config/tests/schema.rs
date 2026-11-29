@@ -68,7 +68,6 @@ cost = 10
 
 [strategies.parameters]
 split_offset = 1
-repeat = 1
 
 [[strategies]]
 id = "tls_fake_sni"
@@ -573,10 +572,9 @@ fn parse_diagnostics_preserve_line_and_column() {
 #[test]
 fn missing_required_strategy_parameters_are_rejected() {
     let cases = [
-        ("tls_split", "repeat = 1\n", "split_offset"),
+        ("tls_split", "", "split_offset"),
         ("tls_fake_sni", "ttl = 3\n", "fake_host"),
         ("tls_fake_sni", "fake_host = \"example.org\"\n", "ttl"),
-        ("tls_disorder", "first_segment = 2\n", "second_segment"),
         ("http_host_split", "", "split_offset"),
     ];
 
@@ -603,11 +601,6 @@ fn invalid_strategy_parameter_types_and_ranges_are_rejected() {
             "fake_host = \"example.org\"\nttl = 9\n",
             "ttl",
         ),
-        (
-            "tls_disorder",
-            "first_segment = 0\nsecond_segment = 1\n",
-            "first_segment",
-        ),
         ("http_host_split", "split_offset = 70000\n", "split_offset"),
     ];
 
@@ -631,6 +624,68 @@ fn unknown_strategy_parameters_and_ids_are_rejected() {
 }
 
 #[test]
+fn unavailable_strategy_profiles_and_parameters_fail_closed() {
+    let error = validate_strategy("tls_disorder", "first_segment = 2\nsecond_segment = 1\n");
+    assert_issue(
+        &error,
+        ValidationCode::UnknownStrategyId,
+        "strategies[0].id",
+    );
+
+    let error = validate_strategy("tls_split", "split_offset = 1\nrepeat = 1\n");
+    assert_issue(&error, ValidationCode::UnknownStrategyParameter, "repeat");
+
+    let error = validate_strategy(
+        "tls_fake_sni",
+        "fake_host = \"example.org\"\nttl = 3\nrepeat = 1\n",
+    );
+    assert_issue(&error, ValidationCode::UnknownStrategyParameter, "repeat");
+}
+
+#[test]
+fn shipped_config_lists_only_implemented_profiles_and_parameters() {
+    let bundle =
+        ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
+    validate_bundle(&bundle).expect("shipped config validates");
+
+    let ids: Vec<&str> = bundle
+        .strategies
+        .iter()
+        .map(|strategy| strategy.id.as_str())
+        .collect();
+    assert!(
+        !ids.contains(&"tls_disorder"),
+        "shipped config must not list unimplemented strategy tls_disorder"
+    );
+    for strategy in &bundle.strategies {
+        assert!(
+            !strategy.parameters.contains_key("repeat"),
+            "{} must not declare the unimplemented repeat parameter",
+            strategy.id
+        );
+    }
+}
+
+#[test]
+fn large_split_offsets_are_accepted_with_an_inert_warning() {
+    let bundle = ConfigBundle::from_toml_strs(
+        SERVICE,
+        &domains_for("tls_split"),
+        &single_strategy("tls_split", "split_offset = 1500\n"),
+    )
+    .expect("large but in-range offset parses");
+
+    let warnings = validate_bundle(&bundle).expect("in-range offset must stay accepted");
+    assert!(
+        warnings.iter().any(|warning| {
+            warning.code == "strategy.split_offset_above_typical_mtu"
+                && warning.message.contains("1500")
+        }),
+        "a split offset above a typical MTU payload must be reported as possibly inert: {warnings:?}"
+    );
+}
+
+#[test]
 fn non_finite_strategy_parameters_are_rejected() {
     let mut bundle = valid_bundle();
     bundle
@@ -638,10 +693,14 @@ fn non_finite_strategy_parameters_are_rejected() {
         .get_mut(0)
         .expect("fixture has a strategy")
         .parameters
-        .insert("repeat".to_owned(), toml::Value::Float(f64::NAN));
+        .insert("split_offset".to_owned(), toml::Value::Float(f64::NAN));
 
     let error = validate_bundle(&bundle).expect_err("NaN parameters must not activate");
-    assert_issue(&error, ValidationCode::InvalidStrategyParameter, "repeat");
+    assert_issue(
+        &error,
+        ValidationCode::InvalidStrategyParameter,
+        "split_offset",
+    );
 }
 
 #[test]

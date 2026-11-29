@@ -23,6 +23,12 @@ const TLS_VERSION_MAX: u16 = 0x0303;
 /// Поле закрыто: значение можно получить только через `new`, поэтому
 /// некорректный параметр не попадает в преобразование. Интегратор заполняет
 /// профиль из уже провалидированного `StrategyConfig`.
+///
+/// `split_at` отсчитывается от payload TLS-записи, то есть после её
+/// пятибайтового заголовка; граница TCP-сегмента равна `5 + split_at`.
+/// Значение проверяется только на верхнюю границу профиля: если оно не меньше
+/// длины фактической записи, преобразование не применяется и план остаётся
+/// Direct (offset inert).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlsRecordSplitProfile {
     split_at: usize,
@@ -48,7 +54,10 @@ impl TlsRecordSplitProfile {
         Ok(Self { split_at })
     }
 
-    /// Возвращает смещение от начала payload TLS-записи.
+    /// Возвращает смещение от начала payload TLS-записи (после record header).
+    ///
+    /// Смещение может быть больше длины конкретного ClientHello; тогда
+    /// стратегия возвращает Direct и offset не влияет на трафик.
     #[must_use]
     pub const fn split_at(&self) -> usize {
         self.split_at

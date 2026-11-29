@@ -7,7 +7,7 @@ use adpi_packet::{
 };
 use adpi_strategies::{
     FakeTlsProfile, OutPacketKind, ProfileError, Strategy, StrategyProfile, TcpSplitProfile,
-    TlsRecordSplitProfile,
+    TlsRecordSplitProfile, TransformPlan,
 };
 
 const SRC_IP: [u8; 4] = [203, 0, 113, 10];
@@ -17,15 +17,27 @@ const DST_PORT: u16 = 443;
 const SEQ: u32 = 0x1122_3344;
 const ACK: u32 = 0x5566_7788;
 const TCP_PSH_ACK: u8 = 0x18;
+/// One IPv4 NOP, one NOP and EOL; four bytes keep IHL at 6.
+const IP_NOP_OPTIONS: [u8; 4] = [0x01, 0x01, 0x01, 0x00];
+/// TCP timestamps padded with two NOPs so data offset is 8 (32 bytes).
+const TCP_TIMESTAMP_OPTIONS: [u8; 12] = [
+    0x01, 0x01, 0x08, 0x0a, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02,
+];
 
 fn outbound_addr() -> PacketAddr {
     PacketAddr::outbound()
 }
 
 fn ipv4_header(payload_len: usize, protocol: u8) -> Vec<u8> {
-    let total_len = u16::try_from(20 + payload_len).expect("test packet fits IPv4");
-    let mut header = vec![0_u8; 20];
-    header[0] = 0x45;
+    ipv4_header_with_options(payload_len, protocol, &[])
+}
+
+fn ipv4_header_with_options(payload_len: usize, protocol: u8, options: &[u8]) -> Vec<u8> {
+    assert_eq!(options.len() % 4, 0, "IPv4 options are 32-bit aligned");
+    let header_len = 20 + options.len();
+    let total_len = u16::try_from(header_len + payload_len).expect("test packet fits IPv4");
+    let mut header = vec![0_u8; header_len];
+    header[0] = 0x40 | u8::try_from(header_len / 4).expect("IPv4 IHL fits");
     header[2..4].copy_from_slice(&total_len.to_be_bytes());
     header[4..6].copy_from_slice(&0x1234_u16.to_be_bytes());
     header[6..8].copy_from_slice(&0x4000_u16.to_be_bytes());
@@ -33,24 +45,39 @@ fn ipv4_header(payload_len: usize, protocol: u8) -> Vec<u8> {
     header[9] = protocol;
     header[12..16].copy_from_slice(&SRC_IP);
     header[16..20].copy_from_slice(&DST_IP);
+    header[20..].copy_from_slice(options);
     header
 }
 
-fn tcp_header(seq: u32, flags: u8) -> Vec<u8> {
-    let mut header = vec![0_u8; 20];
+fn tcp_header_with_options(seq: u32, flags: u8, options: &[u8]) -> Vec<u8> {
+    assert_eq!(options.len() % 4, 0, "TCP options are 32-bit aligned");
+    let header_len = 20 + options.len();
+    let mut header = vec![0_u8; header_len];
     header[0..2].copy_from_slice(&SRC_PORT.to_be_bytes());
     header[2..4].copy_from_slice(&DST_PORT.to_be_bytes());
     header[4..8].copy_from_slice(&seq.to_be_bytes());
     header[8..12].copy_from_slice(&ACK.to_be_bytes());
-    header[12] = 5 << 4;
+    header[12] = u8::try_from(header_len / 4).expect("TCP data offset fits") << 4;
     header[13] = flags;
     header[14..16].copy_from_slice(&0xffff_u16.to_be_bytes());
+    header[20..].copy_from_slice(options);
     header
 }
 
 fn tcp_packet_with(payload: &[u8], seq: u32, flags: u8) -> Vec<u8> {
-    let mut packet = ipv4_header(20 + payload.len(), 6);
-    packet.extend_from_slice(&tcp_header(seq, flags));
+    tcp_packet_with_options(payload, seq, flags, &[], &[])
+}
+
+fn tcp_packet_with_options(
+    payload: &[u8],
+    seq: u32,
+    flags: u8,
+    ip_options: &[u8],
+    tcp_options: &[u8],
+) -> Vec<u8> {
+    let transport_len = 20 + tcp_options.len() + payload.len();
+    let mut packet = ipv4_header_with_options(transport_len, 6, ip_options);
+    packet.extend_from_slice(&tcp_header_with_options(seq, flags, tcp_options));
     packet.extend_from_slice(payload);
     fix_ipv4_checksum(&mut packet).expect("ipv4 test packet");
     fix_tcp_checksum(&mut packet).expect("tcp test packet");
@@ -286,6 +313,139 @@ fn tcp_split_returns_two_contiguous_outputs() {
 }
 
 #[test]
+fn tcp_split_preserves_tcp_options_and_rebuilds_lengths() {
+    let payload = client_hello("github.com");
+    let bytes = tcp_packet_with_options(&payload, SEQ, TCP_PSH_ACK, &[], &TCP_TIMESTAMP_OPTIONS);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    assert_eq!(view.ipv4().header_len, 20, "fixture has no IPv4 options");
+    assert_eq!(
+        view.tcp().expect("tcp segment").header.header_len,
+        32,
+        "fixture uses data offset 8"
+    );
+
+    let plan = tcp_split(7).apply(&view);
+
+    assert_eq!(plan.outputs.len(), 2);
+    assert!(plan.fake_packets.is_empty());
+    let first_payload = payload_of(&plan.outputs[0].bytes);
+    let second_payload = payload_of(&plan.outputs[1].bytes);
+    assert_eq!(first_payload.len(), 7);
+    assert_eq!(
+        [first_payload.as_slice(), second_payload.as_slice()].concat(),
+        payload
+    );
+    assert_eq!(seq_of(&plan.outputs[0].bytes), SEQ);
+    assert_eq!(
+        seq_of(&plan.outputs[1].bytes),
+        SEQ.wrapping_add(u32::try_from(first_payload.len()).expect("fits"))
+    );
+
+    for (output, expected_payload) in plan
+        .outputs
+        .iter()
+        .zip([first_payload.as_slice(), second_payload.as_slice()])
+    {
+        let output_len = usize::from(
+            PacketView::parse(&output.bytes, &outbound_addr())
+                .expect("output parses")
+                .ipv4()
+                .header_len,
+        );
+        let view = PacketView::parse(&output.bytes, &outbound_addr()).expect("output parses");
+        let tcp = view.tcp().expect("output tcp");
+        assert_eq!(
+            view.ipv4().header_len,
+            20,
+            "IPv4 header must stay optionless"
+        );
+        assert_eq!(
+            tcp.header.header_len, 32,
+            "TCP data offset must be preserved"
+        );
+        assert_eq!(
+            &output.bytes[output_len + 20..output_len + 32],
+            &TCP_TIMESTAMP_OPTIONS,
+            "TCP option bytes must survive rebuild"
+        );
+        assert_eq!(
+            usize::from(view.ipv4().total_len),
+            20 + 32 + expected_payload.len(),
+            "total length must cover both headers with options and the segment payload"
+        );
+        assert_eq!(output.bytes.len(), usize::from(view.ipv4().total_len));
+        assert_valid_checksums(&output.bytes);
+    }
+}
+
+#[test]
+fn tls_record_split_preserves_ip_and_tcp_options() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet_with_options(
+        &payload,
+        SEQ,
+        TCP_PSH_ACK,
+        &IP_NOP_OPTIONS,
+        &TCP_TIMESTAMP_OPTIONS,
+    );
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    assert_eq!(view.ipv4().header_len, 24, "fixture uses IHL 6");
+    assert_eq!(
+        view.tcp().expect("tcp segment").header.header_len,
+        32,
+        "fixture uses data offset 8"
+    );
+
+    let plan = tls_record_split(10).apply(&view);
+
+    assert_eq!(plan.outputs.len(), 2);
+    assert!(plan.fake_packets.is_empty());
+    let first_payload = payload_of(&plan.outputs[0].bytes);
+    let second_payload = payload_of(&plan.outputs[1].bytes);
+    assert_eq!(first_payload.len(), 5 + 10);
+    assert_eq!(
+        [first_payload.as_slice(), second_payload.as_slice()].concat(),
+        payload
+    );
+    assert_eq!(seq_of(&plan.outputs[0].bytes), SEQ);
+    assert_eq!(
+        seq_of(&plan.outputs[1].bytes),
+        SEQ.wrapping_add(u32::try_from(first_payload.len()).expect("fits"))
+    );
+
+    for (output, expected_payload) in plan
+        .outputs
+        .iter()
+        .zip([first_payload.as_slice(), second_payload.as_slice()])
+    {
+        let view = PacketView::parse(&output.bytes, &outbound_addr()).expect("output parses");
+        let tcp = view.tcp().expect("output tcp");
+        assert_eq!(view.ipv4().header_len, 24, "IPv4 IHL must be preserved");
+        assert_eq!(
+            &output.bytes[20..24],
+            &IP_NOP_OPTIONS,
+            "IPv4 option bytes must survive rebuild"
+        );
+        assert_eq!(
+            tcp.header.header_len, 32,
+            "TCP data offset must be preserved"
+        );
+        assert_eq!(
+            &output.bytes[24 + 20..24 + 32],
+            &TCP_TIMESTAMP_OPTIONS,
+            "TCP option bytes must survive rebuild"
+        );
+        assert_eq!(
+            usize::from(view.ipv4().total_len),
+            24 + 32 + expected_payload.len(),
+            "total length must cover both header option blocks and the segment payload"
+        );
+        assert_eq!(output.bytes.len(), usize::from(view.ipv4().total_len));
+        assert_valid_checksums(&output.bytes);
+    }
+}
+
+#[test]
 fn fake_tls_keeps_original_and_adds_impostor() {
     let payload = client_hello("youtube.com");
     let bytes = tcp_packet(&payload);
@@ -396,6 +556,31 @@ fn split_offset_outside_payload_falls_back_to_direct() {
 }
 
 #[test]
+fn extreme_split_offsets_are_explicitly_inert() {
+    let payload = client_hello("example.com");
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+
+    let strategies = [
+        (
+            "tls_record_split",
+            tls_record_split(TlsRecordSplitProfile::MAX_SPLIT_AT),
+        ),
+        ("tcp_split", tcp_split(TcpSplitProfile::MAX_SPLIT_AT)),
+    ];
+    for (name, strategy) in strategies {
+        let plan = strategy.apply(&view);
+        assert!(
+            plan.is_fail_open(),
+            "{name} must be inert when its maximum offset exceeds the payload"
+        );
+        assert_eq!(plan.outputs.len(), 1);
+        assert_eq!(plan.outputs[0].bytes, bytes);
+        assert!(plan.fake_packets.is_empty());
+    }
+}
+
+#[test]
 fn tcp_split_splits_http_request_head_once() {
     let payload = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: test\r\n\r\n";
     let bytes = tcp_packet(payload);
@@ -444,6 +629,80 @@ fn split_strategies_ignore_control_flag_segments() {
             assert_eq!(plan.original.bytes.as_slice(), bytes.as_slice());
         }
     }
+}
+
+#[test]
+fn fake_tls_ignores_control_flag_segments() {
+    let payload = client_hello("discord.com");
+    let fixtures = [
+        ("tfo_syn", tcp_packet_with(&payload, SEQ, TCP_FLAG_SYN)),
+        (
+            "fin",
+            tcp_packet_with(&payload, SEQ, TCP_FLAG_FIN | TCP_FLAG_ACK),
+        ),
+        ("rst", tcp_packet_with(&payload, SEQ, TCP_FLAG_RST)),
+    ];
+
+    for (name, bytes) in &fixtures {
+        let plan = fake_tls("decoy.example", 3).apply_bytes(bytes, &outbound_addr());
+        assert!(plan.is_fail_open(), "fake TLS must leave {name} unchanged");
+        assert!(
+            plan.fake_packets.is_empty(),
+            "fake TLS must not inject a fake for {name}"
+        );
+        assert_eq!(plan.outputs.len(), 1);
+        assert_eq!(plan.outputs[0].bytes.as_slice(), bytes.as_slice());
+        assert_eq!(plan.original.bytes.as_slice(), bytes.as_slice());
+    }
+}
+
+fn fake_payload(plan: &TransformPlan) -> Vec<u8> {
+    let fake = plan.fake_packets.first().expect("fake packet");
+    PacketView::parse(&fake.bytes, &fake.address)
+        .expect("fake parses")
+        .tcp_payload()
+        .expect("fake payload")
+        .to_vec()
+}
+
+fn fake_client_random(payload: &[u8]) -> [u8; 32] {
+    // TLS record header (5) + handshake header (4) + legacy version (2).
+    payload
+        .get(11..43)
+        .expect("ClientHello carries a 32-byte random")
+        .try_into()
+        .expect("random is 32 bytes")
+}
+
+#[test]
+fn fake_tls_random_depends_on_the_original_packet() {
+    let strategy = fake_tls("decoy.example", 3);
+    let payload = client_hello("one.example");
+    let first = tcp_packet_with(&payload, SEQ, TCP_PSH_ACK);
+    let second = tcp_packet_with(&payload, SEQ.wrapping_add(1), TCP_PSH_ACK);
+
+    let first_plan = strategy.apply_bytes(&first, &outbound_addr());
+    let repeated_plan = strategy.apply_bytes(&first, &outbound_addr());
+    let second_plan = strategy.apply_bytes(&second, &outbound_addr());
+
+    assert_eq!(first_plan.fake_packets.len(), 1);
+    assert_eq!(repeated_plan.fake_packets.len(), 1);
+    assert_eq!(second_plan.fake_packets.len(), 1);
+
+    let first_random = fake_client_random(&fake_payload(&first_plan));
+    let repeated_random = fake_client_random(&fake_payload(&repeated_plan));
+    let second_random = fake_client_random(&fake_payload(&second_plan));
+
+    assert_eq!(
+        first_random, repeated_random,
+        "the same packet must produce the same fake bytes"
+    );
+    assert_ne!(
+        first_random, second_random,
+        "different connections must not share one constant ClientHello random"
+    );
+    assert_eq!(first_random.len(), 32);
+    assert!(first_random.iter().any(|byte| *byte != 0));
 }
 
 #[test]

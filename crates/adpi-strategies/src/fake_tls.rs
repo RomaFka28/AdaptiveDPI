@@ -77,10 +77,14 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
     let Some(tcp) = packet.tcp() else {
         return TransformPlan::direct_view(packet);
     };
+    if plan::has_control_flags(tcp.header.flags) {
+        return TransformPlan::direct_view(packet);
+    }
     if client_hello_record(packet).is_none() {
         return TransformPlan::direct_view(packet);
     }
-    let Some(payload) = build_client_hello(profile.sni()) else {
+    let random = client_random(packet);
+    let Some(payload) = build_client_hello(profile.sni(), random) else {
         return TransformPlan::direct_view(packet);
     };
     let Some(bytes) = plan::rebuild_tcp(
@@ -99,15 +103,39 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
     plan
 }
 
+/// Выводит ClientHello random из байтов исходного пакета.
+///
+/// FNV-1a по захваченным байтам (адреса, порты, sequence, payload) задаёт seed
+/// для xorshift-развёртки: разные соединения получают разный fake random, а
+/// одинаковый вход всегда даёт одинаковый план. Константный шаблон позволил бы
+/// связать все fake ClientHello с одним отпечатком.
+fn client_random(packet: &PacketView<'_>) -> [u8; 32] {
+    let mut state = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in packet.bytes() {
+        state ^= u64::from(*byte);
+        state = state.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if state == 0 {
+        state = 0x9e37_79b9_7f4a_7c15;
+    }
+
+    let mut random = [0_u8; 32];
+    for chunk in random.chunks_exact_mut(8) {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let value = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    random
+}
+
 /// Собирает минимальный корректный TLS ClientHello с указанным SNI.
-fn build_client_hello(sni: &DomainName) -> Option<Vec<u8>> {
+fn build_client_hello(sni: &DomainName, random: [u8; 32]) -> Option<Vec<u8>> {
     let name = sni.as_str().as_bytes();
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
-    body.extend((0..32_u16).map(|value| {
-        let mixed = value.wrapping_mul(13).wrapping_add(0x41);
-        (mixed & 0xff) as u8
-    }));
+    body.extend_from_slice(&random);
     body.push(0);
     body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
     body.extend_from_slice(&[0x01, 0x00]);
