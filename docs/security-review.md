@@ -6,9 +6,13 @@ Scope: Task 16 (security review, packaging, release gates) на базовом �
 ba7e57d и на fix-round коммитах
 "fix(release): make manifest and rollback gates fail closed" (c582f21) и
 "fix(release): accept unordered manifests and close rollback edges".
-Scope закреплён за c582f2118829b79af8f75e3eba2e26e11984a923; диапазон ревью:
-ba7e57d..c582f21 (review-ba7e57d..c582f21.diff). Контроллер обновит финальный SHA
-после fix-round коммита. Код обновления Task 15 на коммите 5cc5edb (ветка Task 15, в дерево Task 16
+Проверенный код закреплён за 2e225a501a229d03f2b626b0e4e9261e424ec4b8;
+диапазон ревью: ba7e57d..2e225a5 (review-ba7e57d..2e225a5.diff). Следующий
+evidence-коммит "docs(release): align final audit evidence and diagnostics" не
+меняет ни одно проверенное решение или gate: он правит документацию и добавляет
+обёртку диагностики для adpi-cli config validate (перехват stderr), поведение при
+валидной конфигурации остаётся прежним. Reviewed code остаётся 2e225a5.
+Код обновления Task 15 на коммите 5cc5edb (ветка Task 15, в дерево Task 16
 не влит) — его схема сверена по исходникам. Проверены scripts/release.ps1,
 scripts/validate-release-manifest.ps1, scripts/rollback-restore.ps1, тесты
 scripts/tests/*.ps1, документация installer/, docs/release-checklist.md,
@@ -21,8 +25,8 @@ docs/rollback.md.
 Independent audit Task 1–16, волна D, задача 16. Проверенный диапазон:
 
 - e2e9c4070c50ca0eac030dfb8755066a974af08c..ba7e57d (исходный review).
-- ba7e57d..c582f21 — повторный review Task 16, fix round 2 и 3
-  (review-ba7e57d..c582f21.diff).
+- ba7e57d..2e225a5 — повторный review Task 16, fix round 2 и 3
+  (review-ba7e57d..2e225a5.diff).
 - Updater Task 15: 33a81cb, 7464caf, 5cc5edb; финальный review — 5cc5edb.
 - BLOCKED: в рабочем дереве Task 16 кода updater ещё нет, поэтому его поведение
   проверялось по исходникам ветки Task 15, а не исполнением в этой ветке.
@@ -30,8 +34,8 @@ Independent audit Task 1–16, волна D, задача 16. Проверенн
 Команды review:
 
     git diff --stat e2e9c40..ba7e57d
-    git diff --stat ba7e57d..c582f21
-    git diff ba7e57d..c582f21 -- scripts docs installer
+    git diff --stat ba7e57d..2e225a5
+    git diff ba7e57d..2e225a5 -- scripts docs installer
     git -C ..\task-15 show 5cc5edb:crates/adpi-service/src/update.rs
     git -C ..\task-15 show 5cc5edb:crates/adpi-cli/src/commands/update.rs
     git diff --check
@@ -91,13 +95,18 @@ Independent audit Task 1–16, волна D, задача 16. Проверенн
   ACL/владелец install root не проверяются, backup можно подменить локально,
   offline rollback не знает, какие файлы установка создала заново, поэтому удаляет
   только явно перечисленные, установщик и service SCM отсутствуют.
+- Provenance ограничен локальным состоянием: refs/remotes/origin/main можно
+  подделать через git update-ref или оставить устаревшим, а release.ps1 не ходит
+  в сеть и не сверяет remote. Проверка равенства/ancestry — вспомогательный gate;
+  финальная гарантия — protected main на GitHub и сборка релиза в CI по тегу.
 
 ## Independent audit: findings I1–I4
 
 - I1 (manifest): release.json отсутствовал, формат не соответствовал Task 15.
   Исправлено: генерация ReleaseMetadata-совместимого release.json с плоскими именами,
   checksums и встроенной attestation; добавлен
-  scripts/validate-release-manifest.ps1 с self-test на 12 нарушений схемы.
+  scripts/validate-release-manifest.ps1 с self-test на 23 проверки формы:
+  19 отклоняемых нарушений схемы, порядок элементов и fail-closed -RequireSigned.
 - I2 (security review): документ описывал устаревшее состояние и не содержал
   реализованного updater, поверхности атаки, SHA и команд. Исправлено этой ревизией.
 - I3 (status): Task 16 нельзя закрывать без installer. Статус остаётся
@@ -166,7 +175,7 @@ notice/source offer; исправлена формулировка WinDivert-п�
 - Minors: checklist больше не требует невозможного прохода -RequireSigned
   (подпись — отдельный BLOCKED-пункт до появления verifier) и не противоречит
   себе по удалению опубликованного релиза; scope этого ревью закреплён за
-  c582f21; rollback допускает существующий пустой backup только вместе с явным
+  2e225a5; rollback допускает существующий пустой backup только вместе с явным
   -NewFiles (отсутствующая версия backup по-прежнему fail-closed). Добавлены
   тесты: имя из -NewFiles, которое есть в backup, восстанавливается, а не
   удаляется; отсутствующий backup не меняет файлы; пустой backup без -NewFiles
@@ -177,6 +186,11 @@ notice/source offer; исправлена формулировка WinDivert-п�
   (например, "No such remote") под ErrorActionPreference = Stop превращалось в
   NativeCommandError и подменяло сообщение. Теперь все git-вызовы идут через
   Invoke-Git с подавлением stderr и явным exit code.
+
+- Evidence-коммит (после 2e225a5): "docs(release): align final audit evidence
+  and diagnostics" фиксирует scope и счётчики и переводит adpi-cli config validate
+  на обёртку с перехватом stderr, чтобы NativeCommandError не подменял сообщение
+  "Configuration validation failed ...". Проверенный код остаётся 2e225a5.
 
 Проверки fix round 2–3: валидатор self-test — 23 shape-check; provenance temp-repo —
 14/14; rollback fake-root — 13/13; синтаксис всех пяти скриптов через
@@ -210,6 +224,7 @@ redirect-файлами, поэтому stderr больше не попадае�
 | Production trust | BLOCKED | AttestationTrust = FailClosedTrust, отклоняет любой релиз |
 | WinDivert publisher/hash trust anchor | BLOCKED | нет pinned publisher thumbprint и SHA-256 официального пакета |
 | LGPL notice/source offer | BLOCKED | notice и source offer для WinDivert не поставляются |
+| Provenance freshness | LIMITATION | origin/main — локальный remote-tracking ref: подделывается (git update-ref) или устаревает, скрипт офлайн и не сверяет remote. Гарантия — protected main на GitHub и CI по тегу |
 | Реальные runtime gates | BLOCKED | WinDivert, SCM service, named pipe DACL/impersonation, browser baseline, update/rollback в согласованном окне |
 
 ## Лицензии и драйвер

@@ -65,6 +65,27 @@ function Get-GitValue([string[]]$Arguments, [string]$What) {
     return $result.Text
 }
 
+function Invoke-Cli([string[]]$Arguments) {
+    # Same protection as Invoke-Git: the release binary writes diagnostics to
+    # stderr, and under ErrorActionPreference = Stop that would become a
+    # NativeCommandError that replaces the intended fail-closed message. The
+    # stderr text is kept because it is the useful part of a validation error.
+    $cli = Join-Path $releaseDir 'adpi-cli.exe'
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $lines = @()
+    $exitCode = 1
+    try {
+        $lines = @(& $cli @Arguments 2>&1 | ForEach-Object { "$_" })
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    $text = (@($lines) | ForEach-Object { "$_" }) -join [Environment]::NewLine
+    return [pscustomobject]@{ ExitCode = $exitCode; Text = $text.Trim() }
+}
+
 $workspaceVersion = Get-WorkspaceVersion (Join-Path $root 'Cargo.toml')
 if ($workspaceVersion -ne $Version) {
     throw "Release version $Version does not match workspace Cargo.toml version $workspaceVersion"
@@ -252,9 +273,16 @@ foreach ($name in $configNames) {
 }
 
 # Validate the configs with the release binary before anything is packaged.
-& (Join-Path $releaseDir 'adpi-cli.exe') config validate $configSource
-if ($LASTEXITCODE -ne 0) {
-    throw "Configuration validation failed for $configSource"
+$configCheck = Invoke-Cli @('config', 'validate', $configSource)
+if ($configCheck.ExitCode -ne 0) {
+    $detail = if ([string]::IsNullOrWhiteSpace($configCheck.Text)) {
+        'no diagnostic output captured'
+    }
+    else {
+        $configCheck.Text
+    }
+    throw ("Configuration validation failed for $configSource (exit $($configCheck.ExitCode))" +
+        [Environment]::NewLine + $detail)
 }
 
 # Dist ownership: create it without -Force, so the script only ever deletes a

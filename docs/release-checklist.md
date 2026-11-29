@@ -45,7 +45,10 @@ WinDivert trust anchor, LGPL-поставка и реальные runtime gates 
       fetch, и либо локальная main совпадает с origin/main, либо HEAD detached
       ровно на теге vX.Y.Z и его коммит — предок origin/main. Отсутствующий
       origin/main и shallow-клон отклоняются; сеть скрипт не проверяет, поэтому
-      перед запуском обязателен git fetch.
+      перед запуском обязателен git fetch. Локальный refs/remotes/origin/main
+      можно подделать (git update-ref) или оставить устаревшим: это
+      вспомогательный gate, финальная гарантия — protected main и сборка релиза
+      в CI по тегу.
 - [ ] Дерево чистое, включая untracked files; тег ровно vX.Y.Z на HEAD.
 - [ ] Конфигурация провалидирована до упаковки.
 - [ ] Пакуются только артефакты текущего cargo build. Stale exe, включая
@@ -53,16 +56,23 @@ WinDivert trust anchor, LGPL-поставка и реальные runtime gates 
       adpi-service.exe пока не является bin-целью: релиз содержит adpi-cli.exe и
       конфиги.
 - [ ] release.json собран и проверен валидатором.
+- [ ] docs/release-notes.md заполнен под эту версию, а не оставлен шаблоном:
+      версия, дата, commit/tag, изменения, проверки, известные ограничения;
+      плейсхолдеры шаблона не остались.
 - [ ] Partial dist не остался после сбоя: удаляется только каталог, созданный
       этим запуском, а ошибка очистки не подменяет исходную ошибку упаковки.
 
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -CheckOnly
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate-release-manifest.ps1 -Path dist/X.Y.Z/release.json -AssetDirectory dist/X.Y.Z
+    Select-String -Path docs/release-notes.md -Pattern '<!-- vX.Y.Z -->|<!-- YYYY-MM-DD -->|<!-- SHA / vX.Y.Z -->'
 
 Локальное имя ветки main не доказывает remote protection. Скрипт проверяет, что
 локальный checkout совпадает с полученным origin/main (или что detached-коммит
-является его предком), но сама защита ветки остаётся свойством remote/CI.
+является его предком), но сама защита ветки остаётся свойством remote/CI. Этот
+локальный ref можно подделать (git update-ref) или оставить устаревшим; скрипт не
+ходит в сеть, поэтому provenance — вспомогательный gate, а финальная гарантия —
+protected main и сборка релиза в CI по тегу.
 
 - [ ] release.json подписан и проверен криптографическим verifier.
       BLOCKED: ключа, pinned release key и verifier нет. -RequireSigned — это
