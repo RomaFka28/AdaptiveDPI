@@ -1,0 +1,65 @@
+# Security review — AdaptiveDPI
+
+Дата: 2026-11-29
+Статус: **pre-release review, не release approval**.
+
+## Проверенные области
+
+| Область | Статус | evidence |
+|---|---|---|
+| Pure core / packet parser | implemented + tests | arbitrary bytes, checksum, fail-open, property tests |
+| Strategy transforms | implemented + tests | bounds, sequence, checksum, control-segment guard, fake TTL cap |
+| WinDivert ABI | compile-only | ADR 0001, layout/signature tests; runtime не проверен |
+| WinDivert adapter | mock-only | mock FFI order, queue, pending reinject, shutdown tests |
+| IPC protocol | implemented + tests | version, request_id, frame limit, unknown command, ACL policy |
+| Service lifecycle | implemented + tests | demand-start state machine, duplicate start, shutdown rollback |
+| CLI | implemented + tests | exit codes, config validate/apply path, JSON output |
+| Updates | в работе | release metadata/checksum/rollback tests Task 15 |
+| Live/browser baseline | blocked | browser MCP недоступен |
+| Real driver window | blocked | требуется точное окно и approval владельца |
+
+## Unsafe / FFI
+
+- Unsafe допускается только в adpi-win и покрыт инвариантами ADR.
+- WinDivert функции вызываются через mock-able table; production link отложен.
+- Требуется отдельная проверка handle lifetime, thread-safety и GNU import library.
+
+## ACL / named pipe
+
+- Pure PipeAcl фиксирует Administrators SID и отклоняет широкие owner SID.
+- Реальный Windows security descriptor, impersonation и pipe server ещё не реализованы.
+- Release gate: проверить DACL на обычном пользователе и Administrators, без Everyone.
+
+## Fail-open
+
+- Unknown/malformed/excluded traffic отправляется direct.
+- Timeout делает flow sticky-direct.
+- Queue overflow и pending reinject покрыты mock-тестами.
+- Release gate: подтвердить на реальном драйвере stop/kill/overflow/invalid config.
+
+## Supply chain / updates
+
+- Только собственные release assets; WinDivert auto-update запрещён.
+- Checksum/attestation и rollback должны быть проверены Task 15.
+- Политика подписи собственных artifacts и хранение ключей остаётся открытой.
+- Установщик обязан скачивать официальный подписанный WinDivert и проверять подпись/хэш.
+
+## Logs / privacy
+
+- Локальные логи без исходящей телеметрии.
+- Не сохранять cookies, токены, payload и пользовательские домены без явного флага.
+- Event Log writer должен использовать source AdaptiveDPI и UTC timestamps.
+
+## Конфликты
+
+- Doctor должен обнаруживать zapret service, standalone winws и conflicting WinDivert service.
+- Ни один диагностический путь не останавливает и не удаляет чужие компоненты.
+
+## Открытые release blockers
+
+1. Real WinDivert runtime/GNU link/window.
+2. Browser A/B baseline.
+3. Named pipe DACL/impersonation.
+4. Release signing/attestation policy.
+5. Update rollback в согласованном окне.
+6. Installer WinDivert signature/hash verification.
