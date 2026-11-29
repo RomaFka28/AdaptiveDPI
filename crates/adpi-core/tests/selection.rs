@@ -778,6 +778,66 @@ fn fallback_switch_requires_hysteresis_and_dwell() {
 }
 
 #[test]
+fn probes_do_not_consume_the_switch_budget() {
+    let policy = SelectionPolicy {
+        max_switches_per_domain_per_hour: 0,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[0], millis(1), Duration::ZERO);
+    }
+
+    assert_eq!(
+        selector.decide(&flow(86), &example, &candidates, Duration::from_secs(60)),
+        Decision::Probe(candidates[1].clone())
+    );
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .unwrap()
+            .switch_budget()
+            .remaining(Duration::from_secs(60)),
+        0
+    );
+}
+
+#[test]
+fn recovery_promotes_a_proven_alternative_despite_stale_current_score() {
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[0], millis(1), Duration::ZERO);
+    }
+    for _ in 0..5 {
+        selector.record_success(&example, &candidates[1], millis(2), Duration::ZERO);
+    }
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(87), &example, &candidates, Duration::from_secs(120)),
+        Decision::Apply(candidates[1].clone()),
+        "an unavailable current strategy must not keep a stale high-score baseline"
+    );
+}
+
+#[test]
 fn fallback_probe_is_single_flight() {
     let policy = SelectionPolicy {
         hysteresis: 10.0,

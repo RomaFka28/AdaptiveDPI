@@ -222,8 +222,10 @@ impl DomainState {
             .get(&current)
             .is_some_and(|breaker| matches!(breaker.state(), CircuitBreaker::Open(_)));
         if current_recovering {
-            if let Some((best, score)) = self.best_eligible_candidate(candidates, policy, now) {
-                if let Some(decision) = self.switch_to_candidate(best, score, policy, now) {
+            if let Some((best, score)) =
+                self.best_eligible_candidate(candidates, policy, now, Some(&current))
+            {
+                if let Some(decision) = self.switch_to_candidate(best, score, policy, now, true) {
                     return decision;
                 }
             }
@@ -250,8 +252,10 @@ impl DomainState {
             }
         }
 
-        if let Some((best, score)) = self.best_eligible_candidate(candidates, policy, now) {
-            if let Some(decision) = self.switch_to_candidate(best, score, policy, now) {
+        if let Some((best, score)) =
+            self.best_eligible_candidate(candidates, policy, now, Some(&current))
+        {
+            if let Some(decision) = self.switch_to_candidate(best, score, policy, now, true) {
                 return decision;
             }
         }
@@ -274,9 +278,6 @@ impl DomainState {
         now: Duration,
     ) -> bool {
         if self.probe_deadlines.contains_key(strategy) {
-            return false;
-        }
-        if !self.budget.record(now) {
             return false;
         }
         self.probe_deadlines.insert(
@@ -348,10 +349,11 @@ impl DomainState {
         candidates: &[StrategyId],
         policy: &SelectionPolicy,
         now: Duration,
+        exclude: Option<&StrategyId>,
     ) -> Option<(StrategyId, f64)> {
         let mut best: Option<(StrategyId, f64)> = None;
         for candidate in candidates {
-            if !self.strategy_ready(candidate, now) {
+            if exclude == Some(candidate) || !self.strategy_ready(candidate, now) {
                 continue;
             }
             let Some(score) = self.scores.get(candidate) else {
@@ -380,8 +382,8 @@ impl DomainState {
         policy: &SelectionPolicy,
         now: Duration,
     ) -> Option<Decision> {
-        let (best, score) = self.best_eligible_candidate(candidates, policy, now)?;
-        self.switch_to_candidate(best, score, policy, now)
+        let (best, score) = self.best_eligible_candidate(candidates, policy, now, None)?;
+        self.switch_to_candidate(best, score, policy, now, false)
     }
 
     fn switch_to_candidate(
@@ -390,10 +392,16 @@ impl DomainState {
         best_score: f64,
         policy: &SelectionPolicy,
         now: Duration,
+        recovering: bool,
     ) -> Option<Decision> {
         let current = self.current.as_ref()?;
+        let advantage = if recovering {
+            best_score > policy.hysteresis
+        } else {
+            self.is_sustained_advantage(best_score, policy)
+        };
         if best == *current
-            || !self.is_sustained_advantage(best_score, policy)
+            || !advantage
             || !self.dwell_elapsed(policy, now)
             || !self.budget.allows(now)
         {
