@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::Metrics;
@@ -10,10 +11,13 @@ use crate::Metrics;
 ///
 /// Counters are aggregated by name in a sorted map, so two replay runs that
 /// record the same sequence of events always produce equal snapshots.
-#[derive(Debug, Default)]
+///
+/// Clones share the same storage: a test can keep a handle after moving the
+/// metrics into a pipeline and still read the final counters.
+#[derive(Clone, Debug, Default)]
 pub struct FakeMetrics {
-    counters: RefCell<BTreeMap<String, u64>>,
-    observations: RefCell<Vec<(String, Duration)>>,
+    counters: Rc<RefCell<BTreeMap<String, u64>>>,
+    observations: Rc<RefCell<Vec<(String, Duration)>>>,
 }
 
 impl FakeMetrics {

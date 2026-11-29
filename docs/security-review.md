@@ -35,7 +35,10 @@ Scope: pure core, mock adapter, IPC, CLI и release scaffolding.
 ## Fail-open
 
 - Unknown/malformed/excluded traffic отправляется direct.
-- Timeout делает flow sticky-direct.
+- Timeout делает flow sticky-direct; новый SYN с другим ISN или pin старше flow TTL на том же пятикортеже снимает sticky и pin.
+- fail-open отделён от осознанного direct: `pipeline.fail_open` (+ причины transform/sink/reassembled/policy_panic/transform_panic) против `pipeline.direct`.
+- `pipeline.direct` считает только доставленные пакеты; неудачный fallback виден в `pipeline.fail_open.failed`.
+- Пересобранный handshake классифицируется, но не преобразуется: причина `transform_unavailable_reassembled`.
 - Queue overflow и pending reinject покрыты mock-тестами.
 - Release gate: подтвердить на реальном драйвере stop/kill/overflow/invalid config.
 

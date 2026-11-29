@@ -1,45 +1,127 @@
 //! Integration-тесты сквозного fail-open packet pipeline.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::rc::Rc;
 use std::time::Duration;
 
-use adpi_core::pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineStep, SinkDelivery};
+use adpi_core::pipeline::{
+    Pipeline, PipelineConfig, PipelineError, PipelineStep, SinkDelivery, METRIC_CLOCK_ERRORS,
+    METRIC_DIRECT, METRIC_FAIL_OPEN, METRIC_FAIL_OPEN_FAILED, METRIC_FAIL_OPEN_POLICY_PANIC,
+    METRIC_FAIL_OPEN_REASSEMBLED, METRIC_FAIL_OPEN_SINK, METRIC_FAIL_OPEN_TRANSFORM,
+    METRIC_FLOW_OVERFLOW, METRIC_FLOW_REUSE, METRIC_HANDSHAKE_OVERFLOW, METRIC_INJECTED,
+    METRIC_SINK_ERRORS, METRIC_SINK_PANICS, METRIC_STICKY_DIRECT, METRIC_TIME_BUDGET_EXCEEDED,
+    METRIC_UNKNOWN_STRATEGY, REASON_POLICY_PANIC, REASON_STRATEGY_APPLIED,
+    REASON_TRANSFORM_FAIL_OPEN, REASON_TRANSFORM_SINK_ERROR,
+    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
+};
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
-use adpi_core::traits::{Controller, PacketSink};
-use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, PacketRecord, StrategyId};
+use adpi_core::traits::{Clock, Controller, DomainResolver, PacketSink};
+use adpi_core::{MAX_FLOW_CAPACITY, MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL};
+use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, PacketRecord, Protocol, StrategyId};
 use adpi_strategies::Strategy;
 
 #[allow(dead_code)]
 #[path = "../../../tests/fixtures/generate.rs"]
 mod generate;
 
-struct AllowController {
-    strategy: StrategyId,
+/// Controller, который считает вызовы решений и записывает аудит.
+///
+/// Счётчик нужен, чтобы тесты доказывали, что ветка pipeline действительно
+/// выполнилась, а не совпала с более ранним direct-выходом.
+struct TestController {
+    decision: Decision,
+    require_domain: bool,
+    allowed: Option<DomainName>,
+    decides: Cell<usize>,
+    completes: Cell<usize>,
+    events: RefCell<Vec<AuditEvent>>,
 }
 
-impl Controller for AllowController {
-    fn decide(&self, _flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
-        if domain.is_some() {
-            Decision::Apply(self.strategy.clone())
-        } else {
-            Decision::Direct
+impl TestController {
+    fn apply(strategy: impl Into<String>) -> Self {
+        Self {
+            decision: Decision::Apply(StrategyId::new(strategy)),
+            require_domain: true,
+            ..Self::default()
         }
     }
 
-    fn observe(&self, _event: &AuditEvent) {}
-}
-
-struct QuarantineController;
-
-impl Controller for QuarantineController {
-    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
-        Decision::Quarantine(Duration::from_secs(60))
+    /// Применяет стратегию только к одному домену: остальные получают Direct.
+    fn apply_to(domain: &str, strategy: impl Into<String>) -> Self {
+        Self {
+            allowed: Some(DomainName::parse(domain).expect("valid test domain")),
+            ..Self::apply(strategy)
+        }
     }
 
-    fn observe(&self, _event: &AuditEvent) {}
+    fn always(decision: Decision) -> Self {
+        Self {
+            decision,
+            require_domain: false,
+            ..Self::default()
+        }
+    }
+
+    fn decisions(&self) -> usize {
+        self.decides.get()
+    }
+
+    fn completes(&self) -> usize {
+        self.completes.get()
+    }
+
+    fn events(&self) -> std::cell::Ref<'_, Vec<AuditEvent>> {
+        self.events.borrow()
+    }
+
+    fn reasons(&self) -> Vec<String> {
+        self.events
+            .borrow()
+            .iter()
+            .filter_map(|event| event.reason.clone())
+            .collect()
+    }
+}
+
+impl Default for TestController {
+    fn default() -> Self {
+        Self {
+            decision: Decision::Direct,
+            require_domain: false,
+            allowed: None,
+            decides: Cell::new(0),
+            completes: Cell::new(0),
+            events: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Controller for TestController {
+    fn decide(&self, _flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
+        self.decides.set(self.decides.get() + 1);
+        if self.require_domain && domain.is_none() {
+            return Decision::Direct;
+        }
+        if self
+            .allowed
+            .as_ref()
+            .is_some_and(|allowed| domain != Some(allowed))
+        {
+            return Decision::Direct;
+        }
+        self.decision.clone()
+    }
+
+    fn observe(&self, event: &AuditEvent) {
+        self.events.borrow_mut().push(event.clone());
+    }
+
+    fn complete_flow(&mut self, _flow: &FlowKey) {
+        self.completes.set(self.completes.get() + 1);
+    }
 }
 
 fn split_strategy() -> Strategy {
@@ -55,22 +137,42 @@ fn config() -> PipelineConfig {
 
 #[test]
 fn unknown_domain_is_forwarded_unchanged() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
     let input = generate::http_get(generate::UNKNOWN_HOST, 1);
     let expected = input.clone();
+    let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn.clone(), input]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
-    );
+    )
+    .with_controller(TestController::apply_to(generate::ALLOWED_HOST, "split"));
 
+    assert_eq!(
+        pipeline.run_next().expect("SYN is processed"),
+        PipelineStep::Forwarded(syn.clone())
+    );
     assert_eq!(
         pipeline.run_next().expect("packet is processed"),
         PipelineStep::Forwarded(expected.clone())
     );
-    assert_eq!(pipeline.sink().sent(), &[expected]);
+    assert_eq!(
+        pipeline.sink().sent(),
+        &[syn, expected],
+        "an unlisted Host must not be transformed"
+    );
+    assert_eq!(
+        pipeline.controller().decisions(),
+        1,
+        "the Host is classified and policy declines it"
+    );
+    assert_eq!(pipeline.controller().reasons(), Vec::<String>::new());
+    assert_eq!(metrics.counter(METRIC_DIRECT), 2);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
 }
 
 #[test]
@@ -85,9 +187,7 @@ fn known_domain_applies_the_selected_strategy() {
         FakeMetrics::new(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(TestController::apply("split"));
 
     assert!(matches!(
         pipeline.run_next().unwrap(),
@@ -125,73 +225,115 @@ fn malformed_packet_is_forwarded_unchanged() {
 
 #[test]
 fn maintenance_mode_forces_direct() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
     let expected = input.clone();
+    let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn.clone(), input]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(TestController::apply("split"));
     pipeline.pause();
 
     assert_eq!(
         pipeline.run_next().expect("paused pipeline forwards"),
+        PipelineStep::Forwarded(syn.clone())
+    );
+    assert_eq!(
+        pipeline.run_next().expect("paused pipeline forwards"),
         PipelineStep::Forwarded(expected.clone())
     );
-    assert_eq!(pipeline.sink().sent(), &[expected]);
+    assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+    assert_eq!(
+        pipeline.controller().decisions(),
+        0,
+        "maintenance must not consult policy"
+    );
+    assert_eq!(metrics.counter(METRIC_DIRECT), 2);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
 }
 
 #[test]
 fn quarantine_decision_forces_direct() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
     let expected = input.clone();
+    let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn.clone(), input]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(QuarantineController);
+    .with_controller(TestController::always(Decision::Quarantine(
+        Duration::from_secs(60),
+    )));
 
+    assert_eq!(
+        pipeline.run_next().expect("SYN is forwarded"),
+        PipelineStep::Forwarded(syn.clone())
+    );
     assert_eq!(
         pipeline.run_next().expect("quarantined flow forwards"),
         PipelineStep::Forwarded(expected.clone())
     );
-    assert_eq!(pipeline.sink().sent(), &[expected]);
+    assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+    assert_eq!(
+        pipeline.controller().decisions(),
+        1,
+        "quarantine is decided once for the classified segment"
+    );
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
 }
 
 #[test]
 fn zero_time_budget_forces_direct() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
     let expected = input.clone();
+    let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
             handshake_budget: Duration::ZERO,
             ..config()
         },
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn.clone(), input]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(TestController::apply("split"));
 
+    assert_eq!(
+        pipeline.run_next().expect("SYN is forwarded"),
+        PipelineStep::Forwarded(syn.clone())
+    );
     assert_eq!(
         pipeline.run_next().expect("timeout fails open"),
         PipelineStep::Forwarded(expected.clone())
     );
-    assert_eq!(pipeline.sink().sent(), &[expected]);
+    assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+    assert_eq!(
+        pipeline.controller().decisions(),
+        0,
+        "the budget is checked before policy"
+    );
+    assert_eq!(metrics.counter(METRIC_TIME_BUDGET_EXCEEDED), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+    assert_eq!(
+        metrics.counter(METRIC_FAIL_OPEN),
+        0,
+        "an intentional timeout is direct, not fail-open"
+    );
 }
 
 #[test]
@@ -211,9 +353,7 @@ fn failed_transform_send_falls_back_to_original() {
         FakeMetrics::new(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(TestController::apply("split"));
 
     assert!(matches!(
         pipeline.run_next().unwrap(),
@@ -225,6 +365,37 @@ fn failed_transform_send_falls_back_to_original() {
     );
     assert_eq!(pipeline.sink().packets, vec![syn, expected]);
 }
+#[test]
+fn forwarded_original_is_not_resent_after_a_sink_error() {
+    let input = generate::not_ip();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FailAtSink {
+            fail_at: 1,
+            calls: 0,
+            packets: Vec::new(),
+        },
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+
+    assert!(matches!(
+        pipeline.run_next(),
+        Err(PipelineError::Sink {
+            delivery: SinkDelivery::None,
+            ..
+        })
+    ));
+    assert_eq!(
+        pipeline.sink().calls,
+        1,
+        "an ambiguous sink error must not trigger a duplicate original send"
+    );
+    assert!(pipeline.sink().packets.is_empty());
+}
+
 #[test]
 fn source_failure_is_reported_without_inventing_a_packet() {
     let mut pipeline = Pipeline::new(
@@ -305,26 +476,129 @@ impl PacketSink for FailAtSink {
 
 #[test]
 fn timeout_keeps_the_whole_flow_direct() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let metrics = FakeMetrics::new();
+    let controller = TestController::apply("split");
     let mut pipeline = Pipeline::new(
         PipelineConfig {
             handshake_budget: Duration::from_millis(5),
             ..config()
         },
-        FakePacketSource::new([input.clone(), input]),
+        FakePacketSource::new([syn.clone(), input.clone(), input.clone()]),
         FakePacketSink::new(),
         ScriptedClock::new([
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        ]),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(syn.clone())
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(input.clone()),
+        "the over-budget segment must be forwarded unchanged"
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(input.clone()),
+        "the marked flow stays direct for the next segment"
+    );
+    assert_eq!(pipeline.sink().sent(), &[syn, input.clone(), input]);
+    assert_eq!(
+        pipeline.controller().decisions(),
+        0,
+        "an over-budget flow never reaches policy"
+    );
+    assert_eq!(metrics.counter(METRIC_TIME_BUDGET_EXCEEDED), 1);
+    assert_eq!(
+        metrics.counter(METRIC_STICKY_DIRECT),
+        1,
+        "the second segment must take the sticky branch"
+    );
+    assert_eq!(metrics.counter(METRIC_DIRECT), 3);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+}
+
+#[test]
+fn stale_pin_on_reused_flow_is_released() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1_000, 0x02, b"");
+    let first = generate::http_get(generate::ALLOWED_HOST, 1_001);
+    let second_syn = generate::tcp_packet(generate::HTTP_PORT, 5_000, 0x02, b"");
+    let second = generate::http_get(generate::ALLOWED_HOST, 5_001);
+    let metrics = FakeMetrics::new();
+    let stale = Duration::from_secs(200);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, first, second_syn, second]),
+        FakePacketSink::new(),
+        ScriptedClock::new([
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            stale,
+            stale,
+            stale,
+        ]),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(
+        matches!(pipeline.run_next().unwrap(), PipelineStep::Injected(_)),
+        "a pin older than flow_ttl must not swallow the new connection"
+    );
+    assert_eq!(metrics.counter(METRIC_FLOW_REUSE), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 2);
+}
+
+#[test]
+fn new_isn_resets_sticky_direct_after_timeout() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1_000, 0x02, b"");
+    let first = generate::http_get(generate::ALLOWED_HOST, 1_001);
+    let second_syn = generate::tcp_packet(generate::HTTP_PORT, 5_000, 0x02, b"");
+    let second = generate::http_get(generate::ALLOWED_HOST, 5_001);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            handshake_budget: Duration::from_millis(5),
+            ..config()
+        },
+        FakePacketSource::new([syn, first, second_syn, second]),
+        FakePacketSink::new(),
+        ScriptedClock::new([
+            Duration::ZERO,
             Duration::ZERO,
             Duration::from_millis(10),
             Duration::from_millis(20),
             Duration::from_millis(20),
+            Duration::from_millis(20),
         ]),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(TestController::apply("split"));
 
     assert!(matches!(
         pipeline.run_next().unwrap(),
@@ -334,7 +608,18 @@ fn timeout_keeps_the_whole_flow_direct() {
         pipeline.run_next().unwrap(),
         PipelineStep::Forwarded(_)
     ));
-    assert_eq!(pipeline.sink().len(), 2);
+    assert_eq!(metrics.counter(METRIC_TIME_BUDGET_EXCEEDED), 1);
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(
+        matches!(pipeline.run_next().unwrap(), PipelineStep::Injected(_)),
+        "a new ISN must clear the timeout sticky and transform the new flow"
+    );
+    assert_eq!(metrics.counter(METRIC_FLOW_REUSE), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 1);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 3);
 }
 
 #[test]
@@ -354,9 +639,7 @@ fn resolver_cache_can_classify_a_flow_without_sni_or_host() {
         FakeMetrics::new(),
         resolver,
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(TestController::apply("split"));
 
     assert!(matches!(
         pipeline.run_next().unwrap(),
@@ -369,23 +652,36 @@ fn resolver_cache_can_classify_a_flow_without_sni_or_host() {
 }
 #[test]
 fn known_domain_with_direct_decision_is_forwarded() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
     let expected = input.clone();
+    let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn.clone(), input]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(adpi_core::pipeline::DirectController);
+    .with_controller(TestController::always(Decision::Direct));
 
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(syn.clone())
+    );
     assert_eq!(
         pipeline.run_next().unwrap(),
         PipelineStep::Forwarded(expected.clone())
     );
-    assert_eq!(pipeline.sink().sent(), &[expected]);
+    assert_eq!(pipeline.sink().sent(), &[syn, expected]);
+    assert_eq!(
+        pipeline.controller().decisions(),
+        1,
+        "a classified flow must consult the controller"
+    );
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
 }
 
 #[test]
@@ -411,34 +707,6 @@ fn probe_decision_applies_the_strategy() {
         PipelineStep::Injected(_)
     ));
 }
-struct RecordingController {
-    strategy: StrategyId,
-    events: RefCell<Vec<AuditEvent>>,
-}
-
-impl Default for RecordingController {
-    fn default() -> Self {
-        Self {
-            strategy: StrategyId::new("split"),
-            events: RefCell::new(Vec::new()),
-        }
-    }
-}
-
-impl Controller for RecordingController {
-    fn decide(&self, _flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
-        if domain.is_some() {
-            Decision::Apply(self.strategy.clone())
-        } else {
-            Decision::Direct
-        }
-    }
-
-    fn observe(&self, event: &AuditEvent) {
-        self.events.borrow_mut().push(event.clone());
-    }
-}
-
 struct PanicPolicyController;
 
 impl Controller for PanicPolicyController {
@@ -481,97 +749,113 @@ impl adpi_core::Metrics for PanicMetrics {
 }
 
 #[test]
-fn fail_open_plan_is_forwarded_without_pin_or_applied_audit() {
+fn fail_open_plan_is_forwarded_once_without_applied_audit() {
     let syn = generate::tcp_packet(80, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
     let expected = input.clone();
     let strategy = Strategy::tls_record_split(StrategyId::new("tls-split"), 5).unwrap();
-    let controller = RecordingController {
-        strategy: strategy.id.clone(),
-        ..RecordingController::default()
-    };
+    let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy],
+            strategies: vec![strategy.clone()],
             ..PipelineConfig::default()
         },
-        FakePacketSource::new([syn, input]),
+        FakePacketSource::new([syn.clone(), input]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(controller);
+    .with_controller(TestController::apply(strategy.id.as_str()));
 
-    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
     assert_eq!(
         pipeline.run_next().unwrap(),
-        PipelineStep::Forwarded(expected)
+        PipelineStep::Forwarded(expected.clone())
     );
-    assert!(pipeline.controller().events.borrow()[0]
-        .reason
-        .as_deref()
-        .is_some_and(|reason| reason == "transform_fail_open"));
-    assert!(pipeline
-        .controller()
-        .events
-        .borrow()
-        .iter()
-        .all(|event| event.reason.as_deref() != Some("strategy_applied")));
+    assert_eq!(
+        pipeline.sink().sent(),
+        &[syn, expected],
+        "the fail-open plan must deliver the original exactly once"
+    );
+    assert_eq!(
+        pipeline.controller().reasons(),
+        vec![REASON_TRANSFORM_FAIL_OPEN.to_owned()]
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_TRANSFORM), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_SINK), 0);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
 }
 
 #[test]
 fn audit_records_strategy_applied_only_after_success() {
     let syn = generate::tcp_packet(80, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
-    let controller = RecordingController::default();
+    let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         config(),
         FakePacketSource::new([syn, input]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(controller);
+    .with_controller(TestController::apply("split"));
 
     pipeline.run_next().unwrap();
     assert!(matches!(
         pipeline.run_next().unwrap(),
         PipelineStep::Injected(_)
     ));
-    let events = pipeline.controller().events.borrow();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].reason.as_deref(), Some("strategy_applied"));
+    assert_eq!(
+        pipeline.controller().reasons(),
+        vec![REASON_STRATEGY_APPLIED.to_owned()]
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 1);
 }
 
 #[test]
 fn audit_records_fail_open_after_first_output_failure() {
     let syn = generate::tcp_packet(80, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
-    let controller = RecordingController::default();
+    let expected = input.clone();
+    let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([syn, input]),
+        FakePacketSource::new([syn.clone(), input]),
         FailAtSink {
             fail_at: 2,
             calls: 0,
             packets: Vec::new(),
         },
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(controller);
+    .with_controller(TestController::apply("split"));
 
     pipeline.run_next().unwrap();
-    assert!(matches!(
+    assert_eq!(
         pipeline.run_next().unwrap(),
-        PipelineStep::Forwarded(_)
-    ));
-    let events = pipeline.controller().events.borrow();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].reason.as_deref(), Some("transform_fail_open"));
+        PipelineStep::Forwarded(expected.clone())
+    );
+    assert_eq!(
+        pipeline.sink().packets,
+        vec![syn, expected],
+        "after a failed first output only the original is delivered"
+    );
+    assert_eq!(
+        pipeline.controller().reasons(),
+        vec![REASON_TRANSFORM_FAIL_OPEN.to_owned()]
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_TRANSFORM), 1);
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
 }
 
 #[test]
@@ -590,9 +874,7 @@ fn partial_sink_error_reports_delivery_state() {
         FakeMetrics::new(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(TestController::apply("split"));
 
     pipeline.run_next().unwrap();
     assert!(matches!(
@@ -620,9 +902,7 @@ fn tls_client_hello_is_transformed_end_to_end() {
         FakeMetrics::new(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: strategy.id,
-    });
+    .with_controller(TestController::apply(strategy.id.as_str()));
 
     pipeline.run_next().unwrap();
     assert!(matches!(
@@ -653,9 +933,7 @@ fn fake_packets_are_sent_before_real_outputs() {
         FakeMetrics::new(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: strategy.id,
-    });
+    .with_controller(TestController::apply(strategy.id.as_str()));
 
     pipeline.run_next().unwrap();
     assert!(matches!(
@@ -683,9 +961,7 @@ fn duplicate_tls_segment_is_forwarded_without_second_mutation() {
         FakeMetrics::new(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: strategy.id,
-    });
+    .with_controller(TestController::apply(strategy.id.as_str()));
 
     pipeline.run_next().unwrap();
     assert!(matches!(
@@ -700,49 +976,56 @@ fn duplicate_tls_segment_is_forwarded_without_second_mutation() {
 }
 
 #[test]
-fn reordered_tls_tail_is_classified_and_fails_open_once() {
+fn reordered_tls_tail_is_classified_but_cannot_transform() {
     let syn = generate::tcp_packet(443, 0, 0x02, b"");
     let payload = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
     let parts = generate::tcp_segments(&payload, 443, 1, 20);
     let strategy = Strategy::tls_record_split(StrategyId::new("tls-split"), 5).unwrap();
+    let metrics = FakeMetrics::new();
+    let expected = vec![
+        syn.clone(),
+        parts[0].clone(),
+        parts[2].clone(),
+        parts[1].clone(),
+        parts[3].clone(),
+    ];
     let mut pipeline = Pipeline::new(
         PipelineConfig {
             strategies: vec![strategy.clone()],
             ..PipelineConfig::default()
         },
-        FakePacketSource::new([
-            syn,
-            parts[0].clone(),
-            parts[2].clone(),
-            parts[1].clone(),
-            parts[3].clone(),
-        ]),
+        FakePacketSource::new(expected.clone()),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(RecordingController {
-        strategy: strategy.id.clone(),
-        ..RecordingController::default()
-    });
+    .with_controller(TestController::apply(strategy.id.as_str()));
 
-    for _ in 0..4 {
+    for _ in 0..expected.len() {
         assert!(matches!(
             pipeline.run_next().unwrap(),
             PipelineStep::Forwarded(_)
         ));
     }
-    assert!(matches!(
-        pipeline.run_next().unwrap(),
-        PipelineStep::Forwarded(_)
-    ));
-    assert_eq!(pipeline.controller().events.borrow().len(), 1);
+    assert_eq!(pipeline.sink().sent(), expected.as_slice());
     assert_eq!(
-        pipeline.controller().events.borrow()[0].reason.as_deref(),
-        Some("transform_fail_open")
+        pipeline.controller().decisions(),
+        0,
+        "a reassembled domain must not consume a strategy decision"
     );
-    assert_eq!(pipeline.sink().len(), 5);
+    assert_eq!(
+        pipeline.controller().reasons(),
+        vec![REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED.to_owned()]
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(
+        metrics.counter(METRIC_FAIL_OPEN_TRANSFORM),
+        0,
+        "reassembly unavailability is not a transform failure"
+    );
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
 }
 
 #[test]
@@ -818,52 +1101,72 @@ impl Controller for ProbeController {
     fn observe(&self, _event: &AuditEvent) {}
 }
 
-struct UnknownStrategyController;
-
-impl Controller for UnknownStrategyController {
-    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
-        Decision::Apply(StrategyId::new("missing"))
-    }
-
-    fn observe(&self, _event: &AuditEvent) {}
-}
-
 #[test]
-fn flow_overflow_and_unknown_strategy_fail_open() {
+fn flow_overflow_forwards_without_consulting_the_controller() {
+    let syn = generate::tcp_packet(80, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
-    let expected = input.clone();
+    let metrics = FakeMetrics::new();
     let mut overflow = Pipeline::new(
         PipelineConfig {
             flow_capacity: 0,
             ..config()
         },
-        FakePacketSource::new([input.clone()]),
+        FakePacketSource::new([syn.clone(), input.clone()]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(TestController::apply("split"));
+
     assert_eq!(
         overflow.run_next().unwrap(),
-        PipelineStep::Forwarded(expected.clone())
+        PipelineStep::Forwarded(syn.clone())
     );
+    assert_eq!(
+        overflow.run_next().unwrap(),
+        PipelineStep::Forwarded(input.clone())
+    );
+    assert_eq!(overflow.sink().sent(), &[syn, input]);
+    assert_eq!(overflow.controller().decisions(), 0);
+    assert_eq!(metrics.counter(METRIC_FLOW_OVERFLOW), 2);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+}
 
+#[test]
+fn unknown_strategy_forwards_and_releases_the_flow() {
+    let syn = generate::tcp_packet(80, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let metrics = FakeMetrics::new();
     let mut unknown = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn.clone(), input.clone()]),
         FakePacketSink::new(),
         FakeClock::new(),
-        FakeMetrics::new(),
+        metrics.clone(),
         InMemoryResolver::new(),
     )
-    .with_controller(UnknownStrategyController);
+    .with_controller(TestController::always(Decision::Apply(StrategyId::new(
+        "missing",
+    ))));
+
+    assert!(matches!(
+        unknown.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
     assert_eq!(
         unknown.run_next().unwrap(),
-        PipelineStep::Forwarded(expected)
+        PipelineStep::Forwarded(input.clone())
     );
+    assert_eq!(unknown.sink().sent(), &[syn, input]);
+    assert_eq!(
+        unknown.controller().decisions(),
+        1,
+        "only the classified data segment is decided"
+    );
+    assert_eq!(metrics.counter(METRIC_UNKNOWN_STRATEGY), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
 }
 
 #[test]
@@ -882,9 +1185,7 @@ fn partial_transform_send_does_not_resend_the_original() {
         FakeMetrics::new(),
         InMemoryResolver::new(),
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(TestController::apply("split"));
 
     assert!(matches!(
         pipeline.run_next().unwrap(),
@@ -899,34 +1200,872 @@ fn partial_transform_send_does_not_resend_the_original() {
     ));
     assert_eq!(pipeline.sink().packets.len(), 2);
 }
+
+/// Resolver с управляемым ответом и счётчиком обращений.
+///
+/// Счётчик показывает, спрашивал ли pipeline кэш вообще: если by_ip не
+/// вызывался, домен пришёл из SNI или Host, а не из resolver.
+struct CountingResolver {
+    domain: DomainName,
+    enabled: Rc<Cell<bool>>,
+    calls: Rc<Cell<usize>>,
+}
+
+impl DomainResolver for CountingResolver {
+    fn by_ip(&self, _ip: IpAddr) -> Option<DomainName> {
+        self.calls.set(self.calls.get() + 1);
+        if self.enabled.get() {
+            Some(self.domain.clone())
+        } else {
+            None
+        }
+    }
+}
+
+fn counting_resolver(
+    domain: &str,
+    enabled: bool,
+) -> (CountingResolver, Rc<Cell<bool>>, Rc<Cell<usize>>) {
+    let enabled = Rc::new(Cell::new(enabled));
+    let calls = Rc::new(Cell::new(0));
+    let resolver = CountingResolver {
+        domain: DomainName::parse(domain).unwrap(),
+        enabled: Rc::clone(&enabled),
+        calls: Rc::clone(&calls),
+    };
+    (resolver, enabled, calls)
+}
+
 #[test]
 fn resolver_does_not_preempt_later_sni_or_host() {
-    let syn = generate::tcp_packet(80, 1, 0x02, b"");
-    let request = generate::http_get(generate::ALLOWED_HOST, 2);
-    let mut resolver = InMemoryResolver::new();
-    resolver.insert(
-        IpAddr::V4(generate::SERVER_IP.into()),
-        DomainName::parse(generate::ALLOWED_HOST).unwrap(),
+    let request = generate::http_request_payload(generate::ALLOWED_HOST);
+    let segments = generate::tcp_segments(&request, generate::HTTP_PORT, 2, 13);
+    assert_eq!(
+        segments.len(),
+        3,
+        "the request is spread over three segments"
     );
+    let (resolver, _, calls) = counting_resolver("cdn.example", true);
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn];
+    packets.extend(segments);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([syn, request]),
+        FakePacketSource::new(packets),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
         resolver,
     )
-    .with_controller(AllowController {
-        strategy: StrategyId::new("split"),
-    });
+    .with_controller(TestController::apply("split"));
 
-    match pipeline.run_next().unwrap() {
-        PipelineStep::Forwarded(_) => {}
-        PipelineStep::Injected(plan) => assert!(plan.is_fail_open()),
-        PipelineStep::Shutdown => panic!("SYN must be processed"),
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    for index in 0..3 {
+        assert!(
+            matches!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(_)),
+            "segment {index} alone cannot be transformed and must fail open"
+        );
     }
-    match pipeline.run_next().unwrap() {
-        PipelineStep::Injected(plan) => assert_eq!(plan.outputs.len(), 2),
-        other => panic!("expected HTTP request transform, got {other:?}"),
+
+    let events = pipeline.controller().events();
+    assert_eq!(
+        events.len(),
+        1,
+        "the reassembled Host classifies the flow once"
+    );
+    assert_eq!(
+        events[0].domain.as_ref().map(DomainName::as_str),
+        Some(generate::ALLOWED_HOST),
+        "Host must beat the resolver cache for the same IP"
+    );
+    assert_eq!(
+        calls.get(),
+        0,
+        "resolver must not preempt a request that is still being reassembled"
+    );
+}
+
+#[test]
+fn segmented_client_hello_keeps_sni_over_resolver_for_the_same_ip() {
+    let hello = generate::tls_client_hello_payload("real.example");
+    let segments = generate::tcp_segments(&hello, generate::HTTPS_PORT, 2, 25);
+    assert_eq!(
+        segments.len(),
+        3,
+        "the ClientHello is spread over three segments"
+    );
+    let (resolver, _, calls) = counting_resolver("cdn.example", true);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn];
+    packets.extend(segments);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        resolver,
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    for index in 0..3 {
+        assert!(
+            matches!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(_)),
+            "segment {index} alone is not a complete ClientHello and must fail open"
+        );
     }
+
+    let events = pipeline.controller().events();
+    assert_eq!(
+        events.len(),
+        1,
+        "the reassembled SNI classifies the flow once"
+    );
+    assert_eq!(
+        events[0].domain.as_ref().map(DomainName::as_str),
+        Some("real.example"),
+        "SNI must beat the resolver cache for the same IP"
+    );
+    assert_eq!(
+        calls.get(),
+        0,
+        "resolver must not preempt a ClientHello that is still being reassembled"
+    );
+}
+
+#[test]
+fn segmented_client_hello_keeps_sni_without_resolver_cache() {
+    let hello = generate::tls_client_hello_payload("real.example");
+    let segments = generate::tcp_segments(&hello, generate::HTTPS_PORT, 2, 25);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn];
+    packets.extend(segments);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    for index in 0..4 {
+        assert!(
+            matches!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(_)),
+            "segment {index} alone cannot be transformed and must fail open"
+        );
+    }
+
+    let events = pipeline.controller().events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].domain.as_ref().map(DomainName::as_str),
+        Some("real.example")
+    );
+}
+
+#[test]
+fn resolver_filled_mid_stream_does_not_classify_later_segments() {
+    let (resolver, enabled, calls) = counting_resolver("cdn.example", false);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 100, 0x02, b"");
+    let application_data = [0x17, 0x03, 0x03, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8];
+    let first = generate::tcp_packet(generate::HTTPS_PORT, 101, 0x18, &application_data);
+    let second = generate::tcp_packet(generate::HTTPS_PORT, 114, 0x18, &[0xaa; 16]);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, first, second.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        resolver,
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert_eq!(
+        calls.get(),
+        1,
+        "only the first data segment may consult the resolver"
+    );
+
+    enabled.set(true);
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(second),
+        "a resolver entry that appeared mid-stream must not mutate the flow"
+    );
+    assert_eq!(
+        calls.get(),
+        1,
+        "later segments must not consult the resolver"
+    );
+    let events = pipeline.controller().events();
+    assert!(
+        events.is_empty(),
+        "no decision, transform or fail-open audit may fire from a later segment: {events:?}"
+    );
+    assert_eq!(pipeline.sink().len(), 3);
+}
+
+/// Копирует пакет на другой клиентский порт, сохраняя остальной пятикортеж.
+fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
+    packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
+    adpi_packet::fix_ipv4_checksum(&mut packet.bytes).expect("valid IPv4 header");
+    adpi_packet::fix_tcp_checksum(&mut packet.bytes).expect("valid TCP segment");
+    packet
+}
+
+/// Sink, который отказывает на каждом вызове начиная с fail_from.
+struct FailingFromSink {
+    fail_from: usize,
+    calls: usize,
+    packets: Vec<PacketRecord>,
+}
+
+impl PacketSink for FailingFromSink {
+    type Error = ();
+
+    fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+        self.calls += 1;
+        if self.calls >= self.fail_from {
+            return Err(());
+        }
+        self.packets.push(packet.clone());
+        Ok(())
+    }
+}
+
+/// Sink, который паникует на каждом вызове.
+struct PanicSink;
+
+impl PacketSink for PanicSink {
+    type Error = ();
+
+    fn send(&mut self, _packet: &PacketRecord) -> Result<(), Self::Error> {
+        panic!("sink failure")
+    }
+}
+
+/// Clock, который паникует вместо возврата времени.
+struct PanicClock;
+
+impl Clock for PanicClock {
+    fn now(&self) -> Duration {
+        panic!("clock failure")
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        panic!("wall clock failure")
+    }
+}
+
+#[test]
+fn fake_packet_failure_falls_back_to_the_original_once() {
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 0, 0x02, b"");
+    let input = generate::tls_client_hello(generate::ALLOWED_HOST, 1);
+    let expected = input.clone();
+    let strategy = Strategy::fake_tls(
+        StrategyId::new("fake"),
+        DomainName::parse(generate::ALLOWED_HOST).unwrap(),
+        3,
+    )
+    .unwrap();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn.clone(), input]),
+        FailAtSink {
+            fail_at: 2,
+            calls: 0,
+            packets: Vec::new(),
+        },
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    pipeline.run_next().unwrap();
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(expected.clone())
+    );
+    assert_eq!(
+        pipeline.sink().packets,
+        vec![syn, expected],
+        "the original is delivered once after the fake packet fails"
+    );
+    assert_eq!(
+        pipeline.controller().reasons(),
+        vec![REASON_TRANSFORM_FAIL_OPEN.to_owned()]
+    );
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_TRANSFORM), 1);
+}
+
+#[test]
+fn noop_forward_failure_is_reported_as_a_sink_error() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let strategy = Strategy::tls_record_split(StrategyId::new("tls-split"), 5).unwrap();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, input]),
+        FailingFromSink {
+            fail_from: 2,
+            calls: 0,
+            packets: Vec::new(),
+        },
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next(),
+        Err(PipelineError::Sink {
+            delivery: SinkDelivery::None,
+            ..
+        })
+    ));
+    assert_eq!(
+        pipeline.controller().reasons(),
+        vec![REASON_TRANSFORM_SINK_ERROR.to_owned()],
+        "a no-op plan that never reached the wire is a sink error, not a fail-open success"
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_SINK), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_TRANSFORM), 0);
+    assert_eq!(
+        metrics.counter(METRIC_DIRECT),
+        1,
+        "only the SYN was delivered direct; the failed original was not"
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 1);
+}
+
+#[test]
+fn panicking_sink_does_not_unwind_and_is_reported() {
+    let input = generate::not_ip();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        PanicSink,
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    assert!(matches!(
+        pipeline.run_next(),
+        Err(PipelineError::SinkPanic {
+            delivery: SinkDelivery::None
+        })
+    ));
+    assert_eq!(metrics.counter(METRIC_SINK_PANICS), 1);
+    assert_eq!(
+        metrics.counter(METRIC_DIRECT),
+        0,
+        "a panicking sink delivered nothing, so nothing is direct"
+    );
+}
+
+#[test]
+fn panicking_clock_forwards_the_packet_without_unwinding() {
+    let input = generate::not_ip();
+    let expected = input.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([input]),
+        FakePacketSink::new(),
+        PanicClock,
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("clock panic must not unwind"),
+        PipelineStep::Forwarded(expected.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[expected]);
+    assert_eq!(metrics.counter(METRIC_CLOCK_ERRORS), 1);
+}
+
+#[test]
+fn handshake_capacity_limit_is_hard_and_sticky() {
+    let domain = generate::ALLOWED_HOST;
+    let first_syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
+    let first = generate::http_get(domain, 1);
+    let second_syn = with_source_port(
+        generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b""),
+        51_516,
+    );
+    let second = with_source_port(generate::http_get(domain, 1), 51_516);
+    let second_tail = with_source_port(generate::http_get(domain, 64), 51_516);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            handshake_capacity: 1,
+            ..config()
+        },
+        FakePacketSource::new([
+            first_syn.clone(),
+            first.clone(),
+            second_syn.clone(),
+            second.clone(),
+            second_tail.clone(),
+        ]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(first_syn.clone())
+    );
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(second_syn.clone())
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(second.clone()),
+        "the handshake limit must deny the second flow"
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(second_tail.clone()),
+        "the denied flow stays direct instead of retrying"
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(
+        sent.len(),
+        6,
+        "two SYNs, two split outputs and two forwarded segments"
+    );
+    assert_eq!(sent[0], first_syn);
+    assert_eq!(sent[3], second_syn);
+    assert_eq!(sent[4], second);
+    assert_eq!(sent[5], second_tail);
+    assert_eq!(
+        pipeline.controller().decisions(),
+        1,
+        "the denied flow must not reach policy"
+    );
+    assert_eq!(metrics.counter(METRIC_HANDSHAKE_OVERFLOW), 1);
+    assert_eq!(metrics.counter(METRIC_STICKY_DIRECT), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+}
+
+#[test]
+fn retransmitted_syn_with_the_same_isn_keeps_flow_state() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1000, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1001);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input.clone(), syn.clone(), input.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(syn.clone()),
+        "a retransmitted SYN is not a new connection"
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(input.clone()),
+        "the duplicate segment must not be transformed twice"
+    );
+    assert_eq!(
+        pipeline.controller().decisions(),
+        1,
+        "the same-ISN retransmission keeps the classification"
+    );
+    assert_eq!(metrics.counter(METRIC_FLOW_REUSE), 0);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 1);
+}
+
+#[test]
+fn segmented_client_hello_reports_transform_unavailable() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let segments = generate::tcp_segments(&hello, generate::HTTPS_PORT, 2, 25);
+    assert_eq!(segments.len(), 3);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn];
+    packets.extend(segments);
+    let expected = packets.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    for packet in &expected {
+        assert_eq!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(packet.clone())
+        );
+    }
+
+    assert_eq!(pipeline.sink().sent(), expected.as_slice());
+    assert_eq!(
+        pipeline.controller().reasons(),
+        vec![REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED.to_owned()]
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+}
+
+/// Controller, который паникует в момент решения и записывает аудит.
+#[derive(Default)]
+struct PanicDecideRecordingController {
+    events: RefCell<Vec<AuditEvent>>,
+}
+
+impl Controller for PanicDecideRecordingController {
+    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+        Decision::Direct
+    }
+
+    fn decide_at(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: Option<&DomainName>,
+        _now: Duration,
+    ) -> Decision {
+        panic!("policy failure")
+    }
+
+    fn observe(&self, event: &AuditEvent) {
+        self.events.borrow_mut().push(event.clone());
+    }
+}
+
+#[test]
+fn panicking_policy_is_counted_and_audited() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let expected = input.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(PanicDecideRecordingController::default());
+
+    assert_eq!(
+        pipeline.run_next().expect("SYN is forwarded"),
+        PipelineStep::Forwarded(syn)
+    );
+    assert_eq!(
+        pipeline.run_next().expect("policy panic fails open"),
+        PipelineStep::Forwarded(expected)
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_POLICY_PANIC), 1);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 2);
+    let events = pipeline.controller().events.borrow();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].reason.as_deref(), Some(REASON_POLICY_PANIC));
+    assert!(events[0].strategy.is_none());
+}
+
+/// Sink, который паникует ровно на одном вызове send.
+struct PanicAtSink {
+    panic_at: usize,
+    calls: usize,
+    packets: Vec<PacketRecord>,
+}
+
+impl PacketSink for PanicAtSink {
+    type Error = ();
+
+    fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+        self.calls += 1;
+        if self.calls == self.panic_at {
+            panic!("sink failure");
+        }
+        self.packets.push(packet.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn panicking_injected_output_falls_back_to_original_once() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let expected = input.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input]),
+        PanicAtSink {
+            panic_at: 2,
+            calls: 0,
+            packets: Vec::new(),
+        },
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().unwrap();
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("panic on the first output falls back"),
+        PipelineStep::Forwarded(expected.clone())
+    );
+    assert_eq!(
+        pipeline.sink().packets,
+        vec![syn, expected],
+        "the original is delivered exactly once after the panicking output"
+    );
+    assert_eq!(metrics.counter(METRIC_SINK_PANICS), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_TRANSFORM), 1);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 2);
+}
+
+#[test]
+fn panicking_injected_output_reports_partial_delivery() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input]),
+        PanicAtSink {
+            panic_at: 3,
+            calls: 0,
+            packets: Vec::new(),
+        },
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next(),
+        Err(PipelineError::SinkPanic {
+            delivery: SinkDelivery::Partial(1)
+        })
+    ));
+    assert_eq!(pipeline.sink().calls, 3);
+    assert_eq!(pipeline.sink().packets.len(), 2);
+    assert_eq!(metrics.counter(METRIC_SINK_PANICS), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_SINK), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 1);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 1);
+}
+
+#[test]
+fn pipeline_error_is_display_and_error() {
+    #[derive(Debug)]
+    struct TestSinkError;
+
+    impl std::fmt::Display for TestSinkError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("test sink failure")
+        }
+    }
+
+    impl std::error::Error for TestSinkError {}
+
+    let sink = PipelineError::<std::convert::Infallible, TestSinkError>::Sink {
+        error: TestSinkError,
+        delivery: SinkDelivery::Partial(1),
+    };
+    assert!(sink.to_string().contains("test sink failure"));
+    assert!(std::error::Error::source(&sink).is_some());
+
+    let panic = PipelineError::<std::convert::Infallible, TestSinkError>::SinkPanic {
+        delivery: SinkDelivery::None,
+    };
+    assert!(panic.to_string().contains("panicked"));
+    assert!(std::error::Error::source(&panic).is_none());
+
+    let source = PipelineError::<TestSinkError, TestSinkError>::Source(TestSinkError);
+    assert!(std::error::Error::source(&source).is_some());
+}
+
+#[test]
+fn invalid_pipeline_config_is_sanitized() {
+    let sanitized = PipelineConfig {
+        flow_capacity: usize::MAX,
+        flow_ttl: Duration::ZERO,
+        handshake_capacity: usize::MAX,
+        ..PipelineConfig::default()
+    }
+    .sanitized();
+    assert_eq!(sanitized.flow_capacity, MAX_FLOW_CAPACITY);
+    assert_eq!(sanitized.handshake_capacity, MAX_HANDSHAKE_CAPACITY);
+    assert_eq!(sanitized.flow_ttl, MIN_FLOW_TTL);
+
+    let zeros = PipelineConfig {
+        flow_capacity: 0,
+        handshake_capacity: 0,
+        ..PipelineConfig::default()
+    }
+    .sanitized();
+    assert_eq!(
+        zeros.flow_capacity, 0,
+        "zero stays the documented no-flow mode"
+    );
+    assert_eq!(
+        zeros.handshake_capacity, 0,
+        "zero stays the documented no-pin mode"
+    );
+}
+
+#[test]
+fn zero_flow_ttl_still_classifies() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
+    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            flow_ttl: Duration::ZERO,
+            ..config()
+        },
+        FakePacketSource::new([syn, input]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(
+        matches!(pipeline.run_next().unwrap(), PipelineStep::Injected(_)),
+        "a zero flow_ttl must be sanitized instead of expiring every entry"
+    );
+}
+
+#[test]
+fn clock_panic_in_record_success_releases_pin() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new(Vec::new()),
+        FakePacketSink::new(),
+        PanicClock,
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+    let flow = FlowKey::new(
+        IpAddr::V4(generate::CLIENT_IP.into()),
+        IpAddr::V4(generate::SERVER_IP.into()),
+        generate::CLIENT_PORT,
+        generate::HTTP_PORT,
+        Protocol::Tcp,
+    );
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+
+    pipeline.record_success(
+        &flow,
+        &domain,
+        &StrategyId::new("split"),
+        Duration::from_millis(10),
+    );
+
+    assert_eq!(metrics.counter(METRIC_CLOCK_ERRORS), 1);
+    assert_eq!(pipeline.controller().completes(), 1);
+}
+
+#[test]
+fn clock_panic_in_record_failure_releases_pin() {
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new(Vec::new()),
+        FakePacketSink::new(),
+        PanicClock,
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+    let flow = FlowKey::new(
+        IpAddr::V4(generate::CLIENT_IP.into()),
+        IpAddr::V4(generate::SERVER_IP.into()),
+        generate::CLIENT_PORT,
+        generate::HTTP_PORT,
+        Protocol::Tcp,
+    );
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+
+    pipeline.record_failure(
+        &flow,
+        &domain,
+        &StrategyId::new("split"),
+        Duration::from_millis(10),
+    );
+
+    assert_eq!(metrics.counter(METRIC_CLOCK_ERRORS), 1);
+    assert_eq!(pipeline.controller().completes(), 1);
 }

@@ -147,6 +147,17 @@ WinDivert по умолчанию удаляет перехваченный па
 - cooldown не менее 60 секунд;
 - 0 BSOD в soak-тесте.
 
+Счётчики pipeline разделяют осознанный direct и fail-open:
+
+- `pipeline.direct` — успешно доставленные пакеты без изменений; неудачная отправка сюда не входит;
+- `pipeline.fail_open` — попытки fail-open (преобразование не удалось, недоступно или внутренний этап запаниковал); входит в `pipeline.direct` только когда fallback реально доставлен;
+- `pipeline.fail_open.transform` — стратегия вернула неизменённый пакет;
+- `pipeline.fail_open.sink` — sink не принял результат;
+- `pipeline.fail_open.reassembled` — домен получен пересборкой, преобразование недоступно;
+- `pipeline.fail_open.policy_panic`, `pipeline.fail_open.transform_panic` — запаниковал policy controller или стратегия;
+- `pipeline.fail_open.failed` — попытка fail-open, в которой оригинал не удалось доставить;
+- `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open.
+
 ## 9. Acceptance criteria MVP
 
 - fmt, clippy, unit, integration, property и contract тесты зелёные.
@@ -178,6 +189,7 @@ Browser-проверка подтверждает только доступно�
 - DoH и DNS-подмена осложняют классификацию.
 - QUIC требует отдельного UDP-контура.
 - Сигналы RST/retrans/timeout косвенные и могут давать ложные срабатывания.
+- Пересборка TCP-сегментов служит только классификации. Все MVP-стратегии требуют полного TLS ClientHello или HTTP request head в одном захваченном сегменте: поток, домен которого получен пересборкой, уходит direct с причиной `transform_unavailable_reassembled` и счётчиком `pipeline.fail_open.reassembled`. Преобразование пересобранного handshake не реализовано.
 - Драйвер требует Administrator, совместимости с AV, Secure Boot и корректной подписи.
 
 ## 11. Открытые решения перед публичным релизом
