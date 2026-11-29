@@ -26,7 +26,18 @@
 //!
 //! `complete_handshake` только снимает привязку. Он не выносит приговор
 //! выданной пробе: молчаливое завершение не является отказом. Исход сообщается
-//! отдельно через record_success/record_failure.
+//! отдельно через record_success/record_failure. Освобождается только та проба,
+//! дедлайн которой записан в самом pin: позднее завершение старого потока не
+//! должно снимать токен новой пробы, выданной после cooldown.
+//!
+//! # Историческая справка: снятые review-находки
+//!
+//! Третий независимый review (отчёт вокруг 1e3f2c3) перечислял три concern'а,
+//! которые больше не соответствуют коду: глобальный breaker считает сырые
+//! отказы, а не trip-события доменов; pin-карта имеет TTL и capacity; а
+//! `Decision::Probe` действительно эмитится. Актуальными остаются только
+//! задокументированные отклонения M8 (серия отказов вместо буквального окна) и
+//! M10 (quarantine).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -39,7 +50,7 @@ use crate::traits::Controller;
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
 };
-use crate::domain_state::DomainState;
+use crate::domain_state::{DomainState, ProbeOwnership};
 use crate::scoring::{AttemptOutcome, MIN_SCORE_SAMPLES};
 
 /// Порог устойчивого преимущества по умолчанию.
@@ -93,6 +104,9 @@ pub struct SelectionPolicy {
     /// Максимум одновременно хранимых состояний доменов.
     pub domain_capacity: usize,
     /// TTL состояния домена без решений и исходов.
+    ///
+    /// Он же — горизонт свежести оценки неактивного кандидата: более старое
+    /// свидетельство сбрасывается и перепроверяется пробой.
     pub domain_ttl: Duration,
 }
 
@@ -123,10 +137,10 @@ struct FlowPin {
     domain: DomainName,
     /// Поток исполняет пробу и должен получать Decision::Probe.
     probe: bool,
-    /// Проба выдана доменным breaker'ом стратегии.
-    domain_probe: bool,
-    /// Глобальный half-open probe выдан именно этому потоку.
-    global_probe: bool,
+    /// Доменная проба и её breaker-токен, выданные именно этому потоку.
+    domain_probe: Option<ProbeOwnership>,
+    /// Дедлайн глобальной half-open пробы, выданной именно этому потоку.
+    global_probe: Option<Duration>,
     last_seen: Duration,
 }
 
@@ -184,7 +198,9 @@ impl Selector {
     /// Возвращает привязанную стратегию потока, пока handshake не завершён.
     ///
     /// Привязка проверяется по TTL на чтение: истёкший pin не возвращается,
-    /// даже если карта ещё не дошла до ёмкости и физически не очищена.
+    /// даже если карта ещё не дошла до ёмкости и физически не очищена. TTL
+    /// отсчитывается от `last_now` — времени последнего решения: read-API не
+    /// получает `now`, поэтому абсолютную свежесть здесь гарантировать нельзя.
     #[must_use]
     pub fn pinned_strategy(&self, flow: &FlowKey) -> Option<&StrategyId> {
         self.pins
@@ -201,8 +217,15 @@ impl Selector {
     /// восстанавливается наблюдениями, а не хранится вечно.
     fn prune_domains(&mut self, now: Duration) {
         let ttl = self.policy.domain_ttl;
-        self.domains
-            .retain(|_, state| now.saturating_sub(state.last_seen()) < ttl);
+        let expired: Vec<DomainName> = self
+            .domains
+            .iter()
+            .filter(|(_, state)| now.saturating_sub(state.last_seen()) >= ttl)
+            .map(|(domain, _)| domain.clone())
+            .collect();
+        for domain in expired {
+            self.evict_domain(&domain);
+        }
 
         let capacity = self.policy.domain_capacity.max(1);
         while self.domains.len() >= capacity {
@@ -214,8 +237,25 @@ impl Selector {
             else {
                 break;
             };
-            self.domains.remove(&oldest);
+            self.evict_domain(&oldest);
         }
+    }
+
+    /// Удаляет домен вместе с его pin'ами.
+    ///
+    /// Пин без домена применял бы стратегию, не видя её breaker, поэтому
+    /// вытеснение домена освобождает и связанные привязки (включая пробы).
+    fn evict_domain(&mut self, domain: &DomainName) {
+        let flows: Vec<FlowKey> = self
+            .pins
+            .iter()
+            .filter(|(_, pin)| &pin.domain == domain)
+            .map(|(flow, _)| *flow)
+            .collect();
+        for flow in flows {
+            self.release_pin(&flow);
+        }
+        self.domains.remove(domain);
     }
 
     /// Возвращает состояние домена, создавая его при необходимости.
@@ -280,6 +320,11 @@ impl Selector {
                 self.release_pin(flow);
             } else {
                 pin.last_seen = now;
+                // Pinned-поток — тоже активность домена: иначе живой поток не
+                // обновлял бы TTL и домен мог быть вытеснен вместе с breaker.
+                if let Some(state) = self.domains.get_mut(domain) {
+                    state.touch(now);
+                }
                 let domain_blocked = self
                     .domains
                     .get(domain)
@@ -313,12 +358,17 @@ impl Selector {
         }
 
         let policy = self.policy;
-        let decision = {
+        let (decision, domain_probe) = {
             let state = self.ensure_domain(domain, candidates, now);
-            state.choose_decision(candidates, &policy, now)
+            let decision = state.choose_decision(candidates, &policy, now);
+            let ownership = match &decision {
+                Decision::Probe(strategy) => state.probe_ownership(strategy),
+                Decision::Apply(_) | Decision::Direct | Decision::Quarantine(_) => None,
+            };
+            (decision, ownership)
         };
+        let probe_decision = matches!(decision, Decision::Probe(_));
 
-        let domain_probe = matches!(decision, Decision::Probe(_));
         match decision {
             Decision::Direct => Decision::Direct,
             Decision::Apply(strategy) | Decision::Probe(strategy) => {
@@ -326,12 +376,19 @@ impl Selector {
                     // Защита инварианта: ready() выше уже проверил single-flight
                     // глобальной пробы. Если он когда-нибудь нарушится, нельзя
                     // оставить зарезервированную доменную пробу без потока —
-                    // иначе она истечёт и даст ложный отказ.
-                    self.cancel_domain_probe(domain, &strategy);
+                    // иначе она истечёт и даст ложный отказ. Освобождаем только
+                    // ту пробу, которой владеет это решение.
+                    if let Some(ownership) = domain_probe {
+                        self.cancel_domain_probe(domain, &strategy, ownership);
+                    }
                     return Decision::Direct;
                 }
-                let global_probe = self.global.state() == CircuitBreaker::HalfOpen;
-                let probe = domain_probe || global_probe;
+                let global_probe = if self.global.state() == CircuitBreaker::HalfOpen {
+                    self.global.probe_deadline()
+                } else {
+                    None
+                };
+                let probe = probe_decision || domain_probe.is_some() || global_probe.is_some();
                 self.pins.insert(
                     *flow,
                     FlowPin {
@@ -356,20 +413,25 @@ impl Selector {
     /// Снимает привязку потока, освобождая её пробы без приговора.
     fn release_pin(&mut self, flow: &FlowKey) -> Option<FlowPin> {
         let pin = self.pins.remove(flow)?;
-        if pin.domain_probe {
+        if let Some(ownership) = pin.domain_probe {
             if let Some(state) = self.domains.get_mut(&pin.domain) {
-                state.cancel_probe(&pin.strategy);
+                state.cancel_probe(&pin.strategy, ownership);
             }
         }
-        if pin.global_probe {
-            self.global.release_probe();
+        if let Some(deadline) = pin.global_probe {
+            self.global.release_probe(deadline);
         }
         Some(pin)
     }
 
-    fn cancel_domain_probe(&mut self, domain: &DomainName, strategy: &StrategyId) {
+    fn cancel_domain_probe(
+        &mut self,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        ownership: ProbeOwnership,
+    ) {
         if let Some(state) = self.domains.get_mut(domain) {
-            state.cancel_probe(strategy);
+            state.cancel_probe(strategy, ownership);
         }
     }
 
@@ -417,6 +479,7 @@ impl Selector {
     ///
     /// Успех может закрыть глобальный breaker, только если тот находится в
     /// HalfOpen: пока breaker открыт, запоздавшие успехи игнорируются.
+    /// Feedback для неизвестного домена состояние не создаёт.
     pub fn record_success(
         &mut self,
         domain: &DomainName,
@@ -424,12 +487,15 @@ impl Selector {
         latency: Duration,
         now: Duration,
     ) {
-        self.ensure_domain(domain, &[], now).observe(
-            strategy,
-            AttemptOutcome::Success,
-            latency,
-            now,
-        );
+        // Обратная связь не создаёт домен: стратегия применяется только для
+        // известного домена, поэтому feedback для неизвестного — шум/ошибка
+        // вызывающего и не должен расти в карте состояний.
+        if let Some(state) = self.domains.get_mut(domain) {
+            if state.score(strategy).is_some() {
+                state.observe(strategy, AttemptOutcome::Success, latency, now);
+            }
+            state.touch(now);
+        }
 
         self.global.record_success(now);
     }
@@ -437,7 +503,8 @@ impl Selector {
     /// Учитывает неуспешное завершение handshake, пришедшее без привязки.
     ///
     /// Такой отказ всегда считается глобальным: вызывающая сторона уже знает,
-    /// что это реальный сбой, а не эксперимент селектора.
+    /// что это реальный сбой, а не эксперимент селектора. Состояние домена
+    /// здесь не создаётся: оценка возможна только для известного кандидата.
     pub fn record_failure(
         &mut self,
         domain: &DomainName,
@@ -466,7 +533,9 @@ impl Selector {
             .pins
             .get(flow)
             .filter(|pin| pin.strategy == *strategy)
-            .map_or((false, false), |pin| (pin.domain_probe, pin.global_probe));
+            .map_or((false, false), |pin| {
+                (pin.domain_probe.is_some(), pin.global_probe.is_some())
+            });
         let count_global = global_probe || !domain_probe;
         self.record_failure_internal(domain, strategy, latency, now, count_global);
     }
@@ -479,12 +548,12 @@ impl Selector {
         now: Duration,
         count_global: bool,
     ) {
-        let _ = self.ensure_domain(domain, &[], now).observe(
-            strategy,
-            AttemptOutcome::Failure,
-            latency,
-            now,
-        );
+        if let Some(state) = self.domains.get_mut(domain) {
+            if state.score(strategy).is_some() {
+                let _ = state.observe(strategy, AttemptOutcome::Failure, latency, now);
+            }
+            state.touch(now);
+        }
 
         if count_global {
             self.global.record_failure(now);

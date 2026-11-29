@@ -226,3 +226,73 @@ fn failures_separated_by_success_do_not_open_the_breaker() {
         "an unbroken series of three failures still opens the breaker"
     );
 }
+
+#[test]
+fn asymmetric_two_failure_burst_keeps_the_current_strategy() {
+    // Noise is asymmetric in practice: only the currently applied strategy sees
+    // a short RST burst. Two fresh failures must not demote a long stable
+    // history; the third one is the reviewed recency boundary.
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        breaker: BreakerConfig {
+            failures: 100,
+            ..BreakerConfig::default()
+        },
+        global_breaker: BreakerConfig {
+            failures: 1_000,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("discord.com");
+    let candidates = [strategy("tcp_split"), strategy("tls_record_split")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for _ in 0..100 {
+        selector.record_success(
+            &example,
+            &candidates[0],
+            Duration::from_millis(4),
+            Duration::ZERO,
+        );
+    }
+    for _ in 0..5 {
+        selector.record_success(
+            &example,
+            &candidates[1],
+            Duration::from_millis(4),
+            Duration::ZERO,
+        );
+    }
+
+    selector.record_failure(
+        &example,
+        &candidates[0],
+        Duration::from_millis(4),
+        Duration::from_secs(100),
+    );
+    selector.record_failure(
+        &example,
+        &candidates[0],
+        Duration::from_millis(4),
+        Duration::from_secs(101),
+    );
+    assert_eq!(
+        selector.decide(&flow(25), &example, &candidates, Duration::from_secs(120)),
+        Decision::Apply(candidates[0].clone()),
+        "a two-failure RST burst must not flap the strategy"
+    );
+
+    selector.record_failure(
+        &example,
+        &candidates[0],
+        Duration::from_millis(4),
+        Duration::from_secs(102),
+    );
+    assert_eq!(
+        selector.decide(&flow(26), &example, &candidates, Duration::from_secs(120)),
+        Decision::Apply(candidates[1].clone()),
+        "three fresh failures are a sustained signal"
+    );
+}

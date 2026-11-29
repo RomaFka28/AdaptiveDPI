@@ -347,11 +347,11 @@ fn capacity_prune_releases_expired_pins_before_a_new_handshake() {
 #[test]
 fn failure_feedback_records_the_outcome_and_releases_the_pin() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let flow = flow_of(&input);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn, input]),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
@@ -362,7 +362,14 @@ fn failure_feedback_records_the_outcome_and_releases_the_pin() {
         candidates(&domain, &["split"]),
     ));
 
-    pipeline.run_next().unwrap();
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
     pipeline.record_failure(
         &flow,
         &domain,

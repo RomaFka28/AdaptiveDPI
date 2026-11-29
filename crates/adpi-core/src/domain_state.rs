@@ -17,6 +17,19 @@ use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, SwitchBudget};
 use crate::scoring::{AttemptOutcome, StrategyScore};
 use crate::selection::SelectionPolicy;
 
+/// Проба, которой владеет конкретный поток.
+///
+/// Selector хранит оба дедлайна в pin и освобождает только ту пробу, которую
+/// выдал сам: иначе позднее завершение старого потока снимало бы токен новой
+/// пробы, выданной после cooldown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProbeOwnership {
+    /// Дедлайн доменной пробы в DomainState.
+    pub(crate) deadline: Duration,
+    /// Токен half-open пробы breaker'а, если он был выдан.
+    pub(crate) breaker: Option<Duration>,
+}
+
 /// Состояние выбора стратегии для одного домена.
 ///
 /// Оценки хранятся для всех кандидатов, включая неактивных: после смены
@@ -96,7 +109,10 @@ impl DomainState {
         self.current.as_ref()
     }
 
-    /// Возвращает оценку стратегии, если по ней уже были наблюдения.
+    /// Возвращает оценку стратегии.
+    ///
+    /// Для кандидата без наблюдений возвращается пустая оценка, а не None:
+    /// запись создаётся вместе с кандидатом.
     #[must_use]
     pub fn score(&self, strategy: &StrategyId) -> Option<&StrategyScore> {
         self.scores.get(strategy)
@@ -221,6 +237,11 @@ impl DomainState {
             return Decision::Direct;
         };
 
+        // Свежесть оценок: свидетельство неактивного кандидата старше срока
+        // жизни домена считается недоказанным и будет перепроверено пробой,
+        // а не использовано для немедленного переключения.
+        self.expire_stale_scores(policy, now);
+
         // «Recovering» — только пока cooldown реально блокирует текущую
         // стратегию. Истёкший Open уже HalfOpen: там обязательна обычная
         // half-open проба и сравнение с hysteresis, иначе новый поток обходил бы
@@ -240,24 +261,24 @@ impl DomainState {
         }
 
         if self.strategy_ready(&current, now) {
-            if let Some(half_open) = self.permit_strategy(&current, now) {
-                if half_open {
-                    return if self.prepare_probe(&current, policy, now) {
-                        Decision::Probe(current)
-                    } else {
-                        Decision::Direct
-                    };
-                }
-                if let Some(candidate) = self.exploration_candidate(candidates, policy, now) {
-                    if self.prepare_probe(&candidate, policy, now) {
-                        return Decision::Probe(candidate);
-                    }
-                }
-                if let Some(decision) = self.best_switch_decision(candidates, policy, now) {
-                    return decision;
-                }
-                return Decision::Apply(current);
+            // HalfOpen требует ровно одну пробу: её токен забирает
+            // prepare_probe, и до исхода стратегия считается недоступной.
+            if self.breaker_is_half_open(&current) {
+                return if self.prepare_probe(&current, policy, now) {
+                    Decision::Probe(current)
+                } else {
+                    Decision::Direct
+                };
             }
+            if let Some(candidate) = self.exploration_candidate(candidates, policy, now) {
+                if self.prepare_probe(&candidate, policy, now) {
+                    return Decision::Probe(candidate);
+                }
+            }
+            if let Some(decision) = self.best_switch_decision(candidates, policy, now) {
+                return decision;
+            }
+            return Decision::Apply(current);
         }
 
         if let Some((best, score)) =
@@ -281,6 +302,12 @@ impl DomainState {
         Decision::Direct
     }
 
+    /// Резервирует одну half-open пробу стратегии.
+    ///
+    /// Токен берётся у breaker'а, а не только ставится дедлайн: иначе обход
+    /// через switch_to_candidate мог бы выдать вторую одновременную пробу той
+    /// же HalfOpen-стратегии. Для Closed breaker'а проба не нужна, и permits
+    /// просто подтверждает работу.
     fn prepare_probe(
         &mut self,
         strategy: &StrategyId,
@@ -290,12 +317,62 @@ impl DomainState {
         if self.probe_deadlines.contains_key(strategy) {
             return false;
         }
+        let Some(breaker) = self.breakers.get_mut(strategy) else {
+            return false;
+        };
+        if !breaker.permits(now) {
+            return false;
+        }
         self.probe_deadlines.insert(
             strategy.clone(),
             now.saturating_add(policy.breaker.probe_timeout),
         );
         self.last_probe = now;
         true
+    }
+
+    /// Возвращает true, когда breaker стратегии находится в HalfOpen.
+    ///
+    /// Вызывается после strategy_ready, поэтому состояние уже пережило
+    /// переход по времени.
+    fn breaker_is_half_open(&self, strategy: &StrategyId) -> bool {
+        self.breakers
+            .get(strategy)
+            .is_some_and(|breaker| breaker.state() == CircuitBreaker::HalfOpen)
+    }
+
+    /// Сбрасывает оценки кандидатов, которые давно не наблюдались.
+    ///
+    /// Текущая стратегия не сбрасывается: её оценка обновляется каждым
+    /// применением. Кандидат без свежих наблюдений снова считается
+    /// недоказанным и проверяется обычной пробой, а не promotion по старым
+    /// успехам.
+    fn expire_stale_scores(&mut self, policy: &SelectionPolicy, now: Duration) {
+        let current = self.current.clone();
+        let stale = policy.domain_ttl;
+        for (strategy, score) in &mut self.scores {
+            if current.as_ref() == Some(strategy) {
+                continue;
+            }
+            if score.attempts() > 0 && now.saturating_sub(score.last_updated()) > stale {
+                *score = StrategyScore::new();
+            }
+        }
+    }
+
+    /// Возвращает пробу, выданную стратегии последним решением.
+    ///
+    /// deadline — доменный дедлайн, breaker — токен HalfOpen, если он был
+    /// выдан. Selector кладёт оба в pin, чтобы освобождать только свою пробу.
+    pub(crate) fn probe_ownership(&self, strategy: &StrategyId) -> Option<ProbeOwnership> {
+        let deadline = *self.probe_deadlines.get(strategy)?;
+        Some(ProbeOwnership {
+            deadline,
+            breaker: self
+                .breakers
+                .get(strategy)
+                .and_then(Breaker::probe_deadline),
+        })
     }
 
     fn strategy_ready(&mut self, strategy: &StrategyId, now: Duration) -> bool {
@@ -311,11 +388,17 @@ impl DomainState {
     ///
     /// Используется, когда поток завершился без явного исхода: отсутствие
     /// ответа не является отказом и не должно позже превратиться в
-    /// timeout-провал через expire_probe.
-    pub(crate) fn cancel_probe(&mut self, strategy: &StrategyId) {
-        self.probe_deadlines.remove(strategy);
-        if let Some(breaker) = self.breakers.get_mut(strategy) {
-            breaker.release_probe();
+    /// timeout-провал через expire_probe. Освобождается только проба из
+    /// `ownership`: если дедлайн уже переиздан другому потоку, вызов ничего
+    /// не меняет.
+    pub(crate) fn cancel_probe(&mut self, strategy: &StrategyId, ownership: ProbeOwnership) {
+        if self.probe_deadlines.get(strategy) == Some(&ownership.deadline) {
+            self.probe_deadlines.remove(strategy);
+        }
+        if let Some(deadline) = ownership.breaker {
+            if let Some(breaker) = self.breakers.get_mut(strategy) {
+                breaker.release_probe(deadline);
+            }
         }
     }
 

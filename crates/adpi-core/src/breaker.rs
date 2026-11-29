@@ -203,8 +203,13 @@ impl Breaker {
     /// (complete_handshake без record_success/record_failure): молчание не
     /// является отказом и не должно превращаться в timeout-провал. Breaker
     /// остаётся HalfOpen и готов выдать новую пробу.
-    pub fn release_probe(&mut self) {
-        if self.state == CircuitBreaker::HalfOpen {
+    ///
+    /// `expected` — дедлайн пробы, которой владеет вызывающий поток. Если
+    /// токен уже переиздан другой пробе (например, после cooldown), освобождение
+    /// не выполняется: молчаливое завершение старого потока не должно открывать
+    /// дорогу второй одновременной пробе.
+    pub fn release_probe(&mut self, expected: Duration) {
+        if self.state == CircuitBreaker::HalfOpen && self.probe_deadline == Some(expected) {
             self.probe_deadline = None;
         }
     }
