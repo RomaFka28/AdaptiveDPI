@@ -17,7 +17,8 @@ pub mod windows;
 
 pub use app::{
     command_requires_admin, dispatch, dispatch_for, dispatch_payload, dispatch_payload_for, App,
-    Authority, DataPathOwner, DataPathStatus, FakeApp, MaintenanceControl, ServiceApp,
+    Authority, DataPathAttachError, DataPathOwner, DataPathStatus, FakeApp, MaintenanceControl,
+    ServiceApp,
 };
 pub use owner::{
     is_service_account, resolve_owner_sid, OwnerSidError, LOCAL_SERVICE_SID, NETWORK_SERVICE_SID,

@@ -16,6 +16,7 @@
 //! проверяемый шаг (`WindowsLifecycle::start_bound`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool as AtomicFlag, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -35,20 +36,68 @@ use adpi_win::service::{self, ControlHandle, Lifecycle, SERVICE_NAME};
 use crate::app::{dispatch_payload_for, Authority, DataPathOwner, MaintenanceControl, ServiceApp};
 use crate::owner::{resolve_validated_owner_sid, OWNER_SID_ENV};
 
+/// Set once a failure happened after the service reached Running.
+static RUNTIME_FAILED: AtomicFlag = AtomicFlag::new(false);
+
+/// Возвращает true, когда сервис завершился runtime-ошибкой, а не штатным stop.
+///
+/// `main` использует этот признак, чтобы вернуть ненулевой ExitCode после
+/// fatal data path; нормальный stop оставляет его false.
+#[must_use]
+pub fn runtime_failed() -> bool {
+    RUNTIME_FAILED.load(AtomicOrdering::SeqCst)
+}
+
+/// Фаза отказа: до или после публикации Running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailurePhase {
+    /// Сервис не успел стать Running.
+    Startup,
+    /// Сервис работал; fatal data path или иной runtime-сбой.
+    Runtime,
+}
+
+fn failure_phase(started: bool) -> FailurePhase {
+    if started {
+        FailurePhase::Runtime
+    } else {
+        FailurePhase::Startup
+    }
+}
+
+fn failure_message(phase: FailurePhase, error: &str) -> String {
+    match phase {
+        FailurePhase::Startup => format!("startup failed: {error}"),
+        FailurePhase::Runtime => format!("runtime failure: {error}"),
+    }
+}
+
 /// Тело сервиса, которое передаётся в `StartServiceCtrlDispatcherW`.
 ///
 /// Control handle живёт в SCM-цикле с момента регистрации handler и
 /// прикрепляется к `ServiceApp` только после успешных fallible-шагов старта.
 pub fn service_body() {
     let control: Arc<Mutex<Option<ControlHandle>>> = Arc::new(Mutex::new(None));
-    let lifecycle = WindowsLifecycle::new(Arc::clone(&control));
+    let started = Arc::new(AtomicFlag::new(false));
+    let mut lifecycle = WindowsLifecycle::new(Arc::clone(&control));
+    lifecycle.started = Arc::clone(&started);
 
     if let Err(error) = service::serve_with_control(SERVICE_NAME, lifecycle, move |handle| {
         *control.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }) {
-        eprintln!("AdaptiveDPI service failed: {error}");
+        let phase = failure_phase(started.load(AtomicOrdering::SeqCst));
+        let message = failure_message(phase, &error.to_string());
+        eprintln!("AdaptiveDPI service {message}");
+        if phase == FailurePhase::Runtime {
+            RUNTIME_FAILED.store(true, AtomicOrdering::SeqCst);
+        }
         if let Ok(mut log) = WindowsEventLog::open_source(EVENT_SOURCE) {
-            let _ = log_startup_failure(&mut log, &format!("startup failed: {error}"));
+            let _ = match phase {
+                FailurePhase::Startup => log_startup_failure(&mut log, &message),
+                FailurePhase::Runtime => {
+                    log.write(EventLevel::Error, SERVICE_ERROR_EVENT_ID, &message)
+                }
+            };
         }
     }
 }
@@ -90,6 +139,8 @@ struct WindowsLifecycle {
     stop: Option<PipeStopHandle>,
     thread: Option<JoinHandle<()>>,
     event_log: Option<Box<dyn EventLogSink>>,
+    /// Set after a successful start, so a later failure is a runtime failure.
+    started: Arc<AtomicFlag>,
 }
 
 impl WindowsLifecycle {
@@ -117,6 +168,7 @@ impl WindowsLifecycle {
             stop: None,
             thread: None,
             event_log,
+            started: Arc::new(AtomicFlag::new(false)),
         }
     }
 
@@ -336,7 +388,10 @@ impl WindowsLifecycle {
 impl Lifecycle for WindowsLifecycle {
     fn start(&mut self) -> Result<(), String> {
         match self.start_inner() {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.started.store(true, AtomicOrdering::SeqCst);
+                Ok(())
+            }
             Err(message) => self.fail(format!("service start failed: {message}")),
         }
     }
@@ -839,6 +894,20 @@ mod tests {
         } else {
             Ok(())
         }
+    }
+
+    #[test]
+    fn runtime_failure_is_not_reported_as_a_startup_failure() {
+        assert_eq!(failure_phase(false), FailurePhase::Startup);
+        assert_eq!(failure_phase(true), FailurePhase::Runtime);
+        assert!(
+            failure_message(FailurePhase::Startup, "boom").starts_with("startup failed:"),
+            "a pre-Running failure keeps the startup wording"
+        );
+        assert!(
+            failure_message(FailurePhase::Runtime, "boom").starts_with("runtime failure:"),
+            "a post-Running failure must not be logged as a startup failure"
+        );
     }
 
     #[test]

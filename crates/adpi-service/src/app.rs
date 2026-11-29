@@ -7,6 +7,7 @@
 //! service, a driver or administrator rights.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -547,10 +548,40 @@ impl ServiceControl for LocalControl {
     }
 }
 
+/// Ошибка прикрепления control-only data path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataPathAttachError {
+    /// Уже прикреплён owner с packet thread; заменять его control-only нельзя.
+    OwnerAttached,
+}
+
+impl fmt::Display for DataPathAttachError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OwnerAttached => f.write_str(
+                "a data path owner is already attached; a control-only replacement cannot join its thread",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DataPathAttachError {}
+
 /// Прикреплённый data path: control для status и владелец packet thread.
 struct AttachedDataPath {
     status: Arc<dyn DataPathStatus>,
     owner: Option<Box<dyn DataPathOwner>>,
+    /// Версия config store, из которой построен активный policy snapshot.
+    snapshot_version: Option<u64>,
+}
+
+/// Снимок состояния прикреплённого data path для status.
+struct PipelineReport {
+    pipeline: &'static str,
+    windivert: &'static str,
+    applied: bool,
+    fatal: bool,
+    snapshot_version: Option<u64>,
 }
 
 /// Реализация `App` для сервисного процесса.
@@ -603,14 +634,51 @@ impl ServiceApp {
     /// Такой вызов полезен диагностике и тестам: status видит реальные
     /// `is_failed`/`close_outcome`, но stop закроет только handle и не сможет
     /// присоединить packet thread. Production-композиция использует
-    /// [`ServiceApp::attach_owned_data_path`].
+    /// [`ServiceApp::attach_owned_data_path`]. Если owner уже прикреплён,
+    /// вызов отклоняется: control-only не может заменить и корректно
+    /// присоединить чужой packet thread.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`DataPathAttachError::OwnerAttached`], когда текущий data
+    /// path владеет packet thread.
     #[cfg(windows)]
-    pub fn attach_data_path(&self, control: Arc<DataPathControl>) {
+    pub fn attach_data_path(
+        &self,
+        control: Arc<DataPathControl>,
+    ) -> Result<(), DataPathAttachError> {
         let status: Arc<dyn DataPathStatus> = control;
-        *lock(&self.data_path) = Some(AttachedDataPath {
+        self.attach_control_only(status)
+    }
+
+    /// Прикрепляет control-only data path для диагностики и тестов.
+    ///
+    /// Это seam для проверки правила замены без создания настоящего
+    /// `DataPathControl`. Owner-attached path заменить нельзя.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`DataPathAttachError::OwnerAttached`], когда прикреплён
+    /// owner с packet thread.
+    #[doc(hidden)]
+    pub fn attach_control_only(
+        &self,
+        status: Arc<dyn DataPathStatus>,
+    ) -> Result<(), DataPathAttachError> {
+        let mut guard = lock(&self.data_path);
+        if guard
+            .as_ref()
+            .is_some_and(|attached| attached.owner.is_some())
+        {
+            return Err(DataPathAttachError::OwnerAttached);
+        }
+        let snapshot_version = self.current_store_version();
+        *guard = Some(AttachedDataPath {
             status,
             owner: None,
+            snapshot_version,
         });
+        Ok(())
     }
 
     /// Прикрепляет data path вместе с владельцем packet thread.
@@ -619,10 +687,19 @@ impl ServiceApp {
     /// handle и joins поток до того, как `ServiceHost` станет Stopped.
     pub fn attach_owned_data_path(&self, owner: Box<dyn DataPathOwner>) {
         let status = owner.status();
+        let snapshot_version = self.current_store_version();
         *lock(&self.data_path) = Some(AttachedDataPath {
             status,
             owner: Some(owner),
+            snapshot_version,
         });
+    }
+
+    /// Возвращает версию store, из которой построен активный snapshot.
+    fn current_store_version(&self) -> Option<u64> {
+        self.config_store
+            .as_ref()
+            .map(|store| config_version(store.as_ref()))
     }
 
     /// Возвращает true, когда прикреплённый data path необратимо деградировал.
@@ -761,35 +838,74 @@ impl ServiceApp {
         Ok(())
     }
 
-    /// Возвращает true, когда data path прикреплён к сервису.
-    fn has_data_path(&self) -> bool {
-        lock(&self.data_path).is_some()
-    }
-
-    /// Возвращает `(pipeline, windivert, applied, fatal)` для status.
+    /// Возвращает снимок состояния data path для status.
     ///
+    /// `applied` true только когда открытый data path использует ту же
+    /// версию config store, из которой построен его policy snapshot.
     /// Неизвестное состояние handle никогда не выдаётся за attached/Stopped:
     /// fatal=true требует завершения процесса.
-    fn pipeline_report(&self) -> (&'static str, &'static str, bool, bool) {
+    fn pipeline_report(&self) -> PipelineReport {
         let guard = lock(&self.data_path);
         let Some(attached) = guard.as_ref() else {
-            return ("not_attached", "not_loaded", false, false);
+            return PipelineReport {
+                pipeline: "not_attached",
+                windivert: "not_loaded",
+                applied: false,
+                fatal: false,
+                snapshot_version: None,
+            };
         };
+        let snapshot_version = attached.snapshot_version;
         let status = attached.status.as_ref();
         if status.is_failed() {
-            return ("failed", "loaded", false, true);
+            return PipelineReport {
+                pipeline: "failed",
+                windivert: "loaded",
+                applied: false,
+                fatal: true,
+                snapshot_version,
+            };
         }
         if let Some(outcome) = status.close_outcome() {
             return if outcome.is_failed() {
-                ("failed", "loaded", false, true)
+                PipelineReport {
+                    pipeline: "failed",
+                    windivert: "loaded",
+                    applied: false,
+                    fatal: true,
+                    snapshot_version,
+                }
             } else {
-                ("stopped", "not_loaded", false, false)
+                PipelineReport {
+                    pipeline: "stopped",
+                    windivert: "not_loaded",
+                    applied: false,
+                    fatal: false,
+                    snapshot_version,
+                }
             };
         }
         if status.is_open() {
-            ("attached", "loaded", true, false)
+            let applied = match (self.current_store_version(), snapshot_version) {
+                (Some(store), Some(snapshot)) => store == snapshot,
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
+            PipelineReport {
+                pipeline: "attached",
+                windivert: "loaded",
+                applied,
+                fatal: false,
+                snapshot_version,
+            }
         } else {
-            ("unknown", "loaded", false, true)
+            PipelineReport {
+                pipeline: "unknown",
+                windivert: "loaded",
+                applied: false,
+                fatal: true,
+                snapshot_version,
+            }
         }
     }
 
@@ -857,11 +973,11 @@ impl ServiceApp {
             paused = host.state() == ServiceState::Paused;
             state_name(host.state())
         };
-        let attached = self.has_data_path();
-        let (pipeline, windivert, applied, fatal) = self.pipeline_report();
-        // metrics — счётчики именно этого процесса. scope=pipeline и
-        // driver_composition=true означают, что снимок пишет прикреплённый
-        // production data path; без него нули остаются локальными счётчиками.
+        let report = self.pipeline_report();
+        let (scope, driver_composition) = metrics_scope(report.pipeline);
+        // metrics — счётчики именно этого процесса. scope описывает реальное
+        // состояние data path, а не факт былой привязки: после остановки или
+        // fatal close composition больше не является живой.
         let mut status = json!({
             "service": "AdaptiveDPI",
             "version": env!("CARGO_PKG_VERSION"),
@@ -871,13 +987,14 @@ impl ServiceApp {
             "domains": lock(&self.domains).len(),
             "ipc_requests": self.ipc_requests.load(Ordering::Relaxed),
             "pipe": self.pipe,
-            "windivert": windivert,
-            "pipeline": pipeline,
-            "applied": applied,
-            "fatal": fatal,
+            "windivert": report.windivert,
+            "pipeline": report.pipeline,
+            "applied": report.applied,
+            "fatal": report.fatal,
+            "pipeline_version": report.snapshot_version,
             "metrics": {
-                "scope": if attached { "pipeline" } else { "local_counters" },
-                "driver_composition": attached,
+                "scope": scope,
+                "driver_composition": driver_composition,
                 "snapshot": self.metrics.snapshot(),
             },
         });
@@ -895,22 +1012,36 @@ impl ServiceApp {
         // The attached pipeline starts from one policy snapshot. This task
         // does not swap that snapshot at runtime, so a later config-store
         // version must not be reported as applied to traffic.
+        let report = self.pipeline_report();
+        let applied = self.config_store.is_some() && report.applied;
         let (storage, reason) = if self.config_store.is_some() {
-            (
-                "config_store",
-                "domain rules are stored in the configuration store and are not applied to live traffic by the packet pipeline",
-            )
+            if applied {
+                (
+                    "config_store",
+                    "domain rules match the active policy snapshot used by the attached packet pipeline",
+                )
+            } else if report.pipeline == "attached" {
+                (
+                    "config_store",
+                    "domain rules are stored in the configuration store; changes after the active policy snapshot are not applied until that snapshot is replaced",
+                )
+            } else {
+                (
+                    "config_store",
+                    "domain rules are stored in the configuration store; no live packet pipeline is using them",
+                )
+            }
         } else {
             (
                 "memory_only",
-                "domain rules are stored in memory and are not applied to live traffic by the packet pipeline",
+                "domain rules are stored in memory; they are not part of the active packet pipeline policy snapshot and are not applied to traffic",
             )
         };
         json!({
             "domains": domains,
             "count": domains.len(),
             "storage": storage,
-            "applied": false,
+            "applied": applied,
             "reason": reason
         })
     }
@@ -950,6 +1081,19 @@ fn state_name(state: ServiceState) -> &'static str {
         ServiceState::Running => "running",
         ServiceState::Paused => "paused",
         ServiceState::Stopping => "stopping",
+    }
+}
+
+/// Возвращает scope и признак живой driver-композиции для metrics.
+///
+/// Scope следует реальному состоянию data path, а не факту былой привязки.
+fn metrics_scope(pipeline: &str) -> (&'static str, bool) {
+    match pipeline {
+        "attached" => ("pipeline", true),
+        "failed" => ("pipeline_failed", false),
+        "stopped" => ("pipeline_stopped", false),
+        "unknown" => ("pipeline_unknown", false),
+        _ => ("local_counters", false),
     }
 }
 
@@ -1015,13 +1159,19 @@ impl App for ServiceApp {
                     ),
                 })?;
                 self.replace_domains_from_bundle(&store.current());
-                Ok(json!({
+                let snapshot = self.pipeline_report();
+                let mut response = json!({
                     "scope": "control_plane",
                     "old_version": report.old_version.get(),
                     "new_version": report.new_version.get(),
                     "warnings": report.warnings,
-                    "applied": false,
-                }))
+                    "applied": snapshot.applied,
+                });
+                if let Some(version) = snapshot.snapshot_version {
+                    response["snapshot_version"] = json!(version);
+                    response["store_version"] = json!(report.new_version.get());
+                }
+                Ok(response)
             }
         }
     }
@@ -1082,13 +1232,18 @@ impl App for ServiceApp {
     fn probe(&self, domain: &str) -> AppResult {
         let domain = DomainName::parse(domain)
             .map_err(|error| self::error("invalid_domain", error.to_string()))?;
-        Err(error(
-            "probe_unavailable",
+        let message = if self.pipeline_report().pipeline == "attached" {
             format!(
-                "live strategy probe for {} requires the packet pipeline, which is not attached in this build",
+                "live strategy probe for {} is not wired in this build; the packet pipeline is attached but live probe/apply requires the policy swap step",
                 domain.as_str()
-            ),
-        ))
+            )
+        } else {
+            format!(
+                "live strategy probe for {} requires the packet pipeline, which is not attached",
+                domain.as_str()
+            )
+        };
+        Err(error("probe_unavailable", message))
     }
 
     fn log_tail(&self, lines: u32) -> AppResult {

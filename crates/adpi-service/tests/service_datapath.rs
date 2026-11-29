@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use adpi_ipc::{Command, Request, PROTOCOL_VERSION};
 use adpi_service::app::dispatch;
-use adpi_service::{App, DataPathOwner, DataPathStatus, ServiceApp, ServiceError};
+use adpi_service::{
+    App, DataPathAttachError, DataPathOwner, DataPathStatus, ServiceApp, ServiceError,
+};
 use adpi_win::metrics::SUCCESS_METRIC;
 use adpi_win::CloseOutcome;
 use adpi_win::Metrics;
@@ -328,6 +330,15 @@ fn stop_closes_the_handle_joins_the_packet_thread_and_reports_stopped() {
     assert_eq!(status["windivert"], serde_json::json!("not_loaded"));
     assert_eq!(status["applied"], serde_json::json!(false));
     assert_eq!(status["fatal"], serde_json::json!(false));
+    assert_eq!(
+        status["metrics"]["scope"],
+        serde_json::json!("pipeline_stopped"),
+        "stopped composition is not a live pipeline"
+    );
+    assert_eq!(
+        status["metrics"]["driver_composition"],
+        serde_json::json!(false)
+    );
 }
 
 #[test]
@@ -355,4 +366,61 @@ fn a_fatal_close_is_surfaced_and_never_reports_a_normal_stop() {
     assert_eq!(status["pipeline"], serde_json::json!("failed"));
     assert_eq!(status["applied"], serde_json::json!(false));
     assert_eq!(status["fatal"], serde_json::json!(true));
+    assert_eq!(
+        status["metrics"]["scope"],
+        serde_json::json!("pipeline_failed"),
+        "a failed composition must not look like a live pipeline"
+    );
+    assert_eq!(
+        status["metrics"]["driver_composition"],
+        serde_json::json!(false)
+    );
+}
+
+#[test]
+fn control_only_attachment_cannot_replace_an_owner_attached_data_path() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+    let replacement = FakeStatus::new(Log::default(), CloseOutcome::Closed);
+
+    let error = app
+        .attach_control_only(Arc::new(replacement))
+        .expect_err("an owner-attached path cannot be replaced by a control-only one");
+    assert_eq!(error, DataPathAttachError::OwnerAttached);
+    assert!(control.open(), "the original owner must stay attached");
+    assert!(!control.paused());
+
+    app.service_stop()
+        .expect("service stops the original owner");
+    assert!(
+        log.index("owner.joined").is_some(),
+        "the original packet owner must still be joined"
+    );
+}
+
+#[test]
+fn attached_probe_explains_that_live_probe_is_not_wired() {
+    let log = Log::default();
+    let (app, _control) = attached_app(&log, CloseOutcome::Closed);
+
+    let failure = dispatch(
+        app.as_ref(),
+        &request(3, Command::Probe("example.com".to_owned())),
+    )
+    .result
+    .expect_err("live probe is still unavailable");
+
+    assert_eq!(failure.code, "probe_unavailable");
+    assert!(
+        failure.message.contains("attached"),
+        "the message must say the pipeline can be attached: {}",
+        failure.message
+    );
+    assert!(
+        failure.message.contains("not wired"),
+        "the message must say probe/apply is not wired: {}",
+        failure.message
+    );
+
+    app.service_stop().expect("service stops");
 }
