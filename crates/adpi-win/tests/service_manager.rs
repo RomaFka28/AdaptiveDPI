@@ -330,6 +330,24 @@ fn start_from_stop_pending_waits_for_stopped_first() {
 }
 
 #[test]
+fn start_from_stop_pending_succeeds_when_another_actor_starts_it() {
+    let scm = FakeScm::starting_at(ServiceState::StopPending)
+        .scripted([ok(ServiceState::StopPending), ok(ServiceState::Running)]);
+    let control = ServiceControl::new(&scm);
+
+    let state = control
+        .start(Duration::from_secs(1))
+        .expect("Running observed while waiting for Stopped is a success");
+
+    assert_eq!(state, ServiceState::Running);
+    assert_eq!(
+        scm.calls(),
+        vec!["is_elevated", "query", "query"],
+        "the controller must not start a service that is already running"
+    );
+}
+
+#[test]
 fn stop_from_pending_states_reaches_stopped() {
     for state in [
         ServiceState::StartPending,
@@ -495,11 +513,19 @@ fn stop_returns_not_found_when_the_service_disappears() {
 
 #[test]
 fn start_error_is_reconciled_when_the_service_is_already_running() {
+    // The third scripted answer would fail if the controller polled again after
+    // the reconciliation query confirmed Running.
     let scm = FakeScm::starting_at(ServiceState::Stopped)
         .failing_start(ServiceControlError::Scm(
             "service is already running".to_owned(),
         ))
-        .scripted([ok(ServiceState::Stopped), ok(ServiceState::Running)]);
+        .scripted([
+            ok(ServiceState::Stopped),
+            ok(ServiceState::Running),
+            failed(ServiceControlError::Scm(
+                "unexpected extra query".to_owned(),
+            )),
+        ]);
     let control = ServiceControl::new(&scm);
 
     let state = control
@@ -509,15 +535,24 @@ fn start_error_is_reconciled_when_the_service_is_already_running() {
     assert_eq!(state, ServiceState::Running);
     assert_eq!(
         scm.calls(),
-        vec!["is_elevated", "query", "start", "query", "query"]
+        vec!["is_elevated", "query", "start", "query"],
+        "the confirmed state is returned without another query"
     );
 }
 
 #[test]
 fn stop_error_is_reconciled_when_the_service_is_already_stopped() {
+    // The third scripted answer would fail if the controller polled again after
+    // the reconciliation query confirmed Stopped.
     let scm = FakeScm::starting_at(ServiceState::Running)
         .failing_stop(ServiceControlError::Scm("service is not active".to_owned()))
-        .scripted([ok(ServiceState::Running), ok(ServiceState::Stopped)]);
+        .scripted([
+            ok(ServiceState::Running),
+            ok(ServiceState::Stopped),
+            failed(ServiceControlError::Scm(
+                "unexpected extra query".to_owned(),
+            )),
+        ]);
     let control = ServiceControl::new(&scm);
 
     let state = control
@@ -527,7 +562,8 @@ fn stop_error_is_reconciled_when_the_service_is_already_stopped() {
     assert_eq!(state, ServiceState::Stopped);
     assert_eq!(
         scm.calls(),
-        vec!["is_elevated", "query", "stop", "query", "query"]
+        vec!["is_elevated", "query", "stop", "query"],
+        "the confirmed state is returned without another query"
     );
 }
 
@@ -574,6 +610,42 @@ fn stop_error_is_preserved_when_the_state_does_not_match() {
     let error = control
         .stop(Duration::from_secs(1))
         .expect_err("the original command error must surface");
+
+    assert_eq!(error, ServiceControlError::Scm("rpc failed".to_owned()));
+    assert_eq!(scm.calls(), vec!["is_elevated", "query", "stop", "query"]);
+}
+
+#[test]
+fn stop_error_requery_that_reports_missing_service_is_not_found() {
+    let scm = FakeScm::starting_at(ServiceState::Running)
+        .failing_stop(ServiceControlError::Scm("rpc failed".to_owned()))
+        .scripted([
+            ok(ServiceState::Running),
+            failed(ServiceControlError::NotFound),
+        ]);
+    let control = ServiceControl::new(&scm);
+
+    let error = control
+        .stop(Duration::from_secs(1))
+        .expect_err("a disappeared service is reported as not found");
+
+    assert_eq!(error, ServiceControlError::NotFound);
+    assert_eq!(scm.calls(), vec!["is_elevated", "query", "stop", "query"]);
+}
+
+#[test]
+fn stop_error_requery_error_preserves_the_command_error() {
+    let scm = FakeScm::starting_at(ServiceState::Running)
+        .failing_stop(ServiceControlError::Scm("rpc failed".to_owned()))
+        .scripted([
+            ok(ServiceState::Running),
+            failed(ServiceControlError::Scm("query failed".to_owned())),
+        ]);
+    let control = ServiceControl::new(&scm);
+
+    let error = control
+        .stop(Duration::from_secs(1))
+        .expect_err("a failed requery must not mask the command error");
 
     assert_eq!(error, ServiceControlError::Scm("rpc failed".to_owned()));
     assert_eq!(scm.calls(), vec!["is_elevated", "query", "stop", "query"]);
