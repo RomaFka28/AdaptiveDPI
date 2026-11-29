@@ -56,6 +56,9 @@ pub mod service_manager;
 #[allow(unsafe_code)]
 pub mod service_manager_windows;
 pub mod watchdog;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod windivert_loader;
 
 pub use addr::{from_packet_addr, to_packet_addr};
 pub use audit::{
@@ -111,3 +114,5 @@ pub use service_manager::{
     SERVICE_WAIT_TIMEOUT,
 };
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};
+#[cfg(windows)]
+pub use windivert_loader::{load_from_install_root, LoadedWinDivert, LoaderError, DLL_FILE_NAME};
