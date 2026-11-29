@@ -16,6 +16,8 @@ fixture tests and requires -BinaryDir; -ConfigDir can then override the config
 source. Only allowlisted file names are copied, so a driver DLL placed next to
 the binaries cannot leak into the package.
 
+The ZIP is compressed and verified at a staging path before it replaces the
+final archive, so a failed run cannot present a partial ZIP as its output.
 The result is an UNSIGNED DEVELOPMENT BUILD with no installer attached.
 #>
 [CmdletBinding()]
@@ -45,6 +47,61 @@ $expectedFiles = @($binaryNames + $configNames + @('README.md', 'LICENSE', 'chec
 function Assert-InputFile([string]$Path, [string]$What) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "Missing $What : $Path"
+    }
+}
+
+function Test-PortableZip([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $names = @($archive.Entries | ForEach-Object { $_.FullName.Replace([char]92, [char]47) } | Sort-Object)
+            $wanted = @($expectedFiles | ForEach-Object { "$packageName/$_" } | Sort-Object)
+            if (($names -join ',') -cne ($wanted -join ',')) { return $false }
+            # Reading every entry to its end also checks the stored CRC.
+            foreach ($entry in $archive.Entries) {
+                $stream = $entry.Open()
+                try {
+                    $buffer = New-Object byte[] 8192
+                    while ($stream.Read($buffer, 0, $buffer.Length) -gt 0) { }
+                }
+                finally { $stream.Dispose() }
+            }
+            return $true
+        }
+        finally { $archive.Dispose() }
+    }
+    catch { return $false }
+}
+
+function Publish-PortableZip([string]$Staging, [string]$Final, [string]$Old) {
+    $movedOld = $false
+    $published = $false
+    try {
+        if (Test-Path -LiteralPath $Final -PathType Leaf) {
+            Move-Item -LiteralPath $Final -Destination $Old -Force
+            $movedOld = $true
+        }
+        Move-Item -LiteralPath $Staging -Destination $Final -Force
+        $published = $true
+        if (-not (Test-PortableZip $Final)) {
+            throw "Published ZIP failed verification: $Final"
+        }
+    }
+    catch {
+        if ($published -and (Test-Path -LiteralPath $Final -PathType Leaf)) {
+            Remove-Item -LiteralPath $Final -Force -ErrorAction SilentlyContinue
+        }
+        if ($movedOld -and (Test-Path -LiteralPath $Old -PathType Leaf)) {
+            Move-Item -LiteralPath $Old -Destination $Final -Force
+        }
+        throw
+    }
+    finally {
+        if (Test-Path -LiteralPath $Old -PathType Leaf) {
+            Remove-Item -LiteralPath $Old -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -147,12 +204,29 @@ if (Test-Path -LiteralPath $packageDir) {
     }
     Remove-Item -LiteralPath $packageDir -Recurse -Force
 }
+$zipBase = [System.IO.Path]::GetFileNameWithoutExtension($zipName)
+$zipStaging = Join-Path $outputRoot ('.' + $zipBase + '.staging-' + $PID + '.zip')
+$zipOld = Join-Path $outputRoot ('.' + $zipBase + '.old-' + $PID + '.zip')
+
 if (Test-Path -LiteralPath $zipPath -PathType Container) {
     throw "ZIP path is a directory: $zipPath"
 }
+if (Test-Path -LiteralPath $zipStaging -PathType Leaf) {
+    Remove-Item -LiteralPath $zipStaging -Force
+}
+if (Test-Path -LiteralPath $zipOld -PathType Leaf) {
+    Remove-Item -LiteralPath $zipOld -Force
+}
+
+# A valid old ZIP stays at the final path until the new archive is published.
+# A truncated or otherwise invalid ZIP is not a trustworthy old artefact, so
+# remove it rather than leaving it to be mistaken for this run's output.
+if ((Test-Path -LiteralPath $zipPath -PathType Leaf) -and -not (Test-PortableZip $zipPath)) {
+    Remove-Item -LiteralPath $zipPath -Force
+}
 
 $createdPackage = $false
-$createdZip = $false
+$stagingCreated = $false
 try {
     New-Item -ItemType Directory -Path $packageDir | Out-Null
     $createdPackage = $true
@@ -188,25 +262,22 @@ try {
         (($checksumLines -join [Environment]::NewLine) + [Environment]::NewLine),
         [System.Text.Encoding]::ASCII)
 
-    Compress-Archive -Path $packageDir -DestinationPath $zipPath -CompressionLevel Optimal -Force
-    $createdZip = $true
-
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
-    try {
-        $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace([char]92, [char]47) } | Sort-Object)
-        $expectedEntries = @($expectedFiles | ForEach-Object { "$packageName/$_" } | Sort-Object)
-        if (($entries -join ',') -cne ($expectedEntries -join ',')) {
-            throw "ZIP entries do not match the staged package: $(($entries -join ', '))"
-        }
+    # Compress to a staging path: a partial archive can never be mistaken
+    # for the final output, and an existing valid ZIP stays untouched.
+    Compress-Archive -Path $packageDir -DestinationPath $zipStaging -CompressionLevel Optimal
+    $stagingCreated = $true
+    if (-not (Test-PortableZip $zipStaging)) {
+        throw "Staged ZIP failed verification: $zipStaging"
     }
-    finally {
-        $archive.Dispose()
-    }
+    Publish-PortableZip -Staging $zipStaging -Final $zipPath -Old $zipOld
+    $stagingCreated = $false
 }
 catch {
-    if ($createdZip -and (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
-        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+    if ($stagingCreated -and (Test-Path -LiteralPath $zipStaging -PathType Leaf)) {
+        Remove-Item -LiteralPath $zipStaging -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $zipOld -PathType Leaf) {
+        Remove-Item -LiteralPath $zipOld -Force -ErrorAction SilentlyContinue
     }
     if ($createdPackage -and (Test-Path -LiteralPath $packageDir -PathType Container)) {
         Remove-Item -LiteralPath $packageDir -Recurse -Force -ErrorAction SilentlyContinue
