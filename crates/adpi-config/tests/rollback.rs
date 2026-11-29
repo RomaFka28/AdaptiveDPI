@@ -632,7 +632,7 @@ fn non_finite_parameters_never_activate() {
 }
 
 #[test]
-fn persisted_snapshot_with_an_unsupported_service_version_fails_to_open() {
+fn persisted_snapshot_with_an_unsupported_service_version_is_incompatible() {
     let dir = TestDir::new("snapshot-version");
     let store = open(&dir);
     store
@@ -647,14 +647,62 @@ fn persisted_snapshot_with_an_unsupported_service_version_fails_to_open() {
         1,
     );
     assert_ne!(edited, snapshot, "snapshot must contain a service version");
+    fs::write(&active_path, &edited).expect("rewrite the snapshot");
+
+    let error = match FileConfigStore::open(dir.path(), fake_clock()) {
+        Err(error) => error,
+        Ok(_) => panic!("incompatible snapshot must not open"),
+    };
+    assert!(matches!(
+        &error,
+        ConfigError::IncompatibleSnapshot { path, .. } if path == &active_path
+    ));
+    if let ConfigError::IncompatibleSnapshot { message, .. } = &error {
+        assert!(message.contains("version 9"), "got {message}");
+    }
+    assert!(error.to_string().contains("docs/config-recovery.md"));
+    assert_eq!(
+        fs::read_to_string(&active_path).expect("snapshot remains"),
+        edited,
+        "opening must never delete or rewrite an incompatible snapshot"
+    );
+}
+
+#[test]
+fn persisted_snapshot_with_unknown_fields_is_incompatible() {
+    let dir = TestDir::new("snapshot-unknown-field");
+    let store = open(&dir);
+    store
+        .apply(changed(store.current().as_ref()))
+        .expect("valid candidate applies");
+    let active_path = dir.path().join(ACTIVE_FILE_NAME);
+    let snapshot = fs::read_to_string(&active_path).expect("read active snapshot");
+    let edited = format!("unexpected_future_field = true\n{snapshot}");
     fs::write(&active_path, edited).expect("rewrite the snapshot");
 
-    match FileConfigStore::open(dir.path(), fake_clock()) {
-        Err(ConfigError::UnsupportedVersion { file, found }) => {
-            assert_eq!(file, "service.toml");
-            assert_eq!(found, 9);
-        }
-        Ok(_) => panic!("unsupported service version must not open"),
-        Err(other) => panic!("expected an unsupported version error, got {other}"),
-    }
+    assert!(matches!(
+        FileConfigStore::open(dir.path(), fake_clock()),
+        Err(ConfigError::IncompatibleSnapshot { .. })
+    ));
+    assert!(
+        active_path.is_file(),
+        "incompatible snapshot must be preserved"
+    );
+}
+
+#[test]
+fn corrupted_persisted_snapshot_is_incompatible() {
+    let dir = TestDir::new("snapshot-corrupt");
+    write_sources(dir.path());
+    let active_path = dir.path().join(ACTIVE_FILE_NAME);
+    fs::write(&active_path, "version = [\n").expect("write corrupt snapshot");
+
+    assert!(matches!(
+        FileConfigStore::open(dir.path(), fake_clock()),
+        Err(ConfigError::IncompatibleSnapshot { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(&active_path).expect("corrupt snapshot remains"),
+        "version = [\n"
+    );
 }

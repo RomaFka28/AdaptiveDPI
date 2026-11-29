@@ -19,9 +19,9 @@ use adpi_core::{Clock, ConfigStore as CoreConfigStore};
 use adpi_model::ConfigVersion;
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{ConfigBundle, SERVICE_FILE};
+use crate::schema::{ConfigBundle, SCHEMA_VERSION};
 use crate::validate::ValidationError;
-use crate::{check_file_version, validate_bundle, ConfigError, ConfigResult, ConfigWarning};
+use crate::{validate_bundle, ConfigError, ConfigResult, ConfigWarning};
 
 /// File name of the persisted active snapshot.
 pub const ACTIVE_FILE_NAME: &str = "active.toml";
@@ -163,15 +163,26 @@ impl FileConfigStore {
                 path: active_path.clone(),
                 source,
             })?;
-            let snapshot: PersistedSnapshot = toml::from_str(&raw)
-                .map_err(|error| ConfigError::parse(ACTIVE_FILE_NAME, error, &raw))?;
+            let snapshot: PersistedSnapshot =
+                toml::from_str(&raw).map_err(|error| ConfigError::IncompatibleSnapshot {
+                    path: active_path.clone(),
+                    message: error.to_string(),
+                })?;
             if snapshot.version.get() == 0 {
-                return Err(ConfigError::UnsupportedVersion {
-                    file: ACTIVE_FILE_NAME,
-                    found: 0,
+                return Err(ConfigError::IncompatibleSnapshot {
+                    path: active_path.clone(),
+                    message: "snapshot version 0 is invalid".to_owned(),
                 });
             }
-            check_file_version(SERVICE_FILE, snapshot.config.service.version)?;
+            if snapshot.config.service.version != SCHEMA_VERSION {
+                return Err(ConfigError::IncompatibleSnapshot {
+                    path: active_path.clone(),
+                    message: format!(
+                        "service schema version {} is not supported by this build",
+                        snapshot.config.service.version
+                    ),
+                });
+            }
             (
                 snapshot.version,
                 snapshot.config,
