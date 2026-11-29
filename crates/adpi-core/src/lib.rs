@@ -12,6 +12,7 @@ pub mod classify;
 pub mod decision;
 pub mod domain_state;
 pub mod flow_table;
+pub mod metric_names;
 pub mod pipeline;
 pub mod resolver;
 pub mod scoring;
@@ -36,6 +37,10 @@ pub use domain_state::DomainState;
 pub use flow_table::{
     FlowEntry, FlowTable, FlowTableConfig, FlowUpdate, DEFAULT_FLOW_CAPACITY, DEFAULT_FLOW_TTL,
 };
+pub use metric_names::{
+    ADAPTER_FAIL_OPEN_METRIC, ADAPTER_QUEUE_DROP_METRIC, HANDSHAKE_FAILURE_METRIC,
+    HANDSHAKE_LATENCY_METRIC, HANDSHAKE_SUCCESS_METRIC, STRATEGY_SWITCH_METRIC,
+};
 pub use pipeline::{Pipeline, PipelineError, SinkDelivery};
 pub use resolver::InMemoryResolver;
 pub use scoring::{
@@ -47,5 +52,5 @@ pub use selection::{
     DEFAULT_HYSTERESIS, DEFAULT_MIN_DWELL,
 };
 pub use traits::{
-    Clock, ConfigStore, Controller, DomainResolver, Metrics, PacketSink, PacketSource,
+    Clock, ConfigStore, Controller, DomainResolver, Metrics, MetricsDebug, PacketSink, PacketSource,
 };

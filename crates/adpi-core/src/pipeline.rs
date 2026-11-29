@@ -43,6 +43,10 @@ use adpi_strategies::{OutPacket, TransformPlan};
 use crate::classify::{classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, TLS_PORT};
 pub use crate::decision::{PipelineConfig, PipelineStep};
 use crate::flow_table::{FlowEntry, FlowTable, FlowTableConfig, FlowUpdate};
+use crate::metric_names::{
+    ADAPTER_FAIL_OPEN_METRIC, HANDSHAKE_FAILURE_METRIC, HANDSHAKE_LATENCY_METRIC,
+    HANDSHAKE_SUCCESS_METRIC,
+};
 use crate::traits::{Clock, Controller, DomainResolver, Metrics, PacketSink, PacketSource};
 
 /// Внутренняя ошибка одной отправки: отказ sink или его паника.
@@ -104,7 +108,8 @@ pub const METRIC_FLOW_REUSE: &str = "pipeline.flow_reuse";
 /// внутренний этап запаниковал. Осознанный direct (maintenance, нет домена,
 /// прямой вердикт policy, timeout, переполнение) сюда не входит. Попытки, в
 /// которых fallback-оригинал тоже не доставлен, дополнительно считает
-/// METRIC_FAIL_OPEN_FAILED.
+/// METRIC_FAIL_OPEN_FAILED. Доставленные попытки отдельно считает
+/// ADAPTER_FAIL_OPEN_METRIC — типизированное поле снимка.
 pub const METRIC_FAIL_OPEN: &str = "pipeline.fail_open";
 /// Fail-open из-за того, что стратегия вернула неизменённый пакет.
 pub const METRIC_FAIL_OPEN_TRANSFORM: &str = "pipeline.fail_open.transform";
@@ -369,6 +374,10 @@ where
     }
 
     /// Передаёт успешный исход handshake адаптивной политике.
+    ///
+    /// Счётчик и наблюдение задержки пишутся первыми и через panic-safe
+    /// helpers: паника clock или controller не должна скрывать уже
+    /// случившийся исход и не должна считать его дважды.
     pub fn record_success(
         &mut self,
         flow: &FlowKey,
@@ -376,6 +385,8 @@ where
         strategy: &StrategyId,
         latency: Duration,
     ) {
+        self.increment(HANDSHAKE_SUCCESS_METRIC, 1);
+        self.observe(HANDSHAKE_LATENCY_METRIC, latency);
         if let Some(now) = self.clock_now() {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 self.controller
@@ -386,6 +397,9 @@ where
     }
 
     /// Передаёт неуспешный исход handshake адаптивной политике.
+    ///
+    /// Счётчик и наблюдение задержки пишутся первыми и через panic-safe
+    /// helpers по тем же причинам, что и в record_success.
     pub fn record_failure(
         &mut self,
         flow: &FlowKey,
@@ -393,6 +407,8 @@ where
         strategy: &StrategyId,
         latency: Duration,
     ) {
+        self.increment(HANDSHAKE_FAILURE_METRIC, 1);
+        self.observe(HANDSHAKE_LATENCY_METRIC, latency);
         if let Some(now) = self.clock_now() {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 self.controller
@@ -716,13 +732,22 @@ where
         };
         self.increment(METRIC_FAIL_OPEN, 1);
         self.increment(subtype, 1);
-        if !delivered {
+        if delivered {
+            // Typed delivered-only counter: adapter.fail_open растёт, только
+            // когда оригинал действительно ушёл в сеть. Попытки остаются в
+            // pipeline.fail_open, а недоставленные — в pipeline.fail_open.failed.
+            self.increment(ADAPTER_FAIL_OPEN_METRIC, 1);
+        } else {
             self.increment(METRIC_FAIL_OPEN_FAILED, 1);
         }
     }
 
     fn increment(&self, metric: &str, delta: u64) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.metrics.increment(metric, delta)));
+    }
+
+    fn observe(&self, metric: &str, value: Duration) {
+        let _ = catch_unwind(AssertUnwindSafe(|| self.metrics.observe(metric, value)));
     }
 
     fn mark_direct(&mut self, key: FlowKey, origin: Option<u32>, now: Duration) {
@@ -969,5 +994,192 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].reason.as_deref(), Some(REASON_TRANSFORM_PANIC));
         assert_eq!(events[0].strategy.as_ref(), Some(&strategy));
+    }
+
+    /// Clock, который паникует при первом обращении.
+    struct PanicClock;
+
+    impl Clock for PanicClock {
+        fn now(&self) -> Duration {
+            panic!("clock must not be read before the outcome metrics")
+        }
+
+        fn wall_clock_ms(&self) -> u64 {
+            panic!("wall clock must not be read before the outcome metrics")
+        }
+    }
+
+    /// Controller, который паникует на исходах handshake.
+    struct PanicController;
+
+    impl Controller for PanicController {
+        fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+            Decision::Direct
+        }
+
+        fn observe(&self, _event: &AuditEvent) {}
+
+        fn record_success(
+            &mut self,
+            _flow: &FlowKey,
+            _domain: &DomainName,
+            _strategy: &StrategyId,
+            _latency: Duration,
+            _now: Duration,
+        ) {
+            panic!("controller success handler must not unwind the pipeline")
+        }
+
+        fn record_failure(
+            &mut self,
+            _flow: &FlowKey,
+            _domain: &DomainName,
+            _strategy: &StrategyId,
+            _latency: Duration,
+            _now: Duration,
+        ) {
+            panic!("controller failure handler must not unwind the pipeline")
+        }
+    }
+
+    fn handshake_flow() -> FlowKey {
+        FlowKey::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            51_515,
+            443,
+            Protocol::Tcp,
+        )
+    }
+
+    #[test]
+    fn handshake_outcomes_are_counted_once_before_a_panicking_clock() {
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            PanicClock,
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
+        let flow = handshake_flow();
+        let domain = DomainName::parse("example.com").expect("valid domain");
+        let strategy = StrategyId::new("split");
+
+        pipeline.record_success(&flow, &domain, &strategy, Duration::from_micros(1_200));
+        pipeline.record_failure(&flow, &domain, &strategy, Duration::from_micros(3_400));
+
+        assert_eq!(metrics.counter(HANDSHAKE_SUCCESS_METRIC), 1);
+        assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+        assert_eq!(
+            metrics.observations(),
+            vec![
+                (
+                    HANDSHAKE_LATENCY_METRIC.to_owned(),
+                    Duration::from_micros(1_200)
+                ),
+                (
+                    HANDSHAKE_LATENCY_METRIC.to_owned(),
+                    Duration::from_micros(3_400)
+                ),
+            ],
+            "each outcome observes its latency exactly once, before the clock"
+        );
+        assert_eq!(
+            metrics.counter(METRIC_CLOCK_ERRORS),
+            2,
+            "a panicking clock is still counted separately for each outcome"
+        );
+    }
+
+    #[test]
+    fn handshake_outcomes_are_counted_once_before_a_panicking_controller() {
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(PanicController);
+        let flow = handshake_flow();
+        let domain = DomainName::parse("example.com").expect("valid domain");
+        let strategy = StrategyId::new("split");
+
+        pipeline.record_success(&flow, &domain, &strategy, Duration::from_micros(800));
+        pipeline.record_failure(&flow, &domain, &strategy, Duration::from_micros(2_100));
+
+        assert_eq!(metrics.counter(HANDSHAKE_SUCCESS_METRIC), 1);
+        assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+        assert_eq!(metrics.observations().len(), 2);
+        assert_eq!(
+            metrics.counter(METRIC_CLOCK_ERRORS),
+            0,
+            "the clock is healthy; only the controller panics"
+        );
+    }
+
+    #[test]
+    fn delivered_fail_open_counts_the_typed_adapter_metric() {
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
+        let flow = handshake_flow();
+        let domain = DomainName::parse("example.com").expect("valid domain");
+        let strategy = StrategyId::new("split");
+        let packet = PacketRecord::new(vec![0xde, 0xad], PacketAddr::outbound());
+
+        let result =
+            pipeline.fail_open_direct(&flow, &domain, Some(&strategy), REASON_POLICY_PANIC, packet);
+
+        assert!(matches!(result, Ok(PipelineStep::Forwarded(_))));
+        assert_eq!(
+            metrics.counter(ADAPTER_FAIL_OPEN_METRIC),
+            1,
+            "the original was delivered, so adapter.fail_open counts it"
+        );
+        assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+        assert_eq!(metrics.counter(METRIC_FAIL_OPEN_POLICY_PANIC), 1);
+        assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 0);
+    }
+
+    #[test]
+    fn failed_fail_open_keeps_the_attempt_counters_without_the_delivered_metric() {
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::failing_after(0),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
+        let flow = handshake_flow();
+        let domain = DomainName::parse("example.com").expect("valid domain");
+        let strategy = StrategyId::new("split");
+        let packet = PacketRecord::new(vec![0xde, 0xad], PacketAddr::outbound());
+
+        let result =
+            pipeline.fail_open_direct(&flow, &domain, Some(&strategy), REASON_POLICY_PANIC, packet);
+
+        assert!(result.is_err(), "the fallback original was not delivered");
+        assert_eq!(
+            metrics.counter(ADAPTER_FAIL_OPEN_METRIC),
+            0,
+            "adapter.fail_open counts delivered fail-open only"
+        );
+        assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+        assert_eq!(metrics.counter(METRIC_FAIL_OPEN_POLICY_PANIC), 1);
+        assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 1);
+        assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
     }
 }

@@ -72,4 +72,10 @@ pub use metrics::{
     LATENCY_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC,
     TELEMETRY_ENABLED,
 };
+
+/// Порт метрик, который реализует [`LocalMetrics`].
+///
+/// Реэкспорт из `adpi-core` позволяет вызывающим писать в локальный sink без
+/// собственной зависимости на ядро; имена счётчиков остаются каноническими.
+pub use adpi_core::Metrics;
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};

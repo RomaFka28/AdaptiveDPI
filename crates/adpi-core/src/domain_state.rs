@@ -47,6 +47,7 @@ pub struct DomainState {
     breakers: BTreeMap<StrategyId, Breaker>,
     probe_deadlines: BTreeMap<StrategyId, Duration>,
     last_seen: Duration,
+    switches: u64,
 }
 
 impl DomainState {
@@ -83,6 +84,7 @@ impl DomainState {
             breakers,
             probe_deadlines: BTreeMap::new(),
             last_seen: now,
+            switches: 0,
         }
     }
 
@@ -95,6 +97,16 @@ impl DomainState {
     #[must_use]
     pub const fn last_seen(&self) -> Duration {
         self.last_seen
+    }
+
+    /// Возвращает число настоящих смен текущей стратегии.
+    ///
+    /// Считаются только переходы, которые действительно меняют `current`
+    /// через адаптивное решение. Начальный выбор стратегии и починка списка
+    /// кандидатов после смены конфигурации сюда не входят: это не switch.
+    #[must_use]
+    pub const fn switches(&self) -> u64 {
+        self.switches
     }
 
     /// Возвращает домен, которому принадлежит состояние.
@@ -527,6 +539,7 @@ impl DomainState {
             return None;
         }
         self.current = Some(best.clone());
+        self.switches = self.switches.saturating_add(1);
         self.last_switch = now;
         if half_open {
             self.probe_deadlines.insert(

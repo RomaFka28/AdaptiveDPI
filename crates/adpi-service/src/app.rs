@@ -21,6 +21,7 @@ use adpi_win::audit::{bound_tail, read_tail, LOG_TAIL_MAX_BYTES};
 use adpi_win::doctor::{
     ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, ServiceCheck,
 };
+use adpi_win::metrics::LocalMetrics;
 use serde_json::{json, Value};
 
 use crate::service::{ServiceControl, ServiceError, ServiceHost, ServiceState};
@@ -386,6 +387,7 @@ pub struct ServiceApp {
     started: Instant,
     pipe: Option<String>,
     ipc_requests: AtomicUsize,
+    metrics: LocalMetrics,
 }
 
 impl ServiceApp {
@@ -402,6 +404,7 @@ impl ServiceApp {
             started: Instant::now(),
             pipe,
             ipc_requests: AtomicUsize::new(0),
+            metrics: LocalMetrics::new(),
         }
     }
 
@@ -440,6 +443,17 @@ impl ServiceApp {
     #[must_use]
     pub fn shutdown_requested(&self) -> bool {
         self.shutdown.is_requested()
+    }
+
+    /// Возвращает handle локальных метрик процесса.
+    ///
+    /// Клоны разделяют состояние, поэтому будущая production-композиция
+    /// сможет писать в тот же снимок, который отдаёт `status`. Сам сервис
+    /// Pipeline, Selector и WinDivert не создаёт: до появления композиции
+    /// счётчики остаются нулевыми и не выдаются за данные драйвера.
+    #[must_use]
+    pub fn metrics(&self) -> LocalMetrics {
+        self.metrics.clone()
     }
 
     /// Переводит сервис в Running по запросу SCM.
@@ -499,6 +513,10 @@ impl ServiceApp {
             paused = host.state() == ServiceState::Paused;
             state_name(host.state())
         };
+        // metrics — локальные счётчики процесса, а не свидетельство живого
+        // драйвера. driver_composition=false прямо говорит, что production
+        // Pipeline/Selector/WinDivert в этом билде не собраны, поэтому нули
+        // честны и не должны читаться как «потерь не было».
         json!({
             "service": "AdaptiveDPI",
             "version": env!("CARGO_PKG_VERSION"),
@@ -509,6 +527,11 @@ impl ServiceApp {
             "ipc_requests": self.ipc_requests.load(Ordering::Relaxed),
             "pipe": self.pipe,
             "windivert": "not_loaded",
+            "metrics": {
+                "scope": "local_counters",
+                "driver_composition": false,
+                "snapshot": self.metrics.snapshot(),
+            },
         })
     }
 

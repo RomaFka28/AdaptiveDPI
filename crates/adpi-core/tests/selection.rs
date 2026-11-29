@@ -3,12 +3,17 @@
 //! Every test drives the pure core with explicit timestamps: no thread, socket,
 //! sleep or system clock is involved.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
+use adpi_core::metric_names::STRATEGY_SWITCH_METRIC;
+use adpi_core::testing::FakeMetrics;
 use adpi_core::{
-    AttemptOutcome, Breaker, BreakerConfig, CircuitBreaker, DomainState, SelectionPolicy, Selector,
-    StrategyScore, SwitchBudget, DEFAULT_HYSTERESIS, LATENCY_BUDGET, MIN_SCORE_SAMPLES, WILSON_Z,
+    AttemptOutcome, Breaker, BreakerConfig, CircuitBreaker, Controller, DomainState, MetricsDebug,
+    SelectionPolicy, Selector, SelectorController, StrategyScore, SwitchBudget, DEFAULT_HYSTERESIS,
+    LATENCY_BUDGET, MIN_SCORE_SAMPLES, WILSON_Z,
 };
 use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
 
@@ -2111,4 +2116,212 @@ fn stale_candidate_score_is_reverified_by_probe() {
             .and_then(DomainState::current),
         Some(&candidates[0])
     );
+}
+
+// ---------------------------------------------------------------------------
+// Typed switch metrics
+// ---------------------------------------------------------------------------
+
+// R3: селектор держит порт без Send/Sync, поэтому Rc-based FakeMetrics
+// заворачивается в Arc намеренно; production LocalMetrics потокобезопасен.
+#[allow(clippy::arc_with_non_send_sync)]
+fn metrics_handle(metrics: &FakeMetrics) -> Arc<dyn MetricsDebug> {
+    Arc::new(metrics.clone())
+}
+
+fn selector_with_metrics(metrics: &FakeMetrics) -> Selector {
+    Selector::with_metrics(SelectionPolicy::default(), metrics_handle(metrics))
+}
+
+#[test]
+fn a_real_switch_counts_exactly_one_strategy_switch() {
+    let metrics = FakeMetrics::new();
+    let mut selector = selector_with_metrics(&metrics);
+    let example = domain("switch-metric.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[0], millis(10), Duration::ZERO);
+        selector.record_success(&example, &candidates[1], Duration::ZERO, Duration::ZERO);
+    }
+
+    assert_eq!(
+        metrics.counter(STRATEGY_SWITCH_METRIC),
+        0,
+        "choosing the initial strategy is not a switch"
+    );
+    assert_eq!(
+        selector.decide(&flow(301), &example, &candidates, Duration::from_secs(120)),
+        Decision::Apply(candidates[1].clone())
+    );
+    assert_eq!(metrics.counter(STRATEGY_SWITCH_METRIC), 1);
+
+    assert_eq!(
+        selector.decide(&flow(302), &example, &candidates, Duration::from_secs(121)),
+        Decision::Apply(candidates[1].clone())
+    );
+    assert_eq!(
+        metrics.counter(STRATEGY_SWITCH_METRIC),
+        1,
+        "repeating the current strategy must not count again"
+    );
+}
+
+#[test]
+fn probes_and_direct_decisions_do_not_count_as_switches() {
+    let metrics = FakeMetrics::new();
+    let mut selector = selector_with_metrics(&metrics);
+    let example = domain("probe-metric.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+
+    assert_eq!(
+        selector.decide(&flow(311), &example, &[], Duration::ZERO),
+        Decision::Direct
+    );
+    assert!(
+        selector.domain_state(&example).is_none(),
+        "an empty candidate list must not create domain state"
+    );
+    assert_eq!(metrics.counter(STRATEGY_SWITCH_METRIC), 0);
+
+    assert_eq!(
+        selector.decide(&flow(312), &example, &candidates, Duration::ZERO),
+        Decision::Apply(candidates[0].clone())
+    );
+    assert_eq!(
+        selector.decide(&flow(313), &example, &candidates, Duration::from_secs(60)),
+        Decision::Probe(candidates[1].clone())
+    );
+    assert_eq!(metrics.counter(STRATEGY_SWITCH_METRIC), 0);
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .and_then(DomainState::current),
+        Some(&candidates[0]),
+        "a probe keeps the current strategy"
+    );
+}
+
+#[test]
+fn replacing_candidates_is_not_a_switch() {
+    let metrics = FakeMetrics::new();
+    let mut selector = selector_with_metrics(&metrics);
+    let example = domain("replace-metric.example");
+    let first = [strategy("tcp_split")];
+    let replacement = [strategy("fake_tls")];
+
+    assert_eq!(
+        selector.decide(&flow(321), &example, &first, Duration::ZERO),
+        Decision::Apply(first[0].clone())
+    );
+    assert_eq!(
+        selector.decide(&flow(322), &example, &replacement, Duration::ZERO),
+        Decision::Apply(replacement[0].clone())
+    );
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .and_then(DomainState::current),
+        Some(&replacement[0])
+    );
+    assert_eq!(
+        metrics.counter(STRATEGY_SWITCH_METRIC),
+        0,
+        "ensure_candidates repairs the current strategy without spending the switch metric"
+    );
+}
+
+#[test]
+fn a_half_open_transition_that_changes_current_counts_once() {
+    let metrics = FakeMetrics::new();
+    let mut selector = selector_with_metrics(&metrics);
+    let example = domain("half-open-switch.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    // Candidate B builds a strong history, then opens its own breaker at t=0.
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[1], Duration::ZERO, Duration::ZERO);
+    }
+    for _ in 0..3 {
+        selector.record_failure(&example, &candidates[1], Duration::ZERO, Duration::ZERO);
+    }
+
+    // Current A earns a poor latency record and then blocks at t=70, while B's
+    // breaker has already passed its cooldown and is half-open again.
+    let late = Duration::from_secs(70);
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[0], millis(20), late);
+    }
+    for second in 0..3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(20),
+            late + Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(
+            &flow(331),
+            &example,
+            &candidates,
+            late + Duration::from_secs(30)
+        ),
+        Decision::Probe(candidates[1].clone()),
+        "a half-open candidate is promoted through a probe"
+    );
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .and_then(DomainState::current),
+        Some(&candidates[1]),
+        "the half-open transition changed the current strategy"
+    );
+    assert_eq!(
+        metrics.counter(STRATEGY_SWITCH_METRIC),
+        1,
+        "a half-open transition that changes current is a switch"
+    );
+}
+
+#[test]
+fn selector_controller_emits_switch_metric_through_decide_with_now() {
+    let metrics = FakeMetrics::new();
+    let example = domain("controller-metric.example");
+    let candidates = vec![strategy("tcp_split"), strategy("fake_tls")];
+    let mut controller = SelectorController::with_metrics(
+        SelectionPolicy::default(),
+        BTreeMap::from([(example.clone(), candidates.clone())]),
+        metrics_handle(&metrics),
+    );
+
+    assert_eq!(
+        controller.decide_at(&flow(341), Some(&example), Duration::ZERO),
+        Decision::Apply(candidates[0].clone())
+    );
+    for _ in 0..20 {
+        controller.record_success(
+            &flow(341),
+            &example,
+            &candidates[0],
+            millis(10),
+            Duration::ZERO,
+        );
+        controller.record_success(
+            &flow(341),
+            &example,
+            &candidates[1],
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+    }
+
+    assert_eq!(
+        controller.decide_at(&flow(342), Some(&example), Duration::from_secs(120)),
+        Decision::Apply(candidates[1].clone())
+    );
+    assert_eq!(metrics.counter(STRATEGY_SWITCH_METRIC), 1);
 }

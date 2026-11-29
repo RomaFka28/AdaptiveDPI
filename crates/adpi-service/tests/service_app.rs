@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use adpi_ipc::{Command, DomainCommand, Request, PROTOCOL_VERSION};
 use adpi_model::{AuditCategory, AuditEvent};
@@ -14,6 +15,7 @@ use adpi_win::audit::{
 };
 use adpi_win::doctor::{DoctorReport, DoctorVerdict, DriverCheck, ServiceCheck};
 use adpi_win::eventlog::MemoryEventLog;
+use adpi_win::Metrics;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -275,4 +277,66 @@ fn doctor_reports_paused_as_a_degraded_service_check() {
 
     assert_eq!(report.service, ServiceCheck::Paused);
     assert_eq!(report.verdict(), DoctorVerdict::Degraded);
+}
+
+#[test]
+fn status_metrics_are_local_counters_and_default_to_zero() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+
+    let status = dispatch(&app, &request(14, Command::Status))
+        .result
+        .unwrap();
+    let metrics = &status["metrics"];
+
+    assert_eq!(metrics["scope"], serde_json::json!("local_counters"));
+    assert_eq!(
+        metrics["driver_composition"],
+        serde_json::json!(false),
+        "the service does not construct a Pipeline or WinDivert yet"
+    );
+    assert_eq!(status["windivert"], serde_json::json!("not_loaded"));
+    let snapshot = &metrics["snapshot"];
+    for field in [
+        "success",
+        "failure",
+        "fail_open",
+        "queue_drops",
+        "strategy_switches",
+    ] {
+        assert_eq!(
+            snapshot[field],
+            serde_json::json!(0),
+            "{field} defaults to zero"
+        );
+    }
+    assert_eq!(snapshot["latency"]["samples"], serde_json::json!(0));
+}
+
+#[test]
+fn a_retained_metrics_handle_is_visible_in_status() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+
+    let metrics = app.metrics();
+    metrics.increment(adpi_win::metrics::SUCCESS_METRIC, 2);
+    metrics.observe(
+        adpi_win::metrics::LATENCY_METRIC,
+        Duration::from_micros(1_500),
+    );
+    metrics.increment(adpi_win::metrics::QUEUE_DROP_METRIC, 1);
+
+    let status = dispatch(&app, &request(15, Command::Status))
+        .result
+        .unwrap();
+    let snapshot = &status["metrics"]["snapshot"];
+
+    assert_eq!(snapshot["success"], serde_json::json!(2));
+    assert_eq!(snapshot["queue_drops"], serde_json::json!(1));
+    assert_eq!(snapshot["latency"]["samples"], serde_json::json!(1));
+    assert_eq!(snapshot["latency"]["p50_micros"], serde_json::json!(1_500));
+    assert_eq!(
+        status["metrics"]["driver_composition"],
+        serde_json::json!(false)
+    );
 }

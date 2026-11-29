@@ -40,12 +40,13 @@
 //! M10 (quarantine).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 
-use crate::traits::Controller;
+use crate::metric_names::STRATEGY_SWITCH_METRIC;
+use crate::traits::{Controller, MetricsDebug};
 
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
@@ -161,12 +162,30 @@ pub struct Selector {
     /// Нужен для TTL-проверки при чтении pinned_strategy: read-API не получает
     /// now параметром и не должен возвращать истёкшую привязку.
     last_now: Duration,
+    /// Необязательный приёмник strategy.switches.
+    ///
+    /// Порт без Send/Sync (R3): production LocalMetrics потокобезопасен, а
+    /// существующие Rc-based FakeMetrics и конструкторы остаются рабочими.
+    metrics: Option<Arc<dyn MetricsDebug>>,
 }
 
 impl Selector {
-    /// Создаёт селектор с заданной политикой.
+    /// Создаёт селектор с заданной политикой и без приёмника метрик.
     #[must_use]
     pub fn new(policy: SelectionPolicy) -> Self {
+        Self::build(policy, None)
+    }
+
+    /// Создаёт селектор, публикующий strategy.switches.
+    ///
+    /// Opt-in путь: старые конструкторы не меняются, а вызывающий сам решает,
+    /// нужен ли ему типизированный счётчик смен стратегии.
+    #[must_use]
+    pub fn with_metrics(policy: SelectionPolicy, metrics: Arc<dyn MetricsDebug>) -> Self {
+        Self::build(policy, Some(metrics))
+    }
+
+    fn build(policy: SelectionPolicy, metrics: Option<Arc<dyn MetricsDebug>>) -> Self {
         let global = Breaker::new(policy.global_breaker);
         Self {
             policy,
@@ -174,6 +193,7 @@ impl Selector {
             domains: BTreeMap::new(),
             pins: HashMap::new(),
             last_now: Duration::ZERO,
+            metrics,
         }
     }
 
@@ -296,7 +316,24 @@ impl Selector {
     /// ретранслированный пакет продолжает ту же стратегию, не расходуя новую
     /// пробу. HalfOpen сам по себе не переводит такой поток в Direct; это
     /// делают только открытый breaker или исчезновение стратегии из кандидатов.
+    ///
+    /// После решения публикуется прирост strategy.switches: смена текущей
+    /// стратегии считается один раз, а повторное применение текущей — нет.
     pub fn decide(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        candidates: &[StrategyId],
+        now: Duration,
+    ) -> Decision {
+        let before = self.switch_count(domain);
+        let decision = self.decide_flow(flow, domain, candidates, now);
+        self.publish_switches(domain, before);
+        decision
+    }
+
+    /// Решение без публикации метрики: публичный decide считает дельту один раз.
+    fn decide_flow(
         &mut self,
         flow: &FlowKey,
         domain: &DomainName,
@@ -408,6 +445,30 @@ impl Selector {
             }
             Decision::Quarantine(_) => Decision::Direct,
         }
+    }
+
+    /// Возвращает опубликованное число смен стратегии домена.
+    fn switch_count(&self, domain: &DomainName) -> u64 {
+        self.domains.get(domain).map_or(0, DomainState::switches)
+    }
+
+    /// Публикует прирост strategy.switches ровно один раз за решение.
+    ///
+    /// Метрика читается после решения: домен мог быть создан, вытеснен или
+    /// заменён кандидатами, и дельта берётся по фактическому состоянию, а не
+    /// по намерению. Паника приёмника не разворачивает селектор.
+    fn publish_switches(&self, domain: &DomainName, before: u64) {
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        let after = self.domains.get(domain).map_or(0, DomainState::switches);
+        if after <= before {
+            return;
+        }
+        let delta = after - before;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metrics.increment(STRATEGY_SWITCH_METRIC, delta);
+        }));
     }
 
     /// Снимает привязку потока, освобождая её пробы без приговора.
@@ -573,8 +634,33 @@ impl SelectorController {
     /// Создаёт adapter с точным сопоставлением домен и кандидатов.
     #[must_use]
     pub fn new(policy: SelectionPolicy, candidates: BTreeMap<DomainName, Vec<StrategyId>>) -> Self {
+        Self::build(policy, candidates, None)
+    }
+
+    /// Создаёт adapter, который публикует strategy.switches из селектора.
+    ///
+    /// Opt-in путь нужен будущей production-композиции: конструктор по
+    /// умолчанию остаётся без приёмника метрик.
+    #[must_use]
+    pub fn with_metrics(
+        policy: SelectionPolicy,
+        candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+        metrics: Arc<dyn MetricsDebug>,
+    ) -> Self {
+        Self::build(policy, candidates, Some(metrics))
+    }
+
+    fn build(
+        policy: SelectionPolicy,
+        candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+        metrics: Option<Arc<dyn MetricsDebug>>,
+    ) -> Self {
+        let selector = match metrics {
+            Some(metrics) => Selector::with_metrics(policy, metrics),
+            None => Selector::new(policy),
+        };
         Self {
-            selector: Mutex::new(Selector::new(policy)),
+            selector: Mutex::new(selector),
             candidates: Mutex::new(candidates),
             last_now: Mutex::new(None),
         }

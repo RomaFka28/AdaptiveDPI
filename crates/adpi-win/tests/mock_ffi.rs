@@ -12,10 +12,12 @@
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use adpi_config::ServiceConfig;
-use adpi_core::{PacketSink, PacketSource};
+use adpi_core::{Metrics, PacketSink, PacketSource};
 use adpi_model::{PacketDirection, PacketRecord};
 use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
 use adpi_win::binding::{self, Address, AddressBody, Bool, DataNetwork, Handle, Layer, Param};
@@ -583,6 +585,64 @@ fn queue_limit_reinjects_the_overflow_packet_direct() {
         Event::Send { bytes, .. } => assert_eq!(bytes, &second),
         _ => unreachable!(),
     }
+}
+
+/// Локальный счётчик для проверки opt-in метрик адаптера.
+#[derive(Debug, Default)]
+struct CountingMetrics {
+    queue_drops: AtomicU64,
+}
+
+impl CountingMetrics {
+    fn queue_drops(&self) -> u64 {
+        self.queue_drops.load(Ordering::Relaxed)
+    }
+}
+
+impl Metrics for CountingMetrics {
+    fn increment(&self, metric: &str, delta: u64) {
+        if metric == adpi_core::metric_names::ADAPTER_QUEUE_DROP_METRIC {
+            self.queue_drops.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    fn observe(&self, _metric: &str, _value: Duration) {}
+}
+
+#[test]
+fn overflow_direct_is_not_a_queue_drop_with_opt_in_metrics() {
+    let _serial = reset();
+    let first = tcp_packet(443, b"first");
+    let second = tcp_packet(443, b"second");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((first.clone(), capture_address(1, 0)));
+        state
+            .plan
+            .recv_queue
+            .push_back((second.clone(), capture_address(2, 0)));
+    }
+
+    let mut config = ServiceConfig::default();
+    config.queue.capacity = 1;
+    let counter = Arc::new(CountingMetrics::default());
+    let mut source =
+        WindowsPacketSource::open_with_metrics(mock_binding(), &config, counter.clone())
+            .expect("open");
+
+    let held = source.recv().expect("recv").expect("first packet");
+    assert_eq!(held.bytes, first);
+    assert_eq!(source.recv(), Err(DivertError::Recv));
+
+    assert_eq!(source.stats().direct, 1);
+    assert_eq!(
+        counter.queue_drops(),
+        0,
+        "a packet reinjected direct after the queue limit is not lost"
+    );
 }
 
 #[test]
