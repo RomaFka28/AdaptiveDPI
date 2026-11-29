@@ -41,6 +41,10 @@ build**; реальная SCM-служба, WinDivert и live-прогон — *
 | stop (SCM) | `sc.exe stop AdaptiveDPI` | только если служба установлена; после остановки дождаться `STOPPED` |
 | uninstall | `.\adpi-cli.exe uninstall` | exit 1, `uninstall_unavailable`, план: только AdaptiveDPI; WinDivert/zapret/routes/DNS не трогаются |
 
+Схема `DoctorReport` одинакова для `doctor --local` и IPC-пути: `service`,
+`driver`, `config`, `conflicts`, `fail_open`; CLI добавляет `verdict`. Поля
+`pipeline` и `windivert` принадлежат ответу `status`, а не doctor.
+
 На машине без установленной службы `doctor --local` ожидаемо возвращает exit 1 и вердикт `failed` (нет драйвера и службы, есть конфликты), а `config apply` завершается ошибкой IPC до проверки конфигурации. Это не результат работы пакета, а состояние системы.
 
 Дополнительно: `.\adpi-cli.exe update --check` и `update` возвращают
@@ -70,9 +74,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 ## 4. Ограничение: packet pipeline отсутствует
 
 Production-композиция WinDivert loader → pipeline → служба не собрана. В ответе
-`status` и в отчёте `doctor` это видно как `pipeline=not_attached` и
-`windivert=not_loaded`. `config apply` и `probe` возвращают явный `unavailable`,
-а не «успех». Поэтому portable-пакет пригоден только для проверки control plane
+`status` это видно как `pipeline=not_attached`, `windivert=not_loaded` и
+`applied=false`. Схема `DoctorReport` другая: `service`, `driver`, `config`,
+`conflicts`, `fail_open` плюс добавленный CLI `verdict`; полей `pipeline` и
+`windivert` в ней нет. Состояние драйвера отражает проверка `driver`, а
+непроверенный fail-open — `fail_open`. `config apply` и `probe` возвращают
+явный `unavailable`, а не «успех». Поэтому portable-пакет пригоден только для проверки control plane
 и распространения конфигурации для чтения; он не меняет трафик.
 
 ## 5. Безопасный live-test порядок
