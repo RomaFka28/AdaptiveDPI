@@ -343,12 +343,29 @@ impl Drop for RestoreAcl<'_> {
     }
 }
 
-fn deny_read(path: &Path) -> bool {
-    Command::new("icacls")
+/// Applies a deny-read ACE to `path` or aborts the test.
+///
+/// The access-denied case is one of the required trust-boundary tests, so a
+/// missing icacls or a failed deny is a broken prerequisite, not a reason to
+/// report green without ever exercising LoaderError::AccessDenied.
+fn deny_read(path: &Path) {
+    let status = Command::new("icacls")
         .arg(path)
         .args(["/inheritance:r", "/deny", "*S-1-1-0:(RD)"])
         .status()
-        .is_ok_and(|status| status.success())
+        .unwrap_or_else(|error| {
+            panic!(
+                "the test environment cannot provide the ACL prerequisite for the \
+                 access-denied test: icacls could not be spawned for {}: {error}",
+                path.display()
+            )
+        });
+    assert!(
+        status.success(),
+        "the test environment cannot provide the ACL prerequisite for the access-denied \
+         test: icacls exited with {status} for {}",
+        path.display()
+    );
 }
 
 #[test]
@@ -432,11 +449,18 @@ fn a_dll_that_is_a_junction_is_rejected() {
 fn access_denied_is_not_reported_as_missing() {
     let root = TempDir::new("denied");
     let dll = write_dll(root.path(), &[]);
-    if !deny_read(&dll) {
-        eprintln!("skipping access-denied test: icacls is unavailable or failed (needs NTFS)");
-        return;
-    }
+    deny_read(&dll);
     let _restore = RestoreAcl(&dll);
+
+    // icacls can return success and still leave the file readable: a volume
+    // without ACL support, or an account that bypasses the deny. Prove the ACE
+    // landed before asking the loader, so a green run cannot hide a no-op.
+    let read = fs::read(&dll).expect_err("the deny ACE must make the DLL unreadable");
+    assert_eq!(
+        read.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "reading the denied DLL failed with {read:?} instead of a permission error"
+    );
 
     assert_eq!(load_error(root.path()), LoaderError::AccessDenied);
 }
