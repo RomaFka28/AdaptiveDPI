@@ -16,6 +16,8 @@ AdaptiveDPI — локальный Windows-сервис для выборочн�
 - [Параллельная работа и GitHub](docs/parallel-workflow.md)
 - [Security review](docs/security-review.md)
 - [Release checklist](docs/release-checklist.md)
+- [Release notes](docs/release-notes.md)
+- [Rollback](docs/rollback.md)
 - [Правила участия](CONTRIBUTING.md)
 
 ## Ключевые ограничения
