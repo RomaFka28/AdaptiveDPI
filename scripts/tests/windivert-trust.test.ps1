@@ -11,7 +11,17 @@ committed. No network, admin rights, real WinDivert binary or driver is used.
 
 The real installer/windivert-trust.json is parsed by the schema case only:
 its pinned hashes are never used as a file fixture.
+
+.PARAMETER AllowSkipFixture
+By default a missing or unsigned local PowerShell fixture is a test failure.
+This explicit opt-in converts that condition into a printed SKIP; CI and the
+release checklist must not use it.
 #>
+[CmdletBinding()]
+param(
+    [switch]$AllowSkipFixture
+)
+
 $ErrorActionPreference = 'Stop'
 
 $scriptRoot = Split-Path -Parent $PSScriptRoot
@@ -78,18 +88,28 @@ function Get-Sha256Hex([byte[]]$Bytes) {
 
 function Get-SignedFixture {
     $source = Join-Path $PSHOME 'powershell.exe'
+    $reason = $null
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-        Skip-Case "signed fixture not found: $source"
+        $reason = "signed fixture not found: $source"
     }
-    $signature = Get-AuthenticodeSignature -LiteralPath $source
-    if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) {
-        Skip-Case "signed fixture is not Authenticode-Valid here ($($signature.Status))"
+    else {
+        $signature = Get-AuthenticodeSignature -LiteralPath $source
+        if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) {
+            $reason = "signed fixture is not Authenticode-Valid here ($($signature.Status))"
+        }
+        else {
+            $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($source)
+            if ($versionInfo.FileVersion -notmatch '^(\d+)\.(\d+)') {
+                $reason = 'signed fixture has no parseable major.minor file version'
+            }
+        }
     }
-    $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($source)
-    if ($versionInfo.FileVersion -notmatch '^(\d+)\.(\d+)') {
-        Skip-Case 'signed fixture has no parseable major.minor file version'
+    if ($null -ne $reason) {
+        if ($AllowSkipFixture) { Skip-Case $reason }
+        throw ("signed fixture unavailable (use -AllowSkipFixture only for local diagnosis): " + $reason)
     }
     return [pscustomobject]@{
+        Source     = $source
         Bytes      = [System.IO.File]::ReadAllBytes($source)
         Signature  = $signature
         Major      = [int]$Matches[1]
@@ -173,13 +193,16 @@ function New-Directory([string]$Root, $Entries) {
     }
 }
 
-function Invoke-Verifier([string]$Package, [string]$AnchorPath, [string]$InstallRoot) {
+function Invoke-Verifier([string]$Package, [string]$AnchorPath, [string]$InstallRoot, [switch]$AllowUnverifiedDirectory) {
     if (-not (Test-Path -LiteralPath $verifier -PathType Leaf)) {
         throw "verifier script not found: $verifier"
     }
     $parameters = @{ PackagePath = $Package; TrustAnchorPath = $AnchorPath }
     if (-not [string]::IsNullOrEmpty($InstallRoot)) {
         $parameters['InstallRoot'] = $InstallRoot
+    }
+    if ($AllowUnverifiedDirectory) {
+        $parameters['AllowUnverifiedDirectory'] = $true
     }
     $text = (& $verifier @parameters 2>&1 | Out-String)
     return [pscustomobject]@{ Output = $text }
@@ -242,11 +265,13 @@ try {
         Assert-Equal 'WinDivert.dll' $json.files[0].name 'first verified file'
         Assert-Equal 'WinDivert64.sys' $json.files[1].name 'second verified file'
         Assert-Equal (Get-Sha256Hex $fixture.Bytes) $json.files[0].sha256 'dll hash in result'
+        Assert-Equal 'WinDivert.dll' $json.files[0].relative_path 'DLL relative path in result'
+        Assert-Equal 'WinDivert64.sys' $json.files[1].relative_path 'SYS relative path in result'
         Assert-Equal 'Valid' $json.files[1].authenticode 'sys signature status in result'
         Assert-Equal $anchorPath $json.trust_anchor 'result.trust_anchor'
     }
 
-    Assert-Case 'extracted directory input verifies with an explicit package-hash warning' {
+    Assert-Case 'extracted directory input fails closed without the opt-in switch' {
         $fixture = Get-SignedFixture
         $root = New-TestRoot
         $package = Join-Path $root 'package'
@@ -256,11 +281,24 @@ try {
         New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes)
         $anchorPath = Write-Anchor $root (New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip)))
 
-        $json = (Invoke-Verifier $package $anchorPath).Output | ConvertFrom-Json
-        Assert-Equal $true $json.ok 'directory input must still verify pinned files'
-        Assert-Equal 'directory' $json.package_type 'package_type'
-        Assert-Equal $false $json.package_sha256_verified 'directory input cannot verify the archive digest'
-        Assert-True (($json.warnings -join ' ') -match 'directory') 'a directory input must warn explicitly'
+        Assert-VerifierRejects { Invoke-Verifier $package $anchorPath | Out-Null } 'AllowUnverifiedDirectory'
+    }
+
+    Assert-Case 'opted-in directory reports unverified trust fields' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $package = Join-Path $root 'package'
+        New-Item -ItemType Directory -Path $package | Out-Null
+        New-Directory $package (New-Entries $fixture.Bytes $fixture.Bytes)
+        $zip = Join-Path $root 'unused-package.zip'
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes)
+        $anchorPath = Write-Anchor $root (New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip)))
+
+        $json = (Invoke-Verifier $package $anchorPath -AllowUnverifiedDirectory).Output | ConvertFrom-Json
+        Assert-Equal $true $json.ok 'opted-in directory must verify pinned files'
+        Assert-Equal 'unverified-directory' $json.package_type 'package_type must mark the unverified input'
+        Assert-Equal $false $json.package_sha256_verified 'archive digest cannot be verified from a directory'
+        Assert-True (($json.warnings -join ' ') -match 'unverified') 'the result must warn that installation is not allowed'
         Assert-Equal 2 $json.files.Count 'pinned files must still be verified'
     }
 
@@ -278,6 +316,19 @@ try {
         Assert-Equal $true $json.ok 'install-root documentation must be accepted'
         Assert-Equal 'SOURCE-OFFER.txt' $json.documents.source_offer 'source offer from install root'
         Assert-Equal 'NOTICE.txt' $json.documents.notice 'notice from install root'
+    }
+
+    Assert-Case 'LGPL license cannot be supplied from the install root' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes @('license'))
+        $anchorPath = Write-Anchor $root (New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip)))
+        $install = Join-Path $root 'install'
+        New-Item -ItemType Directory -Path $install | Out-Null
+        New-Directory $install (New-Entries @() @() @('dll', 'sys'))
+
+        Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath $install | Out-Null } 'missing LGPL license file'
     }
 
     Assert-Case 'single-element allowed_extra_binary_names normalizes to one name' {
@@ -518,11 +569,14 @@ try {
         $fixture = Get-SignedFixture
         $root = New-TestRoot
         $zip = Join-Path $root 'package.zip'
-        $extra = @(@{ Name = '../evil.txt'; Bytes = [System.Text.Encoding]::UTF8.GetBytes('escape') })
+        $escapedName = 'adpi-t8-traversal-evil.txt'
+        $escapedPath = Join-Path ([System.IO.Path]::GetTempPath()) $escapedName
+        Assert-True (-not (Test-Path -LiteralPath $escapedPath)) "test precondition: $escapedPath must not exist"
+        $extra = @(@{ Name = ('../' + $escapedName); Bytes = [System.Text.Encoding]::UTF8.GetBytes('escape') })
         New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes @() $extra)
         $anchorPath = Write-Anchor $root (New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip)))
         Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'traversal'
-        Assert-True (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $root) 'evil.txt'))) 'nothing may be extracted outside the staging root'
+        Assert-True (-not (Test-Path -LiteralPath $escapedPath)) 'nothing may be extracted into the staging parent (GetTempPath)'
     }
 
     Assert-Case 'zip absolute entry is rejected before extraction' {
@@ -543,6 +597,44 @@ try {
         New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes @() $extra)
         $anchorPath = Write-Anchor $root (New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip)))
         Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'duplicate zip entry'
+    }
+
+    Assert-Case 'unexpected SYS in the package fails closed' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        $extra = @(@{ Name = 'Evil.sys'; Bytes = [System.Text.Encoding]::UTF8.GetBytes('foreign driver') })
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes @() $extra)
+        $anchorPath = Write-Anchor $root (New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip)))
+        Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'unexpected binary'
+    }
+
+    Assert-Case 'signed DLL is accepted when dll_authenticode is Valid' {
+        $fixture = Get-SignedFixture
+        # Both pinned binaries use the same signed local PowerShell fixture;
+        # no other signed fixture path is available without admin or network.
+        Assert-Equal $fixture.Source (Join-Path $PSHOME 'powershell.exe') 'this case requires the shared PowerShell signed fixture'
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes)
+        $anchor = New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip))
+        $anchor['x64']['dll_authenticode'] = 'Valid'
+        $anchorPath = Write-Anchor $root $anchor
+
+        $json = (Invoke-Verifier $zip $anchorPath).Output | ConvertFrom-Json
+        Assert-Equal $true $json.ok 'a signed pinned DLL must pass the Valid policy'
+        Assert-Equal 'Valid' $json.files[0].authenticode 'DLL signature status'
+    }
+
+    Assert-Case 'UTF-8 BOM trust anchor is rejected' {
+        $fixture = Get-SignedFixture
+        $root = New-TestRoot
+        $zip = Join-Path $root 'package.zip'
+        New-Zip $zip (New-Entries $fixture.Bytes $fixture.Bytes)
+        $anchorPath = Join-Path $root 'bom-trust.json'
+        $anchorJson = ConvertTo-Json -InputObject (New-Anchor $fixture $fixture.Bytes $fixture.Bytes ([System.IO.File]::ReadAllBytes($zip))) -Depth 8
+        [System.IO.File]::WriteAllText($anchorPath, $anchorJson, (New-Object System.Text.UTF8Encoding($true)))
+        Assert-VerifierRejects { Invoke-Verifier $zip $anchorPath | Out-Null } 'UTF-8 without BOM'
     }
 
     Assert-Case 'missing package path fails closed' {

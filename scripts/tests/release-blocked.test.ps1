@@ -172,7 +172,7 @@ Assert-Case 'blocked notice keeps every open gate' {
         'unsigned attestation' = 'UNSIGNED'
         'installer' = 'installer is not implemented'
         'signature verification' = 'signature'
-        'trust anchor' = 'trust anchor'
+        'trust anchor' = 'trust anchor is pinned'
         'LGPL notice' = 'LGPL'
         'HTTPS transport' = 'HTTPS'
         'runtime gates' = 'runtime gates'

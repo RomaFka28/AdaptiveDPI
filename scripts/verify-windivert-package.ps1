@@ -5,13 +5,17 @@ Verifies a local WinDivert package against a pinned trust anchor before any
 installer may use it.
 
 .DESCRIPTION
-Accepts either a local ZIP archive or an already extracted directory, plus a
-JSON trust anchor (installer/windivert-trust.json). It verifies the archive
-digest and size, the pinned DLL/SYS bytes and sizes, the pins the official
+Accepts a local ZIP archive, which is the only input an installer may trust,
+or an already extracted directory for diagnostics only. It verifies the
+archive digest and size, the pinned DLL/SYS bytes and sizes, the official
 driver signature and publisher thumbprint, the WinDivert version, and the
-LGPL licence plus source-offer and notice files. A directory input cannot have
-its archive digest verified; that limitation is reported in the JSON result,
-while every pinned file is still checked.
+LGPL licence plus source-offer and notice files.
+
+A directory input cannot have its archive digest verified and is rejected by
+default. Only -AllowUnverifiedDirectory opts in; that mode reports
+package_type = "unverified-directory" and package_sha256_verified = false, and
+must never be used for installation. The installer must copy exactly the
+relative_path values reported in files[].
 
 The script never executes a package file, never loads or installs the driver,
 never writes outside a fresh temporary staging directory, and never touches
@@ -22,14 +26,21 @@ On success a compact JSON result is emitted. On any mismatch the script throws
 a single short reason and exits non-zero, without printing file contents.
 
 .PARAMETER PackagePath
-Local .zip file or extracted package directory.
+Local .zip file (installable) or extracted directory (diagnostic only,
+requires -AllowUnverifiedDirectory).
 
 .PARAMETER TrustAnchorPath
 Path to the pinned JSON trust anchor.
 
 .PARAMETER InstallRoot
-Optional install root. Source-offer and notice files may be supplied there in
-addition to the package; nothing is written to this directory.
+Optional install root. Only source-offer and notice files may be supplied
+there; the LGPL LICENSE must come from the package. Nothing is written to this
+directory.
+
+.PARAMETER AllowUnverifiedDirectory
+Diagnostic-only opt-in for an extracted directory. The archive SHA-256 cannot
+be verified in this mode; the JSON result marks the package unverified and an
+installer must reject it.
 
 .EXAMPLE
 powershell -NoProfile -File scripts/verify-windivert-package.ps1 -PackagePath WinDivert-2.2.2-A.zip -TrustAnchorPath installer/windivert-trust.json
@@ -42,7 +53,9 @@ param(
     [Parameter(Mandatory = $true, Position = 1)]
     [string]$TrustAnchorPath,
 
-    [string]$InstallRoot
+    [string]$InstallRoot,
+
+    [switch]$AllowUnverifiedDirectory
 )
 
 Set-StrictMode -Version Latest
@@ -447,13 +460,18 @@ try {
         $resultPackageHash = $archiveHash
         $resultPackageSize = [uint64]$packageItem.Length
         $packageHashVerified = $true
+        $packageType = 'zip'
     }
     else {
+        if (-not $AllowUnverifiedDirectory) {
+            Fail 'directory input requires -AllowUnverifiedDirectory; the archive SHA-256 cannot be verified'
+        }
         $packageRoot = [System.IO.Path]::GetFullPath($packageFull)
         $resultPackageHash = $null
         $resultPackageSize = $null
         $packageHashVerified = $false
-        $warnings += 'package SHA-256 and size were not verified for directory input; pinned files were still verified'
+        $packageType = 'unverified-directory'
+        $warnings += 'unverified directory: package SHA-256 and size were NOT verified; this result must not be used for installation'
     }
 
     $files = @(Get-PackageFiles $packageRoot)
@@ -507,7 +525,9 @@ try {
         Fail "WinDivert version mismatch (expected $sysFileVersion, got $actualVersion)"
     }
 
-    $licenseDoc = Get-Document $licenseName $packageMap $installMap
+    # Only the source offer and notice may come from the install root. The
+    # LGPL licence is part of the package and must not be substituted.
+    $licenseDoc = Get-Document $licenseName $packageMap $null
     if ($null -eq $licenseDoc) { Fail "missing LGPL license file '$licenseName'" }
     $licenseText = [System.IO.File]::ReadAllText($licenseDoc.FullName)
     if ($licenseText -notmatch 'lesser general public license|lgpl') {
@@ -520,7 +540,6 @@ try {
     if ($null -eq $noticeDoc) { Fail "missing notice file '$noticeName'" }
     if ($noticeDoc.Length -le 0) { Fail "notice file '$noticeName' is empty" }
 
-    $packageType = if ($packageIsZip) { 'zip' } else { 'directory' }
     $result = [ordered]@{
         ok                      = $true
         package                 = $packageFull
@@ -535,17 +554,19 @@ try {
         install_root            = $installFull
         files                   = @(
             [ordered]@{
-                name         = $dllName
-                sha256       = $verifiedDllHash
-                size         = $dllSize
-                authenticode = $dllAuthenticodeResult
+                name          = $dllName
+                relative_path = $dllFile.Relative
+                sha256        = $verifiedDllHash
+                size          = $dllSize
+                authenticode  = $dllAuthenticodeResult
             },
             [ordered]@{
                 name                 = $sysName
-                sha256               = $verifiedSysHash
-                size                 = $sysSize
-                authenticode         = $sysAuthenticodeResult
-                publisher_thumbprint = $publisherThumbprintResult
+                relative_path         = $sysFile.Relative
+                sha256                = $verifiedSysHash
+                size                  = $sysSize
+                authenticode          = $sysAuthenticodeResult
+                publisher_thumbprint  = $publisherThumbprintResult
             }
         )
         documents               = [ordered]@{

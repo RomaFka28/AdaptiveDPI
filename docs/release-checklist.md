@@ -7,7 +7,7 @@
 ## Текущий статус
 
 Task 8: **VERIFIER IMPLEMENTED / LIVE GATE BLOCKED**. Trust anchor зафиксирован,
-fail-closed verifier локального пакета и 29 fixture-тестов зелёные. Реальный
+fail-closed verifier локального пакета и 34 fixture-теста зелёные. Реальный
 архив 2.2.2-A проверен локально с подготовленным install root (exit 0, JSON
 в evidence); установка и загрузка драйвера не выполнялись.
 
@@ -113,8 +113,13 @@ protected main и сборка релиза в CI по тегу.
       scripts/verify-windivert-package.ps1 (Task 8). Все исходные значения
       владельца сохранены; добавлены только имена source-offer/notice и
       allowlist WinDivert32.sys, присутствующего в архиве, но не устанавливаемого.
-      Реальная проверка скачанного архива BLOCKED: сеть и официальный пакет в
-      этом task не использовались.
+      Реальный архив WinDivert-2.2.2-A.zip проверен 2026-11-29: size 405137,
+      sha256 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15,
+      ok=true, SYS Authenticode Valid, thumbprint
+      043589F75FCE2795E7F2CC3E526D46784D5DDAB3, source-offer и notice найдены
+      в подготовленном install root. Драйвер не загружался и не устанавливался.
+      BLOCKED только подключение verifier к installer (Task 15) и создание
+      самих файлов WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt.
 - [x] Fail-closed verifier локального WinDivert-пакета реализован и покрыт
       fixture-тестами без драйвера: package SHA-256/size, version, DLL/SYS
       SHA-256/size, Authenticode SYS и thumbprint издателя, отсутствие или
@@ -124,7 +129,16 @@ protected main и сборка релиза в CI по тегу.
       один элемент allowed_extra_binary_names, UTF-8 без BOM, выбор x64-копий
       в архиве с x86/x64 деревьями.
 
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windivert-package.ps1 -PackagePath <zip-or-directory> -TrustAnchorPath installer/windivert-trust.json [-InstallRoot <directory>]
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windivert-package.ps1 -PackagePath <zip> -TrustAnchorPath installer/windivert-trust.json [-InstallRoot <directory>]
+
+    Для установки допускается только архив с package_sha256_verified = true.
+    Каталог отклоняется по умолчанию; -AllowUnverifiedDirectory — только
+    диагностический режим с package_type = "unverified-directory" и
+    package_sha256_verified = false, installer обязан его отклонять. Поле
+    files[].relative_path задаёт точный путь, который installer должен
+    скопировать из проверенного архива.
+    Отложено (Minor M1): в directory-режиме allowlist исполняемых расширений
+    шире .dll/.sys не реализован; режим не применяется для установки.
 - [ ] LGPL notice и source offer для WinDivert поставляются.
       Task 8: имена закреплены в trust anchor (source_offer_file, notice_file) и
       их наличие проверяется verifier в пакете или install root. Сами файлы ещё
