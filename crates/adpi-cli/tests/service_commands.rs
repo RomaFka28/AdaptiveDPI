@@ -468,6 +468,7 @@ mod windivert_verifier_location {
         let protected = protected_root(&root.0);
         let script = protected.join("verify-windivert-package.ps1");
         std::fs::write(&script, b"# unprotected verifier").expect("synthetic verifier");
+        set_dacl_sddl(&script, "D:(A;;FA;;;BU)").expect("unprotected script DACL");
         protect_root(&protected);
         let error = resolve_windivert_verifier_script_for_test(Some(&script), &protected, None)
             .expect_err("a script without a protected DACL must be rejected");

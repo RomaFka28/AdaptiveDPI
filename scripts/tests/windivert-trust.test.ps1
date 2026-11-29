@@ -238,6 +238,8 @@ try {
         Assert-True ($anchor.x64.publisher_thumbprint -match '^[0-9A-Fa-f]{40}$') 'publisher_thumbprint shape'
         Assert-True ($anchor.x64.sys_file_version -match '^\d+\.\d+$') 'sys_file_version shape'
         Assert-True (-not [string]::IsNullOrWhiteSpace($anchor.license_file)) 'license_file'
+        Assert-Equal 61349 $anchor.license_size 'license_size'
+        Assert-Equal '14A0CB5214D536E4FDAE6AA3F5696F981EEDA106CD026E9794BBA489EE79D628' $anchor.license_sha256 'license_sha256'
         Assert-True (-not [string]::IsNullOrWhiteSpace($anchor.source_offer_file)) 'source_offer_file must be pinned'
         Assert-True (-not [string]::IsNullOrWhiteSpace($anchor.notice_file)) 'notice_file must be pinned'
         Assert-Equal '2.2' $anchor.x64.sys_file_version 'preserved owner value: sys_file_version'

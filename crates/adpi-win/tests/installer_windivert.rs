@@ -13,15 +13,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use adpi_win::installer::SERVICE_BINARY_FILE;
 use adpi_win::installer_windows::{
     create_protected_staging_directory, pinned_windivert_trust_anchor, read_path_security,
     read_windivert_record, resolve_system_powershell, sha256_file_hex, system_powershell,
-    system_powershell_path, uninstall_windivert_with_anchor, verifier_acl_policy,
-    verify_archive_pin, PathAce, VerifiedWindivertFile, VerifiedWindivertPackage,
-    WindivertInstallOptions, WindivertInstallRecord, WindivertInstaller, WindivertPackageKind,
-    WindivertPackageVerifier, WindivertSelfTest, WindivertTrustAnchor, WINDIVERT_DLL_FILE,
-    WINDIVERT_LICENSE_FILE, WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT, WINDIVERT_RECORD_FILE,
-    WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT, WINDIVERT_SYS_FILE,
+    system_powershell_path, uninstall_windivert_with_anchor, validate_ancestor_path,
+    verifier_acl_policy, verify_archive_pin, PathAce, VerifiedWindivertFile,
+    VerifiedWindivertPackage, WindivertInstallOptions, WindivertInstallRecord, WindivertInstaller,
+    WindivertPackageKind, WindivertPackageVerifier, WindivertSelfTest, WindivertTrustAnchor,
+    WINDIVERT_DLL_FILE, WINDIVERT_LICENSE_FILE, WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT,
+    WINDIVERT_RECORD_FILE, WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT,
+    WINDIVERT_SYS_FILE,
 };
 use adpi_win::ServiceControlError;
 
@@ -132,6 +134,12 @@ impl Fixture {
                 anchor.x64.sys_sha256 = sha256;
                 anchor.x64.sys_size = size;
             }
+        }
+        if let Ok((license_sha256, license_size)) =
+            sha256_file_hex(&self.package.join(WINDIVERT_LICENSE_FILE))
+        {
+            anchor.license_sha256 = license_sha256;
+            anchor.license_size = license_size;
         }
         anchor.package_sha256 = test_package_sha256();
         anchor.package_size = TEST_PACKAGE_SIZE;
@@ -606,6 +614,11 @@ fn the_pinned_anchor_matches_the_task_8_contract() {
     assert_eq!(anchor.product, "WinDivert");
     assert_eq!(anchor.version, "2.2.2");
     assert_eq!(anchor.package_size, 405_137);
+    assert_eq!(anchor.license_size, 61_349);
+    assert_eq!(
+        anchor.license_sha256.to_ascii_uppercase(),
+        "14A0CB5214D536E4FDAE6AA3F5696F981EEDA106CD026E9794BBA489EE79D628"
+    );
     assert_eq!(anchor.x64.dll_name, WINDIVERT_DLL_FILE);
     assert_eq!(anchor.x64.sys_name, WINDIVERT_SYS_FILE);
     assert_eq!(anchor.x64.sys_file_version, "2.2");
@@ -884,6 +897,7 @@ fn acl_policy_rejects_an_unprivileged_owner() {
         &[PathAce {
             sid: "S-1-5-18".to_owned(),
             mask: 0x001F_01FF,
+            flags: 0,
         }],
         &["S-1-5-18", "S-1-5-32-544"],
     )
@@ -899,14 +913,17 @@ fn acl_policy_accepts_an_inherited_program_files_style_dacl() {
             PathAce {
                 sid: "S-1-5-18".to_owned(),
                 mask: 0x001F_01FF,
+                flags: 0,
             },
             PathAce {
                 sid: "S-1-5-32-544".to_owned(),
                 mask: 0x001F_01FF,
+                flags: 0,
             },
             PathAce {
                 sid: "S-1-5-32-545".to_owned(),
                 mask: 0x0012_00A9,
+                flags: 0,
             },
         ],
         &["S-1-5-18", "S-1-5-32-544"],
@@ -921,6 +938,7 @@ fn acl_policy_rejects_an_unprivileged_write_ace() {
         &[PathAce {
             sid: "S-1-5-32-545".to_owned(),
             mask: 0x0000_0002,
+            flags: 0,
         }],
         &["S-1-5-18", "S-1-5-32-544"],
     )
@@ -955,4 +973,116 @@ fn uninstall_without_a_record_or_install_root_is_a_noop() {
     .expect("a missing installation is a no-op");
     assert!(report.removed.is_empty());
     assert!(report.preserved.is_empty());
+}
+
+#[test]
+fn acl_policy_ignores_inherit_only_write_aces() {
+    verifier_acl_policy(
+        "S-1-5-32-544",
+        &[PathAce {
+            sid: "S-1-5-32-545".to_owned(),
+            mask: 0x0000_0002,
+            flags: 0x08,
+        }],
+        &["S-1-5-18", "S-1-5-32-544"],
+    )
+    .expect("INHERIT_ONLY_ACE does not grant rights on the object itself");
+}
+
+#[test]
+fn the_real_program_files_security_descriptor_is_accepted() {
+    let path = Path::new(r"C:\Program Files");
+    if !path.is_dir() {
+        eprintln!("SKIP: C:\\Program Files is unavailable");
+        return;
+    }
+    match validate_ancestor_path(path) {
+        Ok(()) => {}
+        Err(error) if error.to_string().contains("Win32 error 5") => {
+            eprintln!("SKIP: C:\\Program Files security descriptor is not readable: {error}");
+        }
+        Err(error) => panic!("C:\\Program Files must be a trusted ancestor: {error}"),
+    }
+}
+
+#[test]
+fn uninstall_preserves_a_tampered_record_for_the_license() {
+    let fixture = Fixture::new("tampered-license-record");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    std::fs::write(
+        fixture.install_file(WINDIVERT_LICENSE_FILE),
+        b"foreign license replacement",
+    )
+    .expect("foreign license replaces the recorded one");
+    let (foreign_hash, foreign_size) =
+        sha256_file_hex(&fixture.install_file(WINDIVERT_LICENSE_FILE)).expect("foreign digest");
+
+    let mut record: WindivertInstallRecord =
+        read_windivert_record(&fixture.record_path()).expect("record");
+    let entry = record
+        .files
+        .iter_mut()
+        .find(|file| file.name == WINDIVERT_LICENSE_FILE)
+        .expect("LICENSE entry");
+    entry.sha256 = foreign_hash;
+    entry.size = foreign_size;
+    std::fs::write(
+        fixture.record_path(),
+        serde_json::to_vec_pretty(&record).expect("tampered record"),
+    )
+    .expect("tampered record is written");
+
+    let report =
+        uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+            .expect("uninstall");
+    assert!(
+        report
+            .preserved
+            .contains(&WINDIVERT_LICENSE_FILE.to_owned()),
+        "the tampered record must not authorize deleting a pinned license: {report:?}"
+    );
+    assert_eq!(
+        std::fs::read(fixture.install_file(WINDIVERT_LICENSE_FILE)).expect("foreign license"),
+        b"foreign license replacement"
+    );
+}
+
+#[test]
+fn foreign_detection_excludes_product_owned_service_binary() {
+    let root = temp_dir("service-binary-preserved");
+    let install_root = root.join("install");
+    let data_root = root.join("data");
+    std::fs::create_dir_all(&install_root).expect("install root");
+    std::fs::write(
+        install_root.join(SERVICE_BINARY_FILE),
+        b"own service binary",
+    )
+    .expect("service binary");
+    std::fs::write(install_root.join("Foreign-NOTICE.txt"), b"foreign document")
+        .expect("foreign document");
+    let anchor = pinned_windivert_trust_anchor().expect("pinned anchor");
+
+    let report = uninstall_windivert_with_anchor(&install_root, &data_root, &anchor)
+        .expect("no record is a no-op apart from reporting foreign entries");
+
+    assert_eq!(
+        report.preserved,
+        vec!["Foreign-NOTICE.txt".to_owned()],
+        "the product service binary must not be reported as foreign"
+    );
+    assert!(install_root.join(SERVICE_BINARY_FILE).is_file());
+
+    std::fs::remove_file(install_root.join("Foreign-NOTICE.txt")).expect("foreign file");
+    let report = uninstall_windivert_with_anchor(&install_root, &data_root, &anchor)
+        .expect("service-only root");
+    assert!(
+        report.preserved.is_empty(),
+        "a service-only install root has no foreign entries: {report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

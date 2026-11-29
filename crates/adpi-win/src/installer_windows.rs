@@ -62,7 +62,10 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
-use crate::installer::{valid_install_id, validated_owner_sid, SERVICE_BINARY_FILE};
+use crate::installer::{
+    valid_install_id, validated_owner_sid, CONFIG_FILES, INSTALL_RECORD_FILE, OWNER_SID_FILE,
+    SERVICE_BINARY_FILE,
+};
 use crate::owner_file::{read_owner_sid, OwnerFilePolicy};
 use crate::service_manager::{Scm, ServiceControlError};
 use crate::service_manager_windows::WindowsScm;
@@ -105,6 +108,8 @@ pub struct PathAce {
     pub sid: String,
     /// Raw access mask.
     pub mask: u32,
+    /// Raw ACE flags, including INHERIT_ONLY_ACE.
+    pub flags: u8,
 }
 
 /// Owner, DACL and inheritance state of a path.
@@ -281,6 +286,7 @@ pub fn read_path_security(path: &Path) -> Result<PathSecurity, ServiceControlErr
         aces.push(PathAce {
             sid: sid_to_string(sid)?,
             mask: ace.Mask,
+            flags: ace.Header.AceFlags,
         });
     }
 
@@ -1103,6 +1109,10 @@ pub struct WindivertTrustAnchor {
     pub x64: WindivertX64Anchor,
     /// LGPL licence file name.
     pub license_file: String,
+    /// Pinned LGPL licence size in bytes.
+    pub license_size: u64,
+    /// Pinned LGPL licence SHA-256.
+    pub license_sha256: String,
     /// LGPL written-offer file name.
     pub source_offer_file: String,
     /// Upstream notice file name.
@@ -1222,6 +1232,11 @@ fn validate_windivert_anchor(anchor: &WindivertTrustAnchor) -> Result<(), Servic
     if !is_thumbprint_hex(&x64.publisher_thumbprint) {
         return Err(io_error(
             "the WinDivert trust anchor publisher_thumbprint must be 40 hex characters",
+        ));
+    }
+    if anchor.license_size == 0 || !is_sha256_hex(&anchor.license_sha256) {
+        return Err(io_error(
+            "the WinDivert trust anchor license size or SHA-256 is invalid",
         ));
     }
 
@@ -1644,6 +1659,11 @@ fn validate_verifier_script_inner(
     Ok(canonical_script)
 }
 
+const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+const CREATOR_OWNER_SID: &str = "S-1-3-0";
+const INHERIT_ONLY_ACE: u8 = 0x08;
+
 fn require_protected_acl(path: &Path) -> Result<(), ServiceControlError> {
     let security = read_path_security(path)?;
     let allowed = allowed_verifier_owners();
@@ -1656,18 +1676,40 @@ fn require_protected_acl(path: &Path) -> Result<(), ServiceControlError> {
     })
 }
 
+/// Validates an ancestor directory for the verifier path walk.
+///
+/// Normal Program Files ancestors are owned by TrustedInstaller and may carry
+/// inherited CREATOR OWNER entries. INHERIT_ONLY_ACE entries do not apply to
+/// the object itself and are ignored.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for an unprivileged owner, an effective
+/// write ACE from an unprivileged SID, or an unreadable descriptor.
+pub fn validate_ancestor_path(path: &Path) -> Result<(), ServiceControlError> {
+    let security = read_path_security(path)?;
+    let allowed = allowed_ancestor_owners();
+    let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    verifier_acl_policy(&security.owner_sid, &security.aces, &allowed).map_err(|error| {
+        io_error(format!(
+            "{} is not a trusted ancestor: {error}",
+            path.display()
+        ))
+    })
+}
+
 /// Pure ACL policy used for the verifier root, script and every ancestor.
 ///
-/// The owner must be SYSTEM, Administrators or an explicitly allowed
-/// installing administrator SID. Every effective ACE with write, delete or
-/// delete-child rights must belong to SYSTEM or Administrators. Inherited
-/// ACEs are welcome when they satisfy that rule; SE_DACL_PROTECTED is not
-/// required because a normal Program Files child inherits its DACL.
+/// The owner must be one of allowed_owner_sids. Every effective (not
+/// INHERIT_ONLY) ACE with write, delete or delete-child rights must belong to
+/// SYSTEM, Administrators, TrustedInstaller, CREATOR OWNER or the object owner.
+/// Inherited ACEs are welcome when they satisfy that rule; SE_DACL_PROTECTED is
+/// not required because a normal Program Files child inherits its DACL.
 ///
 /// # Errors
 ///
 /// Returns [ServiceControlError::Io] for an unprivileged owner or a writable
-/// ACE owned by any other SID.
+/// ACE owned by another SID.
 pub fn verifier_acl_policy(
     owner_sid: &str,
     aces: &[PathAce],
@@ -1688,16 +1730,24 @@ pub fn verifier_acl_policy(
         .any(|allowed| allowed.eq_ignore_ascii_case(owner_sid))
     {
         return Err(io_error(format!(
-            "the owner {owner_sid} is not SYSTEM, Administrators or the installing administrator"
+            "the owner {owner_sid} is not SYSTEM, Administrators, TrustedInstaller, CREATOR OWNER or the installing administrator"
         )));
     }
     for ace in aces {
+        if ace.flags & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
         if ace.mask & WRITE_ACCESS_MASK == 0 {
             continue;
         }
-        if ace.sid != "S-1-5-18" && ace.sid != "S-1-5-32-544" {
+        let trusted = ace.sid == "S-1-5-18"
+            || ace.sid == "S-1-5-32-544"
+            || ace.sid == TRUSTED_INSTALLER_SID
+            || ace.sid == CREATOR_OWNER_SID
+            || ace.sid.eq_ignore_ascii_case(owner_sid);
+        if !trusted {
             return Err(io_error(format!(
-                "the ACL grants write access to {}, not only SYSTEM and Administrators",
+                "the ACL grants write access to {}, not only trusted Windows subjects",
                 ace.sid
             )));
         }
@@ -1715,6 +1765,16 @@ fn allowed_verifier_owners() -> Vec<String> {
     owners
 }
 
+fn allowed_ancestor_owners() -> Vec<String> {
+    let mut owners = allowed_verifier_owners();
+    for sid in [TRUSTED_INSTALLER_SID, CREATOR_OWNER_SID] {
+        if !owners.iter().any(|owner| owner.eq_ignore_ascii_case(sid)) {
+            owners.push(sid.to_owned());
+        }
+    }
+    owners
+}
+
 fn require_protected_ancestry(script: &Path) -> Result<(), ServiceControlError> {
     let mut current = script.parent();
     while let Some(directory) = current {
@@ -1723,7 +1783,7 @@ fn require_protected_ancestry(script: &Path) -> Result<(), ServiceControlError> 
         if directory.parent().is_none() {
             break;
         }
-        require_protected_acl(directory)?;
+        validate_ancestor_path(directory)?;
         current = directory.parent();
     }
     Ok(())
@@ -1733,12 +1793,20 @@ fn require_protected_ancestry(script: &Path) -> Result<(), ServiceControlError> 
 ///
 /// # Errors
 ///
-/// Forwards [ScriptWindivertVerifier::verify_archive_pin].
+/// Returns [ServiceControlError::Io] for a missing file, a non-regular file or
+/// a hash/size mismatch.
 pub fn verify_archive_pin(
     package: &Path,
     anchor: &WindivertTrustAnchor,
 ) -> Result<(), ServiceControlError> {
-    ScriptWindivertVerifier::verify_archive_pin(package, anchor)
+    let (sha256, size) = sha256_file_hex(package)?;
+    if !sha256.eq_ignore_ascii_case(&anchor.package_sha256) || size != anchor.package_size {
+        return Err(io_error(format!(
+            "{} does not match the pinned archive SHA-256 or size",
+            package.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Runs the Task 8 PowerShell verifier and unpacks the accepted archive.
@@ -3132,6 +3200,13 @@ impl<'a> WindivertInstaller<'a> {
                 return Err(io_error(
                     "the SYS does not match the pinned SHA-256 or size",
                 ));
+            } else if file.name.eq_ignore_ascii_case(&self.anchor.license_file)
+                && (!sha256.eq_ignore_ascii_case(&self.anchor.license_sha256)
+                    || size != self.anchor.license_size)
+            {
+                return Err(io_error(
+                    "the LICENSE does not match the pinned SHA-256 or size",
+                ));
             }
         }
         self.validate_document_contents(verified)?;
@@ -3528,6 +3603,12 @@ fn anchored_file_pin(
             anchor.x64.sys_size,
         )));
     }
+    if name.eq_ignore_ascii_case(&anchor.license_file) {
+        return Ok(Some((
+            anchor.license_sha256.to_ascii_lowercase(),
+            anchor.license_size,
+        )));
+    }
     if name.eq_ignore_ascii_case(&anchor.notice_file) {
         return Ok(Some(sha256_bytes_hex(WINDIVERT_NOTICE_TEXT.as_bytes())?));
     }
@@ -3537,6 +3618,19 @@ fn anchored_file_pin(
         )?));
     }
     Ok(None)
+}
+
+fn is_product_owned_name(name: &str, recorded_files: &[WindivertFileRecord]) -> bool {
+    name.eq_ignore_ascii_case(SERVICE_BINARY_FILE)
+        || name.eq_ignore_ascii_case(INSTALL_RECORD_FILE)
+        || name.eq_ignore_ascii_case(OWNER_SID_FILE)
+        || name.eq_ignore_ascii_case(WINDIVERT_RECORD_FILE)
+        || CONFIG_FILES
+            .iter()
+            .any(|config| name.eq_ignore_ascii_case(config))
+        || recorded_files
+            .iter()
+            .any(|file| file.name.eq_ignore_ascii_case(name))
 }
 
 fn collect_unrecorded_entries(
@@ -3566,10 +3660,7 @@ fn collect_unrecorded_entries(
                 "the install root contains a non-Unicode entry name",
             ));
         };
-        let recorded = recorded_files
-            .iter()
-            .any(|file| file.name.eq_ignore_ascii_case(&name));
-        if !recorded {
+        if !is_product_owned_name(&name, recorded_files) {
             preserved.push(name);
         }
     }
@@ -3663,6 +3754,10 @@ mod windivert_install_order_tests {
                 size,
             ));
         }
+        let (license_sha256, license_size) =
+            sha256_file_hex(&package.join(WINDIVERT_LICENSE_FILE)).expect("license digest");
+        anchor.license_sha256 = license_sha256;
+        anchor.license_size = license_size;
         anchor.package_sha256 = "0".repeat(64);
         anchor.package_size = 1;
         let verified = VerifiedWindivertPackage::new(

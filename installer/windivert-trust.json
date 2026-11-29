@@ -22,6 +22,8 @@
     ]
   },
   "license_file": "LICENSE",
+  "license_size": 61349,
+  "license_sha256": "14A0CB5214D536E4FDAE6AA3F5696F981EEDA106CD026E9794BBA489EE79D628",
   "source_offer_file": "WinDivert-SOURCE-OFFER.txt",
   "notice_file": "WinDivert-NOTICE.txt",
   "notes": "Official GitHub release asset downloaded and verified. WinDivert.dll is unsigned inside the official package; WinDivert64.sys has a valid Authenticode signature. The driver is not installed by this file. Schema additions for Task 8: source_offer_file and notice_file pin the LGPL written-offer and notice files that the installer must place in the install root (the upstream archive alone does not contain them); x64.allowed_extra_binary_names permits the official 32-bit companion driver in the archive, which the x64 installer never copies. All hash, size, version, publisher and URL values above are unchanged owner-provided values. The verifier accepts source offer and notice from the package or, when -InstallRoot is supplied, from the install root."
