@@ -12,24 +12,25 @@ use crate::{ConfigError, ConfigResult, ConfigWarning};
 /// A missing version is the only legacy form accepted: all other fields must
 /// already match the version 1 schema. Unsupported versions fail the load.
 pub fn migrate_service_toml(raw: &str) -> ConfigResult<(ServiceConfig, Vec<ConfigWarning>)> {
-    let mut document: toml::Table =
-        toml::from_str(raw).map_err(|error| ConfigError::parse(SERVICE_FILE, error))?;
+    let document: toml::Table =
+        toml::from_str(raw).map_err(|error| ConfigError::parse(SERVICE_FILE, error, raw))?;
     let mut warnings = Vec::new();
 
-    match document.get("version") {
+    let (document, line_shift) = match document.get("version") {
         None => {
-            document.insert(
-                "version".to_owned(),
-                toml::Value::Integer(i64::from(SCHEMA_VERSION)),
-            );
             warnings.push(ConfigWarning::new(
                 "schema.version_defaulted",
                 format!(
                     "service.toml has no version field; assumed schema version {SCHEMA_VERSION}"
                 ),
             ));
+            // Re-parse text instead of a reserialized table so TOML spans and
+            // line numbers survive in diagnostics.
+            (format!("version = {SCHEMA_VERSION}\n{raw}"), 1)
         }
-        Some(toml::Value::Integer(version)) if *version == i64::from(SCHEMA_VERSION) => {}
+        Some(toml::Value::Integer(version)) if *version == i64::from(SCHEMA_VERSION) => {
+            (raw.to_owned(), 0)
+        }
         Some(toml::Value::Integer(version)) => {
             return Err(ConfigError::UnsupportedVersion {
                 file: SERVICE_FILE,
@@ -37,16 +38,20 @@ pub fn migrate_service_toml(raw: &str) -> ConfigResult<(ServiceConfig, Vec<Confi
             });
         }
         Some(_) => {
-            return Err(ConfigError::Parse {
-                file: SERVICE_FILE,
-                message: "version must be an integer".to_owned(),
-            });
+            // Let the typed parser report the type mismatch so the diagnostic
+            // keeps the TOML span instead of a bare message.
+            return match toml::from_str::<ServiceConfig>(raw) {
+                Ok(_) => Err(ConfigError::parse_message(
+                    SERVICE_FILE,
+                    "version must be an integer",
+                )),
+                Err(error) => Err(ConfigError::parse(SERVICE_FILE, error, raw)),
+            };
         }
-    }
+    };
 
-    let service: ServiceConfig = toml::Value::Table(document)
-        .try_into()
-        .map_err(|error| ConfigError::parse(SERVICE_FILE, error))?;
+    let service: ServiceConfig = toml::from_str(&document)
+        .map_err(|error| ConfigError::parse_shifted(SERVICE_FILE, error, &document, line_shift))?;
 
     Ok((service, warnings))
 }

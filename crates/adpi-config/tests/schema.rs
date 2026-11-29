@@ -45,7 +45,7 @@ const DOMAINS: &str = r#"version = 1
 [[rules]]
 pattern = "discord.com"
 action = "allow"
-strategy_candidates = ["tls_split", "tls_fake"]
+strategy_candidates = ["tls_split", "tls_fake_sni"]
 exclusions = ["cdn.discord.com"]
 
 [[rules]]
@@ -71,7 +71,7 @@ split_offset = 1
 repeat = 1
 
 [[strategies]]
-id = "tls_fake"
+id = "tls_fake_sni"
 enabled = true
 risk = "medium"
 cost = 20
@@ -189,17 +189,20 @@ fn unknown_fields_are_rejected() {
 
 #[test]
 fn unsupported_versions_are_rejected() {
-    let service = SERVICE.replace("version = 1", "version = 2");
-    let bundle = parse(&service, DOMAINS, STRATEGIES);
-    let error = validate_bundle(&bundle).unwrap_err();
-    assert_issue(
-        &error,
-        ValidationCode::UnsupportedVersion,
-        "service.version",
-    );
+    for found in [2_i64, 0] {
+        let service = SERVICE.replace("version = 1", &format!("version = {found}"));
+        match ConfigBundle::from_toml_strs(&service, DOMAINS, STRATEGIES).unwrap_err() {
+            ConfigError::UnsupportedVersion { file, found: value } => {
+                assert_eq!(file, "service.toml");
+                assert_eq!(value, found);
+            }
+            other => panic!("expected an unsupported service version, got {other}"),
+        }
+    }
 
-    let service = SERVICE.replace("version = 1", "version = 0");
-    let bundle = parse(&service, DOMAINS, STRATEGIES);
+    // A bundle assembled in Rust still fails validation instead of activating.
+    let mut bundle = valid_bundle();
+    bundle.service.version = 2;
     let error = validate_bundle(&bundle).unwrap_err();
     assert_issue(
         &error,
@@ -299,7 +302,7 @@ action = "exclude"
 #[test]
 fn invalid_strategy_reference_is_rejected() {
     let domains = DOMAINS.replacen(
-        "\"tls_split\", \"tls_fake\"",
+        "\"tls_split\", \"tls_fake_sni\"",
         "\"tls_split\", \"tls_missing\"",
         1,
     );
@@ -316,8 +319,8 @@ fn invalid_strategy_reference_is_rejected() {
     );
 
     let strategies = STRATEGIES.replace(
-        "id = \"tls_fake\"\nenabled = true",
-        "id = \"tls_fake\"\nenabled = false",
+        "id = \"tls_fake_sni\"\nenabled = true",
+        "id = \"tls_fake_sni\"\nenabled = false",
     );
     let bundle = parse(SERVICE, DOMAINS, &strategies);
     let error = validate_bundle(&bundle).unwrap_err();
@@ -513,4 +516,142 @@ fn migration_defaults_missing_version_with_a_warning() {
         migrate_service_toml(&unsupported),
         Err(ConfigError::UnsupportedVersion { file, found }) if file == "service.toml" && found == 2
     ));
+}
+
+fn single_strategy(id: &str, parameters: &str) -> String {
+    format!(
+        "version = 1\n\n[[strategies]]\nid = \"{id}\"\nenabled = true\nrisk = \"low\"\ncost = 10\n\n[strategies.parameters]\n{parameters}"
+    )
+}
+
+fn domains_for(id: &str) -> String {
+    format!(
+        "version = 1\n\n[[rules]]\npattern = \"discord.com\"\naction = \"allow\"\nstrategy_candidates = [\"{id}\"]\n"
+    )
+}
+
+fn validate_strategy(id: &str, parameters: &str) -> ValidationError {
+    let domains = domains_for(id);
+    let strategies = single_strategy(id, parameters);
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, &strategies)
+        .unwrap_or_else(|error| panic!("fixture for {id} should parse: {error}"));
+    validate_bundle(&bundle).expect_err("invalid strategy parameters must be rejected")
+}
+
+#[test]
+fn legacy_service_document_without_version_loads_with_a_warning() {
+    let legacy = SERVICE
+        .strip_prefix("version = 1\n")
+        .expect("fixture starts with a version line");
+
+    let (bundle, warnings) =
+        ConfigBundle::from_toml_strs_with_warnings(legacy, DOMAINS, STRATEGIES)
+            .expect("legacy document migrates instead of failing");
+    assert_eq!(bundle.service.version, SCHEMA_VERSION);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, "schema.version_defaulted");
+}
+
+#[test]
+fn parse_diagnostics_preserve_line_and_column() {
+    let service = SERVICE.replace("[filter]", "[filter]\nipv5 = true");
+    match ConfigBundle::from_toml_strs(&service, DOMAINS, STRATEGIES).unwrap_err() {
+        ConfigError::Parse {
+            message,
+            line,
+            column,
+            ..
+        } => {
+            assert!(message.contains("unknown field"), "got {message}");
+            assert_eq!(line, Some(4), "unknown field is on line 4");
+            assert_eq!(column, Some(1), "unknown field starts in column 1");
+        }
+        other => panic!("expected a parse error, got {other}"),
+    }
+}
+
+#[test]
+fn missing_required_strategy_parameters_are_rejected() {
+    let cases = [
+        ("tls_split", "repeat = 1\n", "split_offset"),
+        ("tls_fake_sni", "ttl = 3\n", "fake_host"),
+        ("tls_fake_sni", "fake_host = \"example.org\"\n", "ttl"),
+        ("tls_disorder", "first_segment = 2\n", "second_segment"),
+        ("http_host_split", "", "split_offset"),
+    ];
+
+    for (id, parameters, missing) in cases {
+        let error = validate_strategy(id, parameters);
+        assert_issue(&error, ValidationCode::MissingStrategyParameter, missing);
+    }
+}
+
+#[test]
+fn invalid_strategy_parameter_types_and_ranges_are_rejected() {
+    let cases = [
+        ("tls_split", "split_offset = \"1\"\n", "split_offset"),
+        ("tls_split", "split_offset = 0\n", "split_offset"),
+        ("tls_split", "split_offset = 16385\n", "split_offset"),
+        (
+            "tls_fake_sni",
+            "fake_host = \"not a host\"\nttl = 3\n",
+            "fake_host",
+        ),
+        ("tls_fake_sni", "fake_host = 7\nttl = 3\n", "fake_host"),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 9\n",
+            "ttl",
+        ),
+        (
+            "tls_disorder",
+            "first_segment = 0\nsecond_segment = 1\n",
+            "first_segment",
+        ),
+        ("http_host_split", "split_offset = 70000\n", "split_offset"),
+    ];
+
+    for (id, parameters, field) in cases {
+        let error = validate_strategy(id, parameters);
+        assert_issue(&error, ValidationCode::InvalidStrategyParameter, field);
+    }
+}
+
+#[test]
+fn unknown_strategy_parameters_and_ids_are_rejected() {
+    let error = validate_strategy("tls_split", "split_offset = 1\nbogus = 2\n");
+    assert_issue(&error, ValidationCode::UnknownStrategyParameter, "bogus");
+
+    let error = validate_strategy("tls_custom", "");
+    assert_issue(
+        &error,
+        ValidationCode::UnknownStrategyId,
+        "strategies[0].id",
+    );
+}
+
+#[test]
+fn non_finite_strategy_parameters_are_rejected() {
+    let mut bundle = valid_bundle();
+    bundle
+        .strategies
+        .get_mut(0)
+        .expect("fixture has a strategy")
+        .parameters
+        .insert("repeat".to_owned(), toml::Value::Float(f64::NAN));
+
+    let error = validate_bundle(&bundle).expect_err("NaN parameters must not activate");
+    assert_issue(&error, ValidationCode::InvalidStrategyParameter, "repeat");
+}
+
+#[test]
+fn non_integer_version_diagnostic_keeps_its_span() {
+    let service = SERVICE.replace("version = 1", "version = \"one\"");
+    match ConfigBundle::from_toml_strs(&service, DOMAINS, STRATEGIES).unwrap_err() {
+        ConfigError::Parse { line, column, .. } => {
+            assert_eq!(line, Some(1));
+            assert!(column.is_some(), "the parser must report a column");
+        }
+        other => panic!("expected a parse error, got {other}"),
+    }
 }

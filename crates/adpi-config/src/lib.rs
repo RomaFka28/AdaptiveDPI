@@ -25,7 +25,9 @@ pub use schema::{
     UpdatePolicy, UpdateSource, DOMAINS_FILE, MVP_TCP_PORTS, SCHEMA_VERSION, SERVICE_FILE,
     STRATEGIES_FILE,
 };
-pub use store::{ConfigStore, FileConfigStore, ReloadReport, SystemClock, ACTIVE_FILE_NAME};
+pub use store::{
+    ConfigStore, FileConfigStore, ReloadReport, SystemClock, ACTIVE_FILE_NAME, LOCK_FILE_NAME,
+};
 pub use validate::{validate_bundle, ValidationCode, ValidationError, ValidationIssue};
 
 /// Result type used by configuration loading, validation and persistence.
@@ -67,6 +69,10 @@ pub enum ConfigError {
         file: &'static str,
         /// Parser message, including the offending field when available.
         message: String,
+        /// One-based line of the offending token, when the parser reported a span.
+        line: Option<usize>,
+        /// One-based column of the offending token, when the parser reported a span.
+        column: Option<usize>,
     },
     /// The document declares a schema version this build does not understand.
     UnsupportedVersion {
@@ -77,6 +83,11 @@ pub enum ConfigError {
     },
     /// Semantic validation rejected the candidate.
     Validation(ValidationError),
+    /// The cooperative configuration lock is held by another process.
+    Locked {
+        /// Lock file that already exists.
+        path: PathBuf,
+    },
     /// Another writer replaced the persisted snapshot since this store opened it.
     StaleState {
         /// Snapshot path whose contents changed.
@@ -91,12 +102,49 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
-    pub(crate) fn parse(file: &'static str, source: toml::de::Error) -> Self {
+    pub(crate) fn parse(file: &'static str, source: toml::de::Error, document: &str) -> Self {
+        Self::parse_shifted(file, source, document, 0)
+    }
+
+    /// Like `ConfigError::parse`, but compensates for lines added to a legacy
+    /// document before it was re-parsed.
+    pub(crate) fn parse_shifted(
+        file: &'static str,
+        source: toml::de::Error,
+        document: &str,
+        line_shift: usize,
+    ) -> Self {
+        let (line, column) = source.span().map_or((None, None), |span| {
+            let (line, column) = line_column(document, span.start);
+            (Some(line.saturating_sub(line_shift).max(1)), Some(column))
+        });
         Self::Parse {
             file,
             message: source.message().to_owned(),
+            line,
+            column,
         }
     }
+
+    pub(crate) fn parse_message(file: &'static str, message: impl Into<String>) -> Self {
+        Self::Parse {
+            file,
+            message: message.into(),
+            line: None,
+            column: None,
+        }
+    }
+}
+
+fn line_column(document: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(document.len());
+    let prefix = document.get(..offset).unwrap_or(document);
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+    let column = document
+        .get(line_start..offset)
+        .map_or(1, |text| text.chars().count() + 1);
+    (line, column)
 }
 
 impl fmt::Display for ConfigError {
@@ -107,9 +155,24 @@ impl fmt::Display for ConfigError {
                 "configuration I/O failed for {}: {source}",
                 path.display()
             ),
-            Self::Parse { file, message } => {
-                write!(f, "{file} is not valid configuration: {message}")
+            Self::Parse {
+                file,
+                message,
+                line,
+                column,
+            } => {
+                write!(f, "{file} is not valid configuration: {message}")?;
+                match (line, column) {
+                    (Some(line), Some(column)) => write!(f, " (line {line}, column {column})"),
+                    (Some(line), None) => write!(f, " (line {line})"),
+                    _ => Ok(()),
+                }
             }
+            Self::Locked { path } => write!(
+                f,
+                "configuration is locked by another process: {}",
+                path.display()
+            ),
             Self::UnsupportedVersion { file, found } => {
                 write!(f, "{file} declares unsupported schema version {found}")
             }
@@ -134,6 +197,7 @@ impl std::error::Error for ConfigError {
             Self::Io { source, .. } => Some(source),
             Self::Validation(error) => Some(error),
             Self::Parse { .. }
+            | Self::Locked { .. }
             | Self::UnsupportedVersion { .. }
             | Self::StaleState { .. }
             | Self::VersionOverflow => None,
