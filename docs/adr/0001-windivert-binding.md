@@ -104,6 +104,9 @@ reqrypt.org: HTML-документация может отставать от т
 Аналогично зафиксированы `WINDIVERT_IPHDR` (20), `WINDIVERT_TCPHDR` (20),
 `WINDIVERT_UDPHDR` (8), `WINDIVERT_IPV6HDR` (40), `WINDIVERT_DATA_FLOW` (64),
 `WINDIVERT_DATA_SOCKET` (64), `WINDIVERT_DATA_REFLECT` (32) и `OVERLAPPED` (32).
+`Overlapped` повторяет x64-layout (32 байта, `h_event` на смещении 24) и не
+реализует `Copy`/`Clone`, чтобы значение нельзя было продублировать, пока
+overlapped I/O не завершён.
 У первого байта IP-заголовков младший ниббл — это `HdrLength`/`TrafficClass0`,
 старший — `Version`: `version() == byte >> 4`, `header_length() == byte & 0x0f`.
 Это закреплено тестами `header_bitfields_are_lsb_first` и
@@ -116,8 +119,14 @@ reqrypt.org: HTML-документация может отставать от т
 1. Передавать NUL-терминированную ANSI-строку, живущую на время вызова
    (`CString`); интерьерный NUL — ошибка (`NulError`), а не обрезание фильтра.
 2. Считать `Handle` валидным только после успешного `WinDivertOpen`; null и
-   `INVALID_HANDLE_VALUE` (`usize::MAX as Handle`) — ошибка. Закрывать handle
-   ровно один раз; повторный `WinDivertClose` — UB на уровне контракта.
+   `INVALID_HANDLE_VALUE` (`usize::MAX as Handle`) — ошибка. Handle обязан
+   закрывать ровно один раз его владелец — через RAII (`Drop`) или
+   идемпотентную обёртку, которая принимает handle по значению и обнуляет его
+   после первого закрытия. Повторный `WinDivertClose` с уже закрытым значением
+   сам по себе не UB: WinDivert вернёт `FALSE`, а `GetLastError` —
+   `ERROR_INVALID_HANDLE` (6). Реальный риск другой: значение handle может быть
+   переиспользовано ядром, и запоздалый close закроет чужой ресурс. Поэтому
+   «закрыть один раз» — требование владения, а не защита от UB внутри WinDivert.
 3. Гарантировать, что буфер пакета валиден для заявленной длины, а
    `*_len`-указатели доступны на запись; буферы `WinDivertSend*` только
    читаются.
@@ -130,6 +139,12 @@ reqrypt.org: HTML-документация может отставать от т
    `WinDivertRecv`.
 7. Не выходить за пределы `Address`/`Overlapped`: структуры передаются по
    указателю, и Rust не проверяет их валидность.
+8. `Overlapped`, переданный в `WinDivertRecvEx`/`WinDivertSendEx`, обязан быть
+   закреплён в памяти (например, `Box<Overlapped>` или `Pin`) и жить до
+   завершения I/O: ядро асинхронно пишет в `Internal`/`InternalHigh` и читает
+   `h_event`. Копировать или перемещать значение после передачи нельзя,
+   поэтому binding намеренно не реализует для `Overlapped` `Copy`/`Clone`;
+   тест `overlapped_is_not_copy` это фиксирует.
 
 ## Лицензия
 
@@ -228,7 +243,9 @@ DLL и импорт-библиотеки; явная LGPL-позиция; `unsaf
 отложена до Task 10; при смене версии WinDivert нужно править layout-тесты.
 
 **Нейтрально:** MSVC остаётся best-effort; ABI x64 одинаков, но приоритет и
-проверки — за GNU-сборкой.
+проверки — за GNU-сборкой. Джоб `build-msvc` идёт с `continue-on-error`, не
+входит в обязательные checks и не блокирует merge; перевод в обязательные —
+отдельное решение.
 
 ## Ссылки
 

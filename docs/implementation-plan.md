@@ -6,7 +6,7 @@
 
 **Architecture:** Один WinDivert handle и один сервисный процесс. Чистое Rust-ядро отделено от Windows-адаптера; решения принимаются по FlowKey и домену, преобразования пакетов являются чистыми функциями, а любой сбой переводит поток в passthrough.
 
-**Tech Stack:** Rust 1.83+, локальный target x86_64-pc-windows-gnu + MinGW, Tokio, windows-service, официальный WinDivert 2.2 (binding фиксируется ADR Task 9), serde/serde_json, thiserror, proptest, insta, GitHub Actions на Windows. MSVC — опциональный CI target, не обязателен для локальной разработки.
+**Tech Stack:** Rust 1.83+, локальный target x86_64-pc-windows-gnu + MinGW, Tokio, windows-service, официальный WinDivert 2.2 (binding фиксируется ADR Task 9), serde/serde_json, thiserror, proptest, insta, GitHub Actions на Windows. MSVC — best-effort CI target (`continue-on-error`), не обязателен для локальной разработки и не блокирует merge (принятое решение ADR Task 9).
 
 **Spec:** [docs/spec.md](spec.md)
 
@@ -120,7 +120,7 @@
 
 - [ ] **Step 4: Добавить CI skeleton**
 
-Обязательные jobs: fmt, clippy, test и build для `x86_64-pc-windows-gnu`. MSVC build добавляется как обязательный только после ADR Task 9; до этого он best-effort. Драйверные тесты не запускать.
+Обязательные jobs: fmt, clippy, test и build для `x86_64-pc-windows-gnu`. MSVC build остаётся best-effort (`continue-on-error`) и не блокирует merge; решение зафиксировано ADR Task 9. Драйверные тесты не запускать.
 
 - [ ] **Step 5: Запустить полный CI и подтвердить GREEN**
 

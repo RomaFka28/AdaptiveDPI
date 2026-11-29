@@ -22,8 +22,13 @@
 //!
 //! * Every `*const c_char` filter is a NUL-terminated ANSI string that outlives
 //!   the call (use `std::ffi::CString`).
-//! * A `Handle` returned by `WinDivertOpen` is valid until it is closed exactly
-//!   once. Null and `usize::MAX as Handle` (`INVALID_HANDLE_VALUE`) mean failure.
+//! * A `Handle` returned by `WinDivertOpen` is valid until its owner closes it
+//!   exactly once. Null and `usize::MAX as Handle` (`INVALID_HANDLE_VALUE`) mean
+//!   failure. Closing a stale handle is not undefined behaviour inside
+//!   WinDivert (it returns `FALSE` with `ERROR_INVALID_HANDLE`), but the value
+//!   may have been reused by the kernel, so a late close can hit an unrelated
+//!   resource. Close through RAII (`Drop`) or an idempotent wrapper that takes
+//!   the handle by value and clears it after the first close.
 //! * Packet pointers are valid for the stated length, and `*_len` out-pointers
 //!   are writable. Buffers passed to `WinDivertSend*` are only read.
 //! * `GetLastError` must be read immediately after a `FALSE` return, before any
@@ -32,6 +37,11 @@
 //!   `WinDivertHelperCalcChecksums` is called.
 //! * A handle is not shared between threads without external synchronisation in
 //!   the adapter.
+//! * An `Overlapped` passed to `WinDivertRecvEx`/`WinDivertSendEx` stays pinned
+//!   in place and alive until that I/O completes. The kernel writes
+//!   `Internal`/`InternalHigh` and reads `h_event` asynchronously, so keep the
+//!   value in a `Box`/`Pin` and never copy or move it; `Overlapped` is
+//!   deliberately not `Copy`/`Clone`.
 
 #![allow(non_snake_case)] // Foreign item names must match the C exports exactly.
 #![allow(clippy::too_many_arguments)] // `WinDivertRecvEx`/`SendEx` take eight C arguments.
@@ -374,8 +384,18 @@ impl Address {
 /// Windows `OVERLAPPED`, needed by `WinDivertRecvEx`/`WinDivertSendEx`.
 ///
 /// Only the x64 layout is modelled: 32 bytes, `h_event` at offset 24.
+///
+/// # Lifetime
+///
+/// The kernel writes `Internal`/`InternalHigh` and reads `h_event` while an
+/// overlapped I/O is pending, so the value must stay pinned at one address and
+/// alive until the operation completes. Keep it in a `Box` (or `Pin`) owned by
+/// the same state machine that owns the handle.
+///
+/// `Overlapped` is deliberately **not** `Copy` or `Clone`: duplicating it
+/// creates two values that both look like they own the same pending I/O.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Overlapped {
     /// `Internal`: reserved for the I/O manager.
     pub internal: usize,
@@ -444,7 +464,8 @@ pub struct Ipv6Hdr {
     pub traffic_class0_and_version: u8,
     /// `FlowLabel0:4 | TrafficClass1:4`.
     pub flow_label0_and_traffic_class1: u8,
-    /// `FlowLabel1`: high 16 bits of the flow label.
+    /// `FlowLabel1`: low 16 bits of the 20-bit flow label; `FlowLabel0` holds
+    /// bits 19..16.
     pub flow_label1: u16,
     /// Payload length.
     pub length: u16,
