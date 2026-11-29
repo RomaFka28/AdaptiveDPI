@@ -20,6 +20,13 @@ pub const DEFAULT_BREAKER_WINDOW: Duration = Duration::from_secs(60);
 /// Время Open до half-open пробы по умолчанию.
 pub const DEFAULT_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Максимальное время жизни half-open пробы по умолчанию.
+///
+/// Если исход пробы не пришёл за это время, она освобождается и следующее
+/// решение может снова попробовать half-open. Дедлайн детерминирован: он
+/// отсчитывается от момента выдачи пробы.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Максимум переключений на домен в час по умолчанию.
 pub const DEFAULT_MAX_SWITCHES_PER_HOUR: u32 = 6;
 
@@ -92,7 +99,7 @@ pub struct Breaker {
     config: BreakerConfig,
     state: CircuitBreaker,
     failures: VecDeque<Duration>,
-    probe_in_flight: bool,
+    probe_deadline: Option<Duration>,
     last_change: Duration,
 }
 
@@ -104,7 +111,7 @@ impl Breaker {
             config,
             state: CircuitBreaker::Closed,
             failures: VecDeque::new(),
-            probe_in_flight: false,
+            probe_deadline: None,
             last_change: Duration::ZERO,
         }
     }
@@ -132,16 +139,28 @@ impl Breaker {
         u32::try_from(count).unwrap_or(u32::MAX)
     }
 
+    /// Возвращает дедлайн выданной half-open пробы.
+    ///
+    /// None означает, что пробы нет. После дедлайна проба считается
+    /// истёкшей и освобождается при следующей проверке.
+    #[must_use]
+    pub const fn probe_deadline(&self) -> Option<Duration> {
+        self.probe_deadline
+    }
+
     /// Возвращает true, если вызов permits сейчас может разрешить работу.
     ///
     /// В отличие от permits не меняет состояние и не занимает half-open пробу.
     /// Нужен, чтобы не расходовать пробу на решение, которое всё равно станет
-    /// Direct.
+    /// Direct. Истёкшая проба считается свободной.
     #[must_use]
     pub fn ready(&self, now: Duration) -> bool {
         match self.state {
             CircuitBreaker::Closed => true,
-            CircuitBreaker::HalfOpen => !self.probe_in_flight,
+            CircuitBreaker::HalfOpen => match self.probe_deadline {
+                Some(deadline) => now >= deadline,
+                None => true,
+            },
             CircuitBreaker::Open(until) => now >= until,
         }
     }
@@ -156,10 +175,10 @@ impl Breaker {
         match self.state {
             CircuitBreaker::Closed => true,
             CircuitBreaker::HalfOpen => {
-                if self.probe_in_flight {
+                if self.probe_deadline.is_some_and(|deadline| now < deadline) {
                     false
                 } else {
-                    self.probe_in_flight = true;
+                    self.probe_deadline = Some(now.saturating_add(DEFAULT_PROBE_TIMEOUT));
                     true
                 }
             }
@@ -178,7 +197,7 @@ impl Breaker {
 
         self.set_state(CircuitBreaker::Closed, now);
         self.failures.clear();
-        self.probe_in_flight = false;
+        self.probe_deadline = None;
     }
 
     /// Учитывает отказ и сообщает, открылся ли breaker этим вызовом.
@@ -209,13 +228,19 @@ impl Breaker {
         false
     }
 
-    /// Переводит истёкший Open в HalfOpen.
+    /// Переводит истёкший Open в HalfOpen и освобождает истёкшую пробу.
     fn refresh(&mut self, now: Duration) {
-        if let CircuitBreaker::Open(until) = self.state {
-            if now >= until {
+        match self.state {
+            CircuitBreaker::Open(until) if now >= until => {
                 self.set_state(CircuitBreaker::HalfOpen, now);
-                self.probe_in_flight = false;
+                self.probe_deadline = None;
             }
+            CircuitBreaker::HalfOpen
+                if self.probe_deadline.is_some_and(|deadline| now >= deadline) =>
+            {
+                self.probe_deadline = None;
+            }
+            _ => {}
         }
     }
 
@@ -223,7 +248,7 @@ impl Breaker {
     fn open(&mut self, now: Duration) {
         let until = now.saturating_add(self.config.cooldown);
         self.set_state(CircuitBreaker::Open(until), now);
-        self.probe_in_flight = false;
+        self.probe_deadline = None;
     }
 
     /// Запоминает состояние и момент перехода.

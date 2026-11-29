@@ -556,6 +556,226 @@ fn a_blocked_domain_does_not_consume_the_global_probe() {
 }
 
 #[test]
+fn half_open_probe_expires_without_an_outcome() {
+    let mut breaker = Breaker::new(BreakerConfig::default());
+    for second in 1..=3 {
+        breaker.record_failure(Duration::from_secs(second));
+    }
+
+    assert!(breaker.permits(Duration::from_secs(63)));
+    // The default probe deadline is 10 s after the probe starts.
+    assert!(!breaker.permits(Duration::from_secs(72)));
+    assert!(
+        breaker.ready(Duration::from_secs(73)),
+        "an unanswered probe must expire"
+    );
+    assert!(breaker.permits(Duration::from_secs(73)));
+    assert!(
+        !breaker.permits(Duration::from_secs(73)),
+        "the fresh probe is in flight again"
+    );
+}
+
+#[test]
+fn expired_probe_lets_a_new_flow_probe() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(30), &example, &candidates, Duration::from_secs(63)),
+        Decision::Apply(candidates[0].clone())
+    );
+    assert_eq!(
+        selector.decide(&flow(31), &example, &candidates, Duration::from_secs(64)),
+        Decision::Direct,
+        "the probe is still in flight"
+    );
+    assert_eq!(
+        selector.decide(&flow(31), &example, &candidates, Duration::from_secs(72)),
+        Decision::Direct
+    );
+    assert_eq!(
+        selector.decide(&flow(31), &example, &candidates, Duration::from_secs(73)),
+        Decision::Apply(candidates[0].clone()),
+        "an expired probe lets a new flow probe"
+    );
+}
+
+#[test]
+fn a_pinned_flow_does_not_consume_the_domain_probe() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    let pinned = flow(32);
+    assert_eq!(
+        selector.decide(&pinned, &example, &candidates, Duration::ZERO),
+        Decision::Apply(candidates[0].clone())
+    );
+
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&pinned, &example, &candidates, Duration::from_secs(63)),
+        Decision::Apply(candidates[0].clone()),
+        "a pinned retransmission keeps its strategy"
+    );
+    assert_eq!(
+        selector.decide(&flow(33), &example, &candidates, Duration::from_secs(63)),
+        Decision::Apply(candidates[0].clone()),
+        "the domain probe is still available for a new flow"
+    );
+    assert_eq!(
+        selector.decide(&flow(34), &example, &candidates, Duration::from_secs(63)),
+        Decision::Direct,
+        "the new flow consumed the probe"
+    );
+}
+
+#[test]
+fn a_pinned_flow_survives_a_half_open_probe_in_flight() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    let pinned = flow(35);
+    assert_eq!(
+        selector.decide(&pinned, &example, &candidates, Duration::ZERO),
+        Decision::Apply(candidates[0].clone())
+    );
+
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(36), &example, &candidates, Duration::from_secs(63)),
+        Decision::Apply(candidates[0].clone()),
+        "a new flow starts the half-open probe"
+    );
+    assert_eq!(
+        selector.decide(&pinned, &example, &candidates, Duration::from_secs(63)),
+        Decision::Apply(candidates[0].clone()),
+        "the pinned flow must not become Direct during HalfOpen"
+    );
+    assert_eq!(
+        selector.decide(&pinned, &example, &candidates, Duration::from_secs(64)),
+        Decision::Apply(candidates[0].clone())
+    );
+    assert_eq!(
+        selector.decide(&flow(37), &example, &candidates, Duration::from_secs(64)),
+        Decision::Direct,
+        "the pinned flow did not consume another probe"
+    );
+}
+
+#[test]
+fn a_pinned_flow_does_not_consume_the_global_probe() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    let healthy = domain("healthy.example");
+    let pinned = flow(38);
+
+    selector.ensure_domain(&healthy, &candidates, Duration::ZERO);
+    assert_eq!(
+        selector.decide(&pinned, &healthy, &candidates, Duration::ZERO),
+        Decision::Apply(candidates[0].clone())
+    );
+
+    for example in [
+        domain("a.example"),
+        domain("b.example"),
+        domain("c.example"),
+    ] {
+        selector.ensure_domain(&example, &candidates, Duration::ZERO);
+        for second in 0..3 {
+            selector.record_failure(
+                &example,
+                &candidates[0],
+                millis(5),
+                Duration::from_secs(100 + second),
+            );
+        }
+    }
+    assert_eq!(
+        selector.global_breaker().state(),
+        CircuitBreaker::Open(Duration::from_secs(162))
+    );
+
+    assert_eq!(
+        selector.decide(&pinned, &healthy, &candidates, Duration::from_secs(162)),
+        Decision::Apply(candidates[0].clone()),
+        "the pinned flow keeps working once the global cooldown expires"
+    );
+    assert_eq!(
+        selector.decide(&flow(39), &healthy, &candidates, Duration::from_secs(162)),
+        Decision::Apply(candidates[0].clone()),
+        "the global probe is still available to a new flow"
+    );
+    assert_eq!(selector.global_breaker().state(), CircuitBreaker::HalfOpen);
+    assert_eq!(
+        selector.decide(&flow(40), &healthy, &candidates, Duration::from_secs(163)),
+        Decision::Direct
+    );
+    assert_eq!(
+        selector.decide(&pinned, &healthy, &candidates, Duration::from_secs(163)),
+        Decision::Apply(candidates[0].clone()),
+        "the pinned flow must not become Direct while the global probe is in flight"
+    );
+}
+
+#[test]
+fn a_pin_is_dropped_when_its_strategy_leaves_the_candidates() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let example = domain("example.com");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    let pinned = flow(41);
+    assert_eq!(
+        selector.decide(&pinned, &example, &candidates, Duration::ZERO),
+        Decision::Apply(candidates[0].clone())
+    );
+
+    let replacement = [strategy("fake_tls")];
+    assert_eq!(
+        selector.decide(&pinned, &example, &replacement, Duration::from_secs(1)),
+        Decision::Apply(candidates[1].clone()),
+        "a pin that is no longer a candidate must not be applied"
+    );
+    assert_eq!(
+        selector.pinned_strategy(&pinned),
+        Some(&candidates[1]),
+        "the flow is re-pinned to a current candidate"
+    );
+}
+
+#[test]
 fn unknown_domain_returns_direct_without_state() {
     let mut selector = Selector::new(SelectionPolicy::default());
     let unknown = domain("unknown.example");

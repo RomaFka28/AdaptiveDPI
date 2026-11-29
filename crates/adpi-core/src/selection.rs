@@ -129,11 +129,16 @@ impl Selector {
         state
     }
 
-    /// Принимает решение по первому пакету потока.
+    /// Принимает решение по пакету потока.
     ///
     /// Поток привязывается к выбранной стратегии до complete_handshake. Если
-    /// глобальный или доменный breaker запрещает работу, возвращается Direct и
-    /// поток не привязывается. Отсутствие кандидатов также даёт Direct.
+    /// глобальный или доменный breaker открыт, возвращается Direct и поток не
+    /// привязывается. Отсутствие кандидатов также даёт Direct.
+    ///
+    /// Уже привязанный поток не участвует в half-open: повторный или
+    /// ретранслированный пакет продолжает ту же стратегию, не расходуя новую
+    /// пробу. HalfOpen сам по себе не переводит такой поток в Direct; это
+    /// делают только открытый breaker или исчезновение стратегии из кандидатов.
     pub fn decide(
         &mut self,
         flow: &FlowKey,
@@ -141,6 +146,23 @@ impl Selector {
         candidates: &[StrategyId],
         now: Duration,
     ) -> Decision {
+        if let Some(pinned) = self.pins.get(flow).cloned() {
+            if !candidates.contains(&pinned) {
+                // Стратегия исчезла из конфигурации: привязка недействительна.
+                self.pins.remove(flow);
+            } else {
+                let domain_blocked = self
+                    .domains
+                    .get(domain)
+                    .is_some_and(|state| state.is_blocked(now));
+                return if domain_blocked || self.global.state().blocks(now) {
+                    Decision::Direct
+                } else {
+                    Decision::Apply(pinned)
+                };
+            }
+        }
+
         if !self.global.ready(now) {
             return Decision::Direct;
         }
@@ -148,14 +170,6 @@ impl Selector {
         if candidates.is_empty() {
             self.ensure_domain(domain, candidates, now);
             return Decision::Direct;
-        }
-
-        if let Some(pinned) = self.pins.get(flow).cloned() {
-            let domain_allows = self.ensure_domain(domain, candidates, now).permits(now);
-            if !domain_allows || !self.global.permits(now) {
-                return Decision::Direct;
-            }
-            return Decision::Apply(pinned);
         }
 
         let policy = self.policy;

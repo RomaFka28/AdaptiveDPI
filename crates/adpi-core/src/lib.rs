@@ -22,7 +22,7 @@ pub mod traits;
 pub use breaker::{
     Breaker, BreakerConfig, CircuitBreaker, SwitchBudget, DEFAULT_BREAKER_COOLDOWN,
     DEFAULT_BREAKER_FAILURES, DEFAULT_BREAKER_WINDOW, DEFAULT_MAX_SWITCHES_PER_HOUR,
-    DEFAULT_SWITCH_WINDOW,
+    DEFAULT_PROBE_TIMEOUT, DEFAULT_SWITCH_WINDOW,
 };
 pub use classify::{
     classify_by_ip, classify_payload, Classification, ClassificationEvidence, DomainMatch,

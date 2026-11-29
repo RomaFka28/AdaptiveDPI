@@ -105,11 +105,6 @@ impl DomainState {
         self.breaker.state().blocks(now)
     }
 
-    /// Проверяет breaker домена и при необходимости переводит его в HalfOpen.
-    pub(crate) fn permits(&mut self, now: Duration) -> bool {
-        self.breaker.permits(now)
-    }
-
     /// Добавляет новых кандидатов и чинит текущую стратегию после смены правил.
     ///
     /// Если текущая стратегия исчезла из списка, домен возвращается к первому
