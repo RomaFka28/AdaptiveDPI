@@ -5,6 +5,6 @@
 mod commands;
 
 pub use commands::{
-    parse, render_help, run_with_transport, Cli, CliCommand, CliError, ExitCode,
+    parse, render_help, run_with_output, run_with_transport, Cli, CliCommand, CliError, ExitCode,
     ServiceInstallPlan, ServiceUninstallPlan,
 };

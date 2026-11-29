@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "adpi-config",
  "adpi-ipc",
+ "adpi-model",
  "serde_json",
 ]
 

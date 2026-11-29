@@ -21,6 +21,8 @@ fn help_lists_only_implemented_commands() {
         assert!(help.contains(command), "missing {command}");
     }
     assert!(!help.contains("start-service"));
+    assert!(help.contains("--json"));
+    assert!(help.contains("exit codes"));
 }
 
 #[test]
@@ -61,4 +63,12 @@ fn malformed_arguments_are_usage_errors() {
     assert!(parse(["adpi", "config"]).is_err());
     assert!(parse(["adpi", "domains", "add"]).is_err());
     assert!(parse(["adpi", "log-tail", "not-a-number"]).is_err());
+}
+
+#[test]
+fn rejects_empty_domains_and_oversized_log_tail() {
+    assert!(parse(["adpi", "domains", "add", ""]).is_err());
+    assert!(parse(["adpi", "probe", ""]).is_err());
+    assert!(parse(["adpi", "log-tail", "0"]).is_err());
+    assert!(parse(["adpi", "log-tail", "10001"]).is_err());
 }
