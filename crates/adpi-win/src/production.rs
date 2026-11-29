@@ -1,0 +1,1377 @@
+//! Production composition root for the WinDivert data path.
+//!
+//! One [DataPath] owns exactly one loaded WinDivert module, one adapter handle
+//! and one packet thread. Startup runs in the order loader -> adapter ->
+//! pipeline: the module is validated and loaded first, the adapter opens the
+//! handle from the loaded function table second, and the runtime policy and
+//! packet thread are created last.
+//!
+//! # Module lifetime
+//!
+//! [LoadedWinDivert::binding] is unsafe and returns a Copy table of code
+//! pointers. Those pointers become invalid as soon as [LoadedWinDivert] is
+//! dropped, so this module keeps the loader in [DataPath] for the whole adapter
+//! lifetime and releases it only after the adapter is closed and the packet
+//! thread is joined. [DataPath] stores the loader and the thread in Options so
+//! [DataPath::stop] can drop and join them in that order; a Drop impl routes
+//! every implicit teardown through the same path. If closing the handle fails
+//! (CloseOutcome::Failed, the driver did not leave recv within the fail-open
+//! budget), the loader and the thread are deliberately leaked: a late recv must
+//! never jump into an unloaded module, and docs/spec.md requires the service to
+//! terminate the process in that state.
+//!
+//! # Fail-open
+//!
+//! The pipeline already sends the original packet when classification, policy
+//! or a strategy fails, and it never retries a partial delivery. Source errors
+//! follow the [RecoverableSourceError] contract: Overloaded and a single Recv
+//! failure keep the loop reading (the adapter watchdog closes the handle after
+//! a sustained series), while a terminal error ends capture. Ending capture
+//! closes the handle, which returns every pending packet to the network and
+//! restores the ordinary direct path; it is not a kill switch because a
+//! recoverable error never reaches that branch. A sink error is already
+//! accounted for by the pipeline (one fallback attempt, no duplicates); the
+//! loop keeps running because the adapter closes the handle itself when send
+//! failures become systematic.
+//!
+//! # Fatal close
+//!
+//! The first close outcome is sticky and is recorded by whichever side closes
+//! first, stop or the packet thread. [CloseOutcome::Failed] means recv did not
+//! leave the driver within the fail-open budget and captured packets may be
+//! lost. That state is exposed through [DataPath::is_failed] and
+//! [DataPath::close_outcome] (and the same methods on [DataPathControl]);
+//! pause and resume return [DataPathError::CloseFailed] instead of the normal
+//! [DataPathError::Stopped]. The loader and the packet thread stay alive on
+//! purpose, so the module is never released under a live call; the caller must
+//! terminate the process (docs/spec.md 6.3).
+//!
+//! # Pause and resume
+//!
+//! [DataPath::pause] sets the pipeline maintenance mode through an atomic flag
+//! that the packet thread reads before the next run_next cycle. It does not
+//! close or drain the driver queue and it does not inject packets: packets that
+//! are already captured are still returned to the network through the same
+//! handle, and after the pause is applied every packet goes direct unchanged.
+//! A recv that is already blocked in the driver can still process one packet in
+//! the previous mode; the state transition itself is immediate and observable.
+//! [DataPath::resume] clears the flag without reopening the handle or dropping
+//! flow state.
+//!
+//! # Resolver
+//!
+//! The composition starts with an empty [InMemoryResolver] as a fail-safe
+//! placeholder. No DNS data is consulted, so a packet whose domain was not
+//! classified from its own handshake stays direct. Wiring the DNS cache into
+//! the resolver is Task 10; this task deliberately does not add a resolver.
+//!
+//! # Packet-loop panic
+//!
+//! The packet loop catches a panic from pause/resume or run_next. A panic is a
+//! fatal data path state: the handle is closed in cleanup, the fatal flag is
+//! set so [DataPath::is_failed] reports it, and stop then releases the loader
+//! normally (the panic unwound the thread, so recv is not in flight). Cleanup
+//! is guarded by its own catch_unwind so a second panic cannot skip the close.
+//!
+//! # Testability
+//!
+//! [start_with_factory] accepts a [DataPathFactory], so tests inject a fake
+//! loader, adapter and source/sink pair. The crate never opens a real handle in
+//! unit tests and never loads a vendor DLL there.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use adpi_config::{
+    ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig, SystemClock,
+};
+use adpi_core::resolver::InMemoryResolver;
+use adpi_core::selection::{SelectionPolicy, SelectorController};
+use adpi_core::{
+    BreakerConfig, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig, PipelineError,
+    PipelineStep,
+};
+use adpi_model::{DomainName, StrategyId};
+use adpi_strategies::Strategy;
+
+use crate::divert::{
+    AdapterStats, CloseOutcome, DivertError, WindowsPacketSink, WindowsPacketSource,
+};
+use crate::metrics::LocalMetrics;
+use crate::windivert_loader::{load_from_install_root, LoadedWinDivert, LoaderError};
+
+/// Name of the packet thread, visible in a crash dump and a debugger.
+pub const PACKET_THREAD_NAME: &str = "adpi-datapath";
+
+/// Caller-supplied production data path inputs.
+///
+/// The install root is the directory that contains WinDivert.dll and
+/// WinDivert64.sys. It is a caller decision, not a configuration value: the
+/// loader validates it as a trust anchor and the configuration schema has no
+/// field for it.
+#[derive(Clone, Debug)]
+pub struct DataPathConfig {
+    /// Validated configuration used for the filter, policy and strategies.
+    pub config: ConfigBundle,
+    /// Directory that contains the official WinDivert DLL and driver.
+    pub install_root: PathBuf,
+}
+
+/// Why the production data path could not start or could not change state.
+#[derive(Debug)]
+pub enum DataPathError {
+    /// The loader rejected the install root, the DLL or the driver version.
+    Loader(LoaderError),
+    /// WinDivertOpen or the handle parameter setup failed.
+    Adapter(DivertError),
+    /// The configuration cannot be turned into a runtime policy.
+    ///
+    /// The message names the offending strategy, parameter or rule, so an
+    /// operator can fix the configuration instead of guessing.
+    Policy(String),
+    /// The packet thread could not be spawned.
+    Thread(io::Error),
+    /// The data path is fatally degraded and must be terminated.
+    ///
+    /// Either the driver did not leave recv within the fail-open budget (the
+    /// module may still be in use, so the loader is kept alive on purpose), or
+    /// the packet loop panicked. Either way the service must stop or terminate
+    /// the process (docs/spec.md 6.3).
+    CloseFailed,
+    /// The data path is already stopped; pause and resume are refused.
+    Stopped,
+}
+
+impl fmt::Display for DataPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Loader(error) => write!(f, "WinDivert loader failed: {error}"),
+            Self::Adapter(error) => write!(f, "WinDivert adapter failed: {error}"),
+            Self::Policy(message) => write!(f, "runtime policy is invalid: {message}"),
+            Self::Thread(error) => write!(f, "packet thread could not start: {error}"),
+            Self::CloseFailed => {
+                f.write_str("the data path is fatally degraded; the process must terminate")
+            }
+            Self::Stopped => f.write_str("the data path is stopped"),
+        }
+    }
+}
+
+impl std::error::Error for DataPathError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Loader(error) => Some(error),
+            Self::Adapter(error) => Some(error),
+            Self::Thread(error) => Some(error),
+            Self::Policy(_) | Self::CloseFailed | Self::Stopped => None,
+        }
+    }
+}
+
+/// Immutable runtime policy built from a configuration bundle.
+///
+/// It is the exact snapshot the data path starts with: the pipeline settings,
+/// the selector policy and the per-domain strategy candidates. Task 5 replaces
+/// this snapshot at runtime through the control plane.
+///
+/// # Deferred: auto_switch
+///
+/// service.limits.auto_switch is intentionally not carried in this snapshot.
+/// Task 12 must consult it before recording handshake outcomes and keep
+/// automatic strategy switching disabled until then; this task does not change
+/// selection behaviour.
+#[derive(Clone, Debug)]
+pub struct RuntimePolicy {
+    /// Flow table, handshake budget and strategy registry for the pipeline.
+    pub pipeline: PipelineConfig,
+    /// Hysteresis, dwell time, switch budget and breaker thresholds.
+    pub selection: SelectionPolicy,
+    /// Exact allowlisted domain -> enabled strategy candidates.
+    ///
+    /// A domain that is absent here has no candidates, and the selector returns
+    /// Direct for it, which is the allowlist behaviour without a second matcher.
+    pub candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+    /// Human-readable notes about rules that cannot be represented safely.
+    ///
+    /// Such rules never widen capture or transformation; they only keep the
+    /// affected domain direct.
+    pub skipped_rules: Vec<String>,
+}
+
+/// Minimal loader contract needed by the composition root.
+///
+/// The blanket implementation for [LoadedWinDivert] forwards to its unsafe
+/// accessor; a fake implements it without any Win32 call. The trait method is
+/// unsafe for the same reason as the accessor: the returned table may only be
+/// used while the loader is alive.
+pub trait DataPathLoader {
+    /// Returns the resolved WinDivert function table.
+    ///
+    /// # Safety
+    ///
+    /// Every use of the returned table must end before this loader is dropped,
+    /// because dropping it releases the module that owns the code pointers.
+    unsafe fn binding(&self) -> crate::divert::WinDivertBinding;
+}
+
+impl DataPathLoader for LoadedWinDivert {
+    unsafe fn binding(&self) -> crate::divert::WinDivertBinding {
+        // SAFETY: the caller promises to keep this loader alive for the whole
+        // adapter lifetime; the composition root does exactly that.
+        unsafe { LoadedWinDivert::binding(self) }
+    }
+}
+
+/// Closable adapter handle shared by the control surface and the packet thread.
+///
+/// Closing must be idempotent and must wake a packet thread that is blocked in
+/// recv, exactly like the WinDivert adapter's close contract.
+///
+/// # Inert after close
+///
+/// Once close returns Closed or AlreadyClosed (or reports a sticky failure), no
+/// method on this handle may enter the loaded module again: no parameter
+/// get/set, no shutdown, no recv/send, no helper calls. Control clones may
+/// outlive [LoadedWinDivert], so an adapter that kept calling function pointers
+/// after close would jump into an unloaded image. The WinDivert adapter
+/// satisfies this because its closed channel clears the handle and every later
+/// operation returns Closed without touching the table.
+pub trait AdapterHandle: fmt::Debug + Send + Sync {
+    /// Closes the handle and reinjects everything that is still pending.
+    fn close(&self) -> CloseOutcome;
+
+    /// Returns true while the handle still accepts and returns packets.
+    fn is_open(&self) -> bool;
+
+    /// Returns true when a close ever failed, even if a later close reports
+    /// AlreadyClosed.
+    ///
+    /// The adapter's own close failure is transient by design (recv may return
+    /// and finish the close), but the failure itself is permanent evidence. The
+    /// composition root treats it as fatal so AlreadyClosed cannot hide it.
+    fn close_failed_sticky(&self) -> bool {
+        false
+    }
+
+    /// Returns the final adapter counters, when the adapter exposes them.
+    ///
+    /// The composition root publishes them once, after the successful close,
+    /// so the process metrics show real losses instead of disappearing with
+    /// the handle.
+    fn stats(&self) -> Option<AdapterStats> {
+        None
+    }
+}
+
+/// Recoverability contract for errors returned by the packet source.
+///
+/// The composition root keeps reading after a recoverable error and lets the
+/// adapter watchdog and close logic handle a sustained series. A terminal error
+/// ends capture: the loop closes the handle so the ordinary direct path resumes.
+pub trait RecoverableSourceError {
+    /// Returns true when the packet loop may keep reading after this error.
+    fn is_recoverable(&self) -> bool;
+}
+
+impl RecoverableSourceError for DivertError {
+    /// Recoverable: Overloaded (the bounded direct drain yielded to the driver)
+    /// and Recv (one failed recv; the adapter watchdog closes the handle itself
+    /// after a sustained series).
+    ///
+    /// Terminal: Closed (no reader can succeed), Open, Version, Param,
+    /// FilterNul (the handle was never usable) and Send (a send failure is not
+    /// a valid recv result and means the handle state is unknown).
+    fn is_recoverable(&self) -> bool {
+        match self {
+            Self::Overloaded | Self::Recv { .. } => true,
+            Self::FilterNul
+            | Self::Open { .. }
+            | Self::Version { .. }
+            | Self::Param { .. }
+            | Self::Send { .. }
+            | Self::Closed => false,
+        }
+    }
+}
+
+/// One opened adapter: the packet ports plus the close handle they share.
+pub struct OpenedAdapter<Source, Sink> {
+    /// Packet source consumed by the pipeline on the packet thread.
+    pub source: Source,
+    /// Packet sink used for both direct forwarding and injected packets.
+    pub sink: Sink,
+    /// Handle used by stop and by the packet thread to close and reinject.
+    pub handle: Arc<dyn AdapterHandle>,
+}
+
+/// Startup hooks that the composition root drives in order.
+///
+/// The production implementation is [WindowsDataPathFactory]; tests implement
+/// it with fakes so no module is loaded and no handle is opened.
+pub trait DataPathFactory {
+    /// Loader value whose lifetime the composition root owns.
+    type Loader: DataPathLoader;
+    /// Packet source used by the real pipeline.
+    type Source: PacketSource + Send + 'static;
+    /// Packet sink used by the real pipeline.
+    type Sink: PacketSink + Send + 'static;
+
+    /// Runs the loader stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [DataPathError::Loader] when the install root, the DLL or the
+    /// driver version is rejected.
+    fn load(&self, install_root: &Path) -> Result<Self::Loader, DataPathError>;
+
+    /// Runs the adapter stage against a live loader.
+    ///
+    /// # Safety
+    ///
+    /// The loader must outlive the returned adapter, its source and sink, and
+    /// every use of the WinDivert function table. [OpenedAdapter] carries no
+    /// lifetime, and the table is a Copy set of raw code pointers, so nothing
+    /// in the type system pins the adapter to the module. Callers must keep the
+    /// loader alive (for example in the owning [DataPath]) and close the
+    /// adapter before releasing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [DataPathError::Adapter] when the handle cannot be opened or
+    /// configured. The loader stays owned by the caller and is dropped after
+    /// this error.
+    ///
+    /// Calling it without an unsafe block must not compile:
+    ///
+    /// ~~~compile_fail
+    /// # use adpi_win::metrics::LocalMetrics;
+    /// # use adpi_win::production::{DataPathConfig, DataPathError, DataPathFactory};
+    /// # fn call<F: DataPathFactory>(
+    /// #     factory: &F,
+    /// #     loader: &F::Loader,
+    /// #     config: &DataPathConfig,
+    /// #     metrics: &LocalMetrics,
+    /// # ) -> Result<(), DataPathError> {
+    /// factory.open(loader, config, metrics)?;
+    /// # Ok(())
+    /// # }
+    /// ~~~
+    unsafe fn open(
+        &self,
+        loader: &Self::Loader,
+        config: &DataPathConfig,
+        metrics: &LocalMetrics,
+    ) -> Result<OpenedAdapter<Self::Source, Self::Sink>, DataPathError>;
+
+    /// Returns a hook that runs inside the packet thread before the controller
+    /// and pipeline are built.
+    ///
+    /// Production does nothing. Tests override it to panic inside the guarded
+    /// job body; a panic in the spawn wrapper happens before the job exists and
+    /// is covered by stop's join-error path.
+    fn packet_thread_hook(&self) -> Box<dyn FnOnce() + Send + 'static> {
+        Box::new(|| ())
+    }
+
+    /// Runs the pipeline job on a new thread.
+    ///
+    /// The default spawns a named std thread. Tests override it to force a
+    /// spawn failure or to hold the job until the test has changed state; the
+    /// composition root treats an error exactly like a real spawn failure.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the operating-system thread creation error.
+    fn spawn(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name(PACKET_THREAD_NAME.to_owned())
+            .spawn(job)
+    }
+}
+
+/// Shared state between [DataPath] and the packet thread.
+#[derive(Debug)]
+struct DataPathState {
+    handle: Arc<dyn AdapterHandle>,
+    metrics: LocalMetrics,
+    paused: AtomicBool,
+    stopping: AtomicBool,
+    /// Sticky fatal state: a failed close or a packet-loop panic.
+    fatal: AtomicBool,
+    /// Serializes running/paused/stopping transitions.
+    transition: Mutex<()>,
+    /// Serializes the actual close call without blocking outcome readers.
+    close_gate: Mutex<()>,
+    /// First close outcome. Sticky and never replaced by a later close.
+    outcome: Mutex<Option<CloseOutcome>>,
+}
+
+impl DataPathState {
+    fn new(handle: Arc<dyn AdapterHandle>, metrics: LocalMetrics) -> Self {
+        Self {
+            handle,
+            metrics,
+            paused: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            fatal: AtomicBool::new(false),
+            transition: Mutex::new(()),
+            close_gate: Mutex::new(()),
+            outcome: Mutex::new(None),
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Serializes pause, resume and mark_stopping.
+    ///
+    /// The check-then-set in pause must not race a stop: without the gate a
+    /// pause could observe "not stopping" and then set paused after stop had
+    /// already cleared it, resurrecting a false maintenance mode. With the gate
+    /// a pause either completes before stop (and stop then clears it) or sees
+    /// stopping and is refused.
+    fn transition_gate(&self) -> MutexGuard<'_, ()> {
+        self.transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn pause(&self) -> Result<(), DataPathError> {
+        let _gate = self.transition_gate();
+        if self.is_failed() {
+            return Err(DataPathError::CloseFailed);
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(DataPathError::Stopped);
+        }
+        self.paused.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), DataPathError> {
+        let _gate = self.transition_gate();
+        if self.is_failed() {
+            return Err(DataPathError::CloseFailed);
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(DataPathError::Stopped);
+        }
+        self.paused.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Atomically enters the stopping state and clears maintenance mode.
+    fn mark_stopping(&self) {
+        let _gate = self.transition_gate();
+        self.stopping.store(true, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    fn mark_fatal(&self) {
+        self.fatal.store(true, Ordering::SeqCst);
+    }
+
+    /// Closes the adapter exactly once and keeps the first outcome.
+    ///
+    /// The outcome is sticky: a later close never replaces a Failed result with
+    /// AlreadyClosed, because stop has to decide whether the module may be
+    /// released from the first, real answer. Any thread may be the first
+    /// closer, including the packet loop on a source error.
+    fn close(&self) -> CloseOutcome {
+        let _gate = self
+            .close_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sticky) = self.close_outcome() {
+            return sticky;
+        }
+        // A panicking adapter must not unwind stop or the packet-thread
+        // cleanup. The handle state is unknown, so the outcome is Failed.
+        let closed =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle.close())) {
+                Ok(outcome) => outcome,
+                Err(_) => CloseOutcome::Failed,
+            };
+        // The adapter may have failed a close earlier (for example from the
+        // sink watchdog) and only report AlreadyClosed now. The sticky flag
+        // wins: AlreadyClosed must never hide a real failure.
+        let recorded = if closed.is_failed() || self.handle.close_failed_sticky() {
+            self.mark_fatal();
+            CloseOutcome::Failed
+        } else {
+            closed
+        };
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorded);
+        if let Some(stats) = self.handle.stats() {
+            for (name, value) in stats.adapter_metrics() {
+                if value != 0 {
+                    self.metrics.increment(name, value);
+                }
+            }
+        }
+        recorded
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns true for either fatal cause: a failed close or a loop panic.
+    fn is_failed(&self) -> bool {
+        self.fatal.load(Ordering::SeqCst)
+            || self.close_outcome().is_some_and(CloseOutcome::is_failed)
+    }
+}
+
+/// Pause and stop surface shared with the service lifecycle.
+///
+/// A clone is cheap and refers to the same state. Closing through this handle
+/// does not join the packet thread; the owning [DataPath] does that in
+/// [DataPath::stop].
+#[derive(Clone, Debug)]
+pub struct DataPathControl {
+    state: Arc<DataPathState>,
+    policy: Arc<RuntimePolicy>,
+}
+
+impl DataPathControl {
+    /// Puts the packet pipeline into maintenance direct mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [DataPathError::CloseFailed] when an earlier close failed: that
+    /// state is fatal and the caller must terminate the process.
+    /// Returns [DataPathError::Stopped] when the data path already stopped
+    /// normally.
+    pub fn pause(&self) -> Result<(), DataPathError> {
+        self.state.pause()
+    }
+
+    /// Leaves maintenance direct mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [DataPathError::CloseFailed] when an earlier close failed: that
+    /// state is fatal and the caller must terminate the process.
+    /// Returns [DataPathError::Stopped] when the data path already stopped
+    /// normally.
+    pub fn resume(&self) -> Result<(), DataPathError> {
+        self.state.resume()
+    }
+
+    /// Returns the current maintenance mode flag.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.state.is_paused()
+    }
+
+    /// Returns true once stop has begun or the packet loop has ended.
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
+        self.state.is_stopping()
+    }
+
+    /// Returns true when the data path is fatally degraded.
+    ///
+    /// Set by a failed close or by a panic in the packet loop. This is the
+    /// sticky fatal signal for Task 4: once true it never goes back to false,
+    /// even when stop is called again or a later close call is short-circuited
+    /// by the stored outcome.
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.state.is_failed()
+    }
+
+    /// Returns the immutable runtime policy snapshot this data path started with.
+    ///
+    /// Diagnostics can read the skipped rules and the effective candidates, and
+    /// Task 5 can use the same snapshot as the base for a runtime policy swap.
+    #[must_use]
+    pub fn policy(&self) -> &RuntimePolicy {
+        &self.policy
+    }
+
+    /// Returns the first close outcome, or None while the handle is still open.
+    ///
+    /// [CloseOutcome::Failed] means captured packets may be lost and the module
+    /// may still be in use; the service must stop or terminate. The value is
+    /// sticky and is written by whichever side closes first: stop or the
+    /// packet thread.
+    #[must_use]
+    pub fn close_outcome(&self) -> Option<CloseOutcome> {
+        self.state.close_outcome()
+    }
+
+    /// Returns true while the adapter handle accepts packets.
+    ///
+    /// After a failed close this is false even though the module is still
+    /// loaded: check [DataPathControl::is_failed] to tell a fatal close from a
+    /// normal stop.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.state.handle.is_open()
+    }
+
+    /// Closes the adapter handle without joining the packet thread.
+    ///
+    /// Idempotent and sticky: the first outcome is returned by every later call
+    /// and a Failed result is never replaced by AlreadyClosed. A service that
+    /// owns the thread through [DataPath] should use [DataPath::stop] instead,
+    /// which also joins and releases the loader.
+    pub fn close(&self) -> CloseOutcome {
+        self.state.close()
+    }
+}
+
+/// A running production data path.
+///
+/// The release order is an explicit contract of [DataPath::stop], not a
+/// property of the field layout: stop closes the adapter, joins the packet
+/// thread, and only then drops the loader. When the close is Failed it leaks
+/// the loader and the thread handle on purpose instead of releasing them.
+/// Field order alone provides no lifetime protection.
+pub struct DataPath<L = LoadedWinDivert> {
+    control: DataPathControl,
+    handle: Option<L>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl<L> fmt::Debug for DataPath<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataPath")
+            .field("control", &self.control)
+            .field("loader_alive", &self.handle.is_some())
+            .field("thread_alive", &self.thread.is_some())
+            .finish()
+    }
+}
+
+impl<L> DataPath<L> {
+    /// Returns a clone of the shared control surface.
+    #[must_use]
+    pub fn control(&self) -> DataPathControl {
+        self.control.clone()
+    }
+
+    /// Returns true while the pipeline is in maintenance direct mode.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.control.is_paused()
+    }
+
+    /// Returns true when the data path is fatally degraded.
+    ///
+    /// Set by a failed close or by a panic in the packet loop; the process must
+    /// terminate in both cases.
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.control.is_failed()
+    }
+
+    /// Returns the sticky first close outcome, or None while still open.
+    #[must_use]
+    pub fn close_outcome(&self) -> Option<CloseOutcome> {
+        self.control.close_outcome()
+    }
+
+    /// Returns the immutable runtime policy snapshot this data path started with.
+    #[must_use]
+    pub fn policy(&self) -> &RuntimePolicy {
+        self.control.policy()
+    }
+
+    /// Puts the packet pipeline into maintenance direct mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [DataPathError::CloseFailed] when a close failed and the data
+    /// path is fatally degraded; the process must terminate.
+    /// Returns [DataPathError::Stopped] after [DataPath::stop].
+    pub fn pause(&self) -> Result<(), DataPathError> {
+        self.control.pause()
+    }
+
+    /// Leaves maintenance direct mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [DataPathError::CloseFailed] when a close failed and the data
+    /// path is fatally degraded; the process must terminate.
+    /// Returns [DataPathError::Stopped] after [DataPath::stop].
+    pub fn resume(&self) -> Result<(), DataPathError> {
+        self.control.resume()
+    }
+
+    /// Stops capture, joins the packet thread and releases the loader.
+    ///
+    /// Idempotent. The handle is closed first (which wakes a blocked recv and
+    /// reinjects pending packets), then the thread is joined, then the module
+    /// reference is released.
+    ///
+    /// If the sticky close outcome is [CloseOutcome::Failed], the loader and the
+    /// thread are leaked on purpose and the data path stays in the fatal state
+    /// reported by [DataPath::is_failed] and [DataPath::close_outcome]. Recv may
+    /// still be inside the module, so releasing it would be undefined; the
+    /// caller must terminate the process (docs/spec.md 6.3). A later stop never
+    /// frees the module, even if its own close call would return AlreadyClosed.
+    pub fn stop(&mut self) {
+        self.control.state.mark_stopping();
+        // Contract hardening: a panicking adapter must not unwind the caller.
+        // The handle state is unknown, so the data path is fatal and the
+        // loader/thread stay owned (leaked) instead of being released.
+        let outcome =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.control.close())) {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    self.control.state.mark_fatal();
+                    if let Some(loader) = self.handle.take() {
+                        std::mem::forget(loader);
+                    }
+                    if let Some(thread) = self.thread.take() {
+                        std::mem::forget(thread);
+                    }
+                    return;
+                }
+            };
+        // Only a Failed close forbids releasing the module: recv may still be
+        // inside it. A panic is fatal for reporting, but the thread unwound and
+        // recv is no longer in flight, so a clean close may release the loader.
+        if outcome.is_failed() {
+            if let Some(loader) = self.handle.take() {
+                std::mem::forget(loader);
+            }
+            if let Some(thread) = self.thread.take() {
+                std::mem::forget(thread);
+            }
+            return;
+        }
+        if self.handle.is_none() && self.thread.is_none() {
+            return;
+        }
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                // The pipeline panicked before or outside the guarded loop.
+                // The join unwound it, so recv is not in flight and the loader
+                // may be released, but the data path is still degraded and must
+                // not look like a normal stop.
+                self.control.state.mark_fatal();
+            }
+        }
+        drop(self.handle.take());
+    }
+}
+
+impl<L> Drop for DataPath<L> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts the production WinDivert data path from the official install root.
+///
+/// # Errors
+///
+/// Returns [DataPathError::Loader] when the install root or driver is rejected,
+/// [DataPathError::Adapter] when the handle cannot be opened, and
+/// [DataPathError::Policy] when the configuration cannot become a runtime
+/// policy. Every rollback closes the adapter exactly once through
+/// [DataPathState::close] and starts no thread; a normal close releases the
+/// loader. If the rollback close is Failed (or the adapter reports a sticky
+/// failure), the loader is leaked on purpose and
+/// [DataPathError::CloseFailed] is returned; the process must terminate.
+pub fn start(config: DataPathConfig, metrics: LocalMetrics) -> Result<DataPath, DataPathError> {
+    start_with_factory(&WindowsDataPathFactory, config, metrics)
+}
+
+/// Starts the data path with an injected loader/adapter factory.
+///
+/// This is the test seam: production callers use [start] and the WinDivert
+/// factory, while tests pass fakes that never touch a module or a driver.
+///
+/// # Errors
+///
+/// Same as [start], plus [DataPathError::Thread] when the packet thread cannot
+/// be spawned. A spawn failure rolls back through the same close path as
+/// [start]: a fatal close replaces the original error with
+/// [DataPathError::CloseFailed] and leaks the loader.
+pub fn start_with_factory<F>(
+    factory: &F,
+    config: DataPathConfig,
+    metrics: LocalMetrics,
+) -> Result<DataPath<F::Loader>, DataPathError>
+where
+    F: DataPathFactory,
+    <F::Source as PacketSource>::Error: RecoverableSourceError,
+{
+    let loader = factory.load(&config.install_root)?;
+    // SAFETY: the loader is moved into DataPath (or leaked on a fatal
+    // rollback) and stays alive for the whole adapter lifetime; the adapter is
+    // closed before DataPath releases the loader.
+    let opened = unsafe { factory.open(&loader, &config, &metrics) }?;
+    // The state exists before the policy so every startup rollback uses the
+    // same sticky close path as stop.
+    let state = Arc::new(DataPathState::new(
+        Arc::clone(&opened.handle),
+        metrics.clone(),
+    ));
+    let policy = match build_runtime_policy(&config.config) {
+        Ok(policy) => Arc::new(policy),
+        Err(error) => {
+            let outcome = state.close();
+            drop(opened);
+            return Err(release_after_rollback(loader, outcome, error));
+        }
+    };
+    let pipeline = policy.pipeline.clone();
+    let selection = policy.selection;
+    let candidates = policy.candidates.clone();
+    let control = DataPathControl {
+        state: Arc::clone(&state),
+        policy: Arc::clone(&policy),
+    };
+    let OpenedAdapter {
+        source,
+        sink,
+        handle: _,
+    } = opened;
+    let shutdown = Arc::clone(&state);
+    let hook = factory.packet_thread_hook();
+    let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+        // The whole body is guarded: controller/pipeline construction happens
+        // before run_packet_loop's own catch, and a panic there must not leave
+        // the handle open without a reader.
+        let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hook();
+            let controller =
+                SelectorController::with_metrics(selection, candidates, Arc::new(metrics.clone()));
+            // Fail-safe resolver placeholder: no DNS data is consulted, so an
+            // unclassified flow stays direct until Task 10 wires the DNS cache.
+            let mut pipeline = Pipeline::new(
+                pipeline,
+                source,
+                sink,
+                SystemClock::new(),
+                metrics,
+                InMemoryResolver::new(),
+            )
+            .with_controller(controller);
+            run_packet_loop(&mut pipeline, &state);
+        }));
+        if body.is_err() {
+            // A panic escaped construction or the loop cleanup. Keep the same
+            // contract as the loop: fatal, handle closed, no maintenance mode.
+            state.mark_fatal();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
+            state.mark_stopping();
+        }
+    });
+    let spawned = factory.spawn(job);
+    match spawned {
+        Ok(thread) => Ok(DataPath {
+            control,
+            handle: Some(loader),
+            thread: Some(thread),
+        }),
+        Err(error) => {
+            let outcome = shutdown.close();
+            Err(release_after_rollback(
+                loader,
+                outcome,
+                DataPathError::Thread(error),
+            ))
+        }
+    }
+}
+
+/// Releases the loader after a startup rollback close.
+///
+/// Both rollback paths close through [DataPathState::close], so a sticky
+/// Failed outcome (including an adapter that reports close_failed_sticky) is
+/// honoured exactly like [DataPath::stop]. A fatal close leaks the loader on
+/// purpose and supersedes the original error with
+/// [DataPathError::CloseFailed]; the process must terminate rather than
+/// FreeLibrary under a handle that may still be in use.
+fn release_after_rollback<L>(
+    loader: L,
+    outcome: CloseOutcome,
+    error: DataPathError,
+) -> DataPathError {
+    if outcome.is_failed() {
+        std::mem::forget(loader);
+        return DataPathError::CloseFailed;
+    }
+    drop(loader);
+    error
+}
+
+/// Body of the packet thread.
+fn run_packet_loop<Source, Sink>(
+    pipeline: &mut Pipeline<
+        Source,
+        Sink,
+        SystemClock,
+        LocalMetrics,
+        InMemoryResolver,
+        SelectorController,
+    >,
+    state: &DataPathState,
+) where
+    Source: PacketSource,
+    Sink: PacketSink,
+    Source::Error: RecoverableSourceError,
+{
+    let mut panicked = false;
+    loop {
+        if state.is_stopping() {
+            break;
+        }
+        // A panic must not leave the handle open without a reader. The loop
+        // catches it here, marks the data path fatal and closes in cleanup.
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if state.is_paused() {
+                pipeline.pause();
+            } else {
+                pipeline.resume();
+            }
+            pipeline.run_next()
+        }));
+        match step {
+            Ok(Ok(PipelineStep::Shutdown)) => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(PipelineError::Source(error))) => {
+                if !error.is_recoverable() {
+                    break;
+                }
+                // Overloaded and a single Recv failure are normal: keep reading
+                // and let the adapter watchdog close after a sustained series.
+            }
+            // The pipeline already tried the original once and does not retry a
+            // partial delivery; the adapter closes the handle itself when send
+            // failures become systematic. If that internal close already
+            // failed, capture is terminal: stop reading and let cleanup record
+            // the sticky failure.
+            Ok(Err(PipelineError::Sink { .. } | PipelineError::SinkPanic { .. })) => {
+                if state.handle.close_failed_sticky() {
+                    break;
+                }
+            }
+            Err(_) => {
+                panicked = true;
+                break;
+            }
+        }
+    }
+    if panicked {
+        state.mark_fatal();
+    }
+    // Cleanup runs under its own guard: a panic in shutdown must not skip the
+    // close, and a panicking close still leaves a fatal signal behind.
+    let shutdown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pipeline.shutdown()));
+    if shutdown.is_err() {
+        state.mark_fatal();
+    }
+    let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
+    if closed.is_err() {
+        state.mark_fatal();
+    }
+    state.mark_stopping();
+}
+
+/// Builds the runtime policy snapshot from a validated bundle.
+///
+/// Only enabled strategies are constructed. A strategy id this build cannot
+/// implement, a missing parameter or an out-of-range value is a clear
+/// [DataPathError::Policy] error: silently dropping a strategy would change
+/// traffic without telling the operator. Domain rules that cannot be expressed
+/// as an exact allowlist entry are recorded in [RuntimePolicy::skipped_rules]
+/// and stay direct, which never widens capture or transformation.
+///
+/// # Errors
+///
+/// Returns [DataPathError::Policy] when an enabled strategy cannot be built.
+///
+/// service.limits.auto_switch is deliberately not applied here: see
+/// [RuntimePolicy] and Task 12. The selector always keeps its adaptive policy,
+/// but automatic switching must stay gated until Task 12 consults the flag
+/// before recording handshake outcomes.
+pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, DataPathError> {
+    let service = &bundle.service;
+    let strategies = build_strategy_registry(&bundle.strategies)?;
+    let mut skipped_rules = Vec::new();
+    let candidates = build_candidates(&bundle.domains, &strategies, &mut skipped_rules);
+    Ok(RuntimePolicy {
+        pipeline: PipelineConfig {
+            // The only pipeline field with an exact configuration counterpart.
+            // Flow capacity and TTL keep their documented defaults: queue
+            // capacity and queue wait are driver-queue limits, not flow-table
+            // limits, and mapping them here would silently change semantics.
+            handshake_budget: Duration::from_micros(service.limits.handshake_budget_micros),
+            strategies,
+            ..PipelineConfig::default()
+        },
+        selection: selection_policy(service),
+        candidates,
+        skipped_rules,
+    })
+}
+
+/// Maps the validated service limits onto the selector policy.
+fn selection_policy(service: &ServiceConfig) -> SelectionPolicy {
+    SelectionPolicy {
+        min_dwell: Duration::from_secs(service.limits.min_dwell_seconds),
+        max_switches_per_domain_per_hour: service.limits.max_switches_per_domain_per_hour,
+        breaker: BreakerConfig {
+            failures: service.breaker.failures,
+            window: Duration::from_secs(service.breaker.window_seconds),
+            cooldown: Duration::from_secs(service.breaker.cooldown_seconds),
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    }
+}
+
+/// Builds every enabled strategy and keeps the pipeline non-empty.
+fn build_strategy_registry(configs: &[StrategyConfig]) -> Result<Vec<Strategy>, DataPathError> {
+    let mut strategies = Vec::new();
+    for config in configs.iter().filter(|config| config.enabled) {
+        strategies.push(build_strategy(config)?);
+    }
+    if strategies.is_empty() {
+        strategies.push(Strategy::direct());
+    }
+    Ok(strategies)
+}
+
+/// Constructs one strategy from its profile parameters.
+fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
+    match config.id.as_str() {
+        "tls_split" => {
+            let offset = usize_parameter(config, "split_offset")?;
+            Strategy::tls_record_split(config.id.clone(), offset)
+                .map_err(|error| profile_error(config, error))
+        }
+        "http_host_split" => {
+            let offset = usize_parameter(config, "split_offset")?;
+            Strategy::tcp_split(config.id.clone(), offset)
+                .map_err(|error| profile_error(config, error))
+        }
+        "tls_fake_sni" => {
+            let host = domain_parameter(config, "fake_host")?;
+            let ttl = u8_parameter(config, "ttl")?;
+            Strategy::fake_tls(config.id.clone(), host, ttl)
+                .map_err(|error| profile_error(config, error))
+        }
+        "direct" => Ok(Strategy::direct()),
+        other => Err(policy_error(format!(
+            "strategy {other} is enabled in strategies.toml but this build has no implementation for it"
+        ))),
+    }
+}
+
+fn profile_error(config: &StrategyConfig, error: adpi_strategies::ProfileError) -> DataPathError {
+    policy_error(format!("strategy {} is invalid: {error}", config.id))
+}
+
+fn policy_error(message: impl Into<String>) -> DataPathError {
+    DataPathError::Policy(message.into())
+}
+
+fn integer_parameter(config: &StrategyConfig, name: &str) -> Result<u64, DataPathError> {
+    let Some(value) = config.parameters.get(name) else {
+        return Err(policy_error(format!(
+            "strategy {} is missing the required parameter {name}",
+            config.id
+        )));
+    };
+    let Some(number) = value.as_integer() else {
+        return Err(policy_error(format!(
+            "strategy {} parameter {name} must be an integer",
+            config.id
+        )));
+    };
+    u64::try_from(number).map_err(|_| {
+        policy_error(format!(
+            "strategy {} parameter {name} must not be negative",
+            config.id
+        ))
+    })
+}
+
+fn usize_parameter(config: &StrategyConfig, name: &str) -> Result<usize, DataPathError> {
+    let value = integer_parameter(config, name)?;
+    usize::try_from(value).map_err(|_| {
+        policy_error(format!(
+            "strategy {} parameter {name} does not fit the platform size",
+            config.id
+        ))
+    })
+}
+
+fn u8_parameter(config: &StrategyConfig, name: &str) -> Result<u8, DataPathError> {
+    let value = integer_parameter(config, name)?;
+    u8::try_from(value).map_err(|_| {
+        policy_error(format!(
+            "strategy {} parameter {name} is larger than 255",
+            config.id
+        ))
+    })
+}
+
+fn domain_parameter(config: &StrategyConfig, name: &str) -> Result<DomainName, DataPathError> {
+    let Some(value) = config.parameters.get(name) else {
+        return Err(policy_error(format!(
+            "strategy {} is missing the required parameter {name}",
+            config.id
+        )));
+    };
+    let Some(text) = value.as_str() else {
+        return Err(policy_error(format!(
+            "strategy {} parameter {name} must be a domain string",
+            config.id
+        )));
+    };
+    DomainName::parse(text).map_err(|error| {
+        policy_error(format!(
+            "strategy {} parameter {name} is not a valid domain: {error}",
+            config.id
+        ))
+    })
+}
+
+/// Turns exact allow rules into the selector candidate map.
+///
+/// The allow stage keeps only exact patterns the selector can look up; a
+/// wildcard allow is recorded in the diagnostics and stays direct, because
+/// expanding it would silently widen transformation. Each allow rule is
+/// evaluated through [DomainRule::matches], so the rule's own exclusions also
+/// remove a candidate.
+///
+/// Every exclude rule - exact or wildcard - is then applied to the collected
+/// exact domains through the same [DomainRule::matches] semantics. Exclusions
+/// always win over allow rules, independent of file order: transforming a
+/// domain the operator excluded would violate the allowlist boundary.
+fn build_candidates(
+    rules: &[DomainRule],
+    strategies: &[Strategy],
+    skipped: &mut Vec<String>,
+) -> BTreeMap<DomainName, Vec<StrategyId>> {
+    let mut candidates = BTreeMap::new();
+    for rule in rules.iter().filter(|rule| rule.action == RuleAction::Allow) {
+        let Some(domain) = exact_domain(&rule.pattern) else {
+            skipped.push(format!(
+                "{}: wildcard allow rules are not represented by the exact-domain selector; the affected traffic stays direct",
+                rule.pattern
+            ));
+            continue;
+        };
+        if !rule.matches(&domain) {
+            skipped.push(format!(
+                "{}: the allowed domain is removed by the rule exclusions; it stays direct",
+                rule.pattern
+            ));
+            continue;
+        }
+        let mut enabled = Vec::new();
+        for candidate in &rule.strategy_candidates {
+            if strategies.iter().any(|strategy| strategy.id == *candidate) {
+                if !enabled.contains(candidate) {
+                    enabled.push(candidate.clone());
+                }
+            } else {
+                skipped.push(format!(
+                    "{}: candidate {} is not an enabled strategy; it is not selectable",
+                    rule.pattern, candidate
+                ));
+            }
+        }
+        if enabled.is_empty() {
+            skipped.push(format!(
+                "{}: allow rule has no enabled strategy candidate; the domain stays direct",
+                rule.pattern
+            ));
+            candidates.remove(&domain);
+        } else {
+            candidates.insert(domain, enabled);
+        }
+    }
+
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Exclude)
+    {
+        candidates.retain(|domain, _| !rule.matches(domain));
+    }
+    candidates
+}
+
+fn exact_domain(pattern: &str) -> Option<DomainName> {
+    if pattern.starts_with("*.") {
+        return None;
+    }
+    DomainName::parse(pattern).ok()
+}
+
+/// Production factory: the real loader and the real WinDivert adapter.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsDataPathFactory;
+
+impl DataPathFactory for WindowsDataPathFactory {
+    type Loader = LoadedWinDivert;
+    type Source = WindowsPacketSource;
+    type Sink = WindowsPacketSink;
+
+    fn load(&self, install_root: &Path) -> Result<Self::Loader, DataPathError> {
+        load_from_install_root(install_root).map_err(DataPathError::Loader)
+    }
+
+    unsafe fn open(
+        &self,
+        loader: &Self::Loader,
+        config: &DataPathConfig,
+        metrics: &LocalMetrics,
+    ) -> Result<OpenedAdapter<Self::Source, Self::Sink>, DataPathError> {
+        // SAFETY: the caller of DataPathFactory::open promises the loader
+        // outlives the adapter; start_with_factory keeps it in DataPath for the
+        // whole adapter lifetime and closes the adapter before releasing it.
+        let table = unsafe { DataPathLoader::binding(loader) };
+        let sink_metrics: Arc<dyn Metrics + Send + Sync> = Arc::new(metrics.clone());
+        let source =
+            WindowsPacketSource::open_with_metrics(table, &config.config.service, sink_metrics)
+                .map_err(DataPathError::Adapter)?;
+        let sink = source.sink();
+        let handle: Arc<dyn AdapterHandle> = Arc::new(SinkAdapter {
+            sink: source.sink(),
+        });
+        Ok(OpenedAdapter {
+            source,
+            sink,
+            handle,
+        })
+    }
+}
+
+/// Close handle backed by the adapter sink that shares the source handle.
+#[derive(Debug)]
+struct SinkAdapter {
+    sink: WindowsPacketSink,
+}
+
+impl AdapterHandle for SinkAdapter {
+    fn close(&self) -> CloseOutcome {
+        self.sink.try_close()
+    }
+
+    fn close_failed_sticky(&self) -> bool {
+        self.sink.close_failed_sticky()
+    }
+
+    fn is_open(&self) -> bool {
+        self.sink.is_open()
+    }
+
+    fn stats(&self) -> Option<AdapterStats> {
+        Some(self.sink.stats())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{exact_domain, selection_policy};
+    use adpi_config::ServiceConfig;
+
+    #[test]
+    fn wildcard_patterns_are_not_exact_domains() {
+        assert!(exact_domain("*.example.com").is_none());
+        assert!(exact_domain("example.com").is_some());
+        assert!(exact_domain("Example.COM.").is_some());
+    }
+
+    #[test]
+    fn selection_policy_uses_the_breaker_limits() {
+        let mut service = ServiceConfig::default();
+        service.limits.min_dwell_seconds = 5;
+        service.limits.max_switches_per_domain_per_hour = 3;
+        service.breaker.failures = 4;
+        service.breaker.window_seconds = 11;
+        service.breaker.cooldown_seconds = 13;
+
+        let policy = selection_policy(&service);
+
+        assert_eq!(policy.min_dwell, std::time::Duration::from_secs(5));
+        assert_eq!(policy.max_switches_per_domain_per_hour, 3);
+        assert_eq!(policy.breaker.failures, 4);
+        assert_eq!(policy.breaker.window, std::time::Duration::from_secs(11));
+        assert_eq!(policy.breaker.cooldown, std::time::Duration::from_secs(13));
+    }
+
+    #[test]
+    fn selector_switches_are_published_to_local_metrics() {
+        use std::collections::BTreeMap;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use adpi_core::selection::{SelectionPolicy, SelectorController};
+        use adpi_core::Controller;
+        use adpi_model::{DomainName, FlowKey, Protocol};
+
+        use crate::metrics::LocalMetrics;
+
+        let domain = DomainName::parse("switch.example.com").expect("valid domain");
+        let candidates = vec![
+            adpi_model::StrategyId::new("tcp_split"),
+            adpi_model::StrategyId::new("fake_tls"),
+        ];
+        let mut by_domain = BTreeMap::new();
+        by_domain.insert(domain.clone(), candidates.clone());
+        let metrics = LocalMetrics::new();
+        let mut controller = SelectorController::with_metrics(
+            SelectionPolicy::default(),
+            by_domain,
+            Arc::new(metrics.clone()),
+        );
+        let flow = FlowKey::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            51_515,
+            443,
+            Protocol::Tcp,
+        );
+        let now = Duration::ZERO;
+
+        let _ = controller.decide_at(&flow, Some(&domain), now);
+        for _ in 0..20 {
+            controller.record_success(
+                &flow,
+                &domain,
+                &candidates[0],
+                Duration::from_millis(10),
+                now,
+            );
+            controller.record_success(&flow, &domain, &candidates[1], Duration::ZERO, now);
+        }
+        assert_eq!(metrics.snapshot().strategy_switches, 0);
+        assert_eq!(
+            controller.decide_at(&flow, Some(&domain), Duration::from_secs(120)),
+            adpi_model::Decision::Apply(candidates[1].clone())
+        );
+        assert_eq!(metrics.snapshot().strategy_switches, 1);
+    }
+}

@@ -90,6 +90,7 @@ dependencies = [
  "adpi-ipc",
  "adpi-model",
  "adpi-packet",
+ "adpi-strategies",
  "serde",
  "serde_json",
  "windows-service",

@@ -1,0 +1,1449 @@
+#![cfg(windows)]
+
+//! Composition-root tests for the production data path.
+//!
+//! Every test drives a fake loader, adapter and source/sink pair; no vendor
+//! DLL, no driver and no real WinDivert handle is involved. The fakes record
+//! the startup, shutdown and release order in one shared log, so the tests can
+//! prove that the loader -> adapter -> pipeline order holds, that a failed
+//! start leaves nothing alive, and that the adapter is closed before the
+//! loader releases its module.
+
+#![allow(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use adpi_config::ConfigBundle;
+use adpi_core::{PacketSink, PacketSource};
+use adpi_model::PacketRecord;
+use adpi_win::divert::{AdapterStats, CloseOutcome, DivertError, WinDivertBinding};
+use adpi_win::metrics::{
+    LocalMetrics, CLOSE_TIMEOUT_METRIC, LOST_PACKET_METRIC, SHUTDOWN_FAILURE_METRIC,
+};
+use adpi_win::production::{
+    build_runtime_policy, start_with_factory, DataPathConfig, DataPathError, DataPathFactory,
+    DataPathLoader, OpenedAdapter,
+};
+use adpi_win::windivert_loader::LoaderError;
+
+#[allow(dead_code)]
+#[path = "../../../tests/fixtures/generate.rs"]
+mod generate;
+
+/// Ordered journal shared by every fake.
+#[derive(Clone, Debug, Default)]
+struct Log {
+    entries: Arc<Mutex<Vec<String>>>,
+}
+
+impl Log {
+    fn push(&self, entry: impl Into<String>) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(entry.into());
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn count(&self, entry: &str) -> usize {
+        self.snapshot().iter().filter(|line| *line == entry).count()
+    }
+
+    fn index(&self, entry: &str) -> Option<usize> {
+        self.snapshot().iter().position(|line| line == entry)
+    }
+
+    fn wait_for(&self, entry: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if self.index(entry).is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "timed out waiting for {entry}; recorded events: {:?}",
+            self.snapshot()
+        );
+    }
+}
+
+fn index_of(log: &Log, entry: &str) -> usize {
+    log.index(entry)
+        .unwrap_or_else(|| panic!("missing {entry}; recorded events: {:?}", log.snapshot()))
+}
+
+/// Shared state of the fake packet source.
+#[derive(Debug, Default)]
+struct SourceState {
+    inner: Mutex<SourceInner>,
+    ready: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct SourceInner {
+    queue: VecDeque<PacketRecord>,
+    closed: bool,
+    terminal: Option<DivertError>,
+    recoverable: VecDeque<DivertError>,
+    panic_once: bool,
+    announced: bool,
+}
+
+/// What the fake source returns to the pipeline on one recv.
+enum RecvEvent {
+    Packet(PacketRecord),
+    Closed,
+    Failed(DivertError),
+}
+
+impl SourceState {
+    fn push(&self, packet: PacketRecord) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.queue.push_back(packet);
+        self.ready.notify_all();
+    }
+
+    fn close(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.closed = true;
+        self.ready.notify_all();
+    }
+
+    fn fail_terminal(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.terminal = Some(DivertError::Closed);
+        self.ready.notify_all();
+    }
+
+    fn fail_next(&self, error: DivertError) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.recoverable.push_back(error);
+        self.ready.notify_all();
+    }
+
+    fn panic_next(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.panic_once = true;
+        self.ready.notify_all();
+    }
+
+    fn recv(&self) -> RecvEvent {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if inner.panic_once {
+                inner.panic_once = false;
+                drop(inner);
+                panic!("fake source panic");
+            }
+            if let Some(error) = inner.terminal {
+                return RecvEvent::Failed(error);
+            }
+            if let Some(error) = inner.recoverable.pop_front() {
+                return RecvEvent::Failed(error);
+            }
+            if let Some(packet) = inner.queue.pop_front() {
+                return RecvEvent::Packet(packet);
+            }
+            if inner.closed {
+                return RecvEvent::Closed;
+            }
+            inner = self
+                .ready
+                .wait(inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Returns true exactly once, when the packet thread first asks for work.
+    fn announce(&self) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.announced {
+            return false;
+        }
+        inner.announced = true;
+        true
+    }
+}
+
+/// Fake source: hands out queued packets, then blocks until the adapter closes.
+struct FakeSource {
+    state: Arc<SourceState>,
+    log: Log,
+}
+
+impl PacketSource for FakeSource {
+    type Error = DivertError;
+
+    fn recv(&mut self) -> Result<Option<PacketRecord>, Self::Error> {
+        if self.state.announce() {
+            self.log.push("pipeline.recv");
+        }
+        match self.state.recv() {
+            RecvEvent::Packet(packet) => Ok(Some(packet)),
+            RecvEvent::Closed => Ok(None),
+            RecvEvent::Failed(error) => Err(error),
+        }
+    }
+}
+
+/// Fake sink: records sends and signals the end of the packet thread when dropped.
+struct FakeSink {
+    log: Log,
+    sent: Arc<Mutex<Vec<PacketRecord>>>,
+    fail_next: Arc<AtomicBool>,
+    sticky_failed: Arc<AtomicBool>,
+    sticky_on_failure: bool,
+}
+
+impl PacketSink for FakeSink {
+    type Error = DivertError;
+
+    fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            // Simulate the sink watchdog: it fails the send and, when
+            // configured, an internal close attempt has already failed without
+            // surfacing its outcome.
+            if self.sticky_on_failure {
+                self.sticky_failed.store(true, Ordering::SeqCst);
+            }
+            self.log.push("sink.error");
+            return Err(DivertError::Send { code: 5 });
+        }
+        self.log.push("sink.send");
+        self.sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(packet.clone());
+        Ok(())
+    }
+}
+
+/// Fake adapter handle: one close call, an optional stats snapshot, and a wakeup.
+#[derive(Debug)]
+struct FakeHandle {
+    log: Log,
+    source: Arc<SourceState>,
+    closed: AtomicBool,
+    shared_closed: Arc<AtomicBool>,
+    outcome: CloseOutcome,
+    stats: AdapterStats,
+    sticky_failed: Arc<AtomicBool>,
+    panic_on_close: bool,
+}
+
+impl adpi_win::production::AdapterHandle for FakeHandle {
+    fn close(&self) -> CloseOutcome {
+        if self.panic_on_close {
+            panic!("fake adapter close panic");
+        }
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return CloseOutcome::AlreadyClosed;
+        }
+        self.log.push("adapter.close");
+        self.shared_closed.store(true, Ordering::SeqCst);
+        self.source.close();
+        self.outcome
+    }
+
+    fn is_open(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+    }
+
+    fn close_failed_sticky(&self) -> bool {
+        self.sticky_failed.load(Ordering::SeqCst)
+    }
+
+    fn stats(&self) -> Option<AdapterStats> {
+        Some(self.stats)
+    }
+}
+
+/// Fake loader: proves that binding is never called by a fake factory and
+/// complains if it is released while the adapter is still open.
+struct FakeLoader {
+    log: Log,
+    opened: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for FakeLoader {
+    fn drop(&mut self) {
+        if self.opened.load(Ordering::SeqCst) && !self.closed.load(Ordering::SeqCst) {
+            self.log.push("loader.drop.before.adapter.close");
+        }
+        self.log.push("loader.drop");
+    }
+}
+
+impl DataPathLoader for FakeLoader {
+    unsafe fn binding(&self) -> WinDivertBinding {
+        unreachable!("fake factory never resolves a real WinDivert binding")
+    }
+}
+
+/// Gate that keeps the fake packet thread from running until a test opens it.
+#[derive(Debug)]
+struct StartGate {
+    open: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl StartGate {
+    fn open() -> Self {
+        Self {
+            open: Mutex::new(true),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn hold(&self) {
+        *self
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    }
+
+    fn release(&self) {
+        *self
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.ready.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut open = self
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*open {
+            open = self
+                .ready
+                .wait(open)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Factory that builds the fakes and can fail at either startup stage.
+struct FakeFactory {
+    log: Log,
+    source: Arc<SourceState>,
+    sent: Arc<Mutex<Vec<PacketRecord>>>,
+    opened: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    sticky_failed: Arc<AtomicBool>,
+    sink_fail_next: Arc<AtomicBool>,
+    gate: Arc<StartGate>,
+    fail_load: bool,
+    fail_open: bool,
+    fail_spawn: bool,
+    panic_on_close: bool,
+    panic_before_loop: bool,
+    panic_in_job: bool,
+    sink_failure_sets_sticky: bool,
+    close_outcome: CloseOutcome,
+    stats: AdapterStats,
+}
+
+impl FakeFactory {
+    fn new() -> Self {
+        Self {
+            log: Log::default(),
+            source: Arc::new(SourceState::default()),
+            sent: Arc::new(Mutex::new(Vec::new())),
+            opened: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+            sticky_failed: Arc::new(AtomicBool::new(false)),
+            sink_fail_next: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(StartGate::open()),
+            fail_load: false,
+            fail_open: false,
+            fail_spawn: false,
+            panic_on_close: false,
+            panic_before_loop: false,
+            panic_in_job: false,
+            sink_failure_sets_sticky: true,
+            close_outcome: CloseOutcome::Closed,
+            stats: AdapterStats::default(),
+        }
+    }
+
+    fn sent(&self) -> Vec<PacketRecord> {
+        self.sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl DataPathFactory for FakeFactory {
+    type Loader = FakeLoader;
+    type Source = FakeSource;
+    type Sink = FakeSink;
+
+    fn packet_thread_hook(&self) -> Box<dyn FnOnce() + Send + 'static> {
+        let panic_in_job = self.panic_in_job;
+        Box::new(move || {
+            if panic_in_job {
+                panic!("fake job panic");
+            }
+        })
+    }
+
+    fn spawn(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
+        self.log.push("spawn");
+        if self.fail_spawn {
+            return Err(io::Error::other("fake spawn failure"));
+        }
+        let gate = Arc::clone(&self.gate);
+        let log = self.log.clone();
+        let panic_before_loop = self.panic_before_loop;
+        std::thread::Builder::new()
+            .name("fake-datapath".to_owned())
+            .spawn(move || {
+                gate.wait();
+                if panic_before_loop {
+                    panic!("fake pre-loop panic");
+                }
+                job();
+                log.push("thread.exit");
+            })
+    }
+
+    fn load(&self, _install_root: &Path) -> Result<Self::Loader, DataPathError> {
+        self.log.push("loader");
+        if self.fail_load {
+            return Err(DataPathError::Loader(LoaderError::Missing));
+        }
+        Ok(FakeLoader {
+            log: self.log.clone(),
+            opened: Arc::clone(&self.opened),
+            closed: Arc::clone(&self.closed),
+        })
+    }
+
+    unsafe fn open(
+        &self,
+        _loader: &Self::Loader,
+        _config: &DataPathConfig,
+        _metrics: &LocalMetrics,
+    ) -> Result<OpenedAdapter<Self::Source, Self::Sink>, DataPathError> {
+        self.log.push("adapter.open");
+        if self.fail_open {
+            return Err(DataPathError::Adapter(DivertError::Open { code: 5 }));
+        }
+        self.opened.store(true, Ordering::SeqCst);
+        Ok(OpenedAdapter {
+            source: FakeSource {
+                state: Arc::clone(&self.source),
+                log: self.log.clone(),
+            },
+            sink: FakeSink {
+                log: self.log.clone(),
+                sent: Arc::clone(&self.sent),
+                fail_next: Arc::clone(&self.sink_fail_next),
+                sticky_failed: Arc::clone(&self.sticky_failed),
+                sticky_on_failure: self.sink_failure_sets_sticky,
+            },
+            handle: Arc::new(FakeHandle {
+                log: self.log.clone(),
+                source: Arc::clone(&self.source),
+                closed: AtomicBool::new(false),
+                shared_closed: Arc::clone(&self.closed),
+                outcome: self.close_outcome,
+                stats: self.stats,
+                sticky_failed: Arc::clone(&self.sticky_failed),
+                panic_on_close: self.panic_on_close,
+            }),
+        })
+    }
+}
+
+const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+"#;
+
+const DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+
+fn bundle(strategies: &str, domains: &str) -> ConfigBundle {
+    ConfigBundle::from_toml_strs("version = 1\n", domains, strategies).expect("bundle parses")
+}
+
+fn config() -> DataPathConfig {
+    DataPathConfig {
+        config: bundle(STRATEGIES, DOMAINS),
+        install_root: PathBuf::from(r"C:\fake\windivert"),
+    }
+}
+
+#[test]
+fn startup_order_is_loader_then_adapter_then_pipeline() {
+    let factory = FakeFactory::new();
+
+    let _data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+
+    factory.log.wait_for("pipeline.recv");
+    let loader = index_of(&factory.log, "loader");
+    let adapter = index_of(&factory.log, "adapter.open");
+    let pipeline = index_of(&factory.log, "pipeline.recv");
+    assert!(
+        loader < adapter && adapter < pipeline,
+        "expected loader < adapter < pipeline, got {:?}",
+        factory.log.snapshot()
+    );
+}
+
+#[test]
+fn a_load_failure_starts_nothing() {
+    let mut factory = FakeFactory::new();
+    factory.fail_load = true;
+
+    let error = start_with_factory(&factory, config(), LocalMetrics::new())
+        .expect_err("a missing loader must fail the start");
+
+    assert!(matches!(error, DataPathError::Loader(LoaderError::Missing)));
+    assert_eq!(factory.log.snapshot(), vec!["loader".to_owned()]);
+}
+
+#[test]
+fn an_adapter_failure_releases_the_loader_without_a_thread() {
+    let mut factory = FakeFactory::new();
+    factory.fail_open = true;
+
+    let error = start_with_factory(&factory, config(), LocalMetrics::new())
+        .expect_err("an adapter error must fail the start");
+
+    assert!(matches!(error, DataPathError::Adapter(_)));
+    let entries = factory.log.snapshot();
+    assert_eq!(
+        entries,
+        vec![
+            "loader".to_owned(),
+            "adapter.open".to_owned(),
+            "loader.drop".to_owned()
+        ]
+    );
+    assert!(!entries.iter().any(|entry| entry == "pipeline.recv"));
+}
+
+#[test]
+fn a_policy_failure_closes_the_adapter_before_releasing_the_loader() {
+    let factory = FakeFactory::new();
+    let bad_strategies = STRATEGIES.replace("split_offset = 1", "split_offset = 0");
+    let mut data_path_config = config();
+    data_path_config.config = bundle(&bad_strategies, DOMAINS);
+
+    let error = start_with_factory(&factory, data_path_config, LocalMetrics::new())
+        .expect_err("an unbuildable strategy must fail the start");
+
+    assert!(
+        matches!(error, DataPathError::Policy(_)),
+        "expected a clear policy error, got {error:?}"
+    );
+    let entries = factory.log.snapshot();
+    assert!(!entries.iter().any(|entry| entry == "pipeline.recv"));
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry == "loader.drop.before.adapter.close"),
+        "the loader outlived the adapter: {entries:?}"
+    );
+    assert!(
+        index_of(&factory.log, "adapter.close") < index_of(&factory.log, "loader.drop"),
+        "the adapter must stop before the loader is released: {entries:?}"
+    );
+}
+
+#[test]
+fn stop_is_idempotent_and_joins_before_releasing_the_loader() {
+    let factory = FakeFactory::new();
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    data_path.stop();
+    data_path.stop();
+
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert_eq!(factory.log.count("thread.exit"), 1);
+    assert_eq!(factory.log.count("loader.drop"), 1);
+    let entries = factory.log.snapshot();
+    assert!(
+        index_of(&factory.log, "adapter.close") < index_of(&factory.log, "thread.exit"),
+        "the handle must be closed before the thread is joined: {entries:?}"
+    );
+    assert!(
+        index_of(&factory.log, "thread.exit") < index_of(&factory.log, "loader.drop"),
+        "the thread must be joined before the loader is released: {entries:?}"
+    );
+}
+
+#[test]
+fn dropping_the_data_path_stops_the_adapter_before_the_loader() {
+    let factory = FakeFactory::new();
+    {
+        let _data_path =
+            start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+        factory.log.wait_for("pipeline.recv");
+    }
+
+    let entries = factory.log.snapshot();
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry == "loader.drop.before.adapter.close"),
+        "the loader was released while the adapter could still call it: {entries:?}"
+    );
+    assert!(
+        index_of(&factory.log, "adapter.close") < index_of(&factory.log, "loader.drop"),
+        "the adapter must stop before the loader is released: {entries:?}"
+    );
+}
+
+#[test]
+fn pause_and_resume_are_observable_and_refused_after_stop() {
+    let factory = FakeFactory::new();
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    assert!(!data_path.is_paused());
+    assert!(data_path.control().is_open());
+
+    data_path.pause().expect("pause while running");
+    assert!(data_path.is_paused());
+    assert!(data_path.control().is_paused());
+
+    data_path.resume().expect("resume while running");
+    assert!(!data_path.is_paused());
+
+    data_path.stop();
+    assert!(matches!(data_path.pause(), Err(DataPathError::Stopped)));
+    assert!(matches!(data_path.resume(), Err(DataPathError::Stopped)));
+    assert!(data_path.control().is_stopping());
+    assert!(!data_path.control().is_open());
+}
+
+#[test]
+fn the_pipeline_forwards_an_unknown_flow_direct() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let packet = generate::tcp_packet(443, 1, 0x18, b"hello");
+    factory.source.push(packet.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while factory.sent().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let sent = factory.sent();
+    assert_eq!(sent.len(), 1, "the packet must not be duplicated");
+    assert_eq!(sent[0].bytes, packet.bytes);
+    assert_eq!(
+        metrics.snapshot().counters.get("pipeline.direct"),
+        Some(&1),
+        "the real pipeline must process the packet"
+    );
+    drop(data_path);
+}
+
+#[test]
+fn adapter_stats_are_published_once_when_the_handle_closes() {
+    let mut factory = FakeFactory::new();
+    factory.stats = AdapterStats {
+        lost_after_close: 2,
+        close_timeouts: 1,
+        shutdown_failures: 3,
+        ..AdapterStats::default()
+    };
+    let metrics = LocalMetrics::new();
+    let mut data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    data_path.stop();
+    data_path.stop();
+
+    let snapshot = metrics.snapshot();
+    assert_eq!(snapshot.counters.get(LOST_PACKET_METRIC), Some(&2));
+    assert_eq!(snapshot.counters.get(CLOSE_TIMEOUT_METRIC), Some(&1));
+    assert_eq!(snapshot.counters.get(SHUTDOWN_FAILURE_METRIC), Some(&3));
+}
+
+#[test]
+fn a_failed_close_keeps_the_loader_alive_and_stays_observable() {
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::Failed;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    assert!(!data_path.is_failed());
+    data_path.stop();
+
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Failed));
+    assert!(data_path.is_failed());
+    assert!(
+        matches!(data_path.pause(), Err(DataPathError::CloseFailed)),
+        "a failed close must not look like a normal stop"
+    );
+    assert!(matches!(
+        data_path.resume(),
+        Err(DataPathError::CloseFailed)
+    ));
+
+    data_path.stop();
+    data_path.stop();
+
+    let entries = factory.log.snapshot();
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(
+        !entries.iter().any(|entry| entry == "loader.drop"),
+        "a failed close must not release the module under a live recv: {entries:?}"
+    );
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Failed));
+}
+
+#[test]
+fn a_packet_thread_close_failure_is_sticky_and_blocks_release() {
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::Failed;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    // The packet thread exits through a source error and closes the handle
+    // itself; that close is the first one and fails.
+    factory.source.fail_terminal();
+    factory.log.wait_for("thread.exit");
+
+    assert!(data_path.control().is_failed());
+    assert_eq!(
+        data_path.control().close_outcome(),
+        Some(CloseOutcome::Failed)
+    );
+
+    data_path.stop();
+
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "stop must use the sticky failed outcome, not its own AlreadyClosed"
+    );
+    assert!(data_path.is_failed());
+}
+
+#[test]
+fn a_spawn_failure_releases_the_adapter_and_the_loader() {
+    let mut factory = FakeFactory::new();
+    factory.fail_spawn = true;
+
+    let error = start_with_factory(&factory, config(), LocalMetrics::new())
+        .expect_err("a failed spawn must fail the start");
+
+    assert!(matches!(error, DataPathError::Thread(_)));
+    let entries = factory.log.snapshot();
+    assert!(
+        !entries.iter().any(|entry| entry == "thread.exit"),
+        "no packet thread may survive a failed spawn: {entries:?}"
+    );
+    assert!(
+        index_of(&factory.log, "adapter.close") < index_of(&factory.log, "loader.drop"),
+        "the adapter must stop before the loader is released: {entries:?}"
+    );
+}
+
+#[test]
+fn a_source_error_closes_the_handle_and_restores_the_direct_path() {
+    let factory = FakeFactory::new();
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory.source.fail_terminal();
+    factory.log.wait_for("thread.exit");
+
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert_eq!(factory.log.count("sink.send"), 0);
+    assert!(!data_path.control().is_open());
+    assert!(data_path.control().is_stopping());
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Closed));
+    assert!(!data_path.is_failed());
+
+    data_path.stop();
+    assert_eq!(factory.log.count("loader.drop"), 1);
+}
+
+#[test]
+fn a_paused_pipeline_forwards_queued_packets_direct() {
+    let factory = FakeFactory::new();
+    factory.gate.hold();
+    let metrics = LocalMetrics::new();
+    let mut data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+
+    data_path.pause().expect("pause before the packet arrives");
+    let packet = generate::tls_client_hello("discord.com", 1);
+    factory.source.push(packet.clone());
+    factory.gate.release();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while metrics.snapshot().counters.get("pipeline.direct") != Some(&1)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let sent = factory.sent();
+    assert_eq!(sent.len(), 1, "paused traffic must not be split");
+    assert_eq!(sent[0].bytes, packet.bytes);
+    assert_eq!(metrics.snapshot().counters.get("pipeline.direct"), Some(&1));
+    assert_eq!(
+        metrics.snapshot().counters.get("pipeline.injected"),
+        None,
+        "pause must not inject a transformation"
+    );
+
+    data_path.stop();
+}
+
+#[test]
+fn an_exact_allow_is_removed_by_its_own_exclusion() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "api.example.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+exclusions = ["api.example.com"]
+"#;
+
+    let policy = build_runtime_policy(&bundle(STRATEGIES, domains)).expect("policy builds");
+
+    assert!(policy.candidates.is_empty());
+    assert!(
+        policy
+            .skipped_rules
+            .iter()
+            .any(|rule| rule.contains("api.example.com")),
+        "the excluded allow must be reported: {:?}",
+        policy.skipped_rules
+    );
+}
+
+#[test]
+fn a_wildcard_exclude_removes_a_matching_subdomain_allow() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "api.doubleclick.net"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "*.doubleclick.net"
+action = "exclude"
+"#;
+
+    let policy = build_runtime_policy(&bundle(STRATEGIES, domains)).expect("policy builds");
+
+    assert!(
+        policy.candidates.is_empty(),
+        "a wildcard exclude must win over a subdomain allow"
+    );
+}
+
+#[test]
+fn an_exact_exclude_removes_an_earlier_allow() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "discord.com"
+action = "exclude"
+"#;
+
+    let policy = build_runtime_policy(&bundle(STRATEGIES, domains)).expect("policy builds");
+
+    assert!(policy.candidates.is_empty());
+}
+
+#[test]
+fn an_unrelated_exclude_keeps_other_allow_entries() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "example.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "*.doubleclick.net"
+action = "exclude"
+"#;
+
+    let policy = build_runtime_policy(&bundle(STRATEGIES, domains)).expect("policy builds");
+
+    let kept = |name: &str| {
+        policy
+            .candidates
+            .contains_key(&adpi_model::DomainName::parse(name).expect("valid domain"))
+    };
+    assert!(kept("discord.com"));
+    assert!(kept("example.com"));
+}
+
+#[test]
+fn a_recoverable_source_error_keeps_capture_alive() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory.source.fail_next(DivertError::Overloaded);
+    let packet = generate::tcp_packet(443, 1, 0x18, b"hello");
+    factory.source.push(packet.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while factory.sent().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        1,
+        "the packet after the error must be processed"
+    );
+    assert_eq!(sent[0].bytes, packet.bytes);
+    assert!(
+        data_path.close_outcome().is_none(),
+        "a recoverable source error must not close the handle"
+    );
+    assert!(!data_path.control().is_stopping());
+    assert_eq!(factory.log.count("adapter.close"), 0);
+    assert_eq!(
+        metrics.snapshot().counters.get("pipeline.source_errors"),
+        Some(&1)
+    );
+    drop(data_path);
+}
+
+#[test]
+fn a_panic_in_the_packet_loop_is_fatal_and_closes_the_handle() {
+    let factory = FakeFactory::new();
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory.source.panic_next();
+    factory.log.wait_for("thread.exit");
+
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(!data_path.control().is_open());
+    assert!(data_path.control().is_stopping());
+    assert!(data_path.is_failed(), "a panic must be a fatal signal");
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Closed));
+
+    data_path.stop();
+    assert_eq!(factory.log.count("loader.drop"), 1);
+    data_path.stop();
+    assert_eq!(factory.log.count("loader.drop"), 1);
+}
+
+#[test]
+fn the_data_path_exposes_the_policy_skip_list() {
+    let factory = FakeFactory::new();
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.doubleclick.net"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(STRATEGIES, domains);
+
+    let data_path =
+        start_with_factory(&factory, data_path_config, LocalMetrics::new()).expect("start");
+
+    let skipped = &data_path.policy().skipped_rules;
+    assert!(
+        skipped
+            .iter()
+            .any(|rule| rule.contains("*.doubleclick.net")),
+        "the wildcard allow must be visible in the policy snapshot: {skipped:?}"
+    );
+    assert!(data_path.policy().candidates.is_empty());
+    drop(data_path);
+}
+
+#[test]
+fn a_single_recv_failure_is_recoverable() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory.source.fail_next(DivertError::Recv { code: 5 });
+    let packet = generate::tcp_packet(443, 1, 0x18, b"hello");
+    factory.source.push(packet.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while factory.sent().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let sent = factory.sent();
+    assert_eq!(
+        sent.len(),
+        1,
+        "the packet after the recv error must be processed"
+    );
+    assert_eq!(sent[0].bytes, packet.bytes);
+    assert!(data_path.close_outcome().is_none());
+    assert!(!data_path.control().is_stopping());
+    assert_eq!(factory.log.count("adapter.close"), 0);
+    assert_eq!(
+        metrics.snapshot().counters.get("pipeline.source_errors"),
+        Some(&1)
+    );
+    drop(data_path);
+}
+
+#[test]
+fn a_sticky_adapter_close_failure_cannot_be_hidden_by_already_closed() {
+    let factory = FakeFactory::new();
+    factory.sticky_failed.store(true, Ordering::SeqCst);
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    data_path.stop();
+
+    assert!(data_path.is_failed());
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Failed));
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "a sticky adapter failure must keep the loader alive"
+    );
+
+    data_path.stop();
+    assert!(!factory
+        .log
+        .snapshot()
+        .iter()
+        .any(|entry| entry == "loader.drop"));
+
+    factory.source.close();
+    factory.log.wait_for("thread.exit");
+}
+
+#[test]
+fn a_sink_error_after_an_internal_close_failure_stops_the_loop() {
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::AlreadyClosed;
+    factory.sink_fail_next.store(true, Ordering::SeqCst);
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory
+        .source
+        .push(generate::tcp_packet(443, 1, 0x18, b"hello"));
+    factory.log.wait_for("thread.exit");
+
+    assert_eq!(factory.log.count("sink.error"), 1);
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(data_path.is_failed());
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Failed));
+    assert!(data_path.control().is_stopping());
+
+    data_path.stop();
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "an internal failed close must stay terminal and keep the loader alive"
+    );
+}
+
+#[test]
+fn a_panicking_close_is_fatal_and_never_releases_the_loader() {
+    let mut factory = FakeFactory::new();
+    factory.panic_on_close = true;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    data_path.stop();
+
+    assert!(data_path.is_failed());
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Failed));
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "a panicking close must leak the loader instead of releasing it"
+    );
+
+    // Release the blocked recv so the intentionally leaked thread can finish.
+    factory.source.close();
+    factory.log.wait_for("thread.exit");
+
+    data_path.stop();
+    assert!(!factory
+        .log
+        .snapshot()
+        .iter()
+        .any(|entry| entry == "loader.drop"));
+}
+
+#[test]
+fn runtime_policy_uses_the_allowlist_and_strategy_registry() {
+    let bundle = bundle(STRATEGIES, DOMAINS);
+    let policy = build_runtime_policy(&bundle).expect("policy builds");
+
+    let domain = adpi_model::DomainName::parse("discord.com").expect("valid domain");
+    let candidates = policy
+        .candidates
+        .get(&domain)
+        .expect("domain is allowlisted");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].as_str(), "tls_split");
+    assert!(policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_split"))
+        .is_some());
+
+    let unlisted = adpi_model::DomainName::parse("example.net").expect("valid domain");
+    assert!(!policy.candidates.contains_key(&unlisted));
+}
+
+#[test]
+fn runtime_policy_maps_limits_into_the_selector_and_budget() {
+    let service = r#"version = 1
+
+[limits]
+start_mode = "demand"
+auto_switch = false
+updates = { mode = "disabled", source = "github_releases" }
+max_switches_per_domain_per_hour = 2
+min_dwell_seconds = 7
+handshake_budget_micros = 900
+"#;
+    let bundle = ConfigBundle::from_toml_strs(service, DOMAINS, STRATEGIES).expect("bundle parses");
+
+    let policy = build_runtime_policy(&bundle).expect("policy builds");
+
+    assert_eq!(policy.selection.max_switches_per_domain_per_hour, 2);
+    assert_eq!(policy.selection.min_dwell, Duration::from_secs(7));
+    assert_eq!(policy.pipeline.handshake_budget, Duration::from_micros(900));
+}
+
+#[test]
+fn runtime_policy_skips_rules_it_cannot_represent_instead_of_widening() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.doubleclick.net"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let bundle = bundle(STRATEGIES, domains);
+
+    let policy = build_runtime_policy(&bundle).expect("wildcard allow is not fatal");
+
+    assert!(policy.candidates.is_empty());
+    assert_eq!(policy.skipped_rules.len(), 1);
+    assert!(policy.skipped_rules[0].contains("*.doubleclick.net"));
+}
+
+#[test]
+fn an_unknown_enabled_strategy_is_a_clear_policy_error() {
+    let strategies = r#"version = 1
+
+[[strategies]]
+id = "tls_disorder"
+enabled = true
+risk = "low"
+cost = 10
+"#;
+    let bundle = bundle(strategies, DOMAINS);
+
+    let error = build_runtime_policy(&bundle).expect_err("unknown id fails");
+
+    let DataPathError::Policy(message) = error else {
+        panic!("expected a policy error");
+    };
+    assert!(
+        message.contains("tls_disorder"),
+        "the error must name the strategy: {message}"
+    );
+}
+
+#[test]
+fn a_disabled_strategy_is_not_built() {
+    let strategies = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = false
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 0
+"#;
+    let bundle = bundle(strategies, DOMAINS);
+
+    let policy = build_runtime_policy(&bundle).expect("a disabled strategy is not used");
+
+    assert!(policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_split"))
+        .is_none());
+    assert!(policy.candidates.is_empty());
+}
+
+#[test]
+fn a_failed_policy_rollback_never_releases_the_loader() {
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::Failed;
+    let bad_strategies = STRATEGIES.replace("split_offset = 1", "split_offset = 0");
+    let mut data_path_config = config();
+    data_path_config.config = bundle(&bad_strategies, DOMAINS);
+
+    let error = start_with_factory(&factory, data_path_config, LocalMetrics::new())
+        .expect_err("a failed rollback close must fail the start");
+
+    assert!(
+        matches!(error, DataPathError::CloseFailed),
+        "the fatal rollback must be observable, got {error:?}"
+    );
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "a failed rollback close must leak the loader: {:?}",
+        factory.log.snapshot()
+    );
+    assert!(!factory
+        .log
+        .snapshot()
+        .iter()
+        .any(|entry| entry == "pipeline.recv"));
+}
+
+#[test]
+fn a_sticky_failure_in_the_spawn_rollback_never_releases_the_loader() {
+    let mut factory = FakeFactory::new();
+    factory.fail_spawn = true;
+    factory.sticky_failed.store(true, Ordering::SeqCst);
+
+    let error = start_with_factory(&factory, config(), LocalMetrics::new())
+        .expect_err("a sticky rollback failure must fail the start");
+
+    assert!(
+        matches!(error, DataPathError::CloseFailed),
+        "the sticky rollback must be fatal, got {error:?}"
+    );
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(
+        !factory
+            .log
+            .snapshot()
+            .iter()
+            .any(|entry| entry == "loader.drop"),
+        "a sticky rollback failure must leak the loader: {:?}",
+        factory.log.snapshot()
+    );
+}
+
+#[test]
+fn a_thread_panic_before_the_loop_is_fatal_but_releases_the_loader() {
+    let mut factory = FakeFactory::new();
+    factory.panic_before_loop = true;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+
+    data_path.stop();
+
+    assert!(
+        data_path.is_failed(),
+        "a join error must not look like a normal stop"
+    );
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Closed));
+    assert_eq!(factory.log.count("loader.drop"), 1);
+}
+
+#[test]
+fn stop_clears_pause_even_after_a_failed_close() {
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::Failed;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    data_path.pause().expect("pause");
+    assert!(data_path.is_paused());
+
+    data_path.stop();
+
+    assert!(
+        !data_path.is_paused(),
+        "a stopped data path must not report maintenance mode"
+    );
+    assert!(data_path.is_failed());
+
+    factory.source.close();
+    factory.log.wait_for("thread.exit");
+}
+
+#[test]
+fn a_sink_error_without_a_sticky_failure_keeps_capture_alive() {
+    let mut factory = FakeFactory::new();
+    factory.sink_failure_sets_sticky = false;
+    factory.sink_fail_next.store(true, Ordering::SeqCst);
+    let data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory
+        .source
+        .push(generate::tcp_packet(443, 1, 0x18, b"first"));
+    factory.log.wait_for("sink.error");
+
+    let second = generate::tcp_packet(443, 2, 0x18, b"second");
+    factory.source.push(second.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while factory.sent().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let sent = factory.sent();
+    assert_eq!(sent.len(), 1, "the next packet must be processed");
+    assert_eq!(sent[0].bytes, second.bytes);
+    assert_eq!(
+        factory.log.count("adapter.close"),
+        0,
+        "a sink error without a sticky close failure must not close the handle"
+    );
+    assert!(!data_path.control().is_stopping());
+    assert!(data_path.close_outcome().is_none());
+    drop(data_path);
+}
+
+#[test]
+fn a_panic_inside_the_job_body_is_fatal_and_closes_the_handle() {
+    let mut factory = FakeFactory::new();
+    factory.panic_in_job = true;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+
+    factory.log.wait_for("thread.exit");
+
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(!data_path.control().is_open());
+    assert!(data_path.is_failed());
+    assert!(data_path.control().is_stopping());
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Closed));
+
+    data_path.stop();
+    assert_eq!(factory.log.count("loader.drop"), 1);
+}
+
+#[test]
+fn pause_cannot_resurrect_maintenance_mode_after_stop() {
+    let factory = FakeFactory::new();
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+
+    let racer = std::thread::spawn(move || {
+        let mut last = control.pause();
+        while last.is_ok() {
+            std::thread::yield_now();
+            last = control.pause();
+        }
+        last
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    data_path.stop();
+    let last = racer.join().expect("pause racer must finish");
+
+    assert!(
+        matches!(
+            last,
+            Err(DataPathError::Stopped | DataPathError::CloseFailed)
+        ),
+        "pause after stop must be refused, got {last:?}"
+    );
+    assert!(
+        !data_path.is_paused(),
+        "a racing pause must not resurrect maintenance mode"
+    );
+    assert_eq!(factory.log.count("loader.drop"), 1);
+}
