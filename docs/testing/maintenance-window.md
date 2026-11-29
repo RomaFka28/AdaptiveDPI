@@ -147,10 +147,17 @@ git diff --exit-code -- config/
    обязан уйти direct. В mock это уже покрыто тестом
    `queue_limit_reinjects_the_overflow_packet_direct`.
 9. **Invalid config.** Подать заведомо неверную конфигурацию из временного
-   каталога через `adpi-cli.exe config apply <dir>`. Сервис обязан отвергнуть
-   кандидат (`invalid_config`) и сохранить активный снимок FileConfigStore;
-   неверный конфиг не попадает в `%ProgramData%\AdaptiveDPI` и не меняет трафик.
-   Старт службы с неверным установленным конфигом не выполняется.
+   каталога через `adpi-cli.exe config apply <dir>`. CLI проверяет TOML
+   локально до IPC: неверный кандидат завершается exit 2 и `invalid_config`,
+   до службы не доходит, активный снимок не меняется и в
+   `%ProgramData%\AdaptiveDPI` ничего не пишется. Отказ службы
+   (`invalid_config`, `config_unreadable`) относится к кандидату, который
+   дошёл до IPC, например если файлы изменились между локальной проверкой и
+   применением; активный снимок FileConfigStore сохраняется и в этом случае.
+   `active.toml` — last-known-good: если он существует и валиден, служба
+   стартует по нему, даже когда source TOML повреждены. Поэтому старт службы с
+   испорченными source TOML сам по себе не доказывает отказ; проверять нужно
+   версию активного снимка и ответ `config apply`.
 10. **Остановка.** `sc.exe stop AdaptiveDPI`, дождаться `STOPPED`.
 11. **Восстановление zapret.** Выполнить `<RESTORE_COMMAND>` и подтвердить
     состояние.

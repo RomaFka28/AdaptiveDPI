@@ -51,7 +51,7 @@ cargo run -p adpi-cli -- doctor --local
 cargo run -p adpi-cli -- config validate config
 ```
 
-doctor --local выполняет read-only диагностику и может вернуть код 1 при найденных проблемах. Управление службой — локальные SCM-команды, а не IPC; install и uninstall нужно запускать из каталога portable-пакета, где лежат adpi-service.exe и три TOML:
+doctor --local выполняет read-only диагностику и может вернуть код 1 при найденных проблемах, в том числе из-за warning в проверке fail_open. Управление службой — локальные SCM-команды, а не IPC; install нужно запускать из каталога portable-пакета, где лежат adpi-service.exe и три TOML. Uninstall соседние файлы не читает: он работает по install.json и записанным путям.
 
 ```powershell
 .\adpi-cli.exe install          # копирует только свои файлы, регистрирует demand-start службу

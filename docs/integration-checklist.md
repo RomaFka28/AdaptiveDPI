@@ -22,11 +22,24 @@
 ## Правдивость документации
 
 - [ ] Root README, [portable README](../installer/README.portable.md),
-      [control-plane doc](testing/control-plane.md) и
-      [maintenance window](testing/maintenance-window.md) описывают реальные
+      [control-plane doc](testing/control-plane.md),
+      [maintenance window](testing/maintenance-window.md),
+      [installer policy](../installer/README.md), [spec](spec.md),
+      [live runbook](testing/live-runbook.md) и
+      [security review](security-review.md) описывают реальные
       install/start/stop/uninstall и config apply, а не unavailable-заглушки.
+- [ ] Ни один документ не утверждает, что install/uninstall/config apply не
+      реализованы; отсутствие WinDivert-части установщика, packet pipeline и
+      updater при этом остаётся явно BLOCKED.
+- [ ] Maintenance-window различает локальную проверку CLI до IPC и отказ службы
+      для кандидата, дошедшего до IPC; `active.toml` описан как
+      last-known-good, который позволяет службе стартовать при испорченных
+      source TOML.
+- [ ] `uninstall` не требует соседних `adpi-service.exe`/TOML: он работает по
+      `install.json`; это совпадает с текстом README и control-plane doc.
 - [ ] Ссылки из пакетного README открываются из распакованного ZIP (документы
-      `docs/` в ZIP не входят).
+      `docs/` в ZIP не входят); абсолютные URL указывают на aggregate-ветку
+      `feature/control-plane-mvp`, а не на `main`.
 - [ ] Явно сохранены блокировки: WinDivert/packet pipeline не подключены,
       `status` даёт `pipeline=not_attached`, `windivert=not_loaded`,
       `applied=false`; updater, подпись и публикация релиза заблокированы.
@@ -35,8 +48,9 @@
 
 ## Границы и финальный обзор
 
-- [ ] Источник установки — только соседние с CLI файлы; назначение — свои пути;
-      чужой service/install record/Event Log source не перехватывается.
+- [ ] Источник `install` — только соседние с CLI файлы; `uninstall` работает
+      по `install.json` и записанным путям. Назначение — свои пути; чужой
+      service/install record/Event Log source не перехватывается.
 - [ ] Мутирующие IPC-команды требуют администратора; owner.sid читается из
       доверенного файла, а не из токена процесса.
 - [ ] Неверный config apply сохраняет активный снимок; домены меняются через

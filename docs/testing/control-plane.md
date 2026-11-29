@@ -14,13 +14,17 @@ build**; install/start/stop/uninstall и config apply реализованы и 
 - `adpi-cli.exe` разговаривает со службой через локальный named pipe
   `\\.\pipe\AdaptiveDPI.<owner SID>`; TCP-листенера нет.
 - Owner SID берётся из `ADPI_OWNER_SID`, затем из доверенного
-  `%ProgramData%\AdaptiveDPI\owner.sid`; present-but-untrusted файл не
-  откатывается на токен процесса. Ошибка даёт код `owner_sid`, exit 1.
+  `%ProgramData%\AdaptiveDPI\owner.sid`; SID текущего процесса используется
+  только как fallback, когда не задан ни переменной, ни файлом.
+  Present-but-untrusted файл не откатывается на токен процесса. Ошибка
+  конфигурации даёт код `owner_sid`, exit 1, до открытия транспорта; отсутствие
+  или остановка службы при корректном SID даёт `transport_closed`.
 - `install`, `start`, `stop`, `uninstall` — локальные SCM-команды из каталога
-  portable-пакета, без IPC. Источник — файлы рядом с `adpi-cli.exe`, назначение —
-  `%ProgramFiles%\AdaptiveDPI` (бинарь) и `%ProgramData%\AdaptiveDPI` (данные).
-  Регистрируется demand-start-служба AdaptiveDPI под LocalSystem; существующие
-  чужие каталоги не перехватываются.
+  portable-пакета, без IPC. Источник `install` — файлы рядом с `adpi-cli.exe`;
+  `uninstall` работает по `install.json`. Назначение — `%ProgramFiles%\AdaptiveDPI`
+  (бинарь) и `%ProgramData%\AdaptiveDPI` (данные). Регистрируется
+  demand-start-служба AdaptiveDPI под LocalSystem; существующие чужие каталоги
+  не перехватываются.
 - Установленная служба открывает FileConfigStore в `%ProgramData%\AdaptiveDPI` до
   привязки named pipe; `domains add/remove` после этого отклоняются с
   `config_store_authoritative`, правила меняются через `config apply`.
@@ -35,8 +39,10 @@ build**; install/start/stop/uninstall и config apply реализованы и 
 
 ## 2. Точные команды и ожидаемый результат
 
-Команды даны для распакованного каталога `AdaptiveDPI` portable-пакета;
-install/uninstall читают соседние с CLI файлы и записывают только свои пути.
+Команды даны для распакованного каталога `AdaptiveDPI` portable-пакета.
+`install` читает соседние с CLI файлы; `start`/`stop` работают только через
+SCM; `uninstall` читает `install.json` и записанные пути, соседние
+`adpi-service.exe`/TOML ему не нужны. Все команды пишут только свои пути.
 
 | Действие | Команда | Результат в текущей сборке |
 |---|---|---|
@@ -56,7 +62,9 @@ install/uninstall читают соседние с CLI файлы и запис�
 `driver`, `config`, `conflicts`, `fail_open`; CLI добавляет `verdict`. Поля
 `pipeline` и `windivert` принадлежат ответу `status`, а не doctor.
 
-На машине без установленной службы `doctor --local` ожидаемо возвращает exit 1 и вердикт `failed` (нет драйвера и службы, есть конфликты). `config apply` сначала проверяет TOML локально: неверный конфиг даёт exit 2 и `invalid_config` ещё до IPC, а корректный затем завершается ошибкой `transport_closed`. Это не результат работы пакета, а состояние системы.
+На машине без установленной службы `doctor --local` ожидаемо возвращает exit 1 и вердикт `failed` (нет драйвера и службы, есть конфликты). Даже при прочих зелёных проверках `fail_open=AdapterNotRunning`/`Unknown` даёт warning, поэтому вердикт `degraded` и exit 1 — нормальный результат такой машины, а не сбой CLI.
+
+`config apply` сначала проверяет TOML локально: неверный конфиг даёт exit 2 и `invalid_config` ещё до IPC, а корректный затем завершается ошибкой `transport_closed`, если служба недоступна. Отказ службы (`invalid_config`, `config_unreadable`) относится только к кандидату, дошедшему до IPC, например если файлы изменились между проверкой и применением. Это не результат работы пакета, а состояние системы.
 
 Дополнительно: `probe` возвращает `probe_unavailable`, а `update` и
 `update --check` — `update_unavailable`. На установленной службе

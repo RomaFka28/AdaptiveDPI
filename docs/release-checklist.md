@@ -7,8 +7,10 @@
 ## Текущий статус
 
 Task 16: **PARTIAL / BLOCKED**. Подготовка unsigned-манифеста реализована и
-проверяется; installer, подпись релиза, HTTPS transport, production trust,
-WinDivert trust anchor, LGPL-поставка и реальные runtime gates не реализованы.
+проверяется; control-plane install/start/stop/uninstall существуют, но
+production-installer с WinDivert, подпись релиза, HTTPS transport, production
+trust, WinDivert trust anchor, LGPL-поставка и реальные runtime gates не
+реализованы.
 
 ## Code / CI
 
@@ -93,8 +95,10 @@ protected main и сборка релиза в CI по тегу.
 
 ## Installer / licence / supply chain
 
-- [ ] Installer реализован и протестирован.
-      BLOCKED: кода установщика нет, есть только installer/README.md с политикой.
+- [ ] Production installer (служба + WinDivert) реализован и протестирован.
+      BLOCKED: control-plane install/uninstall реализованы и покрыты
+      детерминированными тестами, но WinDivert-части нет, а реальная установка
+      на Windows не выполнялась.
 - [ ] Installer скачивает официальный WinDivert только с официального сайта.
       BLOCKED: нет загрузчика и проверки пакета.
 - [ ] Pinned publisher thumbprint и SHA-256 официального WinDivert-пакета.
