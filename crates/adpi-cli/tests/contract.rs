@@ -22,6 +22,13 @@ fn temp_dir() -> std::path::PathBuf {
     path
 }
 
+fn expected_wire_path(path: &std::path::Path) -> String {
+    let text = path.as_os_str().to_str().unwrap();
+    #[cfg(windows)]
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    text.to_owned()
+}
+
 fn copy_valid_config(dir: &std::path::Path) {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
     for name in ["service.toml", "domains.toml", "strategies.toml"] {
@@ -49,6 +56,17 @@ fn malformed_config_returns_usage_exit_code_two() {
         ExitCode::Usage
     );
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn missing_config_directory_is_reported_with_its_path() {
+    let missing = temp_dir().join("missing");
+    let cli = parse(["adpi", "config", "validate", missing.to_str().unwrap()]).unwrap();
+    let (mut transport, _server) = MemoryTransport::pair();
+    transport.close();
+    let (code, output) = run_with_output(&cli, &mut transport);
+    assert_eq!(code, ExitCode::Usage);
+    assert!(output.contains(missing.to_str().unwrap()));
 }
 
 #[test]
@@ -112,6 +130,57 @@ impl IpcTransport for AutoReplyTransport {
     fn close(&mut self) {}
 }
 
+struct WouldBlockOnceTransport {
+    calls: usize,
+}
+
+impl IpcTransport for WouldBlockOnceTransport {
+    fn send_frame(&mut self, _frame: &[u8]) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+
+    fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError> {
+        self.calls += 1;
+        if self.calls == 1 {
+            return Ok(RecvFrame::WouldBlock);
+        }
+        let response = Response::success(1, serde_json::json!({"ok": true}));
+        Ok(RecvFrame::Frame(
+            encode_frame(response.to_json().unwrap().as_bytes()).unwrap(),
+        ))
+    }
+
+    fn close(&mut self) {}
+}
+
+#[test]
+fn would_block_is_retried_until_a_response_arrives() {
+    let cli = parse(["adpi", "status"]).unwrap();
+    let mut transport = WouldBlockOnceTransport { calls: 0 };
+    let (code, output) = run_with_output(&cli, &mut transport);
+    assert_eq!(code, ExitCode::Ok);
+    assert!(output.contains("ok"));
+    assert_eq!(transport.calls, 2);
+}
+
+#[test]
+fn config_apply_to_request_cannot_bypass_local_validation() {
+    let cli = parse(["adpi", "config", "apply", "C:\\definitely-missing"]).unwrap();
+    assert!(cli.to_request().is_err());
+}
+
+#[test]
+fn json_errors_remain_machine_readable() {
+    let (mut transport, _server) = MemoryTransport::pair();
+    transport.close();
+    let cli = parse(["adpi", "status", "--json"]).unwrap();
+    let (code, output) = run_with_output(&cli, &mut transport);
+    assert_eq!(code, ExitCode::Runtime);
+    let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["status"], "error");
+    assert!(value["message"].as_str().unwrap().contains("IPC"));
+}
+
 #[test]
 fn status_round_trip_returns_ok_and_json_output() {
     let cli = parse(["adpi", "status", "--json"]).unwrap();
@@ -135,8 +204,13 @@ fn config_apply_sends_the_validated_path() {
         Command::Config(ConfigCommand::Apply(path)) => {
             assert_eq!(
                 path,
-                &std::fs::canonicalize(&dir).unwrap().to_string_lossy()
-            )
+                &expected_wire_path(&std::fs::canonicalize(&dir).unwrap())
+            );
+            #[cfg(windows)]
+            assert!(
+                !path.starts_with(r"\\?\"),
+                "wire paths must not be verbatim: {path}"
+            );
         }
         other => panic!("unexpected command: {other:?}"),
     }
@@ -147,14 +221,14 @@ fn config_apply_sends_the_validated_path() {
 fn install_and_uninstall_do_not_report_false_success() {
     let (mut transport, _server) = MemoryTransport::pair();
     transport.close();
-    assert_eq!(
-        run_with_transport(&parse(["adpi", "install"]).unwrap(), &mut transport),
-        ExitCode::Runtime
-    );
-    assert_eq!(
-        run_with_transport(&parse(["adpi", "uninstall"]).unwrap(), &mut transport),
-        ExitCode::Runtime
-    );
+    let (install_code, install_output) =
+        run_with_output(&parse(["adpi", "install"]).unwrap(), &mut transport);
+    assert_eq!(install_code, ExitCode::Runtime);
+    assert_eq!(install_output, ServiceInstallPlan.render());
+    let (uninstall_code, uninstall_output) =
+        run_with_output(&parse(["adpi", "uninstall"]).unwrap(), &mut transport);
+    assert_eq!(uninstall_code, ExitCode::Runtime);
+    assert_eq!(uninstall_output, ServiceUninstallPlan.render());
 }
 
 #[test]
@@ -169,8 +243,13 @@ fn config_apply_sends_a_canonical_path() {
         Command::Config(ConfigCommand::Apply(path)) => {
             assert_eq!(
                 path,
-                &std::fs::canonicalize(&dir).unwrap().to_string_lossy()
-            )
+                &expected_wire_path(&std::fs::canonicalize(&dir).unwrap())
+            );
+            #[cfg(windows)]
+            assert!(
+                !path.starts_with(r"\\?\"),
+                "wire paths must not be verbatim: {path}"
+            );
         }
         other => panic!("unexpected command: {other:?}"),
     }

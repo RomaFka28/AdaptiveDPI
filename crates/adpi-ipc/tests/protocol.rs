@@ -39,7 +39,7 @@ fn request_round_trips_every_command() {
 
 #[test]
 fn version_mismatch_is_rejected_before_command_shape() {
-    let json = r#"{"version":2,"request_id":1,"command":{"status":{}}}"#;
+    let json = r#"{"version":1,"request_id":1,"command":{"status":{}}}"#;
     assert!(matches!(
         Request::from_json(json),
         Err(ProtocolError::VersionMismatch { .. })
@@ -48,10 +48,34 @@ fn version_mismatch_is_rejected_before_command_shape() {
 }
 
 #[test]
+fn legacy_config_apply_v1_is_rejected_as_version_mismatch() {
+    let json = r#"{"version":1,"request_id":1,"command":{"config":"apply"}}"#;
+    assert!(matches!(
+        Request::from_json(json),
+        Err(ProtocolError::VersionMismatch {
+            expected: 2,
+            actual: 1
+        })
+    ));
+}
+
+#[test]
+fn config_apply_v2_wire_shape_is_stable() {
+    let json = r#"{"version":2,"request_id":1,"command":{"config":{"apply":"config"}}}"#;
+    let request = Request::from_json(json).unwrap();
+    assert_eq!(
+        request.command,
+        Command::Config(adpi_ipc::proto::ConfigCommand::Apply("config".to_owned()))
+    );
+    assert_eq!(request.to_json().unwrap(), json);
+}
+
+#[test]
 fn unknown_command_is_rejected_by_deserialize() {
-    let json = r#"{"version":1,"request_id":1,"command":"future-command"}"#;
-    assert!(Request::from_json(json).is_err());
-    assert!(serde_json::from_str::<Request>(json).is_err());
+    let json =
+        format!(r#"{{"version":{PROTOCOL_VERSION},"request_id":1,"command":"future-command"}}"#);
+    assert!(Request::from_json(&json).is_err());
+    assert!(serde_json::from_str::<Request>(&json).is_err());
 }
 
 #[test]
@@ -82,7 +106,7 @@ fn response_rejects_version_mismatch() {
 #[test]
 fn log_tail_line_count_is_bounded() {
     let json = format!(
-        r#"{{"version":1,"request_id":1,"command":{{"log-tail":{{"lines":{}}}}}}}"#,
+        r#"{{"version":{PROTOCOL_VERSION},"request_id":1,"command":{{"log-tail":{{"lines":{}}}}}}}"#,
         MAX_LOG_TAIL_LINES + 1
     );
     assert!(matches!(
