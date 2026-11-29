@@ -38,9 +38,9 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 ## IPC / ACL / service identity
 
 - Имя канала строится только из канонического SID интерактивного владельца.
-- `owner.sid` читается по одному handle с проверкой типа, размера, owner и write-ACE; присутствующий недоверенный файл останавливает старт.
+- `owner.sid` читается по одному handle с проверкой типа, размера, owner и DACL: принимаются только plain allow-ACE, каждая write-ACE обязана указывать на доверенный SID; присутствующий недоверенный файл останавливает старт.
 - Сервисные и широкие групповые SID запрещены как настроенный `owner.sid`.
-- DACL защищён от наследования и содержит ровно владельца и Administrators.
+- DACL защищён от наследования и содержит ровно владельца и Administrators; число ACE обязано совпадать с числом allow-ACE, лишняя запись любого типа отклоняется, маски побайтно не сравниваются.
 - Объектный owner pipe может быть ожидаемым пользователем, SYSTEM, LocalService, NetworkService или Administrators; точный DACL обязателен. Это нужно для LocalSystem-службы и не требует SeRestorePrivilege.
 - Реальная LocalSystem/cross-user проверка остаётся runtime gate.
 

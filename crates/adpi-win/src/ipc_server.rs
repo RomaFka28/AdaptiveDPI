@@ -302,8 +302,14 @@ pub struct PipeDacl {
     /// SID объектного владельца pipe (не SID из DACL).
     pub owner_sid: String,
     /// SID разрешённых ACE в порядке DACL.
+    ///
+    /// Содержит только записи типа `ACCESS_ALLOWED_ACE_TYPE`; deny, audit и
+    /// object ACE сюда не попадают.
     pub sids: Vec<String>,
-    /// Число ACE.
+    /// Полное число ACE в DACL.
+    ///
+    /// Должно совпадать с длиной [`PipeDacl::sids`]; иначе в DACL есть записи,
+    /// которые проверка не интерпретирует, и такой DACL отклоняется.
     pub ace_count: u32,
     /// Защищён ли DACL от наследования.
     pub protected: bool,
@@ -315,6 +321,10 @@ pub fn pipe_name(owner_sid: &str) -> Result<String, IpcServerError> {
 }
 
 /// Строит protected DACL только для владельца и Administrators.
+///
+/// Обе записи — `ACCESS_ALLOWED_ACE_TYPE` с маской `GA`; другого типа ACE
+/// политика не создаёт. [`verify_pipe_dacl`] сравнивает тип ACE и набор SID,
+/// но не маски доступа.
 #[must_use]
 pub fn security_descriptor_sddl(acl: &PipeAcl) -> String {
     format!(
@@ -1142,8 +1152,13 @@ fn verify_pipe_security(handle: HANDLE, acl: &PipeAcl) -> Result<PipeDacl, IpcSe
 /// (`TRUSTED_PIPE_OBJECT_OWNER_SIDS`); остальные SID, включая чужих
 /// пользователей, группы и виртуальные сервисные аккаунты, отклоняются.
 ///
-/// Набор ACE проверяется точно: лишний, недостающий или незащищённый DACL —
-/// ошибка, независимо от того, кто владеет объектом.
+/// Проверка идёт по security descriptor, а не по одному списку SID: DACL
+/// обязан быть защищён, число записей — совпадать с числом собранных
+/// allow-ACE, а набор SID — с политикой. Поэтому дополнительный deny, audit
+/// или object ACE не может спрятаться за совпавшим набором разрешённых SID.
+/// Маски доступа не сравниваются побайтно: проверяются тип ACE (только
+/// `ACCESS_ALLOWED_ACE_TYPE`) и SID каждой записи. Любой другой тип ACE —
+/// ошибка, потому что его права не проверяются.
 pub fn verify_pipe_dacl(dacl: &PipeDacl, acl: &PipeAcl) -> Result<(), IpcServerError> {
     let owner = canonicalize_sid(&dacl.owner_sid);
     let expected_owner = canonicalize_sid(acl.owner_sid());
@@ -1162,6 +1177,14 @@ pub fn verify_pipe_dacl(dacl: &PipeDacl, acl: &PipeAcl) -> Result<(), IpcServerE
         return Err(IpcServerError::DaclMismatch(
             "pipe DACL is not protected from inheritance".to_owned(),
         ));
+    }
+
+    if usize::try_from(dacl.ace_count) != Ok(dacl.sids.len()) {
+        return Err(IpcServerError::DaclMismatch(format!(
+            "pipe DACL has {} ACE entries but only {} allowed ACEs; deny, audit and object ACEs are not accepted",
+            dacl.ace_count,
+            dacl.sids.len()
+        )));
     }
 
     let mut expected: Vec<&str> = acl.allowed_sids();
@@ -1660,5 +1683,45 @@ mod deadline_tests {
             "the default read timeout must still cover a dribbled frame"
         );
         let _ = peer.join();
+    }
+}
+
+#[cfg(test)]
+mod dacl_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// DACL policy grants plus one deny ACE the collector does not turn into a
+    /// grant SID, so only the ACE count can reveal it.
+    fn sddl_with_extra_deny_ace(user: &str) -> String {
+        format!("D:P(A;;GA;;;{user})(A;;GA;;;BA)(D;;WD;;;WD)")
+    }
+
+    #[test]
+    fn a_real_pipe_with_an_extra_deny_ace_is_rejected() {
+        let user = current_user_sid().expect("current user SID");
+        let acl = PipeAcl::new(user.clone()).expect("valid ACL");
+        let name = format!(
+            r"\\.\pipe\AdaptiveDPI.{user}.dacl.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let instance = create_instance(&name, &sddl_with_extra_deny_ace(&user), 1, true)
+            .expect("pipe instance is created");
+
+        let dacl = read_dacl(instance.raw()).expect("DACL is readable");
+
+        assert_eq!(dacl.ace_count, 3, "kernel must return the deny ACE");
+        assert_eq!(dacl.sids.len(), 2, "the deny ACE is not a grant SID");
+        assert!(
+            matches!(
+                verify_pipe_dacl(&dacl, &acl),
+                Err(IpcServerError::DaclMismatch(_))
+            ),
+            "a real SDDL DACL with an extra deny ACE must be rejected: {dacl:?}"
+        );
     }
 }

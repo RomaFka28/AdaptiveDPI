@@ -96,7 +96,8 @@ cargo run -p adpi-cli -- --help
 - Owner SID разрешается тем же кодом, что и в службе:
   `ADPI_OWNER_SID` → доверенный `%ProgramData%\AdaptiveDPI\owner.sid` →
   SID текущего процесса. Файл читается через handle после проверки владельца и
-  write-ACE; present-but-untrusted файл **не** откатывается на токен процесса.
+  DACL (только plain allow-ACE, write-ACE — только на доверенные SID);
+  present-but-untrusted файл **не** откатывается на токен процесса.
   Ошибка выходит с кодом `owner_sid`, exit code 1; в `--json` остаётся один
   JSON-документ.
 - `status`, `domains`, `log-tail` отвечают честно: `applied=false`,

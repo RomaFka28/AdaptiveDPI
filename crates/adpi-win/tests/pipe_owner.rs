@@ -108,6 +108,34 @@ fn the_dacl_is_still_verified_exactly_for_a_trusted_object_owner() {
     );
 }
 
+#[test]
+fn extra_ace_entries_are_rejected_even_when_the_allowed_sids_match() {
+    // A deny, audit or object ACE is not collected into `sids`, so the allowed
+    // set alone still matches the policy. The ACE count must expose it.
+    let mut hidden_extra = dacl(USER, &[USER, ADMINISTRATORS]);
+    hidden_extra.ace_count = u32::try_from(hidden_extra.sids.len() + 1).expect("test count");
+    assert!(
+        mismatch(verify_pipe_dacl(&hidden_extra, &acl())),
+        "an extra unparsed ACE must be rejected although the allowed SIDs match"
+    );
+
+    let mut hidden_extra_service = dacl(SYSTEM, &[USER, ADMINISTRATORS]);
+    hidden_extra_service.ace_count =
+        u32::try_from(hidden_extra_service.sids.len() + 1).expect("test count");
+    assert!(
+        mismatch(verify_pipe_dacl(&hidden_extra_service, &acl())),
+        "a trusted object owner must not excuse an extra unparsed ACE"
+    );
+
+    // The count is compared for equality, not as a lower bound.
+    let mut undercounted = dacl(USER, &[USER, ADMINISTRATORS]);
+    undercounted.ace_count = 1;
+    assert!(
+        mismatch(verify_pipe_dacl(&undercounted, &acl())),
+        "an ACE count that does not match the collected entries must be rejected"
+    );
+}
+
 fn unique_name() -> String {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     format!(

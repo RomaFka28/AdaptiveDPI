@@ -3,10 +3,19 @@
 //! Файл задаёт SID пользователя, которому принадлежит named pipe. Если
 //! доверять произвольному файлу, непривилегированный процесс мог бы подменить
 //! владельца канала. Поэтому файл открывается по handle, и до чтения
-//! проверяются его тип, размер, владелец и write-ACE: владельцем обязан быть
-//! SYSTEM или Administrators, а писать в файл могут только доверенные
-//! principals. Установщик обязан задать protected DACL: write-ACE,
-//! унаследованные от CREATOR OWNER или BUILTIN\\Users, отклоняются.
+//! проверяются его тип, размер, owner и DACL:
+//!
+//! - owner обязан быть SYSTEM или Administrators;
+//! - DACL может содержать только plain `ACCESS_ALLOWED_ACE`; deny, audit и
+//!   object ACE отклоняются, потому что их права не проверяются;
+//! - каждая allow-ACE, маска которой пересекается с write-правами, должна
+//!   указывать на доверенный SID (по умолчанию SYSTEM и Administrators);
+//!   read-only ACE разрешены любому principal.
+//!
+//! Маски доступа не сравниваются побайтно — проверяется только пересечение с
+//! write-правами. Установщик обязан задать protected DACL: унаследованные
+//! write-ACE от CREATOR OWNER или BUILTIN\\Users попадают в проверку и
+//! отклоняются.
 //!
 //! Production установщик, который создаёт файл с этими атрибутами, остаётся
 //! BLOCKED: код установки в этом репозитории не реализован.
@@ -112,6 +121,8 @@ pub enum OwnerFileError {
     NotRegularFile,
     /// Владелец файла не входит в политику доверия.
     UntrustedOwner(String),
+    /// В DACL есть ACE типа, который проверка не интерпретирует.
+    UnexpectedAceType(u8),
     /// Write-ACE выдан недоверенному principal.
     UntrustedAcl {
         /// SID из ACE.
@@ -133,6 +144,10 @@ impl fmt::Display for OwnerFileError {
                 f,
                 "owner.sid is owned by {sid}; the installer must create it as SYSTEM or Administrators"
             ),
+            Self::UnexpectedAceType(ace_type) => write!(
+                f,
+                "owner.sid DACL contains ACE type {ace_type}; only plain ACCESS_ALLOWED_ACE entries are inspected"
+            ),
             Self::UntrustedAcl { sid, mask } => write!(
                 f,
                 "owner.sid write ACE for {sid} (mask {mask:#x}) is not installer-owned"
@@ -143,10 +158,13 @@ impl fmt::Display for OwnerFileError {
 
 impl std::error::Error for OwnerFileError {}
 
-/// Проверяет owner и write-ACE по уже прочитанному security descriptor.
+/// Проверяет owner и ACE по уже прочитанному security descriptor.
 ///
 /// Read-only ACE для BUILTIN\\Users допустимы; запись разрешена только
-/// доверенным SID (по умолчанию SYSTEM и Administrators).
+/// доверенным SID (по умолчанию SYSTEM и Administrators). Функция получает
+/// только plain allow-ACE: записи других типов отсекает чтение security
+/// descriptor, а маски сравниваются по пересечению с write-правами, не
+/// побайтно.
 pub fn owner_file_acl_is_trusted(
     owner_sid: &str,
     aces: &[FileAce],
@@ -273,15 +291,17 @@ fn read_security(handle: HANDLE) -> Result<(String, Vec<FileAce>), OwnerFileErro
         if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
             return Err(io_error("GetAce"));
         }
-        // SAFETY: ACE прочитан как ACCESS_ALLOWED_ACE только для allow-типа.
+        // SAFETY: ACE прочитан как ACCESS_ALLOWED_ACE: header одинаков для всех
+        // типов ACE, а поля mask/SidStart читаются только для allow-типа.
         let ace = unsafe { &*(ace.cast::<ACCESS_ALLOWED_ACE>()) };
-        if u32::from(ace.Header.AceType) == ACCESS_ALLOWED_ACE_TYPE {
-            let sid = std::ptr::addr_of!(ace.SidStart).cast::<c_void>() as PSID;
-            aces.push(FileAce {
-                sid: sid_to_string(sid)?,
-                mask: ace.Mask,
-            });
+        if u32::from(ace.Header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+            return Err(OwnerFileError::UnexpectedAceType(ace.Header.AceType));
         }
+        let sid = std::ptr::addr_of!(ace.SidStart).cast::<c_void>() as PSID;
+        aces.push(FileAce {
+            sid: sid_to_string(sid)?,
+            mask: ace.Mask,
+        });
     }
     Ok((owner_sid, aces))
 }
@@ -368,5 +388,95 @@ impl Drop for OwnedDescriptor {
                 LocalFree(self.0 as HLOCAL);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    use windows_sys::Win32::Security::SetFileSecurityW;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn unique_temp_file(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "adpi-owner-unit-{}-{}-{tag}.sid",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Applies a protected DACL from SDDL so the test exercises the same
+    /// descriptor shape the installer must produce.
+    fn apply_dacl_sddl(path: &Path, sddl: &str) {
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: SDDL is NUL-terminated, the descriptor is released below.
+        let converted = unsafe {
+            windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide(sddl).as_ptr(),
+                windows_sys::Win32::Security::Authorization::SDDL_REVISION,
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        assert_ne!(converted, 0, "test SDDL is valid: {sddl}");
+
+        let path_wide = wide(path.to_string_lossy().as_ref());
+        // SAFETY: the path is NUL-terminated and the descriptor is valid.
+        let applied =
+            unsafe { SetFileSecurityW(path_wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor) };
+        // SAFETY: descriptor was allocated by the conversion above.
+        unsafe {
+            LocalFree(descriptor as HLOCAL);
+        }
+        assert_ne!(applied, 0, "test DACL is applied to {}", path.display());
+    }
+
+    fn open_for_read(path: &Path) -> HANDLE {
+        // SAFETY: the path is NUL-terminated; the handle is closed by the test.
+        let handle = unsafe {
+            CreateFileW(
+                wide(path.to_string_lossy().as_ref()).as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE, "test file opens");
+        handle
+    }
+
+    #[test]
+    fn a_dacl_with_an_extra_deny_ace_is_rejected() {
+        let path = unique_temp_file("deny-ace");
+        std::fs::write(&path, "S-1-5-21-1111-2222-3333-1001").expect("fixture is written");
+        // Everyone gets full control; the deny entry grants nothing and must
+        // still be visible as an ACE the write-ACE validation did not inspect.
+        apply_dacl_sddl(&path, "D:P(A;;FA;;;WD)(D;;WD;;;WD)");
+
+        let handle = open_for_read(&path);
+        let result = read_security(handle);
+        // SAFETY: the handle is owned by this test.
+        unsafe {
+            CloseHandle(handle);
+        }
+
+        let error = result.expect_err("an uninspected deny ACE must not be skipped");
+        assert!(
+            matches!(error, OwnerFileError::UnexpectedAceType(_)),
+            "expected UnexpectedAceType, got {error:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }
