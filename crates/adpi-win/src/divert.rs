@@ -1,0 +1,645 @@
+//! WinDivert-адаптер: источник, сток, ограниченная очередь и fail-open close.
+//!
+//! Один handle на процесс. `WindowsPacketSource` читает пакеты и `WindowsPacketSink`
+//! возвращает их в сеть; оба смотрят в одно состояние через `Arc`.
+//!
+//! # Fail-open
+//!
+//! WinDivert удаляет перехваченный пакет из обычного пути, поэтому забыть про
+//! пакет означает потерять трафик. Адаптер соблюдает четыре правила:
+//!
+//! * impostor, loopback и входящие пакеты не отдаются в pipeline, а сразу
+//!   возвращаются в сеть;
+//! * пакет, который не помещается в ограниченную очередь in-flight, тоже
+//!   уходит direct;
+//! * ошибка `send` возвращает исходный пакет (`send_with_fallback`) и не
+//!   удаляет его из очереди до успешной отправки;
+//! * `close` переинжектирует всё, что ещё не отправлено, и закрывает handle
+//!   ровно один раз; повторный вызов безопасен.
+//!
+//! # Unsafe
+//!
+//! Все вызовы WinDivert идут через таблицу `WinDivertBinding`, поэтому тесты
+//! подставляют mock и не загружают драйвер. Крейт не ссылается на символы
+//! WinDivert: таблицу собирает загрузчик `WinDivert.dll` в сервисном слое.
+//! Каждый `unsafe`-блок сопровождается SAFETY-комментарием.
+
+use std::ffi::CString;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use adpi_config::ServiceConfig;
+use adpi_core::{PacketSink, PacketSource};
+use adpi_model::{PacketAddr, PacketDirection, PacketRecord};
+
+use crate::addr;
+use crate::binding::{
+    self, Address, Handle, Param, WinDivertCloseFn, WinDivertGetParamFn, WinDivertOpenFn,
+    WinDivertRecvFn, WinDivertSendFn, WinDivertSetParamFn, WinDivertShutdownFn,
+};
+use crate::checksum;
+use crate::filter::build_filter;
+use crate::watchdog::Watchdog;
+
+/// Максимальная длина IPv4-пакета, принимаемая за один `recv`.
+pub const RECV_BUFFER_LEN: usize = 65_535;
+
+/// Приоритет handle: 0 — обычный порядок захвата WinDivert.
+pub const OPEN_PRIORITY: i16 = 0;
+
+/// Флаги открытия: обычный handle без sniff, drop и recv-only.
+pub const OPEN_FLAGS: u64 = 0;
+
+/// Поддерживаемая major-версия WinDivert.
+pub const SUPPORTED_VERSION_MAJOR: u64 = 2;
+
+/// Поддерживаемая minor-версия WinDivert.
+pub const SUPPORTED_VERSION_MINOR: u64 = 2;
+
+/// Время жизни пакета в очереди драйвера, миллисекунды.
+///
+/// Значение совпадает с умолчанием WinDivert 2.2.2 и задаётся явно, чтобы
+/// поведение не зависело от версии драйвера.
+pub const QUEUE_TIME_MS: u64 = 2_000;
+
+/// Сколько пакетов `recv` может вернуть direct за один вызов.
+///
+/// Предел не даёт перегруженному источнику крутиться бесконечно: после него
+/// возвращается `DivertError::Overloaded`, а все уже изъятые пакеты к этому
+/// моменту отправлены.
+pub const MAX_DIRECT_DRAIN: usize = 64;
+
+/// Ошибка адаптера WinDivert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DivertError {
+    /// В фильтре есть внутренний NUL: строка не станет ANSI-фильтром.
+    FilterNul,
+    /// `WinDivertOpen` вернул null или `INVALID_HANDLE_VALUE`.
+    Open,
+    /// Драйвер сообщает версию, отличную от поддерживаемой.
+    Version {
+        /// Major-версия драйвера.
+        major: u64,
+        /// Minor-версия драйвера.
+        minor: u64,
+    },
+    /// `WinDivertGetParam` или `WinDivertSetParam` вернул FALSE.
+    Param(Param),
+    /// `WinDivertRecv` вернул FALSE.
+    Recv,
+    /// `WinDivertSend` вернул FALSE.
+    Send,
+    /// Handle уже закрыт.
+    Closed,
+    /// Очередь in-flight переполнена; источник уступает драйверу.
+    Overloaded,
+}
+
+impl fmt::Display for DivertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FilterNul => f.write_str("WinDivert filter contains an interior NUL byte"),
+            Self::Open => f.write_str("WinDivertOpen failed"),
+            Self::Version { major, minor } => write!(
+                f,
+                "WinDivert {major}.{minor} is not the supported {SUPPORTED_VERSION_MAJOR}.{SUPPORTED_VERSION_MINOR}"
+            ),
+            Self::Param(param) => write!(f, "WinDivert parameter {param} failed"),
+            Self::Recv => f.write_str("WinDivertRecv failed"),
+            Self::Send => f.write_str("WinDivertSend failed"),
+            Self::Closed => f.write_str("WinDivert handle is closed"),
+            Self::Overloaded => f.write_str("WinDivert adapter is overloaded"),
+        }
+    }
+}
+
+impl std::error::Error for DivertError {}
+
+/// Счётчики адаптера для диагностики и тестов.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdapterStats {
+    /// Пакеты, прочитанные из драйвера.
+    pub captured: u64,
+    /// Пакеты, возвращённые в сеть без обработки.
+    pub direct: u64,
+    /// Успешные `WinDivertSend`.
+    pub sent: u64,
+    /// Ошибки `recv`/`send`.
+    pub errors: u64,
+    /// Пакеты, переинжектированные при закрытии handle.
+    pub reinjected_on_close: u64,
+}
+
+/// Таблица функций WinDivert, которую внедряет вызывающий код.
+///
+/// Production-загрузчик (`LoadLibraryW`/`GetProcAddress`) живёт в сервисном
+/// слое: этот крейт объявляет только сигнатуры и никогда не ссылается на
+/// символы WinDivert, поэтому тестовые бинарники линкуются без
+/// `WinDivert.lib` и без `WinDivert.dll`.
+#[derive(Clone, Copy)]
+pub struct WinDivertBinding {
+    /// `WinDivertOpen`.
+    pub open: WinDivertOpenFn,
+    /// `WinDivertRecv`.
+    pub recv: WinDivertRecvFn,
+    /// `WinDivertSend`.
+    pub send: WinDivertSendFn,
+    /// `WinDivertShutdown`.
+    pub shutdown: WinDivertShutdownFn,
+    /// `WinDivertClose`.
+    pub close: WinDivertCloseFn,
+    /// `WinDivertSetParam`.
+    pub set_param: WinDivertSetParamFn,
+    /// `WinDivertGetParam`.
+    pub get_param: WinDivertGetParamFn,
+}
+
+impl WinDivertBinding {
+    /// Собирает таблицу из уже загруженных указателей на функции.
+    #[must_use]
+    pub const fn new(
+        open: WinDivertOpenFn,
+        recv: WinDivertRecvFn,
+        send: WinDivertSendFn,
+        shutdown: WinDivertShutdownFn,
+        close: WinDivertCloseFn,
+        set_param: WinDivertSetParamFn,
+        get_param: WinDivertGetParamFn,
+    ) -> Self {
+        Self {
+            open,
+            recv,
+            send,
+            shutdown,
+            close,
+            set_param,
+            get_param,
+        }
+    }
+}
+
+impl fmt::Debug for WinDivertBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WinDivertBinding { .. }")
+    }
+}
+
+/// Состояние одного handle.
+struct Channel {
+    /// Таблица функций драйвера.
+    ffi: WinDivertBinding,
+    /// Сырой handle; 0 означает «закрыт».
+    handle: usize,
+    /// Handle закрыт и больше не используется.
+    closed: bool,
+    /// `close_channel` уже выполняется: защита от повторного входа.
+    closing: bool,
+    /// Сколько пакетов разрешено держать между `recv` и `send`.
+    capacity: usize,
+    /// Изъятые, но ещё не возвращённые в сеть пакеты.
+    pending: Vec<PacketRecord>,
+    /// Сторож систематических ошибок.
+    watchdog: Watchdog,
+    /// Счётчики.
+    stats: AdapterStats,
+}
+
+/// Разделяемое состояние источника и стока.
+struct Shared {
+    /// Само состояние под мьютексом: адаптер может использоваться из одного
+    /// потока, но `Arc` требует `Send`, а вызовы не должны пересекаться.
+    inner: Mutex<Channel>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Channel> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn recv_packet(&self, buffer: &mut [u8]) -> Result<Option<PacketRecord>, DivertError> {
+        let mut drained = 0usize;
+        loop {
+            let mut channel = self.lock();
+            if channel.closed {
+                return Ok(None);
+            }
+
+            let packet = match receive_one(&mut channel, buffer) {
+                Ok(packet) => packet,
+                Err(DivertError::Closed) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+
+            let direct = channel.pending.len() >= channel.capacity
+                || packet.addr.impostor
+                || packet.addr.loopback
+                || packet.addr.direction != PacketDirection::Outbound;
+
+            if !direct {
+                channel.pending.push(packet.clone());
+                return Ok(Some(packet));
+            }
+
+            channel.stats.direct += 1;
+            // Пакет уже изъят из обычного пути, поэтому вернуть его нужно даже
+            // ценой игнорирования ошибки: потерю пакета здесь не исправить.
+            let _ = send_one(&mut channel, &packet);
+
+            drained += 1;
+            if drained >= MAX_DIRECT_DRAIN {
+                return Err(DivertError::Overloaded);
+            }
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let channel = self
+            .inner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        close_channel(channel);
+    }
+}
+
+/// Источник захваченных пакетов WinDivert.
+pub struct WindowsPacketSource {
+    shared: Arc<Shared>,
+    buffer: Vec<u8>,
+    filter: String,
+}
+
+impl WindowsPacketSource {
+    /// Открывает handle с фильтром из `config` и таблицей `ffi`.
+    ///
+    /// Порядок вызовов: `WinDivertOpen` с фильтром, чтение версии драйвера,
+    /// запись `QUEUE_LENGTH` и `QUEUE_TIME`. Любая ошибка открытия закрывает
+    /// уже полученный handle.
+    ///
+    /// # Errors
+    ///
+    /// `DivertError::Open` — драйвер не открылся; `DivertError::Version` —
+    /// версия отличается от 2.2; `DivertError::Param` — параметр не принят;
+    /// `DivertError::FilterNul` — в фильтре есть NUL.
+    pub fn open(ffi: WinDivertBinding, config: &ServiceConfig) -> Result<Self, DivertError> {
+        let filter = build_filter(config);
+        let channel = open_channel(ffi, &filter, config)?;
+        Ok(Self {
+            shared: Arc::new(Shared {
+                inner: Mutex::new(channel),
+            }),
+            buffer: vec![0; RECV_BUFFER_LEN],
+            filter,
+        })
+    }
+
+    /// Возвращает фильтр, с которым открыт handle.
+    #[must_use]
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    /// Создаёт сток, использующий тот же handle.
+    #[must_use]
+    pub fn sink(&self) -> WindowsPacketSink {
+        WindowsPacketSink {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Закрывает handle: переинжектирует очередь и освобождает драйвер.
+    ///
+    /// Идемпотентен: повторный вызов ничего не делает.
+    pub fn close(&self) {
+        let mut channel = self.shared.lock();
+        close_channel(&mut channel);
+    }
+
+    /// Возвращает `true`, пока handle открыт.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        !self.shared.lock().closed
+    }
+
+    /// Возвращает счётчики адаптера.
+    #[must_use]
+    pub fn stats(&self) -> AdapterStats {
+        self.shared.lock().stats
+    }
+}
+
+impl fmt::Debug for WindowsPacketSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowsPacketSource")
+            .field("filter", &self.filter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PacketSource for WindowsPacketSource {
+    type Error = DivertError;
+
+    fn recv(&mut self) -> Result<Option<PacketRecord>, Self::Error> {
+        self.shared.recv_packet(&mut self.buffer)
+    }
+}
+
+/// Сток пакетов обратно в сеть через WinDivert.
+pub struct WindowsPacketSink {
+    shared: Arc<Shared>,
+}
+
+impl WindowsPacketSink {
+    /// Отправляет пакет, а при ошибке повторяет попытку с `original`.
+    ///
+    /// Так выполняется требование fail-open: если трансформированный пакет не
+    /// принят драйвером, в сеть уходит исходный пакет без изменений.
+    ///
+    /// # Errors
+    ///
+    /// `DivertError::Send`, если не принят и исходный пакет;
+    /// `DivertError::Closed`, если handle уже закрыт.
+    pub fn send_with_fallback(
+        &mut self,
+        original: &PacketRecord,
+        packet: &PacketRecord,
+    ) -> Result<(), DivertError> {
+        let mut channel = self.shared.lock();
+        match send_one(&mut channel, packet) {
+            Ok(()) => Ok(()),
+            Err(DivertError::Send) if packet != original => send_one(&mut channel, original),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Закрывает общий handle. Идемпотентен.
+    pub fn close(&self) {
+        let mut channel = self.shared.lock();
+        close_channel(&mut channel);
+    }
+
+    /// Возвращает счётчики адаптера.
+    #[must_use]
+    pub fn stats(&self) -> AdapterStats {
+        self.shared.lock().stats
+    }
+}
+
+impl fmt::Debug for WindowsPacketSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowsPacketSink").finish_non_exhaustive()
+    }
+}
+
+impl PacketSink for WindowsPacketSink {
+    type Error = DivertError;
+
+    fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+        let mut channel = self.shared.lock();
+        send_one(&mut channel, packet)
+    }
+}
+
+fn open_channel(
+    ffi: WinDivertBinding,
+    filter: &str,
+    config: &ServiceConfig,
+) -> Result<Channel, DivertError> {
+    let filter_c = CString::new(filter).map_err(|_| DivertError::FilterNul)?;
+
+    // SAFETY: filter_c — NUL-терминированная ANSI-строка, живущая до конца
+    // вызова; сигнатура и типы совпадают с WinDivertOpen из binding.rs.
+    let handle = unsafe {
+        (ffi.open)(
+            filter_c.as_ptr(),
+            binding::layer::NETWORK,
+            OPEN_PRIORITY,
+            OPEN_FLAGS,
+        )
+    };
+    if handle.is_null() || handle as usize == usize::MAX {
+        return Err(DivertError::Open);
+    }
+
+    let mut channel = Channel {
+        ffi,
+        handle: handle as usize,
+        closed: false,
+        closing: false,
+        capacity: config.queue.capacity.max(1) as usize,
+        pending: Vec::new(),
+        watchdog: Watchdog::default(),
+        stats: AdapterStats::default(),
+    };
+
+    if let Err(error) = verify_version(&channel) {
+        drop_handle(&mut channel);
+        return Err(error);
+    }
+
+    for (param, value) in [
+        (
+            binding::param::QUEUE_LENGTH,
+            u64::from(config.queue.capacity.max(1)),
+        ),
+        (binding::param::QUEUE_TIME, QUEUE_TIME_MS),
+    ] {
+        if !set_param(&channel, param, value) {
+            drop_handle(&mut channel);
+            return Err(DivertError::Param(param));
+        }
+    }
+
+    Ok(channel)
+}
+
+fn verify_version(channel: &Channel) -> Result<(), DivertError> {
+    let mut major = 0;
+    let mut minor = 0;
+    if !get_param(channel, binding::param::VERSION_MAJOR, &mut major) {
+        return Err(DivertError::Param(binding::param::VERSION_MAJOR));
+    }
+    if !get_param(channel, binding::param::VERSION_MINOR, &mut minor) {
+        return Err(DivertError::Param(binding::param::VERSION_MINOR));
+    }
+    if major != SUPPORTED_VERSION_MAJOR || minor != SUPPORTED_VERSION_MINOR {
+        return Err(DivertError::Version { major, minor });
+    }
+    Ok(())
+}
+
+fn get_param(channel: &Channel, param: Param, value: &mut u64) -> bool {
+    // SAFETY: value — валидный указатель на u64, handle открыт.
+    (unsafe { (channel.ffi.get_param)(channel.handle as Handle, param, value) }) == binding::TRUE
+}
+
+fn set_param(channel: &Channel, param: Param, value: u64) -> bool {
+    // SAFETY: handle открыт, типы параметров совпадают с WinDivertSetParam.
+    (unsafe { (channel.ffi.set_param)(channel.handle as Handle, param, value) }) == binding::TRUE
+}
+
+fn receive_one(channel: &mut Channel, buffer: &mut [u8]) -> Result<PacketRecord, DivertError> {
+    if channel.closed || channel.handle == 0 {
+        return Err(DivertError::Closed);
+    }
+
+    let handle = channel.handle as Handle;
+    let ffi = channel.ffi;
+    let mut address = Address::default();
+    let mut recv_len: u32 = 0;
+    let buffer_len = u32::try_from(buffer.len()).map_err(|_| DivertError::Recv)?;
+
+    // SAFETY: buffer доступен для записи на buffer_len байт, recv_len и address
+    // — валидные out-указатели, handle открыт и не закрывается параллельно
+    // (состояние защищено мьютексом), буфер живёт до конца вызова.
+    let ok = unsafe {
+        (ffi.recv)(
+            handle,
+            buffer.as_mut_ptr().cast(),
+            buffer_len,
+            &mut recv_len,
+            &mut address,
+        )
+    };
+
+    if ok != binding::TRUE {
+        channel.stats.errors += 1;
+        if channel.watchdog.feed(false) {
+            close_channel(channel);
+        }
+        return Err(DivertError::Recv);
+    }
+
+    channel.watchdog.feed(true);
+    channel.stats.captured += 1;
+    let len = (recv_len as usize).min(buffer.len());
+    Ok(PacketRecord::new(
+        &buffer[..len],
+        addr::to_packet_addr(&address),
+    ))
+}
+
+/// Отправляет один пакет без учёта ошибок и очереди.
+fn transmit(channel: &Channel, packet: &PacketRecord) -> Result<(), DivertError> {
+    if channel.handle == 0 {
+        return Err(DivertError::Closed);
+    }
+
+    let len = u32::try_from(packet.bytes.len()).map_err(|_| DivertError::Send)?;
+    let checksums = checksum::inspect(&packet.bytes);
+    let address = addr::from_packet_addr(&packet.addr, checksums);
+    let mut send_len: u32 = 0;
+
+    // SAFETY: bytes доступны только для чтения на len байт, address — валидный
+    // указатель на Address, send_len — валидный out-указатель; handle открыт.
+    let ok = unsafe {
+        (channel.ffi.send)(
+            channel.handle as Handle,
+            packet.bytes.as_ptr().cast(),
+            len,
+            &mut send_len,
+            &address,
+        )
+    };
+
+    if ok == binding::TRUE {
+        Ok(())
+    } else {
+        Err(DivertError::Send)
+    }
+}
+
+fn send_one(channel: &mut Channel, packet: &PacketRecord) -> Result<(), DivertError> {
+    if channel.closed {
+        return Err(DivertError::Closed);
+    }
+
+    match transmit(channel, packet) {
+        Ok(()) => {
+            channel.watchdog.feed(true);
+            channel.stats.sent += 1;
+            forget_pending(channel, packet);
+            Ok(())
+        }
+        Err(error) => {
+            channel.stats.errors += 1;
+            if channel.watchdog.feed(false) {
+                close_channel(channel);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Убирает из очереди пакет, который только что ушёл в сеть.
+///
+/// Сначала ищется точное совпадение, затем — пакет того же захвата: стратегия
+/// заменяет байты, но сохраняет метаданные, а синтетические пакеты не должны
+/// снимать с очереди чужой захват.
+fn forget_pending(channel: &mut Channel, packet: &PacketRecord) {
+    if let Some(position) = channel
+        .pending
+        .iter()
+        .position(|pending| pending.bytes == packet.bytes && pending.addr == packet.addr)
+    {
+        channel.pending.remove(position);
+        return;
+    }
+    if let Some(position) = channel
+        .pending
+        .iter()
+        .position(|pending| same_capture(&pending.addr, &packet.addr))
+    {
+        channel.pending.remove(position);
+    }
+}
+
+fn same_capture(left: &PacketAddr, right: &PacketAddr) -> bool {
+    left.timestamp != 0
+        && left.timestamp == right.timestamp
+        && left.if_idx == right.if_idx
+        && left.sub_if_idx == right.sub_if_idx
+        && left.direction == right.direction
+}
+
+/// Закрывает handle: сначала возвращает очередь, затем shutdown и close.
+///
+/// Возвращает `true`, если именно этот вызов закрыл handle.
+fn close_channel(channel: &mut Channel) -> bool {
+    if channel.closed || channel.closing {
+        return false;
+    }
+    channel.closing = true;
+
+    for packet in std::mem::take(&mut channel.pending) {
+        if transmit(channel, &packet).is_ok() {
+            channel.stats.reinjected_on_close += 1;
+        } else {
+            channel.stats.errors += 1;
+        }
+    }
+
+    channel.closed = true;
+    drop_handle(channel);
+    channel.closing = false;
+    true
+}
+
+/// Освобождает handle без переинжекции очереди.
+fn drop_handle(channel: &mut Channel) {
+    if channel.handle == 0 {
+        return;
+    }
+    let handle = channel.handle as Handle;
+    let ffi = channel.ffi;
+
+    // SAFETY: handle открыт в open_channel и ещё не закрыт; shutdown будит
+    // возможный блокирующий recv до close.
+    let _ = unsafe { (ffi.shutdown)(handle, binding::shutdown::RECV) };
+    // SAFETY: handle закрывается ровно один раз; после вызова поле обнуляется.
+    let _ = unsafe { (ffi.close)(handle) };
+    channel.handle = 0;
+}

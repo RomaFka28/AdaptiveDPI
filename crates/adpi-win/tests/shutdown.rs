@@ -1,0 +1,433 @@
+//! Тесты остановки адаптера: reinject очереди, shutdown и идемпотентный close.
+//!
+//! Драйвер не загружается: таблица функций собрана из mock'ов. `unsafe`
+//! разрешён только потому, что mock пишет через C-указатели так же, как
+//! WinDivert; каждый блок помечен SAFETY-комментарием.
+
+#![allow(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::ffi::{c_char, c_void};
+use std::sync::{Mutex, MutexGuard};
+
+use adpi_config::ServiceConfig;
+use adpi_core::{PacketSink, PacketSource};
+use adpi_model::PacketRecord;
+use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
+use adpi_win::binding::{self, Address, AddressBody, Bool, DataNetwork, Handle, Layer, Param};
+use adpi_win::divert::{DivertError, WinDivertBinding, WindowsPacketSource};
+
+const MOCK_HANDLE: usize = 0x1000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Event {
+    Recv,
+    Send { bytes: Vec<u8>, timestamp: i64 },
+    Shutdown(i32),
+    Close,
+}
+
+struct Mock {
+    events: Vec<Event>,
+    queue: VecDeque<(Vec<u8>, Address)>,
+}
+
+static MOCK: Mutex<Mock> = Mutex::new(Mock {
+    events: Vec::new(),
+    queue: VecDeque::new(),
+});
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn mock() -> MutexGuard<'static, Mock> {
+    MOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn reset() -> MutexGuard<'static, ()> {
+    let serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = mock();
+    state.events.clear();
+    state.queue.clear();
+    serial
+}
+
+extern "C" fn mock_open(
+    _filter: *const c_char,
+    _layer: Layer,
+    _priority: i16,
+    _flags: u64,
+) -> Handle {
+    MOCK_HANDLE as Handle
+}
+
+extern "C" fn mock_recv(
+    _handle: Handle,
+    packet: *mut c_void,
+    packet_len: u32,
+    recv_len: *mut u32,
+    addr: *mut Address,
+) -> Bool {
+    let mut state = mock();
+    state.events.push(Event::Recv);
+    let Some((bytes, address)) = state.queue.pop_front() else {
+        return binding::FALSE;
+    };
+    if bytes.len() > packet_len as usize {
+        return binding::FALSE;
+    }
+    // SAFETY: адаптер передал буфер длиной не меньше bytes.len() и валидные
+    // out-указатели recv_len и addr, живущие до конца вызова.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), packet.cast::<u8>(), bytes.len());
+        *recv_len = bytes.len() as u32;
+        *addr = address;
+    }
+    binding::TRUE
+}
+
+extern "C" fn mock_send(
+    _handle: Handle,
+    packet: *const c_void,
+    packet_len: u32,
+    send_len: *mut u32,
+    addr: *const Address,
+) -> Bool {
+    // SAFETY: адаптер передал буфер ровно на packet_len байт и валидный адрес.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(packet.cast::<u8>(), packet_len as usize) }.to_vec();
+    // SAFETY: адаптер передал валидный указатель на Address.
+    let address = unsafe { *addr };
+
+    let mut state = mock();
+    state.events.push(Event::Send {
+        bytes,
+        timestamp: address.timestamp,
+    });
+    // SAFETY: адаптер передал валидный out-указатель send_len.
+    unsafe {
+        *send_len = packet_len;
+    }
+    binding::TRUE
+}
+
+extern "C" fn mock_shutdown(_handle: Handle, how: i32) -> Bool {
+    mock().events.push(Event::Shutdown(how));
+    binding::TRUE
+}
+
+extern "C" fn mock_close(_handle: Handle) -> Bool {
+    mock().events.push(Event::Close);
+    binding::TRUE
+}
+
+extern "C" fn mock_set_param(_handle: Handle, _param: Param, _value: u64) -> Bool {
+    binding::TRUE
+}
+
+extern "C" fn mock_get_param(_handle: Handle, param: Param, value: *mut u64) -> Bool {
+    let version = match param {
+        binding::param::VERSION_MAJOR => 2,
+        binding::param::VERSION_MINOR => 2,
+        _ => return binding::FALSE,
+    };
+    // SAFETY: адаптер передал валидный out-указатель value.
+    unsafe {
+        *value = version;
+    }
+    binding::TRUE
+}
+
+fn mock_binding() -> WinDivertBinding {
+    WinDivertBinding::new(
+        mock_open,
+        mock_recv,
+        mock_send,
+        mock_shutdown,
+        mock_close,
+        mock_set_param,
+        mock_get_param,
+    )
+}
+
+fn tcp_packet(dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let total_len = 40 + payload.len();
+    let mut bytes = vec![0u8; total_len];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    bytes[8] = 64;
+    bytes[9] = 6;
+    bytes[12..16].copy_from_slice(&[192, 168, 0, 2]);
+    bytes[16..20].copy_from_slice(&[93, 184, 216, 34]);
+    bytes[20..22].copy_from_slice(&50_000u16.to_be_bytes());
+    bytes[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    bytes[32] = 0x50;
+    bytes[33] = 0x18;
+    bytes[34..36].copy_from_slice(&65_535u16.to_be_bytes());
+    bytes[40..].copy_from_slice(payload);
+    fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+    fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+    bytes
+}
+
+fn capture_address(timestamp: i64) -> Address {
+    Address {
+        timestamp,
+        flags: binding::address_flag::OUTBOUND,
+        reserved2: 0,
+        body: AddressBody {
+            network: DataNetwork {
+                if_idx: 7,
+                sub_if_idx: 0,
+            },
+        },
+    }
+}
+
+fn enqueue(packet: &[u8], timestamp: i64) {
+    mock()
+        .queue
+        .push_back((packet.to_vec(), capture_address(timestamp)));
+}
+
+fn sends(events: &[Event]) -> Vec<Event> {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::Send { .. }))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn pending_packets_are_reinjected_before_shutdown_and_close() {
+    let _serial = reset();
+    let first = tcp_packet(443, b"first");
+    let second = tcp_packet(80, b"second");
+    enqueue(&first, 21);
+    enqueue(&second, 22);
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let held_first = source.recv().expect("recv").expect("first");
+    let held_second = source.recv().expect("recv").expect("second");
+    assert_eq!(held_first.bytes, first);
+    assert_eq!(held_second.bytes, second);
+
+    source.close();
+
+    let stats = source.stats();
+    assert_eq!(stats.reinjected_on_close, 2);
+
+    let state = mock();
+    let order: Vec<Event> = state
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                Event::Send { .. } | Event::Shutdown(_) | Event::Close
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            Event::Send {
+                bytes: first,
+                timestamp: 21,
+            },
+            Event::Send {
+                bytes: second,
+                timestamp: 22,
+            },
+            Event::Shutdown(binding::shutdown::RECV),
+            Event::Close,
+        ],
+        "queue is returned before the handle is shut down and closed"
+    );
+}
+
+#[test]
+fn sent_packet_is_not_reinjected_twice() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"payload");
+    enqueue(&packet, 31);
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let captured = source.recv().expect("recv").expect("packet");
+
+    let mut sink = source.sink();
+    sink.send(&captured).expect("send");
+    source.close();
+
+    let stats = source.stats();
+    assert_eq!(stats.sent, 1);
+    assert_eq!(stats.reinjected_on_close, 0);
+
+    let state = mock();
+    assert_eq!(
+        sends(&state.events).len(),
+        1,
+        "exactly one send of the packet"
+    );
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Close))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn repeated_close_reinjects_once() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"once");
+    enqueue(&packet, 41);
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let _held = source.recv().expect("recv").expect("packet");
+
+    source.close();
+    source.close();
+    source.close();
+
+    let stats = source.stats();
+    assert_eq!(stats.reinjected_on_close, 1);
+
+    let state = mock();
+    assert_eq!(sends(&state.events).len(), 1);
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Shutdown(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Close))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn close_without_pending_does_not_send() {
+    let _serial = reset();
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    source.close();
+
+    let state = mock();
+    assert!(sends(&state.events).is_empty());
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Shutdown(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Close))
+            .count(),
+        1
+    );
+    assert!(!source.is_open());
+}
+
+#[test]
+fn send_after_close_is_rejected_without_touching_the_driver() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"payload");
+    enqueue(&packet, 51);
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let captured = source.recv().expect("recv").expect("packet");
+    let mut sink = source.sink();
+
+    source.close();
+    let before = sends(&mock().events).len();
+    assert_eq!(sink.send(&captured), Err(DivertError::Closed));
+
+    let state = mock();
+    assert_eq!(sends(&state.events).len(), before);
+}
+
+#[test]
+fn recv_after_close_reports_shutdown() {
+    let _serial = reset();
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    source.close();
+
+    assert!(source.recv().expect("recv after close").is_none());
+
+    let state = mock();
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Recv))
+            .count(),
+        0,
+        "a closed source never calls WinDivertRecv"
+    );
+}
+
+#[test]
+fn drop_closes_the_handle_once() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"drop");
+    enqueue(&packet, 61);
+
+    let config = ServiceConfig::default();
+    {
+        let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+        let _held = source.recv().expect("recv").expect("packet");
+    }
+
+    let state = mock();
+    assert_eq!(
+        sends(&state.events).len(),
+        1,
+        "Drop reinjects the pending packet"
+    );
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Close))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn synthetic_packet_without_timestamp_still_sends() {
+    let _serial = reset();
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let mut sink = source.sink();
+
+    let fake = PacketRecord::new(tcp_packet(443, b"fake"), adpi_model::PacketAddr::outbound());
+    sink.send(&fake).expect("synthetic send");
+    assert_eq!(source.stats().sent, 1);
+}

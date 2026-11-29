@@ -160,14 +160,30 @@ pub mod shutdown {
 const LAYER_MASK: u32 = 0x0000_00ff;
 const EVENT_MASK: u32 = 0x0000_ff00;
 const EVENT_SHIFT: u32 = 8;
-const SNIFFED: u32 = 1 << 16;
-const OUTBOUND: u32 = 1 << 17;
-const LOOPBACK: u32 = 1 << 18;
-const IMPOSTOR: u32 = 1 << 19;
-const IPV6: u32 = 1 << 20;
-const IP_CHECKSUM: u32 = 1 << 21;
-const TCP_CHECKSUM: u32 = 1 << 22;
-const UDP_CHECKSUM: u32 = 1 << 23;
+
+/// Bits of the `Address::flags` word.
+///
+/// `Address` reads them through its accessors; the adapter sets them when it
+/// builds an address for `WinDivertSend`. The bit positions come from the
+/// C bitfields and are LSB-first.
+pub mod address_flag {
+    /// `Sniffed:1`.
+    pub const SNIFFED: u32 = 1 << 16;
+    /// `Outbound:1`.
+    pub const OUTBOUND: u32 = 1 << 17;
+    /// `Loopback:1`.
+    pub const LOOPBACK: u32 = 1 << 18;
+    /// `Impostor:1`.
+    pub const IMPOSTOR: u32 = 1 << 19;
+    /// `IPv6:1`.
+    pub const IPV6: u32 = 1 << 20;
+    /// `IPChecksum:1`.
+    pub const IP_CHECKSUM: u32 = 1 << 21;
+    /// `TCPChecksum:1`.
+    pub const TCP_CHECKSUM: u32 = 1 << 22;
+    /// `UDPChecksum:1`.
+    pub const UDP_CHECKSUM: u32 = 1 << 23;
+}
 
 /// `WINDIVERT_DATA_NETWORK`: network-layer payload of `Address`.
 #[repr(C)]
@@ -296,42 +312,62 @@ impl Address {
 
     /// `Sniffed:1`.
     pub const fn sniffed(&self) -> bool {
-        self.flags & SNIFFED != 0
+        self.flags & address_flag::SNIFFED != 0
     }
 
     /// `Outbound:1`.
     pub const fn outbound(&self) -> bool {
-        self.flags & OUTBOUND != 0
+        self.flags & address_flag::OUTBOUND != 0
     }
 
     /// `Loopback:1`.
     pub const fn loopback(&self) -> bool {
-        self.flags & LOOPBACK != 0
+        self.flags & address_flag::LOOPBACK != 0
     }
 
     /// `Impostor:1`.
     pub const fn impostor(&self) -> bool {
-        self.flags & IMPOSTOR != 0
+        self.flags & address_flag::IMPOSTOR != 0
     }
 
     /// `IPv6:1`.
     pub const fn is_ipv6(&self) -> bool {
-        self.flags & IPV6 != 0
+        self.flags & address_flag::IPV6 != 0
     }
 
     /// `IPChecksum:1` (IPv4 header checksum was valid).
     pub const fn ip_checksum(&self) -> bool {
-        self.flags & IP_CHECKSUM != 0
+        self.flags & address_flag::IP_CHECKSUM != 0
     }
 
     /// `TCPChecksum:1` (TCP checksum was valid).
     pub const fn tcp_checksum(&self) -> bool {
-        self.flags & TCP_CHECKSUM != 0
+        self.flags & address_flag::TCP_CHECKSUM != 0
     }
 
     /// `UDPChecksum:1` (UDP checksum was valid).
     pub const fn udp_checksum(&self) -> bool {
-        self.flags & UDP_CHECKSUM != 0
+        self.flags & address_flag::UDP_CHECKSUM != 0
+    }
+
+    /// Builds a network-layer address for `WinDivertSend`.
+    ///
+    /// The adapter always sends at `WINDIVERT_LAYER_NETWORK`, so the layer and
+    /// the `WINDIVERT_EVENT_NETWORK_PACKET` event are fixed. `flags`
+    /// contributes only the `Sniffed`…`UDPChecksum` bits from
+    /// [`address_flag`]; `Reserved2` stays zero.
+    #[must_use]
+    pub const fn for_send(timestamp: i64, flags: u32, if_idx: u32, sub_if_idx: u32) -> Self {
+        Self {
+            timestamp,
+            flags: (layer::NETWORK as u32 & LAYER_MASK)
+                | (event::NETWORK_PACKET as u32 & 0x00ff) << EVENT_SHIFT
+                | (flags & !LAYER_MASK & !EVENT_MASK),
+            reserved2: 0,
+            body: AddressBody {
+                network: DataNetwork { if_idx, sub_if_idx },
+            },
+        }
     }
 }
 
