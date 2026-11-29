@@ -9,12 +9,15 @@
 //!
 //! - elevation проверяется до первого обращения к SCM;
 //! - уже достигнутое целевое состояние — no-op, команда не отправляется повторно;
-//! - `start` из `StopPending` сначала дожидается `Stopped`; `stop` принимается
-//!   из любого состояния, кроме `StopPending` (ожидание) и `Stopped` (no-op);
+//! - `start` из `StopPending` сначала дожидается `Stopped`; если другой актор уже
+//!   перевёл службу в `Running`, это считается успешным запуском; `stop`
+//!   принимается из любого состояния, кроме `StopPending` (ожидание) и
+//!   `Stopped` (no-op);
 //! - терминальное состояние прерывает ожидание сразу: `Stopped` при ожидании
 //!   `Running` — `InvalidState`, `NotInstalled` — `NotFound`;
-//! - после ошибки `start`/`stop` выполняется один повторный query: если целевое
-//!   состояние уже достигнуто, ошибка считается проигранной гонкой;
+//! - после ошибки `start`/`stop` выполняется ровно один повторный query: если
+//!   целевое состояние уже достигнуто, ошибка считается проигранной гонкой, а
+//!   подтверждённое состояние возвращается сразу, без дополнительного опроса;
 //! - deadline ограничивает операцию целиком и возвращает `StartTimeout` /
 //!   `StopTimeout` с фактическим состоянием.
 
@@ -161,30 +164,33 @@ impl<'a> ServiceControl<'a> {
     /// Elevation проверяется до первого обращения к SCM. Уже работающая служба
     /// не запускается повторно; из `StartPending` controller только ждёт, а из
     /// `StopPending` сначала дожидается `Stopped` и лишь затем отправляет
-    /// `start`. `timeout` ограничивает операцию целиком, включая эту
-    /// предварительную фазу. Терминальные состояния прерывают ожидание сразу:
-    /// `Stopped` даёт [`ServiceControlError::InvalidState`], `NotInstalled` —
-    /// [`ServiceControlError::NotFound`]. Если `Running` не наступило,
-    /// возвращается [`ServiceControlError::StartTimeout`] с фактическим
-    /// состоянием.
+    /// `start`; если за это время службу уже запустил другой актор, наблюдённый
+    /// `Running` возвращается как успех. `timeout` ограничивает операцию целиком,
+    /// включая эту предварительную фазу. Терминальные состояния прерывают
+    /// ожидание сразу: `Stopped` даёт [`ServiceControlError::InvalidState`],
+    /// `NotInstalled` — [`ServiceControlError::NotFound`]. Если `start` вернул
+    /// ошибку, но один повторный query подтвердил `Running`, состояние
+    /// возвращается сразу, без дополнительного опроса. Если `Running` не
+    /// наступило, возвращается [`ServiceControlError::StartTimeout`] с
+    /// фактическим состоянием.
     pub fn start(&self, timeout: Duration) -> Result<ServiceState, ServiceControlError> {
         self.ensure_elevated()?;
         let started = Instant::now();
         match self.query_state()? {
             ServiceState::Running => Ok(ServiceState::Running),
-            ServiceState::Stopped => {
-                self.start_service()?;
-                self.wait_for_running(started, timeout)
-            }
+            ServiceState::Stopped => self.start_and_wait(started, timeout),
             ServiceState::StartPending => self.wait_for_running(started, timeout),
             ServiceState::StopPending => {
-                if let WaitOutcome::Deadline(actual) =
-                    self.wait_until(ServiceState::Stopped, started, timeout)?
-                {
-                    return Err(ServiceControlError::StartTimeout(actual));
+                let ready = match self.wait_until(WaitGoal::StoppedOrRunning, started, timeout)? {
+                    WaitOutcome::Reached(state) => state,
+                    WaitOutcome::Deadline(actual) => {
+                        return Err(ServiceControlError::StartTimeout(actual));
+                    }
+                };
+                if ready == ServiceState::Running {
+                    return Ok(ServiceState::Running);
                 }
-                self.start_service()?;
-                self.wait_for_running(started, timeout)
+                self.start_and_wait(started, timeout)
             }
             ServiceState::NotInstalled => Err(ServiceControlError::NotFound),
             actual => Err(ServiceControlError::InvalidState {
@@ -200,7 +206,9 @@ impl<'a> ServiceControl<'a> {
     /// `StopPending` — только ожидание; `stop` отправляется из `Running`,
     /// `Paused`, `StartPending`, `PausePending` и `ContinuePending`. Если служба
     /// исчезла во время ожидания, возвращается
-    /// [`ServiceControlError::NotFound`]; если `Stopped` не наступило —
+    /// [`ServiceControlError::NotFound`]; если `stop` вернул ошибку, но один
+    /// повторный query подтвердил `Stopped`, состояние возвращается сразу, без
+    /// дополнительного опроса; если `Stopped` не наступило —
     /// [`ServiceControlError::StopTimeout`] с фактическим состоянием.
     pub fn stop(&self, timeout: Duration) -> Result<ServiceState, ServiceControlError> {
         self.ensure_elevated()?;
@@ -213,10 +221,7 @@ impl<'a> ServiceControl<'a> {
             | ServiceState::Paused
             | ServiceState::StartPending
             | ServiceState::PausePending
-            | ServiceState::ContinuePending => {
-                self.stop_service()?;
-                self.wait_for_stopped(started, timeout)
-            }
+            | ServiceState::ContinuePending => self.stop_and_wait(started, timeout),
         }
     }
 }
@@ -238,33 +243,61 @@ impl ServiceControl<'_> {
         }
     }
 
-    fn start_service(&self) -> Result<(), ServiceControlError> {
+    /// Отправляет `start`; подтверждённое состояние не требует ожидания.
+    fn start_service(&self) -> Result<CommandOutcome, ServiceControlError> {
         match self.scm.start() {
-            Ok(()) => Ok(()),
-            Err(error) => self.reconcile_command(ServiceState::Running, error),
+            Ok(()) => Ok(CommandOutcome::Accepted),
+            Err(error) => self
+                .reconcile_command(ServiceState::Running, error)
+                .map(CommandOutcome::Confirmed),
         }
     }
 
-    fn stop_service(&self) -> Result<(), ServiceControlError> {
+    /// Отправляет `stop`; подтверждённое состояние не требует ожидания.
+    fn stop_service(&self) -> Result<CommandOutcome, ServiceControlError> {
         match self.scm.stop() {
-            Ok(()) => Ok(()),
-            Err(error) => self.reconcile_command(ServiceState::Stopped, error),
+            Ok(()) => Ok(CommandOutcome::Accepted),
+            Err(error) => self
+                .reconcile_command(ServiceState::Stopped, error)
+                .map(CommandOutcome::Confirmed),
         }
     }
 
-    /// Проверяет, не была ли ошибка команды проигранной гонкой.
+    fn start_and_wait(
+        &self,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<ServiceState, ServiceControlError> {
+        match self.start_service()? {
+            CommandOutcome::Confirmed(state) => Ok(state),
+            CommandOutcome::Accepted => self.wait_for_running(started, timeout),
+        }
+    }
+
+    fn stop_and_wait(
+        &self,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<ServiceState, ServiceControlError> {
+        match self.stop_service()? {
+            CommandOutcome::Confirmed(state) => Ok(state),
+            CommandOutcome::Accepted => self.wait_for_stopped(started, timeout),
+        }
+    }
+
+    /// Сверяет ошибку команды с фактическим состоянием.
     ///
-    /// Выполняется ровно один повторный query: если целевое состояние уже
-    /// достигнуто, команда считается выполненной, а `NotFound` важнее исходной
-    /// ошибки. Любой другой ответ оставляет исходную ошибку без изменений,
-    /// чтобы сбой SCM не превратился в успех.
+    /// Выполняется ровно один повторный query. Подтверждённое целевое состояние
+    /// возвращается вызывающему, чтобы он не опрашивал SCM ещё раз; `NotFound`
+    /// важнее исходной ошибки. Любой другой ответ оставляет исходную ошибку без
+    /// изменений, чтобы сбой SCM не превратился в успех.
     fn reconcile_command(
         &self,
         target: ServiceState,
         error: ServiceControlError,
-    ) -> Result<(), ServiceControlError> {
+    ) -> Result<ServiceState, ServiceControlError> {
         match self.scm.query() {
-            Ok(state) if state == target => Ok(()),
+            Ok(state) if state == target => Ok(state),
             Ok(_) => Err(error),
             Err(ServiceControlError::NotFound) => Err(ServiceControlError::NotFound),
             Err(_) => Err(error),
@@ -276,8 +309,8 @@ impl ServiceControl<'_> {
         started: Instant,
         timeout: Duration,
     ) -> Result<ServiceState, ServiceControlError> {
-        match self.wait_until(ServiceState::Running, started, timeout)? {
-            WaitOutcome::Reached => Ok(ServiceState::Running),
+        match self.wait_until(WaitGoal::Running, started, timeout)? {
+            WaitOutcome::Reached(state) => Ok(state),
             WaitOutcome::Deadline(actual) => Err(ServiceControlError::StartTimeout(actual)),
         }
     }
@@ -287,30 +320,30 @@ impl ServiceControl<'_> {
         started: Instant,
         timeout: Duration,
     ) -> Result<ServiceState, ServiceControlError> {
-        match self.wait_until(ServiceState::Stopped, started, timeout)? {
-            WaitOutcome::Reached => Ok(ServiceState::Stopped),
+        match self.wait_until(WaitGoal::Stopped, started, timeout)? {
+            WaitOutcome::Reached(state) => Ok(state),
             WaitOutcome::Deadline(actual) => Err(ServiceControlError::StopTimeout(actual)),
         }
     }
 
-    /// Опрашивает SCM до появления `target` или истечения бюджета `timeout`.
+    /// Опрашивает SCM до состояния, принимаемого целью `goal`.
     ///
     /// Терминальные состояния прерывают ожидание немедленно (см.
-    /// [`terminal_error`]); иначе по истечении бюджета возвращается
+    /// [`WaitGoal::terminal_error`]); иначе по истечении бюджета возвращается
     /// [`WaitOutcome::Deadline`] с последним наблюдённым состоянием, а решение о
     /// timeout принимает вызывающий.
     fn wait_until(
         &self,
-        target: ServiceState,
+        goal: WaitGoal,
         started: Instant,
         timeout: Duration,
     ) -> Result<WaitOutcome, ServiceControlError> {
         loop {
             let actual = self.query_state()?;
-            if actual == target {
-                return Ok(WaitOutcome::Reached);
+            if goal.accepts(actual) {
+                return Ok(WaitOutcome::Reached(actual));
             }
-            if let Some(error) = terminal_error(target, actual) {
+            if let Some(error) = goal.terminal_error(actual) {
                 return Err(error);
             }
             let elapsed = started.elapsed();
@@ -322,26 +355,60 @@ impl ServiceControl<'_> {
     }
 }
 
-/// Итог ожидания целевого состояния.
-enum WaitOutcome {
-    /// Целевое состояние наблюдалось.
-    Reached,
-    /// Бюджет ожидания исчерпан; содержит последнее наблюдённое состояние.
-    Deadline(ServiceState),
+/// Результат команды SCM.
+enum CommandOutcome {
+    /// SCM принял команду; целевое состояние ещё нужно дождаться.
+    Accepted,
+    /// Команда вернула ошибку, но повторный query уже подтвердил целевое состояние.
+    Confirmed(ServiceState),
 }
 
-/// Возвращает ошибку, если ждать цель уже бессмысленно.
-///
-/// `NotInstalled` — отсутствие службы в любой операции. `Stopped` при ожидании
-/// `Running` означает, что запуск не состоялся: опрос до deadline только
-/// задержал бы сообщение об ошибке.
-fn terminal_error(target: ServiceState, actual: ServiceState) -> Option<ServiceControlError> {
-    match (target, actual) {
-        (_, ServiceState::NotInstalled) => Some(ServiceControlError::NotFound),
-        (ServiceState::Running, ServiceState::Stopped) => Some(ServiceControlError::InvalidState {
-            expected: ServiceState::Running,
-            actual: ServiceState::Stopped,
-        }),
-        _ => None,
+/// Какое состояние ожидает controller.
+#[derive(Clone, Copy)]
+enum WaitGoal {
+    /// `Running` после start.
+    Running,
+    /// `Stopped` после stop.
+    Stopped,
+    /// Завершение `StopPending` перед start: `Running` тоже успех, если службу
+    /// уже запустил другой актор.
+    StoppedOrRunning,
+}
+
+impl WaitGoal {
+    fn accepts(self, state: ServiceState) -> bool {
+        match self {
+            Self::Running => state == ServiceState::Running,
+            Self::Stopped => state == ServiceState::Stopped,
+            Self::StoppedOrRunning => {
+                matches!(state, ServiceState::Stopped | ServiceState::Running)
+            }
+        }
     }
+
+    /// Возвращает ошибку, если ждать цель уже бессмысленно.
+    ///
+    /// `NotInstalled` — отсутствие службы в любой операции. `Stopped` при
+    /// ожидании `Running` означает, что запуск не состоялся: опрос до deadline
+    /// только задержал бы сообщение об ошибке.
+    fn terminal_error(self, actual: ServiceState) -> Option<ServiceControlError> {
+        if actual == ServiceState::NotInstalled {
+            return Some(ServiceControlError::NotFound);
+        }
+        match (self, actual) {
+            (Self::Running, ServiceState::Stopped) => Some(ServiceControlError::InvalidState {
+                expected: ServiceState::Running,
+                actual: ServiceState::Stopped,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Итог ожидания состояния.
+enum WaitOutcome {
+    /// Наблюдено принимаемое состояние.
+    Reached(ServiceState),
+    /// Бюджет ожидания исчерпан; содержит последнее наблюдённое состояние.
+    Deadline(ServiceState),
 }
