@@ -1,0 +1,46 @@
+# Интеграционный чек-лист финальной ветки
+
+Короткий список для сборки main после Task 2–7. Проверяет тот же контроллер;
+ветка документации не делает merge, push и PR.
+
+## Сборка и проверки
+
+- [ ] Собрать все task-ветки в изолированном worktree на общей базе; конфликты
+      решать вручную, не перезаписывая чужие изменения.
+- [ ] Синтаксис/тесты: `cargo fmt --all -- --check`,
+      `cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings`,
+      `cargo test --workspace --all-targets --locked --target x86_64-pc-windows-gnu`.
+      CARGO_TARGET_DIR — только под `%LOCALAPPDATA%/Temp/opencode`.
+- [ ] Пакет: `scripts/tests/package-portable.test.ps1` и сборка ZIP из той же
+      изолированной сборки; проверить checksums, отсутствие DLL/SYS/WinDivert и
+      то, что `README.md` внутри ZIP — копия installer/README.portable.md.
+- [ ] Release-gate self-test: `scripts/validate-release-manifest.ps1 -SelfTest`,
+      `scripts/tests/release-provenance.test.ps1`,
+      `scripts/tests/release-blocked.test.ps1`.
+- [ ] `git diff --check` и просмотр финального диффа без случайных правок.
+
+## Правдивость документации
+
+- [ ] Root README, [portable README](../installer/README.portable.md),
+      [control-plane doc](testing/control-plane.md) и
+      [maintenance window](testing/maintenance-window.md) описывают реальные
+      install/start/stop/uninstall и config apply, а не unavailable-заглушки.
+- [ ] Ссылки из пакетного README открываются из распакованного ZIP (документы
+      `docs/` в ZIP не входят).
+- [ ] Явно сохранены блокировки: WinDivert/packet pipeline не подключены,
+      `status` даёт `pipeline=not_attached`, `windivert=not_loaded`,
+      `applied=false`; updater, подпись и публикация релиза заблокированы.
+- [ ] Driver-level окно, browser baseline, реальный soak/performance и live
+      SCM-действия помечены NOT RUN до подтверждения владельцем.
+
+## Границы и финальный обзор
+
+- [ ] Источник установки — только соседние с CLI файлы; назначение — свои пути;
+      чужой service/install record/Event Log source не перехватывается.
+- [ ] Мутирующие IPC-команды требуют администратора; owner.sid читается из
+      доверенного файла, а не из токена процесса.
+- [ ] Неверный config apply сохраняет активный снимок; домены меняются через
+      TOML + config apply, а не через domains add/remove.
+- [ ] В пакете нет драйвера, сетевых сокетов, изменений маршрутов/DNS/файрволла.
+- [ ] Финальный обзор и слияние выполняет контроллер; субагент только готовит
+      документацию и отчёт.

@@ -1,9 +1,12 @@
 # Portable-пакет AdaptiveDPI
 
 > `UNSIGNED DEVELOPMENT BUILD.` Пакет не подписан, не проверен криптографически
-> и не предназначен для публикации или production-эксплуатации. Это не
-> установщик: скрипт не создаёт службу, не загружает WinDivert и не меняет
-> маршруты, DNS, драйверы или чужие компоненты.
+> и не предназначен для публикации или production-эксплуатации. Скрипт упаковки
+> не создаёт службу, не загружает WinDivert и не меняет маршруты, DNS, драйверы
+> или чужие компоненты. При этом `adpi-cli.exe` из пакета умеет устанавливать,
+> запускать, останавливать и удалять только службу AdaptiveDPI: локальный SCM и
+> собственные файлы. Эти действия требуют прав администратора и отдельного
+> разрешения владельца.
 
 ## Состав
 
@@ -23,7 +26,10 @@ dist/portable/
   AdaptiveDPI-portable.zip
 ```
 
-ZIP содержит ту же папку `AdaptiveDPI`. `checksums.txt` содержит по одной строке
+ZIP содержит ту же папку `AdaptiveDPI`. `README.md` внутри пакета — копия этого
+файла; каталог `docs/` в ZIP не входит, поэтому ссылки на документы ниже даны
+абсолютными URL репозитория и работают также из распакованного пакета.
+`checksums.txt` содержит по одной строке
 `<sha256>  <имя файла>` на каждый файл каталога, кроме самого
 `checksums.txt`. Драйверных файлов, DLL и WinDivert в пакете нет: копируются
 только перечисленные выше имена.
@@ -62,24 +68,29 @@ Get-Content -LiteralPath .\checksums.txt | ForEach-Object {
 
 ## Команды управления
 
-Команды выполняются из распакованного каталога `AdaptiveDPI`.
+Команды выполняются из распакованного каталога `AdaptiveDPI`. install/uninstall
+берут исходные файлы из каталога исполняемого `adpi-cli.exe`: рядом должны лежать
+`adpi-service.exe`, `service.toml`, `domains.toml` и `strategies.toml`. Назначение —
+`%ProgramFiles%\AdaptiveDPI` (бинарь) и `%ProgramData%\AdaptiveDPI` (конфигурация,
+`owner.sid`, `install.json`); существующие чужие каталоги не перехватываются.
 
 | Действие | Точная команда | Фактический результат в этой сборке |
 |---|---|---|
 | help | `.\adpi-cli.exe --help` | список команд, exit 0 |
-| install | `.\adpi-cli.exe install` | только безопасный план, exit 1, `install_unavailable`; SCM не меняется |
-| start | `sc.exe start AdaptiveDPI` | только после реального установщика; сейчас службы нет, команда завершается ошибкой. `adpi-service.exe`, запущенный из консоли, тоже завершается кодом 1 и просит запуск через SCM |
-| status | `.\adpi-cli.exe status` | требует работающего сервиса и доверенного owner SID; без сервиса — IPC-ошибка, exit 1 |
+| install | `.\adpi-cli.exe install` | требует администратора; копирует только свои файлы, регистрирует demand-start службу AdaptiveDPI (LocalSystem), пишет `owner.sid` и `install.json`, регистрирует Event Log source; exit 0, в отчёте `install_root`, `data_root`, `state: stopped`. Служба не запускается. Ошибки exit 1: `admin_required`, `already_installed`, `invalid_config`, `io`, `scm` |
+| start | `.\adpi-cli.exe start` | локальный SCM, требует администратора; ждёт `running`, exit 0, `service state: running`. Без установки — `not_installed`; из `paused` — `invalid_state` с подсказкой `adpi resume`; при таймауте — `start_timeout` |
+| status | `.\adpi-cli.exe status` | требует работающего сервиса и доверенного owner SID; без сервиса — `transport_closed` (`IPC transport is closed`), exit 1. Поля `applied=false`, `pipeline=not_attached`, `windivert=not_loaded` |
 | doctor | `.\adpi-cli.exe doctor --local` | локальные read-only пробы, без сервиса; exit 0 только при `healthy` |
 | doctor через IPC | `.\adpi-cli.exe doctor` | читает `DoctorReport` у сервиса; нужен работающий сервис |
 | config validate | `.\adpi-cli.exe config validate .` | локальная проверка трёх TOML, exit 0; предупреждения идут в stderr |
-| config apply | `.\adpi-cli.exe config apply .` | exit 1; при работающем сервисе `config_apply_unavailable`, без сервиса — IPC-ошибка `IPC transport is closed`. Требуется администратор, конфигурация не применяется |
-| stop | `.\adpi-cli.exe shutdown` или `sc.exe stop AdaptiveDPI` | shutdown — мутирующая IPC-команда для администратора; `sc.exe stop` возможен только после установки службы. Отдельной CLI-команды `stop` нет |
-| uninstall | `.\adpi-cli.exe uninstall` | только безопасный план, exit 1, `uninstall_unavailable` |
+| config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML, служба применяет кандидат через FileConfigStore: `scope=control_plane`, `old_version`, `new_version`, `warnings`, `applied=false`. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Неверный кандидат сохраняет активный снимок и даёт `invalid_config` |
+| stop | `.\adpi-cli.exe stop` | локальный SCM, требует администратора; ждёт `stopped`, exit 0, `service state: stopped`. `sc.exe stop AdaptiveDPI` — альтернатива; `shutdown` — терминальная IPC-команда администратора, а не синоним stop |
+| uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером этой установки и только записанные файлы AdaptiveDPI; exit 0, `service uninstalled` и пути. Без `install.json` — `install_record`. WinDivert/zapret/routes/DNS не трогаются |
+| update | `.\adpi-cli.exe update --check` | exit 1, `update_unavailable`: pinned release transport и verifier не подключены |
 
 Код выхода: `0` — успех, `1` — ошибка выполнения, `2` — ошибка аргументов.
 Флаг `--json` даёт один JSON-документ на запуск; ошибка сохраняет код в поле
-`code`. Подробности и ограничения — в [control-plane.md](../docs/testing/control-plane.md).
+`code`. Подробности и ограничения — в [control-plane.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/testing/control-plane.md).
 
 ## Ограничение: packet pipeline отсутствует
 
@@ -89,21 +100,26 @@ Get-Content -LiteralPath .\checksums.txt | ForEach-Object {
 `service`, `driver`, `config`, `conflicts`, `fail_open` и добавленного CLI
 `verdict`. Отсутствие драйвера видно в проверке `driver`, а непроверенный
 fail-open — в `fail_open`.
-`config apply` и `probe` возвращают явный `unavailable`, `domains add/remove`
-меняют только in-memory правила сервиса (`applied=false`,
-`storage=memory_only`) и не влияют на трафик. `update` заблокирован до pinned
-release transport и verifier. Любой результат, похожий на применённое сетевое
-правило, в этой сборке был бы ложным.
+`config apply` теперь реален, но меняет только control-plane-состояние:
+активный снимок FileConfigStore обновляется, а `applied=false` означает, что
+трафик не меняется. `domains add/remove` на установленной службе отклоняются
+кодом `config_store_authoritative`: правила задаются TOML и применяются через
+`config apply`. `probe` возвращает `probe_unavailable`; `update` заблокирован до
+pinned release transport и verifier. Любой результат, похожий на применённое
+сетевое правило, в этой сборке был бы ложным.
 
 ## Rollback
 
-Для portable-пакета откат — это удаление распакованного каталога `AdaptiveDPI` и
-ZIP. Системного состояния пакет не создаёт; удалять WinDivert, zapret/winws,
-изменять маршруты или DNS запрещено. Если позже появится настоящий установщик,
-откат обновления выполняется по [docs/rollback.md](../docs/rollback.md) и
+До `install` откат — удаление распакованного каталога `AdaptiveDPI` и ZIP:
+системного состояния пакет не создаёт. После `install` откат —
+`.\adpi-cli.exe uninstall`: он удаляет только службу, Event Log source с маркером
+этой установки и файлы из `install.json`; чужие файлы и каталоги не трогаются.
+Удалять WinDivert, zapret/winws, изменять маршруты или DNS запрещено. Когда
+updater перестанет быть заблокирован, откат обновления выполняется по
+[docs/rollback.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/rollback.md) и
 `scripts/rollback-restore.ps1` (сначала с `-DryRun`). Аварийный порядок при
 живом прогоне описан в
-[maintenance-window.md](../docs/testing/maintenance-window.md): сначала
+[maintenance-window.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/testing/maintenance-window.md): сначала
 остановить службу и тестовый процесс, восстановить zapret и проверить сеть;
 только потом разбирать причины.
 
@@ -113,13 +129,13 @@ ZIP. Системного состояния пакет не создаёт; у�
    повторная проверка `checksums.txt`, `--help`.
 2. Локальные mock/replay-тесты из репозитория; драйвер и сеть не используются.
 3. Live-шаги с драйвером выполняются только после явного approval владельца по
-   [maintenance-window.md](../docs/testing/maintenance-window.md) и
-   [live-runbook.md](../docs/testing/live-runbook.md): pre-check сети, пауза
-   zapret, контроль сети, старт службы, `status`/`doctor`, синтетический
-   loopback-тест, stop/kill, повторный контроль сети, восстановление zapret,
-   post-check.
+   [maintenance-window.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/testing/maintenance-window.md) и
+   [live-runbook.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/testing/live-runbook.md):
+   pre-check сети, пауза zapret, контроль сети, по отдельному разрешению install
+   и start службы, `status`/`doctor`, синтетический loopback-тест, stop/uninstall,
+   повторный контроль сети, восстановление zapret, post-check.
 4. При любом срабатывании порога остановки выполняется rollback немедленно, без
    дополнительных вопросов.
 
-Пока окно не согласовано и установщика нет, все driver-level шаги остаются
-**NOT RUN / BLOCKED**, а не «пройдены».
+Пока окно не согласовано и реальные SCM-действия не разрешены владельцем, все
+driver-level шаги остаются **NOT RUN / BLOCKED**, а не «пройдены».

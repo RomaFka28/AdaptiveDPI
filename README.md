@@ -14,13 +14,13 @@ AdaptiveDPI — локальный Windows-сервис для выборочн�
 
 ## Текущий статус
 
-В репозитории реализованы и покрыты тестами packet parser, классификатор и flow table, стратегии, adaptive selector, fail-open pipeline, replay/mock soak, IPC protocol v2, Windows SCM/named-pipe/ACL-код, CLI, doctor/privacy/audit, updater, metrics producers и release-gate scripts. Основная локальная сборка — x86_64-pc-windows-gnu; MSVC остаётся best-effort.
+В репозитории реализованы и покрыты тестами packet parser, классификатор и flow table, стратегии, adaptive selector, fail-open pipeline, replay/mock soak, конфигурация с FileConfigStore, IPC protocol v2, named pipe/ACL, SCM lifecycle, CLI, doctor/privacy/audit, metrics producers и portable packaging. Основная локальная сборка — x86_64-pc-windows-gnu; MSVC остаётся best-effort. Локальные проверки включают Rust MSRV 1.83, clippy -D warnings и workspace test suite.
 
-Production-связка WinDivert loader → pipeline → служба пока не собрана и не проверена. Команды config apply и probe возвращают явный unavailable; обновление заблокировано до появления production HTTPS transport и pinned verifier. Мутации состояния службы доступны только администратору; повышение прав выполняет пользователь.
+Portable control-plane MVP добавляет реальные install/start/stop/uninstall через локальный SCM, загрузку файловой конфигурации из %ProgramData%\AdaptiveDPI и config apply через работающую службу. Установщик копирует только собственные файлы и создаёт demand-start-службу AdaptiveDPI от LocalSystem; он не трогает WinDivert, zapret, маршруты, DNS и чужие пути. Пакет остаётся unsigned development build.
 
-Не выполнены и не считаются пройденными: реальная установка/запуск/остановка службы через SCM, cross-user ACL на установленной службе, browser baseline, согласованное driver-level окно, реальный soak/performance, installer, подпись/криптографический verifier, HTTPS release transport, production attestation trust и публикация релиза.
+Production-связка WinDivert loader → packet pipeline → служба не собрана. `status` честно сообщает `pipeline=not_attached`, `windivert=not_loaded`, `applied=false`; config apply меняет только control-plane-состояние и не влияет на трафик, `probe` возвращает `probe_unavailable`. Updater и публикация релиза заблокированы до pinned verifier, HTTPS transport и подписи.
 
-Релизный канал отключён. Манифест готовится unsigned, публикация запрещена, updater использует FailClosedTrust до появления pinned key/verifier. Актуальный SHA и verification evidence находятся в docs/security-review.md.
+Реальные install/start/stop/uninstall, cross-user ACL на установленной службе, Event Log на реальной службе, browser baseline, driver-level окно и реальный soak/performance на этой машине **не выполнялись**: эти шаги требуют отдельного подтверждения владельца. Код и детерминированные тесты существуют, но не должны подаваться как live-доказательство. Релизный канал отключён; манифест unsigned, публикация запрещена. Актуальный SHA и verification evidence — в docs/security-review.md.
 
 ## Быстрая проверка
 
@@ -51,7 +51,18 @@ cargo run -p adpi-cli -- doctor --local
 cargo run -p adpi-cli -- config validate config
 ```
 
-doctor --local выполняет read-only диагностику и может вернуть код 1 при найденных проблемах. Установленной службы нет; install, uninstall и update пока возвращают явные unavailable/blocked-результаты.
+doctor --local выполняет read-only диагностику и может вернуть код 1 при найденных проблемах. Управление службой — локальные SCM-команды, а не IPC; install и uninstall нужно запускать из каталога portable-пакета, где лежат adpi-service.exe и три TOML:
+
+```powershell
+.\adpi-cli.exe install          # копирует только свои файлы, регистрирует demand-start службу
+.\adpi-cli.exe start            # запуск через SCM с ожиданием running
+.\adpi-cli.exe status           # read-only, через named pipe работающей службы
+.\adpi-cli.exe config apply .   # применяет TOML через FileConfigStore, applied=false
+.\adpi-cli.exe stop             # остановка через SCM с ожиданием stopped
+.\adpi-cli.exe uninstall        # удаляет только записанную AdaptiveDPI-установку
+```
+
+Команды install/start/stop/uninstall и config apply требуют прав администратора. update и update --check по-прежнему возвращают blocked-результат. Подробности — в [portable-пакете](installer/README.portable.md) и [control-plane doc](docs/testing/control-plane.md).
 
 ## Ключевые ограничения
 
@@ -64,7 +75,9 @@ doctor --local выполняет read-only диагностику и может
 
 ## Архитектура
 
-Целевая архитектура — один Windows-процесс с одним WinDivert handle. Чистое Rust-ядро отделено от Windows-адаптера и тестируется на записи пакетов без драйвера. Команды управления идут через локальный named pipe, без TCP-листенера. Production composition loader/pipeline остаётся заблокированным runtime gate.
+Чистое Rust-ядро отделено от Windows-адаптера и тестируется на записи пакетов без драйвера. Control-plane: portable CLI → локальный named pipe с ACL → служба AdaptiveDPI под LocalSystem, запускаемая через SCM по demand start; конфигурация хранится в %ProgramData%\AdaptiveDPI и применяется через FileConfigStore. TCP-листенеров нет, мутирующие IPC-команды доступны только администратору.
+
+Целевая production-композиция WinDivert loader → packet pipeline → служба остаётся отдельным будущим этапом с обязательным rollback-окном и не включается в эту сборку: в `status` указаны `pipeline=not_attached` и `windivert=not_loaded`.
 
 ## Документы
 
@@ -77,6 +90,9 @@ doctor --local выполняет read-only диагностику и может
 - [Release notes](docs/release-notes.md)
 - [Rollback](docs/rollback.md)
 - [Восстановление конфигурации](docs/config-recovery.md)
+- [Portable package и установка](installer/README.portable.md)
+- [Control-plane live test](docs/testing/control-plane.md)
+- [Интеграционный чек-лист](docs/integration-checklist.md)
 - [Live runbook](docs/testing/live-runbook.md)
 - [Maintenance window](docs/testing/maintenance-window.md)
 - [Политика установщика](installer/README.md)
@@ -85,4 +101,4 @@ doctor --local выполняет read-only диагностику и может
 
 ## Лицензия
 
-Лицензия проекта — MIT. WinDivert не входит в репозиторий и не распространяется проектом. Планируемая политика установщика: официальный пакет WinDivert, pinned Authenticode publisher и SHA-256, LGPL notice/source offer. Установщик пока не реализован; драйвер сейчас не скачивается и не устанавливается.
+Лицензия проекта — MIT. WinDivert не входит в репозиторий и не распространяется проектом. Реализованный установщик создаёт только службу AdaptiveDPI и копирует собственные файлы; он не устанавливает WinDivert. Политика будущего WinDivert-пакета: официальный источник, pinned Authenticode publisher и SHA-256, LGPL notice/source offer. Драйвер сейчас не скачивается, не загружается и не устанавливается.
