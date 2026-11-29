@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use adpi_ipc::{LocalEndpoint, PipeAcl};
 use adpi_win::ipc_server::{
     current_user_sid, pipe_name, security_descriptor_sddl, validate_owner_is_user_sid,
-    IpcServerError, PipeServer, WindowsPipeClient, DEFAULT_MAX_INSTANCES,
+    verify_pipe_dacl, IpcServerError, PipeServer, WindowsPipeClient, DEFAULT_MAX_INSTANCES,
 };
 
 fn acl() -> PipeAcl {
@@ -56,7 +56,8 @@ fn bound_pipe_dacl_contains_exactly_two_allowed_entries() {
 
     assert!(dacl.protected, "inherited ACEs must be excluded");
     assert_eq!(dacl.ace_count, 2);
-    assert_eq!(dacl.owner_sid, acl.owner_sid());
+    verify_pipe_dacl(&dacl, &acl)
+        .expect("the kernel owner and exact DACL satisfy the pipe trust policy");
     assert_eq!(
         dacl.sids,
         vec![acl.owner_sid().to_owned(), "S-1-5-32-544".to_owned()]
