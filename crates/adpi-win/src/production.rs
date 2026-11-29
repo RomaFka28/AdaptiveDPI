@@ -179,6 +179,13 @@ impl std::error::Error for DataPathError {
 /// It is the exact snapshot the data path starts with: the pipeline settings,
 /// the selector policy and the per-domain strategy candidates. Task 5 replaces
 /// this snapshot at runtime through the control plane.
+///
+/// # Deferred: auto_switch
+///
+/// service.limits.auto_switch is intentionally not carried in this snapshot.
+/// Task 12 must consult it before recording handshake outcomes and keep
+/// automatic strategy switching disabled until then; this task does not change
+/// selection behaviour.
 #[derive(Clone, Debug)]
 pub struct RuntimePolicy {
     /// Flow table, handshake budget and strategy registry for the pipeline.
@@ -225,6 +232,16 @@ impl DataPathLoader for LoadedWinDivert {
 ///
 /// Closing must be idempotent and must wake a packet thread that is blocked in
 /// recv, exactly like the WinDivert adapter's close contract.
+///
+/// # Inert after close
+///
+/// Once close returns Closed or AlreadyClosed (or reports a sticky failure), no
+/// method on this handle may enter the loaded module again: no parameter
+/// get/set, no shutdown, no recv/send, no helper calls. Control clones may
+/// outlive [LoadedWinDivert], so an adapter that kept calling function pointers
+/// after close would jump into an unloaded image. The WinDivert adapter
+/// satisfies this because its closed channel clears the handle and every later
+/// operation returns Closed without touching the table.
 pub trait AdapterHandle: fmt::Debug + Send + Sync {
     /// Closes the handle and reinjects everything that is still pending.
     fn close(&self) -> CloseOutcome;
@@ -327,6 +344,16 @@ pub trait DataPathFactory {
         metrics: &LocalMetrics,
     ) -> Result<OpenedAdapter<Self::Source, Self::Sink>, DataPathError>;
 
+    /// Returns a hook that runs inside the packet thread before the controller
+    /// and pipeline are built.
+    ///
+    /// Production does nothing. Tests override it to panic inside the guarded
+    /// job body; a panic in the spawn wrapper happens before the job exists and
+    /// is covered by stop's join-error path.
+    fn packet_thread_hook(&self) -> Box<dyn FnOnce() + Send + 'static> {
+        Box::new(|| ())
+    }
+
     /// Runs the pipeline job on a new thread.
     ///
     /// The default spawns a named std thread. Tests override it to force a
@@ -381,6 +408,10 @@ impl DataPathState {
 
     fn mark_stopping(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    fn clear_paused(&self) {
+        self.paused.store(false, Ordering::SeqCst);
     }
 
     fn mark_fatal(&self) {
@@ -561,10 +592,11 @@ impl DataPathControl {
 
 /// A running production data path.
 ///
-/// The field order is the release order: the control surface and its adapter
-/// handle come first, then the loader, then the thread handle. [DataPath::stop]
-/// is the only path that drops the loader, and it does so after closing the
-/// adapter and joining the thread.
+/// The release order is an explicit contract of [DataPath::stop], not a
+/// property of the field layout: stop closes the adapter, joins the packet
+/// thread, and only then drops the loader. When the close is Failed it leaks
+/// the loader and the thread handle on purpose instead of releasing them.
+/// Field order alone provides no lifetime protection.
 pub struct DataPath<L = LoadedWinDivert> {
     control: DataPathControl,
     handle: Option<L>,
@@ -619,6 +651,8 @@ impl<L> DataPath<L> {
     ///
     /// # Errors
     ///
+    /// Returns [DataPathError::CloseFailed] when a close failed and the data
+    /// path is fatally degraded; the process must terminate.
     /// Returns [DataPathError::Stopped] after [DataPath::stop].
     pub fn pause(&self) -> Result<(), DataPathError> {
         self.control.pause()
@@ -628,6 +662,8 @@ impl<L> DataPath<L> {
     ///
     /// # Errors
     ///
+    /// Returns [DataPathError::CloseFailed] when a close failed and the data
+    /// path is fatally degraded; the process must terminate.
     /// Returns [DataPathError::Stopped] after [DataPath::stop].
     pub fn resume(&self) -> Result<(), DataPathError> {
         self.control.resume()
@@ -647,6 +683,7 @@ impl<L> DataPath<L> {
     /// frees the module, even if its own close call would return AlreadyClosed.
     pub fn stop(&mut self) {
         self.control.state.mark_stopping();
+        self.control.state.clear_paused();
         // Contract hardening: a panicking adapter must not unwind the caller.
         // The handle state is unknown, so the data path is fatal and the
         // loader/thread stay owned (leaked) instead of being released.
@@ -763,21 +800,36 @@ where
         handle: _,
     } = opened;
     let shutdown = Arc::clone(&state);
+    let hook = factory.packet_thread_hook();
     let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
-        let controller =
-            SelectorController::with_metrics(selection, candidates, Arc::new(metrics.clone()));
-        // Fail-safe resolver placeholder: no DNS data is consulted, so an
-        // unclassified flow stays direct until Task 10 wires the DNS cache.
-        let mut pipeline = Pipeline::new(
-            pipeline,
-            source,
-            sink,
-            SystemClock::new(),
-            metrics,
-            InMemoryResolver::new(),
-        )
-        .with_controller(controller);
-        run_packet_loop(&mut pipeline, &state);
+        // The whole body is guarded: controller/pipeline construction happens
+        // before run_packet_loop's own catch, and a panic there must not leave
+        // the handle open without a reader.
+        let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hook();
+            let controller =
+                SelectorController::with_metrics(selection, candidates, Arc::new(metrics.clone()));
+            // Fail-safe resolver placeholder: no DNS data is consulted, so an
+            // unclassified flow stays direct until Task 10 wires the DNS cache.
+            let mut pipeline = Pipeline::new(
+                pipeline,
+                source,
+                sink,
+                SystemClock::new(),
+                metrics,
+                InMemoryResolver::new(),
+            )
+            .with_controller(controller);
+            run_packet_loop(&mut pipeline, &state);
+        }));
+        if body.is_err() {
+            // A panic escaped construction or the loop cleanup. Keep the same
+            // contract as the loop: fatal, handle closed, no maintenance mode.
+            state.mark_fatal();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
+            state.clear_paused();
+            state.mark_stopping();
+        }
     });
     let spawned = factory.spawn(job);
     match spawned {
@@ -885,6 +937,7 @@ fn run_packet_loop<Source, Sink>(
     if closed.is_err() {
         state.mark_fatal();
     }
+    state.clear_paused();
     state.mark_stopping();
 }
 
@@ -900,6 +953,11 @@ fn run_packet_loop<Source, Sink>(
 /// # Errors
 ///
 /// Returns [DataPathError::Policy] when an enabled strategy cannot be built.
+///
+/// service.limits.auto_switch is deliberately not applied here: see
+/// [RuntimePolicy] and Task 12. The selector always keeps its adaptive policy,
+/// but automatic switching must stay gated until Task 12 consults the flag
+/// before recording handshake outcomes.
 pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, DataPathError> {
     let service = &bundle.service;
     let strategies = build_strategy_registry(&bundle.strategies)?;

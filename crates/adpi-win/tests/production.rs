@@ -226,6 +226,7 @@ struct FakeSink {
     sent: Arc<Mutex<Vec<PacketRecord>>>,
     fail_next: Arc<AtomicBool>,
     sticky_failed: Arc<AtomicBool>,
+    sticky_on_failure: bool,
 }
 
 impl PacketSink for FakeSink {
@@ -233,9 +234,12 @@ impl PacketSink for FakeSink {
 
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
         if self.fail_next.swap(false, Ordering::SeqCst) {
-            // Simulate the sink watchdog: it fails the send and an internal
-            // close attempt has already failed without surfacing its outcome.
-            self.sticky_failed.store(true, Ordering::SeqCst);
+            // Simulate the sink watchdog: it fails the send and, when
+            // configured, an internal close attempt has already failed without
+            // surfacing its outcome.
+            if self.sticky_on_failure {
+                self.sticky_failed.store(true, Ordering::SeqCst);
+            }
             self.log.push("sink.error");
             return Err(DivertError::Send { code: 5 });
         }
@@ -370,6 +374,8 @@ struct FakeFactory {
     fail_spawn: bool,
     panic_on_close: bool,
     panic_before_loop: bool,
+    panic_in_job: bool,
+    sink_failure_sets_sticky: bool,
     close_outcome: CloseOutcome,
     stats: AdapterStats,
 }
@@ -390,6 +396,8 @@ impl FakeFactory {
             fail_spawn: false,
             panic_on_close: false,
             panic_before_loop: false,
+            panic_in_job: false,
+            sink_failure_sets_sticky: true,
             close_outcome: CloseOutcome::Closed,
             stats: AdapterStats::default(),
         }
@@ -407,6 +415,15 @@ impl DataPathFactory for FakeFactory {
     type Loader = FakeLoader;
     type Source = FakeSource;
     type Sink = FakeSink;
+
+    fn packet_thread_hook(&self) -> Box<dyn FnOnce() + Send + 'static> {
+        let panic_in_job = self.panic_in_job;
+        Box::new(move || {
+            if panic_in_job {
+                panic!("fake job panic");
+            }
+        })
+    }
 
     fn spawn(&self, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
         self.log.push("spawn");
@@ -461,6 +478,7 @@ impl DataPathFactory for FakeFactory {
                 sent: Arc::clone(&self.sent),
                 fail_next: Arc::clone(&self.sink_fail_next),
                 sticky_failed: Arc::clone(&self.sticky_failed),
+                sticky_on_failure: self.sink_failure_sets_sticky,
             },
             handle: Arc::new(FakeHandle {
                 log: self.log.clone(),
@@ -1319,5 +1337,79 @@ fn a_thread_panic_before_the_loop_is_fatal_but_releases_the_loader() {
         "a join error must not look like a normal stop"
     );
     assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Closed));
+    assert_eq!(factory.log.count("loader.drop"), 1);
+}
+
+#[test]
+fn stop_clears_pause_even_after_a_failed_close() {
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::Failed;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    data_path.pause().expect("pause");
+    assert!(data_path.is_paused());
+
+    data_path.stop();
+
+    assert!(
+        !data_path.is_paused(),
+        "a stopped data path must not report maintenance mode"
+    );
+    assert!(data_path.is_failed());
+
+    factory.source.close();
+    factory.log.wait_for("thread.exit");
+}
+
+#[test]
+fn a_sink_error_without_a_sticky_failure_keeps_capture_alive() {
+    let mut factory = FakeFactory::new();
+    factory.sink_failure_sets_sticky = false;
+    factory.sink_fail_next.store(true, Ordering::SeqCst);
+    let data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    factory
+        .source
+        .push(generate::tcp_packet(443, 1, 0x18, b"first"));
+    factory.log.wait_for("sink.error");
+
+    let second = generate::tcp_packet(443, 2, 0x18, b"second");
+    factory.source.push(second.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while factory.sent().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let sent = factory.sent();
+    assert_eq!(sent.len(), 1, "the next packet must be processed");
+    assert_eq!(sent[0].bytes, second.bytes);
+    assert_eq!(
+        factory.log.count("adapter.close"),
+        0,
+        "a sink error without a sticky close failure must not close the handle"
+    );
+    assert!(!data_path.control().is_stopping());
+    assert!(data_path.close_outcome().is_none());
+    drop(data_path);
+}
+
+#[test]
+fn a_panic_inside_the_job_body_is_fatal_and_closes_the_handle() {
+    let mut factory = FakeFactory::new();
+    factory.panic_in_job = true;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+
+    factory.log.wait_for("thread.exit");
+
+    assert_eq!(factory.log.count("adapter.close"), 1);
+    assert!(!data_path.control().is_open());
+    assert!(data_path.is_failed());
+    assert!(data_path.control().is_stopping());
+    assert_eq!(data_path.close_outcome(), Some(CloseOutcome::Closed));
+
+    data_path.stop();
     assert_eq!(factory.log.count("loader.drop"), 1);
 }
