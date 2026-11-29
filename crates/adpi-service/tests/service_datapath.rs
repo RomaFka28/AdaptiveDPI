@@ -197,7 +197,8 @@ fn attached_app(log: &Log, close_result: CloseOutcome) -> (Arc<ServiceApp>, Arc<
     let owner = FakeOwner::new(log.clone(), close_result);
     let status = owner.status();
     let app = Arc::new(ServiceApp::new(None));
-    app.attach_owned_data_path(Box::new(owner));
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
     app.service_start().expect("service starts");
     (app, status)
 }
@@ -223,7 +224,11 @@ fn attached_status_reports_every_pipeline_field_truthfully() {
     let status = status(app.as_ref());
     assert_eq!(status["windivert"], serde_json::json!("loaded"));
     assert_eq!(status["pipeline"], serde_json::json!("attached"));
-    assert_eq!(status["applied"], serde_json::json!(true));
+    assert_eq!(
+        status["applied"],
+        serde_json::json!(false),
+        "without a FileConfigStore there is no store version to apply"
+    );
     assert_eq!(status["fatal"], serde_json::json!(false));
     assert_eq!(status["metrics"]["scope"], serde_json::json!("pipeline"));
     assert_eq!(
@@ -235,6 +240,18 @@ fn attached_status_reports_every_pipeline_field_truthfully() {
         serde_json::json!(3)
     );
     assert!(control.open(), "the attached handle must still be open");
+
+    let listed = dispatch(
+        app.as_ref(),
+        &request(4, Command::Domains(adpi_ipc::DomainCommand::List)),
+    )
+    .result
+    .expect("domains list succeeds");
+    assert_eq!(
+        listed["applied"],
+        serde_json::json!(false),
+        "no store means there is nothing to apply"
+    );
 
     app.service_stop().expect("service stops");
 }
@@ -383,7 +400,8 @@ fn control_only_attachment_cannot_replace_an_owner_attached_data_path() {
     let owner = FakeOwner::new(log.clone(), CloseOutcome::Closed);
     let control = owner.status();
     let app = Arc::new(ServiceApp::new(None));
-    app.attach_owned_data_path(Box::new(owner));
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
     let replacement = FakeStatus::new(Log::default(), CloseOutcome::Closed);
 
     let error = app
@@ -416,6 +434,28 @@ fn control_only_attachment_is_rejected_while_the_host_is_running() {
     let status = status(&app);
     assert_eq!(status["pipeline"], serde_json::json!("not_attached"));
     assert_eq!(status["applied"], serde_json::json!(false));
+}
+
+#[test]
+fn owner_attachment_rejects_double_attach_and_an_active_host() {
+    let log = Log::default();
+    let app = Arc::new(ServiceApp::new(None));
+    app.attach_owned_data_path(Box::new(FakeOwner::new(log.clone(), CloseOutcome::Closed)))
+        .expect("first owner attaches");
+
+    let second = FakeOwner::new(Log::default(), CloseOutcome::Closed);
+    let error = app
+        .attach_owned_data_path(Box::new(second))
+        .expect_err("a second owner cannot replace the first");
+    assert_eq!(error, DataPathAttachError::OwnerAttached);
+
+    let running = ServiceApp::new(None);
+    running.service_start().expect("service starts");
+    let late = FakeOwner::new(Log::default(), CloseOutcome::Closed);
+    let error = running
+        .attach_owned_data_path(Box::new(late))
+        .expect_err("a running host cannot accept an owner");
+    assert_eq!(error, DataPathAttachError::HostActive);
 }
 
 #[test]

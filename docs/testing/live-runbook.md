@@ -22,9 +22,11 @@ Browser-результат подтверждает только доступн�
 не доказывает packet-level корректность, fail-open, отсутствие BSOD и работу SCM.
 Поэтому строка `pass` в browser-отчёте никогда не закрывает driver-level gate.
 
-Состояние IPC/CLI на этом коммите описано честно: транспорт подключён, но
-packet pipeline и WinDivert composition в сборку не входят. Любой ответ,
-который выглядел бы как применённое правило трафика, был бы ложью.
+Состояние IPC/CLI на этом коммите описано честно: транспорт подключён,
+production data path входит в службу, но реальный WinDivert не загружался и
+live-прогон не выполнялся. Status показывает `pipeline=attached` только при
+успешно прикреплённом data path; `applied=true` только при совпадении
+`config.version` и `pipeline_version` и отсутствии skipped rules.
 
 ## 1. Предусловия
 
@@ -106,9 +108,10 @@ cargo run -p adpi-cli -- --help
 - Если owner SID корректен, но служба не установлена или не запущена, это
   другая ошибка: `transport_closed` (`IPC transport is closed`), exit code 1.
   `owner_sid` означает проблему с SID, а не отсутствие службы.
-- `status`, `domains`, `log-tail` отвечают честно: `applied=false`,
-  `pipeline=not_attached`, `windivert=not_loaded`, домены хранятся
-  `memory_only` и не применяются к трафику.
+- `status`, `domains`, `log-tail` отвечают честно: при прикреплённом data path
+  `pipeline=attached`, `windivert=loaded`, а `applied=true` только при
+  совпадении версий store/pipeline и пустом списке skipped rules. Домены без
+  FileConfigStore остаются `memory_only` и не применяются к трафику.
 - `doctor` получает от службы сериализованный `DoctorReport` и печатает его
   текст или JSON с вердиктом; exit code 0 только для `healthy`, иначе 1.
   Неизвестные драйвер, конфигурация, конфликты и fail-open дают `degraded`, а
@@ -135,13 +138,13 @@ cargo run -p adpi-cli -- --help
 
 - `config apply` — реальное применение control-plane-кандидата через
   FileConfigStore: служба возвращает `scope=control_plane`, версии,
-  предупреждения и `applied=false`, потому что трафик не меняется. CLI
-  проверяет TOML локально до IPC: неверный кандидат даёт exit 2 и
-  `invalid_config`, не доходя до службы. Отказ службы (`invalid_config`,
+  предупреждения и `applied=false`, пока активный policy snapshot не заменён
+  (Task 5). CLI проверяет TOML локально до IPC: неверный кандидат даёт exit 2
+  и `invalid_config`, не доходя до службы. Отказ службы (`invalid_config`,
   `config_unreadable`) относится к кандидату, который дошёл до IPC, например
   если файлы изменились между проверкой и применением.
-- `probe` отвечает `probe_unavailable`: живая стратегия требует packet
-  pipeline, который в сборку не встроен.
+- `probe` отвечает `probe_unavailable`: при прикреплённом pipeline live
+  probe/apply ещё не подключён.
 - `install`, `start`, `stop`, `uninstall` — реальные локальные SCM-команды,
   а не заглушки. На этой машине они не выполнялись: это **NOT RUN**, а не
   доказанный успех. `uninstall` не требует соседних `adpi-service.exe`/TOML —

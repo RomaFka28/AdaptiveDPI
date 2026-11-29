@@ -120,6 +120,14 @@ pub trait DataPathStatus: Send + Sync {
     fn resume(&self) -> Result<(), String>;
     /// Закрывает handle без ожидания packet thread.
     fn close(&self) -> CloseOutcome;
+
+    /// Возвращает правила, которые активный RuntimePolicy оставил direct.
+    ///
+    /// Непустой список означает, что snapshot применён не полностью: такие
+    /// правила не представлены в selector и трафик по ним идёт direct.
+    fn skipped_rules(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]
@@ -150,6 +158,10 @@ impl DataPathStatus for DataPathControl {
 
     fn close(&self) -> CloseOutcome {
         DataPathControl::close(self)
+    }
+
+    fn skipped_rules(&self) -> Vec<String> {
+        self.policy().skipped_rules.clone()
     }
 }
 
@@ -222,7 +234,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn config_version(store: &impl ConfigStore) -> u64 {
+/// Возвращает монотонную версию активного снимка store.
+#[must_use]
+pub fn config_version(store: &impl ConfigStore) -> u64 {
     store.current_version().get()
 }
 
@@ -578,6 +592,8 @@ struct AttachedDataPath {
     owner: Option<Box<dyn DataPathOwner>>,
     /// Версия config store, из которой построен активный policy snapshot.
     snapshot_version: Option<u64>,
+    /// Sticky fatal state, including a watchdog close without an outcome.
+    fatal: bool,
 }
 
 /// Снимок состояния прикреплённого data path для status.
@@ -587,14 +603,28 @@ struct PipelineReport {
     applied: bool,
     fatal: bool,
     snapshot_version: Option<u64>,
+    skipped_rules: Vec<String>,
 }
 
 /// Единый fatal predicate для status, startup и stop.
 ///
 /// Adapter может закрыть handle из watchdog до записи close outcome, поэтому
-/// закрытый handle без outcome тоже fatal, а не нормальный Stopped.
+/// закрытый handle без outcome тоже fatal. Outcome перечитывается после
+/// `!is_open()`: нормальный close, записанный между чтениями, не должен
+/// выглядеть fatal.
 fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
-    data_path_fatal_with(status, status.close_outcome())
+    if status.is_failed() {
+        return true;
+    }
+    let outcome = status.close_outcome();
+    if outcome.is_some_and(CloseOutcome::is_failed) {
+        return true;
+    }
+    if outcome.is_some() || status.is_open() {
+        return false;
+    }
+    // Still no outcome after the handle is already closed: the watchdog won.
+    status.close_outcome().is_none()
 }
 
 fn data_path_fatal_with(status: &dyn DataPathStatus, outcome: Option<CloseOutcome>) -> bool {
@@ -702,6 +732,7 @@ impl ServiceApp {
             status,
             owner: None,
             snapshot_version,
+            fatal: false,
         });
         Ok(())
     }
@@ -710,14 +741,72 @@ impl ServiceApp {
     ///
     /// Владелец остаётся внутри `ServiceApp` до stop: сервис закрывает
     /// handle и joins поток до того, как `ServiceHost` станет Stopped.
-    pub fn attach_owned_data_path(&self, owner: Box<dyn DataPathOwner>) {
-        let status = owner.status();
+    /// Версия снимка берётся из текущего store для тестов и диагностики;
+    /// production передаёт версию бандла через
+    /// [`ServiceApp::attach_owned_data_path_with_version`].
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`DataPathAttachError::HostActive`], когда сервис уже не
+    /// Stopped, и [`DataPathAttachError::OwnerAttached`], когда owner уже
+    /// прикреплён.
+    pub fn attach_owned_data_path(
+        &self,
+        owner: Box<dyn DataPathOwner>,
+    ) -> Result<(), DataPathAttachError> {
         let snapshot_version = self.current_store_version();
-        *lock(&self.data_path) = Some(AttachedDataPath {
+        self.attach_owned_data_path_with_version(owner, snapshot_version)
+    }
+
+    /// Прикрепляет owner с явной версией policy snapshot.
+    ///
+    /// Production использует этот метод: версия берётся из bundle, по
+    /// которому был запущен data path, а не перечитывается из store после
+    /// `production::start`.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`DataPathAttachError::HostActive`], когда сервис уже не
+    /// Stopped, и [`DataPathAttachError::OwnerAttached`], когда owner уже
+    /// прикреплён.
+    pub fn attach_owned_data_path_with_version(
+        &self,
+        owner: Box<dyn DataPathOwner>,
+        snapshot_version: Option<u64>,
+    ) -> Result<(), DataPathAttachError> {
+        if lock(&self.host).state() != ServiceState::Stopped {
+            return Err(DataPathAttachError::HostActive);
+        }
+        let mut guard = lock(&self.data_path);
+        if guard
+            .as_ref()
+            .is_some_and(|attached| attached.owner.is_some())
+        {
+            return Err(DataPathAttachError::OwnerAttached);
+        }
+        let status = owner.status();
+        *guard = Some(AttachedDataPath {
             status,
             owner: Some(owner),
             snapshot_version,
+            fatal: false,
         });
+        Ok(())
+    }
+
+    /// Task 5 seam: обновляет версию активного policy snapshot после swap.
+    ///
+    /// Возвращает false, если data path ещё не прикреплён. Версия не
+    /// выдумывается из store: вызывающий передаёт версию установленного
+    /// снимка.
+    #[doc(hidden)]
+    pub fn record_policy_snapshot_version(&self, snapshot_version: Option<u64>) -> bool {
+        let mut guard = lock(&self.data_path);
+        let Some(attached) = guard.as_mut() else {
+            return false;
+        };
+        attached.snapshot_version = snapshot_version;
+        true
     }
 
     /// Возвращает версию store, из которой построен активный snapshot.
@@ -732,7 +821,7 @@ impl ServiceApp {
     pub fn data_path_failed(&self) -> bool {
         lock(&self.data_path)
             .as_ref()
-            .is_some_and(|attached| data_path_fatal(attached.status.as_ref()))
+            .is_some_and(|attached| attached.fatal || data_path_fatal(attached.status.as_ref()))
     }
 
     /// Подключает каталог rolling-лога аудита.
@@ -878,10 +967,22 @@ impl ServiceApp {
                 applied: false,
                 fatal: false,
                 snapshot_version: None,
+                skipped_rules: Vec::new(),
             };
         };
         let snapshot_version = attached.snapshot_version;
         let status = attached.status.as_ref();
+        let skipped_rules = status.skipped_rules();
+        if attached.fatal {
+            return PipelineReport {
+                pipeline: "failed",
+                windivert: "loaded",
+                applied: false,
+                fatal: true,
+                snapshot_version,
+                skipped_rules,
+            };
+        }
         let outcome = status.close_outcome();
         let fatal = data_path_fatal_with(status, outcome);
         if status.is_failed() {
@@ -891,6 +992,7 @@ impl ServiceApp {
                 applied: false,
                 fatal,
                 snapshot_version,
+                skipped_rules,
             };
         }
         if let Some(outcome) = outcome {
@@ -901,6 +1003,7 @@ impl ServiceApp {
                     applied: false,
                     fatal,
                     snapshot_version,
+                    skipped_rules,
                 }
             } else {
                 PipelineReport {
@@ -909,14 +1012,14 @@ impl ServiceApp {
                     applied: false,
                     fatal,
                     snapshot_version,
+                    skipped_rules,
                 }
             };
         }
         if status.is_open() {
             let applied = match (self.current_store_version(), snapshot_version) {
-                (Some(store), Some(snapshot)) => store == snapshot,
-                (None, _) => true,
-                (Some(_), None) => false,
+                (Some(store), Some(snapshot)) => store == snapshot && skipped_rules.is_empty(),
+                _ => false,
             };
             PipelineReport {
                 pipeline: "attached",
@@ -924,6 +1027,7 @@ impl ServiceApp {
                 applied,
                 fatal,
                 snapshot_version,
+                skipped_rules,
             }
         } else {
             PipelineReport {
@@ -932,6 +1036,7 @@ impl ServiceApp {
                 applied: false,
                 fatal,
                 snapshot_version,
+                skipped_rules,
             }
         }
     }
@@ -943,12 +1048,18 @@ impl ServiceApp {
     fn stop_data_path(&self) -> Option<String> {
         let mut guard = lock(&self.data_path);
         let attached = guard.as_mut()?;
+        // Latch before close: a watchdog may already have closed the handle
+        // without recording an outcome. DataPathState::close would then record
+        // AlreadyClosed and hide the fatal no-outcome state.
+        let fatal_before = data_path_fatal(attached.status.as_ref());
         if let Some(mut owner) = attached.owner.take() {
             owner.stop();
         } else {
             attached.status.close();
         }
-        if data_path_fatal(attached.status.as_ref()) {
+        let fatal_after = data_path_fatal(attached.status.as_ref());
+        if fatal_before || fatal_after {
+            attached.fatal = true;
             Some("the data path close failed; the process must terminate".to_owned())
         } else {
             None
@@ -1019,6 +1130,7 @@ impl ServiceApp {
             "applied": report.applied,
             "fatal": report.fatal,
             "pipeline_version": report.snapshot_version,
+            "skipped_rules": report.skipped_rules,
             "metrics": {
                 "scope": scope,
                 "driver_composition": driver_composition,
@@ -1041,8 +1153,14 @@ impl ServiceApp {
         // version must not be reported as applied to traffic.
         let report = self.pipeline_report();
         let applied = self.config_store.is_some() && report.applied;
+        let skipped_rules = report.skipped_rules;
         let (storage, reason) = if self.config_store.is_some() {
-            if applied {
+            if !skipped_rules.is_empty() {
+                (
+                    "config_store",
+                    "some domain rules stay direct because the active policy snapshot cannot represent them: ",
+                )
+            } else if applied {
                 (
                     "config_store",
                     "domain rules match the active policy snapshot used by the attached packet pipeline",
@@ -1064,11 +1182,17 @@ impl ServiceApp {
                 "domain rules are stored in memory; they are not part of the active packet pipeline policy snapshot and are not applied to traffic",
             )
         };
+        let reason = if skipped_rules.is_empty() {
+            reason.to_owned()
+        } else {
+            format!("{reason}{}", skipped_rules.join("; "))
+        };
         json!({
             "domains": domains,
             "count": domains.len(),
             "storage": storage,
             "applied": applied,
+            "skipped_rules": skipped_rules,
             "reason": reason
         })
     }
@@ -1197,6 +1321,9 @@ impl App for ServiceApp {
                 if let Some(version) = snapshot.snapshot_version {
                     response["snapshot_version"] = json!(version);
                     response["store_version"] = json!(report.new_version.get());
+                }
+                if !snapshot.skipped_rules.is_empty() {
+                    response["skipped_rules"] = json!(snapshot.skipped_rules);
                 }
                 Ok(response)
             }

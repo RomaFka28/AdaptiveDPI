@@ -6,8 +6,10 @@ build**; install/start/stop/uninstall и config apply реализованы и 
 подтверждение владельца); WinDivert и live-прогон — **NOT RUN / BLOCKED**.
 
 Документ описывает, какие команды управления сейчас существуют и что они
-реально делают. Он не обещает сетевого эффекта: packet pipeline в сборку не
-входит.
+реально делают. Production data path входит в службу: при наличии
+WinDivert.dll/WinDivert64.sys рядом с `adpi-service.exe` status показывает
+`pipeline=attached`, иначе старт службы завершается ошибкой. Реальный
+driver-level прогон при этом остаётся NOT RUN / BLOCKED.
 
 ## 1. Границы control plane
 
@@ -49,7 +51,7 @@ SCM; `uninstall` читает `install.json` и записанные пути, �
 | help | `.\adpi-cli.exe --help` | exit 0, печатает реализованные и отложенные команды |
 | install | `.\adpi-cli.exe install` | требует администратора; копирует только свои файлы в `%ProgramFiles%\AdaptiveDPI` и `%ProgramData%\AdaptiveDPI`, регистрирует demand-start службу (LocalSystem), пишет `owner.sid`, Event Log source и `install.json`; exit 0, `state: stopped`. Ошибки exit 1: `admin_required`, `already_installed`, `invalid_config`, `io`, `scm` |
 | start | `.\adpi-cli.exe start` | локальный SCM, требует администратора; ждёт `running`, exit 0, `service state: running`. Без установки — `not_installed`; из `paused` — `invalid_state` с подсказкой `adpi resume`; при таймауте — `start_timeout` |
-| status | `.\adpi-cli.exe status` | нужен работающий сервис и доверенный owner SID; без него `transport_closed` (`IPC transport is closed`), exit 1. В ответе честно указаны `applied=false`, `pipeline=not_attached`, `windivert=not_loaded` и `config` с `storage=file` и версией |
+| status | `.\adpi-cli.exe status` | нужен работающий сервис и доверенный owner SID; без него `transport_closed` (`IPC transport is closed`), exit 1. При успешном старте data path ответ содержит `pipeline=attached`, `windivert=loaded`, `driver_composition=true`; `applied=true` только при совпадении `config.version` и `pipeline_version` и отсутствии skipped rules. Без data path остаются `pipeline=not_attached`, `windivert=not_loaded` |
 | doctor (локально) | `.\adpi-cli.exe doctor --local` | read-only пробы без сервиса; exit 0 только при `healthy`. Не подтверждает fail-open и загруженный драйвер |
 | doctor (сервис) | `.\adpi-cli.exe doctor` | получает `DoctorReport` по IPC; exit 0 только при `healthy`, при любом другом вердикте 1 |
 | config validate | `.\adpi-cli.exe config validate .` | локальная схема и семантика трёх TOML; exit 0, предупреждения миграции в stderr |
@@ -95,18 +97,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 Локальные IPC/ACL-тесты и mock/replay описаны в
 [live-runbook.md](live-runbook.md). Они не заменяют SCM и реальный драйвер.
 
-## 4. Ограничение: packet pipeline отсутствует
+## 4. Ограничение: live driver window
 
-Production-композиция WinDivert loader → pipeline → служба не собрана. В ответе
-`status` это видно как `pipeline=not_attached`, `windivert=not_loaded` и
-`applied=false`. Схема `DoctorReport` другая: `service`, `driver`, `config`,
-`conflicts`, `fail_open` плюс добавленный CLI `verdict`; полей `pipeline` и
-`windivert` в ней нет. Состояние драйвера отражает проверка `driver`, а
-непроверенный fail-open — `fail_open`. `config apply` теперь применяет
-configuration store, но честно оставляет `applied=false`: это не сетевой эффект.
-`probe` возвращает явный `unavailable`, а не «успех». Поэтому portable-пакет
-пригоден только для проверки control plane и распространения конфигурации; он не
-меняет трафик.
+Production-композиция WinDivert loader → pipeline → служба собрана и
+запускается службой из `adpi-service.exe`; для старта рядом должны лежать
+`WinDivert.dll` и `WinDivert64.sys`. При успешном старте `status` показывает
+`pipeline=attached`, `windivert=loaded`, `driver_composition=true`; без
+прикреплённого data path — `not_attached`/`not_loaded`. Схема `DoctorReport`
+другая: `service`, `driver`, `config`, `conflicts`, `fail_open` плюс добавленный
+CLI `verdict`; полей `pipeline` и `windivert` в ней нет. Состояние драйвера
+отражает проверка `driver`, а непроверенный fail-open — `fail_open`.
+`config apply` применяет configuration store, но не заменяет активный policy
+snapshot; `applied` остаётся false до Task 5. `probe` возвращает явный
+`unavailable`, пока live probe/apply не подключён. Реальный driver-level прогон,
+soak и stop/kill остаются NOT RUN / BLOCKED.
 
 ## 5. Безопасный live-test порядок
 
