@@ -47,8 +47,10 @@ $releaseDir = Join-Path $root "target/$target/release"
 $binaries = @(Get-ChildItem $releaseDir -Filter '*.exe' -File |
     Where-Object { $_.Name -notmatch '^build' })
 
-if ($binaries.Count -eq 0) {
-    throw 'No release binaries found'
+$expectedBinaries = @('adpi-cli.exe')
+$actualNames = @($binaries | ForEach-Object Name | Sort-Object)
+if (($actualNames -join ',') -ne ($expectedBinaries -join ',')) {
+    throw "Unexpected release binaries: $($actualNames -join ', ')"
 }
 
 foreach ($binary in $binaries) {
@@ -66,14 +68,15 @@ foreach ($name in @('service.toml', 'domains.toml', 'strategies.toml')) {
 
 $assets = foreach ($file in Get-ChildItem $dist -File -Recurse) {
     $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $relative = $file.FullName.Substring($dist.Length).TrimStart('\', '/') -replace '\\', '/'
     [PSCustomObject]@{
-        name = $file.Name
+        name = $relative
         size = $file.Length
         sha256 = $hash
     }
 }
 
-$attestation = @($assets | Sort-Object name | ConvertTo-Json -Depth 4)
+$attestation = ConvertTo-Json -InputObject @($assets | Sort-Object name) -Depth 4
 [System.IO.File]::WriteAllText(
     (Join-Path $dist 'attestation.unsigned.json'),
     $attestation,

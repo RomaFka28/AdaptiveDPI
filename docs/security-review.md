@@ -16,7 +16,7 @@ Scope: pure core, mock adapter, IPC, CLI и release scaffolding.
 | IPC protocol | implemented + tests | version, request_id, frame limit, unknown command, ACL policy |
 | Service lifecycle | implemented + tests | demand-start state machine, duplicate start, shutdown rollback |
 | CLI | implemented + tests | exit codes, config validate/apply path, JSON output |
-| Updates | не реализовано | Task 15 в работе; release metadata/checksum/rollback отсутствуют |
+| Updates | не реализовано | Task 15 в работе; rollback-инструкция есть, update implementation/проверки отсутствуют |
 | Live/browser baseline | blocked | browser MCP недоступен |
 | Real driver window | blocked | требуется точное окно и approval владельца |
 
