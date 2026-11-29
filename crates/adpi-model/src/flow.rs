@@ -14,10 +14,11 @@ pub enum Protocol {
     Udp,
 }
 
-/// Direction-independent identity of a transport flow.
+/// Идентификатор одного направления транспортного потока.
 ///
-/// The model keeps addresses generic (IpAddr); the packet layer enforces the
-/// IPv4-only MVP filter. Equality and hashing are structural over all fields.
+/// Модель хранит адреса как IpAddr; IPv4-only фильтр MVP проверяет packet слой.
+/// Равенство и хеширование структурные по всем полям, поэтому обратный ключ
+/// не равен исходному.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FlowKey {
     /// Source IP address.
@@ -51,9 +52,10 @@ impl FlowKey {
         }
     }
 
-    /// Returns the key with source and destination swapped.
+    /// Возвращает отдельный ключ встречного направления.
     ///
-    /// Useful for matching response packets to the same flow.
+    /// Используйте его явно для ответного трафика; автоматической канонизации
+    /// или объединения двух направлений здесь нет.
     #[must_use]
     pub const fn reversed(self) -> Self {
         Self {

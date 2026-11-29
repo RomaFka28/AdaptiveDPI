@@ -108,7 +108,14 @@ fn dependency_scan_sees_resolved_serde() {
 fn pure_crates_resolve_no_windows_dependencies() {
     let metadata = workspace_metadata();
 
-    for crate_name in ["adpi-model", "adpi-core"] {
+    for crate_name in [
+        "adpi-model",
+        "adpi-core",
+        "adpi-packet",
+        "adpi-strategies",
+        "adpi-config",
+        "adpi-ipc",
+    ] {
         let dependencies = resolved_dependencies(&metadata, crate_name);
         let offenders: Vec<&str> = dependencies
             .iter()

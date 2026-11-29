@@ -1,79 +1,79 @@
-//! Ports used by the pure core and implemented by adapters, fakes and tests.
+//! Порты чистого ядра, которые реализуют адаптеры, fake'и и тесты.
 //!
-//! Every trait is object-safe and uses only types from adpi-model and the
-//! standard library. No trait mentions WinDivert, Tokio or Windows handles, so
-//! the core can be exercised with deterministic fakes.
+//! Все traits object-safe и используют только типы adpi-model и std. WinDivert,
+//! Tokio и Windows handles не упоминаются, поэтому ядро проверяется
+//! детерминированными fake'ами.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
 use adpi_model::{AuditEvent, ConfigVersion, Decision, DomainName, FlowKey, PacketRecord};
 
-/// Source of captured packets.
+/// Источник захваченных пакетов.
 ///
-/// Returning Ok(None) means the source shut down cleanly; an error means
-/// capture failed and the caller must fail open.
+/// Ok(None) означает штатное завершение источника; ошибка означает сбой
+/// захвата, и вызывающий код обязан сохранить fail-open.
 pub trait PacketSource {
-    /// Error returned by the concrete capture adapter.
+    /// Ошибка конкретного адаптера захвата.
     type Error;
 
-    /// Blocks until one packet is available or the source shuts down.
+    /// Ждёт один пакет или завершения источника.
     fn recv(&mut self) -> Result<Option<PacketRecord>, Self::Error>;
 }
 
-/// Destination for reinjected or synthetic packets.
+/// Приёмник для reinject и синтетических пакетов.
 pub trait PacketSink {
-    /// Error returned by the concrete injection adapter.
+    /// Ошибка конкретного адаптера отправки.
     type Error;
 
-    /// Sends one packet.
+    /// Отправляет один пакет.
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error>;
 }
 
-/// Time source with separate monotonic and wall-clock views.
+/// Источник времени с раздельными monotonic и wall-clock представлениями.
 ///
-/// The monotonic view is a duration since an arbitrary origin and is the only
-/// one suitable for timeouts, latency measurements and quarantine deadlines.
-/// The wall-clock view supplies Unix epoch milliseconds for audit records; it
-/// may jump when the system clock is adjusted and must not drive intervals.
-/// Tests supply a manually advanced clock instead of sleeping.
+/// Monotonic time отсчитывается от произвольного начала и единственный подходит
+/// для timeout, latency и quarantine. Wall-clock возвращает миллисекунды Unix
+/// epoch для аудита; он может прыгать при коррекции системных часов и не должен
+/// управлять интервалами. Тесты подают вручную продвигаемые часы без sleep.
 pub trait Clock {
-    /// Returns the current monotonic time.
+    /// Возвращает текущее monotonic time.
     fn now(&self) -> Duration;
 
-    /// Returns milliseconds since the Unix epoch for audit timestamps.
+    /// Возвращает миллисекунды Unix epoch для аудита.
     fn wall_clock_ms(&self) -> u64;
 }
 
-/// Sink for counters and latency observations.
+/// Приёмник счётчиков и наблюдений задержки.
 pub trait Metrics {
-    /// Adds delta to a named counter.
+    /// Добавляет delta к именованному счётчику.
     fn increment(&self, metric: &str, delta: u64);
 
-    /// Records one duration observation for a named metric.
+    /// Записывает одно наблюдение длительности для именованной метрики.
     fn observe(&self, metric: &str, value: Duration);
 }
 
-/// Maps a remote IP address to the domain observed for it.
+/// Отображает удалённый IP в ранее наблюдённый домен.
 pub trait DomainResolver {
-    /// Returns the canonical domain associated with the IP, if known.
+    /// Возвращает канонический домен для IP, если он известен.
     fn by_ip(&self, ip: IpAddr) -> Option<DomainName>;
 }
 
-/// Read-side access to the active configuration.
+/// Read-side доступ к активной конфигурации.
 ///
-/// Phase 1 needs only the version for logging and audit; validated apply is
-/// added by the configuration crate once the schema exists.
+/// Первой фазе нужна только версия для логов и аудита; валидированный apply
+/// добавляет конфигурационный крейт после появления схемы.
 pub trait ConfigStore {
-    /// Returns the version of the currently active configuration.
+    /// Возвращает версию активной конфигурации.
     fn current_version(&self) -> ConfigVersion;
 }
 
-/// Policy entry point that turns a flow and its domain into a decision.
+/// Политика превращает поток и его домен в решение.
 pub trait Controller {
-    /// Decides how a packet for the flow should be handled.
+    /// Совместимый вход без явного времени.
     ///
-    /// The domain is None when classification produced no SNI or Host.
+    /// Не авторитетен для адаптивных политик: production pipeline вызывает
+    /// decide_at. Default implementation сохраняет поведение старых controller'ов.
     fn decide(&self, flow: &FlowKey, domain: Option<&DomainName>) -> Decision;
 
     /// Принимает решение с явным monotonic timestamp.
@@ -90,7 +90,7 @@ pub trait Controller {
         self.decide(flow, domain)
     }
 
-    /// Records an audit event produced while handling a flow.
+    /// Принимает audit event, возникший при обработке потока.
     fn observe(&self, event: &AuditEvent);
 
     /// Завершает pin потока после handshake.
