@@ -1628,6 +1628,7 @@ pub fn validate_verifier_script(
 /// [verifier_acl_policy] helper covers the owner and ACE policy, so this entry
 /// point lets non-elevated tests exercise path and ACL checks in a temporary
 /// tree without weakening production.
+#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn validate_verifier_script_for_test(
     script: &Path,
@@ -1872,6 +1873,7 @@ pub struct ScriptWindivertVerifier {
     system: SystemPowerShell,
     staging_root: PathBuf,
     test_existing_staging: bool,
+    #[cfg(debug_assertions)]
     test_skip_ancestors: bool,
 }
 
@@ -1905,6 +1907,7 @@ impl ScriptWindivertVerifier {
             system: system_powershell()?,
             staging_root,
             test_existing_staging: false,
+            #[cfg(debug_assertions)]
             test_skip_ancestors: false,
         })
     }
@@ -1916,6 +1919,7 @@ impl ScriptWindivertVerifier {
     /// only the real ancestor/ACL policy for a non-elevated test tree; the
     /// script, archive pin, extraction, argument passing and JSON validation
     /// are the production path.
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn for_test(
         script: PathBuf,
@@ -1935,6 +1939,7 @@ impl ScriptWindivertVerifier {
             system: system_powershell()?,
             staging_root,
             test_existing_staging: true,
+            #[cfg(debug_assertions)]
             test_skip_ancestors: true,
         })
     }
@@ -1975,11 +1980,14 @@ impl ScriptWindivertVerifier {
         allow_directory: bool,
     ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
         validate_windivert_anchor(anchor)?;
+        #[cfg(debug_assertions)]
         let script = if self.test_skip_ancestors {
             validate_verifier_script_for_test(&self.script, &self.protected_root)?
         } else {
             validate_verifier_script(&self.script, &self.protected_root)?
         };
+        #[cfg(not(debug_assertions))]
+        let script = validate_verifier_script(&self.script, &self.protected_root)?;
         require_regular_file_path(&self.system.powershell, "the system PowerShell")?;
 
         let kind = package_kind(package)?;
@@ -2741,12 +2749,6 @@ fn sanitize_powershell_environment(
 pub fn decode_console_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
-    }
-    // PowerShell may be configured to emit UTF-8 even when redirected; accept
-    // a valid UTF-8 stream first and fall back to the OEM code page used by a
-    // default Windows PowerShell 5.1 console.
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_owned();
     }
     let Ok(length) = i32::try_from(bytes.len()) else {
         return String::from_utf8_lossy(bytes).into_owned();

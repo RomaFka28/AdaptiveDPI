@@ -22,8 +22,12 @@ loader self-test и запись `windivert.json` реализованы. Офи
   `adpi-service.exe` и три TOML. `start` и `stop` работают только через SCM и
   соседние файлы не читают; `uninstall` работает по `install.json` и записанным
   путям, поэтому siblings ему не нужны.
-- Удаление AdaptiveDPI не удаляет WinDivert, zapret/winws, чужие службы, не меняет
-  маршруты и DNS. Event Log source AdaptiveDPI снимается только свой.
+- Удаление AdaptiveDPI удаляет только записанные в windivert.json файлы
+  WinDivert.dll, WinDivert64.sys, LICENSE, NOTICE и SOURCE-OFFER, если их байты
+  совпадают с pinned anchor; чужие или изменённые файлы сохраняются и попадают
+  в preserved_files. WinDivert-компоненты, не записанные этой установкой,
+  zapret/winws, чужие службы, маршруты и DNS не трогаются. Event Log source
+  AdaptiveDPI снимается только свой.
 - Ручной `sc.exe create` вне процедуры не разрешён: установка выполняется только
   `adpi-cli.exe install` после подтверждения владельца.
 

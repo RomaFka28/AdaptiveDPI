@@ -489,3 +489,67 @@ mod windivert_verifier_location {
         assert_eq!(resolved, std::fs::canonicalize(&script).expect("canonical"));
     }
 }
+
+#[cfg(windows)]
+mod windivert_package_path {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use adpi_cli::{resolve_windivert_package_path, resolve_windivert_verifier_script_for_test};
+    use adpi_win::installer_windows::{set_dacl_sddl, INSTALL_ROOT_SDDL};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "adpi-package-path-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("temp root");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn protected_script(directory: &Path) -> PathBuf {
+        std::fs::create_dir_all(directory).expect("script directory");
+        let script = directory.join("verify-windivert-package.ps1");
+        std::fs::write(&script, b"# synthetic verifier").expect("synthetic verifier");
+        set_dacl_sddl(&script, INSTALL_ROOT_SDDL).expect("script DACL");
+        script
+    }
+
+    #[test]
+    fn a_relative_package_path_is_rejected() {
+        let error = resolve_windivert_package_path(Path::new("WinDivert-2.2.2-A.zip"))
+            .expect_err("a relative package path must be rejected");
+        assert!(error.to_string().contains("absolute"), "{error}");
+        let absolute = Path::new(r"C:\packages\WinDivert-2.2.2-A.zip");
+        assert_eq!(
+            resolve_windivert_package_path(absolute).expect("absolute package"),
+            absolute
+        );
+    }
+
+    #[test]
+    fn a_cwd_ancestor_of_the_protected_root_is_accepted() {
+        let root = TempRoot::new("cwd-ancestor");
+        let protected = root.0.join("protected");
+        std::fs::create_dir_all(&protected).expect("protected root");
+        let script = protected_script(&protected);
+        set_dacl_sddl(&protected, INSTALL_ROOT_SDDL).expect("root DACL");
+        let resolved =
+            resolve_windivert_verifier_script_for_test(Some(&script), &protected, Some(&root.0))
+                .expect("a protected script below the cwd ancestor is accepted");
+        assert_eq!(resolved, std::fs::canonicalize(&script).expect("canonical"));
+    }
+}

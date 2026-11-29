@@ -14,12 +14,31 @@ pub use adpi_win::{InstallOptions, InstallReport, ServiceControlError, Uninstall
 
 use crate::{Cli, CliCommand, ExitCode, RunResult};
 
-/// Optional environment variable with a local WinDivert .zip package.
+/// Optional absolute path to a local WinDivert .zip package.
 ///
 /// Only a ZIP whose pinned SHA-256/size and package_sha256_verified flag pass
 /// is installed. Extracted directories are diagnostic-only and are rejected by
 /// service install. When unset, install leaves WinDivert untouched.
 pub const WINDIVERT_PACKAGE_ENV: &str = "ADPI_WINDIVERT_PACKAGE";
+
+/// Resolves the caller-supplied WinDivert package path.
+///
+/// A relative path is rejected because the verifier runs with a different
+/// working directory; the caller must pass an absolute path.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for a relative or empty path.
+#[cfg(windows)]
+pub fn resolve_windivert_package_path(configured: &Path) -> Result<PathBuf, ServiceControlError> {
+    if !configured.is_absolute() {
+        return Err(ServiceControlError::Io(format!(
+            "{WINDIVERT_PACKAGE_ENV} must be an absolute path, found {}",
+            configured.display()
+        )));
+    }
+    Ok(configured.to_path_buf())
+}
 
 /// Optional absolute path to the Task 8 verifier script.
 ///
@@ -256,12 +275,7 @@ fn windows_install_host() -> Result<adpi_win::WindowsInstallerHost, ServiceContr
     let Some(package) = std::env::var_os(WINDIVERT_PACKAGE_ENV) else {
         return Ok(host);
     };
-    let package = PathBuf::from(package);
-    if package.as_os_str().is_empty() {
-        return Err(ServiceControlError::Io(format!(
-            "{WINDIVERT_PACKAGE_ENV} is empty"
-        )));
-    }
+    let package = resolve_windivert_package_path(&PathBuf::from(package))?;
     let protected_root = std::env::current_exe()
         .ok()
         .and_then(|executable| executable.parent().map(Path::to_path_buf))
@@ -286,7 +300,7 @@ fn windows_install_host() -> Result<adpi_win::WindowsInstallerHost, ServiceContr
 /// # Errors
 ///
 /// Returns [ServiceControlError::Io] for a relative, missing, unprotected or
-/// outside-root script, or for a script below the current working directory.
+/// outside-root script.
 #[cfg(windows)]
 pub fn resolve_windivert_verifier_script(
     configured: Option<&Path>,
@@ -302,7 +316,7 @@ pub fn resolve_windivert_verifier_script(
 }
 
 /// Test-only resolver that skips the real ancestor walk.
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions))]
 #[doc(hidden)]
 pub fn resolve_windivert_verifier_script_for_test(
     configured: Option<&Path>,
@@ -321,7 +335,7 @@ pub fn resolve_windivert_verifier_script_for_test(
 fn resolve_windivert_verifier_script_inner<Validate>(
     configured: Option<&Path>,
     protected_root: &Path,
-    cwd: Option<&Path>,
+    _cwd: Option<&Path>,
     validate: Validate,
 ) -> Result<PathBuf, ServiceControlError>
 where
@@ -355,24 +369,6 @@ where
                 })?
         }
     };
-
-    if let Some(cwd) = cwd {
-        if let (Ok(cwd), Ok(root)) = (
-            std::fs::canonicalize(cwd),
-            std::fs::canonicalize(protected_root),
-        ) {
-            if cwd != root {
-                if let Ok(script) = std::fs::canonicalize(&script) {
-                    if script.starts_with(&cwd) {
-                        return Err(ServiceControlError::Io(format!(
-                            "the WinDivert verifier script {} is below the writable working directory; ship it in the protected install root",
-                            script.display()
-                        )));
-                    }
-                }
-            }
-        }
-    }
 
     validate(&script, protected_root)
 }

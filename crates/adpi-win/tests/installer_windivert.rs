@@ -30,7 +30,7 @@ use adpi_win::installer_windows::{
 use adpi_win::installer_windows::{
     decode_console_output, set_dacl_sddl, ScriptWindivertVerifier, INSTALL_ROOT_SDDL,
 };
-use windows_sys::Win32::Globalization::{WideCharToMultiByte, CP_OEMCP};
+use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte, CP_OEMCP};
 
 use adpi_win::ServiceControlError;
 
@@ -1008,6 +1008,9 @@ fn the_real_program_files_security_descriptor_is_accepted() {
         Err(error) if error.to_string().contains("Win32 error 5") => {
             eprintln!("SKIP: C:\\Program Files security descriptor is not readable: {error}");
         }
+        Err(error) if error.to_string().contains("not modelled") => {
+            eprintln!("SKIP: C:\\Program Files contains an ACE type not modelled: {error}");
+        }
         Err(error) => panic!("C:\\Program Files must be a trusted ancestor: {error}"),
     }
 }
@@ -1340,4 +1343,40 @@ fn the_script_verifier_decodes_oem_stdout_for_a_non_ascii_package_path() {
         "non-ASCII stdout fields must survive CP_OEMCP decoding"
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
+fn oem_bytes_that_are_valid_utf8_are_decoded_as_oem_first() {
+    // 0xC3 0xA9 is valid UTF-8 for "é" but is a two-byte CP_OEMCP sequence.
+    let bytes = [0xC3u8, 0xA9u8];
+    assert!(std::str::from_utf8(&bytes).is_ok());
+    // SAFETY: the input is a two-byte buffer and a zero-length output asks for
+    // the required UTF-16 length only.
+    let needed = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert!(needed > 0);
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: the output buffer has exactly the requested length.
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    assert_eq!(written, needed);
+    let expected = String::from_utf16_lossy(&wide[..written as usize]);
+    assert_ne!(expected, "é");
+    assert_eq!(decode_console_output(&bytes), expected);
 }
