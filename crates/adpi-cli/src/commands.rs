@@ -1,5 +1,7 @@
 //! CLI parser, IPC mapping and safe lifecycle plans.
 
+pub mod update;
+
 use std::fmt;
 use std::path::Path;
 
@@ -99,6 +101,11 @@ pub enum CliCommand {
     Install,
     /// План удаления службы.
     Uninstall,
+    /// Проверить и установить обновление из GitHub Releases.
+    Update {
+        /// Только проверить релиз, ничего не устанавливать.
+        check: bool,
+    },
 }
 
 /// Разобранная команда CLI.
@@ -171,6 +178,8 @@ where
         "shutdown" if rest.is_empty() => CliCommand::Shutdown,
         "install" if rest.is_empty() => CliCommand::Install,
         "uninstall" if rest.is_empty() => CliCommand::Uninstall,
+        "update" if rest.is_empty() => CliCommand::Update { check: false },
+        "update" if rest.len() == 1 && rest[0] == "--check" => CliCommand::Update { check: true },
         _ => {
             return Err(CliError::Usage(format!(
                 "unknown or malformed command: {name}"
@@ -213,6 +222,7 @@ pub fn render_help() -> String {
   shutdown
   install
   uninstall
+  update [--check]
 "
     .to_owned()
 }
@@ -237,7 +247,7 @@ impl Cli {
             CliCommand::Probe(domain) => Command::Probe(domain.clone()),
             CliCommand::LogTail(lines) => Command::LogTail { lines: *lines },
             CliCommand::Shutdown => Command::Shutdown,
-            CliCommand::Install | CliCommand::Uninstall => {
+            CliCommand::Install | CliCommand::Uninstall | CliCommand::Update { .. } => {
                 return Err(CliError::Usage("command has no IPC request".to_owned()))
             }
         };
@@ -268,6 +278,13 @@ pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode
             return (
                 ExitCode::Runtime,
                 "uninstall execution not implemented; plan: AdaptiveDPI only; WinDivert/zapret/routes/DNS unchanged".to_owned(),
+            )
+        }
+        CliCommand::Update { .. } => {
+            return (
+                ExitCode::Runtime,
+                "update needs a pinned release transport and verifier; this build does not ship either"
+                    .to_owned(),
             )
         }
         CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) => {

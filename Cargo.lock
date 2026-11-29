@@ -9,6 +9,7 @@ dependencies = [
  "adpi-config",
  "adpi-ipc",
  "adpi-model",
+ "adpi-service",
  "serde_json",
 ]
 
@@ -60,6 +61,12 @@ dependencies = [
 [[package]]
 name = "adpi-service"
 version = "0.1.0"
+dependencies = [
+ "adpi-config",
+ "serde",
+ "serde_json",
+ "toml",
+]
 
 [[package]]
 name = "adpi-strategies"
