@@ -14,6 +14,8 @@ Production-связка WinDivert loader → pipeline → служба пока 
 
 Релизный канал отключён. Манифест готовится unsigned, публикация запрещена, updater использует FailClosedTrust до появления pinned key/verifier.
 
+Интеграция `integration/final-audit` (merge `2d1b039`, исходная ветка `fix/cli-pipe-transport` @ `ce02ed0`) проверена на этом коммите: fmt, clippy `-D warnings`, 904 workspace-теста (0 failed, 3 ignored live-gates), GNU build и release-script тесты зелёные.
+
 ## Документы
 
 - [Спецификация продукта](docs/spec.md)

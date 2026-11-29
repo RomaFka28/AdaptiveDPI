@@ -5,7 +5,7 @@
 Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-open pipeline, replay/mock soak, IPC protocol v2, Windows SCM/named-pipe/ACL code, CLI, doctor/privacy/audit, updater и release-gate scripts.
 Метод: независимые task reviews, scoped re-reviews, статический анализ диффов, Rust/PowerShell tests и GNU build evidence. Реальные WinDivert, установленная служба, cross-user ACL и браузерный baseline не проверялись.
 
-> Черновик до финальной интеграции. После merge в integration/final-audit здесь будут указаны итоговый SHA, объединённый test/build evidence и результат whole-branch review.
+> Итоговая интеграция: `integration/final-audit`, merge-коммит `2d1b039` (источник — `fix/cli-pipe-transport` @ `ce02ed0`). Объединённое evidence: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --all-targets --locked` (904 passed, 0 failed, 3 ignored live-gates), `cargo build --workspace --all-targets --locked --target x86_64-pc-windows-gnu`, offline `cargo metadata`, release-script self-tests (23 shape checks, 14 provenance, 7 blocked-notice, 13 rollback) и `git diff --check`. Результат whole-branch review этим документом не заявляется: он выполняется отдельным этапом.
 
 ## Реализовано и проверено
 
