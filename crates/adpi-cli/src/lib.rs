@@ -7,6 +7,12 @@ mod commands;
 mod pipe_transport;
 
 pub use commands::doctor;
+#[cfg(windows)]
+pub use commands::service::WindowsServiceRunner;
+pub use commands::service::{
+    run_service_command, InstallOptions, InstallReport, ScmState, ServiceCommandRunner,
+    ServiceControlError, UninstallReport,
+};
 pub use commands::update::{run_update, UpdateOptions, UpdateOutcome};
 pub use commands::{
     failure, parse, platform_unavailable, render_help, run_with_output, run_with_streams,

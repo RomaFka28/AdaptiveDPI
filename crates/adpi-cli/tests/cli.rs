@@ -21,6 +21,10 @@ fn help_separates_available_and_unavailable_commands() {
         "probe",
         "log-tail",
         "shutdown",
+        "install",
+        "start",
+        "stop",
+        "uninstall",
     ] {
         assert!(
             available.contains(command),
@@ -28,16 +32,14 @@ fn help_separates_available_and_unavailable_commands() {
         );
     }
 
-    for command in ["install", "uninstall", "update"] {
-        assert!(
-            !available.contains(command),
-            "{command} must not be presented as available"
-        );
-        assert!(
-            unavailable.contains(command),
-            "missing unavailable command {command}"
-        );
-    }
+    assert!(
+        !available.contains("update"),
+        "update must not be presented as available"
+    );
+    assert!(
+        unavailable.contains("update"),
+        "missing unavailable command update"
+    );
     assert!(unavailable.contains("update --check"), "{unavailable}");
     assert!(!help.contains("start-service"));
     assert!(help.contains("--json"));
@@ -53,10 +55,11 @@ fn help_states_output_channels_and_unavailable_commands() {
     assert!(help.contains("code"), "{help}");
     assert!(help.contains("doctor --local"), "{help}");
 
-    // Unimplemented or wire-blocked commands must say so instead of implying
-    // that a build can apply config, probe or update.
+    // Config apply is routed through the installed service; probe and update
+    // remain explicitly unavailable in this build.
     assert!(help.contains("config apply"), "{help}");
-    assert!(help.contains("config_apply_unavailable"), "{help}");
+    assert!(help.contains("installed service"), "{help}");
+    assert!(!help.contains("config_apply_unavailable"), "{help}");
     assert!(help.contains("probe"), "{help}");
     assert!(help.contains("probe_unavailable"), "{help}");
     assert!(help.contains("update --check"), "{help}");
@@ -79,6 +82,8 @@ fn parses_read_only_and_mutating_commands() {
         ("resume", CliCommand::Resume),
         ("shutdown", CliCommand::Shutdown),
         ("install", CliCommand::Install),
+        ("start", CliCommand::Start),
+        ("stop", CliCommand::Stop),
         ("uninstall", CliCommand::Uninstall),
     ];
     for (args, expected) in cases {
@@ -108,6 +113,8 @@ fn malformed_arguments_are_usage_errors() {
     assert!(parse(["adpi", "config"]).is_err());
     assert!(parse(["adpi", "domains", "add"]).is_err());
     assert!(parse(["adpi", "log-tail", "not-a-number"]).is_err());
+    assert!(parse(["adpi", "start", "extra"]).is_err());
+    assert!(parse(["adpi", "stop", "extra"]).is_err());
 }
 
 #[test]

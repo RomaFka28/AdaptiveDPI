@@ -1,5 +1,6 @@
 //! CLI parser, IPC mapping and safe lifecycle plans.
 
+pub mod service;
 pub mod update;
 
 use std::fmt;
@@ -215,9 +216,13 @@ pub enum CliCommand {
     LogTail(u32),
     /// Terminal shutdown.
     Shutdown,
-    /// План установки службы.
+    /// Установить службу из portable package.
     Install,
-    /// План удаления службы.
+    /// Запустить установленную службу.
+    Start,
+    /// Остановить установленную службу.
+    Stop,
+    /// Удалить записанную установку службы.
     Uninstall,
     /// Проверить и установить обновление из GitHub Releases.
     Update {
@@ -310,6 +315,8 @@ where
         }
         "shutdown" if rest.is_empty() => CliCommand::Shutdown,
         "install" if rest.is_empty() => CliCommand::Install,
+        "start" if rest.is_empty() => CliCommand::Start,
+        "stop" if rest.is_empty() => CliCommand::Stop,
         "uninstall" if rest.is_empty() => CliCommand::Uninstall,
         "update" if rest.is_empty() => CliCommand::Update { check: false },
         "update" if rest.len() == 1 && rest[0] == "--check" => CliCommand::Update { check: true },
@@ -417,7 +424,7 @@ pub fn render_help() -> String {
   doctor                     reads a DoctorReport from the service
   doctor --local             local probes; cannot verify fail-open or a loaded driver
   config validate <dir>      local schema and semantic validation
-  config apply <dir>         IPC; unavailable in this build (config_apply_unavailable)
+  config apply <dir>         validate locally, then apply through the installed service
 
   domains list
   domains add <domain>       exact domain or canonical *.suffix pattern
@@ -428,9 +435,16 @@ pub fn render_help() -> String {
   log-tail [lines]
   shutdown
 
+Service management (local; no IPC):
+  install                    copy service binary/config and register a demand-start service
+  start                      start the installed AdaptiveDPI service
+  stop                       stop the installed AdaptiveDPI service
+  uninstall                  stop and remove only the recorded AdaptiveDPI install
+
 Elevation:
-  Mutating commands (config apply, domains add/remove, pause, resume,
-  shutdown) require the IPC client to be a member of Administrators.
+  Mutating commands (install, start, stop, uninstall, config apply,
+  domains add/remove, pause, resume, shutdown) require administrator rights.
+  IPC mutating commands also require the IPC client to be a member of Administrators.
   Owning the pipe is not enough: a non-admin owner stays read-only and
   receives access_denied. Read-only commands: status, doctor,
   config validate, domains list, probe, log-tail.
@@ -438,12 +452,10 @@ Elevation:
 Service composition:
   This build does not attach the packet pipeline. domains add/remove only
   change the service's in-memory rule set (responses report applied=false,
-  storage=memory_only); probe returns probe_unavailable and config apply
-  returns config_apply_unavailable.
+  storage=memory_only); config apply is handled by the installed service and
+  probe returns probe_unavailable.
 
 Not implemented in this build:
-  install                    prints the safe install plan only
-  uninstall                  prints the safe uninstall plan only
   update --check             needs a pinned release transport
   update                     needs a pinned release transport and verifier
 
@@ -475,7 +487,11 @@ impl Cli {
             CliCommand::Probe(domain) => Command::Probe(domain.clone()),
             CliCommand::LogTail(lines) => Command::LogTail { lines: *lines },
             CliCommand::Shutdown => Command::Shutdown,
-            CliCommand::Install | CliCommand::Uninstall | CliCommand::Update { .. } => {
+            CliCommand::Install
+            | CliCommand::Start
+            | CliCommand::Stop
+            | CliCommand::Uninstall
+            | CliCommand::Update { .. } => {
                 return Err(CliError::Usage("command has no IPC request".to_owned()))
             }
         };
@@ -540,22 +556,6 @@ pub fn run_with_streams_timeout(
 
     if let CliCommand::Help = &cli.command {
         return RunResult::ok(ExitCode::Ok, render_help());
-    }
-    if let CliCommand::Install = &cli.command {
-        return RunResult::failed(
-            ExitCode::Runtime,
-            error_output(cli.json, "install_unavailable", ServiceInstallPlan.render()),
-        );
-    }
-    if let CliCommand::Uninstall = &cli.command {
-        return RunResult::failed(
-            ExitCode::Runtime,
-            error_output(
-                cli.json,
-                "uninstall_unavailable",
-                ServiceUninstallPlan.render(),
-            ),
-        );
     }
     if let CliCommand::Update { check } = &cli.command {
         let message = if *check {
