@@ -6,9 +6,9 @@ pub mod framing;
 pub mod proto;
 pub mod transport;
 
-pub use framing::{decode_frame, encode_frame, MAX_FRAME_SIZE};
+pub use framing::{decode_frame, encode_frame, FrameDecoder, MAX_FRAME_SIZE};
 pub use proto::{
-    Command, ConfigCommand, DomainCommand, ErrorPayload, PipeAcl, ProtocolError, Request, Response,
-    PROTOCOL_VERSION,
+    AclError, Command, ConfigCommand, DomainCommand, ErrorPayload, PipeAcl, ProtocolError, Request,
+    Response, ADMINISTRATORS_SID, MAX_LOG_TAIL_LINES, PROTOCOL_VERSION,
 };
-pub use transport::{IpcTransport, MemoryTransport};
+pub use transport::{IpcTransport, MemoryTransport, RecvFrame};

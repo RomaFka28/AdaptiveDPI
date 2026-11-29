@@ -1,6 +1,6 @@
 //! Тесты length-prefixed IPC framing.
 
-use adpi_ipc::framing::{decode_frame, encode_frame, MAX_FRAME_SIZE};
+use adpi_ipc::framing::{decode_frame, encode_frame, FrameDecoder, MAX_FRAME_SIZE};
 
 #[test]
 fn frame_uses_big_endian_length_prefix() {
@@ -20,4 +20,23 @@ fn oversized_frame_is_rejected_before_allocation() {
     bytes.copy_from_slice(&((MAX_FRAME_SIZE + 1) as u32).to_be_bytes());
     assert!(decode_frame(&bytes).is_err());
     assert!(encode_frame(&vec![0u8; MAX_FRAME_SIZE + 1]).is_err());
+}
+
+#[test]
+fn trailing_bytes_are_rejected() {
+    let mut frame = encode_frame(b"{}").unwrap();
+    frame.push(0);
+    assert!(decode_frame(&frame).is_err());
+}
+
+#[test]
+fn incremental_decoder_handles_fragmented_reads() {
+    let frame = encode_frame(b"{\"ok\":true}").unwrap();
+    let mut decoder = FrameDecoder::new();
+    assert_eq!(decoder.push(&frame[..2]).unwrap(), None);
+    assert_eq!(decoder.push(&frame[2..6]).unwrap(), None);
+    assert_eq!(
+        decoder.push(&frame[6..]).unwrap().unwrap(),
+        b"{\"ok\":true}"
+    );
 }

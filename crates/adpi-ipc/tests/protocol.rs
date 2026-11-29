@@ -1,6 +1,8 @@
 //! Тесты версии, команд и корреляции IPC.
 
-use adpi_ipc::proto::{Command, Request, PROTOCOL_VERSION};
+use adpi_ipc::proto::{
+    Command, ProtocolError, Request, Response, MAX_LOG_TAIL_LINES, PROTOCOL_VERSION,
+};
 
 #[test]
 fn request_round_trips_every_command() {
@@ -36,15 +38,20 @@ fn request_round_trips_every_command() {
 }
 
 #[test]
-fn version_mismatch_is_rejected() {
-    let json = r#"{"version":2,"request_id":1,"command":"status"}"#;
-    assert!(Request::from_json(json).is_err());
+fn version_mismatch_is_rejected_before_command_shape() {
+    let json = r#"{"version":2,"request_id":1,"command":{"status":{}}}"#;
+    assert!(matches!(
+        Request::from_json(json),
+        Err(ProtocolError::VersionMismatch { .. })
+    ));
+    assert!(serde_json::from_str::<Request>(json).is_err());
 }
 
 #[test]
-fn unknown_command_is_rejected() {
+fn unknown_command_is_rejected_by_deserialize() {
     let json = r#"{"version":1,"request_id":1,"command":"future-command"}"#;
     assert!(Request::from_json(json).is_err());
+    assert!(serde_json::from_str::<Request>(json).is_err());
 }
 
 #[test]
@@ -54,8 +61,32 @@ fn malformed_json_is_rejected() {
 
 #[test]
 fn response_preserves_request_correlation() {
-    let response = adpi_ipc::proto::Response::success(99, serde_json::json!({"status":"ok"}));
-    let decoded = adpi_ipc::proto::Response::from_json(&response.to_json().unwrap()).unwrap();
-    assert_eq!(decoded.request_id, 99);
-    assert_eq!(decoded.result.unwrap(), serde_json::json!({"status":"ok"}));
+    let response = Response::success(99, serde_json::json!({"status":"ok"}));
+    let decoded = Response::from_json(&response.to_json().unwrap()).unwrap();
+    assert_eq!(decoded.clone().expect_for(99).unwrap().request_id, 99);
+    assert!(matches!(
+        decoded.expect_for(100),
+        Err(ProtocolError::RequestIdMismatch { .. })
+    ));
+}
+
+#[test]
+fn response_rejects_version_mismatch() {
+    let json = r#"{"version":99,"request_id":1,"result":{"Ok":{}}}"#;
+    assert!(matches!(
+        Response::from_json(json),
+        Err(ProtocolError::VersionMismatch { .. })
+    ));
+}
+
+#[test]
+fn log_tail_line_count_is_bounded() {
+    let json = format!(
+        r#"{{"version":1,"request_id":1,"command":{{"log-tail":{{"lines":{}}}}}}}"#,
+        MAX_LOG_TAIL_LINES + 1
+    );
+    assert!(matches!(
+        Request::from_json(&json),
+        Err(ProtocolError::LimitExceeded { .. })
+    ));
 }

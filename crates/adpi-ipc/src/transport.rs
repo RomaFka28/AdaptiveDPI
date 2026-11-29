@@ -1,17 +1,41 @@
 //! Транспортный контракт и детерминированная in-memory реализация.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::framing::decode_frame;
 use crate::proto::ProtocolError;
+
+/// Результат чтения из транспорта.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecvFrame {
+    /// Получен полный length-prefixed кадр.
+    Frame(Vec<u8>),
+    /// Кадр пока не готов; это не закрытие.
+    WouldBlock,
+    /// Одна из сторон закрыта.
+    Closed,
+}
+
+impl RecvFrame {
+    /// Возвращает байты кадра, если он готов.
+    #[must_use]
+    pub fn frame(&self) -> Option<&[u8]> {
+        match self {
+            Self::Frame(frame) => Some(frame),
+            Self::WouldBlock | Self::Closed => None,
+        }
+    }
+}
 
 /// Локальный транспорт кадров.
 pub trait IpcTransport {
-    /// Отправляет один кадр.
+    /// Отправляет один полный length-prefixed кадр.
     fn send_frame(&mut self, frame: &[u8]) -> Result<(), ProtocolError>;
-    /// Принимает следующий кадр; None означает штатное закрытие.
-    fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, ProtocolError>;
-    /// Закрывает локальную сторону транспорта.
+    /// Принимает кадр, состояние ожидания или закрытие.
+    fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError>;
+    /// Закрывает обе стороны пары.
     fn close(&mut self);
 }
 
@@ -20,48 +44,50 @@ pub trait IpcTransport {
 pub struct MemoryTransport {
     inbound: Arc<Mutex<VecDeque<Vec<u8>>>>,
     outbound: Arc<Mutex<VecDeque<Vec<u8>>>>,
-    closed: bool,
+    closed: Arc<AtomicBool>,
 }
 
 impl MemoryTransport {
-    /// Отправляет кадр через trait-контракт.
-    pub fn send(&mut self, frame: &[u8]) -> Result<(), ProtocolError> {
-        IpcTransport::send_frame(self, frame)
-    }
-
-    /// Принимает кадр через trait-контракт.
-    pub fn recv(&mut self) -> Result<Option<Vec<u8>>, ProtocolError> {
-        IpcTransport::recv_frame(self)
-    }
-
-    /// Закрывает транспорт.
-    pub fn close(&mut self) {
-        self.closed = true;
-    }
-
     /// Создаёт изолированную пару клиент/сервер.
     #[must_use]
     pub fn pair() -> (Self, Self) {
         let to_server = Arc::new(Mutex::new(VecDeque::new()));
         let to_client = Arc::new(Mutex::new(VecDeque::new()));
+        let closed = Arc::new(AtomicBool::new(false));
         (
             Self {
                 inbound: Arc::clone(&to_client),
                 outbound: Arc::clone(&to_server),
-                closed: false,
+                closed: Arc::clone(&closed),
             },
             Self {
                 inbound: to_server,
                 outbound: to_client,
-                closed: false,
+                closed,
             },
         )
+    }
+
+    /// Отправляет полный кадр через trait-контракт.
+    pub fn send(&mut self, frame: impl AsRef<[u8]>) -> Result<(), ProtocolError> {
+        IpcTransport::send_frame(self, frame.as_ref())
+    }
+
+    /// Принимает кадр/состояние через trait-контракт.
+    pub fn recv(&mut self) -> Result<RecvFrame, ProtocolError> {
+        IpcTransport::recv_frame(self)
+    }
+
+    /// Закрывает транспорт.
+    pub fn close(&mut self) {
+        self.closed.store(true, Ordering::Release);
     }
 }
 
 impl IpcTransport for MemoryTransport {
     fn send_frame(&mut self, frame: &[u8]) -> Result<(), ProtocolError> {
-        if self.closed {
+        decode_frame(frame)?;
+        if self.closed.load(Ordering::Acquire) {
             return Err(ProtocolError::Closed);
         }
         self.outbound
@@ -71,18 +97,19 @@ impl IpcTransport for MemoryTransport {
         Ok(())
     }
 
-    fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, ProtocolError> {
-        if self.closed {
-            return Err(ProtocolError::Closed);
+    fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(RecvFrame::Closed);
         }
         Ok(self
             .inbound
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front())
+            .pop_front()
+            .map_or(RecvFrame::WouldBlock, RecvFrame::Frame))
     }
 
     fn close(&mut self) {
-        self.closed = true;
+        self.closed.store(true, Ordering::Release);
     }
 }
