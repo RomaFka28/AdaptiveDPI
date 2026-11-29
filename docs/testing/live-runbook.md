@@ -92,6 +92,7 @@ cargo test --workspace --all-targets --locked
 | Queue overflow уходит direct | `queue_limit_reinjects_the_overflow_packet_direct` | `cargo test -p adpi-win --test mock_ffi -- queue_limit_reinjects_the_overflow_packet_direct` |
 | Fake/impostor не теряет ожидающий оригинал | `impostor_fake_does_not_forget_the_pending_original` | `cargo test -p adpi-win --test mock_ffi -- impostor_fake_does_not_forget_the_pending_original` |
 | Watchdog-close ждёт выхода recv из FFI | `watchdog_close_from_send_waits_for_the_in_flight_recv` | `cargo test -p adpi-win --test shutdown -- watchdog_close_from_send_waits_for_the_in_flight_recv` |
+| Close после таймаута довершается, поздний пакет не теряется | `recv_returning_after_the_close_timeout_finishes_the_close` | `cargo test -p adpi-win --test shutdown -- recv_returning_after_the_close_timeout_finishes_the_close` |
 | Stop/kill не теряет пакеты | `pending_packets_are_reinjected_before_shutdown_and_close` | `cargo test -p adpi-win --test shutdown -- pending_packets_are_reinjected_before_shutdown_and_close` |
 
 Все команды используют mock-биндинг WinDivert и синтетические пакеты: драйвер не

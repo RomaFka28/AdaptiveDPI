@@ -20,10 +20,11 @@ use adpi_model::{PacketDirection, PacketRecord};
 use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
 use adpi_win::binding::{self, Address, AddressBody, Bool, DataNetwork, Handle, Layer, Param};
 use adpi_win::divert::{
-    effective_queue_length, filter_cstring, win32_reason, DivertError, WinDivertBinding,
-    WindowsPacketSource, MAX_DIRECT_DRAIN,
+    effective_queue_length, filter_cstring, win32_reason, AdapterStats, DivertError,
+    WinDivertBinding, WindowsPacketSource, MAX_DIRECT_DRAIN,
 };
 use adpi_win::filter::build_filter;
+use adpi_win::metrics::{CLOSE_TIMEOUT_METRIC, LOST_PACKET_METRIC, SHUTDOWN_FAILURE_METRIC};
 use adpi_win::watchdog::DEFAULT_FAILURE_LIMIT;
 
 /// Значение handle, которое возвращает mock: не null и не INVALID_HANDLE_VALUE.
@@ -1117,6 +1118,26 @@ fn send_failure_carries_the_win32_code() {
 }
 
 #[test]
+fn adapter_stats_expose_close_diagnostics_for_metrics() {
+    let stats = AdapterStats::default();
+    assert_eq!(stats.close_timeouts(), 0);
+    assert_eq!(stats.shutdown_failures(), 0);
+    assert_eq!(stats.lost_after_close(), 0);
+    assert_eq!(
+        stats.adapter_metrics(),
+        [
+            (LOST_PACKET_METRIC, 0),
+            (CLOSE_TIMEOUT_METRIC, 0),
+            (SHUTDOWN_FAILURE_METRIC, 0),
+        ],
+        "names are fixed for the metric sink"
+    );
+    assert_eq!(LOST_PACKET_METRIC, "adapter.lost_packets");
+    assert_eq!(CLOSE_TIMEOUT_METRIC, "adapter.close_timeouts");
+    assert_eq!(SHUTDOWN_FAILURE_METRIC, "adapter.shutdown_failures");
+}
+
+#[test]
 fn win32_reason_names_the_documented_codes() {
     for (code, expected) in [
         (5, "access denied"),
@@ -1384,8 +1405,18 @@ fn close_survives_a_failed_shutdown_and_counts_it() {
 
     let stats = source.stats();
     assert_eq!(
-        stats.shutdown_failures, 1,
+        stats.shutdown_failures(),
+        1,
         "a failed WinDivertShutdown must be diagnosed, not ignored"
+    );
+    assert_eq!(
+        stats.adapter_metrics(),
+        [
+            (LOST_PACKET_METRIC, 0),
+            (CLOSE_TIMEOUT_METRIC, 0),
+            (SHUTDOWN_FAILURE_METRIC, 1),
+        ],
+        "Task 13 reads the close diagnostics from named counters"
     );
     assert!(!source.is_open());
 

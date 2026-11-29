@@ -51,7 +51,8 @@ pub use audit::{
 };
 pub use checksum::{inspect as inspect_checksums, ChecksumState};
 pub use divert::{
-    AdapterStats, DivertError, WinDivertBinding, WindowsPacketSink, WindowsPacketSource,
+    AdapterStats, CloseOutcome, DivertError, WinDivertBinding, WindowsPacketSink,
+    WindowsPacketSource, CLOSE_WAIT_TIMEOUT,
 };
 pub use dns_cache::{DnsCache, DEFAULT_TTL_MS};
 pub use doctor::{
@@ -63,8 +64,8 @@ pub use filter::build_filter;
 #[cfg(windows)]
 pub use ipc_server::{IpcServerError, PipeServer, WindowsPipeClient};
 pub use metrics::{
-    LatencySnapshot, LocalMetrics, MetricsSnapshot, FAILURE_METRIC, FAIL_OPEN_METRIC,
-    LATENCY_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC,
-    TELEMETRY_ENABLED,
+    LatencySnapshot, LocalMetrics, MetricsSnapshot, CLOSE_TIMEOUT_METRIC, FAILURE_METRIC,
+    FAIL_OPEN_METRIC, LATENCY_METRIC, LOST_PACKET_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC,
+    SHUTDOWN_FAILURE_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC, TELEMETRY_ENABLED,
 };
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};
