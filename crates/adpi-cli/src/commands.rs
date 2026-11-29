@@ -427,8 +427,9 @@ pub fn render_help() -> String {
   config apply <dir>         validate locally, then apply through the installed service
 
   domains list
-  domains add <domain>       exact domain or canonical *.suffix pattern
-  domains remove <domain>
+  domains add <domain>       exact domain or canonical *.suffix pattern;
+                             installed service rejects mutations (use config apply)
+  domains remove <domain>    installed service rejects mutations (use config apply)
   pause
   resume
   probe <domain>             IPC; unavailable in this build (probe_unavailable)
@@ -436,7 +437,9 @@ pub fn render_help() -> String {
   shutdown
 
 Service management (local; no IPC):
-  install                    copy service binary/config and register a demand-start service
+  install                    run from the portable package directory containing
+                             adpi-service.exe and service.toml/domains.toml/strategies.toml;
+                             registers a demand-start service
   start                      start the installed AdaptiveDPI service
   stop                       stop the installed AdaptiveDPI service
   uninstall                  stop and remove only the recorded AdaptiveDPI install
@@ -450,10 +453,9 @@ Elevation:
   config validate, domains list, probe, log-tail.
 
 Service composition:
-  This build does not attach the packet pipeline. domains add/remove only
-  change the service's in-memory rule set (responses report applied=false,
-  storage=memory_only); config apply is handled by the installed service and
-  probe returns probe_unavailable.
+  This build does not attach the packet pipeline. The installed service uses
+  FileConfigStore: domains add/remove are rejected with config_store_authoritative.
+  Edit the TOML configs and run config apply; probe returns probe_unavailable.
 
 Not implemented in this build:
   update --check             needs a pinned release transport
@@ -914,7 +916,7 @@ impl ServiceInstallPlan {
     /// Человекочитаемое описание безопасного плана.
     #[must_use]
     pub const fn render(&self) -> &'static str {
-        "install execution not implemented; plan: AdaptiveDPI, demand start, WinDivert unchanged"
+        "install plan: AdaptiveDPI from the portable package; demand start; WinDivert unchanged"
     }
 
     /// Возвращает канонический локальный endpoint для SID владельца.
@@ -967,6 +969,6 @@ impl ServiceUninstallPlan {
     /// Человекочитаемое описание безопасного плана.
     #[must_use]
     pub const fn render(&self) -> &'static str {
-        "uninstall execution not implemented; plan: AdaptiveDPI only; WinDivert/zapret/routes/DNS unchanged"
+        "uninstall plan: recorded AdaptiveDPI installation only; WinDivert/zapret/routes/DNS unchanged"
     }
 }

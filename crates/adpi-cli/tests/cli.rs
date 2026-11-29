@@ -2,6 +2,16 @@
 
 use adpi_cli::{parse, render_help, CliCommand};
 
+fn has_command(text: &str, command: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        line == command
+            || line
+                .strip_prefix(command)
+                .is_some_and(|rest| rest.starts_with(' '))
+    })
+}
+
 #[test]
 fn help_separates_available_and_unavailable_commands() {
     let help = render_help();
@@ -27,20 +37,20 @@ fn help_separates_available_and_unavailable_commands() {
         "uninstall",
     ] {
         assert!(
-            available.contains(command),
+            has_command(available, command),
             "missing available command {command}"
         );
     }
 
     assert!(
-        !available.contains("update"),
+        !has_command(available, "update"),
         "update must not be presented as available"
     );
     assert!(
-        unavailable.contains("update"),
+        has_command(unavailable, "update"),
         "missing unavailable command update"
     );
-    assert!(unavailable.contains("update --check"), "{unavailable}");
+    assert!(has_command(unavailable, "update --check"), "{unavailable}");
     assert!(!help.contains("start-service"));
     assert!(help.contains("--json"));
     assert!(help.contains("exit codes"));
@@ -71,6 +81,25 @@ fn help_states_output_channels_and_unavailable_commands() {
         help.contains("needs a pinned release transport and verifier"),
         "{help}"
     );
+}
+
+#[test]
+fn help_describes_installed_config_and_package_contracts() {
+    let help = render_help();
+
+    assert!(help.contains("FileConfigStore"), "{help}");
+    assert!(help.contains("config_store_authoritative"), "{help}");
+    assert!(
+        help.contains("Edit the TOML configs and run config apply"),
+        "{help}"
+    );
+    assert!(!help.contains("memory_only"), "{help}");
+
+    assert!(help.contains("portable package directory"), "{help}");
+    assert!(help.contains("adpi-service.exe"), "{help}");
+    for file in ["service.toml", "domains.toml", "strategies.toml"] {
+        assert!(help.contains(file), "missing package file {file}: {help}");
+    }
 }
 
 #[test]
