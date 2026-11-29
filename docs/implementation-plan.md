@@ -484,7 +484,7 @@ Capture view → classify → policy → transform → checksum → sink.
 
 - [ ] **Step 4: Реализовать узкий фильтр**
 
-IPv4 TCP 80/443, без loopback и impostor; UDP выключен конфигом.
+Исходящий IPv4 TCP 80/443, без loopback и impostor; UDP выключен конфигом.
 
 - [ ] **Step 5: Реализовать queue limits и watchdog**
 

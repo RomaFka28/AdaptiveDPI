@@ -8,15 +8,23 @@
 //! # What this module deliberately does not do
 //!
 //! * It does not carry `#[link(name = "WinDivert")]`. Declaring a foreign item
-//!   is a compile-time ABI statement only; without the attribute the linker
-//!   never searches for `WinDivert.lib` and the loader never opens
-//!   `WinDivert.dll`. Tests and CI therefore compile and link without any
-//!   vendor binary. GNU link validation against an official import library is
-//!   deferred to Task 10 (see `docs/adr/0001-windivert-binding.md`).
+//!   is a compile-time ABI statement only: no import library is consulted and
+//!   no `WinDivert.dll` is opened by this crate or by its tests, so test
+//!   binaries link and run without any vendor binary. Run-time resolution of
+//!   these exports does not exist yet: a production loader based on
+//!   `LoadLibraryW`/`GetProcAddress` is still missing, and GNU link
+//!   validation, dynamic loading and the live driver window are Task 14 (see
+//!   `docs/adr/0001-windivert-binding.md`).
+//! * It does not translate errors. A failing WinDivert call sets the calling
+//!   thread's Win32 last-error slot and returns `FALSE`; `GetLastError` from
+//!   `kernel32` reads that slot. The declaration lives here so the adapter can
+//!   carry its address in the function table and read the code immediately
+//!   after the failure, before another Win32 call on the same thread replaces
+//!   it.
 //! * It does not open a handle, install or start the driver, or call any
 //!   WinDivert function. The `extern` block is a signature catalogue; the
-//!   function-pointer aliases are the intended entry point for a later
-//!   `LoadLibraryW`/`GetProcAddress` loader.
+//!   function-pointer aliases are the entry point for the production loader
+//!   that Task 14 still has to add.
 //!
 //! # Unsafe invariants the caller must uphold
 //!
@@ -33,8 +41,13 @@
 //!   are writable. Buffers passed to `WinDivertSend*` are only read.
 //! * `GetLastError` must be read immediately after a `FALSE` return, before any
 //!   other Windows call can overwrite it.
-//! * Packet bytes are in network byte order; checksums are not fixed up unless
-//!   `WinDivertHelperCalcChecksums` is called.
+//! * Packet bytes are in network byte order. Checksum flags decide the
+//!   responsibility: a set `IPChecksum`/`TCPChecksum`/`UDPChecksum`
+//!   promises that the checksum bytes are already correct and WinDivert leaves
+//!   them untouched; a cleared flag makes the driver recalculate that checksum
+//!   on send (internally through its helper). The adapter itself never calls
+//!   `WinDivertHelperCalcChecksums`, so a strategy that changes bytes and
+//!   keeps a flag set must fix that checksum itself.
 //! * A handle is not shared between threads without external synchronisation in
 //!   the adapter.
 //! * An `Overlapped` passed to `WinDivertRecvEx`/`WinDivertSendEx` stays pinned
@@ -130,6 +143,34 @@ pub mod param {
     pub const MAX: Param = VERSION_MINOR;
 }
 
+/// Accepted range of `WINDIVERT_PARAM_QUEUE_LENGTH` in WinDivert 2.2.2.
+///
+/// `windivert.h` defines a closed range: `WinDivertSetParam` fails with
+/// `ERROR_INVALID_PARAMETER` for a queue length below the minimum or above the
+/// maximum. Values are `UINT64` on the API boundary.
+pub mod param_range {
+    /// `WINDIVERT_PARAM_QUEUE_LENGTH_MIN`.
+    pub const QUEUE_LENGTH_MIN: u64 = 32;
+    /// `WINDIVERT_PARAM_QUEUE_LENGTH_MAX`.
+    pub const QUEUE_LENGTH_MAX: u64 = 16_384;
+    /// `WINDIVERT_PARAM_QUEUE_LENGTH_DEFAULT`.
+    pub const QUEUE_LENGTH_DEFAULT: u64 = 4_096;
+}
+
+/// Win32 error codes that `GetLastError` reports for WinDivert failures.
+///
+/// The adapter distinguishes these three codes because each one has a different
+/// operator action: rights, driver signature, or a driver that is not
+/// installed. The numbers come from `winerror.h`.
+pub mod win32_error {
+    /// `ERROR_ACCESS_DENIED`: WinDivert needs administrator rights.
+    pub const ACCESS_DENIED: u32 = 5;
+    /// `ERROR_INVALID_IMAGE_HASH`: the driver signature is not trusted.
+    pub const INVALID_IMAGE_HASH: u32 = 577;
+    /// `ERROR_SERVICE_DOES_NOT_EXIST`: the WinDivert driver is not installed.
+    pub const SERVICE_DOES_NOT_EXIST: u32 = 1_060;
+}
+
 /// `WINDIVERT_FLAG_*` values for the `flags` argument of `WinDivertOpen`.
 pub mod flag {
     /// `WINDIVERT_FLAG_SNIFF`.
@@ -193,6 +234,12 @@ pub mod address_flag {
     pub const TCP_CHECKSUM: u32 = 1 << 22;
     /// `UDPChecksum:1`.
     pub const UDP_CHECKSUM: u32 = 1 << 23;
+
+    /// Every documented flag bit: the mask `Address::for_send` copies.
+    ///
+    /// `Reserved1` (bits 24..31), the layer and the event are not part of it.
+    pub const SEND_MASK: u32 =
+        SNIFFED | OUTBOUND | LOOPBACK | IMPOSTOR | IPV6 | IP_CHECKSUM | TCP_CHECKSUM | UDP_CHECKSUM;
 }
 
 /// `WINDIVERT_DATA_NETWORK`: network-layer payload of `Address`.
@@ -303,7 +350,12 @@ pub struct Address {
     /// IPv6:1 | IPChecksum:1 | TCPChecksum:1 | UDPChecksum:1 | Reserved1:8`,
     /// packed little-endian in a `UINT32`. Read it through the accessors.
     pub flags: u32,
-    /// `Reserved2`; must be preserved when a packet is re-injected.
+    /// `Reserved2`: reserved by the header.
+    ///
+    /// WinDivert documents no meaning for it and does not require an application
+    /// to carry the captured value through a re-injection, so the adapter never
+    /// reads it and always writes zero. Treat it as opaque padding, not as a
+    /// channel for keep-state between `WinDivertRecv` and `WinDivertSend`.
     pub reserved2: u32,
     /// Layer-specific payload.
     pub body: AddressBody,
@@ -364,15 +416,17 @@ impl Address {
     ///
     /// The adapter always sends at `WINDIVERT_LAYER_NETWORK`, so the layer and
     /// the `WINDIVERT_EVENT_NETWORK_PACKET` event are fixed. `flags`
-    /// contributes only the `Sniffed`…`UDPChecksum` bits from
-    /// [`address_flag`]; `Reserved2` stays zero.
+    /// contributes only the `Sniffed`…`UDPChecksum` bits of
+    /// [`address_flag::SEND_MASK`]; the layer, the event and `Reserved1` are
+    /// replaced, so a caller bit cannot leak into a reserved field. `Reserved2`
+    /// stays zero.
     #[must_use]
     pub const fn for_send(timestamp: i64, flags: u32, if_idx: u32, sub_if_idx: u32) -> Self {
         Self {
             timestamp,
             flags: (layer::NETWORK as u32 & LAYER_MASK)
                 | (event::NETWORK_PACKET as u32 & 0x00ff) << EVENT_SHIFT
-                | (flags & !LAYER_MASK & !EVENT_MASK),
+                | (flags & address_flag::SEND_MASK),
             reserved2: 0,
             body: AddressBody {
                 network: DataNetwork { if_idx, sub_if_idx },
@@ -584,7 +638,7 @@ pub mod helper_flag {
 // ---------------------------------------------------------------------------
 
 // No `#[link]` attribute on purpose: these declarations never pull in
-// WinDivert.lib or WinDivert.dll at link time. Task 10 owns load/link wiring.
+// WinDivert.lib or WinDivert.dll at link time. Task 14 owns load/link wiring.
 extern "C" {
     /// `HANDLE WinDivertOpen(const char *filter, WINDIVERT_LAYER layer, INT16 priority, UINT64 flags)`.
     pub fn WinDivertOpen(filter: *const c_char, layer: Layer, priority: i16, flags: u64) -> Handle;
@@ -650,6 +704,16 @@ extern "C" {
         addr: *mut Address,
         flags: u64,
     ) -> Bool;
+}
+
+// `GetLastError` is a `kernel32` function, not a WinDivert export: WinDivert
+// sets the calling thread's last-error slot when it returns FALSE, and
+// `GetLastError` reads that slot. The declaration is here so the adapter can
+// take its address into the function table.
+extern "system" {
+    /// `DWORD GetLastError(void)` from `kernel32`: the calling thread's
+    /// last-error code.
+    pub fn GetLastError() -> u32;
 }
 
 // ---------------------------------------------------------------------------
@@ -723,3 +787,9 @@ pub type WinDivertHelperCalcChecksumsFn = unsafe extern "C" fn(
     addr: *mut Address,
     flags: u64,
 ) -> Bool;
+
+/// `GetLastError` signature: `kernel32`, not a WinDivert export.
+///
+/// The adapter calls it immediately after a failing WinDivert call, while the
+/// calling thread's last-error slot still holds that call's code.
+pub type WinDivertGetLastErrorFn = unsafe extern "system" fn() -> u32;

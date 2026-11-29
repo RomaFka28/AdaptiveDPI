@@ -5,11 +5,14 @@
 //! the address/checksum translation and the fail-open adapter that implements
 //! the core `PacketSource` and `PacketSink` ports.
 //!
-//! No WinDivert function is called through a linked symbol: the adapter takes a
-//! [`WinDivertBinding`] function table, which the service layer fills from a
-//! dynamic loader and tests fill with mocks. This crate never loads the driver,
-//! and test binaries link without `WinDivert.lib` or `WinDivert.dll`.
-//! See `docs/adr/0001-windivert-binding.md`.
+//! Three layers are kept apart. The `binding` module only declares the ABI at
+//! compile time and has no `#[link]` attribute. The adapter calls through a
+//! [`WinDivertBinding`] table, which tests fill with mocks and which the
+//! service layer would fill from a production loader. That loader
+//! (`LoadLibraryW`/`GetProcAddress`) does not exist yet: it is Task 14.
+//! So nothing in this crate imports a WinDivert symbol, opens `WinDivert.dll` or
+//! loads the driver at run time. Test binaries link without `WinDivert.lib` or
+//! `WinDivert.dll`. See `docs/adr/0001-windivert-binding.md`.
 //!
 //! `unsafe` is denied crate-wide and allowed only in modules that must call
 //! the C ABI or Win32 service/pipe/Event Log/diagnostic APIs. Every unsafe
@@ -51,7 +54,8 @@ pub use audit::{
 };
 pub use checksum::{inspect as inspect_checksums, ChecksumState};
 pub use divert::{
-    AdapterStats, DivertError, WinDivertBinding, WindowsPacketSink, WindowsPacketSource,
+    AdapterStats, CloseOutcome, DivertError, WinDivertBinding, WindowsPacketSink,
+    WindowsPacketSource, CLOSE_WAIT_TIMEOUT,
 };
 pub use dns_cache::{DnsCache, DEFAULT_TTL_MS};
 pub use doctor::{
@@ -63,8 +67,8 @@ pub use filter::build_filter;
 #[cfg(windows)]
 pub use ipc_server::{IpcServerError, PipeServer, WindowsPipeClient};
 pub use metrics::{
-    LatencySnapshot, LocalMetrics, MetricsSnapshot, FAILURE_METRIC, FAIL_OPEN_METRIC,
-    LATENCY_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC,
-    TELEMETRY_ENABLED,
+    LatencySnapshot, LocalMetrics, MetricsSnapshot, CLOSE_TIMEOUT_METRIC, FAILURE_METRIC,
+    FAIL_OPEN_METRIC, LATENCY_METRIC, LOST_PACKET_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC,
+    SHUTDOWN_FAILURE_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC, TELEMETRY_ENABLED,
 };
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};

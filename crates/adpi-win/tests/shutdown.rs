@@ -17,7 +17,10 @@ use adpi_core::{PacketSink, PacketSource};
 use adpi_model::PacketRecord;
 use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
 use adpi_win::binding::{self, Address, AddressBody, Bool, DataNetwork, Handle, Layer, Param};
-use adpi_win::divert::{DivertError, WinDivertBinding, WindowsPacketSource};
+use adpi_win::divert::{
+    CloseOutcome, DivertError, WinDivertBinding, WindowsPacketSource, CLOSE_WAIT_TIMEOUT,
+};
+use adpi_win::watchdog::DEFAULT_FAILURE_LIMIT;
 
 const MOCK_HANDLE: usize = 0x1000;
 
@@ -142,6 +145,11 @@ extern "C" fn mock_get_param(_handle: Handle, param: Param, value: *mut u64) -> 
     binding::TRUE
 }
 
+/// `GetLastError`-заглушка: в этих тестах ни один сбой не проверяется.
+extern "system" fn no_win32_error() -> u32 {
+    0
+}
+
 fn mock_binding() -> WinDivertBinding {
     WinDivertBinding::new(
         mock_open,
@@ -151,6 +159,7 @@ fn mock_binding() -> WinDivertBinding {
         mock_close,
         mock_set_param,
         mock_get_param,
+        no_win32_error,
     )
 }
 
@@ -549,6 +558,7 @@ fn gate_binding() -> WinDivertBinding {
         gate_close,
         gate_set_param,
         gate_get_param,
+        no_win32_error,
     )
 }
 
@@ -810,6 +820,7 @@ fn barrier_binding() -> WinDivertBinding {
         barrier_close,
         barrier_set_param,
         barrier_get_param,
+        no_win32_error,
     )
 }
 
@@ -930,4 +941,743 @@ fn close_waits_for_recv_and_reinjects_the_packet_it_returned() {
         stats.reinjected_on_close, 1,
         "the packet returned during close is accounted as reinjected, not dropped"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Watchdog mock: recv stays inside the driver until the test releases it and
+// send always fails, so the watchdog trips from the send path while a recv is
+// still in flight.
+// ---------------------------------------------------------------------------
+
+/// Значение handle для watchdog-mock'а.
+const WATCHDOG_HANDLE: usize = 0x4000;
+
+/// Состояние watchdog-mock'а.
+struct WatchdogState {
+    /// Сколько раз драйвер вошёл в recv.
+    recv_entered: u32,
+    /// Сколько раз вызывался WinDivertShutdown.
+    shutdown_called: u32,
+    /// Тест разрешил recv вернуться.
+    release_recv: bool,
+    /// Сколько раз recv вернулся в адаптер.
+    recv_returned: u32,
+    /// Сколько раз вызывался WinDivertClose.
+    close_called: u32,
+    /// Сколько раз вызывался WinDivertSend.
+    send_called: u32,
+    /// Close случился раньше возврата recv.
+    close_before_recv_return: bool,
+}
+
+impl WatchdogState {
+    const fn new() -> Self {
+        Self {
+            recv_entered: 0,
+            shutdown_called: 0,
+            release_recv: false,
+            recv_returned: 0,
+            close_called: 0,
+            send_called: 0,
+            close_before_recv_return: false,
+        }
+    }
+}
+
+static WATCHDOG: Mutex<WatchdogState> = Mutex::new(WatchdogState::new());
+static WATCHDOG_CV: Condvar = Condvar::new();
+
+fn watchdog_state() -> MutexGuard<'static, WatchdogState> {
+    WATCHDOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Ждёт выполнения предиката на состоянии watchdog-mock'а.
+fn watchdog_wait_until(mut ready: impl FnMut(&WatchdogState) -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut state = watchdog_state();
+    while !ready(&state) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "{what} did not happen in time");
+        state = WATCHDOG_CV
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|poison| poison.into_inner())
+            .0;
+    }
+}
+
+extern "C" fn watchdog_open(
+    _filter: *const c_char,
+    _layer: Layer,
+    _priority: i16,
+    _flags: u64,
+) -> Handle {
+    WATCHDOG_HANDLE as Handle
+}
+
+extern "C" fn watchdog_recv(
+    _handle: Handle,
+    _packet: *mut c_void,
+    _packet_len: u32,
+    _recv_len: *mut u32,
+    _addr: *mut Address,
+) -> Bool {
+    let mut state = watchdog_state();
+    state.recv_entered += 1;
+    WATCHDOG_CV.notify_all();
+
+    while state.shutdown_called == 0 {
+        state = WATCHDOG_CV
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    // Пока тест не отпустит вызов, драйвер «всё ещё внутри» recv: именно в
+    // этом окне close обязан ждать, а не закрывать handle.
+    while !state.release_recv {
+        state = WATCHDOG_CV
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    state.recv_returned += 1;
+    WATCHDOG_CV.notify_all();
+    binding::FALSE
+}
+
+extern "C" fn watchdog_send(
+    _handle: Handle,
+    _packet: *const c_void,
+    _packet_len: u32,
+    _send_len: *mut u32,
+    _addr: *const Address,
+) -> Bool {
+    watchdog_state().send_called += 1;
+    binding::FALSE
+}
+
+extern "C" fn watchdog_shutdown(_handle: Handle, _how: i32) -> Bool {
+    let mut state = watchdog_state();
+    state.shutdown_called += 1;
+    WATCHDOG_CV.notify_all();
+    binding::TRUE
+}
+
+extern "C" fn watchdog_close(_handle: Handle) -> Bool {
+    let mut state = watchdog_state();
+    state.close_called += 1;
+    if state.recv_returned == 0 {
+        state.close_before_recv_return = true;
+    }
+    WATCHDOG_CV.notify_all();
+    binding::TRUE
+}
+
+extern "C" fn watchdog_set_param(_handle: Handle, _param: Param, _value: u64) -> Bool {
+    binding::TRUE
+}
+
+extern "C" fn watchdog_get_param(_handle: Handle, param: Param, value: *mut u64) -> Bool {
+    let version = match param {
+        binding::param::VERSION_MAJOR => 2,
+        binding::param::VERSION_MINOR => 2,
+        _ => return binding::FALSE,
+    };
+    // SAFETY: адаптер передал валидный out-указатель value.
+    unsafe {
+        *value = version;
+    }
+    binding::TRUE
+}
+
+fn watchdog_binding() -> WinDivertBinding {
+    WinDivertBinding::new(
+        watchdog_open,
+        watchdog_recv,
+        watchdog_send,
+        watchdog_shutdown,
+        watchdog_close,
+        watchdog_set_param,
+        watchdog_get_param,
+        no_win32_error,
+    )
+}
+
+#[test]
+fn watchdog_close_from_send_waits_for_the_in_flight_recv() {
+    let _serial = reset();
+    *watchdog_state() = WatchdogState::new();
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(watchdog_binding(), &config).expect("open");
+    let sink = source.sink();
+    let packet = PacketRecord::new(tcp_packet(443, b"fake"), adpi_model::PacketAddr::outbound());
+
+    let recv_thread = std::thread::spawn(move || {
+        let mut source = source;
+        let result = source.recv();
+        (source.is_open(), result)
+    });
+    watchdog_wait_until(|state| state.recv_entered == 1, "recv entering the driver");
+
+    let send_thread = std::thread::spawn(move || {
+        let mut sink = sink;
+        let mut last = Ok(());
+        for _ in 0..DEFAULT_FAILURE_LIMIT {
+            last = PacketSink::send(&mut sink, &packet);
+        }
+        last
+    });
+
+    // Сторож сработал: shutdown уже вызван, но close обязан ждать возврата
+    // recv из FFI.
+    watchdog_wait_until(|state| state.shutdown_called == 1, "the watchdog shutdown");
+    {
+        let state = watchdog_state();
+        assert_eq!(
+            state.close_called, 0,
+            "WinDivertClose ran while recv was still inside the driver"
+        );
+        assert_eq!(state.recv_returned, 0);
+    }
+
+    {
+        let mut state = watchdog_state();
+        state.release_recv = true;
+        WATCHDOG_CV.notify_all();
+    }
+
+    let last = send_thread.join().expect("send thread must finish");
+    assert!(
+        matches!(last, Err(DivertError::Send { .. })),
+        "the failing send still reports its own error"
+    );
+
+    let (open_after_close, result) = recv_thread.join().expect("recv thread must finish");
+    assert!(
+        result.expect("recv result").is_none(),
+        "a closing source returns no packet"
+    );
+    assert!(
+        !open_after_close,
+        "the handle is closed after the watchdog close"
+    );
+
+    let state = watchdog_state();
+    assert_eq!(state.send_called, DEFAULT_FAILURE_LIMIT);
+    assert_eq!(state.recv_returned, 1, "recv returned before close");
+    assert_eq!(
+        state.shutdown_called, 1,
+        "the wake shutdown is issued exactly once"
+    );
+    assert_eq!(state.close_called, 1, "the handle closes exactly once");
+    assert!(
+        !state.close_before_recv_return,
+        "WinDivertClose ran before recv returned: handle closed under FFI"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Stuck mock: WinDivertShutdown fails and recv never returns, so close has to
+// give up at the fail-open budget instead of closing under the FFI call.
+// ---------------------------------------------------------------------------
+
+/// Значение handle для stuck-mock'а.
+const STUCK_HANDLE: usize = 0x5000;
+
+/// Состояние stuck-mock'а.
+struct StuckState {
+    /// Сколько раз драйвер вошёл в recv.
+    recv_entered: u32,
+    /// Сколько раз вызывался WinDivertShutdown.
+    shutdown_called: u32,
+    /// Сколько раз вызывался WinDivertClose.
+    close_called: u32,
+}
+
+impl StuckState {
+    const fn new() -> Self {
+        Self {
+            recv_entered: 0,
+            shutdown_called: 0,
+            close_called: 0,
+        }
+    }
+}
+
+static STUCK: Mutex<StuckState> = Mutex::new(StuckState::new());
+static STUCK_CV: Condvar = Condvar::new();
+
+fn stuck_state() -> MutexGuard<'static, StuckState> {
+    STUCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Ждёт выполнения предиката на состоянии stuck-mock'а.
+fn stuck_wait_until(mut ready: impl FnMut(&StuckState) -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut state = stuck_state();
+    while !ready(&state) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "{what} did not happen in time");
+        state = STUCK_CV
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|poison| poison.into_inner())
+            .0;
+    }
+}
+
+extern "C" fn stuck_open(
+    _filter: *const c_char,
+    _layer: Layer,
+    _priority: i16,
+    _flags: u64,
+) -> Handle {
+    STUCK_HANDLE as Handle
+}
+
+extern "C" fn stuck_recv(
+    _handle: Handle,
+    _packet: *mut c_void,
+    _packet_len: u32,
+    _recv_len: *mut u32,
+    _addr: *mut Address,
+) -> Bool {
+    let mut state = stuck_state();
+    state.recv_entered += 1;
+    STUCK_CV.notify_all();
+
+    // Настоящий recv не проснулся: shutdown в этом моке вернул FALSE. Вызов
+    // остаётся внутри драйвера до конца процесса.
+    loop {
+        state = STUCK_CV
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+extern "C" fn stuck_send(
+    _handle: Handle,
+    _packet: *const c_void,
+    _packet_len: u32,
+    _send_len: *mut u32,
+    _addr: *const Address,
+) -> Bool {
+    binding::TRUE
+}
+
+extern "C" fn stuck_shutdown(_handle: Handle, _how: i32) -> Bool {
+    let mut state = stuck_state();
+    state.shutdown_called += 1;
+    STUCK_CV.notify_all();
+    binding::FALSE
+}
+
+extern "C" fn stuck_close(_handle: Handle) -> Bool {
+    let mut state = stuck_state();
+    state.close_called += 1;
+    STUCK_CV.notify_all();
+    binding::TRUE
+}
+
+extern "C" fn stuck_set_param(_handle: Handle, _param: Param, _value: u64) -> Bool {
+    binding::TRUE
+}
+
+extern "C" fn stuck_get_param(_handle: Handle, param: Param, value: *mut u64) -> Bool {
+    let version = match param {
+        binding::param::VERSION_MAJOR => 2,
+        binding::param::VERSION_MINOR => 2,
+        _ => return binding::FALSE,
+    };
+    // SAFETY: адаптер передал валидный out-указатель value.
+    unsafe {
+        *value = version;
+    }
+    binding::TRUE
+}
+
+fn stuck_binding() -> WinDivertBinding {
+    WinDivertBinding::new(
+        stuck_open,
+        stuck_recv,
+        stuck_send,
+        stuck_shutdown,
+        stuck_close,
+        stuck_set_param,
+        stuck_get_param,
+        no_win32_error,
+    )
+}
+
+#[test]
+fn close_gives_up_without_closing_under_a_stuck_recv() {
+    let _serial = reset();
+    *stuck_state() = StuckState::new();
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(stuck_binding(), &config).expect("open");
+    let sink = source.sink();
+
+    // Поток намеренно остаётся заблокированным в stuck_recv: shutdown не
+    // сработал, и разбудить его нечем. Имя видно в дампе; поток завершится
+    // вместе с процессом, поэтому runtime теста ограничен бюджетом close.
+    let stuck_recv_thread = std::thread::Builder::new()
+        .name("stuck-recv".to_owned())
+        .spawn(move || {
+            let mut source = source;
+            let _ = source.recv();
+        })
+        .expect("spawn stuck recv");
+    stuck_wait_until(|state| state.recv_entered == 1, "recv entering the driver");
+
+    let started = Instant::now();
+    let outcome = sink.try_close();
+    let elapsed = started.elapsed();
+    assert_eq!(outcome, CloseOutcome::Failed, "the close gives up");
+    assert!(sink.close_failed(), "the failure is exposed");
+    assert!(
+        elapsed >= CLOSE_WAIT_TIMEOUT,
+        "close must wait for the fail-open budget, returned in {elapsed:?}"
+    );
+    assert!(
+        elapsed < CLOSE_WAIT_TIMEOUT * 4,
+        "close must not hang on a stuck recv, returned in {elapsed:?}"
+    );
+
+    let stats = sink.stats();
+    assert_eq!(stats.close_timeouts(), 1, "the timeout is diagnosed");
+    assert_eq!(
+        stats.shutdown_failures(),
+        1,
+        "the failed shutdown is diagnosed"
+    );
+    assert!(!sink.is_open(), "a failed close stops the adapter");
+
+    let repeated = Instant::now();
+    assert_eq!(sink.try_close(), CloseOutcome::Failed);
+    assert!(
+        repeated.elapsed() < CLOSE_WAIT_TIMEOUT,
+        "a repeated close must not wait for the barrier again"
+    );
+
+    {
+        let state = stuck_state();
+        assert_eq!(state.shutdown_called, 1);
+        assert_eq!(
+            state.close_called, 0,
+            "WinDivertClose must never run under a recv still inside the driver"
+        );
+    }
+
+    drop(stuck_recv_thread);
+}
+
+// ---------------------------------------------------------------------------
+// Late mock: WinDivertShutdown fails and recv blocks until the test releases it,
+// then returns a queued packet. Used to prove that a close which gave up is
+// finished once the FFI call is no longer in flight.
+// ---------------------------------------------------------------------------
+
+/// Значение handle для late-mock'а.
+const LATE_HANDLE: usize = 0x6000;
+
+/// Состояние late-mock'а.
+struct LateState {
+    /// Сколько раз драйвер вошёл в recv.
+    recv_entered: u32,
+    /// Сколько раз вызывался WinDivertShutdown.
+    shutdown_called: u32,
+    /// Сколько раз вызывался WinDivertClose.
+    close_called: u32,
+    /// recv блокируется, пока тест не выставит release.
+    block: bool,
+    /// Тест разрешил блокированному recv вернуться.
+    release: bool,
+    /// Пакеты, которые вернёт разблокированный recv.
+    queue: VecDeque<(Vec<u8>, Address)>,
+}
+
+impl LateState {
+    const fn new() -> Self {
+        Self {
+            recv_entered: 0,
+            shutdown_called: 0,
+            close_called: 0,
+            block: false,
+            release: false,
+            queue: VecDeque::new(),
+        }
+    }
+}
+
+static LATE: Mutex<LateState> = Mutex::new(LateState::new());
+static LATE_CV: Condvar = Condvar::new();
+
+fn late_state() -> MutexGuard<'static, LateState> {
+    LATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Ждёт выполнения предиката на состоянии late-mock'а.
+fn late_wait_until(mut ready: impl FnMut(&LateState) -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut state = late_state();
+    while !ready(&state) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "{what} did not happen in time");
+        state = LATE_CV
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|poison| poison.into_inner())
+            .0;
+    }
+}
+
+extern "C" fn late_open(
+    _filter: *const c_char,
+    _layer: Layer,
+    _priority: i16,
+    _flags: u64,
+) -> Handle {
+    LATE_HANDLE as Handle
+}
+
+extern "C" fn late_recv(
+    _handle: Handle,
+    packet: *mut c_void,
+    packet_len: u32,
+    recv_len: *mut u32,
+    addr: *mut Address,
+) -> Bool {
+    let mut state = late_state();
+    state.recv_entered += 1;
+    LATE_CV.notify_all();
+
+    // shutdown в этом моке возвращает FALSE, поэтому разбудить вызов может
+    // только тест: пока release не выставлен, драйвер «внутри» recv.
+    while state.block && !state.release {
+        state = LATE_CV
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    let Some((bytes, address)) = state.queue.pop_front() else {
+        return binding::FALSE;
+    };
+    if bytes.len() > packet_len as usize {
+        return binding::FALSE;
+    }
+    // SAFETY: адаптер передал буфер длиной не меньше bytes.len() и валидные
+    // out-указатели recv_len и addr, живущие до конца вызова.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), packet.cast::<u8>(), bytes.len());
+        *recv_len = bytes.len() as u32;
+        *addr = address;
+    }
+    binding::TRUE
+}
+
+extern "C" fn late_send(
+    _handle: Handle,
+    _packet: *const c_void,
+    _packet_len: u32,
+    _send_len: *mut u32,
+    _addr: *const Address,
+) -> Bool {
+    binding::TRUE
+}
+
+extern "C" fn late_shutdown(_handle: Handle, _how: i32) -> Bool {
+    let mut state = late_state();
+    state.shutdown_called += 1;
+    LATE_CV.notify_all();
+    binding::FALSE
+}
+
+extern "C" fn late_close(_handle: Handle) -> Bool {
+    let mut state = late_state();
+    state.close_called += 1;
+    LATE_CV.notify_all();
+    binding::TRUE
+}
+
+extern "C" fn late_set_param(_handle: Handle, _param: Param, _value: u64) -> Bool {
+    binding::TRUE
+}
+
+extern "C" fn late_get_param(_handle: Handle, param: Param, value: *mut u64) -> Bool {
+    let version = match param {
+        binding::param::VERSION_MAJOR => 2,
+        binding::param::VERSION_MINOR => 2,
+        _ => return binding::FALSE,
+    };
+    // SAFETY: адаптер передал валидный out-указатель value.
+    unsafe {
+        *value = version;
+    }
+    binding::TRUE
+}
+
+fn late_binding() -> WinDivertBinding {
+    WinDivertBinding::new(
+        late_open,
+        late_recv,
+        late_send,
+        late_shutdown,
+        late_close,
+        late_set_param,
+        late_get_param,
+        no_win32_error,
+    )
+}
+
+#[test]
+fn recv_returning_after_the_close_timeout_finishes_the_close() {
+    let _serial = reset();
+    *late_state() = LateState::new();
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(late_binding(), &config).expect("open");
+    let sink = source.sink();
+
+    let held = tcp_packet(443, b"held");
+    {
+        let mut state = late_state();
+        state.queue.push_back((held.clone(), capture_address(101)));
+    }
+    let mut receiver = source;
+    let first = receiver.recv().expect("recv").expect("held packet");
+    assert_eq!(first.bytes, held);
+
+    {
+        let mut state = late_state();
+        state.block = true;
+    }
+    let recv_thread = std::thread::Builder::new()
+        .name("late-recv".to_owned())
+        .spawn(move || {
+            let result = receiver.recv();
+            (receiver.is_open(), result)
+        })
+        .expect("spawn late recv");
+    late_wait_until(
+        |state| state.recv_entered == 2,
+        "the second recv entering the driver",
+    );
+
+    // Закрытие сдаётся: recv не вышел из FFI. Ожидающий пакет вернуть уже
+    // нечем, поэтому он учитывается как потерянный.
+    assert_eq!(sink.try_close(), CloseOutcome::Failed);
+    assert!(sink.close_failed());
+    let stats = sink.stats();
+    assert_eq!(stats.close_timeouts(), 1);
+    assert_eq!(
+        stats.lost_after_close(),
+        1,
+        "the packet held at the timeout is accounted as lost"
+    );
+    assert_eq!(stats.reinjected_on_close, 0);
+
+    // recv возвращает пакет уже после сдачи close: FFI больше не в работе,
+    // поэтому закрытие довершается, а поздний пакет возвращается в сеть.
+    let late = tcp_packet(443, b"late");
+    {
+        let mut state = late_state();
+        state.queue.push_back((late.clone(), capture_address(102)));
+        state.release = true;
+        LATE_CV.notify_all();
+    }
+
+    let (open_after, result) = recv_thread.join().expect("recv thread must finish");
+    assert!(
+        result.expect("recv result").is_none(),
+        "a failed close returns no packet to the pipeline"
+    );
+    assert!(!open_after, "the completion closes the handle");
+
+    let stats = sink.stats();
+    assert_eq!(stats.close_timeouts(), 1, "the timeout is reported once");
+    assert_eq!(
+        stats.reinjected_on_close, 1,
+        "the packet returned after the timeout is sent, not dropped"
+    );
+    assert_eq!(
+        stats.lost_after_close(),
+        1,
+        "only the packet abandoned at the timeout is lost"
+    );
+    assert!(!sink.is_open());
+    assert!(
+        !sink.close_failed(),
+        "close no longer reports failure after the completion"
+    );
+
+    let state = late_state();
+    assert_eq!(
+        state.close_called, 1,
+        "the handle is closed exactly once, after recv returned"
+    );
+}
+
+#[test]
+fn try_close_reports_closed_then_already_closed() {
+    let _serial = reset();
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+
+    assert_eq!(source.try_close(), CloseOutcome::Closed);
+    assert_eq!(source.try_close(), CloseOutcome::AlreadyClosed);
+    assert!(!source.close_failed());
+    assert!(!source.is_open());
+
+    let sink = source.sink();
+    assert_eq!(sink.try_close(), CloseOutcome::AlreadyClosed);
+    assert!(CloseOutcome::Closed.is_closed());
+    assert!(CloseOutcome::AlreadyClosed.is_closed());
+    assert!(CloseOutcome::Failed.is_failed());
+}
+
+#[test]
+fn recv_failing_after_the_close_timeout_completes_without_a_driver_error() {
+    let _serial = reset();
+    *late_state() = LateState::new();
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(late_binding(), &config).expect("open");
+    let sink = source.sink();
+
+    {
+        let mut state = late_state();
+        state.block = true;
+    }
+    let recv_thread = std::thread::Builder::new()
+        .name("late-recv-false".to_owned())
+        .spawn(move || {
+            let mut source = source;
+            let result = source.recv();
+            (source.is_open(), result)
+        })
+        .expect("spawn late recv");
+    late_wait_until(|state| state.recv_entered == 1, "recv entering the driver");
+
+    assert_eq!(sink.try_close(), CloseOutcome::Failed);
+
+    // recv возвращает FALSE уже после отказа close: это штатное завершение
+    // закрытия, а не ошибка драйвера.
+    {
+        let mut state = late_state();
+        state.release = true;
+        LATE_CV.notify_all();
+    }
+
+    let (open_after, result) = recv_thread.join().expect("recv thread must finish");
+    assert!(result
+        .expect("a shutdown-like FALSE is not a driver error")
+        .is_none());
+    assert!(!open_after);
+
+    let stats = sink.stats();
+    assert_eq!(stats.errors, 0, "the FALSE is a shutdown, not a failure");
+    assert_eq!(stats.close_timeouts(), 1);
+    assert_eq!(late_state().close_called, 1, "the close is completed");
 }

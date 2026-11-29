@@ -4,13 +4,16 @@
 //! `WinDivert.lib`: the binding has no `#[link]` attribute, so these tests only
 //! exercise Rust's compile-time ABI checking and `offset_of!`.
 
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_void};
 use std::mem::{align_of, offset_of, size_of};
 
+use adpi_config::ServiceConfig;
 use adpi_win::binding::{
     self, Address, AddressBody, Bool, DataFlow, DataNetwork, DataReflect, DataSocket, Handle,
     Ipv4Hdr, Ipv6Hdr, Layer, Overlapped, TcpHdr, UdpHdr,
 };
+use adpi_win::divert::{filter_cstring, DivertError};
+use adpi_win::filter::build_filter;
 
 #[test]
 fn address_layout_matches_windivert_2_2_2() {
@@ -103,6 +106,46 @@ fn ipv4_and_tcp_headers_are_twenty_bytes() {
 }
 
 #[test]
+fn flow_and_socket_payload_offsets_match_the_header() {
+    // WINDIVERT_DATA_FLOW and WINDIVERT_DATA_SOCKET share one field order:
+    // EndpointId, ParentEndpointId, ProcessId, LocalAddr[4], RemoteAddr[4],
+    // LocalPort, RemotePort, Protocol.
+    assert_eq!(offset_of!(DataFlow, endpoint_id), 0);
+    assert_eq!(offset_of!(DataFlow, parent_endpoint_id), 8);
+    assert_eq!(offset_of!(DataFlow, process_id), 16);
+    assert_eq!(offset_of!(DataFlow, local_addr), 20);
+    assert_eq!(offset_of!(DataFlow, remote_addr), 36);
+    assert_eq!(offset_of!(DataFlow, local_port), 52);
+    assert_eq!(offset_of!(DataFlow, remote_port), 54);
+    assert_eq!(offset_of!(DataFlow, protocol), 56);
+
+    assert_eq!(offset_of!(DataSocket, endpoint_id), 0);
+    assert_eq!(offset_of!(DataSocket, parent_endpoint_id), 8);
+    assert_eq!(offset_of!(DataSocket, process_id), 16);
+    assert_eq!(offset_of!(DataSocket, local_addr), 20);
+    assert_eq!(offset_of!(DataSocket, remote_addr), 36);
+    assert_eq!(offset_of!(DataSocket, local_port), 52);
+    assert_eq!(offset_of!(DataSocket, remote_port), 54);
+    assert_eq!(offset_of!(DataSocket, protocol), 56);
+
+    assert_eq!(size_of::<DataFlow>(), 64);
+    assert_eq!(size_of::<DataSocket>(), 64);
+}
+
+#[test]
+fn ipv6_header_offsets_match_the_header() {
+    // TrafficClass0:4 + Version:4, FlowLabel0:4 + TrafficClass1:4, FlowLabel1,
+    // Length, NextHdr, HopLimit, SrcAddr[4], DstAddr[4].
+    assert_eq!(offset_of!(Ipv6Hdr, flow_label0_and_traffic_class1), 1);
+    assert_eq!(offset_of!(Ipv6Hdr, flow_label1), 2);
+    assert_eq!(offset_of!(Ipv6Hdr, length), 4);
+    assert_eq!(offset_of!(Ipv6Hdr, next_hdr), 6);
+    assert_eq!(offset_of!(Ipv6Hdr, hop_limit), 7);
+    assert_eq!(offset_of!(Ipv6Hdr, src_addr), 8);
+    assert_eq!(offset_of!(Ipv6Hdr, dst_addr), 24);
+}
+
+#[test]
 fn header_bitfields_are_lsb_first() {
     let ip = Ipv4Hdr {
         version_and_header_length: 0x45,
@@ -160,6 +203,7 @@ fn function_pointer_types_accept_c_abi_functions() {
     const _: binding::WinDivertSetParamFn = binding::WinDivertSetParam;
     const _: binding::WinDivertGetParamFn = binding::WinDivertGetParam;
     const _: binding::WinDivertHelperCalcChecksumsFn = binding::WinDivertHelperCalcChecksums;
+    const _: binding::WinDivertGetLastErrorFn = binding::GetLastError;
 
     // And plain Rust functions with the same shape are valid fakes for tests
     // that never touch the driver.
@@ -203,6 +247,12 @@ fn constants_match_the_header() {
     assert_eq!(binding::param::VERSION_MAJOR, 3);
     assert_eq!(binding::param::VERSION_MINOR, 4);
     assert_eq!(binding::param::MAX, binding::param::VERSION_MINOR);
+
+    // WINDIVERT_PARAM_QUEUE_LENGTH_DEFAULT/_MIN/_MAX from windivert.h 2.2.2;
+    // the driver rejects any other queue length with ERROR_INVALID_PARAMETER.
+    assert_eq!(binding::param_range::QUEUE_LENGTH_DEFAULT, 4_096);
+    assert_eq!(binding::param_range::QUEUE_LENGTH_MIN, 32);
+    assert_eq!(binding::param_range::QUEUE_LENGTH_MAX, 16_384);
 
     assert_eq!(binding::flag::SNIFF, 0x0001);
     assert_eq!(binding::flag::DROP, 0x0002);
@@ -249,6 +299,21 @@ impl<T: Copy> CopyProbe<T> {
     const IS_COPY: bool = true;
 }
 
+/// Resolves to the inherent `true` only when `T: Clone`; otherwise the trait
+/// default `false` wins.
+struct CloneProbe<T>(core::marker::PhantomData<T>);
+
+trait CloneProbeFallback {
+    const IS_CLONE: bool = false;
+}
+
+impl<T> CloneProbeFallback for CloneProbe<T> {}
+
+#[allow(dead_code)]
+impl<T: Clone> CloneProbe<T> {
+    const IS_CLONE: bool = true;
+}
+
 #[test]
 fn overlapped_is_not_copy() {
     // A pending overlapped I/O is owned by the kernel in place. Duplicating the
@@ -267,18 +332,68 @@ fn overlapped_is_not_copy() {
 }
 
 #[test]
-fn filter_cstring_is_nul_terminated_without_calling_ffi() {
-    let filter = CString::new("tcp.DstPort == 80 and tcp.Syn").expect("filter has no NUL");
-    let with_nul = filter.as_bytes_with_nul();
+fn overlapped_is_not_clone() {
+    // Cloning a pending overlapped I/O would create a second value that looks
+    // like it owns the same kernel operation.
+    const {
+        assert!(
+            !<CloneProbe<Overlapped>>::IS_CLONE,
+            "Overlapped must not implement Clone"
+        );
+        assert!(
+            <CloneProbe<u32>>::IS_CLONE,
+            "the Clone probe itself must detect Clone types"
+        );
+    }
+}
 
-    assert_eq!(with_nul.len(), filter.as_bytes().len() + 1);
-    assert_eq!(with_nul.last(), Some(&0));
+#[test]
+fn for_send_keeps_only_the_documented_flag_bits() {
+    let address = Address::for_send(9, u32::MAX, 4, 2);
 
-    let raw: *const c_char = filter.as_ptr();
+    assert_eq!(address.layer(), binding::layer::NETWORK);
+    assert_eq!(address.event(), binding::event::NETWORK_PACKET);
+    assert!(address.sniffed());
+    assert!(address.outbound());
+    assert!(address.loopback());
+    assert!(address.impostor());
+    assert!(address.is_ipv6());
+    assert!(address.ip_checksum());
+    assert!(address.tcp_checksum());
+    assert!(address.udp_checksum());
+    assert_eq!(
+        address.flags >> 24,
+        0,
+        "Reserved1 must not be filled from the flags argument"
+    );
+    assert_eq!(
+        address.flags,
+        binding::address_flag::SEND_MASK
+            | binding::layer::NETWORK as u32
+            | (binding::event::NETWORK_PACKET as u32) << 8
+    );
+    assert_eq!(address.reserved2, 0);
+    assert_eq!(address.timestamp, 9);
+}
+
+#[test]
+fn filter_cstring_is_nul_terminated_for_the_generated_filter() {
+    let config = ServiceConfig::default();
+    let filter = build_filter(&config);
+    let c_string = filter_cstring(&filter).expect("the generated filter has no interior NUL");
+
+    assert_eq!(c_string.as_bytes(), filter.as_bytes());
+    assert_eq!(c_string.as_bytes_with_nul().len(), filter.len() + 1);
+    assert_eq!(c_string.as_bytes_with_nul().last(), Some(&0));
+
+    let raw: *const c_char = c_string.as_ptr();
     assert!(!raw.is_null());
 
-    let err = CString::new("tcp.DstPort == 80\0 and tcp.Syn").expect_err("interior NUL");
-    assert_eq!(err.nul_position(), 17);
+    assert_eq!(
+        filter_cstring("tcp.DstPort == 80\0 and tcp.Syn"),
+        Err(DivertError::FilterNul),
+        "an interior NUL must fail instead of truncating the filter"
+    );
 }
 
 #[test]
@@ -304,5 +419,199 @@ fn pure_crates_do_not_depend_on_the_windows_adapter() {
                 "{crate_name} must not reference {forbidden}"
             );
         }
+    }
+}
+
+/// Маркеры контракта контрольных сумм в русских документах.
+///
+/// Проверяются четыре утверждения: выставленный флаг оставляет сумму как
+/// есть; снятый заставляет драйвер пересчитать сумму при отправке; адаптер
+/// сам helper не вызывает; стратегия обязана пересчитать сумму, если
+/// оставляет флаг выставленным.
+const RUSSIAN_CHECKSUM_CONTRACT: [&str; 8] = [
+    "как есть",
+    "остав",
+    "пересчит",
+    "при отправке",
+    "не вызывает",
+    "windiverthelpercalcchecksums",
+    "стратег",
+    "обязан",
+];
+
+/// Те же четыре утверждения для англоязычного `binding.rs`.
+const ENGLISH_CHECKSUM_CONTRACT: [&str; 6] = [
+    "leaves them untouched",
+    "recalculat",
+    "on send",
+    "never calls",
+    "windiverthelpercalcchecksums",
+    "must fix",
+];
+
+/// Приводит произвольный текст к нижнему регистру без лишних пробелов.
+fn normalized_text(source: &str) -> String {
+    source
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Приводит doc-комментарии Rust-файла к нормализованному тексту.
+///
+/// Код и строковые литералы отбрасываются, чтобы проверялась именно
+/// документация: `//!`, `///` и `//`.
+fn normalized_comment_doc(source: &str) -> String {
+    let comments = source
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start();
+            trimmed
+                .strip_prefix("//!")
+                .or_else(|| trimmed.strip_prefix("///"))
+                .or_else(|| trimmed.strip_prefix("//"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    normalized_text(&comments)
+}
+
+/// Возвращает `true`, если рядом со стемом пересчёта стоит отрицание.
+///
+/// Ловятся прямые формы («не пересчит…», «not recalculat…», «never
+/// recalculat…») и отрицания в пределах трёх слов перед стемом, чтобы
+/// «не будет пересчитывать» и «will not be recalculated» не проходили.
+fn has_negated_recalculation(text: &str) -> bool {
+    if text.contains("не пересчит")
+        || text.contains("not recalculat")
+        || text.contains("never recalculat")
+    {
+        return true;
+    }
+
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for (index, word) in words.iter().enumerate() {
+        if !(word.contains("пересчит") || word.contains("recalculat")) {
+            continue;
+        }
+        let start = index.saturating_sub(3);
+        let negated = words[start..index].iter().any(|word| {
+            let token = word.trim_matches(|c: char| !c.is_alphabetic());
+            matches!(token, "не" | "нет" | "никогда" | "not" | "never" | "no")
+        });
+        if negated {
+            return true;
+        }
+    }
+    false
+}
+
+/// Возвращает нарушения контракта контрольных сумм в тексте документа.
+fn checksum_contract_problems(text: &str, english: bool) -> Vec<&'static str> {
+    let mut problems = Vec::new();
+    if has_negated_recalculation(text) {
+        problems.push("negated recalculation");
+    }
+    let required: &[&str] = if english {
+        &ENGLISH_CHECKSUM_CONTRACT
+    } else {
+        &RUSSIAN_CHECKSUM_CONTRACT
+    };
+    for marker in required.iter().copied() {
+        if !text.contains(marker) {
+            problems.push(marker);
+        }
+    }
+    problems
+}
+
+/// Контракт контрольных сумм WinDivert 2.2.2 не должен снова перевернуться.
+///
+/// Регрессия из ревью: документация утверждала, что драйвер не пересчитывает
+/// суммы. Контракт обратный: выставленный флаг обещает, что байты суммы уже
+/// верны и пересчёта не будет; снятый флаг заставляет драйвер пересчитать эту
+/// сумму при отправке. Адаптер helper не вызывает, поэтому стратегия обязана
+/// оставить сумму верной, если флаг выставлен.
+#[test]
+fn checksum_contract_docs_keep_the_driver_recalculation_rule() {
+    let docs = [
+        (
+            "checksum.rs",
+            normalized_comment_doc(include_str!("../src/checksum.rs")),
+            false,
+        ),
+        (
+            "addr.rs",
+            normalized_comment_doc(include_str!("../src/addr.rs")),
+            false,
+        ),
+        (
+            "binding.rs",
+            normalized_comment_doc(include_str!("../src/binding.rs")),
+            true,
+        ),
+        (
+            "ADR 0001",
+            normalized_text(include_str!("../../../docs/adr/0001-windivert-binding.md")),
+            false,
+        ),
+        (
+            "spec.md",
+            normalized_text(include_str!("../../../docs/spec.md")),
+            false,
+        ),
+    ];
+    for (name, text, english) in docs {
+        let problems = checksum_contract_problems(&text, english);
+        assert!(
+            problems.is_empty(),
+            "{name} must state the full checksum contract, problems: {problems:?}"
+        );
+    }
+}
+
+/// Мутационная самопроверка: страж обязан падать на ложной формулировке.
+///
+/// «Не будет пересчитывать» не содержит непрерывного стема «не пересчит»,
+/// поэтому проверяется ещё и отрицание в пределах трёх слов перед стемом.
+#[test]
+fn checksum_guard_rejects_negated_recalculation_wording() {
+    let mutated = normalized_comment_doc(
+        "//! Драйвер не будет пересчитывать сумму при отправке; выставленный \
+         флаг оставляет её как есть. Адаптер сам WinDivertHelperCalcChecksums \
+         не вызывает; стратегия обязана пересчитать сумму.",
+    );
+    let problems = checksum_contract_problems(&mutated, false);
+    assert!(
+        problems.contains(&"negated recalculation"),
+        "the guard must reject the false wording, got {problems:?}"
+    );
+
+    // Контроль: та же фраза без отрицания проходит полностью.
+    let corrected = normalized_comment_doc(
+        "//! Драйвер пересчитывает сумму при отправке; выставленный флаг \
+         оставляет её как есть. Адаптер сам WinDivertHelperCalcChecksums \
+         не вызывает; стратегия обязана пересчитать сумму.",
+    );
+    assert!(
+        checksum_contract_problems(&corrected, false).is_empty(),
+        "the positive phrasing must satisfy the contract"
+    );
+
+    // Прямые и вставные отрицания на обоих языках.
+    for false_wording in [
+        "драйвер не пересчитывает сумму",
+        "драйвер не будет пересчитывать сумму",
+        "драйвер никогда не станет пересчитывать сумму",
+        "the driver does not recalculate the checksum",
+        "the driver is not recalculated",
+        "the driver will not be recalculated",
+        "the driver never recalculates the checksum",
+    ] {
+        assert!(
+            has_negated_recalculation(&normalized_text(false_wording)),
+            "{false_wording:?} must be rejected"
+        );
     }
 }

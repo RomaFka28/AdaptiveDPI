@@ -47,7 +47,7 @@
       источника.
 - [ ] Согласовано: тестовый фильтр только loopback + один тестовый порт.
 - [ ] Согласовано: production-фильтр не меняется и по-прежнему содержит
-      `!loopback` и `!impostor`.
+      `outbound`, `!loopback` и `!impostor`.
 - [ ] Согласовано: при потере сети rollback выполняется сразу, без дополнительных
       вопросов.
 - [ ] Назначен ответственный за rollback и момент решения — 5 минут после начала.
@@ -148,7 +148,7 @@ loopback and tcp and tcp.DstPort == 50443
 Production-фильтр не меняется. Для текущего `config/service.toml` он равен:
 
 ```text
-ip and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443) and !loopback and !impostor
+ip and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443) and outbound and !loopback and !impostor
 ```
 
 Строка фиксируется в журнале и проверяется до окна тестом

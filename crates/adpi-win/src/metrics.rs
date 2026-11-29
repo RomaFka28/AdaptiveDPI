@@ -23,6 +23,12 @@ pub const FAILURE_METRIC: &str = "handshake.failure";
 pub const FAIL_OPEN_METRIC: &str = "adapter.fail_open";
 /// Счётчик пакетов, вытесненных из ограниченной очереди.
 pub const QUEUE_DROP_METRIC: &str = "adapter.queue_drops";
+/// Счётчик пакетов, потерянных при закрытии handle или после него.
+pub const LOST_PACKET_METRIC: &str = "adapter.lost_packets";
+/// Счётчик закрытий, сдавшихся по таймауту fail-open бюджета.
+pub const CLOSE_TIMEOUT_METRIC: &str = "adapter.close_timeouts";
+/// Счётчик неудачных `WinDivertShutdown`.
+pub const SHUTDOWN_FAILURE_METRIC: &str = "adapter.shutdown_failures";
 /// Счётчик смен стратегии.
 pub const STRATEGY_SWITCH_METRIC: &str = "strategy.switches";
 /// Наблюдение задержки handshake.
