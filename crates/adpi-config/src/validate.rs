@@ -331,15 +331,17 @@ fn validate_strategies(
         if valid_strategy_id(strategy.id.as_str()) {
             match parameter_specs(strategy.id.as_str()) {
                 Some(specs) => validate_parameters(index, strategy, specs, issues, warnings),
-                None => push(
-                    issues,
-                    ValidationCode::UnknownStrategyId,
-                    field,
-                    format!(
+                None => {
+                    let mut message = format!(
                         "strategy id {} has no registered parameter schema",
                         strategy.id
-                    ),
-                ),
+                    );
+                    if let Some(hint) = retired_strategy_hint(strategy.id.as_str()) {
+                        message.push_str(": ");
+                        message.push_str(hint);
+                    }
+                    push(issues, ValidationCode::UnknownStrategyId, field, message);
+                }
             }
         }
     }
@@ -353,10 +355,13 @@ fn validate_strategies(
 const TLS_RECORD_SPLIT_MAX: u64 = 16_384;
 const TCP_SPLIT_MAX: u64 = 65_495;
 const FAKE_TLS_MAX_TTL: u64 = 8;
-/// Split offsets above the payload of one ordinary 1500-byte MTU frame are
+/// Split offsets above the payload of one ordinary 1500-byte IPv4 frame are
 /// accepted, because a large ClientHello or HTTP head can exceed it, but on
 /// normal paths the profile never sees that much data and falls back to direct.
-const TYPICAL_SPLIT_OFFSET_MAX: u64 = 1_460;
+///
+/// `1_448 = 1500 MTU - 20 IPv4 header - 32 TCP header with timestamp options`,
+/// which is the largest payload a single ClientHello segment normally has.
+const TYPICAL_SPLIT_OFFSET_MAX: u64 = 1_448;
 
 enum ParameterKind {
     Integer { min: u64, max: u64 },
@@ -407,7 +412,8 @@ const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
 ///
 /// An id outside this list fails validation instead of being accepted and then
 /// silently ignored by the runtime. tls_disorder and repeat are therefore
-/// unavailable until a strategy actually consumes them.
+/// unavailable until a strategy actually consumes them; their diagnostics use
+/// the retired-name hints below.
 fn parameter_specs(id: &str) -> Option<&'static [ParameterSpec]> {
     match id {
         "tls_split" => Some(TLS_SPLIT_PARAMETERS),
@@ -415,6 +421,40 @@ fn parameter_specs(id: &str) -> Option<&'static [ParameterSpec]> {
         "http_host_split" => Some(HTTP_HOST_SPLIT_PARAMETERS),
         _ => None,
     }
+}
+
+/// Strategy ids that appeared in the earlier alpha catalog but never had a
+/// runtime implementation.
+///
+/// Validation still fails closed for them, but the diagnostic names the
+/// compatibility break instead of reporting a generic unknown id, because the
+/// previously shipped `strategies.toml` declared `tls_disorder`.
+const RETIRED_STRATEGY_IDS: &[(&str, &str)] = &[(
+    "tls_disorder",
+    "tls_disorder was listed in the earlier alpha catalog but never had a runtime implementation, so it never changed traffic; remove the strategy and its strategy_candidates entries",
+)];
+
+/// Parameters that the earlier alpha schema accepted but never implemented.
+/// Removing them preserves behaviour because they never affected a packet.
+const RETIRED_PARAMETERS: &[(&str, &str)] = &[(
+    "repeat",
+    "repeat was accepted by the earlier alpha schema but never implemented; removing it does not change behaviour",
+)];
+
+/// Returns the compatibility explanation for a retired strategy id.
+fn retired_strategy_hint(id: &str) -> Option<&'static str> {
+    RETIRED_STRATEGY_IDS
+        .iter()
+        .find(|(retired, _)| *retired == id)
+        .map(|(_, hint)| *hint)
+}
+
+/// Returns the compatibility explanation for a retired parameter name.
+fn retired_parameter_hint(name: &str) -> Option<&'static str> {
+    RETIRED_PARAMETERS
+        .iter()
+        .find(|(retired, _)| *retired == name)
+        .map(|(_, hint)| *hint)
 }
 
 fn validate_parameters(
@@ -435,15 +475,20 @@ fn validate_parameters(
         }
         if !specs.iter().any(|spec| spec.name == name) {
             let expected: Vec<&str> = specs.iter().map(|spec| spec.name).collect();
+            let mut message = format!(
+                "parameter {name} is not supported by {}; expected {}",
+                strategy.id,
+                expected.join(", ")
+            );
+            if let Some(hint) = retired_parameter_hint(name) {
+                message.push_str(": ");
+                message.push_str(hint);
+            }
             push(
                 issues,
                 ValidationCode::UnknownStrategyParameter,
                 parameter_field(index, name),
-                format!(
-                    "parameter {name} is not supported by {}; expected {}",
-                    strategy.id,
-                    expected.join(", ")
-                ),
+                message,
             );
         }
     }

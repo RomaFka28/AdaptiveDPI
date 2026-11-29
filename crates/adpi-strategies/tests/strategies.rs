@@ -486,6 +486,70 @@ fn fake_tls_keeps_original_and_adds_impostor() {
 }
 
 #[test]
+fn fake_tls_preserves_ip_and_tcp_options() {
+    let payload = client_hello("youtube.com");
+    let bytes = tcp_packet_with_options(
+        &payload,
+        SEQ,
+        TCP_PSH_ACK,
+        &IP_NOP_OPTIONS,
+        &TCP_TIMESTAMP_OPTIONS,
+    );
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    assert_eq!(view.ipv4().header_len, 24, "fixture has IPv4 options");
+    assert_eq!(
+        view.tcp().expect("tcp segment").header.header_len,
+        32,
+        "fixture has TCP options"
+    );
+
+    let plan = fake_tls("decoy.example", 3).apply(&view);
+
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.outputs[0].bytes, bytes);
+    assert_eq!(plan.fake_packets.len(), 1);
+
+    let fake = &plan.fake_packets[0];
+    assert!(fake.impostor && fake.address.impostor);
+    assert_eq!(fake.bytes[8], 3, "fake must keep the configured low TTL");
+    assert_valid_checksums(&fake.bytes);
+
+    let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+    assert_eq!(fake_view.ipv4().header_len, 24, "IPv4 IHL must survive");
+    assert_eq!(
+        &fake.bytes[20..24],
+        &IP_NOP_OPTIONS,
+        "IPv4 option bytes must survive the fake rebuild"
+    );
+    let fake_tcp = fake_view.tcp().expect("fake tcp");
+    assert_eq!(
+        fake_tcp.header.header_len, 32,
+        "TCP data offset must survive"
+    );
+    assert_eq!(
+        &fake.bytes[24 + 20..24 + 32],
+        &TCP_TIMESTAMP_OPTIONS,
+        "TCP option bytes must survive the fake rebuild"
+    );
+    assert_eq!(fake_tcp.header.seq, SEQ);
+    assert_eq!(fake_tcp.header.flags, TCP_PSH_ACK);
+    let fake_payload = fake_view.tcp_payload().expect("fake payload");
+    assert_eq!(
+        usize::from(fake_view.ipv4().total_len),
+        24 + 32 + fake_payload.len(),
+        "fake total length must cover both header option blocks and the payload"
+    );
+    assert_eq!(fake.bytes.len(), usize::from(fake_view.ipv4().total_len));
+    assert_eq!(fake_payload[0], 0x16);
+    assert!(
+        fake_payload
+            .windows(b"decoy.example".len())
+            .any(|window| window == b"decoy.example"),
+        "fake ClientHello must carry the configured SNI with options present"
+    );
+}
+
+#[test]
 fn every_strategy_returns_a_valid_plan() {
     let payload = client_hello("twitter.com");
     let bytes = tcp_packet(&payload);

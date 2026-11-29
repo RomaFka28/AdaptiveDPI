@@ -7,7 +7,9 @@
 # split_offset — верхняя граница: если она не меньше фактической длины
 # ClientHello/HTTP head, стратегия возвращает direct (преобразование inert).
 # Реестр принимает только реализованные профили: tls_split, tls_fake_sni,
-# http_host_split. Параметр repeat не реализован и отклоняется.
+# http_host_split. Параметр repeat не реализован и отклоняется, как и стратегия
+# tls_disorder из предыдущего alpha-снимка; диагностика объясняет, как
+# исправить конфигурацию (docs/release-notes.md, «Совместимость схемы v1»).
 version = 1
 
 [[strategies]]

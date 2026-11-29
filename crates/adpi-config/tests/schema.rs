@@ -667,11 +667,73 @@ fn shipped_config_lists_only_implemented_profiles_and_parameters() {
 }
 
 #[test]
+fn shipped_config_offers_an_implemented_alternative_for_every_allowed_domain() {
+    let bundle =
+        ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
+    let enabled: Vec<&str> = bundle
+        .strategies
+        .iter()
+        .filter(|strategy| strategy.enabled)
+        .map(|strategy| strategy.id.as_str())
+        .collect();
+
+    for rule in bundle
+        .domains
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Allow)
+    {
+        let distinct: std::collections::BTreeSet<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(|candidate| candidate.as_str())
+            .collect();
+        assert!(
+            distinct.len() >= 2,
+            "{} must list at least two candidates so the selector can switch",
+            rule.pattern
+        );
+        for candidate in &distinct {
+            assert!(
+                enabled.iter().any(|enabled_id| enabled_id == candidate),
+                "{} candidate {candidate} must be an enabled, implemented strategy",
+                rule.pattern
+            );
+        }
+    }
+}
+
+#[test]
+fn retired_alpha_configuration_explains_the_compatibility_break() {
+    let error = validate_strategy("tls_disorder", "first_segment = 2\nsecond_segment = 1\n");
+    assert_issue(
+        &error,
+        ValidationCode::UnknownStrategyId,
+        "strategies[0].id",
+    );
+    assert!(
+        error.issues().iter().any(|issue| issue
+            .message()
+            .contains("never had a runtime implementation")),
+        "retired strategy diagnostic must explain the compatibility break: {error}"
+    );
+
+    let error = validate_strategy("tls_split", "split_offset = 1\nrepeat = 1\n");
+    assert_issue(&error, ValidationCode::UnknownStrategyParameter, "repeat");
+    assert!(
+        error
+            .issues()
+            .iter()
+            .any(|issue| issue.message().contains("does not change behaviour")),
+        "retired parameter diagnostic must explain that behaviour is unchanged: {error}"
+    );
+}
+
+#[test]
 fn large_split_offsets_are_accepted_with_an_inert_warning() {
     let bundle = ConfigBundle::from_toml_strs(
         SERVICE,
         &domains_for("tls_split"),
-        &single_strategy("tls_split", "split_offset = 1500\n"),
+        &single_strategy("tls_split", "split_offset = 2048\n"),
     )
     .expect("large but in-range offset parses");
 
@@ -679,9 +741,40 @@ fn large_split_offsets_are_accepted_with_an_inert_warning() {
     assert!(
         warnings.iter().any(|warning| {
             warning.code == "strategy.split_offset_above_typical_mtu"
-                && warning.message.contains("1500")
+                && warning.message.contains("2048")
         }),
         "a split offset above a typical MTU payload must be reported as possibly inert: {warnings:?}"
+    );
+}
+
+#[test]
+fn split_offset_warning_starts_above_one_timestamped_mtu_payload() {
+    let accepted = ConfigBundle::from_toml_strs(
+        SERVICE,
+        &domains_for("tls_split"),
+        &single_strategy("tls_split", "split_offset = 1448\n"),
+    )
+    .expect("boundary offset parses");
+    assert!(
+        validate_bundle(&accepted)
+            .expect("1448 is the documented largest single-segment payload")
+            .is_empty(),
+        "1448 bytes still fit one IPv4/TCP segment with timestamps"
+    );
+
+    let warned = ConfigBundle::from_toml_strs(
+        SERVICE,
+        &domains_for("tls_split"),
+        &single_strategy("tls_split", "split_offset = 1449\n"),
+    )
+    .expect("boundary offset parses");
+    let warnings = validate_bundle(&warned).expect("1449 stays accepted");
+    assert!(
+        warnings.iter().any(|warning| {
+            warning.code == "strategy.split_offset_above_typical_mtu"
+                && warning.message.contains("1449")
+        }),
+        "1449 must warn with the offending offset: {warnings:?}"
     );
 }
 

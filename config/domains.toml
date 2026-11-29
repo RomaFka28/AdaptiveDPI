@@ -11,7 +11,7 @@ exclusions = ["cdn.discordapp.com", "gateway.discord.gg"]
 [[rules]]
 pattern = "youtube.com"
 action = "allow"
-strategy_candidates = ["tls_split"]
+strategy_candidates = ["tls_split", "tls_fake_sni"]
 
 [[rules]]
 pattern = "x.com"
