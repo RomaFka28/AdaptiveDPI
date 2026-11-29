@@ -8,8 +8,11 @@ use adpi_ipc::{Command, DomainCommand, Request, PROTOCOL_VERSION};
 use adpi_model::{AuditCategory, AuditEvent};
 use adpi_service::app::{dispatch, MaintenanceControl};
 use adpi_service::ServiceApp;
-use adpi_win::audit::{AuditLogger, PrivacyPolicy, RollingFileLog, DEFAULT_MAX_LOG_BYTES};
-use adpi_win::doctor::{DoctorReport, DriverCheck, ServiceCheck};
+use adpi_win::audit::{
+    AuditLogger, PrivacyPolicy, RollingFileLog, DEFAULT_LOG_FILE, DEFAULT_MAX_LOG_BYTES,
+    LOG_TAIL_MAX_BYTES,
+};
+use adpi_win::doctor::{DoctorReport, DoctorVerdict, DriverCheck, ServiceCheck};
 use adpi_win::eventlog::MemoryEventLog;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -174,4 +177,102 @@ fn ipc_pause_and_resume_are_routed_through_the_attached_control() {
         control.calls(),
         vec!["pause".to_owned(), "resume".to_owned()]
     );
+}
+
+#[test]
+fn with_log_dir_keeps_lifecycle_records() {
+    let dir = temp_dir("lifecycle");
+    let app = ServiceApp::new(None).with_log_dir(&dir);
+    app.service_start().expect("service starts");
+
+    let tail = dispatch(&app, &request(10, Command::LogTail { lines: 10 }))
+        .result
+        .unwrap();
+
+    assert_eq!(tail["source"], serde_json::json!("memory"));
+    assert_eq!(tail["available"], serde_json::json!(1));
+    let lines = tail["lines"].as_array().expect("lines array");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("service started")),
+        "{lines:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn log_tail_merges_memory_and_rolling_lines() {
+    let dir = temp_dir("merged");
+    let mut logger = AuditLogger::new(
+        RollingFileLog::new(&dir, DEFAULT_MAX_LOG_BYTES),
+        MemoryEventLog::default(),
+        PrivacyPolicy::redacted(),
+    );
+    logger
+        .record(&AuditEvent::new(1_700_000_000_123, AuditCategory::Decision))
+        .unwrap();
+
+    let app = ServiceApp::new(None).with_log_dir(&dir);
+    app.service_start().expect("service starts");
+    let tail = dispatch(&app, &request(11, Command::LogTail { lines: 10 }))
+        .result
+        .unwrap();
+
+    assert_eq!(tail["source"], serde_json::json!("memory+rolling_log"));
+    assert_eq!(tail["available"], serde_json::json!(2));
+    let lines = tail["lines"].as_array().expect("lines array");
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0]
+            .as_str()
+            .unwrap()
+            .contains("\"category\":\"decision\""),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].as_str().unwrap().contains("service started"),
+        "{lines:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn log_tail_truncates_oversized_lines_to_the_byte_budget() {
+    let dir = temp_dir("oversize");
+    std::fs::write(
+        dir.join(DEFAULT_LOG_FILE),
+        "x".repeat(LOG_TAIL_MAX_BYTES * 2),
+    )
+    .unwrap();
+
+    let app = ServiceApp::new(None).with_log_dir(&dir);
+    let tail = dispatch(&app, &request(12, Command::LogTail { lines: 1 }))
+        .result
+        .unwrap();
+
+    let lines = tail["lines"].as_array().expect("lines array");
+    assert_eq!(lines.len(), 1);
+    let text = lines[0].as_str().unwrap();
+    assert!(text.len() <= LOG_TAIL_MAX_BYTES, "{} bytes", text.len());
+    assert!(text.ends_with("[truncated]"), "{}", text);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_reports_paused_as_a_degraded_service_check() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+    app.service_pause().expect("maintenance mode starts");
+
+    let doctor = dispatch(&app, &request(13, Command::Doctor))
+        .result
+        .unwrap();
+    let report: DoctorReport = serde_json::from_value(doctor).expect("doctor report shape");
+
+    assert_eq!(report.service, ServiceCheck::Paused);
+    assert_eq!(report.verdict(), DoctorVerdict::Degraded);
 }

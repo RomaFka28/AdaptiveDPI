@@ -41,11 +41,11 @@ pub mod watchdog;
 
 pub use addr::{from_packet_addr, to_packet_addr};
 pub use audit::{
-    audit_event_id, default_log_directory, read_tail, AuditController, AuditError, AuditLogger,
-    LogSink, PrivacyPolicy, RollingFileLog, AUDIT_CLASSIFICATION_EVENT_ID,
-    AUDIT_CONFIGURATION_EVENT_ID, AUDIT_DECISION_EVENT_ID, AUDIT_FAULT_EVENT_ID,
-    AUDIT_OBSERVATION_EVENT_ID, AUDIT_SERVICE_EVENT_ID, DEFAULT_LOG_FILE, DEFAULT_MAX_LOG_BYTES,
-    ROTATION_LOCK_FILE,
+    audit_event_id, bound_tail, default_log_directory, read_tail, AuditController, AuditError,
+    AuditLogger, LogSink, LogTail, PrivacyPolicy, RollingFileLog, AUDIT_CLASSIFICATION_EVENT_ID,
+    AUDIT_CONFIGURATION_EVENT_ID, AUDIT_DECISION_EVENT_ID, AUDIT_FAILURE_METRIC,
+    AUDIT_FAULT_EVENT_ID, AUDIT_OBSERVATION_EVENT_ID, AUDIT_SERVICE_EVENT_ID, DEFAULT_LOG_FILE,
+    DEFAULT_MAX_LOG_BYTES, LOG_TAIL_MAX_BYTES, ROTATION_LOCK_FILE,
 };
 pub use checksum::{inspect as inspect_checksums, ChecksumState};
 pub use divert::{

@@ -2,11 +2,12 @@
 //!
 //! Doctor ничего не запускает, не останавливает, не устанавливает и не меняет:
 //! все наблюдения приходят через [`DoctorProbes`]. Тесты подставляют
-//! [`StaticProbes`], а CLI — [`SystemProbes`], который читает только файлы
-//! конфигурации и наличие файла драйвера.
+//! [`StaticProbes`] с явными значениями, а CLI — [`SystemProbes`].
 //!
-//! Состояния SCM, процессов и подписи требуют Windows-адаптера службы и до его
-//! подключения честно возвращаются как `Unknown`; непроверенное состояние
+//! [`SystemProbes`] на Windows только читает: SCM query/enumerate, снимок
+//! процессов, `WinVerifyTrust` в cache-only режиме, версию файла драйвера,
+//! конфигурацию и наличие файла драйвера. На других платформах доступна
+//! только файловая часть. Любое непроверенное состояние остаётся `Unknown` и
 //! никогда не считается успехом.
 
 use std::fmt;
@@ -15,6 +16,7 @@ use std::sync::Arc;
 
 use adpi_config::{
     ConfigError, ConfigStore, FileConfigStore, SystemClock, ValidationCode, ValidationIssue,
+    ACTIVE_FILE_NAME, DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -91,8 +93,10 @@ impl fmt::Display for DoctorVerdict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ServiceCheck {
-    /// Служба запущена.
+    /// Служба запущена и обслуживает трафик.
     Running,
+    /// Служба в maintenance direct mode: пакеты не проходят через стратегии.
+    Paused,
     /// Служба установлена, но остановлена.
     Stopped,
     /// Служба не установлена.
@@ -109,7 +113,9 @@ impl ServiceCheck {
     pub const fn status(self) -> CheckStatus {
         match self {
             Self::Running => CheckStatus::Ok,
-            Self::Stopped | Self::NotInstalled | Self::Unknown => CheckStatus::Warning,
+            Self::Paused | Self::Stopped | Self::NotInstalled | Self::Unknown => {
+                CheckStatus::Warning
+            }
             Self::AccessDenied => CheckStatus::Error,
         }
     }
@@ -119,6 +125,7 @@ impl ServiceCheck {
     pub fn summary(self) -> String {
         match self {
             Self::Running => "service is running".to_owned(),
+            Self::Paused => "service is paused in maintenance direct mode".to_owned(),
             Self::Stopped => "service is stopped".to_owned(),
             Self::NotInstalled => "service is not installed".to_owned(),
             Self::AccessDenied => "service state is not readable: access denied".to_owned(),
@@ -236,10 +243,10 @@ fn service_check_from_state(state: u32) -> ServiceCheck {
 
     match state {
         SERVICE_RUNNING => ServiceCheck::Running,
+        SERVICE_PAUSED => ServiceCheck::Paused,
         SERVICE_STOPPED
         | SERVICE_START_PENDING
         | SERVICE_STOP_PENDING
-        | SERVICE_PAUSED
         | SERVICE_PAUSE_PENDING
         | SERVICE_CONTINUE_PENDING => ServiceCheck::Stopped,
         _ => ServiceCheck::Unknown,
@@ -265,9 +272,10 @@ fn fail_open_check(
         // готовность не подтверждается, максимум — «adapter not running».
         return match service {
             ServiceCheck::Stopped | ServiceCheck::NotInstalled => FailOpenCheck::AdapterNotRunning,
-            ServiceCheck::Running | ServiceCheck::AccessDenied | ServiceCheck::Unknown => {
-                FailOpenCheck::Unknown
-            }
+            ServiceCheck::Running
+            | ServiceCheck::Paused
+            | ServiceCheck::AccessDenied
+            | ServiceCheck::Unknown => FailOpenCheck::Unknown,
         };
     }
 
@@ -277,7 +285,9 @@ fn fail_open_check(
             Some(queue_capacity) => FailOpenCheck::Ready { queue_capacity },
             None => FailOpenCheck::Unknown,
         },
-        ServiceCheck::Unknown | ServiceCheck::AccessDenied => FailOpenCheck::Unknown,
+        ServiceCheck::Unknown | ServiceCheck::AccessDenied | ServiceCheck::Paused => {
+            FailOpenCheck::Unknown
+        }
         ServiceCheck::Stopped | ServiceCheck::NotInstalled => FailOpenCheck::AdapterNotRunning,
     }
 }
@@ -748,14 +758,15 @@ impl SystemProbes {
     ///
     /// Конфигурация ищется рядом с бинарником, затем в
     /// `%ProgramData%\AdaptiveDPI\config` (куда её кладёт установщик) и
-    /// только потом в текущем каталоге.
+    /// только потом в текущем каталоге. Каталоги без документов конфигурации
+    /// пропускаются, чтобы пустая распаковка не перекрывала установленную.
     #[must_use]
     pub fn discover() -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(Path::to_path_buf));
         let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let config_dir = first_existing_config_dir(config_dir_candidates(
+        let config_dir = first_usable_config_dir(config_dir_candidates(
             exe_dir.as_deref(),
             program_data_config_dir(),
             &current_dir,
@@ -841,16 +852,35 @@ fn config_dir_candidates(
     candidates
 }
 
-/// Возвращает первый существующий каталог, иначе последний кандидат.
-fn first_existing_config_dir(candidates: Vec<PathBuf>) -> PathBuf {
+/// Возвращает первый пригодный каталог, иначе последний кандидат.
+fn first_usable_config_dir(candidates: Vec<PathBuf>) -> PathBuf {
     let fallback = candidates
         .last()
         .cloned()
         .unwrap_or_else(|| PathBuf::from("config"));
     candidates
         .into_iter()
-        .find(|directory| directory.is_dir())
+        .find(|directory| is_usable_config_dir(directory))
         .unwrap_or(fallback)
+}
+
+/// Каталог пригоден, если в нём есть активный снимок или полный набор
+/// исходных документов.
+///
+/// Пустой или неполный каталог рядом с бинарником (например, от неполной
+/// распаковки) не должен скрывать установленную конфигурацию в ProgramData.
+/// Каталог с полным, но испорченным набором остаётся выбранным: doctor обязан
+/// сообщить об ошибке, а не молча взять другую копию.
+fn is_usable_config_dir(directory: &Path) -> bool {
+    if !directory.is_dir() {
+        return false;
+    }
+    if directory.join(ACTIVE_FILE_NAME).is_file() {
+        return true;
+    }
+    [DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE]
+        .iter()
+        .all(|name| directory.join(name).is_file())
 }
 
 /// Каталог конфигурации установщика в ProgramData.
@@ -1060,7 +1090,10 @@ mod windows_probe {
         match service_state(WINDIVERT_SERVICE_NAME) {
             ServiceCheck::Running => {}
             ServiceCheck::AccessDenied => return DriverCheck::AccessDenied,
-            ServiceCheck::Stopped | ServiceCheck::NotInstalled | ServiceCheck::Unknown => {
+            ServiceCheck::Paused
+            | ServiceCheck::Stopped
+            | ServiceCheck::NotInstalled
+            | ServiceCheck::Unknown => {
                 return DriverCheck::PresentUnverified;
             }
         }
@@ -1412,11 +1445,18 @@ mod tests {
         let program_data = root.join("program-data");
         let current = root.join("current");
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(exe.join("config")).unwrap();
-        std::fs::create_dir_all(program_data.join("config")).unwrap();
-        std::fs::create_dir_all(current.join("config")).unwrap();
+        for directory in [
+            exe.join("config"),
+            program_data.join("config"),
+            current.join("config"),
+        ] {
+            std::fs::create_dir_all(&directory).unwrap();
+            for name in [SERVICE_FILE, DOMAINS_FILE, STRATEGIES_FILE] {
+                std::fs::write(directory.join(name), "version = 1\n").unwrap();
+            }
+        }
 
-        let selected = first_existing_config_dir(config_dir_candidates(
+        let selected = first_usable_config_dir(config_dir_candidates(
             Some(&exe),
             Some(program_data.join("config")),
             &current,
@@ -1427,18 +1467,51 @@ mod tests {
     }
 
     #[test]
-    fn config_directory_falls_back_to_program_data_when_present() {
+    fn config_directory_skips_incomplete_candidates_and_uses_program_data() {
         let root =
             std::env::temp_dir().join(format!("adpi-doctor-discovery-pd-{}", std::process::id()));
         let exe = root.join("exe");
         let program_data = root.join("program-data");
         let current = root.join("current");
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&exe).unwrap();
-        std::fs::create_dir_all(program_data.join("config")).unwrap();
-        std::fs::create_dir_all(current.join("config")).unwrap();
+        // Каталог рядом с бинарником неполон: его нельзя выбирать, иначе
+        // doctor потеряет установленную конфигурацию.
+        std::fs::create_dir_all(exe.join("config")).unwrap();
+        std::fs::write(exe.join("config").join(SERVICE_FILE), "version = 1\n").unwrap();
+        for directory in [program_data.join("config"), current.join("config")] {
+            std::fs::create_dir_all(&directory).unwrap();
+            for name in [SERVICE_FILE, DOMAINS_FILE, STRATEGIES_FILE] {
+                std::fs::write(directory.join(name), "version = 1\n").unwrap();
+            }
+        }
 
-        let selected = first_existing_config_dir(config_dir_candidates(
+        let selected = first_usable_config_dir(config_dir_candidates(
+            Some(&exe),
+            Some(program_data.join("config")),
+            &current,
+        ));
+
+        assert_eq!(selected, program_data.join("config"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_directory_skips_an_empty_candidate() {
+        let root = std::env::temp_dir().join(format!(
+            "adpi-doctor-discovery-empty-{}",
+            std::process::id()
+        ));
+        let exe = root.join("exe");
+        let program_data = root.join("program-data");
+        let current = root.join("current");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(exe.join("config")).unwrap();
+        std::fs::create_dir_all(program_data.join("config")).unwrap();
+        for name in [SERVICE_FILE, DOMAINS_FILE, STRATEGIES_FILE] {
+            std::fs::write(program_data.join("config").join(name), "version = 1\n").unwrap();
+        }
+
+        let selected = first_usable_config_dir(config_dir_candidates(
             Some(&exe),
             Some(program_data.join("config")),
             &current,
@@ -1452,12 +1525,16 @@ mod tests {
     #[test]
     fn service_states_map_to_non_success_when_unverified() {
         use windows_sys::Win32::System::Services::{
-            SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED,
+            SERVICE_PAUSED, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED,
         };
 
         assert_eq!(
             service_check_from_state(SERVICE_RUNNING),
             ServiceCheck::Running
+        );
+        assert_eq!(
+            service_check_from_state(SERVICE_PAUSED),
+            ServiceCheck::Paused
         );
         assert_eq!(
             service_check_from_state(SERVICE_STOPPED),

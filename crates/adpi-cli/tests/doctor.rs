@@ -227,6 +227,25 @@ fn invalid_configuration_on_disk_is_reported_without_domain_names() {
 }
 
 #[test]
+fn corrupt_active_snapshot_is_reported_instead_of_panicking() {
+    let dir = temp_dir("corrupt-active");
+    fs::write(dir.join(adpi_config::ACTIVE_FILE_NAME), "version = [").unwrap();
+
+    let probes = SystemProbes::new(&dir, dir.join("absent-driver.sys"));
+    let report = run_doctor(&probes);
+
+    match &report.config {
+        ConfigCheck::Invalid { problems } => {
+            assert!(problems.contains(&ConfigProblem::Parse), "{problems:?}");
+        }
+        other => panic!("expected invalid config, got {other:?}"),
+    }
+    assert_eq!(report.verdict(), DoctorVerdict::Failed);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn doctor_report_is_repeatable_for_identical_probes() {
     let probes = healthy().with_service(ServiceCheck::Stopped);
     let first = run_doctor(&probes);

@@ -14,8 +14,9 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use adpi_core::traits::Controller;
 use adpi_model::{AuditCategory, AuditEvent, Decision, DomainName, FlowKey, StrategyId};
@@ -33,6 +34,18 @@ pub const DEFAULT_MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 pub const ROTATION_LOCK_FILE: &str = "adaptivedpi.log.rotate";
 /// Возраст lock-файла, после которого его считают брошенным упавшим процессом.
 const ROTATION_LOCK_STALE: Duration = Duration::from_secs(30);
+/// Верхняя граница ответа `log-tail` в байтах.
+///
+/// 8 КиБ оставляют запас до `MAX_FRAME_SIZE` (64 КиБ) даже с JSON-экранированием
+/// и обрезанной строкой.
+pub const LOG_TAIL_MAX_BYTES: usize = 8 * 1024;
+/// Маркер обрезанной строки в `log-tail`.
+const TRUNCATED_MARKER: &str = "…[truncated]";
+/// Имя метрики неудачных записей аудита.
+///
+/// Счётчик увеличивает `AuditController`, когда событие не удалось записать ни
+/// в один канал; значение доступно через его метод без обращения к сети.
+pub const AUDIT_FAILURE_METRIC: &str = "audit.failures";
 
 /// Запись аудита: событие жизненного цикла.
 pub const AUDIT_SERVICE_EVENT_ID: u32 = 2_000;
@@ -237,8 +250,8 @@ impl LogSink for RollingFileLog {
         if current_len > 0 && projected > self.max_bytes {
             // Ротация best effort: при занятом lock или неудачном rename
             // запись всё равно дописывается в текущий файл.
-            if let Some(_lock) = RotationLock::acquire(&self.directory) {
-                self.rotate_locked(&record)?;
+            if let Some(lock) = RotationLock::acquire(&self.directory) {
+                self.rotate_locked(&record, lock.nonce());
             }
         }
 
@@ -249,70 +262,157 @@ impl LogSink for RollingFileLog {
 
 impl RollingFileLog {
     /// Ротирует текущий файл под захваченным lock.
-    fn rotate_locked(&self, record: &str) -> io::Result<()> {
+    ///
+    /// Запись не теряется: если замену выполнить не удалось, файл остаётся на
+    /// месте, а строка дописывается в него. Предыдущий архив при этом не
+    /// удаляется до успешной замены.
+    fn rotate_locked(&self, record: &str, nonce: &str) {
         let path = self.path();
         let current_len = fs::metadata(&path).map_or(0, |metadata| metadata.len());
         let projected = current_len.saturating_add(u64::try_from(record.len()).unwrap_or(u64::MAX));
         if current_len == 0 || projected <= self.max_bytes {
             // Другой writer уже ротировал файл, пока мы ждали lock.
-            return Ok(());
+            return;
         }
 
-        let rotated = self.rotated_path();
-        match fs::remove_file(&rotated) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            // Старый ротированный файл занят: не трогаем текущий.
-            Err(_) => return Ok(()),
+        let _ = replace_rotated(&path, &self.rotated_path(), nonce);
+    }
+}
+
+/// Заменяет архив новым содержимым, сохраняя прежний при неудаче.
+///
+/// Прежний `.1` сначала уводится в уникальный backup: если rename текущего
+/// файла не удался, backup возвращается на место. Удаление архива до
+/// успешной замены потеряло бы единственную предыдущую копию.
+fn replace_rotated(current: &Path, rotated: &Path, nonce: &str) -> io::Result<()> {
+    let backup = backup_path(rotated, nonce);
+    let had_previous = match fs::metadata(rotated) {
+        Ok(metadata) if metadata.is_file() => true,
+        Ok(_) => return Err(io::Error::other("rotated archive is not a file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+
+    if had_previous {
+        // Явная проверка делает поведение одинаковым на всех платформах:
+        // существующий backup не перезаписывается, ротация пропускается.
+        if backup.exists() {
+            return Err(io::Error::other("rotation backup already exists"));
         }
-        match fs::rename(&path, &rotated) {
-            // Файл исчез или занят: ротация подождёт следующей записи,
-            // а эта запись не теряется.
-            Ok(()) | Err(_) => Ok(()),
+        fs::rename(rotated, &backup)?;
+    }
+
+    match fs::rename(current, rotated) {
+        Ok(()) => {
+            if had_previous {
+                let _ = fs::remove_file(&backup);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if had_previous {
+                // Возвращаем прежний архив; при неудаче он остаётся под
+                // backup-именем, то есть данные всё равно не потеряны.
+                let _ = fs::rename(&backup, rotated);
+            }
+            Err(error)
         }
     }
+}
+
+fn backup_path(rotated: &Path, nonce: &str) -> PathBuf {
+    let name = rotated
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(DEFAULT_LOG_FILE);
+    rotated.with_file_name(format!("{name}.old.{nonce}"))
 }
 
 /// Межпроцессная блокировка ротации.
 ///
 /// Блокировка берётся атомарно через `create_new`: второй процесс не ротирует
-/// файл, а просто дописывает запись. Lock, оставленный упавшим процессом,
-/// снимается после [`ROTATION_LOCK_STALE`], иначе ротация остановилась бы
-/// навсегда.
+/// файл, а просто дописывает запись. Владение подтверждается nonce в
+/// содержимом файла: `Drop` и stale-очистка не могут удалить чужой lock.
+/// Lock, оставленный упавшим процессом, снимается после
+/// [`ROTATION_LOCK_STALE`], иначе ротация остановилась бы навсегда.
 struct RotationLock {
     path: PathBuf,
+    nonce: String,
 }
 
 impl RotationLock {
     fn acquire(directory: &Path) -> Option<Self> {
         let path = directory.join(ROTATION_LOCK_FILE);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "pid {}", std::process::id());
-                Some(Self { path })
-            }
+        let nonce = lock_nonce();
+        match create_lock(&path, &nonce) {
+            Ok(()) => Some(Self { path, nonce }),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 if !lock_is_stale(&path) {
                     return None;
                 }
-                // Брошенный lock упавшего процесса: снимаем и пробуем один раз.
-                let _ = fs::remove_file(&path);
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
+                // Брошенный lock снимается, только если его содержимое не
+                // изменилось с момента проверки: иначе его уже перехватили.
+                let observed = fs::read_to_string(&path).unwrap_or_default();
+                if !reclaim_if_unchanged(&path, &observed) {
+                    return None;
+                }
+                create_lock(&path, &nonce)
                     .ok()
-                    .map(|_| Self { path })
+                    .map(|()| Self { path, nonce })
             }
             Err(_) => None,
         }
+    }
+
+    fn nonce(&self) -> &str {
+        &self.nonce
     }
 }
 
 impl Drop for RotationLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Файл мог быть перехвачен как stale или заменён другим процессом:
+        // удаляем только тот lock, который всё ещё принадлежит нашему nonce.
+        let owned = fs::read_to_string(&self.path)
+            .is_ok_and(|content| lock_owned_by(&content, &self.nonce));
+        if owned {
+            let _ = fs::remove_file(&self.path);
+        }
     }
+}
+
+fn create_lock(path: &Path, nonce: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    writeln!(file, "pid {} nonce {nonce}", std::process::id())
+}
+
+/// Содержит ли lock ровно наш nonce.
+///
+/// Сравнивается последний токен файла, а не подстрока: чужой nonce не должен
+/// совпасть с хвостом нашего.
+fn lock_owned_by(content: &str, nonce: &str) -> bool {
+    content.split_whitespace().last() == Some(nonce)
+}
+
+/// Удаляет stale-lock, только если его содержимое не изменилось.
+fn reclaim_if_unchanged(path: &Path, observed: &str) -> bool {
+    match fs::read_to_string(path) {
+        Ok(current) if current == observed => fs::remove_file(path).is_ok(),
+        _ => false,
+    }
+}
+
+/// Уникальный идентификатор владельца lock между процессами и потоками.
+fn lock_nonce() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "{}-{nanos:x}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn lock_is_stale(path: &Path) -> bool {
@@ -327,34 +427,125 @@ fn is_stale_lock_age(age: Duration) -> bool {
     age >= ROTATION_LOCK_STALE
 }
 
+/// Хвост локального лога.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogTail {
+    /// Строки от старых к новым; не-UTF8 заменён, оборванная строка сохранена.
+    pub lines: Vec<String>,
+    /// Сколько строк было доступно до ограничения по количеству.
+    pub available: usize,
+    /// Сколько файлов не удалось прочитать (имена не раскрываются).
+    pub unreadable: usize,
+}
+
 /// Читает последние `lines` строк из ротированного и текущего файла.
 ///
 /// Порядок — от старых к новым: сначала ротированный файл, затем текущий.
-/// Отсутствующие файлы дают пустой список.
-///
-/// # Errors
-///
-/// Ошибка чтения существующего файла.
-pub fn read_tail(directory: &Path, lines: u32) -> io::Result<Vec<String>> {
-    let mut selected = Vec::new();
+/// Файлы читаются как байты, поэтому не-UTF8 и оборванная последняя строка
+/// не ломают весь хвост. Ошибка чтения одного файла увеличивает
+/// [`LogTail::unreadable`]; путь в результат не попадает.
+pub fn read_tail(directory: &Path, lines: u32) -> LogTail {
+    let mut tail = LogTail::default();
     for path in [
         directory.join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}")),
         directory.join(DEFAULT_LOG_FILE),
     ] {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            Err(_) => {
+                tail.unreadable += 1;
+                continue;
+            }
         };
-        selected.extend(
-            text.lines()
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned),
-        );
+        let file_lines = lines_from_bytes(&bytes);
+        tail.available += file_lines.len();
+        tail.lines.extend(file_lines);
     }
     let requested = usize::try_from(lines).unwrap_or(usize::MAX);
-    let start = selected.len().saturating_sub(requested);
-    Ok(selected.split_off(start))
+    let start = tail.lines.len().saturating_sub(requested);
+    tail.lines.drain(..start);
+    tail
+}
+
+fn lines_from_bytes(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let line = match line.last() {
+                Some(b'\r') => &line[..line.len() - 1],
+                _ => line,
+            };
+            (!line.is_empty()).then(|| String::from_utf8_lossy(line).into_owned())
+        })
+        .collect()
+}
+
+/// Ограничивает хвост по строкам и байтам ответа.
+///
+/// Строки идут от старых к новым. Управляющие символы заменяются на `?`,
+/// чтобы JSON-ответ не раздувался экранированием; слишком длинная последняя
+/// строка обрезается по границе символа и помечается.
+#[must_use]
+pub fn bound_tail(lines: &[String], max_lines: usize, max_bytes: usize) -> Vec<String> {
+    if max_lines == 0 || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut selected: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for line in lines.iter().rev() {
+        if selected.len() >= max_lines {
+            break;
+        }
+        let sanitized = sanitize_line(line);
+        let cost = sanitized.len() + 1;
+        if used + cost > max_bytes {
+            if selected.is_empty() {
+                selected.push(truncate_line(&sanitized, max_bytes));
+            }
+            break;
+        }
+        used += cost;
+        selected.push(sanitized);
+    }
+    selected.reverse();
+    selected
+}
+
+fn sanitize_line(line: &str) -> String {
+    line.chars()
+        .map(|character| {
+            if character.is_control() {
+                '?'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn truncate_line(line: &str, max_bytes: usize) -> String {
+    // Маркер, перевод строки и хотя бы один байт полезной нагрузки.
+    if max_bytes < TRUNCATED_MARKER.len() + 2 {
+        return String::new();
+    }
+    if line.len() + TRUNCATED_MARKER.len() < max_bytes {
+        let mut truncated = line.to_owned();
+        truncated.push_str(TRUNCATED_MARKER);
+        return truncated;
+    }
+
+    let budget = max_bytes - TRUNCATED_MARKER.len() - 1;
+    let mut cut = 0usize;
+    for (index, character) in line.char_indices() {
+        if index + character.len_utf8() > budget {
+            break;
+        }
+        cut = index + character.len_utf8();
+    }
+    let mut truncated = line[..cut].to_owned();
+    truncated.push_str(TRUNCATED_MARKER);
+    truncated
 }
 
 /// Каталог rolling-лога по умолчанию.
@@ -485,9 +676,18 @@ impl<L: LogSink, E: EventLogSink> AuditLogger<L, E> {
 ///
 /// Это адаптер и общий путь лога, а не полная production-композиция
 /// Pipeline: селектор, адаптер и цикл обработки собираются отдельно.
+///
+/// Запись синхронная: на каждое событие вызывающий поток делает append в файл
+/// и, если Event Log подключён, вызывает sink, удерживая внутренний `Mutex`.
+/// Поэтому адаптер `Send + Sync` только когда `C`, `L` и `E` тоже `Send`, а
+/// события сериализуются. Ограниченная асинхронная очередь в этом проходе не
+/// вводится: без backpressure и join-контракта при завершении она может
+/// молча терять записи. Вместо неё отказы считает
+/// [`AUDIT_FAILURE_METRIC`] и доступны через [`AuditController::audit_failures`].
 pub struct AuditController<C, L: LogSink, E: EventLogSink> {
     inner: C,
     logger: Mutex<AuditLogger<L, E>>,
+    failures: AtomicU64,
 }
 
 impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
@@ -506,6 +706,7 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
         Self {
             inner,
             logger: Mutex::new(AuditLogger::new(log, events, policy)),
+            failures: AtomicU64::new(0),
         }
     }
 
@@ -521,6 +722,15 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
     /// Возвращает значение из Event Log sink под блокировкой.
     pub fn with_events<T>(&self, read: impl FnOnce(&E) -> T) -> T {
         read(self.lock().events())
+    }
+
+    /// Возвращает число событий, которые не удалось записать в аудит.
+    ///
+    /// Значение соответствует метрике [`AUDIT_FAILURE_METRIC`] и не сбрасывается
+    /// автоматически.
+    #[must_use]
+    pub fn audit_failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> MutexGuard<'_, AuditLogger<L, E>> {
@@ -543,8 +753,11 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
     }
 
     fn observe(&self, event: &AuditEvent) {
-        // Fail-open: сбой аудита не должен останавливать обработку трафика.
-        let _ = self.record(event);
+        // Fail-open: сбой аудита не останавливает обработку трафика, но
+        // учитывается счётчиком, а не проглатывается молча.
+        if self.record(event).is_err() {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.observe(event);
     }
 
@@ -824,6 +1037,106 @@ mod tests {
             ROTATION_LOCK_STALE - Duration::from_secs(1)
         ));
         assert!(is_stale_lock_age(ROTATION_LOCK_STALE));
+    }
+
+    #[test]
+    fn lock_ownership_matches_the_exact_nonce_not_a_substring() {
+        assert!(lock_owned_by("pid 1 nonce 12-abc-0", "12-abc-0"));
+        assert!(!lock_owned_by("pid 1 nonce 12-abc-0", "2-abc-0"));
+        assert!(!lock_owned_by("pid 1 nonce other", "12-abc-0"));
+    }
+
+    #[test]
+    fn rotation_lock_drop_does_not_remove_another_owners_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-owner-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lock = RotationLock::acquire(&dir).expect("lock is free");
+        let path = dir.join(ROTATION_LOCK_FILE);
+        fs::write(&path, "pid 1 nonce other-owner").unwrap();
+        drop(lock);
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "pid 1 nonce other-owner",
+            "drop must not remove a lock it no longer owns"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_reclaim_only_removes_the_observed_lock_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-reclaim-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(ROTATION_LOCK_FILE);
+
+        fs::write(&path, "pid 1 nonce a").unwrap();
+        assert!(reclaim_if_unchanged(&path, "pid 1 nonce a"));
+        assert!(!path.exists());
+
+        fs::write(&path, "pid 1 nonce a").unwrap();
+        assert!(!reclaim_if_unchanged(&path, "pid 2 nonce b"));
+        assert!(path.exists(), "a changed lock must not be removed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_rotation_restores_the_previous_archive() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-archive-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let current = dir.join(DEFAULT_LOG_FILE);
+        let rotated = dir.join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}"));
+        fs::write(&rotated, "old archive\n").unwrap();
+
+        // Текущего файла нет: rename не удастся, архив обязан остаться.
+        let result = replace_rotated(&current, &rotated, "nonce");
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&rotated).unwrap(), "old archive\n");
+        assert!(!dir
+            .join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}.old.nonce"))
+            .exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_replaces_the_archive_and_removes_the_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-replace-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let current = dir.join(DEFAULT_LOG_FILE);
+        let rotated = dir.join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}"));
+        fs::write(&current, "new archive\n").unwrap();
+        fs::write(&rotated, "old archive\n").unwrap();
+
+        replace_rotated(&current, &rotated, "nonce").unwrap();
+
+        assert!(!current.exists());
+        assert_eq!(fs::read_to_string(&rotated).unwrap(), "new archive\n");
+        assert!(!dir
+            .join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}.old.nonce"))
+            .exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn line_unique() -> u64 {

@@ -17,7 +17,7 @@ use adpi_ipc::{
     MAX_FRAME_SIZE, PROTOCOL_VERSION,
 };
 use adpi_model::DomainName;
-use adpi_win::audit::read_tail;
+use adpi_win::audit::{bound_tail, read_tail, LOG_TAIL_MAX_BYTES};
 use adpi_win::doctor::{
     ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, ServiceCheck,
 };
@@ -522,6 +522,24 @@ impl ServiceApp {
     }
 }
 
+/// Возвращает Unix-миллисекунды из строки `t=<secs> message`.
+fn memory_timestamp(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix("t=")?;
+    let (seconds, _) = rest.split_once(' ')?;
+    seconds
+        .parse::<u64>()
+        .ok()
+        .map(|value| value.saturating_mul(1_000))
+}
+
+/// Возвращает `timestamp_ms` из JSON-строки аудита, если она целая.
+fn json_timestamp(line: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(line)
+        .ok()?
+        .get("timestamp_ms")?
+        .as_u64()
+}
+
 fn state_name(state: ServiceState) -> &'static str {
     match state {
         ServiceState::Stopped => "stopped",
@@ -541,7 +559,8 @@ impl App for ServiceApp {
         // конфликты и fail-open она не наблюдает, поэтому непроверенное
         // остаётся неизвестным, а не выдаётся за успех.
         let service = match lock(&self.host).state() {
-            ServiceState::Running | ServiceState::Paused => ServiceCheck::Running,
+            ServiceState::Running => ServiceCheck::Running,
+            ServiceState::Paused => ServiceCheck::Paused,
             ServiceState::Stopped | ServiceState::Stopping => ServiceCheck::Stopped,
         };
         let report = DoctorReport {
@@ -620,23 +639,49 @@ impl App for ServiceApp {
     }
 
     fn log_tail(&self, lines: u32) -> AppResult {
-        if let Some(directory) = &self.log_dir {
-            let selected = read_tail(directory, lines)
-                .map_err(|failure| error("log_read_failed", failure.to_string()))?;
-            return Ok(json!({
-                "lines": selected,
-                "available": selected.len(),
-                "source": "rolling_log",
-            }));
-        }
-
-        let log = lock(&self.log);
         let requested = usize::try_from(lines).unwrap_or(usize::MAX);
-        let selected: Vec<String> = log.iter().rev().take(requested).rev().cloned().collect();
+        let mut available = 0usize;
+        let mut unreadable = 0usize;
+        let mut merged: Vec<(Option<u64>, String)> = Vec::new();
+
+        let memory_used = {
+            let log = lock(&self.log);
+            available += log.len();
+            for line in log.iter().rev().take(requested).rev() {
+                merged.push((memory_timestamp(line), line.clone()));
+            }
+            !log.is_empty()
+        };
+
+        let rolling_used = match &self.log_dir {
+            Some(directory) => {
+                let tail = read_tail(directory, lines);
+                available += tail.available;
+                unreadable += tail.unreadable;
+                for line in tail.lines {
+                    merged.push((json_timestamp(&line), line));
+                }
+                tail.available > 0
+            }
+            None => false,
+        };
+
+        // Сначала известные метки времени по возрастанию, затем строки без
+        // метки (например, оборванный JSON) — они самые свежие в файле.
+        merged.sort_by_key(|(timestamp, _)| (timestamp.is_none(), timestamp.unwrap_or(0)));
+        let lines: Vec<String> = merged.into_iter().map(|(_, line)| line).collect();
+        let selected = bound_tail(&lines, requested, LOG_TAIL_MAX_BYTES);
+        let source = match (memory_used, rolling_used) {
+            (true, true) => "memory+rolling_log",
+            (false, true) => "rolling_log",
+            _ => "memory",
+        };
+
         Ok(json!({
             "lines": selected,
-            "available": log.len(),
-            "source": "memory",
+            "available": available,
+            "source": source,
+            "unreadable": unreadable,
         }))
     }
 

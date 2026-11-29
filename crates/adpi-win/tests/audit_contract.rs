@@ -4,20 +4,22 @@
 //! source is registered and no Event Log handle is opened.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use adpi_core::selection::{SelectionPolicy, SelectorController};
 use adpi_core::traits::Controller;
 use adpi_model::{AuditCategory, AuditEvent, Decision, DomainName, FlowKey, Protocol, StrategyId};
 use adpi_win::audit::{
-    audit_event_id, read_tail, AuditController, AuditLogger, LogSink, PrivacyPolicy,
+    audit_event_id, bound_tail, read_tail, AuditController, AuditLogger, LogSink, PrivacyPolicy,
     RollingFileLog, AUDIT_CLASSIFICATION_EVENT_ID, AUDIT_CONFIGURATION_EVENT_ID,
     AUDIT_DECISION_EVENT_ID, AUDIT_FAULT_EVENT_ID, AUDIT_OBSERVATION_EVENT_ID,
-    AUDIT_SERVICE_EVENT_ID, DEFAULT_MAX_LOG_BYTES, ROTATION_LOCK_FILE,
+    AUDIT_SERVICE_EVENT_ID, DEFAULT_LOG_FILE, DEFAULT_MAX_LOG_BYTES, LOG_TAIL_MAX_BYTES,
+    ROTATION_LOCK_FILE,
 };
 use adpi_win::eventlog::{
     format_utc_ms, EventLevel, MemoryEventLog, EVENT_SOURCE, IPC_ERROR_EVENT_ID,
@@ -123,7 +125,7 @@ fn rolling_line_and_event_log_record_share_source_level_and_utc() {
         .record(&sample_event(1_700_000_000_123, AuditCategory::Fault))
         .unwrap();
 
-    let line = read_tail(&dir, 1).unwrap().pop().unwrap();
+    let line = read_tail(&dir, 1).lines.pop().unwrap();
     let record = &logger.events().records()[0];
 
     assert_eq!(record.source, EVENT_SOURCE);
@@ -215,11 +217,11 @@ fn tail_reads_rotated_and_current_lines_in_order() {
     log.write_line(&second).unwrap();
     log.write_line(&third).unwrap();
 
-    assert_eq!(
-        read_tail(&dir, 10).unwrap(),
-        vec![second.clone(), third.clone()]
-    );
-    assert_eq!(read_tail(&dir, 1).unwrap(), vec![third]);
+    let tail = read_tail(&dir, 10);
+    assert_eq!(tail.lines, vec![second.clone(), third.clone()]);
+    // Хранятся ровно два файла: один архив и текущий, первый архив вытеснен.
+    assert_eq!(tail.available, 2);
+    assert_eq!(read_tail(&dir, 1).lines, vec![third]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -229,6 +231,9 @@ struct Counters {
     observed: AtomicUsize,
     completed: AtomicUsize,
     failures: AtomicUsize,
+    successes: AtomicUsize,
+    decided_at: Mutex<Vec<Duration>>,
+    last_success: Mutex<Option<(String, String, Duration)>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -241,8 +246,38 @@ impl Controller for RecordingController {
         Decision::Direct
     }
 
+    fn decide_at(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: Option<&DomainName>,
+        now: Duration,
+    ) -> Decision {
+        self.counters
+            .decided_at
+            .lock()
+            .expect("decided_at lock")
+            .push(now);
+        Decision::Probe(StrategyId::new("tls_split"))
+    }
+
     fn observe(&self, _event: &AuditEvent) {
         self.counters.observed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_success(
+        &mut self,
+        _flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        _now: Duration,
+    ) {
+        self.counters.successes.fetch_add(1, Ordering::Relaxed);
+        *self.counters.last_success.lock().expect("success lock") = Some((
+            domain.as_str().to_owned(),
+            strategy.as_str().to_owned(),
+            latency,
+        ));
     }
 
     fn complete_flow(&mut self, _flow: &FlowKey) {
@@ -310,7 +345,7 @@ fn a_fail_open_decision_writes_one_redacted_rolling_log_line() {
 
     adapter.observe(&sample_event(1_700_000_000_123, AuditCategory::Fault));
 
-    let lines = read_tail(&dir, 10).unwrap();
+    let lines = read_tail(&dir, 10).lines;
     assert_eq!(lines.len(), 1, "one decision must produce one line");
     assert!(!lines[0].contains("blocked.example"), "{}", lines[0]);
     assert!(!lines[0].contains("203.0.113.7"), "{}", lines[0]);
@@ -322,4 +357,137 @@ fn a_fail_open_decision_writes_one_redacted_rolling_log_line() {
     assert_eq!(record.level, EventLevel::Error);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Debug)]
+struct FailingLog;
+
+impl LogSink for FailingLog {
+    fn write_line(&mut self, _line: &str) -> io::Result<()> {
+        Err(io::Error::other("disk is full"))
+    }
+}
+
+#[test]
+fn audit_controller_forwards_decide_at_and_record_success() {
+    let dir = temp_dir("decide-at");
+    let counters = Arc::new(Counters::default());
+    let inner = RecordingController {
+        counters: Arc::clone(&counters),
+    };
+    let mut adapter = AuditController::new(
+        inner,
+        RollingFileLog::new(&dir, DEFAULT_MAX_LOG_BYTES),
+        MemoryEventLog::default(),
+    );
+    let flow = sample_flow();
+    let domain = DomainName::parse("blocked.example").unwrap();
+    let strategy = StrategyId::new("tls_split");
+
+    let decision = adapter.decide_at(&flow, Some(&domain), Duration::from_secs(7));
+    assert_eq!(decision, Decision::Probe(strategy.clone()));
+
+    adapter.record_success(
+        &flow,
+        &domain,
+        &strategy,
+        Duration::from_millis(5),
+        Duration::from_secs(8),
+    );
+
+    assert_eq!(
+        *counters.decided_at.lock().expect("decided_at lock"),
+        vec![Duration::from_secs(7)]
+    );
+    assert_eq!(counters.successes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        *counters.last_success.lock().expect("success lock"),
+        Some((
+            "blocked.example".to_owned(),
+            "tls_split".to_owned(),
+            Duration::from_millis(5),
+        ))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_failures_are_counted_and_do_not_block_the_inner_controller() {
+    let counters = Arc::new(Counters::default());
+    let inner = RecordingController {
+        counters: Arc::clone(&counters),
+    };
+    let adapter = AuditController::new(inner, FailingLog, MemoryEventLog::default());
+
+    adapter.observe(&sample_event(1, AuditCategory::Fault));
+
+    assert_eq!(adapter.audit_failures(), 1);
+    assert_eq!(counters.observed.load(Ordering::Relaxed), 1);
+    assert_eq!(adapter.with_events(|events| events.records().len()), 1);
+    assert_eq!(adpi_win::audit::AUDIT_FAILURE_METRIC, "audit.failures");
+}
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+#[test]
+fn audit_controller_is_send_and_sync_when_its_parts_are() {
+    assert_send_sync::<AuditController<RecordingController, RollingFileLog, MemoryEventLog>>();
+}
+
+#[test]
+fn read_tail_survives_non_utf8_and_torn_lines() {
+    let dir = temp_dir("bytes");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"{\"timestamp_ms\":1}\n");
+    bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    bytes.extend_from_slice(b"torn record");
+    std::fs::write(dir.join(DEFAULT_LOG_FILE), bytes).unwrap();
+
+    let tail = read_tail(&dir, 10);
+
+    assert_eq!(tail.lines.len(), 3, "{:?}", tail.lines);
+    assert!(tail.lines[1].contains('\u{FFFD}'), "{:?}", tail.lines[1]);
+    assert_eq!(tail.lines[2], "torn record");
+    assert_eq!(tail.available, 3);
+    assert_eq!(tail.unreadable, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_tail_counts_unreadable_files_without_failing_the_tail() {
+    let dir = temp_dir("unreadable");
+    std::fs::create_dir_all(dir.join(DEFAULT_LOG_FILE)).unwrap();
+    std::fs::write(dir.join(format!("{DEFAULT_LOG_FILE}.1")), "kept\n").unwrap();
+
+    let tail = read_tail(&dir, 10);
+
+    assert_eq!(tail.lines, vec!["kept".to_owned()]);
+    assert_eq!(tail.available, 1);
+    assert_eq!(tail.unreadable, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bound_tail_limits_lines_bytes_and_control_characters() {
+    let short = vec!["a".repeat(10), "b".repeat(10), "c".repeat(10)];
+
+    assert_eq!(
+        bound_tail(&short, 2, 100),
+        vec!["b".repeat(10), "c".repeat(10)]
+    );
+
+    let long = "x".repeat(LOG_TAIL_MAX_BYTES * 2);
+    let selected = bound_tail(&[long], 10, LOG_TAIL_MAX_BYTES);
+    assert_eq!(selected.len(), 1);
+    assert!(
+        selected[0].len() <= LOG_TAIL_MAX_BYTES,
+        "{} bytes",
+        selected[0].len()
+    );
+    assert!(selected[0].ends_with("[truncated]"), "{}", selected[0]);
+
+    assert_eq!(bound_tail(&["a\u{7}b".to_owned()], 10, 100), vec!["a?b"]);
 }
