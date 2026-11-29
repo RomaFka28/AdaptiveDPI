@@ -1,6 +1,6 @@
 //! Named pipe сервер и клиент для локального IPC AdaptiveDPI.
 //!
-//! Канал создаётся только как \.pipeAdaptiveDPI.<SID>. DACL разрешает ровно
+//! Канал создаётся только как `\\.\pipe\AdaptiveDPI.<SID>`. DACL разрешает ровно
 //! SID владельца и группу Administrators, наследование ACE запрещено, удалённые
 //! клиенты отклоняются флагом PIPE_REJECT_REMOTE_CLIENTS, а после первого кадра
 //! сервер дополнительно проверяет impersonation token клиента и передаёт

@@ -97,6 +97,46 @@ fn virtual_service_accounts_are_rejected_as_the_configured_owner() {
 }
 
 #[test]
+fn the_bare_nt_service_authority_is_a_service_account() {
+    // Structural rule: S-1-5-80 is the NT SERVICE authority itself and is not
+    // a user account even without subauthorities. Every textual form of that
+    // SID must be rejected as a configured owner, not just "S-1-5-80-...".
+    for sid in ["S-1-5-80", "S-1-5-080", "s-1-5-80"] {
+        assert!(is_service_account(sid), "{sid} must be a service account");
+        let canonical = adpi_ipc::canonicalize_sid(sid).expect("valid SID");
+        assert_eq!(canonical, "S-1-5-80");
+
+        for (explicit, file) in [(Some(sid), None), (None, Some(sid))] {
+            let error = resolve_owner_sid(explicit, file, OWNER)
+                .expect_err("the NT SERVICE authority cannot own the user pipe");
+            assert!(
+                matches!(
+                    error,
+                    OwnerSidError::ServiceAccountNotAllowed(ref found) if *found == canonical
+                ),
+                "expected ServiceAccountNotAllowed for {sid}, got {error:?}"
+            );
+        }
+        assert!(matches!(
+            resolve_owner_sid(None, None, sid),
+            Err(OwnerSidError::ServiceAccountNotAllowed(found)) if found == canonical
+        ));
+    }
+}
+
+#[test]
+fn neighbouring_authorities_are_not_matched_by_prefix() {
+    for sid in ["S-1-5-81", "S-1-5-800", "S-1-5-801", "S-1-5-8"] {
+        assert!(
+            !is_service_account(sid),
+            "{sid} is not an NT SERVICE account and must not be classified by prefix"
+        );
+    }
+    assert!(is_service_account("S-1-5-80-1"));
+    assert!(is_service_account("S-1-5-80-0000-0000-0000-0000-5"));
+}
+
+#[test]
 fn group_sids_are_rejected_even_when_the_owner_is_explicit() {
     for sid in [
         "S-1-5-32-544",

@@ -26,7 +26,8 @@ use adpi_win::eventlog::{
     SERVICE_STARTED_EVENT_ID, SERVICE_STOPPED_EVENT_ID,
 };
 use adpi_win::ipc_server::{
-    current_user_sid, validate_owner_is_user_sid, PipeServer, PipeStopHandle, DEFAULT_MAX_INSTANCES,
+    current_user_sid, validate_owner_is_user_sid, ClientIdentity, PipeServer, PipeStopHandle,
+    DEFAULT_MAX_INSTANCES,
 };
 use adpi_win::owner_file::{read_owner_sid, OwnerFilePolicy};
 use adpi_win::service::{self, ControlHandle, Lifecycle, SERVICE_NAME};
@@ -81,6 +82,16 @@ impl MaintenanceControl for ControlMaintenance {
     fn resume(&self) -> Result<(), String> {
         self.handle.resume().map_err(|error| error.to_string())
     }
+}
+
+/// Обрабатывает один запрос клиента с правами проверенной identity.
+///
+/// Функция вынесена из замыкания, чтобы тест мог обернуть production-путь и
+/// проверить состояние хоста в момент обслуживания первого клиента, не
+/// подменяя dispatch.
+fn serve_request(app: &Arc<ServiceApp>, payload: &[u8], identity: &ClientIdentity) -> Vec<u8> {
+    let authority = Authority::from_identity(identity.is_owner, identity.is_admin);
+    dispatch_payload_for(app.as_ref(), payload, authority)
 }
 
 /// SCM lifecycle поверх ServiceHost, IPC-сервера и Event Log.
@@ -178,6 +189,7 @@ impl WindowsLifecycle {
             app,
             server,
             Some(Arc::new(ControlMaintenance { handle: control })),
+            serve_request,
         )
     }
 
@@ -185,13 +197,19 @@ impl WindowsLifecycle {
     ///
     /// Это единственный путь, которым сервисный бинарник запускает транспорт,
     /// поэтому тест вызывает его же: состояние Running и запись в лог
-    /// проверяются на production-коде, а не на копии.
-    fn start_bound(
+    /// проверяются на production-коде, а не на копии. `handler` — та же
+    /// `serve_request`, которой пользуется бинарник; тест оборачивает её,
+    /// чтобы наблюдать состояние хоста изнутри обработки первого запроса.
+    fn start_bound<H>(
         &mut self,
         app: Arc<ServiceApp>,
         server: PipeServer,
         maintenance: Option<Arc<dyn MaintenanceControl>>,
-    ) -> Result<(), String> {
+        handler: H,
+    ) -> Result<(), String>
+    where
+        H: Fn(&Arc<ServiceApp>, &[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
+    {
         if let Some(control) = maintenance {
             app.attach_maintenance(control);
         }
@@ -211,8 +229,7 @@ impl WindowsLifecycle {
             .spawn(move || {
                 let result = server.run(move |payload, identity| {
                     handler_app.note_ipc_request();
-                    let authority = Authority::from_identity(identity.is_owner, identity.is_admin);
-                    let response = dispatch_payload_for(handler_app.as_ref(), payload, authority);
+                    let response = handler(&handler_app, payload, identity);
                     if handler_app.shutdown_requested() {
                         handler_stop.request();
                     }
@@ -385,8 +402,25 @@ mod tests {
         );
 
         let app = Arc::new(ServiceApp::new(Some(name.clone())));
+        // Observed from inside the handler that serves the first request: the
+        // transport must never see a Stopped host, even if the client connects
+        // before startup returned.
+        let served_state: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let handler_state = Arc::clone(&served_state);
+        let handler = move |app: &Arc<ServiceApp>, payload: &[u8], identity: &ClientIdentity| {
+            let state = App::status(app.as_ref()).expect("status succeeds")["state"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned();
+            assert_eq!(
+                state, "running",
+                "the first served request must observe a Running ServiceHost"
+            );
+            *handler_state.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
+            serve_request(app, payload, identity)
+        };
         lifecycle
-            .start_bound(Arc::clone(&app), server, None)
+            .start_bound(Arc::clone(&app), server, None, handler)
             .expect("startup succeeds");
 
         let status = App::status(app.as_ref()).expect("status succeeds");
@@ -424,6 +458,14 @@ mod tests {
         assert_eq!(
             response.result.expect("status succeeds")["state"],
             serde_json::json!("running")
+        );
+        assert_eq!(
+            served_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_deref(),
+            Some("running"),
+            "the handler must have served the request while the host was Running"
         );
         drop(client);
 

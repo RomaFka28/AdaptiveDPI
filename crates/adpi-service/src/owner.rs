@@ -54,9 +54,14 @@ impl std::error::Error for OwnerSidError {}
 /// Возвращает true для встроенных и виртуальных сервисных аккаунтов.
 ///
 /// Встроенные аккаунты — S-1-5-18 (LocalSystem), S-1-5-19 (LocalService) и
-/// S-1-5-20 (NetworkService); виртуальные аккаунты — S-1-5-80-* (например,
-/// NT SERVICE\TrustedInstaller). Ни один из них не является интерактивным
-/// пользователем, поэтому они не могут быть настроенным owner.sid.
+/// S-1-5-20 (NetworkService); виртуальные аккаунты — вся ветка NT SERVICE
+/// (S-1-5-80 с любыми subauthorities, например
+/// NT SERVICE\TrustedInstaller). Сама authority S-1-5-80 без subauthorities
+/// тоже не пользовательский аккаунт. Ни один из этих SID не является
+/// интерактивным пользователем, поэтому они не могут быть настроенным
+/// owner.sid. Соседние authority (S-1-5-8, S-1-5-81, S-1-5-800) не
+/// затрагиваются: сравнение идёт по целым компонентам SID, а не по префиксу
+/// строки.
 #[must_use]
 pub fn is_service_account(sid: &str) -> bool {
     let Some(canonical) = adpi_ipc::canonicalize_sid(sid) else {
@@ -64,7 +69,7 @@ pub fn is_service_account(sid: &str) -> bool {
     };
     matches!(
         canonical.as_str(),
-        SYSTEM_SID | LOCAL_SERVICE_SID | NETWORK_SERVICE_SID
+        SYSTEM_SID | LOCAL_SERVICE_SID | NETWORK_SERVICE_SID | "S-1-5-80"
     ) || canonical.starts_with("S-1-5-80-")
 }
 
