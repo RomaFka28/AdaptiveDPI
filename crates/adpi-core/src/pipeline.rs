@@ -4,6 +4,7 @@
 //! пакет без изменений. Pipeline не знает о Windows, драйвере, сети и времени
 //! ожидания: все порты приходят из traits, поэтому тесты полностью детерминированы.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -42,7 +43,7 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     controller: Policy,
     flows: FlowTable,
     direct_flows: HashMap<FlowKey, Duration>,
-    pending_handshakes: HashMap<FlowKey, u32>,
+    pending_handshakes: HashMap<FlowKey, Duration>,
     paused: bool,
     shutdown: bool,
 }
@@ -148,15 +149,14 @@ where
         &mut self.controller
     }
 
-    /// Удаляет pins потоков, которых больше нет в FlowTable.
+    /// Удаляет pins handshake-потоков, неактивных дольше flow TTL.
     pub fn prune_pending_handshakes(&mut self) {
         let now = self.clock.now();
-        let flows = &self.flows;
         let expired: Vec<FlowKey> = self
             .pending_handshakes
-            .keys()
-            .filter(|flow| flows.lookup(flow, now).is_none())
-            .copied()
+            .iter()
+            .filter(|(_, last_seen)| now.saturating_sub(**last_seen) >= self.config.flow_ttl)
+            .map(|(flow, _)| *flow)
             .collect();
         for flow in expired {
             self.controller.complete_flow(&flow);
@@ -214,6 +214,7 @@ where
         let packet = match self.source.recv() {
             Ok(Some(packet)) => packet,
             Ok(None) => {
+                self.shutdown = true;
                 self.release_all_pins();
                 return Ok(PipelineStep::Shutdown);
             }
@@ -231,9 +232,6 @@ where
         packet: PacketRecord,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         let started = self.clock.now();
-        if self.pending_handshakes.len() > self.config.flow_capacity {
-            self.prune_pending_handshakes();
-        }
         let view = match PacketView::parse(&packet.bytes, &packet.addr) {
             Ok(view) => view,
             Err(_) => {
@@ -273,7 +271,9 @@ where
             Some(tcp) => (tcp.header.seq, tcp.payload),
             None => return self.forward(packet),
         };
-        if self.pending_handshakes.contains_key(&key) {
+        if let Entry::Occupied(mut entry) = self.pending_handshakes.entry(key) {
+            entry.insert(started);
+            let _ = self.flows.get_or_create(key, started);
             return self.forward(packet);
         }
         let mut update = match self.flows.get_or_create(key, started) {
@@ -312,18 +312,16 @@ where
         if self.config.handshake_budget.is_zero() || elapsed > self.config.handshake_budget {
             self.metrics.increment("pipeline.time_budget_exceeded", 1);
             self.flows.remove(&key);
-            if self.config.flow_capacity > 0
-                && !self.direct_flows.contains_key(&key)
-                && self.direct_flows.len() >= self.config.flow_capacity
-            {
-                if let Some((oldest, _)) = self.direct_flows.iter().min_by_key(|(_, until)| **until)
-                {
-                    let oldest = *oldest;
-                    self.direct_flows.remove(&oldest);
-                }
-            }
-            self.direct_flows
-                .insert(key, started.saturating_add(self.config.flow_ttl));
+            self.mark_direct(key, started);
+            return self.forward(packet);
+        }
+
+        if self.pending_handshakes.len() >= self.config.flow_capacity {
+            self.prune_pending_handshakes();
+        }
+        if self.pending_handshakes.len() >= self.config.flow_capacity {
+            self.metrics.increment("pipeline.handshake_overflow", 1);
+            self.mark_direct(key, started);
             return self.forward(packet);
         }
 
@@ -340,13 +338,27 @@ where
 
         let plan = strategy.apply(&view);
         self.record_decision(&key, &domain, &strategy_id, "strategy_applied");
-        self.pending_handshakes.insert(key, seq);
+        self.pending_handshakes.insert(key, started);
         let result = self.inject(plan);
         if !matches!(&result, Ok(PipelineStep::Injected(_))) {
             self.controller.complete_flow(&key);
             self.pending_handshakes.remove(&key);
         }
         result
+    }
+
+    fn mark_direct(&mut self, key: FlowKey, now: Duration) {
+        if self.config.flow_capacity > 0
+            && !self.direct_flows.contains_key(&key)
+            && self.direct_flows.len() >= self.config.flow_capacity
+        {
+            if let Some((oldest, _)) = self.direct_flows.iter().min_by_key(|(_, until)| **until) {
+                let oldest = *oldest;
+                self.direct_flows.remove(&oldest);
+            }
+        }
+        self.direct_flows
+            .insert(key, now.saturating_add(self.config.flow_ttl));
     }
 
     fn forward(
