@@ -28,7 +28,7 @@ mod windows {
 
     pub(super) fn main() -> ExitCode {
         match service::start_dispatcher(SERVICE_NAME, adpi_service::windows::service_body) {
-            Ok(()) if adpi_service::windows::runtime_failed() => ExitCode::from(1),
+            Ok(()) if adpi_service::windows::service_failed() => ExitCode::from(1),
             Ok(()) => ExitCode::SUCCESS,
             Err(ServiceRunError::NotStartedByScm) => {
                 eprintln!(

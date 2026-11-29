@@ -380,7 +380,10 @@ fn a_fatal_close_is_surfaced_and_never_reports_a_normal_stop() {
 #[test]
 fn control_only_attachment_cannot_replace_an_owner_attached_data_path() {
     let log = Log::default();
-    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+    let owner = FakeOwner::new(log.clone(), CloseOutcome::Closed);
+    let control = owner.status();
+    let app = Arc::new(ServiceApp::new(None));
+    app.attach_owned_data_path(Box::new(owner));
     let replacement = FakeStatus::new(Log::default(), CloseOutcome::Closed);
 
     let error = app
@@ -390,12 +393,29 @@ fn control_only_attachment_cannot_replace_an_owner_attached_data_path() {
     assert!(control.open(), "the original owner must stay attached");
     assert!(!control.paused());
 
+    app.service_start().expect("service starts");
     app.service_stop()
         .expect("service stops the original owner");
     assert!(
         log.index("owner.joined").is_some(),
         "the original packet owner must still be joined"
     );
+}
+
+#[test]
+fn control_only_attachment_is_rejected_while_the_host_is_running() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+    let replacement = FakeStatus::new(Log::default(), CloseOutcome::Closed);
+
+    let error = app
+        .attach_control_only(Arc::new(replacement))
+        .expect_err("a running host cannot accept a control-only path");
+    assert_eq!(error, DataPathAttachError::HostActive);
+
+    let status = status(&app);
+    assert_eq!(status["pipeline"], serde_json::json!("not_attached"));
+    assert_eq!(status["applied"], serde_json::json!(false));
 }
 
 #[test]

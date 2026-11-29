@@ -220,6 +220,12 @@ pub trait Lifecycle {
     fn pause(&mut self) -> Result<(), String>;
     /// Выключает maintenance direct mode.
     fn resume(&mut self) -> Result<(), String>;
+    /// Вызывается после успешной публикации Running в SCM.
+    ///
+    /// Lifecycle использует hook, чтобы отличить подтверждённый Running от
+    /// простого возврата `start`: ошибка публикации статуса остаётся
+    /// startup-сбоем, а не runtime-сбоем.
+    fn running(&mut self) {}
     /// Возвращает true, если IPC запросил остановку.
     fn shutdown_requested(&self) -> bool {
         false
@@ -308,7 +314,9 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             return Err(ServiceRunError::Lifecycle(message));
         }
         self.state = RuntimeState::Running;
-        self.report(RuntimeStatus::running())
+        self.report(RuntimeStatus::running())?;
+        self.lifecycle.running();
+        Ok(())
     }
 
     /// Обрабатывает control event.

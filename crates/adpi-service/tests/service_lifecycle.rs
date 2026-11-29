@@ -6,17 +6,21 @@
 
 use adpi_service::{FakeControl, ServiceHost};
 use adpi_win::service::{
-    registration, ControlEvent, Lifecycle, LifecycleDriver, RuntimeState, RuntimeStatus, StartType,
-    StatusReporter,
+    registration, ControlEvent, Lifecycle, LifecycleDriver, RuntimeState, RuntimeStatus,
+    ServiceRunError, StartType, StatusReporter,
 };
 
 #[derive(Default)]
 struct RecordingReporter {
     statuses: Vec<RuntimeStatus>,
+    fail_running: bool,
 }
 
 impl StatusReporter for RecordingReporter {
     fn report(&mut self, status: RuntimeStatus) -> Result<(), String> {
+        if self.fail_running && status.state == RuntimeState::Running {
+            return Err("simulated Running status failure".to_owned());
+        }
         self.statuses.push(status);
         Ok(())
     }
@@ -27,6 +31,7 @@ struct RecordingLifecycle {
     calls: Vec<&'static str>,
     fail_start: bool,
     shutdown_requested: bool,
+    running_calls: usize,
 }
 
 impl Lifecycle for RecordingLifecycle {
@@ -57,6 +62,10 @@ impl Lifecycle for RecordingLifecycle {
     fn resume(&mut self) -> Result<(), String> {
         self.calls.push("resume");
         Ok(())
+    }
+
+    fn running(&mut self) {
+        self.running_calls += 1;
     }
 
     fn shutdown_requested(&self) -> bool {
@@ -211,6 +220,27 @@ fn shutdown_requested_is_exposed_to_the_service_loop() {
     let driver = LifecycleDriver::new(RecordingReporter::default(), lifecycle);
 
     assert!(driver.shutdown_requested());
+}
+
+#[test]
+fn running_hook_fires_only_after_the_running_status_is_published() {
+    let mut driver =
+        LifecycleDriver::new(RecordingReporter::default(), RecordingLifecycle::default());
+    driver.begin().expect("start succeeds");
+    assert_eq!(driver.lifecycle().running_calls, 1);
+
+    let reporter = RecordingReporter {
+        fail_running: true,
+        ..RecordingReporter::default()
+    };
+    let mut driver = LifecycleDriver::new(reporter, RecordingLifecycle::default());
+    let error = driver.begin().expect_err("Running publication fails");
+    assert!(matches!(error, ServiceRunError::Status(_)));
+    assert_eq!(
+        driver.lifecycle().running_calls,
+        0,
+        "started must not be confirmed when SCM never received Running"
+    );
 }
 
 #[test]

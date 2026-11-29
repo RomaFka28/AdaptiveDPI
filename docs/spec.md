@@ -130,7 +130,7 @@ WinDivert по умолчанию удаляет перехваченный па
 
 Мутирующие команды (config apply, domains add/remove, pause, resume, shutdown) требуют членства в Administrators и возвращают access_denied остальным. Владение каналом не даёт права менять состояние: неадминистратор-владелец остаётся read-only.
 
-В этой сборке packet pipeline не подключён. Установленная служба открывает FileConfigStore до привязки pipe: config apply проверяет и применяет TOML-кандидат в control-plane-снимок, но отвечает applied=false, потому что трафик не меняется; domains add/remove отклоняются кодом config_store_authoritative, а probe возвращает probe_unavailable. Ответ storage=memory_only относится только к автономному приложению без FileConfigStore.
+Служба открывает FileConfigStore, затем запускает production data path до публикации SCM Running, если install root содержит WinDivert.dll и WinDivert64.sys. При успешном старте status отдаёт windivert=loaded, pipeline=attached и driver_composition=true; без прикреплённого data path значения остаются not_loaded/not_attached. Status различает config.version (текущая версия FileConfigStore) и pipeline_version (версия снимка, из которого построен активный RuntimePolicy); applied=true только когда версии совпадают и data path открыт. Config apply проверяет и применяет TOML-кандидат в store, но не заменяет активный policy snapshot до Task 5, поэтому после apply applied=false, а domains add/remove по-прежнему отклоняются кодом config_store_authoritative; probe возвращает probe_unavailable, пока live probe/apply не подключён. Ответ storage=memory_only относится только к автономному приложению без FileConfigStore. Реальный driver-level прогон, soak и stop/kill остаются BLOCKED до согласованного окна.
 
 ## 7. Автовыбор стратегии
 

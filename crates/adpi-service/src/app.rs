@@ -553,6 +553,8 @@ impl ServiceControl for LocalControl {
 pub enum DataPathAttachError {
     /// Уже прикреплён owner с packet thread; заменять его control-only нельзя.
     OwnerAttached,
+    /// Сервис уже Running/Paused/Stopping; control-only attach запрещён.
+    HostActive,
 }
 
 impl fmt::Display for DataPathAttachError {
@@ -560,6 +562,9 @@ impl fmt::Display for DataPathAttachError {
         match self {
             Self::OwnerAttached => f.write_str(
                 "a data path owner is already attached; a control-only replacement cannot join its thread",
+            ),
+            Self::HostActive => f.write_str(
+                "the service host is not stopped; attach the owned data path before service_start",
             ),
         }
     }
@@ -582,6 +587,20 @@ struct PipelineReport {
     applied: bool,
     fatal: bool,
     snapshot_version: Option<u64>,
+}
+
+/// Единый fatal predicate для status, startup и stop.
+///
+/// Adapter может закрыть handle из watchdog до записи close outcome, поэтому
+/// закрытый handle без outcome тоже fatal, а не нормальный Stopped.
+fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
+    data_path_fatal_with(status, status.close_outcome())
+}
+
+fn data_path_fatal_with(status: &dyn DataPathStatus, outcome: Option<CloseOutcome>) -> bool {
+    status.is_failed()
+        || outcome.is_some_and(CloseOutcome::is_failed)
+        || (outcome.is_none() && !status.is_open())
 }
 
 /// Реализация `App` для сервисного процесса.
@@ -636,12 +655,14 @@ impl ServiceApp {
     /// присоединить packet thread. Production-композиция использует
     /// [`ServiceApp::attach_owned_data_path`]. Если owner уже прикреплён,
     /// вызов отклоняется: control-only не может заменить и корректно
-    /// присоединить чужой packet thread.
+    /// присоединить чужой packet thread. Прикреплять control-only можно
+    /// только пока `ServiceHost` Stopped, до `service_start`.
     ///
     /// # Errors
     ///
     /// Возвращает [`DataPathAttachError::OwnerAttached`], когда текущий data
-    /// path владеет packet thread.
+    /// path владеет packet thread, и [`DataPathAttachError::HostActive`],
+    /// когда сервис уже не Stopped.
     #[cfg(windows)]
     pub fn attach_data_path(
         &self,
@@ -659,12 +680,16 @@ impl ServiceApp {
     /// # Errors
     ///
     /// Возвращает [`DataPathAttachError::OwnerAttached`], когда прикреплён
-    /// owner с packet thread.
+    /// owner с packet thread, и [`DataPathAttachError::HostActive`], когда
+    /// сервис уже не Stopped.
     #[doc(hidden)]
     pub fn attach_control_only(
         &self,
         status: Arc<dyn DataPathStatus>,
     ) -> Result<(), DataPathAttachError> {
+        if lock(&self.host).state() != ServiceState::Stopped {
+            return Err(DataPathAttachError::HostActive);
+        }
         let mut guard = lock(&self.data_path);
         if guard
             .as_ref()
@@ -707,7 +732,7 @@ impl ServiceApp {
     pub fn data_path_failed(&self) -> bool {
         lock(&self.data_path)
             .as_ref()
-            .is_some_and(|attached| attached.status.is_failed())
+            .is_some_and(|attached| data_path_fatal(attached.status.as_ref()))
     }
 
     /// Подключает каталог rolling-лога аудита.
@@ -857,22 +882,24 @@ impl ServiceApp {
         };
         let snapshot_version = attached.snapshot_version;
         let status = attached.status.as_ref();
+        let outcome = status.close_outcome();
+        let fatal = data_path_fatal_with(status, outcome);
         if status.is_failed() {
             return PipelineReport {
                 pipeline: "failed",
                 windivert: "loaded",
                 applied: false,
-                fatal: true,
+                fatal,
                 snapshot_version,
             };
         }
-        if let Some(outcome) = status.close_outcome() {
+        if let Some(outcome) = outcome {
             return if outcome.is_failed() {
                 PipelineReport {
                     pipeline: "failed",
                     windivert: "loaded",
                     applied: false,
-                    fatal: true,
+                    fatal,
                     snapshot_version,
                 }
             } else {
@@ -880,7 +907,7 @@ impl ServiceApp {
                     pipeline: "stopped",
                     windivert: "not_loaded",
                     applied: false,
-                    fatal: false,
+                    fatal,
                     snapshot_version,
                 }
             };
@@ -895,7 +922,7 @@ impl ServiceApp {
                 pipeline: "attached",
                 windivert: "loaded",
                 applied,
-                fatal: false,
+                fatal,
                 snapshot_version,
             }
         } else {
@@ -903,7 +930,7 @@ impl ServiceApp {
                 pipeline: "unknown",
                 windivert: "loaded",
                 applied: false,
-                fatal: true,
+                fatal,
                 snapshot_version,
             }
         }
@@ -921,7 +948,7 @@ impl ServiceApp {
         } else {
             attached.status.close();
         }
-        if attached.status.is_failed() {
+        if data_path_fatal(attached.status.as_ref()) {
             Some("the data path close failed; the process must terminate".to_owned())
         } else {
             None

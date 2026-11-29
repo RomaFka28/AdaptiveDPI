@@ -17,13 +17,14 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 | Adaptive selector | implemented + tests | scoring, hysteresis, breaker, single-flight probe, pin ownership/TTL, stale-score eviction |
 | Fail-open pipeline | implemented + tests | unknown/malformed direct, one-send fallback, panic accounting, sticky/reused-flow reset |
 | WinDivert ABI/adapter | compile-only + mock | ABI layout/signature tests, mock FFI order, queue, pending reinject, shutdown/timeout accounting |
+| Production WinDivert loader + composition | implemented, mock-only | trust-root/version guard, loader -> adapter -> pipeline order, packet-thread close/join, sticky fatal state, service attach and honest status; real driver not loaded |
 | IPC protocol | implemented + tests | version, request_id, frame/value limits, unknown/invalid command, canonical SID |
 | Named pipe server/client | implemented + tests | protected DACL, impersonation, owner verification, trusted service object owners, reaping, shutdown ack |
 | Service lifecycle | implemented + tests | StartPending before fallible startup, Running before IPC, stop/shutdown/pause/resume state machine |
 | CLI | implemented + tests | exit codes, stdout/stderr, JSON errors, doctor verdict/schema, 15 s response budget, real named-pipe round-trip |
 | Doctor / privacy / audit | implemented + tests | read-only probes, redacted audit, rolling log, byte-bounded log-tail, Event Log ID/UTC contracts |
 | Updater | implemented, fail-closed | manifest/checksum/attestation shape, staging isolation, install lock, SCM stop barrier contract, self-image handling, rollback evidence |
-| Metrics producers | implemented + tests | canonical handshake/fail-open/switch/queue-loss names, panic-safe pipeline accounting, opt-in adapter metrics, LocalMetrics snapshot; driver_composition=false until production wiring |
+| Metrics producers | implemented + tests | canonical handshake/fail-open/switch/queue-loss names, panic-safe pipeline accounting, opt-in adapter metrics, LocalMetrics snapshot; driver_composition=true only while a data path is attached, with distinct stopped/failed scopes |
 | Release scripts | implemented, unsigned | flat assets, compiler-artifact packaging, provenance preflight, manifest validator, rollback script, publication disabled |
 
 ## Fail-open и границы мутации
@@ -42,6 +43,7 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 - Сервисные и широкие групповые SID запрещены как настроенный `owner.sid`.
 - DACL защищён от наследования и содержит ровно владельца и Administrators; число ACE обязано совпадать с числом allow-ACE, лишняя запись любого типа отклоняется, маски побайтно не сравниваются.
 - Объектный owner pipe может быть ожидаемым пользователем, SYSTEM, LocalService, NetworkService или Administrators; точный DACL обязателен. Это нужно для LocalSystem-службы и не требует SeRestorePrivilege.
+- status отдаёт `config.version` (текущий FileConfigStore) и `pipeline_version` (версия снимка, из которого построен активный RuntimePolicy); `applied=true` только при их совпадении и открытом data path. Config apply меняет store, но не заменяет snapshot до Task 5, поэтому после apply `applied=false`.
 - Реальная LocalSystem/cross-user проверка остаётся runtime gate.
 
 ## Update / supply chain
@@ -66,8 +68,8 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 
 | Gate | Статус | Что отсутствует |
 |---|---|---|
-| Production WinDivert loader + pipeline composition | BLOCKED | загрузчик, trust anchor, service wiring, реальный драйверный прогон |
-| Config apply / probe | PARTIAL / BLOCKED | config apply применяет FileConfigStore в control-plane (applied=false); probe и связка с pipeline отсутствуют |
+| Production WinDivert loader + pipeline composition | PARTIAL | loader, trust checks, service wiring, packet-thread close/join и status реализованы и покрыты mock-тестами; реальный driver-level window, soak и stop/kill остаются BLOCKED |
+| Config apply / probe | PARTIAL / BLOCKED | config apply применяет FileConfigStore, но не заменяет активный policy snapshot до Task 5; status различает config.version и pipeline_version; probe остаётся unavailable |
 | Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка и LocalSystem/cross-user проверка не выполнялись |
 | Cross-user ACL | BLOCKED | второй пользователь и установленная LocalSystem-служба |
 | Browser baseline / A/B | BLOCKED | Discord/YouTube/X/GitHub evidence |

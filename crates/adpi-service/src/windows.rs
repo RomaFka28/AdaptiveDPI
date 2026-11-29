@@ -36,16 +36,16 @@ use adpi_win::service::{self, ControlHandle, Lifecycle, SERVICE_NAME};
 use crate::app::{dispatch_payload_for, Authority, DataPathOwner, MaintenanceControl, ServiceApp};
 use crate::owner::{resolve_validated_owner_sid, OWNER_SID_ENV};
 
-/// Set once a failure happened after the service reached Running.
-static RUNTIME_FAILED: AtomicFlag = AtomicFlag::new(false);
+/// Set once the service body returns any failure.
+static SERVICE_FAILED: AtomicFlag = AtomicFlag::new(false);
 
-/// Возвращает true, когда сервис завершился runtime-ошибкой, а не штатным stop.
+/// Возвращает true, когда сервис завершился ошибкой, а не штатным stop.
 ///
 /// `main` использует этот признак, чтобы вернуть ненулевой ExitCode после
-/// fatal data path; нормальный stop оставляет его false.
+/// fatal data path или сбоя старта; нормальный stop оставляет его false.
 #[must_use]
-pub fn runtime_failed() -> bool {
-    RUNTIME_FAILED.load(AtomicOrdering::SeqCst)
+pub fn service_failed() -> bool {
+    SERVICE_FAILED.load(AtomicOrdering::SeqCst)
 }
 
 /// Фаза отказа: до или после публикации Running.
@@ -88,9 +88,7 @@ pub fn service_body() {
         let phase = failure_phase(started.load(AtomicOrdering::SeqCst));
         let message = failure_message(phase, &error.to_string());
         eprintln!("AdaptiveDPI service {message}");
-        if phase == FailurePhase::Runtime {
-            RUNTIME_FAILED.store(true, AtomicOrdering::SeqCst);
-        }
+        SERVICE_FAILED.store(true, AtomicOrdering::SeqCst);
         if let Ok(mut log) = WindowsEventLog::open_source(EVENT_SOURCE) {
             let _ = match phase {
                 FailurePhase::Startup => log_startup_failure(&mut log, &message),
@@ -388,12 +386,13 @@ impl WindowsLifecycle {
 impl Lifecycle for WindowsLifecycle {
     fn start(&mut self) -> Result<(), String> {
         match self.start_inner() {
-            Ok(()) => {
-                self.started.store(true, AtomicOrdering::SeqCst);
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(message) => self.fail(format!("service start failed: {message}")),
         }
+    }
+
+    fn running(&mut self) {
+        self.started.store(true, AtomicOrdering::SeqCst);
     }
 
     fn stop(&mut self) -> Result<(), String> {
@@ -823,6 +822,93 @@ mod tests {
         fn stop(&mut self) {
             self.failed.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Control surface that closes itself without recording an outcome.
+    #[derive(Debug)]
+    struct SelfClosedStatus {
+        open: Arc<AtomicBool>,
+    }
+
+    impl DataPathStatus for SelfClosedStatus {
+        fn is_failed(&self) -> bool {
+            false
+        }
+
+        fn is_open(&self) -> bool {
+            self.open.load(Ordering::SeqCst)
+        }
+
+        fn is_paused(&self) -> bool {
+            false
+        }
+
+        fn close_outcome(&self) -> Option<CloseOutcome> {
+            None
+        }
+
+        fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> CloseOutcome {
+            CloseOutcome::Closed
+        }
+    }
+
+    #[derive(Debug)]
+    struct SelfClosedOwner {
+        open: Arc<AtomicBool>,
+    }
+
+    impl DataPathOwner for SelfClosedOwner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            Arc::new(SelfClosedStatus {
+                open: Arc::clone(&self.open),
+            })
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    fn lifecycle_with_self_closed_handle(
+        open: Arc<AtomicBool>,
+    ) -> (WindowsLifecycle, Arc<ServiceApp>) {
+        let app = Arc::new(ServiceApp::new(None));
+        app.attach_owned_data_path(Box::new(SelfClosedOwner { open }));
+        let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+        lifecycle.app = Some(Arc::clone(&app));
+        (lifecycle, app)
+    }
+
+    #[test]
+    fn a_self_closed_handle_without_an_outcome_is_fatal() {
+        let open = Arc::new(AtomicBool::new(true));
+        let (lifecycle, app) = lifecycle_with_self_closed_handle(Arc::clone(&open));
+        assert!(!app.data_path_failed());
+
+        // A watchdog can close the adapter before cleanup records an outcome.
+        open.store(false, Ordering::SeqCst);
+        assert!(
+            app.data_path_failed(),
+            "closed-without-outcome must use the same fatal predicate as status"
+        );
+        assert!(
+            lifecycle.shutdown_requested(),
+            "the SCM loop must stop a self-closed data path"
+        );
+        assert!(
+            app.service_start().is_err(),
+            "startup must refuse a self-closed data path"
+        );
+        assert!(
+            app.service_stop().is_err(),
+            "stop must surface the fatal self-close"
+        );
     }
 
     fn lifecycle_with_fatal_flag(
