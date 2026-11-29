@@ -7,12 +7,15 @@
 //! service, a driver or administrator rights.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use adpi_config::{canonical_domain_pattern, ConfigBundle, ConfigStore, FileConfigStore};
+use adpi_config::{
+    canonical_domain_pattern, ConfigBundle, ConfigError, ConfigStore, FileConfigStore, RuleAction,
+};
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
     MAX_FRAME_SIZE, PROTOCOL_VERSION,
@@ -141,6 +144,55 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn config_version(store: &impl ConfigStore) -> u64 {
     store.current_version().get()
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+fn canonical_config_directory(path: &str) -> Result<PathBuf, ErrorPayload> {
+    let supplied = Path::new(path);
+    let metadata = fs::symlink_metadata(supplied).map_err(|_| {
+        error(
+            "config_unreadable",
+            "configuration directory cannot be accessed",
+        )
+    })?;
+    if !metadata.file_type().is_dir() || is_reparse_point(&metadata) {
+        return Err(error(
+            "invalid_config",
+            "config apply path must be a regular directory without reparse points",
+        ));
+    }
+
+    let canonical = fs::canonicalize(supplied).map_err(|_| {
+        error(
+            "config_unreadable",
+            "configuration directory cannot be accessed",
+        )
+    })?;
+    let metadata = fs::symlink_metadata(&canonical).map_err(|_| {
+        error(
+            "config_unreadable",
+            "configuration directory cannot be accessed",
+        )
+    })?;
+    if !metadata.file_type().is_dir() || is_reparse_point(&metadata) {
+        return Err(error(
+            "invalid_config",
+            "config apply path must be a regular directory without reparse points",
+        ));
+    }
+    Ok(canonical)
 }
 
 fn now_unix() -> u64 {
@@ -481,6 +533,7 @@ impl ServiceApp {
         *lock(&self.domains) = bundle
             .domains
             .iter()
+            .filter(|rule| rule.action == RuleAction::Allow)
             .map(|rule| rule.pattern.clone())
             .collect();
     }
@@ -708,11 +761,24 @@ impl App for ServiceApp {
                         "configuration reload is not wired to the pipeline in this build",
                     )
                 })?;
-                let candidate = ConfigBundle::load(Path::new(path))
-                    .map_err(|failure| error("invalid_config", failure.to_string()))?;
-                let report = store
-                    .apply(candidate)
-                    .map_err(|failure| error("invalid_config", failure.to_string()))?;
+                let directory = canonical_config_directory(path)?;
+                let candidate =
+                    ConfigBundle::load(&directory).map_err(|failure| match failure {
+                        ConfigError::Io { .. } => {
+                            error("config_unreadable", "configuration files could not be read")
+                        }
+                        _ => error("invalid_config", "configuration candidate is invalid"),
+                    })?;
+                let report = store.apply(candidate).map_err(|failure| match failure {
+                    ConfigError::Io { .. } => error(
+                        "config_unreadable",
+                        "configuration storage could not be accessed",
+                    ),
+                    _ => error(
+                        "invalid_config",
+                        "configuration candidate could not be applied",
+                    ),
+                })?;
                 self.replace_domains_from_bundle(&store.current());
                 Ok(json!({
                     "scope": "control_plane",
@@ -728,6 +794,12 @@ impl App for ServiceApp {
     fn domains(&self, command: &DomainCommand) -> AppResult {
         match command {
             DomainCommand::List => {}
+            DomainCommand::Add(_) | DomainCommand::Remove(_) if self.config_store.is_some() => {
+                return Err(error(
+                    "config_store_authoritative",
+                    "domain rules are managed by the configuration store; use config apply to change them",
+                ));
+            }
             DomainCommand::Add(domain) => {
                 let domain = canonical_domain(domain)?;
                 lock(&self.domains).insert(domain);
