@@ -205,6 +205,10 @@ fn a_live_entry_is_never_evicted() {
     let first = flow(HTTP_PORT);
     let second = flow(TLS_PORT);
 
+    table
+        .get_or_create(first, clock.now())
+        .unwrap()
+        .observe_syn(100);
     assert_eq!(
         table.update(first, clock.now(), known("example.com")),
         FlowUpdate::Classified
@@ -225,6 +229,10 @@ fn classification_is_recorded_exactly_once() {
     let mut table = table(4, 60);
     let key = flow(TLS_PORT);
 
+    table
+        .get_or_create(key, clock.now())
+        .unwrap()
+        .observe_syn(100);
     assert_eq!(
         table.update(key, clock.now(), known("first.example")),
         FlowUpdate::Classified
@@ -246,6 +254,10 @@ fn unknown_classification_can_be_upgraded_to_a_known_domain() {
     let mut table = table(4, 60);
     let key = flow(TLS_PORT);
 
+    table
+        .get_or_create(key, clock.now())
+        .unwrap()
+        .observe_syn(100);
     assert_eq!(
         table.update(key, clock.now(), Classification::unknown()),
         FlowUpdate::Unchanged
@@ -271,7 +283,10 @@ fn remove_returns_the_entry() {
     let mut table = table(4, 60);
     let key = flow(TLS_PORT);
 
-    assert!(table.get_or_create(key, clock.now()).is_some());
+    table
+        .get_or_create(key, clock.now())
+        .unwrap()
+        .observe_syn(100);
     assert_eq!(
         table.update(key, clock.now(), known("example.com")),
         FlowUpdate::Classified

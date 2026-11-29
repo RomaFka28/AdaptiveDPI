@@ -16,7 +16,7 @@ pub struct PipelineConfig {
     pub flow_capacity: usize,
     /// Idle TTL записи потока.
     pub flow_ttl: Duration,
-    /// Бюджет классификации одного handshake-пакета.
+    /// Бюджет только классификации; transform/sink измеряются адаптером отдельно.
     pub handshake_budget: Duration,
     /// Проверенные стратегии, доступные для выбора controller.
     pub strategies: Vec<Strategy>,

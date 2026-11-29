@@ -358,10 +358,9 @@ impl FlowTable {
     /// решение. Неизвестная классификация может быть позже заменена известным
     /// доменом, но не наоборот.
     ///
-    /// Это явная запись доверенного решения, а не вывод из capture: origin
-    /// здесь не проверяется. Pipeline (Task 8) обязан не вызывать update по
-    /// resolver-кэшу для потока без наблюдённого SYN; иначе mid-stream поток
-    /// получил бы домен и мутацию.
+    /// Явная запись доверенного решения принимается только после наблюдённого
+    /// SYN. Поток без origin остаётся Unknown, даже если вызывающий получил
+    /// домен из resolver-кэша.
     pub fn update(
         &mut self,
         key: FlowKey,
@@ -369,7 +368,8 @@ impl FlowTable {
         classification: Classification,
     ) -> FlowUpdate {
         match self.get_or_create(key, now) {
-            Some(entry) => entry.record(classification),
+            Some(entry) if entry.origin().is_some() => entry.record(classification),
+            Some(_) => FlowUpdate::Unchanged,
             None => FlowUpdate::Overflow,
         }
     }

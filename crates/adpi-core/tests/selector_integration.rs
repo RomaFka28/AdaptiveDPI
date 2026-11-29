@@ -48,6 +48,24 @@ fn with_source_port(mut packet: adpi_model::PacketRecord, port: u16) -> adpi_mod
     packet
 }
 
+fn handshake(
+    packet: adpi_model::PacketRecord,
+) -> (adpi_model::PacketRecord, adpi_model::PacketRecord) {
+    let source_port = u16::from_be_bytes([packet.bytes[20], packet.bytes[21]]);
+    let destination_port = u16::from_be_bytes([packet.bytes[22], packet.bytes[23]]);
+    let seq = u32::from_be_bytes([
+        packet.bytes[24],
+        packet.bytes[25],
+        packet.bytes[26],
+        packet.bytes[27],
+    ]);
+    let mut syn = generate::tcp_packet(destination_port, seq.wrapping_sub(1), 0x02, b"");
+    syn.bytes[20..22].copy_from_slice(&source_port.to_be_bytes());
+    adpi_packet::fix_ipv4_checksum(&mut syn.bytes).unwrap();
+    adpi_packet::fix_tcp_checksum(&mut syn.bytes).unwrap();
+    (syn, packet)
+}
+
 fn flow_of(packet: &adpi_model::PacketRecord) -> adpi_model::FlowKey {
     PacketView::parse(&packet.bytes, &packet.addr)
         .unwrap()
@@ -87,11 +105,11 @@ fn pipeline_uses_selector_controller() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let controller =
         SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["split"]));
-    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let flow = flow_of(&input);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn, input]),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
@@ -99,6 +117,10 @@ fn pipeline_uses_selector_controller() {
     )
     .with_controller(controller);
 
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
     assert!(matches!(
         pipeline.run_next().unwrap(),
         PipelineStep::Injected(_)
@@ -127,12 +149,12 @@ fn selector_controller_pins_the_flow() {
 #[test]
 fn pipeline_keeps_pin_until_handshake_outcome() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let first = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, first) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let retransmission = generate::http_get(generate::ALLOWED_HOST, 2);
     let flow = flow_of(&first);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([first, retransmission]),
+        FakePacketSource::new([syn, first, retransmission]),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
@@ -143,6 +165,10 @@ fn pipeline_keeps_pin_until_handshake_outcome() {
         candidates(&domain, &["split"]),
     ));
 
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
     assert!(matches!(
         pipeline.run_next().unwrap(),
         PipelineStep::Injected(_)
@@ -164,7 +190,7 @@ fn pipeline_keeps_pin_until_handshake_outcome() {
 #[test]
 fn pending_flow_activity_refreshes_its_ttl() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let first = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, first) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let second = generate::http_get(generate::ALLOWED_HOST, 2);
     let flow = flow_of(&first);
     let clock = SharedClock::new();
@@ -173,7 +199,7 @@ fn pending_flow_activity_refreshes_its_ttl() {
             flow_ttl: Duration::from_millis(10),
             ..config()
         },
-        FakePacketSource::new([first, second]),
+        FakePacketSource::new([syn, first, second]),
         FakePacketSink::new(),
         clock.clone(),
         FakeMetrics::new(),
@@ -184,6 +210,10 @@ fn pending_flow_activity_refreshes_its_ttl() {
         candidates(&domain, &["split"]),
     ));
 
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
     assert!(matches!(
         pipeline.run_next().unwrap(),
         PipelineStep::Injected(_)
@@ -201,9 +231,15 @@ fn pending_flow_activity_refreshes_its_ttl() {
 #[test]
 fn pending_handshakes_have_a_hard_capacity_limit() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let first = generate::http_get(generate::ALLOWED_HOST, 1);
-    let second = with_source_port(generate::http_get(generate::ALLOWED_HOST, 1), 51_516);
-    let third = with_source_port(generate::http_get(generate::ALLOWED_HOST, 1), 51_517);
+    let (first_syn, first) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
+    let (second_syn, second) = handshake(with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_516,
+    ));
+    let (third_syn, third) = handshake(with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_517,
+    ));
     let first_flow = flow_of(&first);
     let second_flow = flow_of(&second);
     let third_flow = flow_of(&third);
@@ -214,7 +250,7 @@ fn pending_handshakes_have_a_hard_capacity_limit() {
             flow_ttl: Duration::from_millis(1),
             ..config()
         },
-        FakePacketSource::new([first, second, third]),
+        FakePacketSource::new([first_syn, first, second_syn, second, third_syn, third]),
         FakePacketSink::new(),
         clock.clone(),
         FakeMetrics::new(),
@@ -227,13 +263,25 @@ fn pending_handshakes_have_a_hard_capacity_limit() {
 
     assert!(matches!(
         pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
         PipelineStep::Injected(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
     ));
     assert!(matches!(
         pipeline.run_next().unwrap(),
         PipelineStep::Injected(_)
     ));
     clock.advance_ms(2);
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
     assert!(matches!(
         pipeline.run_next().unwrap(),
         PipelineStep::Injected(_)
@@ -245,12 +293,14 @@ fn pending_handshakes_have_a_hard_capacity_limit() {
         .is_none());
     assert!(pipeline.controller().pinned_strategy(&third_flow).is_some());
 }
-
 #[test]
 fn capacity_prune_releases_expired_pins_before_a_new_handshake() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let first = generate::http_get(generate::ALLOWED_HOST, 1);
-    let second = with_source_port(generate::http_get(generate::ALLOWED_HOST, 1), 51_516);
+    let (first_syn, first) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
+    let (second_syn, second) = handshake(with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_516,
+    ));
     let first_flow = flow_of(&first);
     let second_flow = flow_of(&second);
     let clock = SharedClock::new();
@@ -260,7 +310,7 @@ fn capacity_prune_releases_expired_pins_before_a_new_handshake() {
             flow_ttl: Duration::from_millis(1),
             ..config()
         },
-        FakePacketSource::new([first, second]),
+        FakePacketSource::new([first_syn, first, second_syn, second]),
         FakePacketSink::new(),
         clock.clone(),
         FakeMetrics::new(),
@@ -273,9 +323,17 @@ fn capacity_prune_releases_expired_pins_before_a_new_handshake() {
 
     assert!(matches!(
         pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
         PipelineStep::Injected(_)
     ));
     clock.advance_ms(2);
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
     assert!(matches!(
         pipeline.run_next().unwrap(),
         PipelineStep::Injected(_)
@@ -286,7 +344,6 @@ fn capacity_prune_releases_expired_pins_before_a_new_handshake() {
         .pinned_strategy(&second_flow)
         .is_some());
 }
-
 #[test]
 fn failure_feedback_records_the_outcome_and_releases_the_pin() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
@@ -347,11 +404,11 @@ fn explicit_shutdown_releases_all_pins() {
 #[test]
 fn source_end_releases_all_pins() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let flow = flow_of(&input);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn, input]),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
@@ -360,6 +417,10 @@ fn source_end_releases_all_pins() {
     .with_controller(SelectorController::new(
         SelectionPolicy::default(),
         candidates(&domain, &["split"]),
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
     ));
     pipeline.run_next().unwrap();
     assert!(pipeline.controller().pinned_strategy(&flow).is_some());
@@ -370,7 +431,7 @@ fn source_end_releases_all_pins() {
 #[test]
 fn pruning_expired_handshakes_releases_pins() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let flow = flow_of(&input);
     let clock = SharedClock::new();
     let mut pipeline = Pipeline::new(
@@ -378,7 +439,7 @@ fn pruning_expired_handshakes_releases_pins() {
             flow_ttl: Duration::from_millis(1),
             ..config()
         },
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn, input]),
         FakePacketSink::new(),
         clock.clone(),
         FakeMetrics::new(),
@@ -387,6 +448,10 @@ fn pruning_expired_handshakes_releases_pins() {
     .with_controller(SelectorController::new(
         SelectionPolicy::default(),
         candidates(&domain, &["split"]),
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
     ));
     pipeline.run_next().unwrap();
     assert!(pipeline.controller().pinned_strategy(&flow).is_some());
@@ -398,11 +463,11 @@ fn pruning_expired_handshakes_releases_pins() {
 #[test]
 fn candidate_update_invalidates_old_pins() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let flow = flow_of(&input);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn, input]),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
@@ -411,6 +476,10 @@ fn candidate_update_invalidates_old_pins() {
     .with_controller(SelectorController::new(
         SelectionPolicy::default(),
         candidates(&domain, &["split"]),
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
     ));
     pipeline.run_next().unwrap();
     assert!(pipeline.controller().pinned_strategy(&flow).is_some());
@@ -432,11 +501,11 @@ fn candidate_update_invalidates_old_pins() {
 #[test]
 fn pipeline_records_feedback_and_updates_candidates() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let flow = flow_of(&input);
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn, input]),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
@@ -445,6 +514,10 @@ fn pipeline_records_feedback_and_updates_candidates() {
     .with_controller(SelectorController::new(
         SelectionPolicy::default(),
         candidates(&domain, &["split"]),
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
     ));
     pipeline.run_next().unwrap();
     pipeline.record_success(
@@ -517,12 +590,12 @@ fn unknown_domain_and_empty_candidates_fail_open() {
 #[test]
 fn unknown_strategy_releases_the_pin() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
-    let input = generate::http_get(generate::ALLOWED_HOST, 1);
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
     let flow = flow_of(&input);
     let expected = input.clone();
     let mut pipeline = Pipeline::new(
         config(),
-        FakePacketSource::new([input]),
+        FakePacketSource::new([syn, input]),
         FakePacketSink::new(),
         FakeClock::new(),
         FakeMetrics::new(),
@@ -531,6 +604,10 @@ fn unknown_strategy_releases_the_pin() {
     .with_controller(SelectorController::new(
         SelectionPolicy::default(),
         candidates(&domain, &["missing"]),
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
     ));
     assert_eq!(
         pipeline.run_next().unwrap(),

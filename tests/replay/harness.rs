@@ -476,19 +476,11 @@ fn tcp_payload(bytes: &[u8]) -> Option<&[u8]> {
     Some(&bytes[ip_header_len + tcp_header_len..total_len])
 }
 
-/// Extracts the synthetic Host or SNI marker embedded by the fixtures.
+/// Extracts Host or SNI using the same real parsers as production.
 fn classified_host(payload: &[u8]) -> Option<&str> {
-    [b"Host: ".as_slice(), b"SNI:".as_slice()]
-        .iter()
-        .find_map(|marker| token_after(payload, marker))
-}
-
-/// Returns the UTF-8 token between `marker` and the next CRLF.
-fn token_after<'a>(payload: &'a [u8], marker: &[u8]) -> Option<&'a str> {
-    let start = find(payload, marker)? + marker.len();
-    let rest = &payload[start..];
-    let end = rest.windows(2).position(|window| window == b"\r\n")?;
-    std::str::from_utf8(&rest[..end]).ok()
+    adpi_packet::extract_http_host(payload)
+        .ok()
+        .or_else(|| adpi_packet::extract_sni(payload).ok())
 }
 
 /// Returns the offset of the first `needle` in `haystack`.

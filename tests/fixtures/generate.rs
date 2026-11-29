@@ -92,12 +92,55 @@ pub fn http_request_payload(host: &str) -> Vec<u8> {
     format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes()
 }
 
-/// Payload синтетической TLS-записи с маркером SNI.
+/// Payload структурно корректного TLS ClientHello с расширением server_name.
 pub fn tls_client_hello_payload(host: &str) -> Vec<u8> {
-    let mut payload = vec![0x16, 0x03, 0x01, 0x00, 0x2f];
-    payload.extend_from_slice(b"SNI:");
-    payload.extend_from_slice(host.as_bytes());
-    payload.extend_from_slice(b"\r\n");
+    let name = host.as_bytes();
+    let name_len = u16::try_from(name.len()).expect("host fits in a TLS name length");
+    let extension_len = 2 + 1 + 2 + name_len;
+    let list_len = 1 + 2 + name_len;
+
+    let mut extensions = Vec::new();
+    extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+    extensions.extend_from_slice(&extension_len.to_be_bytes());
+    extensions.extend_from_slice(&list_len.to_be_bytes());
+    extensions.push(0);
+    extensions.extend_from_slice(&name_len.to_be_bytes());
+    extensions.extend_from_slice(name);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+        0x1e, 0x1f,
+    ]);
+    body.push(0);
+    body.extend_from_slice(&2u16.to_be_bytes());
+    body.extend_from_slice(&[0x13, 0x01]);
+    body.push(1);
+    body.push(0);
+    body.extend_from_slice(
+        &u16::try_from(extensions.len())
+            .expect("extensions fit in u16")
+            .to_be_bytes(),
+    );
+    body.extend_from_slice(&extensions);
+
+    let mut handshake = Vec::new();
+    handshake.push(0x01);
+    let handshake_len = u32::try_from(body.len()).expect("ClientHello fits in u24");
+    handshake.extend_from_slice(&handshake_len.to_be_bytes()[1..]);
+    handshake.extend_from_slice(&body);
+
+    let mut payload = Vec::new();
+    payload.push(0x16);
+    payload.extend_from_slice(&[0x03, 0x01]);
+    payload.extend_from_slice(
+        &u16::try_from(handshake.len())
+            .expect("record fits in u16")
+            .to_be_bytes(),
+    );
+    payload.extend_from_slice(&handshake);
     payload
 }
 

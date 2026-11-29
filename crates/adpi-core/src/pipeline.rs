@@ -7,6 +7,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Duration;
 
 use adpi_model::{
@@ -21,13 +22,29 @@ pub use crate::decision::{PipelineConfig, PipelineStep};
 use crate::flow_table::{FlowTable, FlowTableConfig, FlowUpdate};
 use crate::traits::{Clock, Controller, DomainResolver, Metrics, PacketSink, PacketSource};
 
-/// Ошибка capture/sink или превышение времени обработки.
+/// Степень доставки перед ошибкой sink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkDelivery {
+    /// Не доставлен ни original, ни реальный output.
+    None,
+    /// Доставлено указанное число реальных outputs до ошибки.
+    Partial(usize),
+    /// Все реальные outputs доставлены; ошибка относится к пост-обработке.
+    OutputsDelivered,
+}
+
+/// Ошибка capture/sink или превышения классификационного бюджета.
 #[derive(Debug)]
 pub enum PipelineError<SourceError, SinkError> {
     /// Источник не смог доставить пакет; захваченного пакета нет.
     Source(SourceError),
-    /// Sink не принял пакет даже после fail-open попытки.
-    Sink(SinkError),
+    /// Sink не принял пакет; delivery показывает, что уже ушло в сеть.
+    Sink {
+        /// Исходная ошибка sink.
+        error: SinkError,
+        /// Фактически доставленные реальные пакеты.
+        delivery: SinkDelivery,
+    },
     /// Классификация не уложилась в бюджет; пакет отправлен direct.
     Timeout,
 }
@@ -159,21 +176,26 @@ where
             .map(|(flow, _)| *flow)
             .collect();
         for flow in expired {
-            self.controller.complete_flow(&flow);
+            self.complete_flow(&flow);
             self.pending_handshakes.remove(&flow);
         }
     }
 
+    fn complete_flow(&mut self, flow: &FlowKey) {
+        let _ = catch_unwind(AssertUnwindSafe(|| self.controller.complete_flow(flow)));
+    }
+
     fn release_all_pins(&mut self) {
-        for flow in self.pending_handshakes.keys() {
-            self.controller.complete_flow(flow);
+        let flows: Vec<FlowKey> = self.pending_handshakes.keys().copied().collect();
+        for flow in flows {
+            self.complete_flow(&flow);
         }
         self.pending_handshakes.clear();
     }
 
     /// Завершает handshake потока и снимает pin.
     pub fn complete_handshake(&mut self, flow: &FlowKey) {
-        self.controller.complete_flow(flow);
+        self.complete_flow(flow);
         self.pending_handshakes.remove(flow);
     }
 
@@ -186,8 +208,10 @@ where
         latency: Duration,
     ) {
         let now = self.clock.now();
-        self.controller
-            .record_success(flow, domain, strategy, latency, now);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.controller
+                .record_success(flow, domain, strategy, latency, now)
+        }));
         self.complete_handshake(flow);
     }
 
@@ -200,8 +224,10 @@ where
         latency: Duration,
     ) {
         let now = self.clock.now();
-        self.controller
-            .record_failure(flow, domain, strategy, latency, now);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.controller
+                .record_failure(flow, domain, strategy, latency, now)
+        }));
         self.complete_handshake(flow);
     }
 
@@ -219,11 +245,11 @@ where
                 return Ok(PipelineStep::Shutdown);
             }
             Err(error) => {
-                self.metrics.increment("pipeline.source_errors", 1);
+                self.increment("pipeline.source_errors", 1);
                 return Err(PipelineError::Source(error));
             }
         };
-        self.metrics.increment("pipeline.packets", 1);
+        self.increment("pipeline.packets", 1);
         self.process(packet)
     }
 
@@ -235,7 +261,7 @@ where
         let view = match PacketView::parse(&packet.bytes, &packet.addr) {
             Ok(view) => view,
             Err(_) => {
-                self.metrics.increment("pipeline.parse_errors", 1);
+                self.increment("pipeline.parse_errors", 1);
                 return self.forward(packet);
             }
         };
@@ -260,40 +286,47 @@ where
             .copied()
             .is_some_and(|until| until > started)
         {
-            self.metrics.increment("pipeline.sticky_direct", 1);
+            self.increment("pipeline.sticky_direct", 1);
             return self.forward(packet);
         }
         if self.direct_flows.contains_key(&key) {
             self.direct_flows.remove(&key);
         }
 
-        let (seq, payload) = match view.tcp() {
-            Some(tcp) => (tcp.header.seq, tcp.payload),
+        let tcp = match view.tcp() {
+            Some(tcp) => tcp,
             None => return self.forward(packet),
         };
+        let payload = tcp.payload;
         if let Entry::Occupied(mut entry) = self.pending_handshakes.entry(key) {
             entry.insert(started);
             let _ = self.flows.get_or_create(key, started);
             return self.forward(packet);
         }
         let mut update = match self.flows.get_or_create(key, started) {
-            Some(entry) => entry.observe_segment(seq, payload),
+            Some(entry) => {
+                let seq = if tcp.header.is_syn() {
+                    entry.observe_syn(tcp.header.seq);
+                    tcp.header.seq.wrapping_add(1)
+                } else {
+                    tcp.header.seq
+                };
+                entry.observe_segment(seq, payload)
+            }
             None => {
-                self.metrics.increment("pipeline.flow_overflow", 1);
+                self.increment("pipeline.flow_overflow", 1);
                 return self.forward(packet);
             }
         };
 
-        let mut domain = self
-            .flows
-            .lookup(&key, started)
-            .and_then(|entry| entry.domain())
-            .cloned();
+        let tracked = self.flows.lookup(&key, started);
+        let mut domain = tracked.and_then(|entry| entry.domain()).cloned();
+        let origin_known = tracked.is_some_and(|entry| entry.origin().is_some());
         let incomplete = matches!(
             segment_outcome(key.dst_port, payload),
             SegmentOutcome::Incomplete
         );
-        if domain.is_none() && !payload.is_empty() && !incomplete {
+        if domain.is_none() && origin_known && !payload.is_empty() && !incomplete {
             let cached = classify_by_ip(&self.resolver, IpAddr::V4(view.ipv4().dst));
             if cached.is_known() {
                 domain = cached.domain().cloned();
@@ -310,7 +343,7 @@ where
 
         let elapsed = self.clock.now().saturating_sub(started);
         if self.config.handshake_budget.is_zero() || elapsed > self.config.handshake_budget {
-            self.metrics.increment("pipeline.time_budget_exceeded", 1);
+            self.increment("pipeline.time_budget_exceeded", 1);
             self.flows.remove(&key);
             self.mark_direct(key, started);
             return self.forward(packet);
@@ -320,31 +353,57 @@ where
             self.prune_pending_handshakes();
         }
         if self.pending_handshakes.len() >= self.config.flow_capacity {
-            self.metrics.increment("pipeline.handshake_overflow", 1);
+            self.increment("pipeline.handshake_overflow", 1);
             self.mark_direct(key, started);
             return self.forward(packet);
         }
 
-        let decision = self.controller.decide_at(&key, Some(&domain), started);
+        let decision = catch_unwind(AssertUnwindSafe(|| {
+            self.controller.decide_at(&key, Some(&domain), started)
+        }))
+        .unwrap_or(Decision::Direct);
+        let is_probe = matches!(decision, Decision::Probe(_));
         let strategy_id = match decision {
             Decision::Direct | Decision::Quarantine(_) => return self.forward(packet),
             Decision::Apply(id) | Decision::Probe(id) => id,
         };
         let Some(strategy) = self.config.strategy(&strategy_id) else {
-            self.metrics.increment("pipeline.unknown_strategy", 1);
-            self.controller.complete_flow(&key);
+            self.increment("pipeline.unknown_strategy", 1);
+            self.complete_flow(&key);
             return self.forward(packet);
         };
 
-        let plan = strategy.apply(&view);
-        self.record_decision(&key, &domain, &strategy_id, "strategy_applied");
+        let plan = match catch_unwind(AssertUnwindSafe(|| strategy.apply(&view))) {
+            Ok(plan) => plan,
+            Err(_) => {
+                self.complete_flow(&key);
+                return self.forward(packet);
+            }
+        };
         self.pending_handshakes.insert(key, started);
         let result = self.inject(plan);
+        let reason = match &result {
+            Ok(PipelineStep::Injected(_)) => {
+                if is_probe {
+                    "strategy_probe"
+                } else {
+                    "strategy_applied"
+                }
+            }
+            Ok(PipelineStep::Forwarded(_)) => "transform_fail_open",
+            Err(_) => "transform_sink_error",
+            Ok(PipelineStep::Shutdown) => "transform_shutdown",
+        };
+        self.record_decision(&key, &domain, &strategy_id, reason);
         if !matches!(&result, Ok(PipelineStep::Injected(_))) {
-            self.controller.complete_flow(&key);
+            self.complete_flow(&key);
             self.pending_handshakes.remove(&key);
         }
         result
+    }
+
+    fn increment(&self, metric: &str, delta: u64) {
+        let _ = catch_unwind(AssertUnwindSafe(|| self.metrics.increment(metric, delta)));
     }
 
     fn mark_direct(&mut self, key: FlowKey, now: Duration) {
@@ -365,11 +424,14 @@ where
         &mut self,
         packet: PacketRecord,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
-        self.metrics.increment("pipeline.direct", 1);
+        self.increment("pipeline.direct", 1);
         if let Err(_error) = self.sink.send(&packet) {
-            self.metrics.increment("pipeline.sink_errors", 1);
+            self.increment("pipeline.sink_errors", 1);
             if let Err(fallback) = self.sink.send(&packet) {
-                return Err(PipelineError::Sink(fallback));
+                return Err(PipelineError::Sink {
+                    error: fallback,
+                    delivery: SinkDelivery::None,
+                });
             }
         }
         Ok(PipelineStep::Forwarded(packet))
@@ -383,28 +445,43 @@ where
             return self.forward(plan.original);
         }
 
-        for (index, output) in plan.outputs.iter().enumerate() {
-            let packet = packet_from_output(output);
-            if let Err(error) = self.sink.send(&packet) {
-                self.metrics.increment("pipeline.sink_errors", 1);
-                if index == 0 {
-                    if let Err(fallback) = self.sink.send(&plan.original) {
-                        return Err(PipelineError::Sink(fallback));
-                    }
-                    return Ok(PipelineStep::Forwarded(plan.original));
-                }
-                return Err(PipelineError::Sink(error));
-            }
-        }
         for output in &plan.fake_packets {
             let packet = packet_from_output(output);
-            if let Err(error) = self.sink.send(&packet) {
-                self.metrics.increment("pipeline.sink_errors", 1);
-                return Err(PipelineError::Sink(error));
+            if let Err(_error) = self.sink.send(&packet) {
+                self.increment("pipeline.sink_errors", 1);
+                if let Err(fallback) = self.sink.send(&plan.original) {
+                    return Err(PipelineError::Sink {
+                        error: fallback,
+                        delivery: SinkDelivery::None,
+                    });
+                }
+                self.increment("pipeline.direct", 1);
+                return Ok(PipelineStep::Forwarded(plan.original));
             }
         }
 
-        self.metrics.increment("pipeline.injected", 1);
+        for (index, output) in plan.outputs.iter().enumerate() {
+            let packet = packet_from_output(output);
+            if let Err(error) = self.sink.send(&packet) {
+                self.increment("pipeline.sink_errors", 1);
+                if index == 0 {
+                    if let Err(fallback) = self.sink.send(&plan.original) {
+                        return Err(PipelineError::Sink {
+                            error: fallback,
+                            delivery: SinkDelivery::None,
+                        });
+                    }
+                    self.increment("pipeline.direct", 1);
+                    return Ok(PipelineStep::Forwarded(plan.original));
+                }
+                return Err(PipelineError::Sink {
+                    error,
+                    delivery: SinkDelivery::Partial(index),
+                });
+            }
+        }
+
+        self.increment("pipeline.injected", 1);
         Ok(PipelineStep::Injected(plan))
     }
 
@@ -415,13 +492,12 @@ where
         strategy: &StrategyId,
         reason: &str,
     ) {
-        self.controller.observe(
-            &AuditEvent::new(self.clock.wall_clock_ms(), AuditCategory::Decision)
-                .with_flow(*flow)
-                .with_domain(domain.clone())
-                .with_strategy(strategy.clone())
-                .with_reason(reason),
-        );
+        let event = AuditEvent::new(self.clock.wall_clock_ms(), AuditCategory::Decision)
+            .with_flow(*flow)
+            .with_domain(domain.clone())
+            .with_strategy(strategy.clone())
+            .with_reason(reason);
+        let _ = catch_unwind(AssertUnwindSafe(|| self.controller.observe(&event)));
     }
 }
 
