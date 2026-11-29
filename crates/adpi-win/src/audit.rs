@@ -394,8 +394,12 @@ impl EventLogWriter for WindowsEventLog {
         };
 
         let source = wide_utf16(record.source);
+        // SAFETY: lpUncServerName = null означает локальный компьютер,
+        // source — NUL-терминированная строка, живущая до конца вызова.
         let handle = unsafe { RegisterEventSourceW(std::ptr::null(), source.as_ptr()) };
         if handle.is_null() {
+            // SAFETY: GetLastError не принимает аргументов и безопасен сразу
+            // после неуспешного вызова Win32.
             return Err(event_log_error(unsafe { GetLastError() }));
         }
 
@@ -406,6 +410,9 @@ impl EventLogWriter for WindowsEventLog {
             EventLevel::Warning => EVENTLOG_WARNING_TYPE,
             EventLevel::Error => EVENTLOG_ERROR_TYPE,
         };
+        // SAFETY: handle открыт выше; message — NUL-терминированная строка,
+        // массив strings состоит из одного указателя на неё и живёт до конца
+        // вызова; sid и raw data не передаются.
         let written = unsafe {
             ReportEventW(
                 handle,
@@ -420,10 +427,13 @@ impl EventLogWriter for WindowsEventLog {
             )
         };
         let code = if written == 0 {
+            // SAFETY: GetLastError безопасен сразу после неуспешного вызова.
             unsafe { GetLastError() }
         } else {
             0
         };
+        // SAFETY: handle получен из RegisterEventSourceW выше и закрывается
+        // ровно один раз; после этого он не используется.
         unsafe { DeregisterEventSource(handle) };
         if written == 0 {
             Err(event_log_error(code))

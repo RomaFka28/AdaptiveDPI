@@ -11,8 +11,11 @@
 //! and test binaries link without `WinDivert.lib` or `WinDivert.dll`.
 //! See `docs/adr/0001-windivert-binding.md`.
 //!
-//! `unsafe` is denied crate-wide and allowed only in the two modules that must
-//! call the C ABI or read a C union, where every block carries a SAFETY comment.
+//! `unsafe` is denied crate-wide and allowed only in modules that must call
+//! the C ABI: `addr` and `divert` (WinDivert), `audit` (Event Log writer) and
+//! `doctor` (read-only Win32 probes). Every unsafe block carries a SAFETY
+//! comment, and no module starts a service, loads a driver or writes the
+//! registry from the diagnostic path.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]

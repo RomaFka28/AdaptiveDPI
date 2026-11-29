@@ -5,7 +5,8 @@ use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use adpi_cli::{
-    parse, run_with_output, run_with_transport, ExitCode, ServiceInstallPlan, ServiceUninstallPlan,
+    parse, run_with_output, run_with_transport, Cli, CliCommand, ExitCode, ServiceInstallPlan,
+    ServiceUninstallPlan,
 };
 use adpi_ipc::{
     decode_frame, encode_frame,
@@ -146,4 +147,31 @@ fn doctor_without_service_returns_runtime_error_and_keeps_the_ipc_command() {
 
     assert!(!cli.local);
     assert_eq!(run_with_transport(&cli, &mut transport), ExitCode::Runtime);
+}
+
+#[test]
+fn local_doctor_does_not_use_the_ipc_transport() {
+    let cli = parse(["adpi", "doctor", "--local"]).unwrap();
+    let (mut transport, _server) = MemoryTransport::pair();
+    transport.close();
+
+    let (_, output) = run_with_output(&cli, &mut transport);
+
+    assert!(output.contains("AdaptiveDPI doctor"), "{output}");
+    assert!(!output.contains("IPC transport is closed"), "{output}");
+}
+
+#[test]
+fn library_rejects_local_for_non_doctor_commands() {
+    let cli = Cli {
+        command: CliCommand::Status,
+        json: false,
+        local: true,
+    };
+    let (mut transport, _server) = MemoryTransport::pair();
+
+    let (code, output) = run_with_output(&cli, &mut transport);
+
+    assert_eq!(code, ExitCode::Usage);
+    assert!(output.contains("doctor"), "{output}");
 }

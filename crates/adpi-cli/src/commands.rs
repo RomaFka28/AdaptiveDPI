@@ -9,6 +9,7 @@ use adpi_ipc::{
     RecvFrame, Request, Response, MAX_LOG_TAIL_LINES, PROTOCOL_VERSION,
 };
 use adpi_model::DomainName;
+use adpi_win::doctor::SystemProbes;
 
 const REQUEST_ID: u64 = 1;
 
@@ -267,6 +268,21 @@ pub fn run_with_transport(cli: &Cli, transport: &mut dyn IpcTransport) -> ExitCo
 
 /// Выполняет команду и возвращает код с текстовым/JSON output.
 pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode, String) {
+    if cli.local {
+        // Локальный режим не должен молча уходить в IPC: либо doctor без
+        // транспорта, либо явный usage error.
+        return match &cli.command {
+            CliCommand::Doctor => match doctor::run(&SystemProbes::discover(), cli.json) {
+                Ok(result) => result,
+                Err(error) => (ExitCode::Runtime, format!("doctor report failed: {error}")),
+            },
+            _ => (
+                ExitCode::Usage,
+                "--local is only valid for the doctor command".to_owned(),
+            ),
+        };
+    }
+
     match &cli.command {
         CliCommand::Help => return (ExitCode::Ok, render_help()),
         CliCommand::Install => {

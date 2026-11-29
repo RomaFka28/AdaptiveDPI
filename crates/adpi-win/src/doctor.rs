@@ -141,6 +141,8 @@ pub enum DriverCheck {
     AccessDenied,
     /// Подпись драйвера недействительна.
     InvalidSignature,
+    /// Файл драйвера не подписан.
+    Unsigned,
     /// Драйвер загружен, но его версия не поддерживается адаптером.
     UnsupportedVersion {
         /// Major-версия драйвера.
@@ -164,6 +166,7 @@ impl DriverCheck {
             Self::Missing
             | Self::AccessDenied
             | Self::InvalidSignature
+            | Self::Unsigned
             | Self::UnsupportedVersion { .. } => CheckStatus::Error,
         }
     }
@@ -180,6 +183,7 @@ impl DriverCheck {
                 "WinDivert driver state is not readable: access denied".to_owned()
             }
             Self::InvalidSignature => "WinDivert driver signature is invalid".to_owned(),
+            Self::Unsigned => "WinDivert driver is not signed".to_owned(),
             Self::UnsupportedVersion { major, minor } => format!(
                 "WinDivert {major}.{minor} is not the supported {}.{}",
                 crate::divert::SUPPORTED_VERSION_MAJOR,
@@ -243,17 +247,30 @@ fn service_check_from_state(state: u32) -> ServiceCheck {
 ///
 /// Ready требует одновременно запущенной службы и ограниченной очереди;
 /// всё непроверенное остаётся предупреждением.
-fn fail_open_check(service: ServiceCheck, capacity: Option<u32>) -> FailOpenCheck {
+fn fail_open_check(
+    service: ServiceCheck,
+    capacity: Option<u32>,
+    adapter_observed: bool,
+) -> FailOpenCheck {
+    if !adapter_observed {
+        // Статичных предусловий недостаточно: без наблюдения handle/очереди
+        // готовность не подтверждается, максимум — «adapter not running».
+        return match service {
+            ServiceCheck::Stopped | ServiceCheck::NotInstalled => FailOpenCheck::AdapterNotRunning,
+            ServiceCheck::Running | ServiceCheck::AccessDenied | ServiceCheck::Unknown => {
+                FailOpenCheck::Unknown
+            }
+        };
+    }
+
     match service {
         ServiceCheck::Running => match capacity {
             Some(0) => FailOpenCheck::QueueUnbounded,
             Some(queue_capacity) => FailOpenCheck::Ready { queue_capacity },
             None => FailOpenCheck::Unknown,
         },
-        ServiceCheck::Unknown => FailOpenCheck::Unknown,
-        ServiceCheck::Stopped | ServiceCheck::NotInstalled | ServiceCheck::AccessDenied => {
-            FailOpenCheck::AdapterNotRunning
-        }
+        ServiceCheck::Unknown | ServiceCheck::AccessDenied => FailOpenCheck::Unknown,
+        ServiceCheck::Stopped | ServiceCheck::NotInstalled => FailOpenCheck::AdapterNotRunning,
     }
 }
 
@@ -740,8 +757,11 @@ impl DoctorProbes for SystemProbes {
     }
 
     fn fail_open(&self) -> FailOpenCheck {
+        // Локальный режим видит только службу и конфигурацию. Готовность
+        // fail-open требует наблюдения адаптера/handle из службы через IPC,
+        // поэтому adapter_observed здесь всегда false.
         let capacity = queue_capacity(&self.config_dir);
-        fail_open_check(self.service(), capacity)
+        fail_open_check(self.service(), capacity, false)
     }
 }
 
@@ -839,8 +859,8 @@ mod windows_probe {
     };
     use windows_sys::Win32::Security::WinTrust::{
         WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
-        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_SAFER_FLAG,
-        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+        WTD_SAFER_FLAG, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
@@ -865,6 +885,7 @@ mod windows_probe {
     enum SignatureState {
         Valid,
         Invalid,
+        Unsigned,
         Unverified,
     }
 
@@ -924,6 +945,7 @@ mod windows_probe {
 
         match signature_state(path) {
             SignatureState::Invalid => return DriverCheck::InvalidSignature,
+            SignatureState::Unsigned => return DriverCheck::Unsigned,
             SignatureState::Unverified => return DriverCheck::PresentUnverified,
             SignatureState::Valid => {}
         }
@@ -993,24 +1015,30 @@ mod windows_probe {
 
     fn active_service_names() -> Option<Vec<String>> {
         let scm = open_sc_manager(SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE).ok()?;
-        let mut buffer: Vec<u8> = Vec::new();
+        // Буфер выровнен под ENUM_SERVICE_STATUS_PROCESSW: API возвращает
+        // массив структур, поэтому чтение через Vec<u8> и from_raw_parts было
+        // бы UB при недостаточном выравнивании.
+        let mut buffer: Vec<ENUM_SERVICE_STATUS_PROCESSW> = Vec::new();
         let mut returned = 0u32;
         let mut attempts = 0u32;
 
         loop {
             let mut needed = 0u32;
             let mut resume = 0u32;
+            let byte_len = buffer
+                .len()
+                .saturating_mul(size_of::<ENUM_SERVICE_STATUS_PROCESSW>());
             // SAFETY: буфер либо пуст с размером 0 (запрос нужного размера),
-            // либо выделен ровно под needed; остальные параметры — валидные
-            // out-указатели, описатель SCM открыт на перечисление.
+            // либо выровнен под структуры и вмещает byte_len байт; остальные
+            // параметры — валидные out-указатели, SCM открыт на перечисление.
             let listed = unsafe {
                 EnumServicesStatusExW(
                     scm,
                     SC_ENUM_PROCESS_INFO,
                     SERVICE_WIN32 | SERVICE_DRIVER,
                     SERVICE_ACTIVE,
-                    buffer.as_mut_ptr(),
-                    u32::try_from(buffer.len()).unwrap_or(u32::MAX),
+                    buffer.as_mut_ptr().cast(),
+                    u32::try_from(byte_len).unwrap_or(u32::MAX),
                     &mut needed,
                     &mut returned,
                     &mut resume,
@@ -1027,26 +1055,29 @@ mod windows_probe {
                 unsafe { CloseServiceHandle(scm) };
                 return None;
             }
-            buffer = vec![0u8; needed as usize];
+            let elements = (needed as usize)
+                .div_ceil(size_of::<ENUM_SERVICE_STATUS_PROCESSW>())
+                .max(1);
+            buffer = vec![ENUM_SERVICE_STATUS_PROCESSW::default(); elements];
         }
 
         let count = returned as usize;
-        // SAFETY: успешный вызов заполнил buffer массивом
-        // ENUM_SERVICE_STATUS_PROCESSW длиной returned; buffer жив до конца
-        // разбора, строки внутри него NUL-терминированы.
-        let entries = unsafe {
-            std::slice::from_raw_parts(
-                buffer.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
-                count,
-            )
-        };
-        let names = entries
-            .iter()
-            .filter_map(|entry| wide_at(entry.lpServiceName))
-            .collect();
+        if count > buffer.len() {
+            // SAFETY: описатель SCM больше не нужен.
+            unsafe { CloseServiceHandle(scm) };
+            return None;
+        }
+        let names = names_from_entries(&buffer[..count]);
         // SAFETY: описатель SCM больше не нужен.
         unsafe { CloseServiceHandle(scm) };
         Some(names)
+    }
+
+    pub(super) fn names_from_entries(entries: &[ENUM_SERVICE_STATUS_PROCESSW]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|entry| wide_at(entry.lpServiceName))
+            .collect()
     }
 
     fn find_winws() -> Result<Option<u32>, ()> {
@@ -1101,7 +1132,10 @@ mod windows_probe {
                 pFile: &mut file_info,
             },
             dwStateAction: WTD_STATEACTION_VERIFY,
-            dwProvFlags: WTD_SAFER_FLAG,
+            // CACHE_ONLY_URL_RETRIEVAL не даёт WinVerifyTrust ходить в сеть:
+            // doctor остаётся локальным. Цепочка, которой нет в кэше, может
+            // вернуть CERT_E_CHAINING и тогда трактуется как PresentUnverified.
+            dwProvFlags: WTD_SAFER_FLAG | WTD_CACHE_ONLY_URL_RETRIEVAL,
             ..WINTRUST_DATA::default()
         };
 
@@ -1134,10 +1168,13 @@ mod windows_probe {
     }
 
     fn classify_signature(status: i32) -> SignatureState {
-        // TRUST_E_PROVIDER_UNKNOWN и TRUST_E_SUBJECT_FORM_UNKNOWN означают, что
-        // провайдер не смог оценить файл, а не что подпись поддельна.
+        // TRUST_E_NOSIGNATURE — файл без подписи.
+        // TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN, CERT_E_CHAINING
+        // и CRYPT_E_NOT_FOUND означают, что провайдер не смог оценить файл
+        // (в том числе из-за CACHE_ONLY), а не что подпись поддельна.
         match status as u32 {
-            0x800B_0001 | 0x800B_0003 => SignatureState::Unverified,
+            0x800B_0100 => SignatureState::Unsigned,
+            0x800B_0001 | 0x800B_0003 | 0x800B_010A | 0x8009_2004 => SignatureState::Unverified,
             _ => SignatureState::Invalid,
         }
     }
@@ -1165,7 +1202,7 @@ mod windows_probe {
         // подблок; value и len — валидные out-параметры.
         let found =
             unsafe { VerQueryValueW(buffer.as_ptr().cast(), root.as_ptr(), &mut value, &mut len) };
-        if found == 0 || value.is_null() {
+        if found == 0 || value.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
             return None;
         }
 
@@ -1283,28 +1320,83 @@ mod tests {
     }
 
     #[test]
-    fn fail_open_needs_a_running_service_and_a_bounded_queue() {
+    fn fail_open_requires_adapter_evidence_not_only_static_preconditions() {
         assert_eq!(
-            fail_open_check(ServiceCheck::Stopped, Some(4096)),
-            FailOpenCheck::AdapterNotRunning
-        );
-        assert_eq!(
-            fail_open_check(ServiceCheck::Running, Some(4096)),
+            fail_open_check(ServiceCheck::Running, Some(4096), true),
             FailOpenCheck::Ready {
                 queue_capacity: 4096
             }
         );
         assert_eq!(
-            fail_open_check(ServiceCheck::Running, Some(0)),
+            fail_open_check(ServiceCheck::Running, Some(0), true),
             FailOpenCheck::QueueUnbounded
         );
         assert_eq!(
-            fail_open_check(ServiceCheck::Running, None),
+            fail_open_check(ServiceCheck::Running, None, true),
             FailOpenCheck::Unknown
         );
         assert_eq!(
-            fail_open_check(ServiceCheck::Unknown, Some(4096)),
+            fail_open_check(ServiceCheck::Stopped, Some(4096), true),
+            FailOpenCheck::AdapterNotRunning
+        );
+        assert_eq!(
+            fail_open_check(ServiceCheck::AccessDenied, Some(4096), true),
             FailOpenCheck::Unknown
+        );
+        assert_eq!(
+            fail_open_check(ServiceCheck::Unknown, Some(4096), true),
+            FailOpenCheck::Unknown
+        );
+    }
+
+    #[test]
+    fn local_static_preconditions_cannot_report_fail_open_ready() {
+        let check = fail_open_check(ServiceCheck::Running, Some(4096), false);
+
+        assert_eq!(check, FailOpenCheck::Unknown);
+        assert_ne!(check.status(), CheckStatus::Ok);
+    }
+
+    #[test]
+    fn system_probes_never_report_fail_open_ready_without_adapter_evidence() {
+        let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let driver = std::env::temp_dir().join("adpi-absent-driver-for-fail-open.sys");
+        let probes = SystemProbes::new(config, driver);
+
+        let check = probes.fail_open();
+
+        assert!(!matches!(check, FailOpenCheck::Ready { .. }), "{check:?}");
+        assert_ne!(check.status(), CheckStatus::Ok);
+        assert_ne!(run(&probes).fail_open.status(), CheckStatus::Ok);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_name_parsing_reads_nul_terminated_entries() {
+        use windows_sys::Win32::System::Services::ENUM_SERVICE_STATUS_PROCESSW;
+
+        use super::windows_probe::names_from_entries;
+
+        let first: Vec<u16> = "zapret\0".encode_utf16().collect();
+        let second: Vec<u16> = "AdaptiveDPI\0".encode_utf16().collect();
+        let entries = [
+            ENUM_SERVICE_STATUS_PROCESSW {
+                lpServiceName: first.as_ptr().cast_mut(),
+                ..ENUM_SERVICE_STATUS_PROCESSW::default()
+            },
+            ENUM_SERVICE_STATUS_PROCESSW {
+                lpServiceName: second.as_ptr().cast_mut(),
+                ..ENUM_SERVICE_STATUS_PROCESSW::default()
+            },
+            ENUM_SERVICE_STATUS_PROCESSW {
+                lpServiceName: std::ptr::null_mut(),
+                ..ENUM_SERVICE_STATUS_PROCESSW::default()
+            },
+        ];
+
+        assert_eq!(
+            names_from_entries(&entries),
+            vec!["zapret".to_owned(), "AdaptiveDPI".to_owned()]
         );
     }
 
