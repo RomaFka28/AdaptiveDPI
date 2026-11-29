@@ -8,7 +8,8 @@
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use adpi_config::ServiceConfig;
 use adpi_core::{PacketSink, PacketSource};
@@ -430,4 +431,181 @@ fn synthetic_packet_without_timestamp_still_sends() {
     let fake = PacketRecord::new(tcp_packet(443, b"fake"), adpi_model::PacketAddr::outbound());
     sink.send(&fake).expect("synthetic send");
     assert_eq!(source.stats().sent, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Блокирующий mock: WinDivertRecv ждёт WinDivertShutdown, как настоящий драйвер.
+// ---------------------------------------------------------------------------
+
+/// Значение handle для блокирующего mock'а.
+const GATE_HANDLE: usize = 0x2000;
+
+/// Состояние блокирующего mock'а.
+struct Gate {
+    /// Сколько раз драйвер вошёл в блокирующий recv.
+    recv_entered: u32,
+    /// Сколько раз вызывался WinDivertShutdown.
+    shutdown_called: u32,
+    /// Сколько раз вызывался WinDivertClose.
+    close_called: u32,
+}
+
+impl Gate {
+    const fn new() -> Self {
+        Self {
+            recv_entered: 0,
+            shutdown_called: 0,
+            close_called: 0,
+        }
+    }
+}
+
+static GATE: Mutex<Gate> = Mutex::new(Gate::new());
+static GATE_CV: Condvar = Condvar::new();
+
+fn gate() -> MutexGuard<'static, Gate> {
+    GATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+extern "C" fn gate_open(
+    _filter: *const c_char,
+    _layer: Layer,
+    _priority: i16,
+    _flags: u64,
+) -> Handle {
+    GATE_HANDLE as Handle
+}
+
+extern "C" fn gate_recv(
+    _handle: Handle,
+    _packet: *mut c_void,
+    _packet_len: u32,
+    _recv_len: *mut u32,
+    _addr: *mut Address,
+) -> Bool {
+    let mut state = gate();
+    state.recv_entered += 1;
+    GATE_CV.notify_all();
+
+    // Как настоящий WinDivertRecv: вызов не возвращается, пока другой поток не
+    // вызовет WinDivertShutdown. Мьютекс состояния отпускается на время сна.
+    while state.shutdown_called == 0 {
+        state = GATE_CV
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    drop(state);
+
+    binding::FALSE
+}
+
+extern "C" fn gate_send(
+    _handle: Handle,
+    _packet: *const c_void,
+    _packet_len: u32,
+    _send_len: *mut u32,
+    _addr: *const Address,
+) -> Bool {
+    binding::TRUE
+}
+
+extern "C" fn gate_shutdown(_handle: Handle, _how: i32) -> Bool {
+    let mut state = gate();
+    state.shutdown_called += 1;
+    GATE_CV.notify_all();
+    binding::TRUE
+}
+
+extern "C" fn gate_close(_handle: Handle) -> Bool {
+    gate().close_called += 1;
+    binding::TRUE
+}
+
+extern "C" fn gate_set_param(_handle: Handle, _param: Param, _value: u64) -> Bool {
+    binding::TRUE
+}
+
+extern "C" fn gate_get_param(_handle: Handle, param: Param, value: *mut u64) -> Bool {
+    let version = match param {
+        binding::param::VERSION_MAJOR => 2,
+        binding::param::VERSION_MINOR => 2,
+        _ => return binding::FALSE,
+    };
+    // SAFETY: адаптер передал валидный out-указатель value.
+    unsafe {
+        *value = version;
+    }
+    binding::TRUE
+}
+
+fn gate_binding() -> WinDivertBinding {
+    WinDivertBinding::new(
+        gate_open,
+        gate_recv,
+        gate_send,
+        gate_shutdown,
+        gate_close,
+        gate_set_param,
+        gate_get_param,
+    )
+}
+
+/// Ждёт, пока рабочий поток войдёт в блокирующий recv.
+fn wait_for_blocked_recv() {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut state = gate();
+    while state.recv_entered == 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "recv never entered the blocking driver call"
+        );
+        state = GATE_CV
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+}
+
+#[test]
+fn close_from_another_thread_wakes_a_blocked_recv() {
+    let _serial = reset();
+    *gate() = Gate::new();
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(gate_binding(), &config).expect("open");
+    let sink = source.sink();
+
+    let worker = std::thread::spawn(move || {
+        let mut source = source;
+        let result = source.recv();
+        (source.is_open(), result)
+    });
+
+    wait_for_blocked_recv();
+
+    // close из другого потока обязан разбудить recv через WinDivertShutdown,
+    // а не ждать мьютекс, который держит сам заблокированный вызов.
+    let started = Instant::now();
+    sink.close();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "close must not wait for the blocked recv call"
+    );
+
+    let (open_after_close, result) = worker.join().expect("recv thread must finish");
+    assert!(
+        result.expect("recv result").is_none(),
+        "a closed source returns no packet"
+    );
+    assert!(!open_after_close, "handle is closed after close()");
+
+    let state = gate();
+    assert_eq!(state.recv_entered, 1, "one blocking recv call");
+    assert_eq!(
+        state.shutdown_called, 1,
+        "the wake shutdown is issued exactly once"
+    );
+    assert_eq!(state.close_called, 1, "the handle closes exactly once");
 }

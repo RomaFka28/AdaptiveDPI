@@ -17,6 +17,12 @@
 //! * `close` переинжектирует всё, что ещё не отправлено, и закрывает handle
 //!   ровно один раз; повторный вызов безопасен.
 //!
+//! Мьютекс состояния **не** удерживается во время блокирующего
+//! `WinDivertRecv`: `close` из другого потока сначала вызывает
+//! `WinDivertShutdown(RECV)` без мьютекса, чтобы разбудить recv, и только
+//! потом переинжектирует очередь и закрывает handle. Поэтому остановка
+//! сервиса не зависает на простаивающей машине.
+//!
 //! # Unsafe
 //!
 //! Все вызовы WinDivert идут через таблицу `WinDivertBinding`, поэтому тесты
@@ -192,8 +198,11 @@ struct Channel {
     handle: usize,
     /// Handle закрыт и больше не используется.
     closed: bool,
-    /// `close_channel` уже выполняется: защита от повторного входа.
+    /// Закрытие уже началось: повторный `close` и новые `recv`/`send`
+    /// не должны трогать handle.
     closing: bool,
+    /// `WinDivertRecv` выполняется в прямо сейчас и мьютекс не удерживает.
+    recv_in_flight: bool,
     /// Сколько пакетов разрешено держать между `recv` и `send`.
     capacity: usize,
     /// Изъятые, но ещё не возвращённые в сеть пакеты.
@@ -221,16 +230,53 @@ impl Shared {
     fn recv_packet(&self, buffer: &mut [u8]) -> Result<Option<PacketRecord>, DivertError> {
         let mut drained = 0usize;
         loop {
+            // Фаза 1: снимок под мьютексом. Блокирующий WinDivertRecv идёт ниже
+            // без мьютекса: иначе close() из другого потока не смог бы вызвать
+            // WinDivertShutdown и остановка зависла бы на простаивающей машине.
+            let (ffi, handle) = {
+                let mut channel = self.lock();
+                if channel.closed || channel.closing {
+                    return Ok(None);
+                }
+                channel.recv_in_flight = true;
+                (channel.ffi, channel.handle as Handle)
+            };
+
+            // Фаза 2: блокирующий вызов драйвера без мьютекса.
+            let received = receive_ffi(ffi, handle, buffer);
+
+            // Фаза 3: учёт результата под мьютексом.
             let mut channel = self.lock();
+            channel.recv_in_flight = false;
+
+            let Some((len, address)) = received else {
+                if channel.closed || channel.closing {
+                    // Штатное завершение: WinDivertShutdown разбудил recv, и
+                    // драйвер вернул FALSE. Это не ошибка драйвера.
+                    return Ok(None);
+                }
+                channel.stats.errors += 1;
+                if channel.watchdog.feed(false) {
+                    close_channel(&mut channel, false);
+                }
+                return Err(DivertError::Recv);
+            };
+
+            channel.watchdog.feed(true);
+            channel.stats.captured += 1;
+            let len = len.min(buffer.len());
+            let packet = PacketRecord::new(&buffer[..len], addr::to_packet_addr(&address));
+
             if channel.closed {
                 return Ok(None);
             }
-
-            let packet = match receive_one(&mut channel, buffer) {
-                Ok(packet) => packet,
-                Err(DivertError::Closed) => return Ok(None),
-                Err(error) => return Err(error),
-            };
+            if channel.closing {
+                // close уже идёт: пакет попадёт в переинжекцию, если очередь
+                // ещё не забрана. После закрытия handle вернуть его нельзя,
+                // поэтому источник завершает работу.
+                channel.pending.push(packet);
+                return Ok(None);
+            }
 
             let direct = channel.pending.len() >= channel.capacity
                 || packet.addr.impostor
@@ -253,6 +299,35 @@ impl Shared {
             }
         }
     }
+
+    /// Закрывает handle из любого потока, не удерживая мьютекс на блокирующем
+    /// `WinDivertRecv`.
+    ///
+    /// Порядок: под мьютексом фиксируется намерение и снимается handle, затем
+    /// `WinDivertShutdown(RECV)` вызывается **без** мьютекса (он будит
+    /// заблокированный recv), затем под мьютексом переинжектируется очередь и
+    /// handle закрывается. Когда recv не выполняется, порядок остаётся
+    /// обычным: переинжекция → shutdown(RECV) → close.
+    fn close_shared(&self) -> bool {
+        let (ffi, handle, wake) = {
+            let mut channel = self.lock();
+            if channel.closed || channel.closing {
+                return false;
+            }
+            channel.closing = true;
+            (channel.ffi, channel.handle, channel.recv_in_flight)
+        };
+
+        if wake && handle != 0 {
+            // SAFETY: handle снят под мьютексом и ещё не закрыт; shutdown
+            // разблокирует WinDivertRecv в другом потоке до close.
+            let _ = unsafe { (ffi.shutdown)(handle as Handle, binding::shutdown::RECV) };
+        }
+
+        let mut channel = self.lock();
+        finish_close(&mut channel, wake);
+        true
+    }
 }
 
 impl Drop for Shared {
@@ -261,7 +336,9 @@ impl Drop for Shared {
             .inner
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        close_channel(channel);
+        // Источник не может быть удалён, пока его recv выполняется: поток
+        // владеет объектом, поэтому здесь нет заблокированного вызова.
+        close_channel(channel, false);
     }
 }
 
@@ -310,18 +387,20 @@ impl WindowsPacketSource {
         }
     }
 
-    /// Закрывает handle: переинжектирует очередь и освобождает драйвер.
+    /// Закрывает handle: будит заблокированный recv, переинжектирует очередь
+    /// и освобождает драйвер.
     ///
-    /// Идемпотентен: повторный вызов ничего не делает.
+    /// Идемпотентен и безопасен при вызове из другого потока во время
+    /// блокирующего `recv`.
     pub fn close(&self) {
-        let mut channel = self.shared.lock();
-        close_channel(&mut channel);
+        self.shared.close_shared();
     }
 
-    /// Возвращает `true`, пока handle открыт.
+    /// Возвращает `true`, пока handle принимает и отдаёт пакеты.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        !self.shared.lock().closed
+        let channel = self.shared.lock();
+        !(channel.closed || channel.closing)
     }
 
     /// Возвращает счётчики адаптера.
@@ -375,10 +454,9 @@ impl WindowsPacketSink {
         }
     }
 
-    /// Закрывает общий handle. Идемпотентен.
+    /// Закрывает общий handle. Идемпотентен и безопасен из другого потока.
     pub fn close(&self) {
-        let mut channel = self.shared.lock();
-        close_channel(&mut channel);
+        self.shared.close_shared();
     }
 
     /// Возвращает счётчики адаптера.
@@ -429,6 +507,7 @@ fn open_channel(
         handle: handle as usize,
         closed: false,
         closing: false,
+        recv_in_flight: false,
         capacity: config.queue.capacity.max(1) as usize,
         pending: Vec::new(),
         watchdog: Watchdog::default(),
@@ -436,7 +515,7 @@ fn open_channel(
     };
 
     if let Err(error) = verify_version(&channel) {
-        drop_handle(&mut channel);
+        drop_handle(&mut channel, false);
         return Err(error);
     }
 
@@ -448,7 +527,7 @@ fn open_channel(
         (binding::param::QUEUE_TIME, QUEUE_TIME_MS),
     ] {
         if !set_param(&channel, param, value) {
-            drop_handle(&mut channel);
+            drop_handle(&mut channel, false);
             return Err(DivertError::Param(param));
         }
     }
@@ -481,20 +560,24 @@ fn set_param(channel: &Channel, param: Param, value: u64) -> bool {
     (unsafe { (channel.ffi.set_param)(channel.handle as Handle, param, value) }) == binding::TRUE
 }
 
-fn receive_one(channel: &mut Channel, buffer: &mut [u8]) -> Result<PacketRecord, DivertError> {
-    if channel.closed || channel.handle == 0 {
-        return Err(DivertError::Closed);
-    }
-
-    let handle = channel.handle as Handle;
-    let ffi = channel.ffi;
+/// Выполняет один блокирующий `WinDivertRecv` без мьютекса состояния.
+///
+/// Возвращает `None`, если драйвер вернул FALSE. Вызывающий сам решает, была
+/// это ошибка или штатное завершение после `WinDivertShutdown`.
+fn receive_ffi(
+    ffi: WinDivertBinding,
+    handle: Handle,
+    buffer: &mut [u8],
+) -> Option<(usize, Address)> {
     let mut address = Address::default();
     let mut recv_len: u32 = 0;
-    let buffer_len = u32::try_from(buffer.len()).map_err(|_| DivertError::Recv)?;
+    let buffer_len = u32::try_from(buffer.len()).ok()?;
 
     // SAFETY: buffer доступен для записи на buffer_len байт, recv_len и address
-    // — валидные out-указатели, handle открыт и не закрывается параллельно
-    // (состояние защищено мьютексом), буфер живёт до конца вызова.
+    // — валидные out-указатели, buffer живёт до конца вызова. handle не
+    // закрывается параллельно: close сначала вызывает над ним
+    // WinDivertShutdown (что и завершает этот вызов) и только потом
+    // WinDivertClose.
     let ok = unsafe {
         (ffi.recv)(
             handle,
@@ -506,20 +589,9 @@ fn receive_one(channel: &mut Channel, buffer: &mut [u8]) -> Result<PacketRecord,
     };
 
     if ok != binding::TRUE {
-        channel.stats.errors += 1;
-        if channel.watchdog.feed(false) {
-            close_channel(channel);
-        }
-        return Err(DivertError::Recv);
+        return None;
     }
-
-    channel.watchdog.feed(true);
-    channel.stats.captured += 1;
-    let len = (recv_len as usize).min(buffer.len());
-    Ok(PacketRecord::new(
-        &buffer[..len],
-        addr::to_packet_addr(&address),
-    ))
+    Some((recv_len as usize, address))
 }
 
 /// Отправляет один пакет без учёта ошибок и очереди.
@@ -553,7 +625,7 @@ fn transmit(channel: &Channel, packet: &PacketRecord) -> Result<(), DivertError>
 }
 
 fn send_one(channel: &mut Channel, packet: &PacketRecord) -> Result<(), DivertError> {
-    if channel.closed {
+    if channel.closed || channel.closing {
         return Err(DivertError::Closed);
     }
 
@@ -567,7 +639,7 @@ fn send_one(channel: &mut Channel, packet: &PacketRecord) -> Result<(), DivertEr
         Err(error) => {
             channel.stats.errors += 1;
             if channel.watchdog.feed(false) {
-                close_channel(channel);
+                close_channel(channel, false);
             }
             Err(error)
         }
@@ -605,15 +677,25 @@ fn same_capture(left: &PacketAddr, right: &PacketAddr) -> bool {
         && left.direction == right.direction
 }
 
-/// Закрывает handle: сначала возвращает очередь, затем shutdown и close.
+/// Начинает закрытие из пути ошибки, уже удерживая мьютекс состояния.
 ///
-/// Возвращает `true`, если именно этот вызов закрыл handle.
-fn close_channel(channel: &mut Channel) -> bool {
+/// Возвращает `true`, если именно этот вызов закрыл handle. Порядок обычный:
+/// переинжекция очереди → shutdown(RECV) → close.
+fn close_channel(channel: &mut Channel, already_shut_down: bool) -> bool {
     if channel.closed || channel.closing {
         return false;
     }
     channel.closing = true;
+    finish_close(channel, already_shut_down);
+    true
+}
 
+/// Переинжектирует очередь и закрывает handle.
+///
+/// Требует, чтобы `channel.closing` был выставлен вызывающим. Параметр
+/// `already_shut_down` сообщает, что `WinDivertShutdown(RECV)` уже вызван без
+/// мьютекса, чтобы разбудить блокирующий recv: тогда второй shutdown не нужен.
+fn finish_close(channel: &mut Channel, already_shut_down: bool) {
     for packet in std::mem::take(&mut channel.pending) {
         if transmit(channel, &packet).is_ok() {
             channel.stats.reinjected_on_close += 1;
@@ -623,22 +705,23 @@ fn close_channel(channel: &mut Channel) -> bool {
     }
 
     channel.closed = true;
-    drop_handle(channel);
+    drop_handle(channel, already_shut_down);
     channel.closing = false;
-    true
 }
 
 /// Освобождает handle без переинжекции очереди.
-fn drop_handle(channel: &mut Channel) {
+fn drop_handle(channel: &mut Channel, already_shut_down: bool) {
     if channel.handle == 0 {
         return;
     }
     let handle = channel.handle as Handle;
     let ffi = channel.ffi;
 
-    // SAFETY: handle открыт в open_channel и ещё не закрыт; shutdown будит
-    // возможный блокирующий recv до close.
-    let _ = unsafe { (ffi.shutdown)(handle, binding::shutdown::RECV) };
+    if !already_shut_down {
+        // SAFETY: handle открыт в open_channel и ещё не закрыт; shutdown будит
+        // возможный блокирующий recv до close.
+        let _ = unsafe { (ffi.shutdown)(handle, binding::shutdown::RECV) };
+    }
     // SAFETY: handle закрывается ровно один раз; после вызова поле обнуляется.
     let _ = unsafe { (ffi.close)(handle) };
     channel.handle = 0;
