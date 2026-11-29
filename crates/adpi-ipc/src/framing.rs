@@ -42,10 +42,14 @@ pub fn decode_frame(frame: &[u8]) -> Result<&[u8], ProtocolError> {
 }
 
 /// Инкрементальный декодер кадров из потока.
+///
+/// Декодер хранит все байты, которые ещё не образовали полный кадр, включая
+/// хвост после уже декодированного кадра. Поэтому один `ReadFile`, вернувший
+/// два склеенных кадра, отдаёт первый кадр сразу, а второй — на следующем
+/// `push(&[])` без потери байтов.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buffer: Vec<u8>,
-    expected: Option<usize>,
 }
 
 impl FrameDecoder {
@@ -56,45 +60,35 @@ impl FrameDecoder {
     }
 
     /// Добавляет очередной фрагмент потока и возвращает payload при завершении кадра.
-    pub fn push(&mut self, mut input: &[u8]) -> Result<Option<Vec<u8>>, ProtocolError> {
-        if self.expected.is_none() {
-            if self.buffer.len() < 4 {
-                let needed = 4 - self.buffer.len();
-                let take = needed.min(input.len());
-                self.buffer.extend_from_slice(&input[..take]);
-                input = &input[take..];
-                if self.buffer.len() < 4 {
-                    return Ok(None);
-                }
-            }
-            let len = u32::from_be_bytes([
-                self.buffer[0],
-                self.buffer[1],
-                self.buffer[2],
-                self.buffer[3],
-            ]) as usize;
-            if len > MAX_FRAME_SIZE {
-                return Err(ProtocolError::FrameTooLarge {
-                    max: MAX_FRAME_SIZE,
-                    actual: len,
-                });
-            }
-            self.expected = Some(4 + len);
-        }
+    ///
+    /// За один вызов возвращается не более одного кадра. Остаток входного
+    /// фрагмента сохраняется и будет обработан следующими вызовами (в том числе
+    /// с пустым срезом).
+    pub fn push(&mut self, input: &[u8]) -> Result<Option<Vec<u8>>, ProtocolError> {
+        self.buffer.extend_from_slice(input);
 
-        let total = self.expected.expect("expected frame length");
+        if self.buffer.len() < 4 {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes([
+            self.buffer[0],
+            self.buffer[1],
+            self.buffer[2],
+            self.buffer[3],
+        ]) as usize;
+        if len > MAX_FRAME_SIZE {
+            return Err(ProtocolError::FrameTooLarge {
+                max: MAX_FRAME_SIZE,
+                actual: len,
+            });
+        }
+        let total = 4 + len;
         if self.buffer.len() < total {
-            let needed = total - self.buffer.len();
-            let take = needed.min(input.len());
-            self.buffer.extend_from_slice(&input[..take]);
-            if self.buffer.len() < total {
-                return Ok(None);
-            }
+            return Ok(None);
         }
 
         let payload = self.buffer[4..total].to_vec();
         self.buffer.drain(..total);
-        self.expected = None;
         Ok(Some(payload))
     }
 }

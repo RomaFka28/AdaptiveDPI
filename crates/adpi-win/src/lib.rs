@@ -12,10 +12,9 @@
 //! See `docs/adr/0001-windivert-binding.md`.
 //!
 //! `unsafe` is denied crate-wide and allowed only in modules that must call
-//! the C ABI: `addr` and `divert` (WinDivert), `audit` (Event Log writer) and
-//! `doctor` (read-only Win32 probes). Every unsafe block carries a SAFETY
-//! comment, and no module starts a service, loads a driver or writes the
-//! registry from the diagnostic path.
+//! the C ABI or Win32 service/pipe/Event Log/diagnostic APIs. Every unsafe
+//! block carries a SAFETY comment; no diagnostic path starts a service,
+//! loads a driver or writes the registry.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -28,9 +27,18 @@ pub mod binding;
 pub mod checksum;
 #[allow(unsafe_code)]
 pub mod divert;
+pub mod dns_cache;
 pub mod doctor;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod eventlog;
 pub mod filter;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod ipc_server;
 pub mod metrics;
+#[cfg(windows)]
+pub mod service;
 pub mod watchdog;
 
 pub use addr::{from_packet_addr, to_packet_addr};
@@ -45,12 +53,15 @@ pub use checksum::{inspect as inspect_checksums, ChecksumState};
 pub use divert::{
     AdapterStats, DivertError, WinDivertBinding, WindowsPacketSink, WindowsPacketSource,
 };
+pub use dns_cache::{DnsCache, DEFAULT_TTL_MS};
 pub use doctor::{
     run as run_doctor, CheckStatus, ConfigCheck, ConfigProblem, ConflictReport, DoctorProbes,
     DoctorReport, DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck, StaticProbes,
     SystemProbes, DRIVER_FILE, SERVICE_NAME, WINDIVERT_SERVICE_NAME, WINWS_PROCESS,
 };
 pub use filter::build_filter;
+#[cfg(windows)]
+pub use ipc_server::{IpcServerError, PipeServer, WindowsPipeClient};
 pub use metrics::{
     LatencySnapshot, LocalMetrics, MetricsSnapshot, FAILURE_METRIC, FAIL_OPEN_METRIC,
     LATENCY_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC,

@@ -189,3 +189,32 @@ impl ServiceControl for FakeControl {
         self.invoke("shutdown")
     }
 }
+
+/// Adapter from the pure `ServiceHost` to the SCM lifecycle used by the
+/// Windows service wrapper.
+///
+/// The wrapper owns status reporting and control handling; `ServiceHost`
+/// remains the single source of truth for start/stop/shutdown/pause state, so
+/// duplicate start requests stay a no-op on both layers.
+#[cfg(windows)]
+impl<Control: ServiceControl> adpi_win::service::Lifecycle for ServiceHost<Control> {
+    fn start(&mut self) -> Result<(), String> {
+        ServiceHost::start(self).map_err(|error| error.to_string())
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        ServiceHost::stop(self).map_err(|error| error.to_string())
+    }
+
+    fn shutdown(&mut self) -> Result<(), String> {
+        ServiceHost::shutdown(self).map_err(|error| error.to_string())
+    }
+
+    fn pause(&mut self) -> Result<(), String> {
+        ServiceHost::pause(self).map_err(|error| error.to_string())
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        ServiceHost::resume(self).map_err(|error| error.to_string())
+    }
+}
