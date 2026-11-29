@@ -572,6 +572,106 @@ fn incomplete_run_cannot_meet_expectations() {
 }
 
 #[test]
+fn external_source_with_unexpected_packets_fails_the_gate() {
+    let captured = generate::http_get(generate::UNKNOWN_HOST, 81);
+    let reordered = generate::http_get(generate::UNKNOWN_HOST, 82);
+    let unknown = generate::http_get(generate::UNKNOWN_HOST, 83);
+    let scenario = ReplayScenario::new(vec![captured.clone(), reordered.clone()]);
+    // The source delivers one replaced and one never-captured packet, so the
+    // handler is exercised on traffic that was not in the scenario.
+    let mut source = FakePacketSource::new(vec![reordered, unknown]);
+
+    let report = run_replay_with_source(
+        &scenario,
+        &mut StandInPipeline::new(&[generate::ALLOWED_HOST]),
+        &mut source,
+    );
+
+    assert_eq!(report.processed, 2);
+    assert_eq!(
+        report.source_violations, 2,
+        "both delivered packets differ from the scenario"
+    );
+    assert_eq!(report.metrics.get("replay.source_violations"), Some(&2));
+    assert!(
+        !report.expectations_met(&scenario),
+        "a source that delivers different packets must not pass the gate"
+    );
+}
+
+#[test]
+fn external_source_with_duplicate_packet_fails_the_gate() {
+    let captured = generate::http_get(generate::UNKNOWN_HOST, 84);
+    let missing = generate::http_get(generate::UNKNOWN_HOST, 85);
+    let scenario = ReplayScenario::new(vec![captured.clone(), missing]);
+    // The second captured packet never arrives; the first one is replayed twice.
+    let mut source = FakePacketSource::new(vec![captured.clone(), captured]);
+
+    let report = run_replay_with_source(
+        &scenario,
+        &mut StandInPipeline::new(&[generate::ALLOWED_HOST]),
+        &mut source,
+    );
+
+    assert_eq!(report.processed, 2);
+    assert_eq!(
+        report.source_violations, 1,
+        "only the second delivered packet differs from the scenario"
+    );
+    assert!(
+        !report.expectations_met(&scenario),
+        "a duplicated packet hides a missing one and must not pass the gate"
+    );
+}
+
+#[test]
+fn external_source_with_reordered_packets_fails_the_gate() {
+    let captured = generate::http_get(generate::UNKNOWN_HOST, 86);
+    let later = generate::http_get(generate::UNKNOWN_HOST, 87);
+    let scenario = ReplayScenario::new(vec![captured, later.clone()]);
+    // Same packets, wrong order: the scenario defines capture order.
+    let mut source = FakePacketSource::new(vec![later, scenario.packets[0].clone()]);
+
+    let report = run_replay_with_source(
+        &scenario,
+        &mut StandInPipeline::new(&[generate::ALLOWED_HOST]),
+        &mut source,
+    );
+
+    assert_eq!(report.processed, 2);
+    assert_eq!(
+        report.source_violations, 2,
+        "capture order is part of the scenario"
+    );
+    assert!(
+        !report.expectations_met(&scenario),
+        "a source that reorders packets must not pass the gate"
+    );
+}
+
+#[test]
+fn external_source_matching_the_scenario_passes_the_gate() {
+    let scenario = ReplayScenario::new(vec![
+        generate::http_get(generate::UNKNOWN_HOST, 88),
+        generate::http_get(generate::UNKNOWN_HOST, 89),
+    ]);
+    let mut source = FakePacketSource::new(scenario.packets.clone());
+
+    let report = run_replay_with_source(
+        &scenario,
+        &mut StandInPipeline::new(&[generate::ALLOWED_HOST]),
+        &mut source,
+    );
+
+    assert_eq!(report.processed, 2);
+    assert_eq!(report.source_violations, 0);
+    assert!(
+        report.expectations_met(&scenario),
+        "an identical source must still pass the gate"
+    );
+}
+
+#[test]
 fn source_failure_stops_the_run_and_fails_the_gate() {
     let packets = vec![
         generate::http_get(generate::UNKNOWN_HOST, 51),
