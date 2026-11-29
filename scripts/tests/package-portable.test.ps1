@@ -114,7 +114,7 @@ function Assert-True([bool]$Condition, [string]$Message) {
 function Get-RelativeNames([string]$Root) {
     if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return @() }
     return @(Get-ChildItem -LiteralPath $Root -File -Recurse -Force |
-        ForEach-Object { $_.FullName.Substring($Root.Length).TrimStart('', '/').Replace('', '/') } |
+        ForEach-Object { $_.FullName.Substring($Root.Length).TrimStart([char]92, [char]47).Replace([char]92, [char]47) } |
         Sort-Object)
 }
 
@@ -123,7 +123,7 @@ function Get-ZipNames([string]$ZipPath) {
     $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     try {
         return @($archive.Entries |
-            ForEach-Object { $_.FullName.Replace('', '/') } | Sort-Object)
+            ForEach-Object { $_.FullName.Replace([char]92, [char]47) } | Sort-Object)
     }
     finally {
         $archive.Dispose()
@@ -176,10 +176,10 @@ try {
         $package = Join-Path $output 'AdaptiveDPI'
 
         $lines = @(Get-Content -LiteralPath (Join-Path $package 'checksums.txt'))
-        Assert-Equal 8 $lines.Count 'checksums.txt must contain one record per packaged file'
+        Assert-Equal 7 $lines.Count 'checksums.txt must contain one record per packaged file except itself'
         $names = @()
         foreach ($line in $lines) {
-            Assert-True ($line -match '^([0-9a-f]{64})  (S+)$') "malformed checksum record: $line"
+            Assert-True ($line -match '^([0-9a-f]{64})  (\S+)$') "malformed checksum record: $line"
             $hash = $Matches[1]
             $name = $Matches[2]
             $names += $name
