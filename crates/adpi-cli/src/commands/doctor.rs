@@ -62,14 +62,24 @@ pub fn parse_json(json: &str) -> Result<DoctorReport, serde_json::Error> {
 
 /// Разбирает успешный результат IPC-команды doctor в отчёт.
 ///
-/// Схема ответа службы и локального отчёта одна и та же; несовпадение схемы
+/// Схема ответа службы и локального отчёта одна и та же: Command::Doctor
+/// обязан вернуть ровно сериализованный \`DoctorReport\`. Несовпадение схемы
 /// возвращается вызывающему коду как ошибка разбора, а не как пустой отчёт.
 ///
 /// # Errors
 ///
-/// Значение не соответствует схеме [`DoctorReport`].
+/// Значение не соответствует схеме [\`DoctorReport\`].
 pub fn from_ipc_value(value: Value) -> Result<DoctorReport, serde_json::Error> {
     serde_json::from_value(value)
+}
+
+/// Разбирает JSON-ответ сервиса на Command::Doctor.
+///
+/// # Errors
+///
+/// Значение не соответствует схеме [\`DoctorReport\`].
+pub fn parse_response(value: &Value) -> Result<DoctorReport, serde_json::Error> {
+    from_ipc_value(value.clone())
 }
 
 /// Возвращает true, если вывод является отчётом doctor.
@@ -89,7 +99,7 @@ pub fn is_report_output(text: &str, json: bool) -> bool {
 ///
 /// # Errors
 ///
-/// Ответ службы не соответствует схеме [`DoctorReport`].
+/// Ответ службы не соответствует схеме [\`DoctorReport\`].
 pub fn run_ipc(value: Value, json: bool) -> Result<(ExitCode, String), serde_json::Error> {
     let report = from_ipc_value(value)?;
     let code = exit_code(&report);

@@ -26,3 +26,28 @@ fn different_owner_sids_do_not_share_a_pipe() {
     );
     assert!(plan.pipe_endpoint("S-1-1-0").is_err());
 }
+
+#[test]
+fn plan_endpoint_is_the_canonical_local_pipe_name() {
+    let plan = ServiceInstallPlan;
+    let endpoint = plan.pipe_endpoint(OWNER).expect("valid SID");
+
+    assert_eq!(
+        endpoint.pipe_name(),
+        adpi_ipc::pipe_name(OWNER).expect("valid SID")
+    );
+    assert!(
+        endpoint.pipe_name().starts_with(r"\\.\pipe\AdaptiveDPI."),
+        "{}",
+        endpoint.pipe_name()
+    );
+    assert!(!endpoint.pipe_name().to_ascii_lowercase().contains("tcp"));
+}
+
+#[test]
+fn invalid_owner_sids_never_produce_a_pipe_endpoint() {
+    let plan = ServiceInstallPlan;
+    assert!(plan.pipe_endpoint("").is_err());
+    assert!(plan.pipe_endpoint("owner").is_err());
+    assert!(plan.pipe_endpoint("S-1-5-11").is_err());
+}

@@ -124,7 +124,10 @@ impl UpdateOutcome {
     #[must_use]
     pub fn summary(&self) -> String {
         let Some(report) = &self.report else {
-            return format!("update {} is available", self.available);
+            return format!(
+                "release {} is available; --check did not install anything",
+                self.available
+            );
         };
         match report.status {
             UpdateStatus::UpToDate => format!("{} is already up to date", report.installed_version),
@@ -244,6 +247,22 @@ mod tests {
 
     const VERSION: &str = "0.2.0";
     const EXE: &[u8] = b"exe";
+
+    #[test]
+    fn check_only_summary_does_not_claim_an_install() {
+        let outcome = UpdateOutcome {
+            check_only: true,
+            available: ReleaseVersion::new(0, 2, 0),
+            report: None,
+        };
+
+        let summary = outcome.summary();
+
+        assert!(summary.contains("release 0.2.0 is available"), "{summary}");
+        assert!(summary.contains("--check"), "{summary}");
+        assert!(summary.contains("did not install"), "{summary}");
+        assert_eq!(outcome.exit_code(), ExitCode::Ok);
+    }
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 

@@ -6,17 +6,27 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use adpi_config::{validate_bundle, ConfigBundle, ConfigError};
+use adpi_config::{
+    canonical_domain_pattern, validate_bundle, ConfigBundle, ConfigError, ConfigWarning,
+};
 use adpi_ipc::{
-    decode_frame, encode_frame, Command, ConfigCommand, DomainCommand, IpcTransport, ProtocolError,
-    RecvFrame, Request, Response, MAX_LOG_TAIL_LINES, PROTOCOL_VERSION,
+    decode_frame, encode_frame, Command, ConfigCommand, DomainCommand, ErrorPayload, IpcTransport,
+    ProtocolError, RecvFrame, Request, Response, MAX_LOG_TAIL_LINES, PROTOCOL_VERSION,
 };
 use adpi_model::DomainName;
 use adpi_win::doctor::SystemProbes;
+use serde_json::{json, Value};
 
 const REQUEST_ID: u64 = 1;
-const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
-const IPC_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Бюджет ожидания ответа сервиса.
+///
+/// Худший штатный ответ сервиса —
+/// `adpi_win::ipc_server::MAX_SERVER_RESPONSE_TIME`: control-loop ждёт до 5 s,
+/// затем ответ пишется ещё до 5 s. CLI ждёт 15 s, то есть строго больше
+/// худшего случая с запасом 5 s: таймаут означает, что сервис сам сдался,
+/// а не что CLI поспешил. Запас проверяет контрактный тест.
+pub const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub mod doctor;
 
@@ -71,6 +81,108 @@ impl std::error::Error for CliError {
             Self::Json(error) => Some(error),
             Self::Usage(_) => None,
         }
+    }
+}
+
+/// Итог CLI-команды с разделёнными потоками вывода.
+///
+/// Результат команды всегда уходит в stdout, включая отчёт doctor с любым
+/// вердиктом, а ошибки, предупреждения конфигурации и подсказки — в stderr.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunResult {
+    /// Код выхода.
+    pub code: ExitCode,
+    /// Результат команды.
+    pub stdout: String,
+    /// Ошибки и предупреждения.
+    pub stderr: String,
+}
+
+impl RunResult {
+    /// Успешный результат с указанным кодом выхода.
+    #[must_use]
+    pub fn ok(code: ExitCode, stdout: impl Into<String>) -> Self {
+        Self {
+            code,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    /// Ошибка: stdout пуст, текст уходит в stderr.
+    #[must_use]
+    pub fn failed(code: ExitCode, error: impl Into<String>) -> Self {
+        Self {
+            code,
+            stdout: String::new(),
+            stderr: error.into(),
+        }
+    }
+
+    /// Слитый вывод для контракта run_with_output.
+    #[must_use]
+    pub fn into_output(self) -> (ExitCode, String) {
+        let mut text = self.stdout;
+        if !text.is_empty() && !self.stderr.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&self.stderr);
+        (self.code, text)
+    }
+}
+
+/// Ошибка выполнения с машинно-читаемым кодом.
+struct CliFailure {
+    code: ExitCode,
+    payload: ErrorPayload,
+}
+
+impl CliFailure {
+    fn new(code: ExitCode, payload_code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            payload: ErrorPayload {
+                code: payload_code.to_owned(),
+                message: message.into(),
+            },
+        }
+    }
+
+    fn render(&self, json: bool) -> String {
+        error_output(json, &self.payload.code, &self.payload.message)
+    }
+
+    /// Как [`Self::render`], но сохраняет предупреждения конфигурации.
+    fn render_with_warnings(&self, json: bool, warnings: &[ConfigWarning]) -> String {
+        if !json {
+            return format!("{}{}", config_warning_text(warnings), self.payload.message);
+        }
+        let mut document = json!({
+            "status": "error",
+            "code": self.payload.code,
+            "message": self.payload.message,
+        });
+        if !warnings.is_empty() {
+            document["warnings"] = json!(warnings);
+        }
+        document.to_string()
+    }
+}
+
+/// Добавляет предупреждения к JSON-результату apply.
+///
+/// Если сервис вернул объект, предупреждения становятся полем
+/// `warnings`; иначе ответ оборачивается, чтобы не потерять ни одно из двух.
+fn attach_config_warnings(value: Value, warnings: &[ConfigWarning]) -> Value {
+    if warnings.is_empty() {
+        return value;
+    }
+    match value {
+        Value::Object(mut map) => {
+            map.insert("warnings".to_owned(), json!(warnings));
+            Value::Object(map)
+        }
+        other => json!({"result": other, "warnings": warnings}),
     }
 }
 
@@ -226,17 +338,10 @@ fn validate_exact_domain(value: &str) -> Result<String, CliError> {
 }
 
 fn validate_domain(value: &str) -> Result<String, CliError> {
-    let normalized = if let Some(suffix) = value.strip_prefix("*.") {
-        let suffix = DomainName::parse(suffix)
-            .map_err(|error| CliError::Usage(format!("invalid domain pattern: {error}")))?;
-        format!("*.{}", suffix.as_str())
-    } else {
-        DomainName::parse(value)
-            .map_err(|error| CliError::Usage(format!("invalid domain: {error}")))?
-            .as_str()
-            .to_owned()
-    };
-    Ok(normalized)
+    // То же правило, что и domains.toml и сервис: точный домен или один
+    // ведущий "*.suffix".
+    canonical_domain_pattern(value)
+        .map_err(|message| CliError::Usage(format!("invalid domain pattern: {message}")))
 }
 
 fn canonical_config_path(path: &str) -> Result<PathBuf, CliError> {
@@ -261,37 +366,90 @@ fn wire_path(path: &Path) -> Result<String, CliError> {
     Ok(text.to_owned())
 }
 
-fn error_output(json: bool, message: String) -> String {
+/// Формирует ошибку для оператора (текст) или для машины (JSON).
+///
+/// JSON-ошибка сохраняет ErrorPayload.code: клиенты не должны разбирать
+/// текст или терять класс ошибки при выводе.
+fn error_output(json: bool, code: &str, message: &str) -> String {
     if json {
-        serde_json::json!({"status": "error", "message": message}).to_string()
+        json!({"status": "error", "code": code, "message": message}).to_string()
     } else {
-        message
+        message.to_owned()
     }
 }
 
+/// Текст ошибки для платформы без named-pipe IPC.
+pub const NAMED_PIPE_UNAVAILABLE: &str =
+    "named-pipe IPC is available only on Windows; no command reached the service";
+
+/// Строит ошибку выполнения с тем же JSON/текстовым контрактом, что и CLI.
+///
+/// Используется точками входа, которые падают до транспорта (например,
+/// недоверенный owner.sid): JSON-режим обязан остаться одним документом.
+#[must_use]
+pub fn failure(json: bool, code: &str, message: impl Into<String>) -> RunResult {
+    let message = message.into();
+    RunResult::failed(ExitCode::Runtime, error_output(json, code, &message))
+}
+
+/// Ошибка команды, которой нужен named pipe на платформе без него.
+///
+/// `--json` сохраняет машинно-читаемый контракт и здесь: plain text вместо
+/// JSON сломал бы клиентов, которые разбирают stderr по коду ошибки.
+#[must_use]
+pub fn platform_unavailable(json: bool) -> RunResult {
+    RunResult::failed(
+        ExitCode::Runtime,
+        error_output(json, "ipc_unavailable", NAMED_PIPE_UNAVAILABLE),
+    )
+}
+
 /// Возвращает справку с реализованными и явно помеченными отложенными командами.
+///
+/// Справка также фиксирует контракт потоков: результаты в stdout, ошибки и
+/// предупреждения в stderr, коды выхода 0/1/2.
 #[must_use]
 pub fn render_help() -> String {
     "AdaptiveDPI commands (exit codes: 0 ok, 1 runtime, 2 usage):
-  --json
+  --json                     one JSON document per run
   status
-  doctor
-  doctor --local  (local probes cannot verify fail-open; a healthy verdict needs adapter evidence)
-  config validate <dir>
-  config apply <dir>
+
+  doctor                     reads a DoctorReport from the service
+  doctor --local             local probes; cannot verify fail-open or a loaded driver
+  config validate <dir>      local schema and semantic validation
+  config apply <dir>         IPC; unavailable in this build (config_apply_unavailable)
+
   domains list
-  domains add <domain>
+  domains add <domain>       exact domain or canonical *.suffix pattern
   domains remove <domain>
   pause
   resume
-  probe <domain>
+  probe <domain>             IPC; unavailable in this build (probe_unavailable)
   log-tail [lines]
   shutdown
 
-Not implemented:
-  install
-  uninstall
-  update [--check]
+Elevation:
+  Mutating commands (config apply, domains add/remove, pause, resume,
+  shutdown) require the IPC client to be a member of Administrators.
+  Owning the pipe is not enough: a non-admin owner stays read-only and
+  receives access_denied. Read-only commands: status, doctor,
+  config validate, domains list, probe, log-tail.
+
+Service composition:
+  This build does not attach the packet pipeline. domains add/remove only
+  change the service's in-memory rule set (responses report applied=false,
+  storage=memory_only); probe returns probe_unavailable and config apply
+  returns config_apply_unavailable.
+
+Not implemented in this build:
+  install                    prints the safe install plan only
+  uninstall                  prints the safe uninstall plan only
+  update --check             needs a pinned release transport
+  update                     needs a pinned release transport and verifier
+
+Output: results go to stdout and errors or config warnings go to stderr.
+Doctor reports stay on stdout for every verdict. JSON errors keep their code:
+{\"status\":\"error\",\"code\":\"...\",\"message\":\"...\"}.
 "
     .to_owned()
 }
@@ -331,186 +489,397 @@ impl Cli {
 
 /// Выполняет CLI-команду через переданный транспорт и возвращает код.
 pub fn run_with_transport(cli: &Cli, transport: &mut dyn IpcTransport) -> ExitCode {
-    run_with_output(cli, transport).0
+    run_with_streams(cli, transport).code
 }
 
-/// Выполняет команду и возвращает код с текстовым/JSON output.
+/// Выполняет команду и возвращает код со слитым выводом.
 pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode, String) {
+    run_with_streams(cli, transport).into_output()
+}
+
+/// Выполняет команду с бюджетом ответа по умолчанию.
+pub fn run_with_streams(cli: &Cli, transport: &mut dyn IpcTransport) -> RunResult {
+    run_with_streams_timeout(cli, transport, IPC_RESPONSE_TIMEOUT)
+}
+
+/// Выполняет команду с явным бюджетом ожидания сервиса.
+///
+/// Бюджет передаётся транспорту через
+/// [`IpcTransport::recv_frame_until`]; транспорт с блокирующим чтением обязан
+/// ограничить системный read тем же deadline.
+pub fn run_with_streams_timeout(
+    cli: &Cli,
+    transport: &mut dyn IpcTransport,
+    budget: Duration,
+) -> RunResult {
     if cli.local {
         // Локальный режим не должен молча уходить в IPC: либо doctor без
         // транспорта, либо явный usage error.
         return match &cli.command {
             CliCommand::Doctor => match doctor::run(&SystemProbes::discover(), cli.json) {
-                Ok(result) => result,
-                Err(error) => (ExitCode::Runtime, format!("doctor report failed: {error}")),
+                Ok((code, output)) => RunResult::ok(code, output),
+                Err(error) => RunResult::failed(
+                    ExitCode::Runtime,
+                    error_output(
+                        cli.json,
+                        "doctor_report_failed",
+                        &format!("doctor report failed: {error}"),
+                    ),
+                ),
             },
-            _ => (
+            _ => RunResult::failed(
                 ExitCode::Usage,
-                "--local is only valid for the doctor command".to_owned(),
+                error_output(
+                    cli.json,
+                    "usage",
+                    "--local is only valid for the doctor command",
+                ),
             ),
         };
     }
 
-    match &cli.command {
-        CliCommand::Help => return (ExitCode::Ok, render_help()),
-        CliCommand::Install => {
-            let message = ServiceInstallPlan.render();
-            return (
-                ExitCode::Runtime,
-                error_output(cli.json, message.to_owned()),
-            );
-        }
-        CliCommand::Uninstall => {
-            let message = ServiceUninstallPlan.render();
-            return (
-                ExitCode::Runtime,
-                error_output(cli.json, message.to_owned()),
-            );
-        }
-        CliCommand::Update { .. } => {
-            return (
-                ExitCode::Runtime,
-                error_output(
-                    cli.json,
-                    "update needs a pinned release transport and verifier; this build does not ship either"
-                        .to_owned(),
-                ),
-            )
-        }
-        CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) => {
-            let canonical = match canonical_config_path(path) {
-                Ok(path) => path,
-                Err(error) => return (ExitCode::Usage, error_output(cli.json, error.to_string())),
-            };
-            if let Err(error) = validate_local_config(&canonical) {
-                return (ExitCode::Usage, error_output(cli.json, error.to_string()));
+    if let CliCommand::Help = &cli.command {
+        return RunResult::ok(ExitCode::Ok, render_help());
+    }
+    if let CliCommand::Install = &cli.command {
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(cli.json, "install_unavailable", ServiceInstallPlan.render()),
+        );
+    }
+    if let CliCommand::Uninstall = &cli.command {
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(
+                cli.json,
+                "uninstall_unavailable",
+                ServiceUninstallPlan.render(),
+            ),
+        );
+    }
+    if let CliCommand::Update { check } = &cli.command {
+        let message = if *check {
+            "update --check needs a pinned release transport; this build ships no pinned transport"
+        } else {
+            "update needs a pinned release transport and verifier; this build ships neither"
+        };
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(cli.json, "update_unavailable", message),
+        );
+    }
+
+    if let CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) = &cli.command {
+        let canonical = match canonical_config_path(path) {
+            Ok(path) => path,
+            Err(error) => {
+                return RunResult::failed(
+                    ExitCode::Usage,
+                    error_output(cli.json, "usage", &error.to_string()),
+                )
             }
-            if matches!(cli.command, CliCommand::ConfigValidate(_)) {
-                let output = if cli.json {
-                    serde_json::to_string(&serde_json::json!({"status":"valid"}))
-                        .unwrap_or_else(|_| "{}".to_owned())
-                } else {
-                    "configuration valid".to_owned()
-                };
-                return (ExitCode::Ok, output);
+        };
+        let warnings = match validate_local_config(&canonical) {
+            Ok(warnings) => warnings,
+            Err(error) => {
+                return RunResult::failed(
+                    ExitCode::Usage,
+                    error_output(cli.json, "invalid_config", &error.to_string()),
+                )
             }
-            let path = match wire_path(&canonical) {
-                Ok(path) => path,
-                Err(error) => return (ExitCode::Usage, error_output(cli.json, error.to_string())),
-            };
-            let request = Request {
-                version: PROTOCOL_VERSION,
-                request_id: REQUEST_ID,
-                command: Command::Config(ConfigCommand::Apply(path)),
-            };
-            return execute_request(request, transport, cli.json);
+        };
+        if matches!(&cli.command, CliCommand::ConfigValidate(_)) {
+            let mut result = RunResult::ok(ExitCode::Ok, render_valid_config(&warnings, cli.json));
+            if !cli.json {
+                result.stderr = config_warning_text(&warnings);
+            }
+            return result;
         }
-        _ => {}
+        let wire = match wire_path(&canonical) {
+            Ok(path) => path,
+            Err(error) => {
+                return RunResult::failed(
+                    ExitCode::Usage,
+                    error_output(cli.json, "usage", &error.to_string()),
+                )
+            }
+        };
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            request_id: REQUEST_ID,
+            command: Command::Config(ConfigCommand::Apply(wire)),
+        };
+        let deadline = Instant::now() + budget;
+        return match exchange(&request, transport, deadline, budget) {
+            Ok(value) => {
+                if cli.json {
+                    return RunResult::ok(
+                        ExitCode::Ok,
+                        attach_config_warnings(value, &warnings).to_string(),
+                    );
+                }
+                let mut result =
+                    RunResult::ok(ExitCode::Ok, render_success(&cli.command, &value, false));
+                result.stderr = config_warning_text(&warnings);
+                result
+            }
+            Err(failure) => RunResult::failed(
+                failure.code,
+                failure.render_with_warnings(cli.json, &warnings),
+            ),
+        };
     }
 
     let request = match cli.to_request() {
         Ok(request) => request,
-        Err(error) => return (ExitCode::Usage, error_output(cli.json, error.to_string())),
+        Err(error) => {
+            return RunResult::failed(
+                ExitCode::Usage,
+                error_output(cli.json, "usage", &error.to_string()),
+            )
+        }
     };
-    execute_request(request, transport, cli.json)
+    let deadline = Instant::now() + budget;
+    let value = match exchange(&request, transport, deadline, budget) {
+        Ok(value) => value,
+        Err(failure) => return RunResult::failed(failure.code, failure.render(cli.json)),
+    };
+
+    if matches!(&cli.command, CliCommand::Doctor) {
+        return render_doctor_response(value, cli.json);
+    }
+    RunResult::ok(ExitCode::Ok, render_success(&cli.command, &value, cli.json))
 }
 
-fn validate_local_config(path: &Path) -> Result<(), ConfigError> {
-    let bundle = ConfigBundle::load(path)?;
-    validate_bundle(&bundle).map_err(ConfigError::Validation)?;
-    Ok(())
+/// Переводит ответ сервиса на doctor в отчёт, вердикт и exit code.
+///
+/// Контракт потребителя: Command::Doctor обязан вернуть ровно
+/// сериализованный DoctorReport. Если форма не совпала, CLI возвращает
+/// ошибку схемы, а не печатает чужой JSON как диагноз.
+fn render_doctor_response(value: Value, json: bool) -> RunResult {
+    match doctor::run_ipc(value, json) {
+        Ok((code, output)) => RunResult::ok(code, output),
+        Err(error) => {
+            let message = format!(
+                "service doctor response does not match the DoctorReport schema ({error}); run 'adpi doctor --local' for read-only probes"
+            );
+            RunResult::failed(
+                ExitCode::Runtime,
+                error_output(json, "doctor_schema_mismatch", &message),
+            )
+        }
+    }
 }
 
-fn execute_request(
-    request: Request,
+/// Отправляет запрос и ждёт ответ до deadline.
+///
+/// Таймаут отделён от ошибки транспорта: команда могла быть
+/// выполнена или ещё выполняться, поэтому сообщение не обещает
+/// отсутствие эффекта.
+fn exchange(
+    request: &Request,
     transport: &mut dyn IpcTransport,
-    json: bool,
-) -> (ExitCode, String) {
-    let doctor_request = matches!(&request.command, Command::Doctor);
-    let request_json = match request.to_json() {
-        Ok(json) => json,
-        Err(error) => return (ExitCode::Usage, error_output(json, error.to_string())),
-    };
-    let frame = match encode_frame(request_json.as_bytes()) {
-        Ok(frame) => frame,
-        Err(error) => return (ExitCode::Usage, error_output(json, error.to_string())),
-    };
-    if let Err(error) = transport.send_frame(&frame) {
-        return (ExitCode::Runtime, error_output(json, error.to_string()));
-    }
+    deadline: Instant,
+    budget: Duration,
+) -> Result<Value, CliFailure> {
+    let request_json = request.to_json().map_err(|error| {
+        CliFailure::new(
+            ExitCode::Usage,
+            "invalid_request",
+            format!("cannot encode request: {error}"),
+        )
+    })?;
+    let frame = encode_frame(request_json.as_bytes()).map_err(|error| {
+        CliFailure::new(
+            ExitCode::Usage,
+            "invalid_request",
+            format!("cannot encode request frame: {error}"),
+        )
+    })?;
+    transport.send_frame(&frame).map_err(|error| {
+        if matches!(error, ProtocolError::Closed) {
+            return CliFailure::new(
+                ExitCode::Runtime,
+                "transport_closed",
+                "IPC transport is closed: the AdaptiveDPI service is not reachable",
+            );
+        }
+        CliFailure::new(
+            ExitCode::Runtime,
+            "transport",
+            format!("cannot send request: {error}"),
+        )
+    })?;
 
-    let deadline = Instant::now() + IPC_RESPONSE_TIMEOUT;
-    let response = loop {
-        match transport.recv_frame() {
-            Ok(RecvFrame::Frame(frame)) => {
-                let payload = match decode_frame(&frame) {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        return (ExitCode::Runtime, error_output(json, error.to_string()))
-                    }
-                };
-                let json_text = match std::str::from_utf8(payload) {
-                    Ok(json) => json,
-                    Err(error) => {
-                        return (ExitCode::Runtime, error_output(json, error.to_string()))
-                    }
-                };
-                let response = match Response::from_json(json_text) {
-                    Ok(response) => response,
-                    Err(error) => {
-                        return (ExitCode::Runtime, error_output(json, error.to_string()))
-                    }
-                };
-                match response.expect_for(request.request_id) {
-                    Ok(response) => break response,
-                    Err(error) => {
-                        return (ExitCode::Runtime, error_output(json, error.to_string()))
-                    }
-                }
-            }
-            Ok(RecvFrame::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return (
-                        ExitCode::Runtime,
-                        error_output(json, "timed out waiting for service response".to_owned()),
-                    );
-                }
-                std::thread::sleep(IPC_POLL_INTERVAL);
-            }
-            Ok(RecvFrame::Closed) => {
-                return (
+    let response = match transport.recv_frame_until(deadline).map_err(|error| {
+        CliFailure::new(
+            ExitCode::Runtime,
+            "transport",
+            format!("IPC receive failed: {error}"),
+        )
+    })? {
+        RecvFrame::Frame(frame) => {
+            let payload = decode_frame(&frame).map_err(|error| {
+                CliFailure::new(
                     ExitCode::Runtime,
-                    error_output(json, "IPC transport is closed".to_owned()),
+                    "protocol",
+                    format!("invalid IPC response frame: {error}"),
                 )
-            }
-            Err(error) => return (ExitCode::Runtime, error_output(json, error.to_string())),
+            })?;
+            let text = std::str::from_utf8(payload).map_err(|error| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "protocol",
+                    format!("IPC response is not UTF-8: {error}"),
+                )
+            })?;
+            let response = Response::from_json(text).map_err(|error| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "protocol",
+                    format!("invalid IPC response: {error}"),
+                )
+            })?;
+            response.expect_for(request.request_id).map_err(|error| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "request_mismatch",
+                    format!("unexpected response: {error}"),
+                )
+            })?
+        }
+        RecvFrame::WouldBlock => {
+            let message = format!(
+                "timed out after {budget:?} waiting for the service; the command outcome is unknown, check 'adpi status' before retrying"
+            );
+            return Err(CliFailure::new(ExitCode::Runtime, "timeout", message));
+        }
+        RecvFrame::Closed => {
+            return Err(CliFailure::new(
+                ExitCode::Runtime,
+                "transport_closed",
+                "IPC transport is closed: the AdaptiveDPI service is not reachable",
+            ))
         }
     };
-    match response.result {
-        Ok(value) => {
-            if doctor_request {
-                // Ответ службы — тот же DoctorReport, поэтому вердикт, exit
-                // code и текст считаются общим кодом, а не печатью сырого JSON.
-                return match doctor::run_ipc(value, json) {
-                    Ok(result) => result,
-                    Err(error) => (
-                        ExitCode::Runtime,
-                        error_output(
-                            json,
-                            format!("doctor response does not match DoctorReport: {error}"),
-                        ),
-                    ),
-                };
-            }
-            let output = if json {
-                serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned())
-            } else {
-                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "ok".to_owned())
-            };
-            (ExitCode::Ok, output)
-        }
-        Err(error) => (ExitCode::Runtime, error_output(json, error.message)),
+
+    response
+        .result
+        .map_err(|payload| CliFailure::new(ExitCode::Runtime, &payload.code, payload.message))
+}
+
+fn render_valid_config(warnings: &[ConfigWarning], json: bool) -> String {
+    if json {
+        return json!({"status": "valid", "warnings": warnings}).to_string();
     }
+    "configuration valid\n".to_owned()
+}
+
+fn config_warning_text(warnings: &[ConfigWarning]) -> String {
+    let mut text = String::new();
+    for warning in warnings {
+        text.push_str(&format!("warning: {}: {}\n", warning.code, warning.message));
+    }
+    text
+}
+
+fn validate_local_config(path: &Path) -> Result<Vec<ConfigWarning>, ConfigError> {
+    let (bundle, mut warnings) = ConfigBundle::load_with_warnings(path)?;
+    warnings.extend(validate_bundle(&bundle).map_err(ConfigError::Validation)?);
+    Ok(warnings)
+}
+
+fn push_field(text: &mut String, key: &str, value: &Value) {
+    let rendered = match value {
+        Value::String(value) => value.clone(),
+        other => other.to_string(),
+    };
+    text.push_str(&format!("{key}: {rendered}\n"));
+}
+
+fn render_success(command: &CliCommand, value: &Value, json: bool) -> String {
+    if json {
+        return value.to_string();
+    }
+    render_text(command, value)
+}
+
+fn render_status(value: &Value, text: &mut String) {
+    for key in [
+        "service",
+        "version",
+        "state",
+        "paused",
+        "uptime_secs",
+        "domains",
+        "ipc_requests",
+        "windivert",
+        "pipeline",
+        "applied",
+    ] {
+        if let Some(field) = value.get(key) {
+            push_field(text, key, field);
+        }
+    }
+}
+
+fn render_domains(value: &Value, text: &mut String) {
+    let Some(domains) = value.get("domains").and_then(Value::as_array) else {
+        return;
+    };
+    let count = value
+        .get("count")
+        .and_then(Value::as_u64)
+        .unwrap_or(domains.len() as u64);
+    text.push_str(&format!("domains ({count}):\n"));
+    for domain in domains {
+        if let Some(domain) = domain.as_str() {
+            text.push_str(&format!("  - {domain}\n"));
+        }
+    }
+}
+
+fn render_log_tail(value: &Value, text: &mut String) {
+    let Some(lines) = value.get("lines").and_then(Value::as_array) else {
+        return;
+    };
+    if lines.is_empty() {
+        let stored = value.get("available").and_then(Value::as_u64).unwrap_or(0);
+        text.push_str(&format!("no log lines requested ({stored} stored)\n"));
+        return;
+    }
+    for line in lines {
+        if let Some(line) = line.as_str() {
+            text.push_str(&format!("  {line}\n"));
+        }
+    }
+}
+
+fn render_text(command: &CliCommand, value: &Value) -> String {
+    let mut text = String::new();
+    match command {
+        CliCommand::Status | CliCommand::Pause | CliCommand::Resume => {
+            render_status(value, &mut text);
+        }
+        CliCommand::DomainsList | CliCommand::DomainsAdd(_) | CliCommand::DomainsRemove(_) => {
+            render_domains(value, &mut text);
+        }
+        CliCommand::LogTail(_) => render_log_tail(value, &mut text),
+        CliCommand::Probe(_) => {
+            for key in ["domain", "strategy", "reason"] {
+                if let Some(field) = value.get(key) {
+                    push_field(&mut text, key, field);
+                }
+            }
+        }
+        CliCommand::Shutdown => text.push_str("shutdown requested\n"),
+        _ => {}
+    }
+    if text.is_empty() {
+        // Неизвестная форма ответа: лучше честный JSON, чем пустота.
+        return serde_json::to_string_pretty(value).unwrap_or_else(|_| "ok".to_owned());
+    }
+    text
 }
 
 /// Неизменяемый безопасный план установки только AdaptiveDPI.

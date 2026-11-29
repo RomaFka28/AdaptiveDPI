@@ -118,7 +118,17 @@ WinDivert по умолчанию удаляет перехваченный па
 
 Канал: \\.\pipe\AdaptiveDPI.<SID>.
 
-Протокол: length-prefixed JSON, version, request_id. Команды: status, doctor, config validate/apply, domains add/remove, pause/resume, probe, log-tail, shutdown. ACL ограничивает доступ владельцем и Administrators.
+Протокол: length-prefixed JSON, version, request_id. Команды: status, doctor, config validate/apply, domains add/remove, pause/resume, probe, log-tail, shutdown. ACL ограничивает доступ владельцем и Administrators; владелец в DACL обязан быть пользовательским SID (групповые SID, включая BUILTIN Users/Power Users, отклоняются). Клиент проверяет DACL и объектный owner подключённого канала, чтобы каноническое имя нельзя было подменить.
+
+Владелец в DACL и объектный владелец pipe — разные поля security descriptor. DACL всегда разрешает ровно пользовательский SID и Administrators, а объектный owner наследуется от токена создателя: под LocalSystem это SYSTEM (S-1-5-18), под LocalService/NetworkService — S-1-5-19/S-1-5-20, у процесса администратора — Administrators (S-1-5-32-544). Клиент принимает ожидаемый пользовательский SID и только этот доверенный набор сервисных владельцев; чужие пользователи, группы и виртуальные сервисные SID (S-1-5-80-*) отклоняются. Набор ACE при этом проверяется точно и не зависит от owner: лишний, недостающий или наследуемый ACE — отказ.
+
+Сервисный аккаунт не может быть настроенным owner.sid: LocalSystem, LocalService, NetworkService и вся ветка NT SERVICE (S-1-5-80 и S-1-5-80-*) отклоняются при любом источнике, включая явные ADPI_OWNER_SID и owner.sid, потому что канал должен принадлежать интерактивному пользователю.
+
+Служба переводит ServiceHost в Running до старта IPC-потока и только затем сообщает SCM Running; pause/resume выполняются через SCM control loop, поэтому состояние SCM и состояние сервиса не расходятся.
+
+Мутирующие команды (config apply, domains add/remove, pause, resume, shutdown) требуют членства в Administrators и возвращают access_denied остальным. Владение каналом не даёт права менять состояние: неадминистратор-владелец остаётся read-only.
+
+В этой сборке packet pipeline не подключён: domains add/remove меняют только in-memory набор (ответ содержит applied=false, storage=memory_only), probe возвращает probe_unavailable, config apply возвращает config_apply_unavailable.
 
 ## 7. Автовыбор стратегии
 
@@ -192,6 +202,8 @@ sentinel «время неизвестно»: pipeline пишет его, ког
 - проверка через browser MCP с фиксацией результата, но без сохранения cookies/secrets;
 - сравнение с AdaptiveDPI в mock/replay режиме;
 - проверка, что неизвестные домены и UDP не изменяются на синтетических пакетах.
+
+SCM и named pipe остаются runtime gate: реальный запуск под LocalSystem и подключение второго пользователя/администратора на живой системе не выполнялись. Тесты проверяют DACL реального канала и доверенный объектный owner, включая синтетический SYSTEM-owner поверх реального набора ACE, но не объект, созданный службой под LocalSystem.
 
 Browser-проверка подтверждает только доступность сайта. Она не доказывает fail-open, корректность фильтра, отсутствие BSOD и работу SCM.
 

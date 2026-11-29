@@ -23,6 +23,7 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 | CLI | implemented + tests | exit codes, stdout/stderr, JSON errors, doctor verdict/schema, 15 s response budget, real named-pipe round-trip |
 | Doctor / privacy / audit | implemented + tests | read-only probes, redacted audit, rolling log, byte-bounded log-tail, Event Log ID/UTC contracts |
 | Updater | implemented, fail-closed | manifest/checksum/attestation shape, staging isolation, install lock, SCM stop barrier contract, self-image handling, rollback evidence |
+| Metrics producers | implemented + tests | canonical handshake/fail-open/switch/queue-loss names, panic-safe pipeline accounting, opt-in adapter metrics, LocalMetrics snapshot; driver_composition=false until production wiring |
 | Release scripts | implemented, unsigned | flat assets, compiler-artifact packaging, provenance preflight, manifest validator, rollback script, publication disabled |
 
 ## Fail-open и границы мутации

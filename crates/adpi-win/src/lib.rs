@@ -39,6 +39,9 @@ pub mod filter;
 pub mod ipc_server;
 pub mod metrics;
 #[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod owner_file;
+#[cfg(windows)]
 pub mod service;
 pub mod watchdog;
 
@@ -70,7 +73,7 @@ pub use eventlog::{
 };
 pub use filter::build_filter;
 #[cfg(windows)]
-pub use ipc_server::{IpcServerError, PipeServer, WindowsPipeClient};
+pub use ipc_server::{IpcServerError, PipeServer, PipeStats, WindowsPipeClient};
 pub use metrics::{
     LatencySnapshot, LocalMetrics, MetricsSnapshot, CLOSE_TIMEOUT_METRIC, FAILURE_METRIC,
     FAIL_OPEN_METRIC, LATENCY_METRIC, LOST_PACKET_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC,
@@ -82,4 +85,6 @@ pub use metrics::{
 /// Реэкспорт из `adpi-core` позволяет вызывающим писать в локальный sink без
 /// собственной зависимости на ядро; имена счётчиков остаются каноническими.
 pub use adpi_core::Metrics;
+#[cfg(windows)]
+pub use owner_file::{OwnerFileError, OwnerFilePolicy};
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};

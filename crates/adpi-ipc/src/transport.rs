@@ -3,9 +3,13 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::framing::decode_frame;
 use crate::proto::ProtocolError;
+
+/// Интервал опроса транспорта, который не блокируется на чтении.
+pub const TRANSPORT_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Результат чтения из транспорта.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,9 +38,32 @@ pub trait IpcTransport {
     /// Отправляет один полный length-prefixed кадр.
     fn send_frame(&mut self, frame: &[u8]) -> Result<(), ProtocolError>;
     /// Принимает кадр, состояние ожидания или закрытие.
+    ///
+    /// Реализация не должна блокироваться дольше одного poll-интервала:
+    /// отсутствие кадра выражается через [`RecvFrame::WouldBlock`].
     fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError>;
     /// Закрывает обе стороны пары.
     fn close(&mut self);
+
+    /// Принимает кадр, не блокируясь дольше `deadline`.
+    ///
+    /// Реализация по умолчанию опрашивает [`Self::recv_frame`] и возвращает
+    /// [`RecvFrame::WouldBlock`], когда бюджет исчерпан: это не ошибка
+    /// транспорта, а явный сигнал вызывающему.
+    ///
+    /// Транспорт, чьё чтение блокируется (реальный named pipe), обязан
+    /// переопределить метод и ограничить системный read тем же deadline;
+    /// иначе CLI-бюджет не соблюдается.
+    fn recv_frame_until(&mut self, deadline: Instant) -> Result<RecvFrame, ProtocolError> {
+        loop {
+            match self.recv_frame()? {
+                RecvFrame::WouldBlock if Instant::now() < deadline => {
+                    std::thread::sleep(TRANSPORT_POLL_INTERVAL);
+                }
+                other => return Ok(other),
+            }
+        }
+    }
 }
 
 /// In-memory транспорт для integration-тестов.

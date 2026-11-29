@@ -3,10 +3,12 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use adpi_cli::{
-    parse, run_with_output, run_with_transport, Cli, CliCommand, ExitCode, ServiceInstallPlan,
-    ServiceUninstallPlan,
+    parse, platform_unavailable, run_with_output, run_with_streams, run_with_streams_timeout,
+    run_with_transport, Cli, CliCommand, ExitCode, ServiceInstallPlan, ServiceUninstallPlan,
+    IPC_RESPONSE_TIMEOUT,
 };
 use adpi_ipc::{
     decode_frame, encode_frame,
@@ -166,8 +168,25 @@ fn would_block_is_retried_until_a_response_arrives() {
 
 #[test]
 fn config_apply_to_request_cannot_bypass_local_validation() {
-    let cli = parse(["adpi", "config", "apply", "C:\\definitely-missing"]).unwrap();
-    assert!(cli.to_request().is_err());
+    let missing = parse(["adpi", "config", "apply", "C:\\definitely-missing"]).unwrap();
+    let error = missing
+        .to_request()
+        .expect_err("a path must never become an IPC request");
+    assert!(error.to_string().contains("local validation"), "{error}");
+
+    // Control: even an existing, valid directory is validated by the CLI and
+    // executed through the normal path instead of being mapped straight to IPC.
+    let dir = temp_dir();
+    copy_valid_config(&dir);
+    let valid = parse(["adpi", "config", "apply", dir.to_str().unwrap()]).unwrap();
+    assert!(
+        valid.to_request().is_err(),
+        "a valid directory still cannot skip CLI validation"
+    );
+    let mut transport = AutoReplyTransport::new();
+    assert_eq!(run_with_transport(&valid, &mut transport), ExitCode::Ok);
+    assert_eq!(transport.requests.len(), 1);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -180,6 +199,26 @@ fn json_errors_remain_machine_readable() {
     let value: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(value["status"], "error");
     assert!(value["message"].as_str().unwrap().contains("IPC"));
+}
+
+#[test]
+fn a_platform_without_named_pipes_keeps_json_errors_machine_readable() {
+    // This is the exact RunResult that main.rs returns off Windows; the arm
+    // itself is compiled out here, so the helper carries the contract.
+    let text = platform_unavailable(false);
+    assert_eq!(text.code, ExitCode::Runtime);
+    assert!(text.stdout.is_empty(), "{}", text.stdout);
+    assert_eq!(text.stderr, adpi_cli::NAMED_PIPE_UNAVAILABLE);
+    assert!(!text.stderr.starts_with('{'), "{}", text.stderr);
+
+    let json = platform_unavailable(true);
+    assert_eq!(json.code, ExitCode::Runtime);
+    assert!(json.stdout.is_empty(), "{}", json.stdout);
+    let value: serde_json::Value =
+        serde_json::from_str(json.stderr.trim_end()).expect("stderr is one JSON error");
+    assert_eq!(value["status"], "error");
+    assert_eq!(value["code"], "ipc_unavailable");
+    assert!(value["message"].as_str().unwrap().contains("Windows"));
 }
 
 #[test]
@@ -342,4 +381,644 @@ fn local_doctor_text_has_no_duplicate_blank_line() {
         !stdout.ends_with("\n\n"),
         "duplicate blank line: {stdout:?}"
     );
+}
+fn healthy_doctor_report() -> serde_json::Value {
+    serde_json::json!({
+        "service": {"state": "running"},
+        "driver": {"state": "ready", "major": 2, "minor": 2},
+        "config": {"state": "valid"},
+        "conflicts": {
+            "checked": true,
+            "zapret_service": null,
+            "standalone_winws": null,
+            "windivert_service": null
+        },
+        "fail_open": {"state": "ready", "queue_capacity": 4096}
+    })
+}
+
+fn failed_doctor_report() -> serde_json::Value {
+    serde_json::json!({
+        "service": {"state": "running"},
+        "driver": {"state": "missing"},
+        "config": {"state": "valid"},
+        "conflicts": {
+            "checked": true,
+            "zapret_service": null,
+            "standalone_winws": null,
+            "windivert_service": null
+        },
+        "fail_open": {"state": "adapter_not_running"}
+    })
+}
+
+/// Ответ, который отдаёт ServiceApp::doctor до Task 13: это не DoctorReport.
+fn not_loaded_doctor_response() -> serde_json::Value {
+    serde_json::json!({
+        "service": {
+            "service": "AdaptiveDPI",
+            "version": "0.1.0",
+            "state": "running",
+            "paused": false,
+            "uptime_secs": 1,
+            "domains": 0,
+            "ipc_requests": 0,
+            "windivert": "not_loaded"
+        },
+        "driver": {
+            "status": "not_loaded",
+            "reason": "the service binary does not load a driver in this build"
+        },
+        "ipc": {
+            "pipe": null,
+            "acl": "owner_sid+administrators",
+            "requests": 0
+        },
+        "config": {"status": "not_validated"},
+        "conflicts": {"checked": false, "reason": "conflict probes are Task 13"}
+    })
+}
+
+struct FixedReplyTransport {
+    replies: VecDeque<Vec<u8>>,
+}
+
+impl FixedReplyTransport {
+    fn success(value: serde_json::Value) -> Self {
+        Self {
+            replies: VecDeque::from([reply_bytes(Ok(value))]),
+        }
+    }
+
+    fn error(code: &str, message: &str) -> Self {
+        Self {
+            replies: VecDeque::from([reply_bytes(Err((code, message)))]),
+        }
+    }
+}
+
+fn reply_bytes(result: Result<serde_json::Value, (&str, &str)>) -> Vec<u8> {
+    let response = match result {
+        Ok(value) => Response::success(1, value),
+        Err((code, message)) => Response::error(1, code, message),
+    };
+    encode_frame(response.to_json().unwrap().as_bytes()).unwrap()
+}
+
+impl IpcTransport for FixedReplyTransport {
+    fn send_frame(&mut self, frame: &[u8]) -> Result<(), ProtocolError> {
+        let request =
+            Request::from_json(std::str::from_utf8(decode_frame(frame).unwrap()).unwrap()).unwrap();
+        assert_eq!(request.request_id, 1, "the CLI always sends request id 1");
+        Ok(())
+    }
+
+    fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError> {
+        Ok(self
+            .replies
+            .pop_front()
+            .map_or(RecvFrame::WouldBlock, RecvFrame::Frame))
+    }
+
+    fn close(&mut self) {}
+}
+
+struct SlowTransport {
+    delay: Duration,
+}
+
+impl IpcTransport for SlowTransport {
+    fn send_frame(&mut self, _frame: &[u8]) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+
+    fn recv_frame(&mut self) -> Result<RecvFrame, ProtocolError> {
+        std::thread::sleep(self.delay);
+        Ok(RecvFrame::WouldBlock)
+    }
+
+    fn close(&mut self) {}
+}
+
+fn closed_transport() -> MemoryTransport {
+    let (mut transport, _server) = MemoryTransport::pair();
+    transport.close();
+    transport
+}
+
+#[test]
+fn cli_response_budget_exceeds_the_worst_case_server_response_time() {
+    let worst_case = adpi_win::service::CONTROL_TIMEOUT
+        .saturating_add(adpi_win::ipc_server::SERVER_WRITE_TIMEOUT);
+
+    assert_eq!(
+        adpi_win::ipc_server::MAX_SERVER_RESPONSE_TIME,
+        worst_case,
+        "the shared constant must keep the control and write phases together"
+    );
+    assert!(
+        IPC_RESPONSE_TIMEOUT > worst_case,
+        "CLI budget {IPC_RESPONSE_TIMEOUT:?} must exceed the server worst case {worst_case:?}"
+    );
+    assert!(
+        IPC_RESPONSE_TIMEOUT >= worst_case + Duration::from_secs(1),
+        "a strictly greater budget needs an explicit margin"
+    );
+}
+
+#[test]
+fn ipc_doctor_renders_text_and_computes_a_healthy_exit_code() {
+    let cli = parse(["adpi", "doctor"]).unwrap();
+    let mut transport = FixedReplyTransport::success(healthy_doctor_report());
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(
+        result.stdout.contains("AdaptiveDPI doctor"),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result.stdout.contains("verdict: healthy"),
+        "{}",
+        result.stdout
+    );
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+}
+
+#[test]
+fn ipc_doctor_reports_a_failed_verdict_on_stdout_with_exit_one() {
+    let cli = parse(["adpi", "doctor"]).unwrap();
+    let mut transport = FixedReplyTransport::success(failed_doctor_report());
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Runtime);
+    assert!(result.stdout.contains("driver: error"), "{}", result.stdout);
+    assert!(
+        result.stdout.contains("verdict: failed"),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result.stderr.is_empty(),
+        "a diagnosis is a result, not an error: {}",
+        result.stderr
+    );
+}
+
+#[test]
+fn ipc_doctor_json_is_one_document_with_a_verdict() {
+    let cli = parse(["adpi", "doctor", "--json"]).unwrap();
+    let mut transport = FixedReplyTransport::success(failed_doctor_report());
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Runtime);
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+    let value: serde_json::Value =
+        serde_json::from_str(result.stdout.trim_end()).expect("stdout is one JSON document");
+    assert_eq!(value["verdict"], "failed");
+    assert_eq!(value["driver"]["state"], "missing");
+}
+
+#[test]
+fn ipc_doctor_rejects_a_response_that_is_not_a_doctor_report() {
+    let cli = parse(["adpi", "doctor"]).unwrap();
+    let mut transport = FixedReplyTransport::success(not_loaded_doctor_response());
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Runtime);
+    assert!(
+        result.stdout.is_empty(),
+        "a schema mismatch is not a report: {}",
+        result.stdout
+    );
+    assert!(
+        result.stderr.contains("DoctorReport"),
+        "the contract violation must be named: {}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("doctor --local"),
+        "the operator needs a usable next step: {}",
+        result.stderr
+    );
+}
+
+#[test]
+fn service_error_codes_are_preserved_in_json_errors() {
+    let cli = parse(["adpi", "domains", "add", "example.com", "--json"]).unwrap();
+    let mut transport =
+        FixedReplyTransport::error("access_denied", "command requires administrator rights");
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Runtime);
+    assert!(result.stdout.is_empty(), "{}", result.stdout);
+    let value: serde_json::Value =
+        serde_json::from_str(result.stderr.trim_end()).expect("stderr is one JSON error");
+    assert_eq!(value["status"], "error");
+    assert_eq!(value["code"], "access_denied");
+    assert!(value["message"].as_str().unwrap().contains("administrator"));
+}
+
+#[test]
+fn non_doctor_commands_render_operator_text_unless_json_is_requested() {
+    let cli = parse(["adpi", "status"]).unwrap();
+    let mut transport = FixedReplyTransport::success(serde_json::json!({
+        "service": "AdaptiveDPI",
+        "version": "0.1.0",
+        "state": "running",
+        "paused": false,
+        "uptime_secs": 3,
+        "domains": 2,
+        "ipc_requests": 4,
+        "windivert": "not_loaded"
+    }));
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(
+        result.stdout.contains("state: running"),
+        "{}",
+        result.stdout
+    );
+    assert!(result.stdout.contains("domains: 2"), "{}", result.stdout);
+    assert!(
+        !result.stdout.contains("\"state\""),
+        "text output must not be raw JSON: {}",
+        result.stdout
+    );
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+}
+
+#[test]
+fn domains_list_renders_a_domain_table() {
+    let cli = parse(["adpi", "domains", "add", "*.wild.example"]).unwrap();
+    let mut transport = FixedReplyTransport::success(serde_json::json!({
+        "domains": ["example.com", "*.wild.example"],
+        "count": 2
+    }));
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(result.stdout.contains("domains (2):"), "{}", result.stdout);
+    assert!(
+        result.stdout.contains("*.wild.example"),
+        "{}",
+        result.stdout
+    );
+}
+
+#[test]
+fn json_success_is_a_single_compact_document_on_stdout() {
+    let cli = parse(["adpi", "status", "--json"]).unwrap();
+    let mut transport =
+        FixedReplyTransport::success(serde_json::json!({"state": "running", "domains": 0}));
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+    let value: serde_json::Value =
+        serde_json::from_str(result.stdout.trim_end()).expect("stdout is JSON");
+    assert_eq!(value["state"], "running");
+}
+
+#[test]
+fn a_slow_transport_hits_the_deadline_and_says_the_outcome_is_unknown() {
+    let cli = parse(["adpi", "status"]).unwrap();
+    let mut transport = SlowTransport {
+        delay: Duration::from_millis(40),
+    };
+
+    let started = Instant::now();
+    let result = run_with_streams_timeout(&cli, &mut transport, Duration::from_millis(150));
+    let elapsed = started.elapsed();
+
+    assert_eq!(result.code, ExitCode::Runtime);
+    assert!(result.stdout.is_empty(), "{}", result.stdout);
+    assert!(
+        result.stderr.contains("outcome is unknown"),
+        "a timeout must not claim the command failed: {}",
+        result.stderr
+    );
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "the budget must be spent before giving up: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the deadline must bound the wait: {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_deadline_timeout_keeps_a_machine_readable_code() {
+    let cli = parse(["adpi", "status", "--json"]).unwrap();
+    let mut transport = SlowTransport {
+        delay: Duration::from_millis(80),
+    };
+
+    let result = run_with_streams_timeout(&cli, &mut transport, Duration::from_millis(120));
+
+    assert_eq!(result.code, ExitCode::Runtime);
+    let value: serde_json::Value =
+        serde_json::from_str(result.stderr.trim_end()).expect("stderr is a JSON error");
+    assert_eq!(value["code"], "timeout");
+}
+
+#[test]
+fn legitimate_would_block_delays_are_not_reported_as_timeouts() {
+    let cli = parse(["adpi", "status"]).unwrap();
+    let mut transport = WouldBlockOnceTransport { calls: 0 };
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+}
+
+fn legacy_config_dir() -> std::path::PathBuf {
+    let dir = temp_dir();
+    copy_valid_config(&dir);
+    let service = fs::read_to_string(dir.join("service.toml")).unwrap();
+    let legacy: String = service
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("version"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(dir.join("service.toml"), legacy).unwrap();
+    dir
+}
+
+#[test]
+fn config_validate_surfaces_migration_warnings() {
+    let dir = legacy_config_dir();
+
+    let cli = parse(["adpi", "config", "validate", dir.to_str().unwrap()]).unwrap();
+    let result = run_with_streams(&cli, &mut closed_transport());
+
+    assert_eq!(result.code, ExitCode::Ok);
+    assert_eq!(result.stdout, "configuration valid\n");
+    assert!(
+        result.stderr.contains("schema.version_defaulted"),
+        "a silent migration is a trap: {}",
+        result.stderr
+    );
+
+    let cli = parse([
+        "adpi",
+        "config",
+        "validate",
+        dir.to_str().unwrap(),
+        "--json",
+    ])
+    .unwrap();
+    let result = run_with_streams(&cli, &mut closed_transport());
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+    let value: serde_json::Value = serde_json::from_str(result.stdout.trim_end()).unwrap();
+    assert_eq!(value["status"], "valid");
+    assert_eq!(value["warnings"][0]["code"], "schema.version_defaulted");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn config_apply_surfaces_migration_warnings_on_stderr_and_in_json() {
+    let dir = legacy_config_dir();
+    let path = dir.to_str().unwrap();
+    let report = serde_json::json!({"old_version": 0, "new_version": 1});
+
+    let cli = parse(["adpi", "config", "apply", path]).unwrap();
+    let mut transport = FixedReplyTransport::success(report.clone());
+    let result = run_with_streams(&cli, &mut transport);
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(
+        !result.stdout.is_empty(),
+        "the apply result stays on stdout"
+    );
+    assert!(
+        result.stderr.contains("schema.version_defaulted"),
+        "apply must not hide a migrated config: {}",
+        result.stderr
+    );
+
+    let cli = parse(["adpi", "config", "apply", path, "--json"]).unwrap();
+    let mut transport = FixedReplyTransport::success(report);
+    let result = run_with_streams(&cli, &mut transport);
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(result.stderr.is_empty(), "{}", result.stderr);
+    let value: serde_json::Value =
+        serde_json::from_str(result.stdout.trim_end()).expect("stdout is one JSON document");
+    assert_eq!(value["new_version"], 1);
+    assert_eq!(value["warnings"][0]["code"], "schema.version_defaulted");
+
+    let cli = parse(["adpi", "config", "apply", path]).unwrap();
+    let mut transport = FixedReplyTransport::error(
+        "config_apply_unavailable",
+        "configuration reload is missing",
+    );
+    let result = run_with_streams(&cli, &mut transport);
+    assert_eq!(result.code, ExitCode::Runtime);
+    assert!(
+        result.stderr.contains("schema.version_defaulted"),
+        "warnings survive a failed apply: {}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("configuration reload is missing"),
+        "the service error is still reported: {}",
+        result.stderr
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn update_check_wording_distinguishes_a_check_from_an_install() {
+    let check = run_with_streams(
+        &parse(["adpi", "update", "--check"]).unwrap(),
+        &mut closed_transport(),
+    );
+    assert_eq!(check.code, ExitCode::Runtime);
+    assert!(check.stderr.contains("--check"), "{}", check.stderr);
+    assert!(
+        check.stderr.contains("pinned release transport"),
+        "{}",
+        check.stderr
+    );
+
+    assert!(
+        !check.stderr.contains("verifier"),
+        "a check needs no verifier: {}",
+        check.stderr
+    );
+
+    let install = run_with_streams(&parse(["adpi", "update"]).unwrap(), &mut closed_transport());
+    assert_eq!(install.code, ExitCode::Runtime);
+    assert!(!install.stderr.contains("--check"), "{}", install.stderr);
+    assert!(install.stderr.contains("pinned release transport"));
+    assert!(install.stderr.contains("verifier"), "{}", install.stderr);
+}
+
+#[test]
+fn install_and_uninstall_report_on_stderr_and_never_claim_success() {
+    let install = run_with_streams(
+        &parse(["adpi", "install"]).unwrap(),
+        &mut closed_transport(),
+    );
+    assert_eq!(install.code, ExitCode::Runtime);
+    assert!(install.stdout.is_empty(), "{}", install.stdout);
+    assert_eq!(install.stderr, ServiceInstallPlan.render());
+
+    let uninstall = run_with_streams(
+        &parse(["adpi", "uninstall"]).unwrap(),
+        &mut closed_transport(),
+    );
+    assert_eq!(uninstall.code, ExitCode::Runtime);
+    assert!(uninstall.stdout.is_empty(), "{}", uninstall.stdout);
+    assert_eq!(uninstall.stderr, ServiceUninstallPlan.render());
+}
+
+#[test]
+fn process_exit_codes_follow_the_documented_contract() {
+    let exe = env!("CARGO_BIN_EXE_adpi-cli");
+    let run = |args: &[&str]| {
+        std::process::Command::new(exe)
+            .args(args)
+            .output()
+            .expect("run adpi-cli")
+    };
+
+    let help = run(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("exit codes"),
+        "{}",
+        String::from_utf8_lossy(&help.stdout)
+    );
+    assert!(help.stderr.is_empty());
+
+    let unknown = run(&["definitely-not-a-command"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(unknown.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("usage error"),
+        "{}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+
+    let json_usage = run(&["--json", "definitely-not-a-command"]);
+    assert_eq!(json_usage.status.code(), Some(2));
+    assert!(json_usage.stdout.is_empty());
+    let usage_error: serde_json::Value =
+        serde_json::from_slice(&json_usage.stderr).expect("usage error is JSON when --json is set");
+    assert_eq!(usage_error["status"], "error");
+    assert_eq!(usage_error["code"], "usage");
+
+    let install = run(&["install"]);
+    assert_eq!(install.status.code(), Some(1));
+    assert!(install.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&install.stderr).contains("not implemented"),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let config_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+    let validate = run(&["config", "validate", config_dir.to_str().unwrap()]);
+    assert_eq!(validate.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&validate.stdout),
+        "configuration valid\n"
+    );
+
+    let json_doctor = run(&["doctor", "--local", "--json"]);
+    let report: serde_json::Value =
+        serde_json::from_slice(&json_doctor.stdout).expect("local doctor prints JSON");
+    let expected = match report["verdict"].as_str().expect("verdict label") {
+        "healthy" => 0,
+        "degraded" | "failed" => 1,
+        other => panic!("unexpected verdict: {other}"),
+    };
+    assert_eq!(json_doctor.status.code(), Some(expected));
+
+    let text_doctor = run(&["doctor", "--local"]);
+    assert_eq!(text_doctor.status.code(), Some(expected));
+    assert!(String::from_utf8_lossy(&text_doctor.stdout).contains("verdict:"));
+
+    // A remote command without a reachable service must fail in JSON on the
+    // same build-off platform pair, never as plain text on stderr.
+    let json_status = run(&["status", "--json"]);
+    assert!(json_status.stdout.is_empty());
+    if json_status.status.code() != Some(0) {
+        let status_error: serde_json::Value = serde_json::from_slice(&json_status.stderr)
+            .expect("status --json errors are JSON, not plain text");
+        assert_eq!(status_error["status"], "error");
+        assert!(status_error["code"].is_string(), "{status_error}");
+    }
+}
+
+#[test]
+fn process_doctor_json_transport_error_is_exactly_one_json_document() {
+    let exe = env!("CARGO_BIN_EXE_adpi-cli");
+    let output = std::process::Command::new(exe)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run adpi-cli");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = std::str::from_utf8(&output.stderr).expect("stderr is UTF-8");
+    assert!(!stderr.is_empty());
+    assert!(
+        !stderr.contains("hint:"),
+        "JSON errors must not grow a plain-text hint: {stderr}"
+    );
+    let value: serde_json::Value = serde_json::from_str(stderr.trim_end())
+        .expect("the whole stderr must parse as one JSON document");
+    assert_eq!(value["status"], "error");
+    assert_eq!(value["code"], "transport_closed");
+}
+
+#[test]
+fn config_apply_reports_the_service_error_code_and_leaves_stdout_empty() {
+    let dir = temp_dir();
+    copy_valid_config(&dir);
+    let path = dir.to_str().unwrap();
+
+    let cli = parse(["adpi", "config", "apply", path]).unwrap();
+    let mut transport = FixedReplyTransport::error(
+        "config_apply_unavailable",
+        "configuration reload is not wired to the pipeline in this build",
+    );
+    let result = run_with_streams(&cli, &mut transport);
+    assert_eq!(result.code, ExitCode::Runtime);
+    assert!(result.stdout.is_empty(), "{}", result.stdout);
+    assert_eq!(
+        result.stderr,
+        "configuration reload is not wired to the pipeline in this build"
+    );
+
+    let cli = parse(["adpi", "config", "apply", path, "--json"]).unwrap();
+    let mut transport = FixedReplyTransport::error(
+        "config_apply_unavailable",
+        "configuration reload is not wired to the pipeline in this build",
+    );
+    let result = run_with_streams(&cli, &mut transport);
+    let value: serde_json::Value =
+        serde_json::from_str(result.stderr.trim_end()).expect("stderr is JSON");
+    assert_eq!(value["code"], "config_apply_unavailable");
+
+    let _ = fs::remove_dir_all(dir);
 }

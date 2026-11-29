@@ -12,12 +12,18 @@
 |---|---|
 | Baseline Discord, YouTube, Twitter/X, GitHub через Browser MCP | **BLOCKED** — live-прогон не выполнялся, доказательств нет |
 | Browser A/B с включённым AdaptiveDPI | **NOT RUN** — нужен согласованный драйверный прогон |
+| IPC/CLI-контур (real named pipe, doctor producer) | выполнен локально: focused-тесты зелёные, реальная SCM-служба не устанавливалась |
 | Mock/replay suite | выполняется локально и в CI, команды ниже |
 | Реальный WinDivert | **NOT RUN** — окно не согласовано |
+| Установка/удаление/обновление службы | **BLOCKED** — installer не реализован, update требует pinned release transport и verifier |
 
 Browser-результат подтверждает только доступность сайта в конкретный момент. Он
 не доказывает packet-level корректность, fail-open, отсутствие BSOD и работу SCM.
 Поэтому строка `pass` в browser-отчёте никогда не закрывает driver-level gate.
+
+Состояние IPC/CLI на этом коммите описано честно: транспорт подключён, но
+packet pipeline и WinDivert composition в сборку не входят. Любой ответ,
+который выглядел бы как применённое правило трафика, был бы ложью.
 
 ## 1. Предусловия
 
@@ -49,34 +55,95 @@ cargo build --workspace --locked --target x86_64-pc-windows-gnu
 `Finished`. Тесты `live_browser_baseline` без evidence-файла должны быть `ignored`,
 а не `ok`: это защита от тихого «зелёного» прогона без измерений.
 
+Focused-проверки IPC/CLI/service на этом коммите:
+
+```powershell
+cargo test -p adpi-cli --test pipe_transport
+cargo test -p adpi-cli --test contract
+cargo test -p adpi-cli --test doctor
+cargo test -p adpi-service --test owner_sid
+cargo test -p adpi-service --test service_app
+cargo test -p adpi-service --test authorization
+cargo test -p adpi-win --test ipc_pipe
+cargo test -p adpi-win --test acl_pipe
+cargo test -p adpi-win --test owner_file
+cargo test -p adpi-win --test pipe_owner
+```
+
+Эти тесты работают с реальными локальными named pipes под обычным
+пользователем: служба не устанавливается, драйвер не загружается, сеть не
+используется.
+
 Состояние CLI на текущем коммите:
 
 ```powershell
 cargo run -p adpi-cli -- --help
 ```
 
-`--help` печатает список реализованных команд (включая `--json`) и завершается
-с кодом 0. `config validate config` проверяет поставляемую конфигурацию локально,
-печатает `configuration valid` и возвращает код 0.
+`--help` печатает доступные и явно отложенные команды (включая `--json`) и
+завершается с кодом 0.
 
-Состояние службы и CLI на этом коммите:
+Контракт вывода: результат команды идёт в stdout (отчёт `doctor` — при любом
+вердикте), ошибки и предупреждения конфигурации — в stderr. В `--json`–режиме
+один документ на запуск, а JSON-ошибка сохраняет код:
+`{"status":"error","code":"...","message":"..."}`.
 
-- `adpi-service.exe` существует: бинарь содержит SCM lifecycle и named pipe
-  сервер. Но установщика нет — в `installer/` только политика, поэтому служба
-  ни разу не устанавливалась и SCM lifecycle не проверялся.
-- CLI ещё не подключает named pipe транспорт: `status`, `doctor`, `pause`,
-  `resume`, `probe` используют закрытый in-memory транспорт, печатают
-  `IPC transport is closed` и возвращают код 1. Это известное ограничение, а не
-  результат проверки: такие live-команды считаются **BLOCKED**.
-- `install` и `uninstall` печатают только план
-  (`install execution not implemented; ...`) и возвращают код 1; SCM не
-  вызывается.
-Контрактные тесты CLI и конфигурации:
+### 2.1 Что реально работает
 
-```powershell
-cargo test -p adpi-cli --test contract
-cargo test -p adpi-config --test schema
-```
+- Windows CLI подключается к настоящему named pipe через `PipeTransport`
+  (ленивое подключение при первой отправке кадра). Канал имеет имя
+  `\\.\pipe\AdaptiveDPI.<owner SID>`; имя не собирается вручную.
+- Owner SID разрешается тем же кодом, что и в службе:
+  `ADPI_OWNER_SID` → доверенный `%ProgramData%\AdaptiveDPI\owner.sid` →
+  SID текущего процесса. Файл читается через handle после проверки владельца и
+  write-ACE; present-but-untrusted файл **не** откатывается на токен процесса.
+  Ошибка выходит с кодом `owner_sid`, exit code 1; в `--json` остаётся один
+  JSON-документ.
+- `status`, `domains`, `log-tail` отвечают честно: `applied=false`,
+  `pipeline=not_attached`, `windivert=not_loaded`, домены хранятся
+  `memory_only` и не применяются к трафику.
+- `doctor` получает от службы сериализованный `DoctorReport` и печатает его
+  текст или JSON с вердиктом; exit code 0 только для `healthy`, иначе 1.
+  Неизвестные драйвер, конфигурация, конфликты и fail-open дают `degraded`, а
+  не ложный успех.
+- `config validate config` проверяет поставляемую конфигурацию локально,
+  печатает `configuration valid` и возвращает код 0. Предупреждения миграции
+  (например, `schema.version_defaulted`) выводятся в stderr и не теряются;
+  `config apply` сохраняет их и в JSON.
+- `doctor --local` строит отчёт из локальных проб и выдаёт код 0 только для
+  здоровой системы. Локально fail-open и загруженный драйвер не
+  подтверждаются.
+
+Бюджет ожидания ответа CLI — 15 s. Худший штатный ответ службы — control-loop
+до 5 s плюс запись ответа до 5 s; бюджет строго больше этой суммы. Чтение идёт
+по одному абсолютному дедлайну, поэтому медленный заголовок не продлевает
+ожидание. Таймаут (`timed out ... the command outcome is unknown`, exit code 1)
+не выглядит закрытым каналом; после снятия задержки свежее подключение снова
+обслуживается.
+
+### 2.2 Что не работает и не должно выглядеть успешным
+
+- `config apply` вызывает службу, но служба отвечает
+  `config_apply_unavailable`: перезагрузка конфигурации не подключена к pipeline.
+- `probe` отвечает `probe_unavailable`: живая стратегия требует packet
+  pipeline, который в сборку не встроен.
+- `install`, `uninstall`, `update` не выполняются: первые две печатают
+  только безопасный план, `update` требует pinned release transport (и verifier
+  для установки), которых в сборке нет. Код выхода 1.
+- Реальная SCM-служба, загрузка WinDivert, browser A/B и сетевые измерения
+  остаются **NOT RUN / BLOCKED**: локальные тесты IPC этого не заменяют.
+
+### 2.3 Что проверяет служба
+
+- `WindowsLifecycle::start_bound` переводит `ServiceHost` в Running до старта
+  IPC-потока: первый клиент никогда не видит Stopped-хост.
+- Сервер использует `run_until`: предикат остановки проверяется только после
+  записи кадра ответа, поэтому ack на `shutdown` уходит клиенту до остановки
+  accept-loop.
+- DACL канала разрешает ровно SID владельца и Administrators, наследование ACE
+  запрещено, удалённые клиенты отклоняются, identity клиента проверяется
+  impersonation token. Мутирующие команды требуют Administrators; владение
+  каналом само по себе прав не даёт.
 
 ## 3. Mock/replay suite
 

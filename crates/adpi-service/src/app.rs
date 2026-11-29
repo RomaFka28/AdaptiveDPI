@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use adpi_config::canonical_domain_pattern;
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
     MAX_FRAME_SIZE, PROTOCOL_VERSION,
@@ -48,6 +49,16 @@ impl Authority {
         } else {
             Self::ReadOnly
         }
+    }
+
+    /// Строит authority из проверенной идентичности IPC-клиента.
+    ///
+    /// Владение каналом не даёт права менять состояние: мутирующие команды
+    /// остаются доступны только членам Administrators. Отдельный конструктор
+    /// делает это правило явным и тестируемым на уровне identity -> policy.
+    #[must_use]
+    pub const fn from_identity(_is_owner: bool, is_admin: bool) -> Self {
+        Self::from_admin(is_admin)
     }
 
     /// Разрешены ли мутирующие команды.
@@ -115,6 +126,15 @@ fn error(code: &str, message: impl Into<String>) -> ErrorPayload {
     }
 }
 
+/// Канонизирует домен или wildcard тем же правилом, что и config-файлы.
+///
+/// Список доменов и работающий pipeline обязаны сравнивать одинаковые ключи,
+/// поэтому exact-домен и ведущий wildcard ("*.suffix") проходят через
+/// `canonical_domain_pattern`, а не через строгий `DomainName::parse`.
+fn canonical_domain(value: &str) -> Result<String, ErrorPayload> {
+    canonical_domain_pattern(value).map_err(|message| error("invalid_domain", message))
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -129,9 +149,11 @@ fn protocol_code(error: &ProtocolError) -> &'static str {
     match error {
         ProtocolError::VersionMismatch { .. } | ProtocolError::InvalidVersion => "version_mismatch",
         ProtocolError::UnknownCommand => "unknown_command",
+        ProtocolError::InvalidCommandShape(_) => "invalid_request",
         ProtocolError::LimitExceeded { .. } => "limit_exceeded",
         ProtocolError::FrameTooLarge { .. } => "frame_too_large",
         ProtocolError::RequestIdMismatch { .. } => "request_mismatch",
+        ProtocolError::Transport { .. } => "transport",
         ProtocolError::Closed => "transport_closed",
         ProtocolError::Json(_) | ProtocolError::Truncated | ProtocolError::TrailingBytes => {
             "invalid_request"
@@ -283,7 +305,13 @@ impl FakeApp {
 
     fn domains_json(&self) -> Value {
         let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
-        json!({ "domains": domains, "count": domains.len() })
+        json!({
+            "domains": domains,
+            "count": domains.len(),
+            "storage": "memory_only",
+            "applied": false,
+            "reason": "domain rules are stored in memory; the packet pipeline is not attached in this build"
+        })
     }
 }
 
@@ -535,6 +563,11 @@ impl ServiceApp {
             "ipc_requests": self.ipc_requests.load(Ordering::Relaxed),
             "pipe": self.pipe,
             "windivert": "not_loaded",
+            // Traffic is not shaped by this build: the packet pipeline and the
+            // WinDivert composition are not attached. Status must not imply
+            // that domain rules are enforced on the wire.
+            "pipeline": "not_attached",
+            "applied": false,
             "metrics": {
                 "scope": "local_counters",
                 "driver_composition": false,
@@ -545,11 +578,23 @@ impl ServiceApp {
 
     fn domains_json(&self) -> Value {
         let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
-        json!({ "domains": domains, "count": domains.len() })
+        json!({
+            "domains": domains,
+            "count": domains.len(),
+            "storage": "memory_only",
+            "applied": false,
+            "reason": "domain rules are stored in memory; the packet pipeline is not attached in this build"
+        })
     }
 
     fn lifecycle_error(failure: ServiceError) -> ErrorPayload {
         error("service_state", failure.to_string())
+    }
+
+    fn status_with_maintenance(&self, scope: &str) -> Value {
+        let mut status = self.status_json();
+        status["maintenance_scope"] = Value::String(scope.to_owned());
+        status
     }
 }
 
@@ -622,14 +667,12 @@ impl App for ServiceApp {
         match command {
             DomainCommand::List => {}
             DomainCommand::Add(domain) => {
-                let domain = DomainName::parse(domain)
-                    .map_err(|error| self::error("invalid_domain", error.to_string()))?;
-                lock(&self.domains).insert(domain.as_str().to_owned());
+                let domain = canonical_domain(domain)?;
+                lock(&self.domains).insert(domain);
             }
             DomainCommand::Remove(domain) => {
-                let domain = DomainName::parse(domain)
-                    .map_err(|error| self::error("invalid_domain", error.to_string()))?;
-                lock(&self.domains).remove(domain.as_str());
+                let domain = canonical_domain(domain)?;
+                lock(&self.domains).remove(&domain);
             }
         }
         Ok(self.domains_json())
@@ -637,24 +680,34 @@ impl App for ServiceApp {
 
     fn pause(&self) -> AppResult {
         let control = lock(&self.maintenance).clone();
+        let scope = if control.is_some() {
+            "scm"
+        } else {
+            "local_state_only"
+        };
         match control {
             Some(control) => control
                 .pause()
                 .map_err(|message| error("service_state", message))?,
             None => self.service_pause().map_err(Self::lifecycle_error)?,
         }
-        Ok(self.status_json())
+        Ok(self.status_with_maintenance(scope))
     }
 
     fn resume(&self) -> AppResult {
         let control = lock(&self.maintenance).clone();
+        let scope = if control.is_some() {
+            "scm"
+        } else {
+            "local_state_only"
+        };
         match control {
             Some(control) => control
                 .resume()
                 .map_err(|message| error("service_state", message))?,
             None => self.service_resume().map_err(Self::lifecycle_error)?,
         }
-        Ok(self.status_json())
+        Ok(self.status_with_maintenance(scope))
     }
 
     fn probe(&self, domain: &str) -> AppResult {

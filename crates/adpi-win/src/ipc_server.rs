@@ -1,10 +1,19 @@
 //! Named pipe сервер и клиент для локального IPC AdaptiveDPI.
 //!
-//! Канал создаётся только как \.pipeAdaptiveDPI.<SID>. DACL разрешает ровно
+//! Канал создаётся только как `\\.\pipe\AdaptiveDPI.<SID>`. DACL разрешает ровно
 //! SID владельца и группу Administrators, наследование ACE запрещено, удалённые
 //! клиенты отклоняются флагом PIPE_REJECT_REMOTE_CLIENTS, а после первого кадра
 //! сервер дополнительно проверяет impersonation token клиента и передаёт
 //! `ClientIdentity` в dispatch.
+//!
+//! Владелец в DACL и объектный владелец pipe — разные поля security descriptor.
+//! DACL всегда разрешает ровно пользовательский SID и Administrators, но сам
+//! объект наследует owner токена создателя: под LocalSystem это SYSTEM, под
+//! LocalService/NetworkService — соответствующий сервисный аккаунт, а процесс
+//! администратора создаёт объект с owner Administrators. Клиент принимает
+//! только ожидаемый пользовательский SID и доверенный набор сервисных
+//! владельцев (`TRUSTED_PIPE_OBJECT_OWNER_SIDS`), и никогда не ослабляет
+//! точную проверку ACE.
 //!
 //! Все операции ввода-вывода overlapped: у сервера есть idle/write таймауты, у
 //! клиента — read/write таймауты, а stop отменяет ожидающие операции и
@@ -15,20 +24,20 @@ use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use adpi_ipc::{
-    decode_frame, encode_frame, AclError, FrameDecoder, LocalEndpoint, PipeAcl, ProtocolError,
-    RecvFrame, MAX_FRAME_SIZE, PIPE_NAME_PREFIX,
+    canonicalize_sid, decode_frame, encode_frame, AclError, FrameDecoder, LocalEndpoint, PipeAcl,
+    ProtocolError, RecvFrame, MAX_FRAME_SIZE, PIPE_NAME_PREFIX,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
-    ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
+    ERROR_FILE_NOT_FOUND, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -36,9 +45,11 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, CheckTokenMembership, GetAce, GetAclInformation,
-    GetSecurityDescriptorControl, GetTokenInformation, RevertToSelf, TokenUser, ACCESS_ALLOWED_ACE,
-    ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    GetSecurityDescriptorControl, GetTokenInformation, LookupAccountSidW, RevertToSelf,
+    SidTypeUser, TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR_CONTROL, SE_DACL_PROTECTED, SID_NAME_USE, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -64,9 +75,23 @@ const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_BUFFER_SIZE: u32 = (MAX_FRAME_SIZE as u32) + 4;
 const SERVER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Бюджет записи одного ответа сервиса.
+///
+/// CLI обязан выбирать бюджет ожидания строго больше этого
+/// значения, иначе медленный ответ считался бы таймаутом до того,
+/// как сервис сам сдался.
+pub const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Худшее время, за которое сервис обязан ответить на команду.
+///
+/// Команда может ждать control-loop до
+/// [`crate::service::CONTROL_TIMEOUT`], а затем ответ ещё пишется в канал за
+/// [`SERVER_WRITE_TIMEOUT`]. CLI обязан выбирать бюджет строго больше этой
+/// суммы, иначе штатный ответ считался бы таймаутом.
+pub const MAX_SERVER_RESPONSE_TIME: Duration =
+    crate::service::CONTROL_TIMEOUT.saturating_add(SERVER_WRITE_TIMEOUT);
 
 /// Таймауты и granularity опроса overlapped-операций.
 #[derive(Clone, Copy, Debug)]
@@ -145,6 +170,17 @@ pub enum IpcServerError {
     ClientRejected(String),
     /// Pipe ещё не создан или уже закрыт.
     NotBound,
+    /// Имя канала уже занято другим процессом или пользователем.
+    NameInUse {
+        /// Каноническое имя канала.
+        name: String,
+        /// Код Win32, с которым не удалось создать первый экземпляр.
+        code: u32,
+    },
+    /// Владелец или DACL подключённого канала не совпал с ожидаемым.
+    DaclMismatch(String),
+    /// Явный SID владельца не является пользовательским аккаунтом.
+    NotUserSid(String),
 }
 
 fn is_eof_code(code: u32) -> bool {
@@ -165,6 +201,20 @@ impl IpcServerError {
                     || *code == ERROR_BROKEN_PIPE
                     || *code == ERROR_PIPE_NOT_CONNECTED
         )
+    }
+
+    /// Returns true when the client could not find a live pipe instance.
+    ///
+    /// The CLI reports that as a closed/unreachable transport, not as a Win32
+    /// class error: no service is a normal state, not an API failure.
+    #[must_use]
+    pub fn is_missing_pipe(&self) -> bool {
+        match self {
+            Self::Win32 { code, .. } => {
+                *code == ERROR_FILE_NOT_FOUND || *code == ERROR_PIPE_NOT_CONNECTED
+            }
+            _ => false,
+        }
     }
 
     fn win32(operation: &'static str) -> Self {
@@ -192,6 +242,14 @@ impl fmt::Display for IpcServerError {
             Self::Protocol(error) => write!(f, "pipe protocol error: {error}"),
             Self::ClientRejected(sid) => write!(f, "pipe client {sid} is not allowed"),
             Self::NotBound => f.write_str("pipe server is not bound"),
+            Self::NameInUse { name, code } => write!(
+                f,
+                "pipe name {name} is already occupied (Win32 error {code}); another process or user owns it"
+            ),
+            Self::DaclMismatch(message) => write!(f, "pipe security mismatch: {message}"),
+            Self::NotUserSid(sid) => {
+                write!(f, "owner SID {sid} is not a user account; group SIDs cannot own the user pipe")
+            }
         }
     }
 }
@@ -218,9 +276,31 @@ impl From<ProtocolError> for IpcServerError {
     }
 }
 
-/// DACL, прочитанный с реального pipe handle.
+/// SID, которым может владеть объект pipe при пользовательском DACL.
+///
+/// DACL по-прежнему должен разрешать ровно пользовательский SID и
+/// Administrators; список описывает только поле Owner security descriptor.
+/// LocalSystem (S-1-5-18), LocalService (S-1-5-19) и NetworkService (S-1-5-20)
+/// создают канал со своим owner, а процесс администратора — с owner
+/// Administrators (S-1-5-32-544).
+pub const TRUSTED_PIPE_OBJECT_OWNER_SIDS: [&str; 4] =
+    ["S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"];
+
+/// Возвращает true, если SID может быть объектным владельцем pipe.
+///
+/// Функция не даёт прав: она отвечает только за поле Owner. Доступ к каналу
+/// определяет DACL, который проверяется точно и отдельно.
+#[must_use]
+pub fn is_trusted_pipe_object_owner(sid: &str) -> bool {
+    canonicalize_sid(sid)
+        .is_some_and(|canonical| TRUSTED_PIPE_OBJECT_OWNER_SIDS.contains(&canonical.as_str()))
+}
+
+/// DACL и объектный владелец, прочитанные с реального pipe handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipeDacl {
+    /// SID объектного владельца pipe (не SID из DACL).
+    pub owner_sid: String,
     /// SID разрешённых ACE в порядке DACL.
     pub sids: Vec<String>,
     /// Число ACE.
@@ -394,6 +474,59 @@ impl PipeStopHandle {
     }
 }
 
+/// Счётчики соединений, по которым видно, что handles не накапливаются.
+#[derive(Debug, Default)]
+pub struct PipeStats {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    total: AtomicU64,
+    reaped: AtomicU64,
+}
+
+impl PipeStats {
+    /// Сколько соединений обслуживается прямо сейчас.
+    #[must_use]
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Максимум одновременно обслуживаемых соединений.
+    #[must_use]
+    pub fn peak(&self) -> usize {
+        self.peak.load(Ordering::Acquire)
+    }
+
+    /// Сколько соединений принято за время работы сервера.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// Сколько завершённых JoinHandle уже reap-нуто.
+    #[must_use]
+    pub fn reaped(&self) -> u64 {
+        self.reaped.load(Ordering::Relaxed)
+    }
+}
+
+struct ActiveConnection {
+    stats: Arc<PipeStats>,
+}
+
+impl ActiveConnection {
+    fn new(stats: Arc<PipeStats>) -> Self {
+        let active = stats.active.fetch_add(1, Ordering::AcqRel) + 1;
+        stats.peak.fetch_max(active, Ordering::AcqRel);
+        Self { stats }
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.stats.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Named pipe сервер с ACL владельца и Administrators.
 pub struct PipeServer {
     name: String,
@@ -401,6 +534,7 @@ pub struct PipeServer {
     max_instances: u32,
     limits: PipeLimits,
     stop: Arc<AtomicBool>,
+    stats: Arc<PipeStats>,
     first: Option<PipeHandle>,
 }
 
@@ -458,13 +592,25 @@ impl PipeServer {
             ));
         }
         let sddl = security_descriptor_sddl(&acl);
-        let first = create_instance(name, &sddl, max_instances, true)?;
+        let first = match create_instance(name, &sddl, max_instances, true) {
+            Ok(first) => first,
+            Err(IpcServerError::Win32 { code, .. })
+                if code == ERROR_ACCESS_DENIED || code == ERROR_PIPE_BUSY =>
+            {
+                return Err(IpcServerError::NameInUse {
+                    name: name.to_owned(),
+                    code,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             name: name.to_owned(),
             acl,
             max_instances,
             limits,
             stop: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(PipeStats::default()),
             first: Some(first),
         })
     }
@@ -483,6 +629,12 @@ impl PipeServer {
         }
     }
 
+    /// Возвращает счётчики соединений.
+    #[must_use]
+    pub fn stats(&self) -> Arc<PipeStats> {
+        Arc::clone(&self.stats)
+    }
+
     /// Читает DACL с первого экземпляра канала.
     pub fn dacl(&self) -> Result<PipeDacl, IpcServerError> {
         let handle = self.first.as_ref().ok_or(IpcServerError::NotBound)?;
@@ -498,27 +650,46 @@ impl PipeServer {
     where
         F: Fn(&[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
     {
+        self.run_until(handler, || false)
+    }
+
+    /// Обслуживает клиентов, пока не запрошена остановка.
+    ///
+    /// `should_stop` проверяется только после того, как ответ на очередной
+    /// запрос полностью записан в канал. Так подтверждение shutdown не
+    /// теряется: флаг остановки взводится после записи, а не во время
+    /// обработки команды.
+    pub fn run_until<F, S>(self, handler: F, should_stop: S) -> Result<(), IpcServerError>
+    where
+        F: Fn(&[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
+        S: Fn() -> bool + Send + Sync + 'static,
+    {
         let handler = Arc::new(handler);
+        let should_stop = Arc::new(should_stop);
         let mut connections: Vec<JoinHandle<()>> = Vec::new();
-        let result = self.accept_loop(&handler, &mut connections);
+        let result = self.accept_loop(&handler, &should_stop, &mut connections);
         for connection in connections {
             let _ = connection.join();
         }
         result
     }
 
-    fn accept_loop<F>(
+    fn accept_loop<F, S>(
         mut self,
         handler: &Arc<F>,
+        should_stop: &Arc<S>,
         connections: &mut Vec<JoinHandle<()>>,
     ) -> Result<(), IpcServerError>
     where
         F: Fn(&[u8], &ClientIdentity) -> Vec<u8> + Send + Sync + 'static,
+        S: Fn() -> bool + Send + Sync + 'static,
     {
         let sddl = security_descriptor_sddl(&self.acl);
         let mut pending = self.first.take();
+        let stats = Arc::clone(&self.stats);
 
         while !self.stop.load(Ordering::Acquire) {
+            reap_finished(connections, &stats);
             let instance = match pending.take() {
                 Some(instance) => instance,
                 None => {
@@ -541,16 +712,29 @@ impl PipeServer {
             }
 
             let handler = Arc::clone(handler);
+            let should_stop = Arc::clone(should_stop);
             let stop = Arc::clone(&self.stop);
             let acl = self.acl.clone();
             let limits = self.limits;
+            let connection_stats = Arc::clone(&stats);
             let spawned = thread::Builder::new()
                 .name("adpi-ipc-client".to_owned())
                 .spawn(move || {
-                    serve_connection(instance, &acl, handler.as_ref(), &stop, limits);
+                    let _active = ActiveConnection::new(connection_stats);
+                    serve_connection(
+                        instance,
+                        &acl,
+                        handler.as_ref(),
+                        &stop,
+                        limits,
+                        should_stop.as_ref(),
+                    );
                 });
             match spawned {
-                Ok(handle) => connections.push(handle),
+                Ok(handle) => {
+                    stats.total.fetch_add(1, Ordering::Relaxed);
+                    connections.push(handle);
+                }
                 Err(error) => {
                     return Err(IpcServerError::Win32 {
                         operation: "CreateThread",
@@ -563,6 +747,21 @@ impl PipeServer {
     }
 }
 
+/// Забирает завершённые connection-потоки, чтобы вектор handles не рос
+/// бесконечно в долгоживущей службе.
+fn reap_finished(connections: &mut Vec<JoinHandle<()>>, stats: &PipeStats) {
+    let mut index = 0;
+    while index < connections.len() {
+        if connections[index].is_finished() {
+            let handle = connections.swap_remove(index);
+            let _ = handle.join();
+            stats.reaped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            index += 1;
+        }
+    }
+}
+
 /// Клиент локального named pipe.
 pub struct WindowsPipeClient {
     handle: Option<PipeHandle>,
@@ -572,10 +771,11 @@ pub struct WindowsPipeClient {
 }
 
 impl WindowsPipeClient {
-    /// Подключается к каноническому каналу владельца.
+    /// Подключается к каноническому каналу владельца и проверяет, что
+    /// подключённый объект действительно принадлежит этому SID.
     pub fn connect(owner_sid: &str) -> Result<Self, IpcServerError> {
         let name = pipe_name(owner_sid)?;
-        Self::connect_name(&name)
+        Self::connect_name_verified(&name, owner_sid)
     }
 
     /// Подключается к явно заданному имени канала.
@@ -611,6 +811,18 @@ impl WindowsPipeClient {
         }
     }
 
+    /// Подключается к имени и проверяет owner/DACL канала.
+    ///
+    /// Клиент никогда не доверяет одному имени: процесс того же пользователя
+    /// (или администратор) мог заранее создать pipe с каноническим именем.
+    /// Проверка owner + точного набора ACE закрывает такую подмену.
+    pub fn connect_name_verified(name: &str, owner_sid: &str) -> Result<Self, IpcServerError> {
+        let acl = PipeAcl::new(owner_sid)?;
+        let client = Self::connect_name(name)?;
+        verify_pipe_security(client.raw()?, &acl)?;
+        Ok(client)
+    }
+
     /// Задаёт таймауты чтения и записи клиента.
     pub fn set_timeouts(&mut self, read: Duration, write: Duration) {
         self.read_timeout = read;
@@ -619,13 +831,7 @@ impl WindowsPipeClient {
 
     /// Пишет сырые байты без проверки границ кадра.
     pub fn write_raw(&mut self, bytes: &[u8]) -> Result<(), IpcServerError> {
-        write_all(
-            self.raw()?,
-            bytes,
-            self.write_timeout,
-            self.poll_interval,
-            None,
-        )
+        write_all(self.raw()?, bytes, self.write_timeout, self.poll_interval)
     }
 
     /// Отправляет один length-prefixed кадр.
@@ -635,10 +841,25 @@ impl WindowsPipeClient {
     }
 
     /// Принимает один кадр или закрытие.
+    ///
+    /// Бюджет чтения — `read_timeout` на весь кадр: заголовок и payload делят
+    /// один абсолютный дедлайн, поэтому дробный ответ не продлевает ожидание.
     pub fn recv_frame(&mut self) -> Result<RecvFrame, IpcServerError> {
+        self.recv_frame_until(Instant::now() + self.read_timeout)
+    }
+
+    /// Принимает один кадр, не выходя за абсолютный `deadline`.
+    ///
+    /// Заголовок и payload делят один дедлайн, а каждая итерация частичного
+    /// чтения ждёт только его остаток. Иначе медленный заголовок и дробный
+    /// payload получали бы полный таймаут на каждом шаге и суммарно выходили
+    /// за бюджет вызывающего. Истёкший бюджет возвращается как
+    /// [`IpcServerError::Timeout`] и никогда не выглядит закрытием канала.
+    pub fn recv_frame_until(&mut self, deadline: Instant) -> Result<RecvFrame, IpcServerError> {
         let handle = self.raw()?;
+        let poll = self.poll_interval;
         let mut header = [0u8; 4];
-        if !read_exact(handle, &mut header, self.read_timeout, self.poll_interval)? {
+        if !read_exact_until(handle, &mut header, deadline, poll)? {
             return Ok(RecvFrame::Closed);
         }
         let length = u32::from_be_bytes(header) as usize;
@@ -649,7 +870,7 @@ impl WindowsPipeClient {
             }));
         }
         let mut payload = vec![0u8; length];
-        if !read_exact(handle, &mut payload, self.read_timeout, self.poll_interval)? {
+        if !read_exact_until(handle, &mut payload, deadline, poll)? {
             return Err(IpcServerError::Protocol(ProtocolError::Truncated));
         }
         let mut frame = Vec::with_capacity(4 + length);
@@ -683,6 +904,7 @@ fn serve_connection(
     handler: &(dyn Fn(&[u8], &ClientIdentity) -> Vec<u8> + Send + Sync),
     stop: &AtomicBool,
     limits: PipeLimits,
+    should_stop: &(dyn Fn() -> bool + Send + Sync),
 ) {
     let mut decoder = FrameDecoder::new();
     let mut identity: Option<ClientIdentity> = None;
@@ -719,15 +941,21 @@ fn serve_connection(
                         Ok(frame) => frame,
                         Err(_) => return,
                     };
+                    // Ответ уже сформирован, поэтому запись не прерывается флагом
+                    // остановки: иначе ack на shutdown мог бы потеряться.
+                    // Ограничение здесь — только write_timeout.
                     if write_all(
                         handle.raw(),
                         &frame,
                         limits.write_timeout,
                         limits.poll_interval,
-                        Some(stop),
                     )
                     .is_err()
                     {
+                        return;
+                    }
+                    if should_stop() {
+                        stop.store(true, Ordering::Release);
                         return;
                     }
                 }
@@ -755,9 +983,8 @@ fn verify_client(handle: HANDLE, acl: &PipeAcl) -> Result<ClientIdentity, IpcSer
         let result = if opened {
             let _token = HandleGuard(token);
             client_identity(token).and_then(|(sid, is_admin)| {
-                let is_owner = sid == acl.owner_sid();
-                let admin_allowed = acl.allows(acl.administrators_sid());
-                if is_owner || (is_admin && admin_allowed) {
+                let is_owner = canonicalize_sid(&sid).as_deref() == Some(acl.owner_sid());
+                if is_owner || is_admin {
                     Ok(ClientIdentity {
                         sid,
                         is_owner,
@@ -836,7 +1063,7 @@ fn read_dacl(handle: HANDLE) -> Result<PipeDacl, IpcServerError> {
         let status = GetSecurityInfo(
             handle,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             &mut group,
             &mut dacl,
@@ -850,9 +1077,13 @@ fn read_dacl(handle: HANDLE) -> Result<PipeDacl, IpcServerError> {
             });
         }
         let _descriptor = OwnedSecurityDescriptor(descriptor);
+        if owner.is_null() {
+            return Err(IpcServerError::InvalidConfiguration("pipe has no owner"));
+        }
         if dacl.is_null() {
             return Err(IpcServerError::InvalidConfiguration("pipe has no DACL"));
         }
+        let owner_sid = sid_to_string(owner)?;
 
         let mut info = ACL_SIZE_INFORMATION {
             AceCount: 0,
@@ -888,11 +1119,100 @@ fn read_dacl(handle: HANDLE) -> Result<PipeDacl, IpcServerError> {
             return Err(IpcServerError::win32("GetSecurityDescriptorControl"));
         }
         Ok(PipeDacl {
+            owner_sid,
             sids,
             ace_count: info.AceCount,
             protected: control & SE_DACL_PROTECTED != 0,
         })
     }
+}
+
+fn verify_pipe_security(handle: HANDLE, acl: &PipeAcl) -> Result<PipeDacl, IpcServerError> {
+    let dacl = read_dacl(handle)?;
+    verify_pipe_dacl(&dacl, acl)?;
+    Ok(dacl)
+}
+
+/// Проверяет объектный owner и точный DACL канала против политики владельца.
+///
+/// Поле Owner не обязано совпадать с SID из DACL: служба под LocalSystem
+/// создаёт объект с owner SYSTEM, но DACL всё равно разрешает только
+/// пользователя и Administrators. Поэтому owner принимается, если это
+/// ожидаемый пользовательский SID или доверенный сервисный владелец
+/// (`TRUSTED_PIPE_OBJECT_OWNER_SIDS`); остальные SID, включая чужих
+/// пользователей, группы и виртуальные сервисные аккаунты, отклоняются.
+///
+/// Набор ACE проверяется точно: лишний, недостающий или незащищённый DACL —
+/// ошибка, независимо от того, кто владеет объектом.
+pub fn verify_pipe_dacl(dacl: &PipeDacl, acl: &PipeAcl) -> Result<(), IpcServerError> {
+    let owner = canonicalize_sid(&dacl.owner_sid);
+    let expected_owner = canonicalize_sid(acl.owner_sid());
+    let owner_is_user = owner.is_some() && owner == expected_owner;
+    if !owner_is_user {
+        let trusted = owner.as_deref().is_some_and(is_trusted_pipe_object_owner);
+        if !trusted {
+            return Err(IpcServerError::DaclMismatch(format!(
+                "pipe object owner is {}, expected the user {} or a trusted service owner",
+                dacl.owner_sid,
+                acl.owner_sid()
+            )));
+        }
+    }
+    if !dacl.protected {
+        return Err(IpcServerError::DaclMismatch(
+            "pipe DACL is not protected from inheritance".to_owned(),
+        ));
+    }
+
+    let mut expected: Vec<&str> = acl.allowed_sids();
+    expected.sort_unstable();
+    let mut actual: Vec<&str> = dacl.sids.iter().map(String::as_str).collect();
+    actual.sort_unstable();
+    if expected != actual {
+        return Err(IpcServerError::DaclMismatch(format!(
+            "pipe DACL allows {:?}, expected {:?}",
+            dacl.sids,
+            acl.allowed_sids()
+        )));
+    }
+    Ok(())
+}
+
+/// Проверяет, что явный SID владельца — пользовательский аккаунт.
+///
+/// Установщик может записать в owner.sid групповой SID; тогда канал был бы
+/// открыт целой группе. Windows-слой разрешает SID через LookupAccountSidW и
+/// принимает только SidTypeUser; ненайденный или групповой SID — fail-closed.
+pub fn validate_owner_is_user_sid(sid: &str) -> Result<(), IpcServerError> {
+    let owned = OwnedSid::from_string(sid)?;
+    let mut name = [0u16; 1024];
+    let mut name_len = name.len() as u32;
+    let mut domain = [0u16; 1024];
+    let mut domain_len = domain.len() as u32;
+    let mut use_type: SID_NAME_USE = 0;
+
+    // SAFETY: SID живёт в guard-е, буферы имени и домена принадлежат этому
+    // вызову, длины переданы корректно.
+    let converted = unsafe {
+        LookupAccountSidW(
+            null(),
+            owned.0,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut use_type,
+        )
+    };
+    if converted == 0 {
+        return Err(IpcServerError::win32("LookupAccountSidW"));
+    }
+    if use_type != SidTypeUser {
+        return Err(IpcServerError::NotUserSid(
+            canonicalize_sid(sid).unwrap_or_else(|| sid.to_owned()),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_pipe_name(name: &str) -> Result<(), IpcServerError> {
@@ -1111,14 +1431,25 @@ fn read_some(
     }
 }
 
-fn read_exact(
+/// Читает ровно `buffer.len()` байт, не выходя за абсолютный `deadline`.
+///
+/// `Ok(false)` — канал закрыт, `Err(Timeout)` — бюджет исчерпан. Каждая
+/// итерация пересчитывает остаток от одного и того же дедлайна, поэтому
+/// медленный заголовок и дробный payload его не продлевают.
+fn read_exact_until(
     handle: HANDLE,
     buffer: &mut [u8],
-    timeout: Duration,
+    deadline: Instant,
     poll: Duration,
 ) -> Result<bool, IpcServerError> {
     let mut offset = 0usize;
     while offset < buffer.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(IpcServerError::Timeout {
+                operation: "ReadFile",
+            });
+        }
         let mut overlapped = OVERLAPPED::default();
         let mut read = 0u32;
         // SAFETY: диапазон buffer[offset..] валиден и имеет точный размер.
@@ -1147,7 +1478,7 @@ fn read_exact(
             match wait_overlapped(
                 handle,
                 &mut overlapped,
-                Some(Instant::now() + timeout),
+                Some(deadline),
                 None,
                 poll,
                 "ReadFile",
@@ -1170,7 +1501,6 @@ fn write_all(
     mut bytes: &[u8],
     timeout: Duration,
     poll: Duration,
-    stop: Option<&AtomicBool>,
 ) -> Result<(), IpcServerError> {
     while !bytes.is_empty() {
         let mut overlapped = OVERLAPPED::default();
@@ -1199,7 +1529,7 @@ fn write_all(
                 handle,
                 &mut overlapped,
                 Some(Instant::now() + timeout),
-                stop,
+                None,
                 poll,
                 "WriteFile",
             )?
@@ -1216,4 +1546,119 @@ fn write_all(
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_pipe_name() -> String {
+        format!(
+            r"\\.\pipe\AdaptiveDPI.{}.unit.{}.{}",
+            current_user_sid().expect("current user SID"),
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// Отдаёт куски одного кадра с паузами.
+    ///
+    /// Production-сервер пишет кадр одним `write_all`, поэтому медленный
+    /// заголовок и дробный payload иначе не воспроизвести: каждая пауза
+    /// заставляет клиента начать новую итерацию частичного чтения.
+    fn serve_chunks(name: &str, chunks: Vec<(Duration, Vec<u8>)>) -> JoinHandle<()> {
+        let acl = PipeAcl::new(current_user_sid().expect("current user SID")).expect("valid ACL");
+        let sddl = security_descriptor_sddl(&acl);
+        let instance = create_instance(name, &sddl, 1, true).expect("instance is created");
+        thread::Builder::new()
+            .name("adpi-ipc-deadline-peer".to_owned())
+            .spawn(move || {
+                let stop = AtomicBool::new(false);
+                connect_instance(instance.raw(), &stop, Duration::from_millis(5))
+                    .expect("test client connects");
+                for (delay, chunk) in chunks {
+                    thread::sleep(delay);
+                    write_all(
+                        instance.raw(),
+                        &chunk,
+                        Duration::from_secs(1),
+                        Duration::from_millis(5),
+                    )
+                    .expect("chunk is written");
+                }
+            })
+            .expect("peer thread starts")
+    }
+
+    /// 4-байтовый заголовок дробится на два куска, payload — на два куска.
+    fn dribbled_frame(payload: &[u8], gap: Duration) -> Vec<(Duration, Vec<u8>)> {
+        let header = (payload.len() as u32).to_be_bytes();
+        vec![
+            (Duration::ZERO, header[..2].to_vec()),
+            (gap, header[2..].to_vec()),
+            (gap, payload[..4].to_vec()),
+            (gap, payload[4..].to_vec()),
+        ]
+    }
+
+    fn expected_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn dribbled_frame_respects_one_absolute_deadline() {
+        let payload = b"status: running".to_vec();
+        let name = test_pipe_name();
+        let peer = serve_chunks(&name, dribbled_frame(&payload, Duration::from_millis(80)));
+
+        let mut client = WindowsPipeClient::connect_name(&name).expect("client connects");
+        let budget = Duration::from_millis(150);
+        let started = Instant::now();
+        let result = client.recv_frame_until(started + budget);
+        let elapsed = started.elapsed();
+
+        // Old per-read budgets returned the full frame at ~240 ms: the header
+        // and each payload chunk restarted the timer. An expired budget stays a
+        // timeout, never a truncated frame and never a closed pipe.
+        assert!(
+            matches!(
+                result,
+                Err(IpcServerError::Timeout {
+                    operation: "ReadFile"
+                })
+            ),
+            "expected an absolute-deadline timeout, got {result:?}"
+        );
+        assert!(
+            elapsed >= budget,
+            "the client must use the whole budget, returned after {elapsed:?}"
+        );
+        assert!(
+            elapsed < budget + Duration::from_millis(50),
+            "the deadline is absolute, not per read: {elapsed:?}"
+        );
+        let _ = peer.join();
+    }
+
+    #[test]
+    fn normal_recv_frame_still_assembles_a_dribbled_frame() {
+        let payload = b"status: running".to_vec();
+        let name = test_pipe_name();
+        let peer = serve_chunks(&name, dribbled_frame(&payload, Duration::from_millis(20)));
+
+        let mut client = WindowsPipeClient::connect_name(&name).expect("client connects");
+
+        assert_eq!(
+            client.recv_frame().expect("frame is read"),
+            RecvFrame::Frame(expected_frame(&payload)),
+            "the default read timeout must still cover a dribbled frame"
+        );
+        let _ = peer.join();
+    }
 }
