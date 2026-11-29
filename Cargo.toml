@@ -10,6 +10,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+adpi-config = { path = "crates/adpi-config" }
 adpi-core = { path = "crates/adpi-core" }
 adpi-model = { path = "crates/adpi-model" }
 adpi-packet = { path = "crates/adpi-packet" }

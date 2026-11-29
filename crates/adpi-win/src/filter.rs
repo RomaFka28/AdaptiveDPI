@@ -1,0 +1,114 @@
+//! Узкий фильтр WinDivert, собранный из проверенной конфигурации.
+//!
+//! MVP перехватывает только IPv4 TCP 80/443. Фильтр никогда не расширяется
+//! сверх того, что разрешает конфигурация, и всегда исключает loopback и
+//! impostor-пакеты: такие пакеты должны идти direct, а не попадать в pipeline.
+//!
+//! Строка намеренно строится детерминированно (порядок семейств, транспортов и
+//! предикатов фиксирован), чтобы её можно было сравнивать в тестах и в
+//! диагностике сервиса.
+
+use adpi_config::ServiceConfig;
+
+/// Фильтр-противоречие для вырожденной конфигурации.
+///
+/// `ip` в WinDivert означает только IPv4, поэтому `ip and ipv6` не совпадает
+/// ни с одним пакетом. Это безопаснее, чем выпустить фильтр без ограничений.
+const MATCH_NOTHING: &str = "ip and ipv6";
+
+/// Строит ANSI-фильтр WinDivert из `ServiceConfig`.
+///
+/// Правила:
+///
+/// * семейство адресов берётся из `filter.ipv4`/`filter.ipv6`;
+/// * транспортные ветви — `filter.tcp` с портами, `filter.udp` и
+///   `filter.quic` (UDP/443);
+/// * `!loopback` и `!impostor` добавляются всегда;
+/// * вырожденная конфигурация даёт фильтр, который не совпадает ни с одним
+///   пакетом.
+#[must_use]
+pub fn build_filter(config: &ServiceConfig) -> String {
+    let filter = &config.filter;
+    let mut clauses: Vec<String> = Vec::new();
+
+    let mut families: Vec<&str> = Vec::new();
+    if filter.ipv4 {
+        families.push("ip");
+    }
+    if filter.ipv6 {
+        families.push("ipv6");
+    }
+
+    let mut transports: Vec<String> = Vec::new();
+    if filter.tcp {
+        transports.push(tcp_clause(&filter.ports));
+    }
+    if filter.udp {
+        transports.push("udp".to_owned());
+    }
+    if filter.quic {
+        transports.push("udp and udp.DstPort == 443".to_owned());
+    }
+
+    clauses.push(if families.is_empty() {
+        MATCH_NOTHING.to_owned()
+    } else {
+        group(&families)
+    });
+    clauses.push(if transports.is_empty() {
+        MATCH_NOTHING.to_owned()
+    } else {
+        group(&transports)
+    });
+
+    clauses.push("!loopback".to_owned());
+    clauses.push("!impostor".to_owned());
+    clauses.join(" and ")
+}
+
+/// Собирает ветви через `or` и добавляет скобки, когда ветвей больше одной.
+///
+/// Составная ветвь (содержит `and`) оборачивается в скобки отдельно, иначе
+/// приоритет `and` над `or` исказил бы фильтр.
+fn group<S: AsRef<str>>(terms: &[S]) -> String {
+    if terms.len() == 1 {
+        return terms[0].as_ref().to_owned();
+    }
+    let branches: Vec<String> = terms
+        .iter()
+        .map(|term| {
+            let text = term.as_ref();
+            if text.contains(" and ") {
+                format!("({text})")
+            } else {
+                text.to_owned()
+            }
+        })
+        .collect();
+    format!("({})", branches.join(" or "))
+}
+
+/// Строит ветвь TCP: порт назначения из конфигурации, без дублей.
+fn tcp_clause(ports: &[u16]) -> String {
+    let mut unique: Vec<u16> = Vec::with_capacity(ports.len());
+    for port in ports {
+        if !unique.contains(port) {
+            unique.push(*port);
+        }
+    }
+
+    // Канонический порядок: одинаковый набор портов всегда даёт одну строку.
+    unique.sort_unstable();
+
+    match unique.as_slice() {
+        [] => "tcp".to_owned(),
+        [port] => format!("tcp and tcp.DstPort == {port}"),
+        many => {
+            let branches: Vec<String> = many
+                .iter()
+                .map(|port| format!("tcp.DstPort == {port}"))
+                .collect();
+            format!("tcp and ({})", branches.join(" or "))
+        }
+    }
+}
