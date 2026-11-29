@@ -1,0 +1,16 @@
+[package]
+name = "adpi-cli"
+description = "CLI-only control commands for AdaptiveDPI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+adpi-config = { path = "../adpi-config" }
+adpi-ipc = { path = "../adpi-ipc" }
+serde_json.workspace = true
+
+[lints]
+workspace = true
