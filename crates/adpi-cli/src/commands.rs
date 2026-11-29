@@ -916,7 +916,7 @@ impl ServiceInstallPlan {
     /// Человекочитаемое описание безопасного плана.
     #[must_use]
     pub const fn render(&self) -> &'static str {
-        "install plan: AdaptiveDPI from the portable package; demand start; WinDivert unchanged"
+        "install plan: AdaptiveDPI from the portable package; demand start; WinDivert only from an opt-in verified ZIP"
     }
 
     /// Возвращает канонический локальный endpoint для SID владельца.
@@ -969,6 +969,6 @@ impl ServiceUninstallPlan {
     /// Человекочитаемое описание безопасного плана.
     #[must_use]
     pub const fn render(&self) -> &'static str {
-        "uninstall plan: recorded AdaptiveDPI installation only; WinDivert/zapret/routes/DNS unchanged"
+        "uninstall plan: recorded AdaptiveDPI installation and recorded WinDivert files only; zapret/routes/DNS unchanged"
     }
 }

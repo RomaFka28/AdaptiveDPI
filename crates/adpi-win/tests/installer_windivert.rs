@@ -1,4 +1,5 @@
 #![cfg(windows)]
+#![allow(unsafe_code)]
 //! WinDivert package installation contract.
 //!
 //! Every test works in a fresh temporary directory with synthetic, never
@@ -10,6 +11,7 @@
 //! embedded copy and checks its shape without touching any binary.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -25,6 +27,11 @@ use adpi_win::installer_windows::{
     WINDIVERT_RECORD_FILE, WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT,
     WINDIVERT_SYS_FILE,
 };
+use adpi_win::installer_windows::{
+    decode_console_output, set_dacl_sddl, ScriptWindivertVerifier, INSTALL_ROOT_SDDL,
+};
+use windows_sys::Win32::Globalization::{WideCharToMultiByte, CP_OEMCP};
+
 use adpi_win::ServiceControlError;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1085,4 +1092,229 @@ fn foreign_detection_excludes_product_owned_service_binary() {
         "a service-only install root has no foreign entries: {report:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+struct ScriptFixture {
+    root: PathBuf,
+    zip: PathBuf,
+    protected: PathBuf,
+    script: PathBuf,
+    staging: PathBuf,
+    anchor: WindivertTrustAnchor,
+}
+
+impl ScriptFixture {
+    fn new(tag: &str) -> Self {
+        let root = temp_dir(tag);
+        let package = root.join("package");
+        let protected = root.join("protected");
+        let staging = root.join("staging");
+        std::fs::create_dir_all(&package).expect("package");
+        std::fs::create_dir_all(&protected).expect("protected root");
+        std::fs::create_dir_all(&staging).expect("staging");
+        for (name, bytes) in PACKAGE_FILES {
+            std::fs::write(package.join(name), bytes).expect("package file");
+        }
+        let zip = root.join("synthetic.zip");
+        let status = Command::new(system_powershell_path().expect("PowerShell"))
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Compress-Archive -Path (Join-Path $env:ADPI_PKG '*') -DestinationPath $env:ADPI_ZIP -Force",
+            ])
+            .env("ADPI_PKG", &package)
+            .env("ADPI_ZIP", &zip)
+            .status()
+            .expect("synthetic zip");
+        assert!(status.success(), "synthetic zip is created");
+        let mut anchor = pinned_windivert_trust_anchor().expect("pinned anchor");
+        let (package_sha256, package_size) = sha256_file_hex(&zip).expect("zip digest");
+        anchor.package_sha256 = package_sha256;
+        anchor.package_size = package_size;
+        for name in [
+            WINDIVERT_DLL_FILE,
+            WINDIVERT_SYS_FILE,
+            WINDIVERT_LICENSE_FILE,
+        ] {
+            let (sha256, size) = sha256_file_hex(&package.join(name)).expect("file digest");
+            if name == WINDIVERT_DLL_FILE {
+                anchor.x64.dll_sha256 = sha256;
+                anchor.x64.dll_size = size;
+            } else if name == WINDIVERT_SYS_FILE {
+                anchor.x64.sys_sha256 = sha256;
+                anchor.x64.sys_size = size;
+            } else {
+                anchor.license_sha256 = sha256;
+                anchor.license_size = size;
+            }
+        }
+        for mode in [
+            "ok",
+            "exit",
+            "bad-json",
+            "unverified-directory",
+            "empty",
+            "unverified-false",
+        ] {
+            let script = protected.join(format!("verify-{mode}.ps1"));
+            std::fs::write(&script, SCRIPT_BODY.replace("__MODE__", mode))
+                .expect("synthetic script");
+            set_dacl_sddl(&script, INSTALL_ROOT_SDDL).expect("script ACL");
+        }
+        let script = protected.join("verify-ok.ps1");
+        set_dacl_sddl(&protected, INSTALL_ROOT_SDDL).expect("root ACL");
+        Self {
+            root,
+            zip,
+            protected,
+            script,
+            staging,
+            anchor,
+        }
+    }
+
+    fn set_mode(&mut self, mode: &str) {
+        self.script = self.protected.join(format!("verify-{mode}.ps1"));
+    }
+
+    fn verifier(&self) -> ScriptWindivertVerifier {
+        ScriptWindivertVerifier::for_test(
+            self.script.clone(),
+            self.protected.clone(),
+            self.staging.clone(),
+        )
+        .expect("test verifier")
+    }
+}
+
+const SCRIPT_BODY: &str = r#"param($PackagePath, $TrustAnchorPath, $InstallRoot, [switch]$AllowUnverifiedDirectory)
+$mode = '__MODE__'
+if ($mode -eq 'exit') { throw 'synthetic verifier failure' }
+if ($mode -eq 'bad-json') { Write-Output 'not json'; return }
+$anchor = Get-Content -Raw -LiteralPath $TrustAnchorPath | ConvertFrom-Json
+if (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'WinDivert-NOTICE.txt'))) { throw 'notice missing' }
+if (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'WinDivert-SOURCE-OFFER.txt'))) { throw 'offer missing' }
+$payload = [ordered]@{
+    ok = $true
+    package_type = 'zip'
+    package_sha256 = $anchor.package_sha256
+    package_size = [uint64]$anchor.package_size
+    package_sha256_verified = $true
+    files = @(
+        [ordered]@{ name = $anchor.x64.dll_name; relative_path = $anchor.x64.dll_name; sha256 = $anchor.x64.dll_sha256; size = [uint64]$anchor.x64.dll_size },
+        [ordered]@{ name = $anchor.x64.sys_name; relative_path = $anchor.x64.sys_name; sha256 = $anchor.x64.sys_sha256; size = [uint64]$anchor.x64.sys_size }
+    )
+    documents = [ordered]@{ license = $anchor.license_file; source_offer = $anchor.source_offer_file; notice = $anchor.notice_file }
+}
+if ($mode -eq 'unverified-directory') { $payload.package_type = 'unverified-directory'; $payload.package_sha256_verified = $false }
+if ($mode -eq 'empty') { $payload.files = @() }
+if ($mode -eq 'unverified-false') { $payload.package_sha256_verified = $false }
+$payload | ConvertTo-Json -Depth 6
+"#;
+
+#[test]
+fn the_production_script_verifier_accepts_a_synthetic_zip() {
+    let fixture = ScriptFixture::new("script-positive");
+    let install_root = fixture.root.join("install");
+    let data_root = fixture.root.join("data");
+    std::fs::create_dir_all(&install_root).expect("install root");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    let verifier = fixture.verifier();
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+
+    WindivertInstaller::new(&verifier, &self_test, fixture.anchor.clone())
+        .install(&WindivertInstallOptions {
+            package: fixture.zip.clone(),
+            install_root: install_root.clone(),
+            data_root,
+        })
+        .expect("the production verifier path installs the synthetic package");
+
+    assert!(install_root.join(WINDIVERT_NOTICE_FILE).is_file());
+    assert_eq!(
+        std::fs::read_to_string(install_root.join(WINDIVERT_SOURCE_OFFER_FILE))
+            .expect("source offer"),
+        WINDIVERT_SOURCE_OFFER_TEXT
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
+fn the_production_script_verifier_fails_closed_on_bad_script_results() {
+    for mode in [
+        "exit",
+        "bad-json",
+        "unverified-directory",
+        "empty",
+        "unverified-false",
+    ] {
+        let mut fixture = ScriptFixture::new("script-negative");
+        fixture.set_mode(mode);
+        let verifier = fixture.verifier();
+        let error = verifier
+            .verify(&fixture.zip, &fixture.anchor)
+            .expect_err("the synthetic verifier result must be rejected");
+        assert!(!error.to_string().is_empty(), "{mode}: {error}");
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+}
+
+#[test]
+fn a_wrong_archive_pin_prevents_staging_and_script_execution() {
+    let fixture = ScriptFixture::new("script-pin-first");
+    let mut anchor = fixture.anchor.clone();
+    anchor.package_sha256 = "f".repeat(64);
+    let verifier = fixture.verifier();
+    let error = verifier
+        .verify(&fixture.zip, &anchor)
+        .expect_err("the archive pin must fail first");
+    assert!(error.to_string().contains("pinned archive"), "{error}");
+    assert_eq!(
+        std::fs::read_dir(&fixture.staging)
+            .expect("staging listing")
+            .count(),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
+fn oem_console_output_is_decoded_before_json_parsing() {
+    // Encode with the machine's OEM code page, the same way PowerShell 5.1
+    // writes redirected stdout, then decode it back.
+    let text = "Привет";
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: the input is valid UTF-16 and a zero-length output asks for the
+    // required byte count only.
+    let needed = unsafe {
+        WideCharToMultiByte(
+            CP_OEMCP,
+            0,
+            wide.as_ptr(),
+            wide.len() as i32,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(needed > 0);
+    let mut bytes = vec![0u8; needed as usize];
+    // SAFETY: the output buffer has exactly the requested size and the input
+    // is unchanged.
+    let written = unsafe {
+        WideCharToMultiByte(
+            CP_OEMCP,
+            0,
+            wide.as_ptr(),
+            wide.len() as i32,
+            bytes.as_mut_ptr(),
+            needed,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(written, needed);
+    assert_eq!(decode_console_output(&bytes), text);
 }

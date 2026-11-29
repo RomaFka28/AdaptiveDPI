@@ -195,6 +195,7 @@ struct FakeHost {
     register_mode: RegisterMode,
     record_conflict: RecordConflict,
     preserved: Arc<Mutex<Vec<String>>>,
+    preflight_failure: Arc<Mutex<Option<ServiceControlError>>>,
 }
 
 const TEST_USER_SID: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -211,12 +212,22 @@ impl FakeHost {
             register_mode: RegisterMode::Complete,
             record_conflict: RecordConflict::None,
             preserved: Arc::new(Mutex::new(Vec::new())),
+            preflight_failure: Arc::new(Mutex::new(None)),
         }
     }
 
     fn set_preserved(&self, names: &[&str]) {
         *self.preserved.lock().expect("preserved lock") =
             names.iter().map(|name| (*name).to_owned()).collect();
+    }
+
+    fn fail_preflight(&self, message: &str) {
+        *self.preflight_failure.lock().expect("preflight lock") =
+            Some(ServiceControlError::InstallRecord(message.to_owned()));
+    }
+
+    fn clear_preflight(&self) {
+        *self.preflight_failure.lock().expect("preflight lock") = None;
     }
 
     fn with_record_conflict(mut self) -> Self {
@@ -369,6 +380,26 @@ impl InstallerHost for FakeHost {
                 ))
             }
         }
+    }
+
+    fn preflight_windivert(
+        &self,
+        _install_root: &Path,
+        _data_root: &Path,
+    ) -> Result<WindivertRemoval, ServiceControlError> {
+        self.log("preflight_windivert");
+        if let Some(error) = self
+            .preflight_failure
+            .lock()
+            .expect("preflight lock")
+            .take()
+        {
+            return Err(error);
+        }
+        Ok(WindivertRemoval {
+            removed: Vec::new(),
+            preserved: self.preserved.lock().expect("preserved lock").clone(),
+        })
     }
 
     fn uninstall_windivert(
@@ -1315,5 +1346,50 @@ fn uninstall_preserves_foreign_install_root_entries_and_stops_the_service() {
     assert!(!fixture.data_root().exists());
     assert!(!host.event_log_registered());
     let calls = host.calls();
-    assert!(calls.iter().any(|call| call == "delete"));
+    let preflight = calls
+        .iter()
+        .position(|call| call == "preflight_windivert")
+        .expect("preflight is recorded");
+    let delete = calls
+        .iter()
+        .position(|call| call == "delete")
+        .expect("delete is recorded");
+    assert!(
+        preflight < delete,
+        "the plan is known before deletion: {calls:?}"
+    );
+}
+
+#[test]
+fn a_corrupt_windivert_record_blocks_before_service_or_event_log_deletion() {
+    let fixture = Fixture::new("corrupt-windivert-preflight");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    host.clear_calls();
+    host.fail_preflight("windivert.json is corrupt");
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a corrupt WinDivert record must fail the preflight");
+
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    let calls = host.calls();
+    assert!(!calls.iter().any(|call| call == "delete"), "{calls:?}");
+    assert!(
+        !calls.iter().any(|call| call == "unregister_event_log"),
+        "{calls:?}"
+    );
+    assert!(fixture.install_root().join(SERVICE_BINARY_FILE).is_file());
+    assert!(fixture.data_root().join(INSTALL_RECORD_FILE).is_file());
+    assert!(host.event_log_registered());
+
+    host.clear_preflight();
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the repaired record makes the uninstall retryable");
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
 }

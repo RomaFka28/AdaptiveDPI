@@ -252,6 +252,17 @@ pub trait InstallerHost: Send + Sync {
     ) -> Result<(), ServiceControlError> {
         Ok(())
     }
+    /// Builds the optional payload removal plan without deleting anything.
+    ///
+    /// The installer calls this before stopping the service or deleting the
+    /// Event Log source, so a corrupt payload record stays retryable.
+    fn preflight_windivert(
+        &self,
+        _install_root: &Path,
+        _data_root: &Path,
+    ) -> Result<WindivertRemoval, ServiceControlError> {
+        Ok(WindivertRemoval::default())
+    }
     /// Removes only payload files recorded by [InstallerHost::install_windivert].
     fn uninstall_windivert(
         &self,
@@ -361,6 +372,12 @@ impl<'a> Installer<'a> {
         let record = read_install_record(&data_root.join(INSTALL_RECORD_FILE))?;
         record.validate(options)?;
         verify_data_root_removable(&data_root, self.host.data_root_extra_entries())?;
+        let windivert_plan = self.host.preflight_windivert(&install_root, &data_root)?;
+        verify_install_root_removable(
+            &install_root,
+            self.host.install_root_extra_entries(),
+            &windivert_plan.preserved,
+        )?;
 
         let installed = match self.host.scm().query() {
             Ok(state) => Some(state),
@@ -382,6 +399,15 @@ impl<'a> Installer<'a> {
             self.host.install_root_extra_entries(),
             &windivert.preserved,
         )?;
+        let mut preserved_files = windivert_plan.preserved.clone();
+        for name in &windivert.preserved {
+            if !preserved_files
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(name))
+            {
+                preserved_files.push(name.clone());
+            }
+        }
 
         remove_owned_file(&install_root.join(SERVICE_BINARY_FILE))?;
         for name in data_root_files_without_record() {
@@ -395,7 +421,7 @@ impl<'a> Installer<'a> {
         // A preserved foreign payload file keeps the install root alive; the
         // report names it so the operator can inspect it. An empty preserved
         // list means every entry this install recorded is gone.
-        if windivert.preserved.is_empty() {
+        if preserved_files.is_empty() {
             remove_owned_directory(&install_root)?;
         }
         // The record stays until every other artifact is gone, so a failure in
@@ -406,7 +432,7 @@ impl<'a> Installer<'a> {
         Ok(UninstallReport {
             install_root,
             data_root,
-            preserved_files: windivert.preserved,
+            preserved_files,
         })
     }
 

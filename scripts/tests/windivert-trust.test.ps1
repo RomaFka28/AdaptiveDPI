@@ -117,7 +117,12 @@ function Get-SignedFixture {
     }
 }
 
+function Get-SyntheticLicenseBytes {
+    return [System.Text.Encoding]::UTF8.GetBytes(('GNU LESSER GENERAL PUBLIC LICENSE' + [Environment]::NewLine + 'Version 3' + [Environment]::NewLine + 'Synthetic LGPL notice.'))
+}
+
 function New-Anchor($Fixture, [byte[]]$DllBytes, [byte[]]$SysBytes, [byte[]]$PackageBytes) {
+    $licenseBytes = Get-SyntheticLicenseBytes
     $majorMinor = "$($Fixture.Major).$($Fixture.Minor)"
     return [ordered]@{
         schema_version     = 1
@@ -155,7 +160,7 @@ function Write-Anchor([string]$Directory, $Anchor) {
 }
 
 function New-Entries([byte[]]$DllBytes, [byte[]]$SysBytes, [string[]]$Omit = @(), $Extra = @()) {
-    $license = [System.Text.Encoding]::UTF8.GetBytes(('GNU LESSER GENERAL PUBLIC LICENSE' + [Environment]::NewLine + 'Version 3' + [Environment]::NewLine + 'Synthetic LGPL notice.'))
+    $license = Get-SyntheticLicenseBytes
     $offer = [System.Text.Encoding]::UTF8.GetBytes('Synthetic written offer for source code.')
     $notice = [System.Text.Encoding]::UTF8.GetBytes('Synthetic WinDivert notice.')
     $entries = @()

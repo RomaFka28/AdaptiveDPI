@@ -36,6 +36,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
     WIN32_ERROR,
 };
+use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     GetNamedSecurityInfoW, SDDL_REVISION, SE_FILE_OBJECT,
@@ -571,6 +572,19 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
             },
         )?;
         Ok(())
+    }
+
+    fn preflight_windivert(
+        &self,
+        install_root: &Path,
+        data_root: &Path,
+    ) -> Result<crate::installer::WindivertRemoval, ServiceControlError> {
+        let anchor = pinned_windivert_trust_anchor()?;
+        let plan = plan_windivert_uninstall(install_root, data_root, &anchor)?;
+        Ok(crate::installer::WindivertRemoval {
+            removed: Vec::new(),
+            preserved: plan.preserved,
+        })
     }
 
     fn uninstall_windivert(
@@ -1591,7 +1605,7 @@ pub fn validate_verifier_script(
     script: &Path,
     protected_root: &Path,
 ) -> Result<PathBuf, ServiceControlError> {
-    validate_verifier_script_inner(script, protected_root, true)
+    validate_verifier_script_inner(script, protected_root, true, false)
 }
 
 /// Test-only variant that skips the real ancestor walk.
@@ -1605,13 +1619,14 @@ pub fn validate_verifier_script_for_test(
     script: &Path,
     protected_root: &Path,
 ) -> Result<PathBuf, ServiceControlError> {
-    validate_verifier_script_inner(script, protected_root, false)
+    validate_verifier_script_inner(script, protected_root, false, true)
 }
 
 fn validate_verifier_script_inner(
     script: &Path,
     protected_root: &Path,
     check_ancestors: bool,
+    allow_current_owner: bool,
 ) -> Result<PathBuf, ServiceControlError> {
     if !script.is_absolute() {
         return Err(io_error(format!(
@@ -1651,8 +1666,8 @@ fn validate_verifier_script_inner(
             protected_root.display()
         )));
     }
-    require_protected_acl(&canonical_root)?;
-    require_protected_acl(&canonical_script)?;
+    require_verifier_object_acl(&canonical_root, allow_current_owner)?;
+    require_verifier_object_acl(&canonical_script, allow_current_owner)?;
     if check_ancestors {
         require_protected_ancestry(&canonical_script)?;
     }
@@ -1667,6 +1682,32 @@ const INHERIT_ONLY_ACE: u8 = 0x08;
 fn require_protected_acl(path: &Path) -> Result<(), ServiceControlError> {
     let security = read_path_security(path)?;
     let allowed = allowed_verifier_owners();
+    let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    verifier_acl_policy(&security.owner_sid, &security.aces, &allowed).map_err(|error| {
+        io_error(format!(
+            "{} is not administrator-protected: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn require_verifier_object_acl(
+    path: &Path,
+    allow_current_owner: bool,
+) -> Result<(), ServiceControlError> {
+    let security = read_path_security(path)?;
+    let mut allowed = vec![
+        "S-1-5-18".to_owned(),
+        "S-1-5-32-544".to_owned(),
+        TRUSTED_INSTALLER_SID.to_owned(),
+    ];
+    if allow_current_owner {
+        if let Ok(sid) = crate::ipc_server::current_user_sid() {
+            if !allowed.iter().any(|owner| owner.eq_ignore_ascii_case(&sid)) {
+                allowed.push(sid);
+            }
+        }
+    }
     let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
     verifier_acl_policy(&security.owner_sid, &security.aces, &allowed).map_err(|error| {
         io_error(format!(
@@ -1816,6 +1857,8 @@ pub struct ScriptWindivertVerifier {
     protected_root: PathBuf,
     system: SystemPowerShell,
     staging_root: PathBuf,
+    test_existing_staging: bool,
+    test_skip_ancestors: bool,
 }
 
 impl ScriptWindivertVerifier {
@@ -1847,6 +1890,38 @@ impl ScriptWindivertVerifier {
             protected_root,
             system: system_powershell()?,
             staging_root,
+            test_existing_staging: false,
+            test_skip_ancestors: false,
+        })
+    }
+
+    /// Test seam: builds a verifier around a synthetic protected script and an
+    /// existing writable staging directory.
+    ///
+    /// Production uses [ScriptWindivertVerifier::new]. This entry point skips
+    /// only the real ancestor/ACL policy for a non-elevated test tree; the
+    /// script, archive pin, extraction, argument passing and JSON validation
+    /// are the production path.
+    #[doc(hidden)]
+    pub fn for_test(
+        script: PathBuf,
+        protected_root: PathBuf,
+        staging_root: PathBuf,
+    ) -> Result<Self, ServiceControlError> {
+        let script = validate_verifier_script_for_test(&script, &protected_root)?;
+        if !is_plain_directory(&staging_root)? {
+            return Err(io_error(format!(
+                "the test staging root {} must be a plain directory",
+                staging_root.display()
+            )));
+        }
+        Ok(Self {
+            script,
+            protected_root,
+            system: system_powershell()?,
+            staging_root,
+            test_existing_staging: true,
+            test_skip_ancestors: true,
         })
     }
 
@@ -1886,7 +1961,11 @@ impl ScriptWindivertVerifier {
         allow_directory: bool,
     ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
         validate_windivert_anchor(anchor)?;
-        let script = validate_verifier_script(&self.script, &self.protected_root)?;
+        let script = if self.test_skip_ancestors {
+            validate_verifier_script_for_test(&self.script, &self.protected_root)?
+        } else {
+            validate_verifier_script(&self.script, &self.protected_root)?
+        };
         require_regular_file_path(&self.system.powershell, "the system PowerShell")?;
 
         let kind = package_kind(package)?;
@@ -1900,7 +1979,11 @@ impl ScriptWindivertVerifier {
         if kind == WindivertPackageKind::Zip {
             verify_archive_pin(package, anchor)?;
         }
-        let staging = create_protected_staging_directory(&self.staging_root)?;
+        let staging = if self.test_existing_staging {
+            self.staging_root.clone()
+        } else {
+            create_protected_staging_directory(&self.staging_root)?
+        };
         let result = self.verify_staged(package, anchor, kind, &staging, &script);
         if result.is_err() {
             let _ = std::fs::remove_dir_all(&staging);
@@ -1988,6 +2071,7 @@ impl ScriptWindivertVerifier {
         let anchor_file = TempAnchor::write(anchor, staging)?;
         let mut command = Command::new(&self.system.powershell);
         sanitize_powershell_environment(&mut command, &self.system, staging);
+        command.current_dir(&self.system.system_directory);
         command
             .args([
                 "-NoProfile",
@@ -2476,7 +2560,7 @@ fn short_process_message(stderr: &[u8], stdout: &[u8]) -> String {
     } else {
         stdout
     };
-    let text = String::from_utf8_lossy(bytes);
+    let text = decode_console_output(bytes);
     let text = text.trim();
     if text.is_empty() {
         return "the verifier exited without a reason".to_owned();
@@ -2589,6 +2673,7 @@ fn extract_zip(
                   $env:ADPI_WINDIVERT_ZIP, $env:ADPI_WINDIVERT_DEST)";
     let mut command = Command::new(&system.powershell);
     sanitize_powershell_environment(&mut command, system, temp_root);
+    command.current_dir(temp_root);
     let output = command
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("ADPI_WINDIVERT_ZIP", archive)
@@ -2628,6 +2713,44 @@ fn sanitize_powershell_environment(
         .env("TEMP", temp_root)
         .env("TMP", temp_root)
         .env("PATH", &system.system_directory);
+}
+
+/// Decodes redirected PowerShell 5.1 console output from the OEM code page.
+///
+/// PowerShell 5.1 writes redirected stdout/stderr in CP_OEMCP (for example
+/// CP866 on a Russian system), not UTF-8. JSON with non-ASCII paths must be
+/// decoded with the same code page before parsing.
+#[must_use]
+pub fn decode_console_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let Ok(length) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    // SAFETY: the input pointer is valid for length bytes and a zero-length
+    // output buffer asks only for the required UTF-16 length.
+    let needed = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), length, null_mut(), 0) };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: the input is unchanged and the output buffer has exactly the
+    // length requested by the previous call.
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            length,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide[..written as usize])
 }
 
 /// Computes the SHA-256 and size of a regular file through Windows CNG.
@@ -3460,6 +3583,114 @@ fn write_windivert_record(
 /// Returns [ServiceControlError::InstallRecord] for a malformed record and
 /// [ServiceControlError::Io] when an owned file or the record cannot be
 /// removed.
+/// Plan of the files a WinDivert uninstall would remove or preserve.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindivertUninstallPlan {
+    /// Recorded files whose bytes and pins match.
+    pub removable: Vec<String>,
+    /// Files left in place because they are foreign, modified or unreadable.
+    pub preserved: Vec<String>,
+}
+
+/// Builds the removal plan without deleting anything.
+///
+/// This is the preflight used before the service or Event Log is touched. It
+/// validates the record, pins and every install-root entry.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::InstallRecord] for an unusable record and
+/// [ServiceControlError::Io] for an unreadable install root or file.
+pub fn plan_windivert_uninstall(
+    install_root: &Path,
+    data_root: &Path,
+    anchor: &WindivertTrustAnchor,
+) -> Result<WindivertUninstallPlan, ServiceControlError> {
+    validate_windivert_anchor(anchor)?;
+    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
+    let mut plan = WindivertUninstallPlan::default();
+    match std::fs::symlink_metadata(&record_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            collect_unrecorded_entries(install_root, &[], &mut plan.preserved)?;
+            plan.preserved.sort_unstable();
+            plan.preserved.dedup();
+            return Ok(plan);
+        }
+        Err(error) => {
+            return Err(record_error(format!(
+                "{} cannot be inspected: {error}",
+                record_path.display()
+            )))
+        }
+        Ok(_) => {}
+    }
+    let record = read_windivert_record(&record_path)?;
+    match std::fs::symlink_metadata(install_root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io_error(format!(
+                "{} cannot be inspected: {error}",
+                install_root.display()
+            )))
+        }
+        Ok(metadata) => {
+            if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(io_error(format!(
+                    "the install root {} must be a plain directory",
+                    install_root.display()
+                )));
+            }
+        }
+    }
+
+    for file in &record.files {
+        let path = install_root.join(&file.name);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io_error(format!(
+                    "{} cannot be inspected: {error}",
+                    path.display()
+                )))
+            }
+            Ok(metadata) => {
+                if !metadata.is_file()
+                    || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                {
+                    plan.preserved.push(file.name.clone());
+                    continue;
+                }
+                if let Some((expected_hash, expected_size)) = anchored_file_pin(&file.name, anchor)?
+                {
+                    if !file.sha256.eq_ignore_ascii_case(&expected_hash)
+                        || file.size != expected_size
+                    {
+                        plan.preserved.push(file.name.clone());
+                        continue;
+                    }
+                }
+                let (sha256, size) = sha256_file_hex(&path)?;
+                if !sha256.eq_ignore_ascii_case(&file.sha256) || size != file.size {
+                    plan.preserved.push(file.name.clone());
+                    continue;
+                }
+                plan.removable.push(file.name.clone());
+            }
+        }
+    }
+    collect_unrecorded_entries(install_root, &record.files, &mut plan.preserved)?;
+    plan.preserved.sort_unstable();
+    plan.preserved.dedup();
+    Ok(plan)
+}
+
+/// Removes recorded files after validating their pins against the embedded
+/// anchor.
+///
+/// # Errors
+///
+/// Forwards [uninstall_windivert_with_anchor].
 pub fn uninstall_windivert(
     install_root: &Path,
     data_root: &Path,
@@ -3477,113 +3708,45 @@ pub fn uninstall_windivert(
 ///
 /// # Errors
 ///
-/// Forwards [uninstall_windivert].
+/// Returns [ServiceControlError::InstallRecord] for an unusable record and
+/// [ServiceControlError::Io] when a planned removal fails.
 pub fn uninstall_windivert_with_anchor(
     install_root: &Path,
     data_root: &Path,
     anchor: &WindivertTrustAnchor,
 ) -> Result<WindivertUninstallReport, ServiceControlError> {
-    validate_windivert_anchor(anchor)?;
-    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
-    match std::fs::symlink_metadata(&record_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // Without a record nothing is ours to delete. Any binary already in
-            // the root is foreign and is reported so the caller can leave the
-            // directory in place instead of failing on a non-empty remove.
-            let mut report = WindivertUninstallReport::default();
-            match std::fs::symlink_metadata(install_root) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(report),
-                Err(error) => {
-                    return Err(io_error(format!(
-                        "{} cannot be inspected: {error}",
-                        install_root.display()
-                    )))
-                }
-                Ok(metadata) => {
-                    if !metadata.is_dir()
-                        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                    {
-                        return Err(io_error(format!(
-                            "the install root {} must be a plain directory",
-                            install_root.display()
-                        )));
-                    }
-                }
-            }
-            collect_unrecorded_entries(install_root, &[], &mut report.preserved)?;
-            report.preserved.sort_unstable();
-            report.preserved.dedup();
-            return Ok(report);
-        }
-        Err(error) => {
-            return Err(record_error(format!(
-                "{} cannot be inspected: {error}",
-                record_path.display()
-            )))
-        }
-        Ok(_) => {}
-    }
-    let record = read_windivert_record(&record_path)?;
-    if !is_plain_directory(install_root)? {
-        return Err(io_error(format!(
-            "the install root {} must be a plain directory",
-            install_root.display()
-        )));
-    }
-
-    let mut report = WindivertUninstallReport::default();
-    for file in &record.files {
-        let path = install_root.join(&file.name);
+    let plan = plan_windivert_uninstall(install_root, data_root, anchor)?;
+    let mut report = WindivertUninstallReport {
+        removed: Vec::new(),
+        preserved: plan.preserved,
+    };
+    for name in plan.removable {
+        let path = install_root.join(&name);
         match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(io_error(format!(
                     "{} cannot be inspected: {error}",
                     path.display()
                 )))
             }
-            Ok(metadata) => {
-                if !metadata.is_file()
-                    || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                {
-                    report.preserved.push(file.name.clone());
-                    continue;
-                }
-                // A tampered record must not authorize deleting a pinned
-                // file. The record entry has to agree with the embedded
-                // anchor (or the authored LGPL documents) before its hash is
-                // allowed to match the file on disk.
-                if let Some((expected_hash, expected_size)) = anchored_file_pin(&file.name, anchor)?
-                {
-                    if !file.sha256.eq_ignore_ascii_case(&expected_hash)
-                        || file.size != expected_size
-                    {
-                        report.preserved.push(file.name.clone());
-                        continue;
-                    }
-                }
-                let (sha256, size) = sha256_file_hex(&path)?;
-                if !sha256.eq_ignore_ascii_case(&file.sha256) || size != file.size {
-                    report.preserved.push(file.name.clone());
-                    continue;
-                }
-                std::fs::remove_file(&path).map_err(|error| {
-                    io_error(format!("{} cannot be removed: {error}", path.display()))
-                })?;
-                report.removed.push(file.name.clone());
-            }
+            Ok(_) => {}
+        }
+        std::fs::remove_file(&path)
+            .map_err(|error| io_error(format!("{} cannot be removed: {error}", path.display())))?;
+        report.removed.push(name);
+    }
+    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
+    match std::fs::remove_file(&record_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io_error(format!(
+                "{} cannot be removed: {error}",
+                record_path.display()
+            )))
         }
     }
-
-    collect_unrecorded_entries(install_root, &record.files, &mut report.preserved)?;
-    report.preserved.sort_unstable();
-    report.preserved.dedup();
-    std::fs::remove_file(&record_path).map_err(|error| {
-        io_error(format!(
-            "{} cannot be removed: {error}",
-            record_path.display()
-        ))
-    })?;
     Ok(report)
 }
 
