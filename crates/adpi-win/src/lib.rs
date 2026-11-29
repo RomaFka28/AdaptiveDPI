@@ -1,0 +1,90 @@
+//! Windows adapter crate for AdaptiveDPI.
+//!
+//! This crate is the only place where Windows-specific ABI types are allowed.
+//! It declares the WinDivert 2.2.2 ABI (`binding`), the narrow capture filter,
+//! the address/checksum translation and the fail-open adapter that implements
+//! the core `PacketSource` and `PacketSink` ports.
+//!
+//! Three layers are kept apart. The `binding` module only declares the ABI at
+//! compile time and has no `#[link]` attribute. The adapter calls through a
+//! [`WinDivertBinding`] table, which tests fill with mocks and which the
+//! service layer would fill from a production loader. That loader
+//! (`LoadLibraryW`/`GetProcAddress`) does not exist yet: it is Task 14.
+//! So nothing in this crate imports a WinDivert symbol, opens `WinDivert.dll` or
+//! loads the driver at run time. Test binaries link without `WinDivert.lib` or
+//! `WinDivert.dll`. See `docs/adr/0001-windivert-binding.md`.
+//!
+//! `unsafe` is denied crate-wide and allowed only in modules that must call
+//! the C ABI or Win32 service/pipe/Event Log/diagnostic APIs. Every unsafe
+//! block carries a SAFETY comment; no diagnostic path starts a service,
+//! loads a driver or writes the registry.
+
+#![deny(unsafe_code)]
+#![warn(missing_docs)]
+
+#[allow(unsafe_code)]
+pub mod addr;
+pub mod audit;
+pub mod binding;
+pub mod checksum;
+#[allow(unsafe_code)]
+pub mod divert;
+pub mod dns_cache;
+pub mod doctor;
+#[allow(unsafe_code)]
+pub mod eventlog;
+pub mod filter;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod ipc_server;
+pub mod metrics;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod owner_file;
+#[cfg(windows)]
+pub mod service;
+pub mod watchdog;
+
+pub use addr::{from_packet_addr, to_packet_addr};
+pub use audit::{
+    audit_event_id, bound_tail, default_log_directory, read_tail, AuditController, AuditError,
+    AuditLogger, LogSink, LogTail, PrivacyPolicy, RollingFileLog, AUDIT_CLASSIFICATION_EVENT_ID,
+    AUDIT_CONFIGURATION_EVENT_ID, AUDIT_DECISION_EVENT_ID, AUDIT_FAILURE_METRIC,
+    AUDIT_FAULT_EVENT_ID, AUDIT_OBSERVATION_EVENT_ID, AUDIT_SERVICE_EVENT_ID, DEFAULT_LOG_FILE,
+    DEFAULT_MAX_LOG_BYTES, LOG_TAIL_MAX_BYTES, ROTATION_LOCK_FILE,
+};
+pub use checksum::{inspect as inspect_checksums, ChecksumState};
+pub use divert::{
+    AdapterStats, CloseOutcome, DivertError, WinDivertBinding, WindowsPacketSink,
+    WindowsPacketSource, CLOSE_WAIT_TIMEOUT,
+};
+pub use dns_cache::{DnsCache, DEFAULT_TTL_MS};
+pub use doctor::{
+    run as run_doctor, CheckStatus, ConfigCheck, ConfigObservation, ConfigProblem, ConflictReport,
+    DoctorProbes, DoctorReport, DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck,
+    StaticProbes, SystemProbes, DRIVER_FILE, SERVICE_NAME, WINDIVERT_SERVICE_NAME, WINWS_PROCESS,
+};
+#[cfg(windows)]
+pub use eventlog::WindowsEventLog;
+pub use eventlog::{
+    format_utc, format_utc_ms, EventLevel, EventLogError, EventLogSink, MemoryEventLog,
+    EVENT_SOURCE, IPC_ERROR_EVENT_ID, SERVICE_ERROR_EVENT_ID, SERVICE_PAUSED_EVENT_ID,
+    SERVICE_RESUMED_EVENT_ID, SERVICE_STARTED_EVENT_ID, SERVICE_STOPPED_EVENT_ID,
+};
+pub use filter::build_filter;
+#[cfg(windows)]
+pub use ipc_server::{IpcServerError, PipeServer, PipeStats, WindowsPipeClient};
+pub use metrics::{
+    LatencySnapshot, LocalMetrics, MetricsSnapshot, CLOSE_TIMEOUT_METRIC, FAILURE_METRIC,
+    FAIL_OPEN_METRIC, LATENCY_METRIC, LOST_PACKET_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC,
+    SHUTDOWN_FAILURE_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC, TELEMETRY_ENABLED,
+};
+
+/// Порт метрик, который реализует [`LocalMetrics`].
+///
+/// Реэкспорт из `adpi-core` позволяет вызывающим писать в локальный sink без
+/// собственной зависимости на ядро; имена счётчиков остаются каноническими.
+pub use adpi_core::Metrics;
+#[cfg(windows)]
+pub use owner_file::{OwnerFileError, OwnerFilePolicy};
+pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};

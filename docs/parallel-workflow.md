@@ -8,7 +8,7 @@
 - Merge strategy: squash only
 - Владелец и финальный интегратор: RomaFka28
 - Основной checkout: C:\Users\Roman\Desktop\AdaptiveDPI
-- Worktree агентов: C:\Users\Roman\Desktop\AdaptiveDPI-wt\task-N
+- Worktree агентов: `C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\task-N`
 
 Основной checkout использует только владелец или интегратор. Агенты не переключают ветки в общем дереве.
 
@@ -39,7 +39,7 @@ git branch --set-upstream-to=origin/main main
 
 - require pull request before merging;
 - один approval;
-- требуемые checks: fmt, clippy, test, build-gnu; MSVC build становится обязательным после ADR Task 9;
+- требуемые checks: fmt, clippy, test, build-gnu; MSVC build остаётся best-effort (`continue-on-error`) и не входит в обязательные checks по решению ADR Task 9;
 - require branches to be up to date;
 - squash merge only;
 - delete branch after merge;
@@ -53,7 +53,7 @@ git branch --set-upstream-to=origin/main main
 ```powershell
 cd C:\Users\Roman\Desktop\AdaptiveDPI
 git fetch origin
-git worktree add -b feature/task-5 ..\AdaptiveDPI-wt\task-5 origin/main
+git worktree add -b feature/task-5 .worktrees/task-5 origin/main
 cd ..\AdaptiveDPI-wt\task-5
 ```
 
@@ -62,7 +62,7 @@ cd ..\AdaptiveDPI-wt\task-5
 После merge:
 
 ```powershell
-git worktree remove ..\AdaptiveDPI-wt\task-5
+git worktree remove .worktrees/task-5
 git worktree prune
 ```
 
@@ -149,10 +149,10 @@ Workflow запускается на pull_request, push в main и workflow_disp
 - test: cargo test --workspace --features mock-ffi
 - contract: cargo test --workspace --test contract
 - build-gnu: cargo build --release --target x86_64-pc-windows-gnu
-- build-msvc: cargo build --release --target x86_64-pc-windows-msvc (best-effort до ADR Task 9)
+- build-msvc: cargo build --release --target x86_64-pc-windows-msvc (best-effort, `continue-on-error`; решение ADR Task 9)
 - security: cargo audit и проверка секретов
 
-GNU — обязательный локальный и CI target. MSVC — опциональный до ADR Task 9, затем может стать обязательным.
+GNU — обязательный локальный и CI target. MSVC остаётся best-effort по принятому ADR Task 9: джоб идёт с `continue-on-error` и не блокирует merge; перевод в обязательные — отдельное решение.
 
 Driver-level job не входит в hosted CI. Он запускается только вручную в согласованное окно с pause и rollback; при появлении VM может быть перенесён на self-hosted runner.
 

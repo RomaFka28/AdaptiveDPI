@@ -6,7 +6,7 @@
 
 **Architecture:** Один WinDivert handle и один сервисный процесс. Чистое Rust-ядро отделено от Windows-адаптера; решения принимаются по FlowKey и домену, преобразования пакетов являются чистыми функциями, а любой сбой переводит поток в passthrough.
 
-**Tech Stack:** Rust 1.83+, локальный target x86_64-pc-windows-gnu + MinGW, Tokio, windows-service, официальный WinDivert 2.2 (binding фиксируется ADR Task 9), serde/serde_json, thiserror, proptest, insta, GitHub Actions на Windows. MSVC — опциональный CI target, не обязателен для локальной разработки.
+**Tech Stack:** Rust 1.83+, локальный target x86_64-pc-windows-gnu + MinGW, Tokio, windows-service, официальный WinDivert 2.2 (binding фиксируется ADR Task 9), serde/serde_json, thiserror, proptest, insta, GitHub Actions на Windows. MSVC — best-effort CI target (`continue-on-error`), не обязателен для локальной разработки и не блокирует merge (принятое решение ADR Task 9).
 
 **Spec:** [docs/spec.md](spec.md)
 
@@ -46,7 +46,7 @@
 ## Execution Model
 
 - Subagent-driven development.
-- Одна задача — одна ветка `feature/task-N` — один sibling worktree.
+- Одна задача — одна ветка `feature/task-N` — один worktree внутри `.worktrees/task-N`.
 - Wave 0 фиксирует общие контракты. После Task 1 сначала выполняются Task 2 → Task 3: packet parser и replay harness дают самый дешёвый цикл обратной связи. Затем Wave 1 распараллеливается по независимым файлам. Wave 2 интегрирует модули. Wave 3 добавляет Windows-адаптеры. Wave 4 выполняет Task 14: live-проверки и согласованное WinDivert-окно. Wave 5 выполняет Task 15–16: автообновление, packaging, security review и release gates.
 - Каждая задача заканчивается тестами, отдельным review и squash-merge в main после зелёного CI.
 - Файлы `Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/main.rs`, общие `mod.rs`, workflows и этот план имеет один владелец-интегратор.
@@ -120,7 +120,7 @@
 
 - [ ] **Step 4: Добавить CI skeleton**
 
-Обязательные jobs: fmt, clippy, test и build для `x86_64-pc-windows-gnu`. MSVC build добавляется как обязательный только после ADR Task 9; до этого он best-effort. Драйверные тесты не запускать.
+Обязательные jobs: fmt, clippy, test и build для `x86_64-pc-windows-gnu`. MSVC build остаётся best-effort (`continue-on-error`) и не блокирует merge; решение зафиксировано ADR Task 9. Драйверные тесты не запускать.
 
 - [ ] **Step 5: Запустить полный CI и подтвердить GREEN**
 
@@ -262,11 +262,11 @@ Invalid config не активируется; last-known-good сохраняет
 - Test: `crates/adpi-core/tests/{classifier,flow_table}.rs`
 
 **Interfaces:**
-- Consumes: packet parser Task 2, fakes Task 3, config Task 4.
+- Consumes: packet parser Task 2, fakes Task 3. Config mapping остаётся вне adpi-core.
 - Produces:
   - `Classification { domain: DomainMatch, evidence: ClassificationEvidence }`
-  - `FlowTable::get_or_create/update/lookup/remove`
-  - `DomainResolver::by_ip`
+  - `FlowTable::get_or_create/update/lookup/remove`, `FlowEntry::observe_syn/origin`
+  - `DomainResolver::by_ip/by_ip_at`
   - `extract_sni`, `extract_http_host`
 
 - [ ] **Step 1: Написать failing TLS/HTTP тесты**
@@ -484,7 +484,7 @@ Capture view → classify → policy → transform → checksum → sink.
 
 - [ ] **Step 4: Реализовать узкий фильтр**
 
-IPv4 TCP 80/443, без loopback и impostor; UDP выключен конфигом.
+Исходящий IPv4 TCP 80/443, без loopback и impostor; UDP выключен конфигом.
 
 - [ ] **Step 5: Реализовать queue limits и watchdog**
 

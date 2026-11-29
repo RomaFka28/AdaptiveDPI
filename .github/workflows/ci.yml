@@ -1,0 +1,114 @@
+# Hosted CI builds and tests the pure crates only. It must never install or
+# load WinDivert and never run driver-level tests.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  msrv:
+    name: MSRV 1.83
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MSRV toolchain
+        run: rustup toolchain install 1.83.0 --profile minimal --target x86_64-pc-windows-gnu
+      - name: Check workspace on MSRV
+        run: cargo +1.83.0 check --workspace --locked
+
+  clippy:
+    name: clippy
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install MinGW linker
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+      - name: Put MinGW on PATH
+        shell: pwsh
+        run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+      - name: Lint with warnings denied
+        run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
+
+  test:
+    name: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install MinGW linker
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+      - name: Put MinGW on PATH
+        shell: pwsh
+        run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+      # dependency_boundary runs `cargo metadata --offline` for the whole
+      # dependency graph, including target-specific packages such as libc.
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Run workspace tests
+        run: cargo test --workspace --all-targets --locked --target x86_64-pc-windows-gnu
+
+  build-gnu:
+    name: build (x86_64-pc-windows-gnu)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install MinGW linker
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+      - name: Put MinGW on PATH
+        shell: pwsh
+        run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+      - name: Build workspace
+        run: cargo build --workspace --locked --target x86_64-pc-windows-gnu
+
+  # MSVC remains best effort per the accepted Task 9 ADR: GNU is the primary
+  # target, this job runs with continue-on-error and must not block merges.
+  build-msvc:
+    name: build (x86_64-pc-windows-msvc, best effort)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Add MSVC target
+        run: rustup target add x86_64-pc-windows-msvc
+      - name: Build workspace
+        run: cargo build --workspace --locked --target x86_64-pc-windows-msvc

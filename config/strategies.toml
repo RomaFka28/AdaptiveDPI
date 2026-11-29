@@ -1,0 +1,41 @@
+# AdaptiveDPI — каталог стратегий.
+# Параметры передаются в чистый transform стратегии; код из конфигурации не исполняется.
+# Wire-имя параметра всегда split_offset; смысл зависит от стратегии:
+# - tls_split: смещение от payload TLS-записи после 5-байтового record header;
+#   сегмент делится на границе 5 + split_offset.
+# - http_host_split: смещение от начала TCP payload.
+# split_offset — верхняя граница: если она не меньше фактической длины
+# ClientHello/HTTP head, стратегия возвращает direct (преобразование inert).
+# Реестр принимает только реализованные профили: tls_split, tls_fake_sni,
+# http_host_split. Параметр repeat не реализован и отклоняется, как и стратегия
+# tls_disorder из предыдущего alpha-снимка; диагностика объясняет, как
+# исправить конфигурацию (docs/release-notes.md, «Совместимость схемы v1»).
+version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "example.org"
+ttl = 3
+
+[[strategies]]
+id = "http_host_split"
+enabled = true
+risk = "low"
+cost = 15
+
+[strategies.parameters]
+split_offset = 1

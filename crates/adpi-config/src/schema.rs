@@ -1,0 +1,508 @@
+//! Versioned TOML documents for service, domain and strategy configuration.
+//!
+//! The three documents share one schema version. Parsing is strict: every
+//! struct denies unknown fields so a typo cannot silently fall back to a
+//! default. Missing sections take the safe defaults implemented by
+//! ServiceConfig::default; fields inside a present section remain required
+//! unless that field explicitly declares a serde default.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::Path;
+
+use adpi_model::{DomainName, StrategyId};
+use serde::{Deserialize, Serialize};
+
+use crate::migrate::migrate_service_toml;
+use crate::{check_file_version, ConfigError, ConfigResult, ConfigWarning};
+
+/// Schema version understood by this build.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Logical name of the service document.
+pub const SERVICE_FILE: &str = "service.toml";
+
+/// Logical name of the domain rules document.
+pub const DOMAINS_FILE: &str = "domains.toml";
+
+/// Logical name of the strategy catalog document.
+pub const STRATEGIES_FILE: &str = "strategies.toml";
+
+/// TCP ports captured in the MVP.
+pub const MVP_TCP_PORTS: [u16; 2] = [80, 443];
+
+/// Service-wide configuration loaded from service.toml.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// Schema version of this document.
+    pub version: u32,
+    /// Packet capture filter.
+    #[serde(default)]
+    pub filter: FilterConfig,
+    /// Capture queue sizing.
+    #[serde(default)]
+    pub queue: QueueConfig,
+    /// Operational limits and service policy.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+    /// Circuit breaker thresholds.
+    #[serde(default)]
+    pub breaker: BreakerConfig,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            version: SCHEMA_VERSION,
+            filter: FilterConfig::default(),
+            queue: QueueConfig::default(),
+            limits: LimitsConfig::default(),
+            breaker: BreakerConfig::default(),
+        }
+    }
+}
+
+/// Packet capture filter.
+///
+/// The MVP captures outbound IPv4 TCP only; the remaining switches exist so
+/// validation can reject an attempt to widen the filter. The Windows adapter
+/// narrows the generated WinDivert filter to outbound, non-loopback and
+/// non-impostor packets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilterConfig {
+    /// Whether IPv4 traffic is captured.
+    pub ipv4: bool,
+    /// Whether IPv6 traffic is captured.
+    pub ipv6: bool,
+    /// Whether TCP traffic is captured.
+    pub tcp: bool,
+    /// Whether UDP traffic is captured.
+    pub udp: bool,
+    /// Whether QUIC traffic is captured.
+    pub quic: bool,
+    /// TCP destination ports included in the filter.
+    pub ports: Vec<u16>,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        Self {
+            ipv4: true,
+            ipv6: false,
+            tcp: true,
+            udp: false,
+            quic: false,
+            ports: MVP_TCP_PORTS.to_vec(),
+        }
+    }
+}
+
+/// Bounded capture queue configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueConfig {
+    /// Maximum number of packets waiting for processing.
+    ///
+    /// Validation accepts 64..=65536. The Windows adapter clamps the value it
+    /// passes to WinDivert to `WINDIVERT_PARAM_QUEUE_LENGTH` (32..=16384), so a
+    /// larger configured capacity only raises the adapter's in-flight bound.
+    pub capacity: u32,
+    /// Maximum number of packets processed per batch.
+    pub batch_size: u32,
+    /// Maximum time a packet may wait before the flow falls back to direct.
+    pub max_wait_micros: u64,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            capacity: 4096,
+            batch_size: 64,
+            max_wait_micros: 2_000,
+        }
+    }
+}
+
+/// Operational limits and service policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// How the Windows service is started.
+    pub start_mode: StartMode,
+    /// Whether the service may switch strategies without an operator command.
+    pub auto_switch: bool,
+    /// Update source and mode.
+    pub updates: UpdatePolicy,
+    /// Maximum strategy switches per domain per hour.
+    pub max_switches_per_domain_per_hour: u32,
+    /// Minimum time a strategy stays active before another switch.
+    pub min_dwell_seconds: u64,
+    /// Time budget for classifying one handshake packet.
+    pub handshake_budget_micros: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            start_mode: StartMode::Demand,
+            auto_switch: false,
+            updates: UpdatePolicy::default(),
+            max_switches_per_domain_per_hour: 6,
+            min_dwell_seconds: 60,
+            handshake_budget_micros: 5_000,
+        }
+    }
+}
+
+/// Windows service start mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartMode {
+    /// Started on demand by the CLI or SCM; no boot autostart.
+    #[default]
+    Demand,
+    /// Started automatically at boot.
+    Automatic,
+}
+
+/// How the service obtains updates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePolicy {
+    /// Update mode.
+    pub mode: UpdateMode,
+    /// Update source.
+    pub source: UpdateSource,
+}
+
+impl Default for UpdatePolicy {
+    fn default() -> Self {
+        Self {
+            mode: UpdateMode::Automatic,
+            source: UpdateSource::GitHubReleases,
+        }
+    }
+}
+
+/// Update mode understood by the service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    /// Check, verify and stage updates automatically.
+    Automatic,
+    /// Only check and report; the operator applies updates.
+    Manual,
+    /// Do not update.
+    Disabled,
+}
+
+/// Source of signed release artifacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSource {
+    /// GitHub Releases with checksum and attestation verification.
+    #[serde(rename = "github_releases")]
+    GitHubReleases,
+}
+
+/// Circuit breaker thresholds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BreakerConfig {
+    /// Consecutive failures that open the breaker.
+    pub failures: u32,
+    /// Observation window for failure counting.
+    pub window_seconds: u64,
+    /// Time the breaker stays open before half-open probing.
+    pub cooldown_seconds: u64,
+}
+
+impl Default for BreakerConfig {
+    fn default() -> Self {
+        Self {
+            failures: 3,
+            window_seconds: 60,
+            cooldown_seconds: 60,
+        }
+    }
+}
+
+/// One domain rule from domains.toml.
+///
+/// Exact patterns are stored as canonical DomainName strings; wildcard patterns
+/// use a canonical suffix with a leading "*.". Deserialization normalizes case
+/// and a trailing dot so stored and compared rules always agree.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DomainRule {
+    /// Exact domain or wildcard suffix pattern.
+    pub pattern: String,
+    /// What the rule does with matching traffic.
+    pub action: RuleAction,
+    /// Strategies that may be selected for an allow rule.
+    pub strategy_candidates: Vec<StrategyId>,
+    /// Domain patterns that stay direct even when the rule matches.
+    pub exclusions: Vec<String>,
+}
+
+impl DomainRule {
+    /// Returns true when the canonical domain matches this rule and is not excluded.
+    ///
+    /// A wildcard pattern matches subdomains only, not the suffix apex.
+    #[must_use]
+    pub fn matches(&self, domain: &DomainName) -> bool {
+        if self
+            .exclusions
+            .iter()
+            .any(|pattern| canonical_pattern_matches(pattern, domain))
+        {
+            return false;
+        }
+        canonical_pattern_matches(&self.pattern, domain)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DomainRuleWire {
+    pattern: String,
+    action: RuleAction,
+    #[serde(default)]
+    strategy_candidates: Vec<StrategyId>,
+    #[serde(default)]
+    exclusions: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for DomainRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = DomainRuleWire::deserialize(deserializer)?;
+        let pattern = canonical_domain_pattern(&wire.pattern).map_err(|message| {
+            serde::de::Error::custom(format!("invalid domain pattern: {message}"))
+        })?;
+        let mut exclusions = Vec::with_capacity(wire.exclusions.len());
+        for exclusion in wire.exclusions {
+            exclusions.push(canonical_domain_pattern(&exclusion).map_err(|message| {
+                serde::de::Error::custom(format!("invalid domain pattern: {message}"))
+            })?);
+        }
+        Ok(Self {
+            pattern,
+            action: wire.action,
+            strategy_candidates: wire.strategy_candidates,
+            exclusions,
+        })
+    }
+}
+
+/// Action attached to a domain rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    /// The domain is in the allowlist and may be transformed.
+    Allow,
+    /// The domain always stays direct.
+    Exclude,
+}
+
+/// One strategy profile from strategies.toml.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyConfig {
+    /// Stable strategy identifier referenced by domain rules.
+    pub id: StrategyId,
+    /// Whether the strategy may be selected.
+    pub enabled: bool,
+    /// Relative risk assigned to the strategy.
+    pub risk: RiskLevel,
+    /// Relative cost used by scoring.
+    pub cost: u32,
+    /// Strategy-specific parameters passed to its transform.
+    #[serde(default)]
+    pub parameters: BTreeMap<String, toml::Value>,
+}
+
+/// Risk classification of a strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    /// Byte-level change with a small compatibility surface.
+    Low,
+    /// Change that may affect more middleboxes.
+    Medium,
+    /// Change with the largest compatibility surface.
+    High,
+}
+
+/// Parsed domains.toml document.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainsFile {
+    /// Schema version of this document.
+    pub version: u32,
+    /// Rules in file order.
+    #[serde(default)]
+    pub rules: Vec<DomainRule>,
+}
+
+/// Parsed strategies.toml document.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrategiesFile {
+    /// Schema version of this document.
+    pub version: u32,
+    /// Strategy profiles in file order.
+    #[serde(default)]
+    pub strategies: Vec<StrategyConfig>,
+}
+
+/// A complete candidate configuration: service, domains and strategies.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigBundle {
+    /// Service-wide configuration.
+    pub service: ServiceConfig,
+    /// Domain rules in evaluation order.
+    pub domains: Vec<DomainRule>,
+    /// Strategy catalog.
+    pub strategies: Vec<StrategyConfig>,
+}
+
+impl ConfigBundle {
+    /// Parses a bundle from the three TOML documents.
+    ///
+    /// Every document must declare the supported schema version. The service
+    /// document is migrated first: a missing version defaults to the current
+    /// schema with a warning, while any other version fails as
+    /// `ConfigError::UnsupportedVersion` before validation runs.
+    pub fn from_toml_strs(
+        service_toml: &str,
+        domains_toml: &str,
+        strategies_toml: &str,
+    ) -> ConfigResult<Self> {
+        Self::from_toml_strs_with_warnings(service_toml, domains_toml, strategies_toml)
+            .map(|(bundle, _)| bundle)
+    }
+
+    /// Parses a bundle and returns the warnings produced by migration.
+    ///
+    /// The service document is migrated first, so a legacy file without a
+    /// version field loads with a `schema.version_defaulted` warning instead
+    /// of failing as a parse error.
+    pub fn from_toml_strs_with_warnings(
+        service_toml: &str,
+        domains_toml: &str,
+        strategies_toml: &str,
+    ) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
+        let (service, warnings) = migrate_service_toml(service_toml)?;
+        check_file_version(SERVICE_FILE, service.version)?;
+
+        let domains: DomainsFile = toml::from_str(domains_toml)
+            .map_err(|error| ConfigError::parse(DOMAINS_FILE, error, domains_toml))?;
+        let strategies: StrategiesFile = toml::from_str(strategies_toml)
+            .map_err(|error| ConfigError::parse(STRATEGIES_FILE, error, strategies_toml))?;
+
+        check_file_version(DOMAINS_FILE, domains.version)?;
+        check_file_version(STRATEGIES_FILE, strategies.version)?;
+
+        Ok((
+            Self {
+                service,
+                domains: domains.rules,
+                strategies: strategies.strategies,
+            },
+            warnings,
+        ))
+    }
+
+    /// Loads the three documents from a configuration directory.
+    pub fn load(directory: &Path) -> ConfigResult<Self> {
+        Self::load_with_warnings(directory).map(|(bundle, _)| bundle)
+    }
+
+    /// Loads the three documents and returns migration warnings.
+    pub fn load_with_warnings(directory: &Path) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
+        let service = read_document(directory, SERVICE_FILE)?;
+        let domains = read_document(directory, DOMAINS_FILE)?;
+        let strategies = read_document(directory, STRATEGIES_FILE)?;
+        Self::from_toml_strs_with_warnings(&service, &domains, &strategies)
+    }
+
+    /// Normalizes every domain pattern to its canonical form.
+    ///
+    /// TOML deserialization already canonicalizes rules; this method covers
+    /// bundles assembled directly in Rust before they are applied or compared.
+    pub fn canonicalize(&mut self) -> ConfigResult<()> {
+        for rule in &mut self.domains {
+            rule.pattern = canonical_domain_pattern(&rule.pattern).map_err(canonical_error)?;
+            for exclusion in &mut rule.exclusions {
+                *exclusion = canonical_domain_pattern(exclusion).map_err(canonical_error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn canonical_error(message: String) -> ConfigError {
+    ConfigError::parse_message(DOMAINS_FILE, message)
+}
+
+fn read_document(directory: &Path, name: &'static str) -> ConfigResult<String> {
+    let path = directory.join(name);
+    std::fs::read_to_string(&path).map_err(|source| ConfigError::Io { path, source })
+}
+
+/// Returns true for a canonical exact domain or wildcard suffix that is
+/// suitable for DPI domain policy. IP literals and single-label/TLD wildcards
+/// are rejected even though DomainName can parse some of them syntactically.
+#[must_use]
+pub(crate) fn valid_domain_pattern(pattern: &str) -> bool {
+    let Ok(canonical) = canonical_domain_pattern(pattern) else {
+        return false;
+    };
+    let host = canonical.strip_prefix("*.").unwrap_or(&canonical);
+    host.parse::<IpAddr>().is_err() && host.contains('.')
+}
+
+/// Normalizes an exact domain or leading wildcard suffix to canonical form.
+///
+/// Case and one trailing dot are normalized through DomainName. Surrounding
+/// whitespace, embedded wildcards, paths and non-ASCII input are rejected
+/// because they cannot be normalized to a safe matching key.
+pub fn canonical_domain_pattern(pattern: &str) -> Result<String, String> {
+    if pattern.is_empty() {
+        return Err("domain pattern is empty".to_owned());
+    }
+    if pattern.trim() != pattern {
+        return Err("domain pattern has leading or trailing whitespace".to_owned());
+    }
+
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        if suffix.contains('*') {
+            return Err("wildcard is only supported as a single leading '*.'".to_owned());
+        }
+        let suffix = DomainName::parse(suffix)
+            .map_err(|error| format!("invalid wildcard suffix: {error}"))?;
+        return Ok(format!("*.{}", suffix.as_str()));
+    }
+
+    if pattern.contains('*') {
+        return Err("wildcard is only supported as a leading '*.'".to_owned());
+    }
+
+    let host = DomainName::parse(pattern).map_err(|error| error.to_string())?;
+    Ok(host.as_str().to_owned())
+}
+
+fn canonical_pattern_matches(pattern: &str, domain: &DomainName) -> bool {
+    match canonical_domain_pattern(pattern) {
+        Ok(canonical) => match canonical.strip_prefix("*.") {
+            Some(suffix) => domain.as_str().ends_with(&format!(".{suffix}")),
+            None => domain.as_str() == canonical,
+        },
+        Err(_) => false,
+    }
+}

@@ -1,0 +1,44 @@
+//! Точка входа Windows-службы AdaptiveDPI.
+//!
+//! Бинарник только обслуживает SCM, named pipe и Event Log. Он не загружает
+//! WinDivert, не устанавливает и не удаляет службы и не открывает сетевых
+//! сокетов. Запуск из консоли ожидаемо завершается ошибкой: служба создаётся
+//! demand start установщиком. Вся Windows-обвязка живёт в
+//! `adpi_service::windows`, поэтому порядок старта проверяется тестами
+//! библиотеки.
+
+use std::process::ExitCode;
+
+#[cfg(windows)]
+fn main() -> ExitCode {
+    windows::main()
+}
+
+#[cfg(not(windows))]
+fn main() -> ExitCode {
+    eprintln!("AdaptiveDPI service is a Windows-only binary");
+    ExitCode::from(1)
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::process::ExitCode;
+
+    use adpi_win::service::{self, ServiceRunError, SERVICE_NAME};
+
+    pub(super) fn main() -> ExitCode {
+        match service::start_dispatcher(SERVICE_NAME, adpi_service::windows::service_body) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(ServiceRunError::NotStartedByScm) => {
+                eprintln!(
+                    "AdaptiveDPI service binary: start it through the Windows service manager (demand start)."
+                );
+                ExitCode::from(1)
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(1)
+            }
+        }
+    }
+}

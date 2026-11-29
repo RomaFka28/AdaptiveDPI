@@ -1,0 +1,903 @@
+//! Windows service wrapper поверх pure `ServiceHost`.
+//!
+//! Слой отображает SCM control events в `ControlEvent`, сообщает статусы
+//! через `StatusReporter` и оставляет решения о состоянии за `Lifecycle`.
+//! Регистрация службы выполняется установщиком в demand start; этот модуль
+//! никогда не создаёт, не запускает и не удаляет службы.
+
+use std::fmt;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use windows_service::service::{
+    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceStartType, ServiceState,
+    ServiceStatus, ServiceType,
+};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
+use windows_service::service_dispatcher;
+use windows_service::Error as ScmError;
+
+/// Имя службы, которое использует установщик и CLI.
+pub const SERVICE_NAME: &str = "AdaptiveDPI";
+
+/// Win32 error, который возвращает `StartServiceCtrlDispatcherW`, когда
+/// бинарник запущен не из SCM.
+pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
+
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const DEFAULT_WAIT_HINT_MS: u32 = 5_000;
+
+/// Сколько IPC-команда ждёт ответа сервисного control-loop.
+///
+/// Pause, resume и shutdown идут через SCM loop, поэтому худший
+/// ответ сервиса — это этот таймаут плюс запись ответа
+/// (`ipc_server::SERVER_WRITE_TIMEOUT`). CLI-бюджет обязан быть строго больше их суммы
+/// (`ipc_server::MAX_SERVER_RESPONSE_TIME`).
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Control event, который принимает обёртка.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlEvent {
+    /// SCM просит остановить службу.
+    Stop,
+    /// Windows завершает работу.
+    Shutdown,
+    /// SCM просит maintenance mode.
+    Pause,
+    /// SCM просит выйти из maintenance mode.
+    Continue,
+    /// SCM запрашивает текущий статус.
+    Interrogate,
+    /// Событие не поддерживается обёрткой.
+    Unsupported,
+}
+
+impl ControlEvent {
+    /// Отображает `ServiceControl` в событие обёртки.
+    #[must_use]
+    pub fn from_scm(control: &ServiceControl) -> Self {
+        match control {
+            ServiceControl::Stop => Self::Stop,
+            ServiceControl::Shutdown => Self::Shutdown,
+            ServiceControl::Pause => Self::Pause,
+            ServiceControl::Continue => Self::Continue,
+            ServiceControl::Interrogate => Self::Interrogate,
+            _ => Self::Unsupported,
+        }
+    }
+
+    /// Возвращает true для `Stop` и `Shutdown`.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Stop | Self::Shutdown)
+    }
+}
+
+/// Состояние службы в терминах обёртки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeState {
+    /// Идёт запуск.
+    StartPending,
+    /// Служба работает.
+    Running,
+    /// Идёт переход в paused.
+    PausePending,
+    /// Maintenance direct mode.
+    Paused,
+    /// Идёт возврат из paused.
+    ContinuePending,
+    /// Идёт остановка.
+    StopPending,
+    /// Служба остановлена.
+    Stopped,
+}
+
+/// Набор принимаемых control events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlsAccepted {
+    /// Принимается `Stop`.
+    pub stop: bool,
+    /// Принимается `Shutdown`.
+    pub shutdown: bool,
+    /// Принимаются `Pause` и `Continue`.
+    pub pause_continue: bool,
+}
+
+impl ControlsAccepted {
+    /// Набор для работающей службы: stop, shutdown и pause/continue.
+    pub const SERVICE_WRAPPER: Self = Self {
+        stop: true,
+        shutdown: true,
+        pause_continue: true,
+    };
+
+    fn to_scm(self) -> ServiceControlAccept {
+        let mut accepted = ServiceControlAccept::empty();
+        if self.stop {
+            accepted |= ServiceControlAccept::STOP;
+        }
+        if self.shutdown {
+            accepted |= ServiceControlAccept::SHUTDOWN;
+        }
+        if self.pause_continue {
+            accepted |= ServiceControlAccept::PAUSE_CONTINUE;
+        }
+        accepted
+    }
+}
+
+/// Статус, который обёртка отправляет в SCM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeStatus {
+    /// Текущее состояние.
+    pub state: RuntimeState,
+    /// Принимаемые control events.
+    pub controls_accepted: ControlsAccepted,
+    /// Checkpoint для pending-состояний.
+    pub checkpoint: u32,
+    /// Подсказка SCM, сколько ждать pending-переход.
+    pub wait_hint_ms: u32,
+    /// Win32 exit code для остановки.
+    pub exit_code: u32,
+}
+
+impl RuntimeStatus {
+    /// Статус pending-перехода.
+    #[must_use]
+    pub const fn pending(state: RuntimeState) -> Self {
+        Self {
+            state,
+            controls_accepted: ControlsAccepted {
+                stop: false,
+                shutdown: false,
+                pause_continue: false,
+            },
+            checkpoint: 1,
+            wait_hint_ms: DEFAULT_WAIT_HINT_MS,
+            exit_code: 0,
+        }
+    }
+
+    /// Статус работающей службы.
+    #[must_use]
+    pub const fn running() -> Self {
+        Self {
+            state: RuntimeState::Running,
+            controls_accepted: ControlsAccepted::SERVICE_WRAPPER,
+            checkpoint: 0,
+            wait_hint_ms: 0,
+            exit_code: 0,
+        }
+    }
+
+    /// Статус службы в maintenance mode.
+    #[must_use]
+    pub const fn paused() -> Self {
+        Self {
+            state: RuntimeState::Paused,
+            controls_accepted: ControlsAccepted::SERVICE_WRAPPER,
+            checkpoint: 0,
+            wait_hint_ms: 0,
+            exit_code: 0,
+        }
+    }
+
+    /// Статус остановленной службы.
+    #[must_use]
+    pub const fn stopped(exit_code: u32) -> Self {
+        Self {
+            state: RuntimeState::Stopped,
+            controls_accepted: ControlsAccepted {
+                stop: false,
+                shutdown: false,
+                pause_continue: false,
+            },
+            checkpoint: 0,
+            wait_hint_ms: 0,
+            exit_code,
+        }
+    }
+}
+
+/// Порт к SCM status API.
+pub trait StatusReporter {
+    /// Публикует статус.
+    fn report(&mut self, status: RuntimeStatus) -> Result<(), String>;
+}
+
+/// Порт к сервисной логике. `ServiceHost` реализует его на Windows.
+pub trait Lifecycle {
+    /// Запускает сервис; повторный запуск должен быть no-op.
+    fn start(&mut self) -> Result<(), String>;
+    /// Останавливает сервис.
+    fn stop(&mut self) -> Result<(), String>;
+    /// Выполняет терминальную остановку.
+    fn shutdown(&mut self) -> Result<(), String>;
+    /// Включает maintenance direct mode.
+    fn pause(&mut self) -> Result<(), String>;
+    /// Выключает maintenance direct mode.
+    fn resume(&mut self) -> Result<(), String>;
+    /// Возвращает true, если IPC запросил остановку.
+    fn shutdown_requested(&self) -> bool {
+        false
+    }
+}
+
+/// Ошибка запуска или обслуживания службы.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceRunError {
+    /// Бинарник запущен не через SCM.
+    NotStartedByScm,
+    /// Ошибка SCM API.
+    Control(String),
+    /// Ошибка публикации статуса.
+    Status(String),
+    /// Ошибка сервисной логики.
+    Lifecycle(String),
+}
+
+impl fmt::Display for ServiceRunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotStartedByScm => {
+                f.write_str("process was not started by the Windows service control manager")
+            }
+            Self::Control(message) => write!(f, "service control failed: {message}"),
+            Self::Status(message) => write!(f, "service status update failed: {message}"),
+            Self::Lifecycle(message) => write!(f, "service lifecycle failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ServiceRunError {}
+
+/// Детерминированный драйвер lifecycle поверх fake или SCM reporter.
+pub struct LifecycleDriver<R: StatusReporter, L: Lifecycle> {
+    reporter: R,
+    lifecycle: L,
+    state: RuntimeState,
+}
+
+impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
+    /// Создаёт остановленный драйвер.
+    #[must_use]
+    pub const fn new(reporter: R, lifecycle: L) -> Self {
+        Self {
+            reporter,
+            lifecycle,
+            state: RuntimeState::Stopped,
+        }
+    }
+
+    /// Возвращает текущее состояние.
+    #[must_use]
+    pub const fn state(&self) -> RuntimeState {
+        self.state
+    }
+
+    /// Возвращает reporter для проверки в тестах.
+    #[must_use]
+    pub const fn reporter(&self) -> &R {
+        &self.reporter
+    }
+
+    /// Возвращает lifecycle для проверки в тестах.
+    #[must_use]
+    pub const fn lifecycle(&self) -> &L {
+        &self.lifecycle
+    }
+
+    /// Возвращает true, если IPC запросил остановку.
+    #[must_use]
+    pub fn shutdown_requested(&self) -> bool {
+        self.lifecycle.shutdown_requested()
+    }
+
+    /// Выполняет startup. Повторный вызов для Running/Paused является no-op.
+    pub fn begin(&mut self) -> Result<(), ServiceRunError> {
+        if matches!(self.state, RuntimeState::Running | RuntimeState::Paused) {
+            return Ok(());
+        }
+        self.report(RuntimeStatus::pending(RuntimeState::StartPending))?;
+        if let Err(message) = self.lifecycle.start() {
+            self.state = RuntimeState::Stopped;
+            let _ = self.report(RuntimeStatus::stopped(1));
+            return Err(ServiceRunError::Lifecycle(message));
+        }
+        self.state = RuntimeState::Running;
+        self.report(RuntimeStatus::running())
+    }
+
+    /// Обрабатывает control event.
+    pub fn handle(&mut self, event: ControlEvent) -> Result<(), ServiceRunError> {
+        match event {
+            ControlEvent::Interrogate => self.report_current(),
+            ControlEvent::Unsupported => Ok(()),
+            ControlEvent::Stop => self.stop_lifecycle(false),
+            ControlEvent::Shutdown => self.stop_lifecycle(true),
+            ControlEvent::Pause => self.pause_lifecycle(),
+            ControlEvent::Continue => self.resume_lifecycle(),
+        }
+    }
+
+    /// Завершает обслуживание и публикует Stopped.
+    pub fn finish(&mut self) -> Result<(), ServiceRunError> {
+        if self.state == RuntimeState::Stopped {
+            return Ok(());
+        }
+        if let Err(message) = self.lifecycle.stop() {
+            let _ = self.report_current();
+            return Err(ServiceRunError::Lifecycle(message));
+        }
+        self.state = RuntimeState::Stopped;
+        self.report(RuntimeStatus::stopped(0))
+    }
+
+    fn report(&mut self, status: RuntimeStatus) -> Result<(), ServiceRunError> {
+        self.reporter
+            .report(status)
+            .map_err(ServiceRunError::Status)
+    }
+
+    fn report_current(&mut self) -> Result<(), ServiceRunError> {
+        let status = match self.state {
+            RuntimeState::Running => RuntimeStatus::running(),
+            RuntimeState::Paused => RuntimeStatus::paused(),
+            RuntimeState::Stopped => RuntimeStatus::stopped(0),
+            pending => RuntimeStatus::pending(pending),
+        };
+        self.report(status)
+    }
+
+    fn stop_lifecycle(&mut self, shutdown: bool) -> Result<(), ServiceRunError> {
+        if self.state == RuntimeState::Stopped {
+            return Ok(());
+        }
+        let previous = self.state;
+        self.report(RuntimeStatus::pending(RuntimeState::StopPending))?;
+        let result = if shutdown {
+            self.lifecycle.shutdown()
+        } else {
+            self.lifecycle.stop()
+        };
+        if let Err(message) = result {
+            self.state = previous;
+            let _ = self.report_current();
+            return Err(ServiceRunError::Lifecycle(message));
+        }
+        self.state = RuntimeState::Stopped;
+        self.report(RuntimeStatus::stopped(0))
+    }
+
+    fn pause_lifecycle(&mut self) -> Result<(), ServiceRunError> {
+        if self.state != RuntimeState::Running {
+            return Ok(());
+        }
+        self.report(RuntimeStatus::pending(RuntimeState::PausePending))?;
+        if let Err(message) = self.lifecycle.pause() {
+            let _ = self.report_current();
+            return Err(ServiceRunError::Lifecycle(message));
+        }
+        self.state = RuntimeState::Paused;
+        self.report(RuntimeStatus::paused())
+    }
+
+    fn resume_lifecycle(&mut self) -> Result<(), ServiceRunError> {
+        if self.state != RuntimeState::Paused {
+            return Ok(());
+        }
+        self.report(RuntimeStatus::pending(RuntimeState::ContinuePending))?;
+        if let Err(message) = self.lifecycle.resume() {
+            let _ = self.report_current();
+            return Err(ServiceRunError::Lifecycle(message));
+        }
+        self.state = RuntimeState::Running;
+        self.report(RuntimeStatus::running())
+    }
+}
+
+/// Reporter поверх `SetServiceStatus`.
+pub struct ScmReporter {
+    handle: ServiceStatusHandle,
+}
+
+impl ScmReporter {
+    /// Создаёт reporter из handle, полученного при регистрации handler.
+    #[must_use]
+    pub const fn new(handle: ServiceStatusHandle) -> Self {
+        Self { handle }
+    }
+}
+
+impl StatusReporter for ScmReporter {
+    fn report(&mut self, status: RuntimeStatus) -> Result<(), String> {
+        self.handle
+            .set_service_status(to_scm_status(status))
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn to_scm_status(status: RuntimeStatus) -> ServiceStatus {
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: match status.state {
+            RuntimeState::StartPending => ServiceState::StartPending,
+            RuntimeState::Running => ServiceState::Running,
+            RuntimeState::PausePending => ServiceState::PausePending,
+            RuntimeState::Paused => ServiceState::Paused,
+            RuntimeState::ContinuePending => ServiceState::ContinuePending,
+            RuntimeState::StopPending => ServiceState::StopPending,
+            RuntimeState::Stopped => ServiceState::Stopped,
+        },
+        controls_accepted: status.controls_accepted.to_scm(),
+        exit_code: ServiceExitCode::Win32(status.exit_code),
+        checkpoint: status.checkpoint,
+        wait_hint: Duration::from_millis(u64::from(status.wait_hint_ms)),
+        process_id: None,
+    }
+}
+
+/// Регистрация службы: demand start, без автозапуска и без драйвера.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceRegistration {
+    /// Имя службы.
+    pub name: &'static str,
+    /// Тип запуска.
+    pub start_type: StartType,
+    /// Автозапуск при загрузке Windows.
+    pub auto_start: bool,
+    /// Устанавливает ли AdaptiveDPI драйвер.
+    pub installs_driver: bool,
+}
+
+/// Тип запуска службы.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartType {
+    /// `SERVICE_DEMAND_START`.
+    Demand,
+}
+
+impl StartType {
+    /// Возвращает Win32-значение типа запуска.
+    #[must_use]
+    pub fn raw(self) -> u32 {
+        self.to_scm().to_raw()
+    }
+
+    /// Возвращает тип запуска для `windows-service`.
+    #[must_use]
+    pub fn to_scm(self) -> ServiceStartType {
+        match self {
+            Self::Demand => ServiceStartType::OnDemand,
+        }
+    }
+}
+
+/// Возвращает неизменяемую регистрацию AdaptiveDPI.
+#[must_use]
+pub const fn registration() -> ServiceRegistration {
+    ServiceRegistration {
+        name: SERVICE_NAME,
+        start_type: StartType::Demand,
+        auto_start: false,
+        installs_driver: false,
+    }
+}
+
+/// Запрос состояния из IPC-потока в сервисный цикл.
+#[derive(Debug)]
+pub struct ControlRequest {
+    event: ControlEvent,
+    reply: mpsc::Sender<Result<(), ServiceRunError>>,
+}
+
+#[derive(Debug)]
+enum ServiceMessage {
+    Scm(ControlEvent),
+    Ipc(ControlRequest),
+}
+
+/// Handle для pause/resume через сервисный цикл и `SetServiceStatus`.
+///
+/// IPC-поток не меняет состояние службы напрямую: запрос ставится в очередь
+/// сервисного цикла, который применяет `LifecycleDriver` и только затем
+/// отвечает вызывающему.
+#[derive(Clone, Debug)]
+pub struct ControlHandle {
+    sender: mpsc::Sender<ServiceMessage>,
+}
+
+impl ControlHandle {
+    /// Применяет событие через сервисный цикл и ждёт подтверждения.
+    pub fn apply(&self, event: ControlEvent) -> Result<(), ServiceRunError> {
+        let (reply, receiver) = mpsc::channel();
+        self.sender
+            .send(ServiceMessage::Ipc(ControlRequest { event, reply }))
+            .map_err(|_| {
+                ServiceRunError::Control("service control loop is not running".to_owned())
+            })?;
+        match receiver.recv_timeout(CONTROL_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => Err(ServiceRunError::Control(
+                "service control loop did not answer in time".to_owned(),
+            )),
+        }
+    }
+
+    /// Включает maintenance mode через SCM loop.
+    pub fn pause(&self) -> Result<(), ServiceRunError> {
+        self.apply(ControlEvent::Pause)
+    }
+
+    /// Выключает maintenance mode через SCM loop.
+    pub fn resume(&self) -> Result<(), ServiceRunError> {
+        self.apply(ControlEvent::Continue)
+    }
+}
+
+fn handle_message<R: StatusReporter, L: Lifecycle>(
+    driver: &mut LifecycleDriver<R, L>,
+    message: ServiceMessage,
+) -> Result<bool, ServiceRunError> {
+    match message {
+        ServiceMessage::Scm(event) => {
+            let terminal = event.is_terminal();
+            driver.handle(event)?;
+            Ok(terminal)
+        }
+        ServiceMessage::Ipc(request) => {
+            let terminal = request.event.is_terminal();
+            let result = driver.handle(request.event);
+            let succeeded = result.is_ok();
+            let reply = match &result {
+                Ok(()) => Ok(()),
+                Err(error) => Err(error.clone()),
+            };
+            let _ = request.reply.send(reply);
+            // An IPC caller must not be able to tear down the service loop by
+            // racing a failing pause/resume request; the error goes back to the
+            // caller and the SCM loop keeps running.
+            Ok(terminal && succeeded)
+        }
+    }
+}
+
+type ServiceBody = Box<dyn FnOnce() + Send + 'static>;
+
+static SERVICE_BODY: OnceLock<Mutex<Option<ServiceBody>>> = OnceLock::new();
+
+fn service_body_slot() -> &'static Mutex<Option<ServiceBody>> {
+    SERVICE_BODY.get_or_init(|| Mutex::new(None))
+}
+
+fn take_service_body() -> Option<ServiceBody> {
+    service_body_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+}
+
+/// Запускает dispatcher SCM и вызывает `service_body` на сервисном потоке.
+///
+/// В обычном процессе `StartServiceCtrlDispatcherW` завершается ошибкой 1063;
+/// это ожидаемое поведение и возвращается как `NotStartedByScm`.
+pub fn start_dispatcher<F>(service_name: &str, service_body: F) -> Result<(), ServiceRunError>
+where
+    F: FnOnce() + Send + 'static,
+{
+    *service_body_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(service_body));
+
+    match service_dispatcher::start(service_name, ffi_service_main) {
+        Ok(()) => Ok(()),
+        Err(ScmError::Winapi(error))
+            if error.raw_os_error() == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) =>
+        {
+            let _ = take_service_body();
+            Err(ServiceRunError::NotStartedByScm)
+        }
+        Err(error) => {
+            let _ = take_service_body();
+            Err(ServiceRunError::Control(error.to_string()))
+        }
+    }
+}
+
+extern "system" fn ffi_service_main(_argc: u32, _argv: *mut *mut u16) {
+    if let Some(body) = take_service_body() {
+        body();
+    }
+}
+
+/// Регистрирует control handler и обслуживает службу до Stop/Shutdown.
+///
+/// Параметр `lifecycle` получает start/stop/shutdown/pause/resume; статусы
+/// уходят в SCM через `ScmReporter`. Функция блокируется до остановки и должна
+/// вызываться только из сервисного потока.
+pub fn serve<L: Lifecycle>(service_name: &str, lifecycle: L) -> Result<(), ServiceRunError> {
+    serve_with_control(service_name, lifecycle, |_| {})
+}
+
+/// Как `serve`, но передаёт `ControlHandle` до старта службы.
+///
+/// IPC-слой использует handle для pause/resume, чтобы состояние SCM и
+/// `ServiceHost` менялось одним и тем же `LifecycleDriver`, а не в обход
+/// `SetServiceStatus`.
+pub fn serve_with_control<L, F>(
+    service_name: &str,
+    lifecycle: L,
+    on_control: F,
+) -> Result<(), ServiceRunError>
+where
+    L: Lifecycle,
+    F: FnOnce(ControlHandle),
+{
+    let (sender, receiver) = mpsc::channel();
+    let handler = {
+        let sender = sender.clone();
+        move |control: ServiceControl| -> ServiceControlHandlerResult {
+            let event = ControlEvent::from_scm(&control);
+            let result = if event == ControlEvent::Unsupported {
+                ServiceControlHandlerResult::NotImplemented
+            } else {
+                ServiceControlHandlerResult::NoError
+            };
+            let _ = sender.send(ServiceMessage::Scm(event));
+            result
+        }
+    };
+
+    let status_handle = service_control_handler::register(service_name, handler)
+        .map_err(|error| ServiceRunError::Control(error.to_string()))?;
+    let mut driver = LifecycleDriver::new(ScmReporter::new(status_handle), lifecycle);
+    on_control(ControlHandle { sender });
+    driver.begin()?;
+
+    let mut outcome = Ok(());
+    loop {
+        // An IPC shutdown request or an SCM stop can arrive while the loop is
+        // processing another message; check every iteration, not only on
+        // receive timeout.
+        if driver.shutdown_requested() {
+            if let Err(error) = driver.handle(ControlEvent::Shutdown) {
+                outcome = Err(error);
+            }
+            break;
+        }
+        match receiver.recv_timeout(STATUS_POLL_INTERVAL) {
+            Ok(message) => match handle_message(&mut driver, message) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Err(error) = driver.finish() {
+                    outcome = Err(error);
+                }
+                break;
+            }
+        }
+    }
+    cancel_outstanding_controls(&receiver);
+    outcome
+}
+
+/// Отвечает ошибкой всем control-запросам, ожидающим ответа, когда сервисный
+/// цикл уже завершается. Иначе IPC-вызов висел бы до CONTROL_TIMEOUT.
+fn cancel_outstanding_controls(receiver: &mpsc::Receiver<ServiceMessage>) {
+    for message in receiver.try_iter() {
+        if let ServiceMessage::Ipc(request) = message {
+            let _ = request.reply.send(Err(ServiceRunError::Control(
+                "service is stopping".to_owned(),
+            )));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingReporter {
+        statuses: Vec<RuntimeStatus>,
+    }
+
+    impl StatusReporter for RecordingReporter {
+        fn report(&mut self, status: RuntimeStatus) -> Result<(), String> {
+            self.statuses.push(status);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingLifecycle {
+        calls: Vec<&'static str>,
+        fail_stop: bool,
+    }
+
+    impl Lifecycle for RecordingLifecycle {
+        fn start(&mut self) -> Result<(), String> {
+            self.calls.push("start");
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), String> {
+            self.calls.push("stop");
+            if self.fail_stop {
+                Err("stop failed".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn shutdown(&mut self) -> Result<(), String> {
+            self.calls.push("shutdown");
+            Ok(())
+        }
+
+        fn pause(&mut self) -> Result<(), String> {
+            self.calls.push("pause");
+            Ok(())
+        }
+
+        fn resume(&mut self) -> Result<(), String> {
+            self.calls.push("resume");
+            Ok(())
+        }
+    }
+
+    fn driver(
+        lifecycle: RecordingLifecycle,
+    ) -> LifecycleDriver<RecordingReporter, RecordingLifecycle> {
+        LifecycleDriver::new(RecordingReporter::default(), lifecycle)
+    }
+
+    #[test]
+    fn control_handle_pause_reaches_the_driver_and_reporter() {
+        let (sender, receiver) = mpsc::channel();
+        let handle = ControlHandle { sender };
+        let mut driver = driver(RecordingLifecycle::default());
+        driver.begin().unwrap();
+
+        let worker = std::thread::spawn(move || {
+            let message = receiver.recv().expect("control message");
+            let terminal = handle_message(&mut driver, message).expect("pause is applied");
+            (terminal, driver)
+        });
+
+        handle.pause().expect("pause is acknowledged");
+        let (terminal, driver) = worker.join().expect("control worker joins");
+
+        assert!(!terminal, "pause is not terminal");
+        assert!(driver.lifecycle().calls.contains(&"pause"));
+        assert!(driver
+            .reporter()
+            .statuses
+            .iter()
+            .any(|status| status.state == RuntimeState::Paused));
+    }
+
+    #[test]
+    fn failed_ipc_control_does_not_terminate_the_service() {
+        #[derive(Default)]
+        struct FailingLifecycle {
+            calls: Vec<&'static str>,
+        }
+
+        impl Lifecycle for FailingLifecycle {
+            fn start(&mut self) -> Result<(), String> {
+                self.calls.push("start");
+                Ok(())
+            }
+
+            fn stop(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn shutdown(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn pause(&mut self) -> Result<(), String> {
+                Err("pause failed".to_owned())
+            }
+
+            fn resume(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let mut driver =
+            LifecycleDriver::new(RecordingReporter::default(), FailingLifecycle::default());
+        driver.begin().unwrap();
+        let (reply, received) = mpsc::channel();
+
+        let terminal = handle_message(
+            &mut driver,
+            ServiceMessage::Ipc(ControlRequest {
+                event: ControlEvent::Pause,
+                reply,
+            }),
+        )
+        .unwrap();
+
+        assert!(!terminal);
+        assert!(received.recv().unwrap().is_err());
+        assert_eq!(driver.state(), RuntimeState::Running);
+    }
+
+    #[test]
+    fn nonterminal_scm_events_do_not_terminate_the_service() {
+        let mut driver = driver(RecordingLifecycle::default());
+        driver.begin().unwrap();
+
+        for event in [
+            ControlEvent::Interrogate,
+            ControlEvent::Pause,
+            ControlEvent::Continue,
+            ControlEvent::Unsupported,
+        ] {
+            let terminal = handle_message(&mut driver, ServiceMessage::Scm(event)).unwrap();
+            assert!(!terminal, "{event:?} must not terminate the service");
+        }
+        assert!(handle_message(&mut driver, ServiceMessage::Scm(ControlEvent::Stop)).unwrap());
+        assert!(handle_message(&mut driver, ServiceMessage::Scm(ControlEvent::Shutdown)).unwrap());
+    }
+
+    #[test]
+    fn finish_propagates_a_stop_failure() {
+        let mut driver = driver(RecordingLifecycle {
+            fail_stop: true,
+            ..RecordingLifecycle::default()
+        });
+        driver.begin().unwrap();
+
+        let error = driver.finish().expect_err("stop failure is propagated");
+
+        assert!(matches!(error, ServiceRunError::Lifecycle(_)));
+        assert_eq!(driver.state(), RuntimeState::Running);
+    }
+
+    #[test]
+    fn outstanding_ipc_controls_are_cancelled_when_the_loop_stops() {
+        let (sender, receiver) = mpsc::channel();
+        let (reply, answered) = mpsc::channel();
+        sender
+            .send(ServiceMessage::Ipc(ControlRequest {
+                event: ControlEvent::Pause,
+                reply,
+            }))
+            .expect("request is queued");
+
+        cancel_outstanding_controls(&receiver);
+
+        let result = answered
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the pending caller is answered");
+        assert!(
+            result.is_err(),
+            "a cancelled control must not report success"
+        );
+    }
+
+    #[test]
+    fn start_reports_start_pending_before_running() {
+        let mut driver = driver(RecordingLifecycle::default());
+        driver.begin().unwrap();
+
+        let statuses = &driver.reporter().statuses;
+        assert_eq!(statuses[0].state, RuntimeState::StartPending);
+        assert!(statuses[0].checkpoint >= 1);
+        assert_eq!(statuses[1].state, RuntimeState::Running);
+        assert_eq!(statuses[1].checkpoint, 0);
+    }
+}

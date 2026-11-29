@@ -1,0 +1,1147 @@
+//! Локальный аудит: rolling-файл с ограничением размера и Event Log writer.
+//!
+//! Записи строятся из [`AuditEvent`] и содержат только метаданные: категорию,
+//! стратегию и короткую причину. Домен и flow по умолчанию вырезаются; включить
+//! их может только оператор через [`PrivacyPolicy::operator_opted_in`]. Пакетных
+//! байтов, секретов и исходящей телеметрии здесь нет.
+//!
+//! События уходят в канонический [`crate::eventlog`]: тот же `EventLogSink`,
+//! [`EventLevel`] и форматтер UTC, что и у жизненного цикла службы. Аудит
+//! использует свои Event ID (2xxx), поэтому service-start 1000 не подменяет
+//! запись решения. Тесты не регистрируют источник в системе.
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use adpi_core::traits::Controller;
+use adpi_model::{AuditCategory, AuditEvent, Decision, DomainName, FlowKey, StrategyId};
+use serde::Serialize;
+
+use crate::eventlog::{format_utc_ms, EventLevel, EventLogError, EventLogSink};
+
+/// Имя текущего лог-файла внутри каталога логов.
+pub const DEFAULT_LOG_FILE: &str = "adaptivedpi.log";
+/// Суффикс единственного ротированного файла.
+pub const ROTATED_SUFFIX: &str = ".1";
+/// Ограничение размера по умолчанию: 4 МиБ.
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+/// Имя межпроцессного lock-файла ротации.
+pub const ROTATION_LOCK_FILE: &str = "adaptivedpi.log.rotate";
+/// Возраст lock-файла, после которого его считают брошенным упавшим процессом.
+const ROTATION_LOCK_STALE: Duration = Duration::from_secs(30);
+/// Верхняя граница ответа `log-tail` в байтах.
+///
+/// 8 КиБ оставляют запас до `MAX_FRAME_SIZE` (64 КиБ) даже с JSON-экранированием
+/// и обрезанной строкой.
+pub const LOG_TAIL_MAX_BYTES: usize = 8 * 1024;
+/// Маркер обрезанной строки в `log-tail`.
+const TRUNCATED_MARKER: &str = "…[truncated]";
+/// Имя метрики неудачных записей аудита.
+///
+/// Счётчик увеличивает `AuditController`, когда событие не удалось записать ни
+/// в один канал; значение доступно через его метод без обращения к сети.
+pub const AUDIT_FAILURE_METRIC: &str = "audit.failures";
+
+/// Запись аудита: событие жизненного цикла.
+pub const AUDIT_SERVICE_EVENT_ID: u32 = 2_000;
+/// Запись аудита: конфигурация.
+pub const AUDIT_CONFIGURATION_EVENT_ID: u32 = 2_001;
+/// Запись аудита: классификация потока.
+pub const AUDIT_CLASSIFICATION_EVENT_ID: u32 = 2_002;
+/// Запись аудита: решение по потоку.
+pub const AUDIT_DECISION_EVENT_ID: u32 = 2_003;
+/// Запись аудита: наблюдение или проба.
+pub const AUDIT_OBSERVATION_EVENT_ID: u32 = 2_004;
+/// Запись аудита: отказ или fail-open.
+pub const AUDIT_FAULT_EVENT_ID: u32 = 2_005;
+
+/// Политика приватности для локальных записей.
+///
+/// По умолчанию домен, flow (IP-адреса и порты) и свободный `reason` не
+/// пишутся: `reason` может содержать домен. Флаг включается только явной
+/// командой оператора и никогда не включается автоматически.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrivacyPolicy {
+    include_domain_details: bool,
+}
+
+impl PrivacyPolicy {
+    /// Политика по умолчанию: домен и flow вырезаны.
+    #[must_use]
+    pub const fn redacted() -> Self {
+        Self {
+            include_domain_details: false,
+        }
+    }
+
+    /// Политика с явным согласием оператора на домен и flow.
+    #[must_use]
+    pub const fn operator_opted_in() -> Self {
+        Self {
+            include_domain_details: true,
+        }
+    }
+
+    /// Возвращает true, если домен и flow разрешены в записи.
+    #[must_use]
+    pub const fn includes_domain_details(self) -> bool {
+        self.include_domain_details
+    }
+}
+
+#[derive(Serialize)]
+struct AuditLine<'a> {
+    timestamp: String,
+    timestamp_ms: u64,
+    category: &'static str,
+    domain: Option<&'a str>,
+    flow: Option<&'a FlowKey>,
+    strategy: Option<&'a str>,
+    reason: Option<&'a str>,
+}
+
+/// Сериализует одно событие аудита в JSON-строку без перевода строки.
+///
+/// Домен, flow и свободный `reason` попадают в строку только при
+/// [`PrivacyPolicy::operator_opted_in`]; иначе поля остаются `null`.
+///
+/// # Errors
+///
+/// Ошибка сериализации JSON; для полей события она практически недостижима, но
+/// не заменяется паникой в пути логирования.
+pub fn render_event(
+    event: &AuditEvent,
+    policy: PrivacyPolicy,
+) -> Result<String, serde_json::Error> {
+    let line = AuditLine {
+        timestamp: format_utc_ms(event.timestamp_ms),
+        timestamp_ms: event.timestamp_ms,
+        category: category_label(event.category),
+        domain: if policy.includes_domain_details() {
+            event.domain.as_ref().map(|domain| domain.as_str())
+        } else {
+            None
+        },
+        flow: if policy.includes_domain_details() {
+            event.flow.as_ref()
+        } else {
+            None
+        },
+        strategy: event.strategy.as_ref().map(|strategy| strategy.as_str()),
+        reason: if policy.includes_domain_details() {
+            event.reason.as_deref()
+        } else {
+            None
+        },
+    };
+    serde_json::to_string(&line)
+}
+
+fn category_label(category: AuditCategory) -> &'static str {
+    match category {
+        AuditCategory::Service => "service",
+        AuditCategory::Configuration => "configuration",
+        AuditCategory::Classification => "classification",
+        AuditCategory::Decision => "decision",
+        AuditCategory::Observation => "observation",
+        AuditCategory::Fault => "fault",
+    }
+}
+
+fn event_level(category: AuditCategory) -> EventLevel {
+    match category {
+        AuditCategory::Fault => EventLevel::Error,
+        _ => EventLevel::Information,
+    }
+}
+
+/// Возвращает Event ID для категории аудита.
+///
+/// Идентификаторы аудита лежат в диапазоне 2xxx и не пересекаются с
+/// жизненным циклом службы (1000-1005): событие service-start не должно
+/// подменять запись решения по потоку.
+#[must_use]
+pub const fn audit_event_id(category: AuditCategory) -> u32 {
+    match category {
+        AuditCategory::Service => AUDIT_SERVICE_EVENT_ID,
+        AuditCategory::Configuration => AUDIT_CONFIGURATION_EVENT_ID,
+        AuditCategory::Classification => AUDIT_CLASSIFICATION_EVENT_ID,
+        AuditCategory::Decision => AUDIT_DECISION_EVENT_ID,
+        AuditCategory::Observation => AUDIT_OBSERVATION_EVENT_ID,
+        AuditCategory::Fault => AUDIT_FAULT_EVENT_ID,
+    }
+}
+
+/// Куда пишется построчный локальный лог.
+pub trait LogSink {
+    /// Записывает одну строку.
+    ///
+    /// Завершающие `\n` и `\r` отбрасываются, затем добавляется ровно один
+    /// `\n`: каждая запись занимает ровно одну строку файла.
+    ///
+    /// # Errors
+    ///
+    /// Ошибка ввода-вывода конкретного файла или канала.
+    fn write_line(&mut self, line: &str) -> io::Result<()>;
+}
+
+/// Rolling-файл: текущий лог и один ротированный файл.
+///
+/// Файл открывается на дозапись при каждой строке, поэтому размер проверяется
+/// на актуальном содержимом, а не на устаревшем handle. Если строка сама
+/// больше лимита, она всё равно записывается целиком: терять запись хуже, чем
+/// превысить лимит на одну строку.
+///
+/// Ротация сериализуется межпроцессным lock-файлом
+/// [`ROTATION_LOCK_FILE`], а rename выполняется best effort: если lock занят
+/// или rename не удался, запись дописывается в текущий файл и не теряется.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollingFileLog {
+    directory: PathBuf,
+    max_bytes: u64,
+}
+
+impl RollingFileLog {
+    /// Создаёт писатель для каталога с ограничением размера в байтах.
+    #[must_use]
+    pub fn new(directory: impl Into<PathBuf>, max_bytes: u64) -> Self {
+        Self {
+            directory: directory.into(),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    /// Возвращает путь текущего файла.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.directory.join(DEFAULT_LOG_FILE)
+    }
+
+    /// Возвращает путь ротированного файла.
+    #[must_use]
+    pub fn rotated_path(&self) -> PathBuf {
+        self.directory
+            .join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}"))
+    }
+
+    /// Возвращает настроенный лимит размера.
+    #[must_use]
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+}
+
+impl LogSink for RollingFileLog {
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
+        fs::create_dir_all(&self.directory)?;
+
+        let mut record = String::with_capacity(line.len() + 1);
+        record.push_str(line.trim_end_matches('\n').trim_end_matches('\r'));
+        record.push('\n');
+
+        let path = self.path();
+        let current_len = fs::metadata(&path).map_or(0, |metadata| metadata.len());
+        let projected = current_len.saturating_add(u64::try_from(record.len()).unwrap_or(u64::MAX));
+        if current_len > 0 && projected > self.max_bytes {
+            // Ротация best effort: при занятом lock или неудачном rename
+            // запись всё равно дописывается в текущий файл.
+            if let Some(lock) = RotationLock::acquire(&self.directory) {
+                self.rotate_locked(&record, lock.nonce());
+            }
+        }
+
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        file.write_all(record.as_bytes())
+    }
+}
+
+impl RollingFileLog {
+    /// Ротирует текущий файл под захваченным lock.
+    ///
+    /// Запись не теряется: если замену выполнить не удалось, файл остаётся на
+    /// месте, а строка дописывается в него. Предыдущий архив при этом не
+    /// удаляется до успешной замены.
+    fn rotate_locked(&self, record: &str, nonce: &str) {
+        let path = self.path();
+        let current_len = fs::metadata(&path).map_or(0, |metadata| metadata.len());
+        let projected = current_len.saturating_add(u64::try_from(record.len()).unwrap_or(u64::MAX));
+        if current_len == 0 || projected <= self.max_bytes {
+            // Другой writer уже ротировал файл, пока мы ждали lock.
+            return;
+        }
+
+        let _ = replace_rotated(&path, &self.rotated_path(), nonce);
+    }
+}
+
+/// Заменяет архив новым содержимым, сохраняя прежний при неудаче.
+///
+/// Прежний `.1` сначала уводится в уникальный backup: если rename текущего
+/// файла не удался, backup возвращается на место. Удаление архива до
+/// успешной замены потеряло бы единственную предыдущую копию.
+fn replace_rotated(current: &Path, rotated: &Path, nonce: &str) -> io::Result<()> {
+    let backup = backup_path(rotated, nonce);
+    let had_previous = match fs::metadata(rotated) {
+        Ok(metadata) if metadata.is_file() => true,
+        Ok(_) => return Err(io::Error::other("rotated archive is not a file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+
+    if had_previous {
+        // Явная проверка делает поведение одинаковым на всех платформах:
+        // существующий backup не перезаписывается, ротация пропускается.
+        if backup.exists() {
+            return Err(io::Error::other("rotation backup already exists"));
+        }
+        fs::rename(rotated, &backup)?;
+    }
+
+    match fs::rename(current, rotated) {
+        Ok(()) => {
+            if had_previous {
+                let _ = fs::remove_file(&backup);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if had_previous {
+                // Возвращаем прежний архив; при неудаче он остаётся под
+                // backup-именем, то есть данные всё равно не потеряны.
+                let _ = fs::rename(&backup, rotated);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn backup_path(rotated: &Path, nonce: &str) -> PathBuf {
+    let name = rotated
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(DEFAULT_LOG_FILE);
+    rotated.with_file_name(format!("{name}.old.{nonce}"))
+}
+
+/// Межпроцессная блокировка ротации.
+///
+/// Блокировка берётся атомарно через `create_new`: второй процесс не ротирует
+/// файл, а просто дописывает запись. Владение подтверждается nonce в
+/// содержимом файла: `Drop` и stale-очистка не могут удалить чужой lock.
+/// Lock, оставленный упавшим процессом, снимается после
+/// [`ROTATION_LOCK_STALE`], иначе ротация остановилась бы навсегда.
+struct RotationLock {
+    path: PathBuf,
+    nonce: String,
+}
+
+impl RotationLock {
+    fn acquire(directory: &Path) -> Option<Self> {
+        let path = directory.join(ROTATION_LOCK_FILE);
+        let nonce = lock_nonce();
+        match create_lock(&path, &nonce) {
+            Ok(()) => Some(Self { path, nonce }),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !lock_is_stale(&path) {
+                    return None;
+                }
+                // Брошенный lock снимается, только если его содержимое не
+                // изменилось с момента проверки: иначе его уже перехватили.
+                let observed = fs::read_to_string(&path).unwrap_or_default();
+                if !reclaim_if_unchanged(&path, &observed) {
+                    return None;
+                }
+                create_lock(&path, &nonce)
+                    .ok()
+                    .map(|()| Self { path, nonce })
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn nonce(&self) -> &str {
+        &self.nonce
+    }
+}
+
+impl Drop for RotationLock {
+    fn drop(&mut self) {
+        // Файл мог быть перехвачен как stale или заменён другим процессом:
+        // удаляем только тот lock, который всё ещё принадлежит нашему nonce.
+        let owned = fs::read_to_string(&self.path)
+            .is_ok_and(|content| lock_owned_by(&content, &self.nonce));
+        if owned {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_lock(path: &Path, nonce: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    writeln!(file, "pid {} nonce {nonce}", std::process::id())
+}
+
+/// Содержит ли lock ровно наш nonce.
+///
+/// Сравнивается последний токен файла, а не подстрока: чужой nonce не должен
+/// совпасть с хвостом нашего.
+fn lock_owned_by(content: &str, nonce: &str) -> bool {
+    content.split_whitespace().last() == Some(nonce)
+}
+
+/// Удаляет stale-lock, только если его содержимое не изменилось.
+fn reclaim_if_unchanged(path: &Path, observed: &str) -> bool {
+    match fs::read_to_string(path) {
+        Ok(current) if current == observed => fs::remove_file(path).is_ok(),
+        _ => false,
+    }
+}
+
+/// Уникальный идентификатор владельца lock между процессами и потоками.
+fn lock_nonce() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "{}-{nanos:x}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn lock_is_stale(path: &Path) -> bool {
+    let age = fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok());
+    age.is_some_and(is_stale_lock_age)
+}
+
+fn is_stale_lock_age(age: Duration) -> bool {
+    age >= ROTATION_LOCK_STALE
+}
+
+/// Хвост локального лога.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogTail {
+    /// Строки от старых к новым; не-UTF8 заменён, оборванная строка сохранена.
+    pub lines: Vec<String>,
+    /// Сколько строк было доступно до ограничения по количеству.
+    pub available: usize,
+    /// Сколько файлов не удалось прочитать (имена не раскрываются).
+    pub unreadable: usize,
+}
+
+/// Читает последние `lines` строк из ротированного и текущего файла.
+///
+/// Порядок — от старых к новым: сначала ротированный файл, затем текущий.
+/// Файлы читаются как байты, поэтому не-UTF8 и оборванная последняя строка
+/// не ломают весь хвост. Ошибка чтения одного файла увеличивает
+/// [`LogTail::unreadable`]; путь в результат не попадает.
+pub fn read_tail(directory: &Path, lines: u32) -> LogTail {
+    let mut tail = LogTail::default();
+    for path in [
+        directory.join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}")),
+        directory.join(DEFAULT_LOG_FILE),
+    ] {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                tail.unreadable += 1;
+                continue;
+            }
+        };
+        let file_lines = lines_from_bytes(&bytes);
+        tail.available += file_lines.len();
+        tail.lines.extend(file_lines);
+    }
+    let requested = usize::try_from(lines).unwrap_or(usize::MAX);
+    let start = tail.lines.len().saturating_sub(requested);
+    tail.lines.drain(..start);
+    tail
+}
+
+fn lines_from_bytes(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let line = match line.last() {
+                Some(b'\r') => &line[..line.len() - 1],
+                _ => line,
+            };
+            (!line.is_empty()).then(|| String::from_utf8_lossy(line).into_owned())
+        })
+        .collect()
+}
+
+/// Ограничивает хвост по строкам и байтам ответа.
+///
+/// Строки идут от старых к новым. Управляющие символы заменяются на `?`,
+/// чтобы JSON-ответ не раздувался экранированием; слишком длинная последняя
+/// строка обрезается по границе символа и помечается.
+#[must_use]
+pub fn bound_tail(lines: &[String], max_lines: usize, max_bytes: usize) -> Vec<String> {
+    if max_lines == 0 || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut selected: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for line in lines.iter().rev() {
+        if selected.len() >= max_lines {
+            break;
+        }
+        let sanitized = sanitize_line(line);
+        let cost = sanitized.len() + 1;
+        if used + cost > max_bytes {
+            if selected.is_empty() {
+                selected.push(truncate_line(&sanitized, max_bytes));
+            }
+            break;
+        }
+        used += cost;
+        selected.push(sanitized);
+    }
+    selected.reverse();
+    selected
+}
+
+fn sanitize_line(line: &str) -> String {
+    line.chars()
+        .map(|character| {
+            if character.is_control() {
+                '?'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn truncate_line(line: &str, max_bytes: usize) -> String {
+    // Маркер, перевод строки и хотя бы один байт полезной нагрузки.
+    if max_bytes < TRUNCATED_MARKER.len() + 2 {
+        return String::new();
+    }
+    if line.len() + TRUNCATED_MARKER.len() < max_bytes {
+        let mut truncated = line.to_owned();
+        truncated.push_str(TRUNCATED_MARKER);
+        return truncated;
+    }
+
+    let budget = max_bytes - TRUNCATED_MARKER.len() - 1;
+    let mut cut = 0usize;
+    for (index, character) in line.char_indices() {
+        if index + character.len_utf8() > budget {
+            break;
+        }
+        cut = index + character.len_utf8();
+    }
+    let mut truncated = line[..cut].to_owned();
+    truncated.push_str(TRUNCATED_MARKER);
+    truncated
+}
+
+/// Каталог rolling-лога по умолчанию.
+///
+/// `%ProgramData%\AdaptiveDPI\logs` — каталог установщика; без ProgramData
+/// используется временный каталог, чтобы локальный запуск всё равно имел
+/// место для записи.
+#[must_use]
+pub fn default_log_directory() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .map(|root| root.join("AdaptiveDPI").join("logs"))
+        .unwrap_or_else(|| std::env::temp_dir().join("AdaptiveDPI").join("logs"))
+}
+
+/// Ошибка аудита: файл или Event Log или сериализация.
+#[derive(Debug)]
+pub enum AuditError {
+    /// Не удалось сериализовать запись.
+    Serialize(serde_json::Error),
+    /// Не удалось записать локальный файл.
+    Log(io::Error),
+    /// Не удалось записать Event Log.
+    EventLog(EventLogError),
+    /// Не удались обе записи; оба ошибки сохранены.
+    Both {
+        /// Ошибка локального файла.
+        log: io::Error,
+        /// Ошибка Event Log.
+        event: EventLogError,
+    },
+}
+
+impl fmt::Display for AuditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Serialize(error) => write!(f, "audit record serialization failed: {error}"),
+            Self::Log(error) => write!(f, "local audit log failed: {error}"),
+            Self::EventLog(error) => write!(f, "event log failed: {error}"),
+            Self::Both { log, event } => {
+                write!(
+                    f,
+                    "local audit log failed: {log}; event log failed: {event}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AuditError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Serialize(error) => Some(error),
+            Self::Log(error) => Some(error),
+            Self::EventLog(error) => Some(error),
+            Self::Both { log, .. } => Some(log),
+        }
+    }
+}
+
+/// Пишет одно событие в rolling-файл и в Event Log.
+///
+/// Обе записи получают одну и ту же отредактированную JSON-строку, поэтому
+/// приватность не зависит от sink. Уровень и Event ID выбираются по
+/// категории; идентификаторы аудита не пересекаются с жизненным циклом
+/// службы.
+pub struct AuditLogger<L: LogSink, E: EventLogSink> {
+    log: L,
+    events: E,
+    policy: PrivacyPolicy,
+}
+
+impl<L: LogSink, E: EventLogSink> AuditLogger<L, E> {
+    /// Создаёт журнал с явной политикой приватности.
+    pub fn new(log: L, events: E, policy: PrivacyPolicy) -> Self {
+        Self {
+            log,
+            events,
+            policy,
+        }
+    }
+
+    /// Возвращает действующую политику приватности.
+    #[must_use]
+    pub const fn policy(&self) -> PrivacyPolicy {
+        self.policy
+    }
+
+    /// Возвращает Event Log sink.
+    #[must_use]
+    pub const fn events(&self) -> &E {
+        &self.events
+    }
+
+    /// Записывает событие в оба sink.
+    ///
+    /// Оба канала пробуются независимо: сбой файла не отменяет запись в Event
+    /// Log и наоборот. Если отказали оба, возвращается [`AuditError::Both`] с
+    /// обеими причинами.
+    ///
+    /// # Errors
+    ///
+    /// Первая по порядку канала ошибка или агрегат обеих ошибок.
+    pub fn record(&mut self, event: &AuditEvent) -> Result<(), AuditError> {
+        let line = render_event(event, self.policy).map_err(AuditError::Serialize)?;
+        let log_result = self.log.write_line(&line);
+        let event_result = self.events.write(
+            event_level(event.category),
+            audit_event_id(event.category),
+            &line,
+        );
+
+        match (log_result, event_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(log), Ok(())) => Err(AuditError::Log(log)),
+            (Ok(()), Err(event)) => Err(AuditError::EventLog(event)),
+            (Err(log), Err(event)) => Err(AuditError::Both { log, event }),
+        }
+    }
+}
+
+/// Адаптер [`Controller`], который дублирует события аудита в локальный лог.
+///
+/// Обёртка не меняет решения вложенного controller и не имеет собственной
+/// политики: события пишет [`AuditLogger`] с политикой из конструктора
+/// (production-путь — [`PrivacyPolicy::redacted`]). Ошибка записи аудита не
+/// прерывает обработку пакета: путь данных остаётся fail-open.
+///
+/// Это адаптер и общий путь лога, а не полная production-композиция
+/// Pipeline: селектор, адаптер и цикл обработки собираются отдельно.
+///
+/// Запись синхронная: на каждое событие вызывающий поток делает append в файл
+/// и, если Event Log подключён, вызывает sink, удерживая внутренний `Mutex`.
+/// Поэтому адаптер `Send + Sync` только когда `C`, `L` и `E` тоже `Send`, а
+/// события сериализуются. Ограниченная асинхронная очередь в этом проходе не
+/// вводится: без backpressure и join-контракта при завершении она может
+/// молча терять записи. Вместо неё отказы считает
+/// [`AUDIT_FAILURE_METRIC`] и доступны через [`AuditController::audit_failures`].
+pub struct AuditController<C, L: LogSink, E: EventLogSink> {
+    inner: C,
+    logger: Mutex<AuditLogger<L, E>>,
+    failures: AtomicU64,
+}
+
+impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
+    /// Создаёт адаптер с политикой [`PrivacyPolicy::redacted`].
+    ///
+    /// Redacted — единственный production-путь: домен, flow и свободный
+    /// `reason` не попадают в лог.
+    pub fn new(inner: C, log: L, events: E) -> Self {
+        Self::with_policy(inner, log, events, PrivacyPolicy::redacted())
+    }
+
+    /// Создаёт адаптер с явной политикой приватности.
+    ///
+    /// Opt-in политика допустима только по явной команде оператора.
+    pub fn with_policy(inner: C, log: L, events: E, policy: PrivacyPolicy) -> Self {
+        Self {
+            inner,
+            logger: Mutex::new(AuditLogger::new(log, events, policy)),
+            failures: AtomicU64::new(0),
+        }
+    }
+
+    /// Пишет событие в журнал.
+    ///
+    /// # Errors
+    ///
+    /// Ошибка сериализации, локального файла или Event Log.
+    pub fn record(&self, event: &AuditEvent) -> Result<(), AuditError> {
+        self.lock().record(event)
+    }
+
+    /// Возвращает значение из Event Log sink под блокировкой.
+    pub fn with_events<T>(&self, read: impl FnOnce(&E) -> T) -> T {
+        read(self.lock().events())
+    }
+
+    /// Возвращает число событий, которые не удалось записать в аудит.
+    ///
+    /// Значение соответствует метрике [`AUDIT_FAILURE_METRIC`] и не сбрасывается
+    /// автоматически.
+    #[must_use]
+    pub fn audit_failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AuditLogger<L, E>> {
+        self.logger.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<C, L, E> {
+    fn decide(&self, flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
+        self.inner.decide(flow, domain)
+    }
+
+    fn decide_at(
+        &mut self,
+        flow: &FlowKey,
+        domain: Option<&DomainName>,
+        now: Duration,
+    ) -> Decision {
+        self.inner.decide_at(flow, domain, now)
+    }
+
+    fn observe(&self, event: &AuditEvent) {
+        // Fail-open: сбой аудита не останавливает обработку трафика, но
+        // учитывается счётчиком, а не проглатывается молча.
+        if self.record(event).is_err() {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.observe(event);
+    }
+
+    fn complete_flow(&mut self, flow: &FlowKey) {
+        self.inner.complete_flow(flow);
+    }
+
+    fn record_success(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+    ) {
+        self.inner
+            .record_success(flow, domain, strategy, latency, now);
+    }
+
+    fn record_failure(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+    ) {
+        self.inner
+            .record_failure(flow, domain, strategy, latency, now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use adpi_model::{DomainName, Protocol, StrategyId};
+
+    use super::*;
+    use crate::eventlog::MemoryEventLog;
+
+    fn sample_event(timestamp_ms: u64, category: AuditCategory) -> AuditEvent {
+        AuditEvent::new(timestamp_ms, category)
+            .with_domain(DomainName::parse("example.com").unwrap())
+            .with_flow(FlowKey::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                "203.0.113.7".parse().unwrap(),
+                50_000,
+                443,
+                Protocol::Tcp,
+            ))
+            .with_strategy(StrategyId::new("tls_split"))
+            .with_reason("policy selected the strategy")
+    }
+
+    #[derive(Default)]
+    struct MemoryLog {
+        lines: Vec<String>,
+    }
+
+    impl LogSink for MemoryLog {
+        fn write_line(&mut self, line: &str) -> io::Result<()> {
+            self.lines.push(line.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn utc_timestamps_are_iso_8601() {
+        assert_eq!(format_utc_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_utc_ms(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
+        assert_eq!(format_utc_ms(1_709_164_800_000), "2024-02-29T00:00:00.000Z");
+    }
+
+    #[test]
+    fn default_policy_redacts_domain_and_flow() {
+        let line = render_event(
+            &sample_event(1_700_000_000_123, AuditCategory::Decision),
+            PrivacyPolicy::redacted(),
+        )
+        .unwrap();
+
+        assert!(!line.contains("example.com"), "{line}");
+        assert!(!line.contains("203.0.113.7"), "{line}");
+        assert!(!line.contains("10.0.0.1"), "{line}");
+        assert!(line.contains("tls_split"), "{line}");
+        assert!(
+            line.contains("\"timestamp\":\"2023-11-14T22:13:20.123Z\""),
+            "{line}"
+        );
+        assert!(line.contains("\"category\":\"decision\""), "{line}");
+    }
+
+    #[test]
+    fn operator_opt_in_keeps_domain_and_flow() {
+        let line = render_event(
+            &sample_event(1_700_000_000_123, AuditCategory::Decision),
+            PrivacyPolicy::operator_opted_in(),
+        )
+        .unwrap();
+
+        assert!(line.contains("example.com"), "{line}");
+        assert!(line.contains("203.0.113.7"), "{line}");
+    }
+
+    #[test]
+    fn rolling_log_rotates_at_the_size_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = RollingFileLog::new(&dir, 120);
+
+        let first = "a".repeat(50);
+        let second = "b".repeat(50);
+        let third = "c".repeat(50);
+        log.write_line(&first).unwrap();
+        log.write_line(&second).unwrap();
+        log.write_line(&third).unwrap();
+
+        let rotated = fs::read_to_string(log.rotated_path()).unwrap();
+        let current = fs::read_to_string(log.path()).unwrap();
+        assert_eq!(rotated, format!("{first}\n{second}\n"));
+        assert_eq!(current, format!("{third}\n"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolling_log_keeps_an_oversized_line_intact() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-big-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut log = RollingFileLog::new(&dir, 1);
+        let line = "x".repeat(200);
+
+        log.write_line(&line).unwrap();
+
+        assert_eq!(fs::read_to_string(log.path()).unwrap(), format!("{line}\n"));
+        assert!(!log.rotated_path().exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_logger_writes_redacted_lines_to_both_sinks() {
+        let mut logger = AuditLogger::new(
+            MemoryLog::default(),
+            MemoryEventLog::default(),
+            PrivacyPolicy::redacted(),
+        );
+
+        logger
+            .record(&sample_event(1_700_000_000_123, AuditCategory::Decision))
+            .unwrap();
+
+        let line = &logger.log.lines[0];
+        assert!(!line.contains("example.com"), "{line}");
+        let record = &logger.events().records()[0];
+        assert_eq!(record.source, crate::eventlog::EVENT_SOURCE);
+        assert_eq!(record.level, EventLevel::Information);
+        assert_eq!(&record.message, line);
+    }
+
+    #[test]
+    fn fault_events_are_written_at_error_level() {
+        let mut logger = AuditLogger::new(
+            MemoryLog::default(),
+            MemoryEventLog::default(),
+            PrivacyPolicy::redacted(),
+        );
+
+        logger
+            .record(&sample_event(1, AuditCategory::Fault))
+            .unwrap();
+
+        assert_eq!(logger.events().records()[0].level, EventLevel::Error);
+    }
+
+    #[test]
+    fn event_log_source_is_shared_with_the_service_lifecycle() {
+        assert_eq!(crate::eventlog::EVENT_SOURCE, "AdaptiveDPI");
+    }
+
+    #[derive(Debug)]
+    struct FailingLog;
+
+    impl LogSink for FailingLog {
+        fn write_line(&mut self, _line: &str) -> io::Result<()> {
+            Err(io::Error::other("disk is full"))
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingEventLog;
+
+    impl EventLogSink for FailingEventLog {
+        fn write(
+            &mut self,
+            _level: EventLevel,
+            _event_id: u32,
+            _message: &str,
+        ) -> Result<(), EventLogError> {
+            Err(EventLogError {
+                operation: "ReportEventW",
+                code: 5,
+            })
+        }
+    }
+
+    #[test]
+    fn redacted_policy_drops_free_form_reason_with_domain() {
+        let event = sample_event(1_700_000_000_123, AuditCategory::Fault)
+            .with_reason("reset seen for blocked.example");
+        let redacted = render_event(&event, PrivacyPolicy::redacted()).unwrap();
+        let opted_in = render_event(&event, PrivacyPolicy::operator_opted_in()).unwrap();
+
+        assert!(!redacted.contains("blocked.example"), "{redacted}");
+        assert!(redacted.contains("\"reason\":null"), "{redacted}");
+        assert!(opted_in.contains("blocked.example"), "{opted_in}");
+    }
+
+    #[test]
+    fn file_failure_does_not_lose_the_event_log_write() {
+        let mut logger = AuditLogger::new(
+            FailingLog,
+            MemoryEventLog::default(),
+            PrivacyPolicy::redacted(),
+        );
+
+        let error = logger
+            .record(&sample_event(1, AuditCategory::Fault))
+            .unwrap_err();
+
+        assert!(matches!(error, AuditError::Log(_)), "{error:?}");
+        assert_eq!(logger.events().records().len(), 1);
+    }
+
+    #[test]
+    fn event_log_failure_does_not_lose_the_file_write() {
+        let mut logger = AuditLogger::new(
+            MemoryLog::default(),
+            FailingEventLog,
+            PrivacyPolicy::redacted(),
+        );
+
+        let error = logger
+            .record(&sample_event(1, AuditCategory::Fault))
+            .unwrap_err();
+
+        assert!(matches!(error, AuditError::EventLog(_)), "{error:?}");
+        assert_eq!(logger.log.lines.len(), 1);
+    }
+
+    #[test]
+    fn both_sink_failures_are_aggregated() {
+        let mut logger = AuditLogger::new(FailingLog, FailingEventLog, PrivacyPolicy::redacted());
+
+        let error = logger
+            .record(&sample_event(1, AuditCategory::Fault))
+            .unwrap_err();
+
+        assert!(matches!(error, AuditError::Both { .. }), "{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("local audit log"), "{text}");
+        assert!(text.contains("event log"), "{text}");
+    }
+
+    #[test]
+    fn rotation_lock_age_policy_reclaims_only_old_locks() {
+        assert!(!is_stale_lock_age(
+            ROTATION_LOCK_STALE - Duration::from_secs(1)
+        ));
+        assert!(is_stale_lock_age(ROTATION_LOCK_STALE));
+    }
+
+    #[test]
+    fn lock_ownership_matches_the_exact_nonce_not_a_substring() {
+        assert!(lock_owned_by("pid 1 nonce 12-abc-0", "12-abc-0"));
+        assert!(!lock_owned_by("pid 1 nonce 12-abc-0", "2-abc-0"));
+        assert!(!lock_owned_by("pid 1 nonce other", "12-abc-0"));
+    }
+
+    #[test]
+    fn rotation_lock_drop_does_not_remove_another_owners_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-owner-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lock = RotationLock::acquire(&dir).expect("lock is free");
+        let path = dir.join(ROTATION_LOCK_FILE);
+        fs::write(&path, "pid 1 nonce other-owner").unwrap();
+        drop(lock);
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "pid 1 nonce other-owner",
+            "drop must not remove a lock it no longer owns"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_reclaim_only_removes_the_observed_lock_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-reclaim-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(ROTATION_LOCK_FILE);
+
+        fs::write(&path, "pid 1 nonce a").unwrap();
+        assert!(reclaim_if_unchanged(&path, "pid 1 nonce a"));
+        assert!(!path.exists());
+
+        fs::write(&path, "pid 1 nonce a").unwrap();
+        assert!(!reclaim_if_unchanged(&path, "pid 2 nonce b"));
+        assert!(path.exists(), "a changed lock must not be removed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_rotation_restores_the_previous_archive() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-archive-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let current = dir.join(DEFAULT_LOG_FILE);
+        let rotated = dir.join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}"));
+        fs::write(&rotated, "old archive\n").unwrap();
+
+        // Текущего файла нет: rename не удастся, архив обязан остаться.
+        let result = replace_rotated(&current, &rotated, "nonce");
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&rotated).unwrap(), "old archive\n");
+        assert!(!dir
+            .join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}.old.nonce"))
+            .exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_replaces_the_archive_and_removes_the_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-audit-replace-{}-{}",
+            std::process::id(),
+            line_unique()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let current = dir.join(DEFAULT_LOG_FILE);
+        let rotated = dir.join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}"));
+        fs::write(&current, "new archive\n").unwrap();
+        fs::write(&rotated, "old archive\n").unwrap();
+
+        replace_rotated(&current, &rotated, "nonce").unwrap();
+
+        assert!(!current.exists());
+        assert_eq!(fs::read_to_string(&rotated).unwrap(), "new archive\n");
+        assert!(!dir
+            .join(format!("{DEFAULT_LOG_FILE}{ROTATED_SUFFIX}.old.nonce"))
+            .exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn line_unique() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+}

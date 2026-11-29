@@ -1,0 +1,634 @@
+//! Состояние одного домена: текущая стратегия, оценки, breaker и бюджет.
+//!
+//! Смена стратегии выполняется только при устойчивом преимуществе кандидата:
+//! он должен быть доказан минимум по числу наблюдений, превышать текущую
+//! стратегию больше чем на порог hysteresis, выдержать minimum dwell time и
+//! уложиться в часовой бюджет переключений.
+//!
+//! Модуль ничего не знает о пакетах и потоках: время и исходы приходят
+//! параметрами, поэтому поведение детерминировано.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use adpi_model::{Decision, DomainName, StrategyId};
+
+use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, SwitchBudget};
+use crate::scoring::{AttemptOutcome, StrategyScore};
+use crate::selection::SelectionPolicy;
+
+/// Проба, которой владеет конкретный поток.
+///
+/// Selector хранит оба дедлайна в pin и освобождает только ту пробу, которую
+/// выдал сам: иначе позднее завершение старого потока снимало бы токен новой
+/// пробы, выданной после cooldown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProbeOwnership {
+    /// Дедлайн доменной пробы в DomainState.
+    pub(crate) deadline: Duration,
+    /// Токен half-open пробы breaker'а, если он был выдан.
+    pub(crate) breaker: Option<Duration>,
+}
+
+/// Состояние выбора стратегии для одного домена.
+///
+/// Оценки хранятся для всех кандидатов, включая неактивных: после смены
+/// стратегии история не теряется, поэтому стратегия может вернуться, когда
+/// снова станет лучше.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DomainState {
+    domain: DomainName,
+    current: Option<StrategyId>,
+    scores: BTreeMap<StrategyId, StrategyScore>,
+    last_switch: Duration,
+    last_probe: Duration,
+    budget: SwitchBudget,
+    breaker_config: BreakerConfig,
+    breakers: BTreeMap<StrategyId, Breaker>,
+    probe_deadlines: BTreeMap<StrategyId, Duration>,
+    last_seen: Duration,
+    switches: u64,
+}
+
+impl DomainState {
+    /// Создаёт состояние домена и выбирает первого кандидата как исходного.
+    ///
+    /// Исходная стратегия не расходует бюджет переключений: это начальное
+    /// состояние, а не смена. Пустой список кандидатов оставляет домен в Direct.
+    #[must_use]
+    pub fn new(
+        domain: DomainName,
+        candidates: &[StrategyId],
+        policy: SelectionPolicy,
+        now: Duration,
+    ) -> Self {
+        let current = candidates.first().cloned();
+        let mut scores = BTreeMap::new();
+        let mut breakers = BTreeMap::new();
+        for candidate in candidates {
+            scores.insert(candidate.clone(), StrategyScore::new());
+            breakers.insert(candidate.clone(), Breaker::new(policy.breaker));
+        }
+
+        Self {
+            domain,
+            current,
+            scores,
+            last_switch: now,
+            last_probe: now,
+            budget: SwitchBudget::new(
+                policy.max_switches_per_domain_per_hour,
+                policy.switch_window,
+            ),
+            breaker_config: policy.breaker,
+            breakers,
+            probe_deadlines: BTreeMap::new(),
+            last_seen: now,
+            switches: 0,
+        }
+    }
+
+    /// Отмечает активность домена для TTL-эвикции.
+    pub(crate) fn touch(&mut self, now: Duration) {
+        self.last_seen = now;
+    }
+
+    /// Возвращает время последней активности домена.
+    #[must_use]
+    pub const fn last_seen(&self) -> Duration {
+        self.last_seen
+    }
+
+    /// Возвращает число настоящих смен текущей стратегии.
+    ///
+    /// Считаются только переходы, которые действительно меняют `current`
+    /// через адаптивное решение. Начальный выбор стратегии и починка списка
+    /// кандидатов после смены конфигурации сюда не входят: это не switch.
+    #[must_use]
+    pub const fn switches(&self) -> u64 {
+        self.switches
+    }
+
+    /// Возвращает домен, которому принадлежит состояние.
+    #[must_use]
+    pub const fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    /// Возвращает текущую стратегию, если она выбрана.
+    #[must_use]
+    pub fn current(&self) -> Option<&StrategyId> {
+        self.current.as_ref()
+    }
+
+    /// Возвращает оценку стратегии.
+    ///
+    /// Для кандидата без наблюдений возвращается пустая оценка, а не None:
+    /// запись создаётся вместе с кандидатом.
+    #[must_use]
+    pub fn score(&self, strategy: &StrategyId) -> Option<&StrategyScore> {
+        self.scores.get(strategy)
+    }
+
+    /// Возвращает breaker конкретной стратегии.
+    #[must_use]
+    pub fn breaker(&self, strategy: &StrategyId) -> Option<&Breaker> {
+        self.breakers.get(strategy)
+    }
+
+    /// Возвращает бюджет переключений домена.
+    #[must_use]
+    pub const fn switch_budget(&self) -> &SwitchBudget {
+        &self.budget
+    }
+
+    /// Возвращает момент последней смены стратегии.
+    #[must_use]
+    pub const fn last_switch(&self) -> Duration {
+        self.last_switch
+    }
+
+    /// Возвращает true, когда breaker запрещает указанную стратегию.
+    #[must_use]
+    pub fn strategy_blocked(&self, strategy: &StrategyId, now: Duration) -> bool {
+        self.breakers
+            .get(strategy)
+            .is_some_and(|breaker| breaker.state().blocks(now))
+    }
+
+    /// Добавляет новых кандидатов и чинит текущую стратегию после смены правил.
+    ///
+    /// Если текущая стратегия исчезла из списка, домен возвращается к первому
+    /// кандидату. Это замена конфигурации, а не адаптивное переключение, поэтому
+    /// бюджет не расходуется, но dwell time начинается заново.
+    pub fn ensure_candidates(&mut self, candidates: &[StrategyId], now: Duration) {
+        if candidates.is_empty() {
+            return;
+        }
+
+        for candidate in candidates {
+            self.scores.entry(candidate.clone()).or_default();
+            self.breakers
+                .entry(candidate.clone())
+                .or_insert_with(|| Breaker::new(self.breaker_config));
+        }
+
+        let current_is_valid = self
+            .current
+            .as_ref()
+            .is_some_and(|current| candidates.contains(current));
+
+        if !current_is_valid {
+            self.current = candidates.first().cloned();
+            self.last_switch = now;
+        }
+    }
+
+    /// Учитывает исход попытки и сообщает, открылся ли breaker этим вызовом.
+    ///
+    /// Пока breaker открыт, успехи запоздавших потоков игнорируются: закрыть его
+    /// может только half-open проба после cooldown.
+    pub fn observe(
+        &mut self,
+        strategy: &StrategyId,
+        outcome: AttemptOutcome,
+        latency: Duration,
+        now: Duration,
+    ) -> bool {
+        self.scores
+            .entry(strategy.clone())
+            .or_default()
+            .record(outcome, latency, now);
+        self.probe_deadlines.remove(strategy);
+
+        let breaker = self
+            .breakers
+            .entry(strategy.clone())
+            .or_insert_with(|| Breaker::new(self.breaker_config));
+        if outcome.is_success() {
+            if matches!(breaker.state(), CircuitBreaker::Open(_)) {
+                return false;
+            }
+            breaker.record_success(now);
+            false
+        } else {
+            breaker.record_failure(now)
+        }
+    }
+
+    /// Выбирает стратегию для нового потока.
+    ///
+    /// Apply использует текущую стратегию, Probe проверяет альтернативу или
+    /// восстанавливает стратегию после cooldown. Direct означает, что ни одна
+    /// стратегия сейчас не может быть safely использована.
+    pub fn choose(
+        &mut self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        match self.choose_decision(candidates, policy, now) {
+            Decision::Direct => None,
+            Decision::Apply(strategy) | Decision::Probe(strategy) => Some(strategy),
+            Decision::Quarantine(_) => None,
+        }
+    }
+
+    /// Возвращает решение вместе с режимом пробы.
+    pub fn choose_decision(
+        &mut self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Decision {
+        if candidates.is_empty() {
+            return Decision::Direct;
+        }
+        self.ensure_candidates(candidates, now);
+        let Some(current) = self.current.clone() else {
+            return Decision::Direct;
+        };
+
+        // Свежесть оценок: свидетельство неактивного кандидата старше срока
+        // жизни домена считается недоказанным и будет перепроверено пробой,
+        // а не использовано для немедленного переключения.
+        self.expire_stale_scores(policy, now);
+
+        // «Recovering» — только пока cooldown реально блокирует текущую
+        // стратегию. Истёкший Open уже HalfOpen: там обязательна обычная
+        // half-open проба и сравнение с hysteresis, иначе новый поток обходил бы
+        // проверку восстановления текущей стратегии.
+        let current_blocked = self
+            .breakers
+            .get(&current)
+            .is_some_and(|breaker| breaker.state().blocks(now));
+        if current_blocked {
+            if let Some((best, score)) =
+                self.best_eligible_candidate(candidates, policy, now, Some(&current))
+            {
+                if let Some(decision) = self.switch_to_candidate(best, score, policy, now, true) {
+                    return decision;
+                }
+            }
+        }
+
+        if self.strategy_ready(&current, now) {
+            // HalfOpen требует ровно одну пробу: её токен забирает
+            // prepare_probe, и до исхода стратегия считается недоступной.
+            if self.breaker_is_half_open(&current) {
+                return if self.prepare_probe(&current, policy, now) {
+                    Decision::Probe(current)
+                } else {
+                    Decision::Direct
+                };
+            }
+            if let Some(candidate) = self.exploration_candidate(candidates, policy, now) {
+                if self.prepare_probe(&candidate, policy, now) {
+                    return Decision::Probe(candidate);
+                }
+            }
+            if let Some(decision) = self.best_switch_decision(candidates, policy, now) {
+                return decision;
+            }
+            return Decision::Apply(current);
+        }
+
+        if let Some((best, score)) =
+            self.best_eligible_candidate(candidates, policy, now, Some(&current))
+        {
+            if let Some(decision) =
+                self.switch_to_candidate(best, score, policy, now, current_blocked)
+            {
+                return decision;
+            }
+        }
+
+        for candidate in candidates {
+            if candidate == &current || !self.strategy_ready(candidate, now) {
+                continue;
+            }
+            if self.prepare_probe(candidate, policy, now) {
+                return Decision::Probe(candidate.clone());
+            }
+        }
+        Decision::Direct
+    }
+
+    /// Резервирует одну half-open пробу стратегии.
+    ///
+    /// Токен берётся у breaker'а, а не только ставится дедлайн: иначе обход
+    /// через switch_to_candidate мог бы выдать вторую одновременную пробу той
+    /// же HalfOpen-стратегии. Для Closed breaker'а проба не нужна, и permits
+    /// просто подтверждает работу.
+    fn prepare_probe(
+        &mut self,
+        strategy: &StrategyId,
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> bool {
+        if self.probe_deadlines.contains_key(strategy) {
+            return false;
+        }
+        let Some(breaker) = self.breakers.get_mut(strategy) else {
+            return false;
+        };
+        if !breaker.permits(now) {
+            return false;
+        }
+        self.probe_deadlines.insert(
+            strategy.clone(),
+            now.saturating_add(policy.breaker.probe_timeout),
+        );
+        self.last_probe = now;
+        true
+    }
+
+    /// Возвращает true, когда breaker стратегии находится в HalfOpen.
+    ///
+    /// Вызывается после strategy_ready, поэтому состояние уже пережило
+    /// переход по времени.
+    fn breaker_is_half_open(&self, strategy: &StrategyId) -> bool {
+        self.breakers
+            .get(strategy)
+            .is_some_and(|breaker| breaker.state() == CircuitBreaker::HalfOpen)
+    }
+
+    /// Сбрасывает оценки кандидатов, которые давно не наблюдались.
+    ///
+    /// Текущая стратегия не сбрасывается: её оценка обновляется каждым
+    /// применением. Кандидат без свежих наблюдений снова считается
+    /// недоказанным и проверяется обычной пробой, а не promotion по старым
+    /// успехам.
+    fn expire_stale_scores(&mut self, policy: &SelectionPolicy, now: Duration) {
+        let current = self.current.clone();
+        let stale = policy.domain_ttl;
+        for (strategy, score) in &mut self.scores {
+            if current.as_ref() == Some(strategy) {
+                continue;
+            }
+            if score.attempts() > 0 && now.saturating_sub(score.last_updated()) > stale {
+                *score = StrategyScore::new();
+            }
+        }
+    }
+
+    /// Возвращает пробу, выданную стратегии последним решением.
+    ///
+    /// deadline — доменный дедлайн, breaker — токен HalfOpen, если он был
+    /// выдан. Selector кладёт оба в pin, чтобы освобождать только свою пробу.
+    pub(crate) fn probe_ownership(&self, strategy: &StrategyId) -> Option<ProbeOwnership> {
+        let deadline = *self.probe_deadlines.get(strategy)?;
+        Some(ProbeOwnership {
+            deadline,
+            breaker: self
+                .breakers
+                .get(strategy)
+                .and_then(Breaker::probe_deadline),
+        })
+    }
+
+    fn strategy_ready(&mut self, strategy: &StrategyId, now: Duration) -> bool {
+        self.expire_probe(strategy, now);
+        let Some(breaker) = self.breakers.get_mut(strategy) else {
+            return false;
+        };
+        breaker.refresh(now);
+        breaker.ready(now)
+    }
+
+    /// Снимает выданную пробу стратегии без приговора.
+    ///
+    /// Используется, когда поток завершился без явного исхода: отсутствие
+    /// ответа не является отказом и не должно позже превратиться в
+    /// timeout-провал через expire_probe. Освобождается только проба из
+    /// `ownership`: если дедлайн уже переиздан другому потоку, вызов ничего
+    /// не меняет.
+    pub(crate) fn cancel_probe(&mut self, strategy: &StrategyId, ownership: ProbeOwnership) {
+        if self.probe_deadlines.get(strategy) == Some(&ownership.deadline) {
+            self.probe_deadlines.remove(strategy);
+        }
+        if let Some(deadline) = ownership.breaker {
+            if let Some(breaker) = self.breakers.get_mut(strategy) {
+                breaker.release_probe(deadline);
+            }
+        }
+    }
+
+    fn expire_probe(&mut self, strategy: &StrategyId, now: Duration) {
+        let expired = self
+            .probe_deadlines
+            .get(strategy)
+            .is_some_and(|deadline| now >= *deadline);
+        if !expired {
+            return;
+        }
+        self.probe_deadlines.remove(strategy);
+        if let Some(breaker) = self.breakers.get_mut(strategy) {
+            breaker.record_failure(now);
+        }
+    }
+
+    fn permit_strategy(&mut self, strategy: &StrategyId, now: Duration) -> Option<bool> {
+        let breaker = self.breakers.get_mut(strategy)?;
+        if !breaker.permits(now) {
+            return None;
+        }
+        Some(breaker.state() == CircuitBreaker::HalfOpen)
+    }
+
+    fn exploration_candidate(
+        &mut self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Option<StrategyId> {
+        if !self.dwell_elapsed(policy, now)
+            || now.saturating_sub(self.last_probe) < policy.min_dwell
+        {
+            return None;
+        }
+        for candidate in candidates {
+            if self.current.as_ref() == Some(candidate) || !self.strategy_ready(candidate, now) {
+                continue;
+            }
+            let attempts = self
+                .scores
+                .get(candidate)
+                .map_or(0, StrategyScore::attempts);
+            if attempts < policy.min_samples {
+                return Some(candidate.clone());
+            }
+        }
+        None
+    }
+
+    fn best_eligible_candidate(
+        &mut self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+        exclude: Option<&StrategyId>,
+    ) -> Option<(StrategyId, f64)> {
+        let mut best: Option<(StrategyId, f64)> = None;
+        for candidate in candidates {
+            if exclude == Some(candidate) || !self.strategy_ready(candidate, now) {
+                continue;
+            }
+            let Some(score) = self.scores.get(candidate) else {
+                continue;
+            };
+            if !score.is_eligible(policy.min_samples) {
+                continue;
+            }
+            let value = score.score();
+            let replace = best.as_ref().is_none_or(|(best_id, best_score)| {
+                value
+                    .total_cmp(best_score)
+                    .then_with(|| best_id.cmp(candidate))
+                    == std::cmp::Ordering::Greater
+            });
+            if replace {
+                best = Some((candidate.clone(), value));
+            }
+        }
+        best
+    }
+
+    fn best_switch_decision(
+        &mut self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Option<Decision> {
+        let (best, score) = self.best_eligible_candidate(candidates, policy, now, None)?;
+        self.switch_to_candidate(best, score, policy, now, false)
+    }
+
+    /// Переключает домен на кандидата.
+    ///
+    /// recovering=true допустим только когда текущая стратегия заблокирована
+    /// breaker'ом: у неё нет пригодного baseline, поэтому достаточно
+    /// абсолютного порога hysteresis. Во всех остальных состояниях (Closed,
+    /// HalfOpen, проба в полёте) сравнение идёт с оценкой текущей стратегии.
+    fn switch_to_candidate(
+        &mut self,
+        best: StrategyId,
+        best_score: f64,
+        policy: &SelectionPolicy,
+        now: Duration,
+        recovering: bool,
+    ) -> Option<Decision> {
+        let current = self.current.as_ref()?;
+        let advantage = if recovering {
+            best_score > policy.hysteresis
+        } else {
+            self.is_sustained_advantage(best_score, policy)
+        };
+        if best == *current
+            || !advantage
+            || !self.dwell_elapsed(policy, now)
+            || !self.budget.allows(now)
+        {
+            return None;
+        }
+        if self.scores.get(&best).map_or(0, StrategyScore::successes) == 0 {
+            return None;
+        }
+        let half_open = self.permit_strategy(&best, now)?;
+        if !self.budget.record(now) {
+            return None;
+        }
+        self.current = Some(best.clone());
+        self.switches = self.switches.saturating_add(1);
+        self.last_switch = now;
+        if half_open {
+            self.probe_deadlines.insert(
+                best.clone(),
+                now.saturating_add(policy.breaker.probe_timeout),
+            );
+        }
+        Some(if half_open {
+            Decision::Probe(best)
+        } else {
+            Decision::Apply(best)
+        })
+    }
+
+    /// Возвращает true, когда кандидат лучше текущей стратегии сверх порога.
+    fn is_sustained_advantage(&self, candidate_score: f64, policy: &SelectionPolicy) -> bool {
+        let current_score = self
+            .current
+            .as_ref()
+            .and_then(|current| self.scores.get(current))
+            .map_or(0.0, StrategyScore::score);
+
+        candidate_score > current_score + policy.hysteresis
+    }
+
+    /// Возвращает true, когда с последней смены прошёл minimum dwell time.
+    fn dwell_elapsed(&self, policy: &SelectionPolicy, now: Duration) -> bool {
+        now.saturating_sub(self.last_switch) >= policy.min_dwell
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DomainState, SelectionPolicy};
+    use adpi_model::{DomainName, StrategyId};
+    use std::time::Duration;
+
+    #[test]
+    fn sustained_advantage_boundary_is_strict() {
+        let current = StrategyId::new("tcp_split");
+        let candidate = StrategyId::new("fake_tls");
+        let mut state = DomainState::new(
+            DomainName::parse("example.com").expect("valid domain"),
+            &[current.clone(), candidate.clone()],
+            SelectionPolicy::default(),
+            Duration::ZERO,
+        );
+        for _ in 0..20 {
+            state
+                .scores
+                .get_mut(&current)
+                .expect("current score")
+                .record_success(Duration::from_millis(1), Duration::ZERO);
+        }
+        for _ in 0..20 {
+            state
+                .scores
+                .get_mut(&candidate)
+                .expect("candidate score")
+                .record_success(Duration::ZERO, Duration::ZERO);
+        }
+
+        let current_score = state.scores[&current].score();
+        let candidate_score = state.scores[&candidate].score();
+        let exact_advantage = candidate_score - current_score;
+        assert!(
+            exact_advantage > 0.0 && exact_advantage < 1.0,
+            "test needs a real positive advantage, got {exact_advantage}"
+        );
+
+        let at_boundary = SelectionPolicy {
+            hysteresis: exact_advantage,
+            ..SelectionPolicy::default()
+        };
+        assert!(
+            !state.is_sustained_advantage(candidate_score, &at_boundary),
+            "an advantage exactly equal to hysteresis must not switch"
+        );
+
+        let below_boundary = SelectionPolicy {
+            hysteresis: exact_advantage - 1e-12,
+            ..SelectionPolicy::default()
+        };
+        assert!(
+            state.is_sustained_advantage(candidate_score, &below_boundary),
+            "an advantage just above hysteresis must switch"
+        );
+
+        // Guard against a silent change of the default threshold.
+        assert_eq!(SelectionPolicy::default().hysteresis, 0.05);
+    }
+}

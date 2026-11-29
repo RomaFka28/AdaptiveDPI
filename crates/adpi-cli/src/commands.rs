@@ -1,0 +1,972 @@
+//! CLI parser, IPC mapping and safe lifecycle plans.
+
+pub mod update;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use adpi_config::{
+    canonical_domain_pattern, validate_bundle, ConfigBundle, ConfigError, ConfigWarning,
+};
+use adpi_ipc::{
+    decode_frame, encode_frame, Command, ConfigCommand, DomainCommand, ErrorPayload, IpcTransport,
+    ProtocolError, RecvFrame, Request, Response, MAX_LOG_TAIL_LINES, PROTOCOL_VERSION,
+};
+use adpi_model::DomainName;
+use adpi_win::doctor::SystemProbes;
+use serde_json::{json, Value};
+
+const REQUEST_ID: u64 = 1;
+
+/// Бюджет ожидания ответа сервиса.
+///
+/// Худший штатный ответ сервиса —
+/// `adpi_win::ipc_server::MAX_SERVER_RESPONSE_TIME`: control-loop ждёт до 5 s,
+/// затем ответ пишется ещё до 5 s. CLI ждёт 15 s, то есть строго больше
+/// худшего случая с запасом 5 s: таймаут означает, что сервис сам сдался,
+/// а не что CLI поспешил. Запас проверяет контрактный тест.
+pub const IPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub mod doctor;
+
+/// Код выхода CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitCode {
+    /// Команда выполнена.
+    Ok = 0,
+    /// Ошибка сервиса/транспорта во время выполнения.
+    Runtime = 1,
+    /// Некорректные аргументы или локальная конфигурация.
+    Usage = 2,
+}
+
+impl ExitCode {
+    /// Возвращает числовой код выхода.
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Ошибка CLI.
+#[derive(Debug)]
+pub enum CliError {
+    /// Некорректные аргументы.
+    Usage(String),
+    /// Ошибка локальной конфигурации.
+    Config(ConfigError),
+    /// Ошибка IPC-протокола/транспорта.
+    Transport(ProtocolError),
+    /// Ошибка сериализации.
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(message) => write!(f, "usage error: {message}"),
+            Self::Config(error) => write!(f, "configuration error: {error}"),
+            Self::Transport(error) => write!(f, "IPC error: {error}"),
+            Self::Json(error) => write!(f, "JSON error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(error) => Some(error),
+            Self::Transport(error) => Some(error),
+            Self::Json(error) => Some(error),
+            Self::Usage(_) => None,
+        }
+    }
+}
+
+/// Итог CLI-команды с разделёнными потоками вывода.
+///
+/// Результат команды всегда уходит в stdout, включая отчёт doctor с любым
+/// вердиктом, а ошибки, предупреждения конфигурации и подсказки — в stderr.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunResult {
+    /// Код выхода.
+    pub code: ExitCode,
+    /// Результат команды.
+    pub stdout: String,
+    /// Ошибки и предупреждения.
+    pub stderr: String,
+}
+
+impl RunResult {
+    /// Успешный результат с указанным кодом выхода.
+    #[must_use]
+    pub fn ok(code: ExitCode, stdout: impl Into<String>) -> Self {
+        Self {
+            code,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    /// Ошибка: stdout пуст, текст уходит в stderr.
+    #[must_use]
+    pub fn failed(code: ExitCode, error: impl Into<String>) -> Self {
+        Self {
+            code,
+            stdout: String::new(),
+            stderr: error.into(),
+        }
+    }
+
+    /// Слитый вывод для контракта run_with_output.
+    #[must_use]
+    pub fn into_output(self) -> (ExitCode, String) {
+        let mut text = self.stdout;
+        if !text.is_empty() && !self.stderr.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&self.stderr);
+        (self.code, text)
+    }
+}
+
+/// Ошибка выполнения с машинно-читаемым кодом.
+struct CliFailure {
+    code: ExitCode,
+    payload: ErrorPayload,
+}
+
+impl CliFailure {
+    fn new(code: ExitCode, payload_code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            payload: ErrorPayload {
+                code: payload_code.to_owned(),
+                message: message.into(),
+            },
+        }
+    }
+
+    fn render(&self, json: bool) -> String {
+        error_output(json, &self.payload.code, &self.payload.message)
+    }
+
+    /// Как [`Self::render`], но сохраняет предупреждения конфигурации.
+    fn render_with_warnings(&self, json: bool, warnings: &[ConfigWarning]) -> String {
+        if !json {
+            return format!("{}{}", config_warning_text(warnings), self.payload.message);
+        }
+        let mut document = json!({
+            "status": "error",
+            "code": self.payload.code,
+            "message": self.payload.message,
+        });
+        if !warnings.is_empty() {
+            document["warnings"] = json!(warnings);
+        }
+        document.to_string()
+    }
+}
+
+/// Добавляет предупреждения к JSON-результату apply.
+///
+/// Если сервис вернул объект, предупреждения становятся полем
+/// `warnings`; иначе ответ оборачивается, чтобы не потерять ни одно из двух.
+fn attach_config_warnings(value: Value, warnings: &[ConfigWarning]) -> Value {
+    if warnings.is_empty() {
+        return value;
+    }
+    match value {
+        Value::Object(mut map) => {
+            map.insert("warnings".to_owned(), json!(warnings));
+            Value::Object(map)
+        }
+        other => json!({"result": other, "warnings": warnings}),
+    }
+}
+
+/// Команда CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliCommand {
+    /// Показать справку.
+    Help,
+    /// Статус сервиса.
+    Status,
+    /// Диагностика.
+    Doctor,
+    /// Локально проверить конфигурацию.
+    ConfigValidate(String),
+    /// Применить конфигурацию через сервис.
+    ConfigApply(String),
+    /// Показать домены.
+    DomainsList,
+    /// Добавить домен.
+    DomainsAdd(String),
+    /// Удалить домен.
+    DomainsRemove(String),
+    /// Maintenance direct mode.
+    Pause,
+    /// Выйти из maintenance direct mode.
+    Resume,
+    /// Проверить стратегию домена.
+    Probe(String),
+    /// Последние строки лога.
+    LogTail(u32),
+    /// Terminal shutdown.
+    Shutdown,
+    /// План установки службы.
+    Install,
+    /// План удаления службы.
+    Uninstall,
+    /// Проверить и установить обновление из GitHub Releases.
+    Update {
+        /// Только проверить релиз, ничего не устанавливать.
+        check: bool,
+    },
+}
+
+/// Разобранная команда CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cli {
+    /// Команда.
+    pub command: CliCommand,
+    /// Нужен JSON output.
+    pub json: bool,
+    /// Doctor выполняется локально, без IPC.
+    pub local: bool,
+}
+
+/// Разбирает аргументы без внешних CLI-зависимостей.
+pub fn parse<I, S>(args: I) -> Result<Cli, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_owned())
+        .skip(1)
+        .collect();
+    let mut json = false;
+    let mut local = false;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.as_str() {
+            "--json" => {
+                if json {
+                    return Err(CliError::Usage("duplicate --json flag".to_owned()));
+                }
+                json = true;
+            }
+            "--local" => {
+                if local {
+                    return Err(CliError::Usage("duplicate --local flag".to_owned()));
+                }
+                local = true;
+            }
+            _ => filtered.push(arg),
+        }
+    }
+    let args = filtered;
+    let Some((name, rest)) = args.split_first() else {
+        return Err(CliError::Usage("missing command".to_owned()));
+    };
+    let command = match name.as_str() {
+        "--help" | "-h" | "help" => CliCommand::Help,
+        "status" if rest.is_empty() => CliCommand::Status,
+        "doctor" if rest.is_empty() => CliCommand::Doctor,
+        "config" if rest.first().map(String::as_str) == Some("validate") && rest.len() == 2 => {
+            CliCommand::ConfigValidate(rest[1].clone())
+        }
+        "config" if rest.first().map(String::as_str) == Some("apply") && rest.len() == 2 => {
+            CliCommand::ConfigApply(rest[1].clone())
+        }
+        "domains" if rest.first().map(String::as_str) == Some("list") && rest.len() == 1 => {
+            CliCommand::DomainsList
+        }
+        "domains" if rest.first().map(String::as_str) == Some("add") && rest.len() == 2 => {
+            CliCommand::DomainsAdd(validate_domain(&rest[1])?)
+        }
+        "domains" if rest.first().map(String::as_str) == Some("remove") && rest.len() == 2 => {
+            CliCommand::DomainsRemove(validate_domain(&rest[1])?)
+        }
+        "pause" if rest.is_empty() => CliCommand::Pause,
+        "resume" if rest.is_empty() => CliCommand::Resume,
+        "probe" if rest.len() == 1 => CliCommand::Probe(validate_exact_domain(&rest[0])?),
+        "log-tail" if rest.len() <= 1 => {
+            let lines = match rest.first() {
+                Some(value) => value
+                    .parse::<u32>()
+                    .map_err(|_| CliError::Usage("invalid log-tail line count".to_owned()))?,
+                None => 100,
+            };
+            if lines == 0 || lines > MAX_LOG_TAIL_LINES {
+                return Err(CliError::Usage(format!(
+                    "log-tail lines must be 1..={MAX_LOG_TAIL_LINES}"
+                )));
+            }
+            CliCommand::LogTail(lines)
+        }
+        "shutdown" if rest.is_empty() => CliCommand::Shutdown,
+        "install" if rest.is_empty() => CliCommand::Install,
+        "uninstall" if rest.is_empty() => CliCommand::Uninstall,
+        "update" if rest.is_empty() => CliCommand::Update { check: false },
+        "update" if rest.len() == 1 && rest[0] == "--check" => CliCommand::Update { check: true },
+        _ => {
+            return Err(CliError::Usage(format!(
+                "unknown or malformed command: {name}"
+            )))
+        }
+    };
+    if local && !matches!(command, CliCommand::Doctor) {
+        return Err(CliError::Usage(
+            "--local is only valid for the doctor command".to_owned(),
+        ));
+    }
+    Ok(Cli {
+        command,
+        json,
+        local,
+    })
+}
+
+fn validate_exact_domain(value: &str) -> Result<String, CliError> {
+    DomainName::parse(value)
+        .map(|domain| domain.as_str().to_owned())
+        .map_err(|error| CliError::Usage(format!("invalid domain: {error}")))
+}
+
+fn validate_domain(value: &str) -> Result<String, CliError> {
+    // То же правило, что и domains.toml и сервис: точный домен или один
+    // ведущий "*.suffix".
+    canonical_domain_pattern(value)
+        .map_err(|message| CliError::Usage(format!("invalid domain pattern: {message}")))
+}
+
+fn canonical_config_path(path: &str) -> Result<PathBuf, CliError> {
+    std::fs::canonicalize(path)
+        .map_err(|error| CliError::Usage(format!("cannot access config directory {path}: {error}")))
+}
+
+fn wire_path(path: &Path) -> Result<String, CliError> {
+    let text = path
+        .as_os_str()
+        .to_str()
+        .ok_or_else(|| CliError::Usage("config path is not valid UTF-8".to_owned()))?;
+    #[cfg(windows)]
+    {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(format!("\\\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return Ok(rest.to_owned());
+        }
+    }
+    Ok(text.to_owned())
+}
+
+/// Формирует ошибку для оператора (текст) или для машины (JSON).
+///
+/// JSON-ошибка сохраняет ErrorPayload.code: клиенты не должны разбирать
+/// текст или терять класс ошибки при выводе.
+fn error_output(json: bool, code: &str, message: &str) -> String {
+    if json {
+        json!({"status": "error", "code": code, "message": message}).to_string()
+    } else {
+        message.to_owned()
+    }
+}
+
+/// Текст ошибки для платформы без named-pipe IPC.
+pub const NAMED_PIPE_UNAVAILABLE: &str =
+    "named-pipe IPC is available only on Windows; no command reached the service";
+
+/// Строит ошибку выполнения с тем же JSON/текстовым контрактом, что и CLI.
+///
+/// Используется точками входа, которые падают до транспорта (например,
+/// недоверенный owner.sid): JSON-режим обязан остаться одним документом.
+#[must_use]
+pub fn failure(json: bool, code: &str, message: impl Into<String>) -> RunResult {
+    let message = message.into();
+    RunResult::failed(ExitCode::Runtime, error_output(json, code, &message))
+}
+
+/// Ошибка команды, которой нужен named pipe на платформе без него.
+///
+/// `--json` сохраняет машинно-читаемый контракт и здесь: plain text вместо
+/// JSON сломал бы клиентов, которые разбирают stderr по коду ошибки.
+#[must_use]
+pub fn platform_unavailable(json: bool) -> RunResult {
+    RunResult::failed(
+        ExitCode::Runtime,
+        error_output(json, "ipc_unavailable", NAMED_PIPE_UNAVAILABLE),
+    )
+}
+
+/// Возвращает справку с реализованными и явно помеченными отложенными командами.
+///
+/// Справка также фиксирует контракт потоков: результаты в stdout, ошибки и
+/// предупреждения в stderr, коды выхода 0/1/2.
+#[must_use]
+pub fn render_help() -> String {
+    "AdaptiveDPI commands (exit codes: 0 ok, 1 runtime, 2 usage):
+  --json                     one JSON document per run
+  status
+
+  doctor                     reads a DoctorReport from the service
+  doctor --local             local probes; cannot verify fail-open or a loaded driver
+  config validate <dir>      local schema and semantic validation
+  config apply <dir>         IPC; unavailable in this build (config_apply_unavailable)
+
+  domains list
+  domains add <domain>       exact domain or canonical *.suffix pattern
+  domains remove <domain>
+  pause
+  resume
+  probe <domain>             IPC; unavailable in this build (probe_unavailable)
+  log-tail [lines]
+  shutdown
+
+Elevation:
+  Mutating commands (config apply, domains add/remove, pause, resume,
+  shutdown) require the IPC client to be a member of Administrators.
+  Owning the pipe is not enough: a non-admin owner stays read-only and
+  receives access_denied. Read-only commands: status, doctor,
+  config validate, domains list, probe, log-tail.
+
+Service composition:
+  This build does not attach the packet pipeline. domains add/remove only
+  change the service's in-memory rule set (responses report applied=false,
+  storage=memory_only); probe returns probe_unavailable and config apply
+  returns config_apply_unavailable.
+
+Not implemented in this build:
+  install                    prints the safe install plan only
+  uninstall                  prints the safe uninstall plan only
+  update --check             needs a pinned release transport
+  update                     needs a pinned release transport and verifier
+
+Output: results go to stdout and errors or config warnings go to stderr.
+Doctor reports stay on stdout for every verdict. JSON errors keep their code:
+{\"status\":\"error\",\"code\":\"...\",\"message\":\"...\"}.
+"
+    .to_owned()
+}
+
+impl Cli {
+    /// Преобразует команду в IPC Request.
+    pub fn to_request(&self) -> Result<Request, CliError> {
+        let command = match &self.command {
+            CliCommand::Status => Command::Status,
+            CliCommand::Doctor => Command::Doctor,
+            CliCommand::ConfigValidate(_) | CliCommand::ConfigApply(_) | CliCommand::Help => {
+                return Err(CliError::Usage(
+                    "command requires local validation or has no IPC request".to_owned(),
+                ))
+            }
+            CliCommand::DomainsList => Command::Domains(DomainCommand::List),
+            CliCommand::DomainsAdd(domain) => Command::Domains(DomainCommand::Add(domain.clone())),
+            CliCommand::DomainsRemove(domain) => {
+                Command::Domains(DomainCommand::Remove(domain.clone()))
+            }
+            CliCommand::Pause => Command::Pause,
+            CliCommand::Resume => Command::Resume,
+            CliCommand::Probe(domain) => Command::Probe(domain.clone()),
+            CliCommand::LogTail(lines) => Command::LogTail { lines: *lines },
+            CliCommand::Shutdown => Command::Shutdown,
+            CliCommand::Install | CliCommand::Uninstall | CliCommand::Update { .. } => {
+                return Err(CliError::Usage("command has no IPC request".to_owned()))
+            }
+        };
+        Ok(Request {
+            version: PROTOCOL_VERSION,
+            request_id: REQUEST_ID,
+            command,
+        })
+    }
+}
+
+/// Выполняет CLI-команду через переданный транспорт и возвращает код.
+pub fn run_with_transport(cli: &Cli, transport: &mut dyn IpcTransport) -> ExitCode {
+    run_with_streams(cli, transport).code
+}
+
+/// Выполняет команду и возвращает код со слитым выводом.
+pub fn run_with_output(cli: &Cli, transport: &mut dyn IpcTransport) -> (ExitCode, String) {
+    run_with_streams(cli, transport).into_output()
+}
+
+/// Выполняет команду с бюджетом ответа по умолчанию.
+pub fn run_with_streams(cli: &Cli, transport: &mut dyn IpcTransport) -> RunResult {
+    run_with_streams_timeout(cli, transport, IPC_RESPONSE_TIMEOUT)
+}
+
+/// Выполняет команду с явным бюджетом ожидания сервиса.
+///
+/// Бюджет передаётся транспорту через
+/// [`IpcTransport::recv_frame_until`]; транспорт с блокирующим чтением обязан
+/// ограничить системный read тем же deadline.
+pub fn run_with_streams_timeout(
+    cli: &Cli,
+    transport: &mut dyn IpcTransport,
+    budget: Duration,
+) -> RunResult {
+    if cli.local {
+        // Локальный режим не должен молча уходить в IPC: либо doctor без
+        // транспорта, либо явный usage error.
+        return match &cli.command {
+            CliCommand::Doctor => match doctor::run(&SystemProbes::discover(), cli.json) {
+                Ok((code, output)) => RunResult::ok(code, output),
+                Err(error) => RunResult::failed(
+                    ExitCode::Runtime,
+                    error_output(
+                        cli.json,
+                        "doctor_report_failed",
+                        &format!("doctor report failed: {error}"),
+                    ),
+                ),
+            },
+            _ => RunResult::failed(
+                ExitCode::Usage,
+                error_output(
+                    cli.json,
+                    "usage",
+                    "--local is only valid for the doctor command",
+                ),
+            ),
+        };
+    }
+
+    if let CliCommand::Help = &cli.command {
+        return RunResult::ok(ExitCode::Ok, render_help());
+    }
+    if let CliCommand::Install = &cli.command {
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(cli.json, "install_unavailable", ServiceInstallPlan.render()),
+        );
+    }
+    if let CliCommand::Uninstall = &cli.command {
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(
+                cli.json,
+                "uninstall_unavailable",
+                ServiceUninstallPlan.render(),
+            ),
+        );
+    }
+    if let CliCommand::Update { check } = &cli.command {
+        let message = if *check {
+            "update --check needs a pinned release transport; this build ships no pinned transport"
+        } else {
+            "update needs a pinned release transport and verifier; this build ships neither"
+        };
+        return RunResult::failed(
+            ExitCode::Runtime,
+            error_output(cli.json, "update_unavailable", message),
+        );
+    }
+
+    if let CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) = &cli.command {
+        let canonical = match canonical_config_path(path) {
+            Ok(path) => path,
+            Err(error) => {
+                return RunResult::failed(
+                    ExitCode::Usage,
+                    error_output(cli.json, "usage", &error.to_string()),
+                )
+            }
+        };
+        let warnings = match validate_local_config(&canonical) {
+            Ok(warnings) => warnings,
+            Err(error) => {
+                return RunResult::failed(
+                    ExitCode::Usage,
+                    error_output(cli.json, "invalid_config", &error.to_string()),
+                )
+            }
+        };
+        if matches!(&cli.command, CliCommand::ConfigValidate(_)) {
+            let mut result = RunResult::ok(ExitCode::Ok, render_valid_config(&warnings, cli.json));
+            if !cli.json {
+                result.stderr = config_warning_text(&warnings);
+            }
+            return result;
+        }
+        let wire = match wire_path(&canonical) {
+            Ok(path) => path,
+            Err(error) => {
+                return RunResult::failed(
+                    ExitCode::Usage,
+                    error_output(cli.json, "usage", &error.to_string()),
+                )
+            }
+        };
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            request_id: REQUEST_ID,
+            command: Command::Config(ConfigCommand::Apply(wire)),
+        };
+        let deadline = Instant::now() + budget;
+        return match exchange(&request, transport, deadline, budget) {
+            Ok(value) => {
+                if cli.json {
+                    return RunResult::ok(
+                        ExitCode::Ok,
+                        attach_config_warnings(value, &warnings).to_string(),
+                    );
+                }
+                let mut result =
+                    RunResult::ok(ExitCode::Ok, render_success(&cli.command, &value, false));
+                result.stderr = config_warning_text(&warnings);
+                result
+            }
+            Err(failure) => RunResult::failed(
+                failure.code,
+                failure.render_with_warnings(cli.json, &warnings),
+            ),
+        };
+    }
+
+    let request = match cli.to_request() {
+        Ok(request) => request,
+        Err(error) => {
+            return RunResult::failed(
+                ExitCode::Usage,
+                error_output(cli.json, "usage", &error.to_string()),
+            )
+        }
+    };
+    let deadline = Instant::now() + budget;
+    let value = match exchange(&request, transport, deadline, budget) {
+        Ok(value) => value,
+        Err(failure) => return RunResult::failed(failure.code, failure.render(cli.json)),
+    };
+
+    if matches!(&cli.command, CliCommand::Doctor) {
+        return render_doctor_response(value, cli.json);
+    }
+    RunResult::ok(ExitCode::Ok, render_success(&cli.command, &value, cli.json))
+}
+
+/// Переводит ответ сервиса на doctor в отчёт, вердикт и exit code.
+///
+/// Контракт потребителя: Command::Doctor обязан вернуть ровно
+/// сериализованный DoctorReport. Если форма не совпала, CLI возвращает
+/// ошибку схемы, а не печатает чужой JSON как диагноз.
+fn render_doctor_response(value: Value, json: bool) -> RunResult {
+    match doctor::run_ipc(value, json) {
+        Ok((code, output)) => RunResult::ok(code, output),
+        Err(error) => {
+            let message = format!(
+                "service doctor response does not match the DoctorReport schema ({error}); run 'adpi doctor --local' for read-only probes"
+            );
+            RunResult::failed(
+                ExitCode::Runtime,
+                error_output(json, "doctor_schema_mismatch", &message),
+            )
+        }
+    }
+}
+
+/// Отправляет запрос и ждёт ответ до deadline.
+///
+/// Таймаут отделён от ошибки транспорта: команда могла быть
+/// выполнена или ещё выполняться, поэтому сообщение не обещает
+/// отсутствие эффекта.
+fn exchange(
+    request: &Request,
+    transport: &mut dyn IpcTransport,
+    deadline: Instant,
+    budget: Duration,
+) -> Result<Value, CliFailure> {
+    let request_json = request.to_json().map_err(|error| {
+        CliFailure::new(
+            ExitCode::Usage,
+            "invalid_request",
+            format!("cannot encode request: {error}"),
+        )
+    })?;
+    let frame = encode_frame(request_json.as_bytes()).map_err(|error| {
+        CliFailure::new(
+            ExitCode::Usage,
+            "invalid_request",
+            format!("cannot encode request frame: {error}"),
+        )
+    })?;
+    transport.send_frame(&frame).map_err(|error| {
+        if matches!(error, ProtocolError::Closed) {
+            return CliFailure::new(
+                ExitCode::Runtime,
+                "transport_closed",
+                "IPC transport is closed: the AdaptiveDPI service is not reachable",
+            );
+        }
+        CliFailure::new(
+            ExitCode::Runtime,
+            "transport",
+            format!("cannot send request: {error}"),
+        )
+    })?;
+
+    let response = match transport.recv_frame_until(deadline).map_err(|error| {
+        CliFailure::new(
+            ExitCode::Runtime,
+            "transport",
+            format!("IPC receive failed: {error}"),
+        )
+    })? {
+        RecvFrame::Frame(frame) => {
+            let payload = decode_frame(&frame).map_err(|error| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "protocol",
+                    format!("invalid IPC response frame: {error}"),
+                )
+            })?;
+            let text = std::str::from_utf8(payload).map_err(|error| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "protocol",
+                    format!("IPC response is not UTF-8: {error}"),
+                )
+            })?;
+            let response = Response::from_json(text).map_err(|error| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "protocol",
+                    format!("invalid IPC response: {error}"),
+                )
+            })?;
+            response.expect_for(request.request_id).map_err(|error| {
+                CliFailure::new(
+                    ExitCode::Runtime,
+                    "request_mismatch",
+                    format!("unexpected response: {error}"),
+                )
+            })?
+        }
+        RecvFrame::WouldBlock => {
+            let message = format!(
+                "timed out after {budget:?} waiting for the service; the command outcome is unknown, check 'adpi status' before retrying"
+            );
+            return Err(CliFailure::new(ExitCode::Runtime, "timeout", message));
+        }
+        RecvFrame::Closed => {
+            return Err(CliFailure::new(
+                ExitCode::Runtime,
+                "transport_closed",
+                "IPC transport is closed: the AdaptiveDPI service is not reachable",
+            ))
+        }
+    };
+
+    response
+        .result
+        .map_err(|payload| CliFailure::new(ExitCode::Runtime, &payload.code, payload.message))
+}
+
+fn render_valid_config(warnings: &[ConfigWarning], json: bool) -> String {
+    if json {
+        return json!({"status": "valid", "warnings": warnings}).to_string();
+    }
+    "configuration valid\n".to_owned()
+}
+
+fn config_warning_text(warnings: &[ConfigWarning]) -> String {
+    let mut text = String::new();
+    for warning in warnings {
+        text.push_str(&format!("warning: {}: {}\n", warning.code, warning.message));
+    }
+    text
+}
+
+fn validate_local_config(path: &Path) -> Result<Vec<ConfigWarning>, ConfigError> {
+    let (bundle, mut warnings) = ConfigBundle::load_with_warnings(path)?;
+    warnings.extend(validate_bundle(&bundle).map_err(ConfigError::Validation)?);
+    Ok(warnings)
+}
+
+fn push_field(text: &mut String, key: &str, value: &Value) {
+    let rendered = match value {
+        Value::String(value) => value.clone(),
+        other => other.to_string(),
+    };
+    text.push_str(&format!("{key}: {rendered}\n"));
+}
+
+fn render_success(command: &CliCommand, value: &Value, json: bool) -> String {
+    if json {
+        return value.to_string();
+    }
+    render_text(command, value)
+}
+
+fn render_status(value: &Value, text: &mut String) {
+    for key in [
+        "service",
+        "version",
+        "state",
+        "paused",
+        "uptime_secs",
+        "domains",
+        "ipc_requests",
+        "windivert",
+        "pipeline",
+        "applied",
+    ] {
+        if let Some(field) = value.get(key) {
+            push_field(text, key, field);
+        }
+    }
+}
+
+fn render_domains(value: &Value, text: &mut String) {
+    let Some(domains) = value.get("domains").and_then(Value::as_array) else {
+        return;
+    };
+    let count = value
+        .get("count")
+        .and_then(Value::as_u64)
+        .unwrap_or(domains.len() as u64);
+    text.push_str(&format!("domains ({count}):\n"));
+    for domain in domains {
+        if let Some(domain) = domain.as_str() {
+            text.push_str(&format!("  - {domain}\n"));
+        }
+    }
+}
+
+fn render_log_tail(value: &Value, text: &mut String) {
+    let Some(lines) = value.get("lines").and_then(Value::as_array) else {
+        return;
+    };
+    if lines.is_empty() {
+        let stored = value.get("available").and_then(Value::as_u64).unwrap_or(0);
+        text.push_str(&format!("no log lines requested ({stored} stored)\n"));
+        return;
+    }
+    for line in lines {
+        if let Some(line) = line.as_str() {
+            text.push_str(&format!("  {line}\n"));
+        }
+    }
+}
+
+fn render_text(command: &CliCommand, value: &Value) -> String {
+    let mut text = String::new();
+    match command {
+        CliCommand::Status | CliCommand::Pause | CliCommand::Resume => {
+            render_status(value, &mut text);
+        }
+        CliCommand::DomainsList | CliCommand::DomainsAdd(_) | CliCommand::DomainsRemove(_) => {
+            render_domains(value, &mut text);
+        }
+        CliCommand::LogTail(_) => render_log_tail(value, &mut text),
+        CliCommand::Probe(_) => {
+            for key in ["domain", "strategy", "reason"] {
+                if let Some(field) = value.get(key) {
+                    push_field(&mut text, key, field);
+                }
+            }
+        }
+        CliCommand::Shutdown => text.push_str("shutdown requested\n"),
+        _ => {}
+    }
+    if text.is_empty() {
+        // Неизвестная форма ответа: лучше честный JSON, чем пустота.
+        return serde_json::to_string_pretty(value).unwrap_or_else(|_| "ok".to_owned());
+    }
+    text
+}
+
+/// Неизменяемый безопасный план установки только AdaptiveDPI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceInstallPlan;
+
+impl Default for ServiceInstallPlan {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl ServiceInstallPlan {
+    /// Имя службы.
+    #[must_use]
+    pub const fn service_name(&self) -> &'static str {
+        "AdaptiveDPI"
+    }
+
+    /// Demand start без autostart.
+    #[must_use]
+    pub const fn demand_start(&self) -> bool {
+        true
+    }
+
+    /// Установщик не трогает WinDivert.
+    #[must_use]
+    pub const fn installs_windivert(&self) -> bool {
+        false
+    }
+
+    /// Человекочитаемое описание безопасного плана.
+    #[must_use]
+    pub const fn render(&self) -> &'static str {
+        "install execution not implemented; plan: AdaptiveDPI, demand start, WinDivert unchanged"
+    }
+
+    /// Возвращает канонический локальный endpoint для SID владельца.
+    ///
+    /// Сервис, установщик и CLI используют один источник имени канала;
+    /// вычисление имени из токена процесса запрещено.
+    pub fn pipe_endpoint(
+        &self,
+        owner_sid: &str,
+    ) -> Result<adpi_ipc::LocalEndpoint, adpi_ipc::AclError> {
+        adpi_ipc::LocalEndpoint::new(owner_sid)
+    }
+}
+
+/// Неизменяемый безопасный план удаления только AdaptiveDPI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceUninstallPlan;
+
+impl ServiceUninstallPlan {
+    /// Имя службы.
+    #[must_use]
+    pub const fn service_name(&self) -> &'static str {
+        "AdaptiveDPI"
+    }
+
+    /// Не удалять чужой WinDivert.
+    #[must_use]
+    pub const fn removes_windivert(&self) -> bool {
+        false
+    }
+
+    /// Не удалять zapret/winws.
+    #[must_use]
+    pub const fn removes_zapret(&self) -> bool {
+        false
+    }
+
+    /// Не менять маршруты.
+    #[must_use]
+    pub const fn removes_routes(&self) -> bool {
+        false
+    }
+
+    /// Не менять DNS.
+    #[must_use]
+    pub const fn removes_dns(&self) -> bool {
+        false
+    }
+
+    /// Человекочитаемое описание безопасного плана.
+    #[must_use]
+    pub const fn render(&self) -> &'static str {
+        "uninstall execution not implemented; plan: AdaptiveDPI only; WinDivert/zapret/routes/DNS unchanged"
+    }
+}

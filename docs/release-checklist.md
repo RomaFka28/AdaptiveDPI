@@ -1,0 +1,124 @@
+# Release checklist — AdaptiveDPI
+
+Релиз создаётся только из protected main по подтверждённому тегу. Агент не
+публикует релиз самостоятельно. Publication в scripts/release.ps1 отключена
+безусловно (-Publish бросает), пока не закрыты все gates ниже.
+
+## Текущий статус
+
+Task 16: **PARTIAL / BLOCKED**. Подготовка unsigned-манифеста реализована и
+проверяется; installer, подпись релиза, HTTPS transport, production trust,
+WinDivert trust anchor, LGPL-поставка и реальные runtime gates не реализованы.
+
+## Code / CI
+
+- [ ] Все Phase 0–3 задач merged через PR.
+- [ ] fmt, clippy -D warnings, test и GNU build зелёные.
+- [ ] PowerShell-скрипты проверены: self-test валидатора, temp-repo тест
+      provenance, fake-root тест rollback и static-тест release-blocked.txt.
+- [ ] Нет неизвестных Critical/Important findings.
+- [ ] README и CLI help соответствуют реализации.
+
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace
+    cargo build --release --workspace --locked --target x86_64-pc-windows-gnu
+    cargo metadata --offline --format-version 1 > $null
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate-release-manifest.ps1 -SelfTest
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-provenance.test.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-blocked.test.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/rollback-restore.test.ps1
+
+## Live / driver
+
+- [ ] Browser baseline Discord/YouTube/X/GitHub сохранён.
+- [ ] Mock/replay suite подтверждает unknown/malformed direct и отсутствие UDP-мутаций.
+- [ ] Согласованное WinDivert-окно выполнено с rollback.
+- [ ] Fail-open подтверждён на stop/kill/overflow/invalid config.
+- [ ] Soak/performance отчёт принят.
+
+Все пункты BLOCKED: реальное окно ещё не выполнялось.
+
+## Packaging / manifest
+
+- [ ] Версия в Cargo.toml совпадает с тегом vX.Y.Z и release.ps1.
+- [ ] Provenance: origin = github.com/RomaFka28/AdaptiveDPI, origin/main получен
+      fetch, и либо локальная main совпадает с origin/main, либо HEAD detached
+      ровно на теге vX.Y.Z и его коммит — предок origin/main. Отсутствующий
+      origin/main и shallow-клон отклоняются; сеть скрипт не проверяет, поэтому
+      перед запуском обязателен git fetch. Локальный refs/remotes/origin/main
+      можно подделать (git update-ref) или оставить устаревшим: это
+      вспомогательный gate, финальная гарантия — protected main и сборка релиза
+      в CI по тегу.
+- [ ] Дерево чистое, включая untracked files; тег ровно vX.Y.Z на HEAD.
+- [ ] Конфигурация провалидирована до упаковки.
+- [ ] Пакуются только артефакты текущего cargo build: stale exe, включая
+      adpi-service.exe от старой сборки, отклоняется, а не упаковывается.
+      Исполняемые имена ограничены adpi-cli.exe (обязателен) и adpi-service.exe,
+      набор берётся из compiler-artifact сообщений cargo; к нему добавляются
+      service.toml, domains.toml и strategies.toml.
+- [ ] release.json собран и проверен валидатором.
+- [ ] docs/release-notes.md заполнен под эту версию, а не оставлен шаблоном:
+      версия, дата, commit/tag, изменения, проверки, известные ограничения;
+      плейсхолдеры шаблона не остались.
+- [ ] Partial dist не остался после сбоя: удаляется только каталог, созданный
+      этим запуском, а ошибка очистки не подменяет исходную ошибку упаковки.
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z -CheckOnly
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate-release-manifest.ps1 -Path dist/X.Y.Z/release.json -AssetDirectory dist/X.Y.Z
+    Select-String -Path docs/release-notes.md -Pattern '<!-- vX.Y.Z -->|<!-- YYYY-MM-DD -->|<!-- SHA / vX.Y.Z -->'
+
+Локальное имя ветки main не доказывает remote protection. Скрипт проверяет, что
+локальный checkout совпадает с полученным origin/main (или что detached-коммит
+является его предком), но сама защита ветки остаётся свойством remote/CI. Этот
+локальный ref можно подделать (git update-ref) или оставить устаревшим; скрипт не
+ходит в сеть, поэтому provenance — вспомогательный gate, а финальная гарантия —
+protected main и сборка релиза в CI по тегу.
+
+- [ ] release.json подписан и проверен криптографическим verifier.
+      BLOCKED: ключа, pinned release key и verifier нет. -RequireSigned — это
+      fail-closed gate, а не проверка подписи: он намеренно отклоняет любой
+      манифест, включая placeholder, и не может быть пройден до появления
+      verifier. Shape-валидация (пункт «release.json собран и проверен
+      валидатором» выше) подпись не заменяет и не должна её изображать.
+
+## Updater contract
+
+- [ ] Asset contract имеет единственного producer — Task 16 `scripts/release.ps1`: flat-имена (`adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`, `strategies.toml`), оба бинарника из cargo `compiler-artifact`, `size` = длина упакованного файла (> 0).
+- [ ] Updater не дублирует packaging: он только валидирует контракт и устанавливает уже упакованные assets, включая замену `adpi-cli.exe` и `adpi-service.exe`.
+- [ ] Service не заменяется файлами, пока SCM не подтвердил остановку; ошибка опроса или неэффективный stop завершаются fail-closed.
+- [ ] Самообновление `adpi-cli.exe`: running image переименовывается в уникальный `.old`; если Windows не даёт переименовать — `SelfUpdateRequiresRestart` до изменения файлов.
+- [ ] Self-test failure откатывает previous version; автоматический backup живёт до успешного commit, затем ручной откат требует LKG-копию оператора.
+
+## Installer / licence / supply chain
+
+- [ ] Installer реализован и протестирован.
+      BLOCKED: кода установщика нет, есть только installer/README.md с политикой.
+- [ ] Installer скачивает официальный WinDivert только с официального сайта.
+      BLOCKED: нет загрузчика и проверки пакета.
+- [ ] Pinned publisher thumbprint и SHA-256 официального WinDivert-пакета.
+      BLOCKED: trust anchor не зафиксирован.
+- [ ] LGPL notice и source offer для WinDivert поставляются.
+      BLOCKED: notice/source offer отсутствуют.
+- [ ] Self-test failure откатывает previous version на реальной установке.
+      BLOCKED: реальный update/rollback не выполнялся.
+- [ ] WinDivert не обновляется auto-updater.
+- [ ] Uninstall не удаляет WinDivert/zapret и не меняет routes/DNS.
+- [ ] MIT для собственного кода; в git нет DLL/SYS/LIB/exe/log/secret/temp files.
+
+## Updates
+
+- [ ] Checksum/attestation verification проходит в реальном клиенте.
+      BLOCKED: production AttestationTrust — FailClosedTrust, HTTPS transport не
+      подключён, поэтому ни один релиз не принимается.
+- [ ] Отзыв опубликованного релиза выполнен по одной политике.
+      В GitHub нет состояния withdrawn: отзыв — это ручное удаление релиза или
+      перевод в draft/pre-release, после чего отдельно проверяется, что релиз не
+      остался «latest» (см. docs/rollback.md). Автоматического withdrawn нет.
+
+## Approval
+
+- [ ] Владелец подтвердил версию и тег.
+- [ ] Владелец подтвердил подпись и публикацию GitHub Release.
+- [ ] Все BLOCKED-пункты выше закрыты evidence, а не обещанием.

@@ -1,0 +1,35 @@
+# AdaptiveDPI — конфигурация сервиса.
+# Схема version = 1. Значения по умолчанию безопасны для MVP:
+# demand start, только IPv4 TCP 80/443, UDP/QUIC/IPv6 выключены,
+# автопереключение стратегий выключено до отдельной команды.
+version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = false
+quic = false
+ports = [80, 443]
+
+[queue]
+capacity = 4096
+batch_size = 64
+max_wait_micros = 2000
+
+[limits]
+start_mode = "demand"
+auto_switch = false
+max_switches_per_domain_per_hour = 6
+min_dwell_seconds = 60
+handshake_budget_micros = 5000
+
+# Обновления только из GitHub Releases с проверкой целостности и откатом.
+[limits.updates]
+mode = "automatic"
+source = "github_releases"
+
+[breaker]
+failures = 3
+window_seconds = 60
+cooldown_seconds = 60

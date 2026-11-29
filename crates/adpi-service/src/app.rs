@@ -1,0 +1,776 @@
+//! IPC dispatch surface for the AdaptiveDPI service.
+//!
+//! `dispatch` is pure with respect to the operating system: it maps a decoded
+//! `adpi_ipc::Request` to the `App` port and correlates the answer with the
+//! request id. The Windows named pipe transport only moves framed payloads
+//! through `dispatch_payload`, so the command routing is testable without a
+//! service, a driver or administrator rights.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use adpi_config::canonical_domain_pattern;
+use adpi_ipc::{
+    Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
+    MAX_FRAME_SIZE, PROTOCOL_VERSION,
+};
+use adpi_model::DomainName;
+use adpi_win::audit::{bound_tail, read_tail, LOG_TAIL_MAX_BYTES};
+use adpi_win::doctor::{
+    ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, ServiceCheck,
+};
+use adpi_win::metrics::LocalMetrics;
+use serde_json::{json, Value};
+
+use crate::service::{ServiceControl, ServiceError, ServiceHost, ServiceState};
+use crate::shutdown::ShutdownSignal;
+
+/// Результат команды `App`.
+pub type AppResult = Result<Value, ErrorPayload>;
+
+/// Уровень прав IPC-клиента, проверенный impersonation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// Владелец без членства в Administrators: только чтение.
+    ReadOnly,
+    /// Член Administrators: чтение и мутирующие команды.
+    Administrator,
+}
+
+impl Authority {
+    /// Строит authority из признака членства в Administrators.
+    #[must_use]
+    pub const fn from_admin(is_admin: bool) -> Self {
+        if is_admin {
+            Self::Administrator
+        } else {
+            Self::ReadOnly
+        }
+    }
+
+    /// Строит authority из проверенной идентичности IPC-клиента.
+    ///
+    /// Владение каналом не даёт права менять состояние: мутирующие команды
+    /// остаются доступны только членам Administrators. Отдельный конструктор
+    /// делает это правило явным и тестируемым на уровне identity -> policy.
+    #[must_use]
+    pub const fn from_identity(_is_owner: bool, is_admin: bool) -> Self {
+        Self::from_admin(is_admin)
+    }
+
+    /// Разрешены ли мутирующие команды.
+    #[must_use]
+    pub const fn can_mutate(self) -> bool {
+        matches!(self, Self::Administrator)
+    }
+}
+
+/// Возвращает true для команд, меняющих состояние или конфигурацию.
+#[must_use]
+pub fn command_requires_admin(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Config(ConfigCommand::Apply(_))
+            | Command::Domains(DomainCommand::Add(_) | DomainCommand::Remove(_))
+            | Command::Pause
+            | Command::Resume
+            | Command::Shutdown
+    )
+}
+
+/// Порт maintenance-переходов через SCM loop.
+///
+/// Реализация в сервисном бинарнике отправляет pause/resume в
+/// `adpi_win::service::ControlHandle`, поэтому `SetServiceStatus` и
+/// `ServiceHost` меняются одним `LifecycleDriver`.
+pub trait MaintenanceControl: Send + Sync {
+    /// Включает maintenance direct mode.
+    fn pause(&self) -> Result<(), String>;
+    /// Выключает maintenance direct mode.
+    fn resume(&self) -> Result<(), String>;
+}
+
+/// Порт команд сервиса.
+///
+/// Реализация не должна блокироваться на сетевых операциях и не должна
+/// загружать драйвер: IPC-поток обслуживает одного клиента за раз.
+pub trait App: Send + Sync {
+    /// Возвращает состояние сервиса и счётчики.
+    fn status(&self) -> AppResult;
+    /// Возвращает диагностику без изменения состояния.
+    fn doctor(&self) -> AppResult;
+    /// Проверяет или применяет конфигурацию.
+    fn config(&self, command: &ConfigCommand) -> AppResult;
+    /// Читает или изменяет правила доменов.
+    fn domains(&self, command: &DomainCommand) -> AppResult;
+    /// Включает maintenance direct mode.
+    fn pause(&self) -> AppResult;
+    /// Выключает maintenance direct mode.
+    fn resume(&self) -> AppResult;
+    /// Проверяет стратегию домена.
+    fn probe(&self, domain: &str) -> AppResult;
+    /// Возвращает последние строки локального лога.
+    fn log_tail(&self, lines: u32) -> AppResult;
+    /// Запрашивает терминальную остановку.
+    fn shutdown(&self) -> AppResult;
+}
+
+/// Строит структурированную ошибку с машинно-читаемым кодом.
+fn error(code: &str, message: impl Into<String>) -> ErrorPayload {
+    ErrorPayload {
+        code: code.to_owned(),
+        message: message.into(),
+    }
+}
+
+/// Канонизирует домен или wildcard тем же правилом, что и config-файлы.
+///
+/// Список доменов и работающий pipeline обязаны сравнивать одинаковые ключи,
+/// поэтому exact-домен и ведущий wildcard ("*.suffix") проходят через
+/// `canonical_domain_pattern`, а не через строгий `DomainName::parse`.
+fn canonical_domain(value: &str) -> Result<String, ErrorPayload> {
+    canonical_domain_pattern(value).map_err(|message| error("invalid_domain", message))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn protocol_code(error: &ProtocolError) -> &'static str {
+    match error {
+        ProtocolError::VersionMismatch { .. } | ProtocolError::InvalidVersion => "version_mismatch",
+        ProtocolError::UnknownCommand => "unknown_command",
+        ProtocolError::InvalidCommandShape(_) => "invalid_request",
+        ProtocolError::LimitExceeded { .. } => "limit_exceeded",
+        ProtocolError::FrameTooLarge { .. } => "frame_too_large",
+        ProtocolError::RequestIdMismatch { .. } => "request_mismatch",
+        ProtocolError::Transport { .. } => "transport",
+        ProtocolError::Closed => "transport_closed",
+        ProtocolError::Json(_) | ProtocolError::Truncated | ProtocolError::TrailingBytes => {
+            "invalid_request"
+        }
+    }
+}
+
+fn error_bytes(request_id: u64, code: &str, message: &str) -> Vec<u8> {
+    Response::error(request_id, code, message)
+        .to_json()
+        .map_or_else(|_| Vec::new(), String::into_bytes)
+}
+
+fn response_bytes(response: &Response) -> Vec<u8> {
+    match response.to_json() {
+        Ok(json) if json.len() <= MAX_FRAME_SIZE => json.into_bytes(),
+        Ok(_) => error_bytes(
+            response.request_id,
+            "response_too_large",
+            &format!("IPC response exceeds {MAX_FRAME_SIZE} bytes"),
+        ),
+        Err(_) => error_bytes(
+            response.request_id,
+            "internal",
+            "response serialization failed",
+        ),
+    }
+}
+
+fn peek_request_id(payload: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<Value>(payload)
+        .ok()?
+        .get("request_id")?
+        .as_u64()
+}
+
+/// Выполняет одну команду с полными правами (локальный CLI и тесты).
+#[must_use]
+pub fn dispatch(app: &dyn App, request: &Request) -> Response {
+    dispatch_for(app, request, Authority::Administrator)
+}
+
+/// Выполняет команду с учётом прав IPC-клиента.
+///
+/// Read-only владелец получает `access_denied` на config apply, мутации
+/// доменов, pause, resume и shutdown; сам `App` для запрещённой команды не
+/// вызывается.
+#[must_use]
+pub fn dispatch_for(app: &dyn App, request: &Request, authority: Authority) -> Response {
+    if command_requires_admin(&request.command) && !authority.can_mutate() {
+        return Response::error(
+            request.request_id,
+            "access_denied",
+            "command requires administrator rights",
+        );
+    }
+    let result = match &request.command {
+        Command::Status => app.status(),
+        Command::Doctor => app.doctor(),
+        Command::Config(command) => app.config(command),
+        Command::Domains(command) => app.domains(command),
+        Command::Pause => app.pause(),
+        Command::Resume => app.resume(),
+        Command::Probe(domain) => app.probe(domain),
+        Command::LogTail { lines } => app.log_tail(*lines),
+        Command::Shutdown => app.shutdown(),
+    };
+    match result {
+        Ok(value) => Response::success(request.request_id, value),
+        Err(payload) => Response {
+            version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            result: Err(payload),
+        },
+    }
+}
+
+/// Декодирует payload кадра, диспетчеризует команду и кодирует ответ.
+///
+/// Ошибки протокола (битый JSON, версия, лимит, неизвестная команда) не
+/// закрывают соединение: клиент получает структурированный ответ с тем же
+/// `request_id`, если его удалось прочитать.
+#[must_use]
+pub fn dispatch_payload(app: &dyn App, payload: &[u8]) -> Vec<u8> {
+    dispatch_payload_for(app, payload, Authority::Administrator)
+}
+
+/// Как `dispatch_payload`, но с учётом authority клиента.
+#[must_use]
+pub fn dispatch_payload_for(app: &dyn App, payload: &[u8], authority: Authority) -> Vec<u8> {
+    if payload.len() > MAX_FRAME_SIZE {
+        return error_bytes(
+            0,
+            "frame_too_large",
+            &format!("IPC payload exceeds {MAX_FRAME_SIZE} bytes"),
+        );
+    }
+    let request_id = peek_request_id(payload).unwrap_or(0);
+    let text = match std::str::from_utf8(payload) {
+        Ok(text) => text,
+        Err(_) => return error_bytes(request_id, "invalid_request", "IPC payload is not UTF-8"),
+    };
+    let request = match Request::from_json(text) {
+        Ok(request) => request,
+        Err(protocol_error) => {
+            return error_bytes(
+                request_id,
+                protocol_code(&protocol_error),
+                &protocol_error.to_string(),
+            )
+        }
+    };
+    response_bytes(&dispatch_for(app, &request, authority))
+}
+
+/// Детерминированный fake для тестов диспетчеризации.
+#[derive(Debug, Default)]
+pub struct FakeApp {
+    calls: Mutex<Vec<String>>,
+    domains: Mutex<BTreeSet<String>>,
+    oversized_status: bool,
+}
+
+impl FakeApp {
+    /// Создаёт пустой fake.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Возвращает fake, чей status превышает лимит ответного кадра.
+    #[must_use]
+    pub fn with_oversized_status() -> Self {
+        Self {
+            oversized_status: true,
+            ..Self::default()
+        }
+    }
+
+    /// Возвращает команды в порядке вызова.
+    #[must_use]
+    pub fn calls(&self) -> Vec<String> {
+        lock(&self.calls).clone()
+    }
+
+    fn record(&self, entry: impl Into<String>) {
+        lock(&self.calls).push(entry.into());
+    }
+
+    fn domains_json(&self) -> Value {
+        let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
+        json!({
+            "domains": domains,
+            "count": domains.len(),
+            "storage": "memory_only",
+            "applied": false,
+            "reason": "domain rules are stored in memory; the packet pipeline is not attached in this build"
+        })
+    }
+}
+
+impl App for FakeApp {
+    fn status(&self) -> AppResult {
+        self.record("status");
+        if self.oversized_status {
+            return Ok(json!({ "payload": "x".repeat(MAX_FRAME_SIZE + 1) }));
+        }
+        Ok(json!({ "state": "running" }))
+    }
+
+    fn doctor(&self) -> AppResult {
+        self.record("doctor");
+        Ok(json!({ "service": "running" }))
+    }
+
+    fn config(&self, command: &ConfigCommand) -> AppResult {
+        match command {
+            ConfigCommand::Validate => self.record("config_validate"),
+            ConfigCommand::Apply(path) => self.record(format!("config_apply:{path}")),
+        }
+        Ok(json!({ "accepted": true }))
+    }
+
+    fn domains(&self, command: &DomainCommand) -> AppResult {
+        match command {
+            DomainCommand::List => self.record("domains_list"),
+            DomainCommand::Add(domain) => {
+                self.record(format!("domains_add:{domain}"));
+                lock(&self.domains).insert(domain.clone());
+            }
+            DomainCommand::Remove(domain) => {
+                self.record(format!("domains_remove:{domain}"));
+                lock(&self.domains).remove(domain);
+            }
+        }
+        Ok(self.domains_json())
+    }
+
+    fn pause(&self) -> AppResult {
+        self.record("pause");
+        Ok(json!({ "paused": true }))
+    }
+
+    fn resume(&self) -> AppResult {
+        self.record("resume");
+        Ok(json!({ "paused": false }))
+    }
+
+    fn probe(&self, domain: &str) -> AppResult {
+        self.record(format!("probe:{domain}"));
+        if domain == "denied.example" {
+            return Err(error("probe_failed", "domain is excluded by policy"));
+        }
+        Ok(json!({ "domain": domain, "strategy": "direct" }))
+    }
+
+    fn log_tail(&self, lines: u32) -> AppResult {
+        self.record(format!("log_tail:{lines}"));
+        Ok(json!({ "lines": [], "requested": lines }))
+    }
+
+    fn shutdown(&self) -> AppResult {
+        self.record("shutdown");
+        Ok(json!({ "shutdown": true }))
+    }
+}
+
+/// Команды SCM, не требующие драйвера.
+#[derive(Debug, Default)]
+struct LocalControl {
+    calls: usize,
+}
+
+impl ServiceControl for LocalControl {
+    fn start(&mut self) -> Result<(), ServiceError> {
+        self.calls += 1;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), ServiceError> {
+        self.calls += 1;
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> Result<(), ServiceError> {
+        self.calls += 1;
+        Ok(())
+    }
+
+    /// Локальный режим не имеет handle к SCM: вызывающий код живёт в самом
+    /// сервисном процессе, поэтому реальное состояние — Running. Updater с
+    /// таким control-ом обязан отказаться от замены файлов: stop здесь ничего
+    /// не останавливает, и следующий query снова вернёт Running.
+    fn query_state(&mut self) -> Result<ServiceState, ServiceError> {
+        Ok(ServiceState::Running)
+    }
+}
+
+/// Реализация `App` для сервисного процесса.
+pub struct ServiceApp {
+    host: Mutex<ServiceHost<LocalControl>>,
+    maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
+    domains: Mutex<BTreeSet<String>>,
+    log: Mutex<VecDeque<String>>,
+    log_dir: Option<PathBuf>,
+    shutdown: ShutdownSignal,
+    started: Instant,
+    pipe: Option<String>,
+    ipc_requests: AtomicUsize,
+    metrics: LocalMetrics,
+}
+
+impl ServiceApp {
+    /// Создаёт остановленный сервис с необязательным именем pipe для Doctor.
+    #[must_use]
+    pub fn new(pipe: Option<String>) -> Self {
+        Self {
+            host: Mutex::new(ServiceHost::new(LocalControl::default())),
+            maintenance: Mutex::new(None),
+            domains: Mutex::new(BTreeSet::new()),
+            log: Mutex::new(VecDeque::new()),
+            log_dir: None,
+            shutdown: ShutdownSignal::new(),
+            started: Instant::now(),
+            pipe,
+            ipc_requests: AtomicUsize::new(0),
+            metrics: LocalMetrics::new(),
+        }
+    }
+
+    /// Подключает SCM-backed maintenance control.
+    ///
+    /// Вызывается сервисным бинарником до начала IPC-обслуживания. Без него
+    /// pause/resume меняют только локальное состояние (тесты и локальный
+    /// режим), что честно отражено в статусе.
+    pub fn attach_maintenance(&self, control: Arc<dyn MaintenanceControl>) {
+        *lock(&self.maintenance) = Some(control);
+    }
+
+    /// Подключает каталог rolling-лога аудита.
+    ///
+    /// После этого `log_tail` читает тот же файл, в который пишет
+    /// [`adpi_win::audit::AuditLogger`], а не отдельный буфер процесса.
+    #[must_use]
+    pub fn with_log_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.log_dir = Some(directory.into());
+        self
+    }
+
+    /// Возвращает каталог rolling-лога, если он подключён.
+    #[must_use]
+    pub fn log_dir(&self) -> Option<&Path> {
+        self.log_dir.as_deref()
+    }
+
+    /// Возвращает сигнал остановки, который наблюдает IPC-сервер.
+    #[must_use]
+    pub fn shutdown_signal(&self) -> ShutdownSignal {
+        self.shutdown.clone()
+    }
+
+    /// Возвращает true после команды `shutdown`.
+    #[must_use]
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown.is_requested()
+    }
+
+    /// Возвращает handle локальных метрик процесса.
+    ///
+    /// Клоны разделяют состояние, поэтому будущая production-композиция
+    /// сможет писать в тот же снимок, который отдаёт `status`. Сам сервис
+    /// Pipeline, Selector и WinDivert не создаёт: до появления композиции
+    /// счётчики остаются нулевыми и не выдаются за данные драйвера.
+    #[must_use]
+    pub fn metrics(&self) -> LocalMetrics {
+        self.metrics.clone()
+    }
+
+    /// Переводит сервис в Running по запросу SCM.
+    pub fn service_start(&self) -> Result<(), ServiceError> {
+        lock(&self.host).start()?;
+        self.record("service started");
+        Ok(())
+    }
+
+    /// Останавливает сервис по запросу SCM.
+    pub fn service_stop(&self) -> Result<(), ServiceError> {
+        lock(&self.host).stop()?;
+        self.record("service stopped");
+        Ok(())
+    }
+
+    /// Выполняет терминальную остановку по запросу SCM.
+    pub fn service_shutdown(&self) -> Result<(), ServiceError> {
+        lock(&self.host).shutdown()?;
+        self.shutdown.request();
+        self.record("service shutdown");
+        Ok(())
+    }
+
+    /// Включает maintenance direct mode по запросу SCM.
+    pub fn service_pause(&self) -> Result<(), ServiceError> {
+        lock(&self.host).pause()?;
+        self.record("maintenance mode enabled");
+        Ok(())
+    }
+
+    /// Выключает maintenance direct mode по запросу SCM.
+    pub fn service_resume(&self) -> Result<(), ServiceError> {
+        lock(&self.host).resume()?;
+        self.record("maintenance mode disabled");
+        Ok(())
+    }
+
+    /// Учитывает один обработанный IPC-запрос.
+    pub fn note_ipc_request(&self) {
+        self.ipc_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Добавляет строку в ограниченный локальный лог.
+    pub fn record(&self, message: impl Into<String>) {
+        let mut log = lock(&self.log);
+        log.push_back(format!("t={} {}", now_unix(), message.into()));
+        while log.len() > 1_000 {
+            log.pop_front();
+        }
+    }
+
+    fn status_json(&self) -> Value {
+        let paused;
+        let state = {
+            let host = lock(&self.host);
+            paused = host.state() == ServiceState::Paused;
+            state_name(host.state())
+        };
+        // metrics — локальные счётчики процесса, а не свидетельство живого
+        // драйвера. driver_composition=false прямо говорит, что production
+        // Pipeline/Selector/WinDivert в этом билде не собраны, поэтому нули
+        // честны и не должны читаться как «потерь не было».
+        json!({
+            "service": "AdaptiveDPI",
+            "version": env!("CARGO_PKG_VERSION"),
+            "state": state,
+            "paused": paused,
+            "uptime_secs": self.started.elapsed().as_secs(),
+            "domains": lock(&self.domains).len(),
+            "ipc_requests": self.ipc_requests.load(Ordering::Relaxed),
+            "pipe": self.pipe,
+            "windivert": "not_loaded",
+            // Traffic is not shaped by this build: the packet pipeline and the
+            // WinDivert composition are not attached. Status must not imply
+            // that domain rules are enforced on the wire.
+            "pipeline": "not_attached",
+            "applied": false,
+            "metrics": {
+                "scope": "local_counters",
+                "driver_composition": false,
+                "snapshot": self.metrics.snapshot(),
+            },
+        })
+    }
+
+    fn domains_json(&self) -> Value {
+        let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
+        json!({
+            "domains": domains,
+            "count": domains.len(),
+            "storage": "memory_only",
+            "applied": false,
+            "reason": "domain rules are stored in memory; the packet pipeline is not attached in this build"
+        })
+    }
+
+    fn lifecycle_error(failure: ServiceError) -> ErrorPayload {
+        error("service_state", failure.to_string())
+    }
+
+    fn status_with_maintenance(&self, scope: &str) -> Value {
+        let mut status = self.status_json();
+        status["maintenance_scope"] = Value::String(scope.to_owned());
+        status
+    }
+}
+
+/// Возвращает Unix-миллисекунды из строки `t=<secs> message`.
+fn memory_timestamp(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix("t=")?;
+    let (seconds, _) = rest.split_once(' ')?;
+    seconds
+        .parse::<u64>()
+        .ok()
+        .map(|value| value.saturating_mul(1_000))
+}
+
+/// Возвращает `timestamp_ms` из JSON-строки аудита, если она целая.
+fn json_timestamp(line: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(line)
+        .ok()?
+        .get("timestamp_ms")?
+        .as_u64()
+}
+
+fn state_name(state: ServiceState) -> &'static str {
+    match state {
+        ServiceState::Stopped => "stopped",
+        ServiceState::Running => "running",
+        ServiceState::Paused => "paused",
+        ServiceState::Stopping => "stopping",
+    }
+}
+
+impl App for ServiceApp {
+    fn status(&self) -> AppResult {
+        Ok(self.status_json())
+    }
+
+    fn doctor(&self) -> AppResult {
+        // Служба знает только собственное состояние. Драйвер, конфигурацию,
+        // конфликты и fail-open она не наблюдает, поэтому непроверенное
+        // остаётся неизвестным, а не выдаётся за успех.
+        let service = match lock(&self.host).state() {
+            ServiceState::Running => ServiceCheck::Running,
+            ServiceState::Paused => ServiceCheck::Paused,
+            ServiceState::Stopped | ServiceState::Stopping => ServiceCheck::Stopped,
+        };
+        let report = DoctorReport {
+            service,
+            driver: DriverCheck::Unknown,
+            config: ConfigCheck::Unknown,
+            conflicts: ConflictReport::default(),
+            fail_open: FailOpenCheck::Unknown,
+        };
+        serde_json::to_value(report)
+            .map_err(|_| error("internal", "doctor report serialization failed"))
+    }
+
+    fn config(&self, command: &ConfigCommand) -> AppResult {
+        match command {
+            ConfigCommand::Validate => Err(error(
+                "config_path_required",
+                "config validate needs a directory and is served by the local CLI",
+            )),
+            ConfigCommand::Apply(_) => Err(error(
+                "config_apply_unavailable",
+                "configuration reload is not wired to the pipeline in this build",
+            )),
+        }
+    }
+
+    fn domains(&self, command: &DomainCommand) -> AppResult {
+        match command {
+            DomainCommand::List => {}
+            DomainCommand::Add(domain) => {
+                let domain = canonical_domain(domain)?;
+                lock(&self.domains).insert(domain);
+            }
+            DomainCommand::Remove(domain) => {
+                let domain = canonical_domain(domain)?;
+                lock(&self.domains).remove(&domain);
+            }
+        }
+        Ok(self.domains_json())
+    }
+
+    fn pause(&self) -> AppResult {
+        let control = lock(&self.maintenance).clone();
+        let scope = if control.is_some() {
+            "scm"
+        } else {
+            "local_state_only"
+        };
+        match control {
+            Some(control) => control
+                .pause()
+                .map_err(|message| error("service_state", message))?,
+            None => self.service_pause().map_err(Self::lifecycle_error)?,
+        }
+        Ok(self.status_with_maintenance(scope))
+    }
+
+    fn resume(&self) -> AppResult {
+        let control = lock(&self.maintenance).clone();
+        let scope = if control.is_some() {
+            "scm"
+        } else {
+            "local_state_only"
+        };
+        match control {
+            Some(control) => control
+                .resume()
+                .map_err(|message| error("service_state", message))?,
+            None => self.service_resume().map_err(Self::lifecycle_error)?,
+        }
+        Ok(self.status_with_maintenance(scope))
+    }
+
+    fn probe(&self, domain: &str) -> AppResult {
+        let domain = DomainName::parse(domain)
+            .map_err(|error| self::error("invalid_domain", error.to_string()))?;
+        Err(error(
+            "probe_unavailable",
+            format!(
+                "live strategy probe for {} requires the packet pipeline, which is not attached in this build",
+                domain.as_str()
+            ),
+        ))
+    }
+
+    fn log_tail(&self, lines: u32) -> AppResult {
+        let requested = usize::try_from(lines).unwrap_or(usize::MAX);
+        let mut available = 0usize;
+        let mut unreadable = 0usize;
+        let mut merged: Vec<(Option<u64>, String)> = Vec::new();
+
+        let memory_used = {
+            let log = lock(&self.log);
+            available += log.len();
+            for line in log.iter().rev().take(requested).rev() {
+                merged.push((memory_timestamp(line), line.clone()));
+            }
+            !log.is_empty()
+        };
+
+        let rolling_used = match &self.log_dir {
+            Some(directory) => {
+                let tail = read_tail(directory, lines);
+                available += tail.available;
+                unreadable += tail.unreadable;
+                for line in tail.lines {
+                    merged.push((json_timestamp(&line), line));
+                }
+                tail.available > 0
+            }
+            None => false,
+        };
+
+        // Сначала известные метки времени по возрастанию, затем строки без
+        // метки (например, оборванный JSON) — они самые свежие в файле.
+        merged.sort_by_key(|(timestamp, _)| (timestamp.is_none(), timestamp.unwrap_or(0)));
+        let lines: Vec<String> = merged.into_iter().map(|(_, line)| line).collect();
+        let selected = bound_tail(&lines, requested, LOG_TAIL_MAX_BYTES);
+        let source = match (memory_used, rolling_used) {
+            (true, true) => "memory+rolling_log",
+            (false, true) => "rolling_log",
+            _ => "memory",
+        };
+
+        Ok(json!({
+            "lines": selected,
+            "available": available,
+            "source": source,
+            "unreadable": unreadable,
+        }))
+    }
+
+    fn shutdown(&self) -> AppResult {
+        self.service_shutdown().map_err(Self::lifecycle_error)?;
+        Ok(json!({ "status": "shutdown_requested" }))
+    }
+}

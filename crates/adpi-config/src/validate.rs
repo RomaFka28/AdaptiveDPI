@@ -1,0 +1,743 @@
+//! Semantic validation for a candidate configuration bundle.
+//!
+//! Validation runs before any file is replaced. It rejects unsupported schema
+//! versions, unsafe MVP settings, out-of-range thresholds, an empty allowlist
+//! and domain rules that reference unknown or disabled strategies.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use adpi_model::DomainName;
+
+use crate::schema::{
+    valid_domain_pattern, ConfigBundle, DomainRule, StrategyConfig, UpdateMode, UpdateSource,
+    MVP_TCP_PORTS, SCHEMA_VERSION,
+};
+use crate::{ConfigWarning, RuleAction, StartMode};
+
+/// Machine-readable category of a validation issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationCode {
+    /// The document declares a schema version this build does not understand.
+    UnsupportedVersion,
+    /// A numeric threshold is outside its accepted range.
+    ThresholdOutOfRange,
+    /// The filter or queue settings would widen capture beyond the MVP.
+    InvalidFilter,
+    /// IPv4 TCP only is required; UDP, QUIC or IPv6 were requested.
+    UnsafeTransport,
+    /// The service was configured to start automatically.
+    UnsafeStartMode,
+    /// Automatic strategy switching was requested in configuration.
+    UnsafeAutoSwitch,
+    /// The update policy does not use automatic GitHub Releases.
+    UnsafeUpdatePolicy,
+    /// No allow rule is present.
+    EmptyAllowlist,
+    /// A rule references a strategy that is absent or disabled.
+    UnknownStrategy,
+    /// Two strategies share one identifier.
+    DuplicateStrategy,
+    /// A strategy identifier has an unsupported shape.
+    InvalidStrategyId,
+    /// A domain rule has no strategy candidate.
+    MissingStrategyCandidates,
+    /// A domain pattern is not a valid exact domain or wildcard suffix.
+    InvalidPattern,
+    /// A strategy identifier has no registered parameter schema.
+    UnknownStrategyId,
+    /// A required parameter is absent from a strategy profile.
+    MissingStrategyParameter,
+    /// A strategy profile declares a parameter its schema does not define.
+    UnknownStrategyParameter,
+    /// A parameter has the wrong type, an invalid value or a value out of range.
+    InvalidStrategyParameter,
+}
+
+/// One rejected property of a candidate configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationIssue {
+    code: ValidationCode,
+    field: String,
+    message: String,
+}
+
+impl ValidationIssue {
+    /// Returns the issue category.
+    #[must_use]
+    pub fn code(&self) -> ValidationCode {
+        self.code
+    }
+
+    /// Returns the dotted field path of the offending value.
+    #[must_use]
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// Returns the operator-facing explanation.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// Collection of every issue found in one candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationError {
+    issues: Vec<ValidationIssue>,
+}
+
+impl ValidationError {
+    /// Returns all findings in discovery order.
+    #[must_use]
+    pub fn issues(&self) -> &[ValidationIssue] {
+        &self.issues
+    }
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} problem(s)", self.issues.len())?;
+        for issue in &self.issues {
+            write!(f, "; {}: {}", issue.field, issue.message)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+/// Validates a candidate bundle.
+///
+/// Returns warnings for accepted settings that may be inert at runtime, such
+/// as a split offset larger than one typical MTU payload. Schema migration
+/// warnings are produced elsewhere and merged by the store.
+pub fn validate_bundle(bundle: &ConfigBundle) -> Result<Vec<ConfigWarning>, ValidationError> {
+    let mut issues = Vec::new();
+    let mut warnings = Vec::new();
+
+    validate_service(bundle, &mut issues);
+    validate_strategies(&bundle.strategies, &mut issues, &mut warnings);
+    validate_domains(&bundle.domains, &bundle.strategies, &mut issues);
+
+    if issues.is_empty() {
+        Ok(warnings)
+    } else {
+        Err(ValidationError { issues })
+    }
+}
+
+fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
+    let service = &bundle.service;
+
+    if service.version != SCHEMA_VERSION {
+        push(
+            issues,
+            ValidationCode::UnsupportedVersion,
+            "service.version",
+            format!(
+                "expected schema version {SCHEMA_VERSION}, found {}",
+                service.version
+            ),
+        );
+    }
+
+    let filter = &service.filter;
+    if !filter.ipv4 || !filter.tcp {
+        push(
+            issues,
+            ValidationCode::UnsafeTransport,
+            "service.filter",
+            "the MVP requires IPv4 TCP capture",
+        );
+    }
+    if filter.ipv6 || filter.udp || filter.quic {
+        push(
+            issues,
+            ValidationCode::UnsafeTransport,
+            "service.filter",
+            "IPv6, UDP and QUIC are excluded from the MVP",
+        );
+    }
+    if filter.ports.is_empty() {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.filter.ports",
+            "at least one TCP port is required",
+        );
+    }
+    let mut seen_ports = BTreeSet::new();
+    for port in &filter.ports {
+        if !MVP_TCP_PORTS.contains(port) {
+            push(
+                issues,
+                ValidationCode::InvalidFilter,
+                "service.filter.ports",
+                format!("port {port} is not part of the IPv4 TCP 80/443 MVP"),
+            );
+        }
+        if !seen_ports.insert(*port) {
+            push(
+                issues,
+                ValidationCode::InvalidFilter,
+                "service.filter.ports",
+                format!("port {port} is listed more than once"),
+            );
+        }
+    }
+
+    let queue = &service.queue;
+    if !(64..=65_536).contains(&queue.capacity) {
+        push_threshold(issues, "service.queue.capacity", queue.capacity, 64, 65_536);
+    }
+    if queue.batch_size == 0 || queue.batch_size > queue.capacity {
+        push(
+            issues,
+            ValidationCode::ThresholdOutOfRange,
+            "service.queue.batch_size",
+            format!(
+                "batch size {} must be between 1 and queue capacity {}",
+                queue.batch_size, queue.capacity
+            ),
+        );
+    }
+    if !(1..=20_000).contains(&queue.max_wait_micros) {
+        push_threshold(
+            issues,
+            "service.queue.max_wait_micros",
+            queue.max_wait_micros,
+            1,
+            20_000,
+        );
+    }
+
+    let limits = &service.limits;
+    if limits.start_mode != StartMode::Demand {
+        push(
+            issues,
+            ValidationCode::UnsafeStartMode,
+            "service.limits.start_mode",
+            "the service must use demand start; boot autostart is disabled",
+        );
+    }
+    if limits.auto_switch {
+        push(
+            issues,
+            ValidationCode::UnsafeAutoSwitch,
+            "service.limits.auto_switch",
+            "automatic strategy switching is disabled until a separate command enables it",
+        );
+    }
+    if limits.updates.mode != UpdateMode::Automatic
+        || limits.updates.source != UpdateSource::GitHubReleases
+    {
+        push(
+            issues,
+            ValidationCode::UnsafeUpdatePolicy,
+            "service.limits.updates",
+            "updates must be automatic and sourced from GitHub Releases",
+        );
+    }
+    if !(1..=60).contains(&limits.max_switches_per_domain_per_hour) {
+        push_threshold(
+            issues,
+            "service.limits.max_switches_per_domain_per_hour",
+            limits.max_switches_per_domain_per_hour,
+            1,
+            60,
+        );
+    }
+    if !(10..=3_600).contains(&limits.min_dwell_seconds) {
+        push_threshold(
+            issues,
+            "service.limits.min_dwell_seconds",
+            limits.min_dwell_seconds,
+            10,
+            3_600,
+        );
+    }
+    if !(100..=50_000).contains(&limits.handshake_budget_micros) {
+        push_threshold(
+            issues,
+            "service.limits.handshake_budget_micros",
+            limits.handshake_budget_micros,
+            100,
+            50_000,
+        );
+    }
+
+    let breaker = &service.breaker;
+    if !(1..=20).contains(&breaker.failures) {
+        push_threshold(issues, "service.breaker.failures", breaker.failures, 1, 20);
+    }
+    if !(1..=600).contains(&breaker.window_seconds) {
+        push_threshold(
+            issues,
+            "service.breaker.window_seconds",
+            breaker.window_seconds,
+            1,
+            600,
+        );
+    }
+    if !(1..=3_600).contains(&breaker.cooldown_seconds) {
+        push_threshold(
+            issues,
+            "service.breaker.cooldown_seconds",
+            breaker.cooldown_seconds,
+            1,
+            3_600,
+        );
+    }
+}
+
+fn validate_strategies(
+    strategies: &[StrategyConfig],
+    issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let mut seen = BTreeSet::new();
+    for (index, strategy) in strategies.iter().enumerate() {
+        let field = format!("strategies[{index}].id");
+        if !valid_strategy_id(strategy.id.as_str()) {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyId,
+                field.clone(),
+                format!(
+                    "strategy id {:?} must use lowercase ASCII letters, digits, '-' or '_'",
+                    strategy.id.as_str()
+                ),
+            );
+        }
+        if !seen.insert(strategy.id.as_str()) {
+            push(
+                issues,
+                ValidationCode::DuplicateStrategy,
+                field.clone(),
+                format!("strategy id {} is declared more than once", strategy.id),
+            );
+        }
+        if !(1..=100).contains(&strategy.cost) {
+            push_threshold(
+                issues,
+                format!("strategies[{index}].cost"),
+                strategy.cost,
+                1,
+                100,
+            );
+        }
+        if valid_strategy_id(strategy.id.as_str()) {
+            match parameter_specs(strategy.id.as_str()) {
+                Some(specs) => validate_parameters(index, strategy, specs, issues, warnings),
+                None => {
+                    let mut message = format!(
+                        "strategy id {} has no registered parameter schema",
+                        strategy.id
+                    );
+                    if let Some(hint) = retired_strategy_hint(strategy.id.as_str()) {
+                        message.push_str(": ");
+                        message.push_str(hint);
+                    }
+                    push(issues, ValidationCode::UnknownStrategyId, field, message);
+                }
+            }
+        }
+    }
+}
+
+/// Ranges mirrored from the Task 6 profile constructors.
+///
+/// The configuration crate does not depend on adpi-strategies; these constants
+/// track TlsRecordSplitProfile::MAX_SPLIT_AT, TcpSplitProfile::MAX_SPLIT_AT and
+/// FakeTlsProfile::MAX_TTL.
+const TLS_RECORD_SPLIT_MAX: u64 = 16_384;
+const TCP_SPLIT_MAX: u64 = 65_495;
+const FAKE_TLS_MAX_TTL: u64 = 8;
+/// Split offsets above the payload of one ordinary 1500-byte IPv4 frame are
+/// accepted, because a large ClientHello or HTTP head can exceed it, but on
+/// normal paths the profile never sees that much data and falls back to direct.
+///
+/// `1_448 = 1500 MTU - 20 IPv4 header - 32 TCP header with timestamp options`
+/// is the largest TCP payload a single segment normally has.
+const TYPICAL_SPLIT_OFFSET_MAX: u64 = 1_448;
+/// `tls_split` counts from the TLS record payload, which starts after the
+/// five-byte record header, and the split must leave at least one byte:
+/// `1_448 - 5 - 1 = 1_442` is the largest useful offset on the same path.
+const TLS_SPLIT_OFFSET_USEFUL_MAX: u64 = 1_442;
+
+/// Returns the documented `split_offset` boundary for one ordinary
+/// 1500-byte IPv4 frame; offsets above it are reported as possibly inert.
+///
+/// `tls_split` subtracts the record header and its required tail; the other
+/// split profiles count from the TCP payload and use the payload boundary.
+fn typical_split_offset_max(id: &str) -> u64 {
+    if id == "tls_split" {
+        TLS_SPLIT_OFFSET_USEFUL_MAX
+    } else {
+        TYPICAL_SPLIT_OFFSET_MAX
+    }
+}
+
+enum ParameterKind {
+    Integer { min: u64, max: u64 },
+    Domain,
+}
+
+struct ParameterSpec {
+    name: &'static str,
+    kind: ParameterKind,
+    required: bool,
+}
+
+const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
+    name: "split_offset",
+    kind: ParameterKind::Integer {
+        min: 1,
+        max: TLS_RECORD_SPLIT_MAX,
+    },
+    required: true,
+}];
+
+const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "fake_host",
+        kind: ParameterKind::Domain,
+        required: true,
+    },
+    ParameterSpec {
+        name: "ttl",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_TTL,
+        },
+        required: true,
+    },
+];
+
+const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
+    name: "split_offset",
+    kind: ParameterKind::Integer {
+        min: 1,
+        max: TCP_SPLIT_MAX,
+    },
+    required: true,
+}];
+
+/// Registry of profiles implemented by the adpi-strategies crate.
+///
+/// An id outside this list fails validation instead of being accepted and then
+/// silently ignored by the runtime. tls_disorder and repeat are therefore
+/// unavailable until a strategy actually consumes them; their diagnostics use
+/// the retired-name hints below.
+fn parameter_specs(id: &str) -> Option<&'static [ParameterSpec]> {
+    match id {
+        "tls_split" => Some(TLS_SPLIT_PARAMETERS),
+        "tls_fake_sni" => Some(TLS_FAKE_SNI_PARAMETERS),
+        "http_host_split" => Some(HTTP_HOST_SPLIT_PARAMETERS),
+        _ => None,
+    }
+}
+
+/// Strategy ids that appeared in the earlier alpha catalog but never had a
+/// runtime implementation.
+///
+/// Validation still fails closed for them, but the diagnostic names the
+/// compatibility break instead of reporting a generic unknown id, because the
+/// previously shipped `strategies.toml` declared `tls_disorder`.
+const RETIRED_STRATEGY_IDS: &[(&str, &str)] = &[(
+    "tls_disorder",
+    "tls_disorder was listed in the earlier alpha catalog but never had a runtime implementation, so it never changed traffic; remove the strategy and its strategy_candidates entries",
+)];
+
+/// Parameters that the earlier alpha schema accepted but never implemented.
+/// Removing them preserves behaviour because they never affected a packet.
+const RETIRED_PARAMETERS: &[(&str, &str)] = &[(
+    "repeat",
+    "repeat was accepted by the earlier alpha schema but never implemented; removing it does not change behaviour",
+)];
+
+/// Returns the compatibility explanation for a retired strategy id.
+fn retired_strategy_hint(id: &str) -> Option<&'static str> {
+    RETIRED_STRATEGY_IDS
+        .iter()
+        .find(|(retired, _)| *retired == id)
+        .map(|(_, hint)| *hint)
+}
+
+/// Returns the compatibility explanation for a retired parameter name.
+fn retired_parameter_hint(name: &str) -> Option<&'static str> {
+    RETIRED_PARAMETERS
+        .iter()
+        .find(|(retired, _)| *retired == name)
+        .map(|(_, hint)| *hint)
+}
+
+fn validate_parameters(
+    index: usize,
+    strategy: &StrategyConfig,
+    specs: &[ParameterSpec],
+    issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    for (name, value) in &strategy.parameters {
+        if contains_non_finite(value) {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                parameter_field(index, name),
+                format!("parameter {name} must be a finite value"),
+            );
+        }
+        if !specs.iter().any(|spec| spec.name == name) {
+            let expected: Vec<&str> = specs.iter().map(|spec| spec.name).collect();
+            let mut message = format!(
+                "parameter {name} is not supported by {}; expected {}",
+                strategy.id,
+                expected.join(", ")
+            );
+            if let Some(hint) = retired_parameter_hint(name) {
+                message.push_str(": ");
+                message.push_str(hint);
+            }
+            push(
+                issues,
+                ValidationCode::UnknownStrategyParameter,
+                parameter_field(index, name),
+                message,
+            );
+        }
+    }
+
+    for spec in specs {
+        match strategy.parameters.get(spec.name) {
+            None if spec.required => push(
+                issues,
+                ValidationCode::MissingStrategyParameter,
+                parameter_field(index, spec.name),
+                format!(
+                    "required parameter {} is missing for strategy {}",
+                    spec.name, strategy.id
+                ),
+            ),
+            None => {}
+            Some(value) => {
+                validate_parameter_value(index, strategy, spec, value, issues, warnings);
+            }
+        }
+    }
+}
+
+fn validate_parameter_value(
+    index: usize,
+    strategy: &StrategyConfig,
+    spec: &ParameterSpec,
+    value: &toml::Value,
+    issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let field = parameter_field(index, spec.name);
+    match &spec.kind {
+        ParameterKind::Integer { min, max } => match value {
+            toml::Value::Integer(number) => {
+                let in_range =
+                    u64::try_from(*number).is_ok_and(|number| (*min..=*max).contains(&number));
+                if !in_range {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field,
+                        format!(
+                            "parameter {} must be an integer between {min} and {max}, found {number}",
+                            spec.name
+                        ),
+                    );
+                } else if spec.name == "split_offset"
+                    && u64::try_from(*number)
+                        .is_ok_and(|offset| offset > typical_split_offset_max(strategy.id.as_str()))
+                {
+                    let limit = typical_split_offset_max(strategy.id.as_str());
+                    warnings.push(ConfigWarning::new(
+                        "strategy.split_offset_above_typical_mtu",
+                        format!(
+                            "strategy {} split_offset {number} exceeds the {limit}-byte limit for one ordinary 1500-byte MTU payload; on ordinary paths the offset is inert and the strategy falls back to direct",
+                            strategy.id
+                        ),
+                    ));
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be an integer between {min} and {max}, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::Domain => match value {
+            toml::Value::String(text) => {
+                if let Err(error) = DomainName::parse(text) {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field,
+                        format!("parameter {} is not a valid domain: {error}", spec.name),
+                    );
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be a domain string, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+    }
+}
+
+fn parameter_field(index: usize, name: &str) -> String {
+    format!("strategies[{index}].parameters.{name}")
+}
+
+fn toml_type(value: &toml::Value) -> &'static str {
+    match value {
+        toml::Value::String(_) => "a string",
+        toml::Value::Integer(_) => "an integer",
+        toml::Value::Float(_) => "a float",
+        toml::Value::Boolean(_) => "a boolean",
+        toml::Value::Datetime(_) => "a datetime",
+        toml::Value::Array(_) => "an array",
+        toml::Value::Table(_) => "a table",
+    }
+}
+
+fn contains_non_finite(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Float(number) => !number.is_finite(),
+        toml::Value::Array(items) => items.iter().any(contains_non_finite),
+        toml::Value::Table(table) => table.values().any(contains_non_finite),
+        _ => false,
+    }
+}
+
+fn validate_domains(
+    domains: &[DomainRule],
+    strategies: &[StrategyConfig],
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let known: BTreeSet<&str> = strategies.iter().map(|item| item.id.as_str()).collect();
+    let enabled: BTreeSet<&str> = strategies
+        .iter()
+        .filter(|item| item.enabled)
+        .map(|item| item.id.as_str())
+        .collect();
+
+    let mut allow_rules = 0_usize;
+    for (index, rule) in domains.iter().enumerate() {
+        if !valid_domain_pattern(&rule.pattern) {
+            push(
+                issues,
+                ValidationCode::InvalidPattern,
+                format!("domains[{index}].pattern"),
+                format!("domain pattern {:?} is not valid", rule.pattern),
+            );
+        }
+
+        if rule.action == RuleAction::Allow {
+            allow_rules += 1;
+            if rule.strategy_candidates.is_empty() {
+                push(
+                    issues,
+                    ValidationCode::MissingStrategyCandidates,
+                    format!("domains[{index}].strategy_candidates"),
+                    "an allow rule must list at least one strategy candidate",
+                );
+            }
+        }
+
+        for (candidate_index, candidate) in rule.strategy_candidates.iter().enumerate() {
+            let field = format!("domains[{index}].strategy_candidates[{candidate_index}]");
+            if !known.contains(candidate.as_str()) {
+                let mut message = format!(
+                    "strategy {} is not present in strategies.toml",
+                    candidate.as_str()
+                );
+                if let Some(hint) = retired_strategy_hint(candidate.as_str()) {
+                    message.push_str(": ");
+                    message.push_str(hint);
+                }
+                push(issues, ValidationCode::UnknownStrategy, field, message);
+            } else if !enabled.contains(candidate.as_str()) {
+                push(
+                    issues,
+                    ValidationCode::UnknownStrategy,
+                    field,
+                    format!("strategy {} is disabled", candidate.as_str()),
+                );
+            }
+        }
+
+        for (exclusion_index, exclusion) in rule.exclusions.iter().enumerate() {
+            if !valid_domain_pattern(exclusion) {
+                push(
+                    issues,
+                    ValidationCode::InvalidPattern,
+                    format!("domains[{index}].exclusions[{exclusion_index}]"),
+                    format!("domain pattern {exclusion:?} is not valid"),
+                );
+            }
+        }
+    }
+
+    if allow_rules == 0 {
+        push(
+            issues,
+            ValidationCode::EmptyAllowlist,
+            "domains",
+            "at least one allow rule is required; unknown domains stay direct",
+        );
+    }
+}
+
+fn valid_strategy_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
+}
+
+fn push(
+    issues: &mut Vec<ValidationIssue>,
+    code: ValidationCode,
+    field: impl Into<String>,
+    message: impl Into<String>,
+) {
+    issues.push(ValidationIssue {
+        code,
+        field: field.into(),
+        message: message.into(),
+    });
+}
+
+fn push_threshold<T: fmt::Display>(
+    issues: &mut Vec<ValidationIssue>,
+    field: impl Into<String>,
+    value: T,
+    min: T,
+    max: T,
+) {
+    push(
+        issues,
+        ValidationCode::ThresholdOutOfRange,
+        field,
+        format!("value {value} must be between {min} and {max}"),
+    );
+}

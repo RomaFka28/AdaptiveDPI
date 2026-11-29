@@ -1,0 +1,32 @@
+name: Feature request
+description: Предложить изменение AdaptiveDPI
+title: "[Feature]: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Проблема
+      description: Какой пользовательский сценарий не поддерживается.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предложение
+      description: Минимальное решение, которое решает проблему.
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Ограничения
+      description: Влияние на fail-open, UDP/games, приватность, лицензии и Windows service.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Критерии приёмки
+      description: Измеримые результаты и тесты.
+    validations:
+      required: true

@@ -1,0 +1,163 @@
+//! Тесты узкого фильтра WinDivert.
+//!
+//! Фильтр строится только из `ServiceConfig`; тесты фиксируют точную строку,
+//! чтобы расширение захвата нельзя было протащить незаметно.
+
+use adpi_config::ServiceConfig;
+use adpi_win::filter::build_filter;
+
+const DEFAULT_FILTER: &str =
+    "ip and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443) and outbound and !loopback and !impostor";
+
+#[test]
+fn default_config_builds_narrow_ipv4_tcp_filter() {
+    assert_eq!(build_filter(&ServiceConfig::default()), DEFAULT_FILTER);
+}
+
+#[test]
+fn filter_narrows_capture_to_outbound_packets() {
+    let filter = build_filter(&ServiceConfig::default());
+    assert!(filter.contains("outbound"), "{filter}");
+    assert!(!filter.contains("!outbound"), "{filter}");
+    assert!(
+        filter.ends_with("outbound and !loopback and !impostor"),
+        "outbound must be a positive predicate before the exclusions: {filter}"
+    );
+}
+
+#[test]
+fn default_filter_excludes_loopback_impostor_and_udp() {
+    let filter = build_filter(&ServiceConfig::default());
+    assert!(filter.contains("!loopback"), "{filter}");
+    assert!(filter.contains("!impostor"), "{filter}");
+    assert!(!filter.to_lowercase().contains("udp"), "{filter}");
+    assert!(!filter.contains("ipv6"), "{filter}");
+    assert!(filter.starts_with("ip "), "{filter}");
+}
+
+#[test]
+fn single_custom_port_replaces_the_mvp_ports() {
+    let mut config = ServiceConfig::default();
+    config.filter.ports = vec![8443];
+    assert_eq!(
+        build_filter(&config),
+        "ip and tcp and tcp.DstPort == 8443 and outbound and !loopback and !impostor"
+    );
+}
+
+#[test]
+fn duplicate_ports_are_listed_once() {
+    let mut config = ServiceConfig::default();
+    config.filter.ports = vec![443, 80, 443, 80];
+    assert_eq!(build_filter(&config), DEFAULT_FILTER);
+}
+
+#[test]
+fn empty_port_list_matches_nothing_instead_of_widening_tcp() {
+    let mut config = ServiceConfig::default();
+    config.filter.ports = Vec::new();
+    let filter = build_filter(&config);
+    assert!(
+        filter.contains("ip and ipv6"),
+        "empty ports must build a contradiction: {filter}"
+    );
+    assert!(
+        !filter.contains("tcp"),
+        "empty ports must not broaden the capture to every TCP port: {filter}"
+    );
+    assert!(filter.contains("!loopback"));
+    assert!(filter.contains("!impostor"));
+}
+
+#[test]
+fn empty_port_list_with_udp_never_adds_a_tcp_branch() {
+    let mut config = ServiceConfig::default();
+    config.filter.ports = Vec::new();
+    config.filter.udp = true;
+    let filter = build_filter(&config);
+    assert!(
+        !filter.contains("tcp"),
+        "an empty TCP port list must not add a tcp branch: {filter}"
+    );
+    assert!(filter.contains("udp"), "{filter}");
+    assert!(filter.contains("ip and ipv6"), "{filter}");
+}
+
+#[test]
+fn enabling_udp_adds_a_udp_branch() {
+    let mut config = ServiceConfig::default();
+    config.filter.udp = true;
+    assert_eq!(
+        build_filter(&config),
+        "ip and ((tcp and (tcp.DstPort == 80 or tcp.DstPort == 443)) or udp) and outbound and !loopback and !impostor"
+    );
+}
+
+#[test]
+fn disabling_tcp_leaves_udp_only() {
+    let mut config = ServiceConfig::default();
+    config.filter.tcp = false;
+    config.filter.udp = true;
+    assert_eq!(
+        build_filter(&config),
+        "ip and udp and outbound and !loopback and !impostor"
+    );
+}
+
+#[test]
+fn quic_branch_is_udp_on_443() {
+    let mut config = ServiceConfig::default();
+    config.filter.quic = true;
+    assert_eq!(
+        build_filter(&config),
+        "ip and ((tcp and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (udp and udp.DstPort == 443)) and outbound and !loopback and !impostor"
+    );
+}
+
+#[test]
+fn disabling_all_transports_matches_nothing() {
+    let mut config = ServiceConfig::default();
+    config.filter.tcp = false;
+    config.filter.udp = false;
+    config.filter.quic = false;
+    let filter = build_filter(&config);
+    assert!(
+        filter.contains("ip and ipv6"),
+        "degenerate filter widens capture: {filter}"
+    );
+    assert!(filter.contains("!loopback"));
+    assert!(filter.contains("!impostor"));
+}
+
+#[test]
+fn disabling_both_address_families_matches_nothing() {
+    let mut config = ServiceConfig::default();
+    config.filter.ipv4 = false;
+    config.filter.ipv6 = false;
+    let filter = build_filter(&config);
+    assert!(
+        filter.contains("ip and ipv6"),
+        "degenerate filter widens capture: {filter}"
+    );
+    assert!(
+        filter.contains("tcp.DstPort == 80"),
+        "transport clause is kept: {filter}"
+    );
+}
+
+#[test]
+fn ipv6_is_added_only_when_enabled() {
+    let mut config = ServiceConfig::default();
+    config.filter.ipv6 = true;
+    assert_eq!(
+        build_filter(&config),
+        "(ip or ipv6) and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443) and outbound and !loopback and !impostor"
+    );
+}
+
+#[test]
+fn filter_has_no_interior_nul() {
+    let filter = build_filter(&ServiceConfig::default());
+    assert!(!filter.contains('\0'));
+    assert!(std::ffi::CString::new(filter).is_ok());
+}

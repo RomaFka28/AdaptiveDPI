@@ -88,7 +88,12 @@ Capture → Classify → Policy → Transform → Reinject.
 - Classify связывает пакет с FlowKey и извлекает SNI/Host.
 - Policy проверяет allowlist, исключения, breaker и выбранную стратегию.
 - Transform создаёт план вывода без системных вызовов.
-- Reinject пересчитывает контрольные суммы и отправляет пакеты.
+- Reinject отправляет пакеты и выставляет флаги контрольных сумм по
+  фактическим байтам: выставленный флаг означает «сумма верна, WinDivert
+  оставит её как есть», снятый — «драйвер пересчитает эту сумму при
+  отправке». Адаптер сам `WinDivertHelperCalcChecksums` не вызывает;
+  стратегия, меняющая байты, обязана пересчитать сумму, если оставляет
+  флаг выставленным.
 
 При любой ошибке отправляется исходный пакет. Если обработка не укладывается в бюджет времени, поток переводится в direct.
 
@@ -99,7 +104,10 @@ WinDivert по умолчанию удаляет перехваченный па
 - отправлять оригинал при ошибке классификации или преобразования;
 - ограничивать время обработки и размер очереди;
 - закрывать handle при систематических ошибках;
-- корректно завершаться при stop/shutdown;
+- корректно завершаться при stop/shutdown в пределах fail-open бюджета
+  ≤500 ms: если закрытие не дождалось выхода recv из драйвера, композиция
+  сервиса обязана остановиться, а не продолжать работу с handle, из которого
+  никто не читает;
 - не иметь kill-switch режима.
 
 ### 6.4 Обновления
@@ -110,7 +118,19 @@ WinDivert по умолчанию удаляет перехваченный па
 
 Канал: \\.\pipe\AdaptiveDPI.<SID>.
 
-Протокол: length-prefixed JSON, version, request_id. Команды: status, doctor, config validate/apply, domains add/remove, pause/resume, probe, log-tail, shutdown. ACL ограничивает доступ владельцем и Administrators.
+Протокол: length-prefixed JSON, version, request_id. Команды: status, doctor, config validate/apply, domains add/remove, pause/resume, probe, log-tail, shutdown. ACL ограничивает доступ владельцем и Administrators; владелец в DACL обязан быть пользовательским SID (групповые SID, включая BUILTIN Users/Power Users, отклоняются). Клиент проверяет DACL и объектный owner подключённого канала, чтобы каноническое имя нельзя было подменить.
+
+Владелец в DACL и объектный владелец pipe — разные поля security descriptor. DACL защищён от наследования и содержит ровно две allow-ACE: пользовательский SID и Administrators. Объектный owner наследуется от токена создателя: под LocalSystem это SYSTEM (S-1-5-18), под LocalService/NetworkService — S-1-5-19/S-1-5-20, у процесса администратора — Administrators (S-1-5-32-544). Клиент принимает ожидаемый пользовательский SID и только этот доверенный набор сервисных владельцев; чужие пользователи, группы и виртуальные сервисные SID (S-1-5-80-*) отклоняются.
+
+Проверка DACL не сводится к списку SID: число ACE в дескрипторе обязано совпадать с числом allow-ACE, набор SID allow-ACE — с ожидаемым, а DACL — быть protected. Поэтому лишняя запись любого типа (deny, audit, object) — отказ, даже если набор разрешённых SID совпал; наследуемый DACL отклоняется. Маски доступа не сравниваются побайтно: проверяются тип ACE и SID каждой записи, а не конкретная маска прав.
+
+Сервисный аккаунт не может быть настроенным owner.sid: LocalSystem, LocalService, NetworkService и вся ветка NT SERVICE (S-1-5-80 и S-1-5-80-*) отклоняются при любом источнике, включая явные ADPI_OWNER_SID и owner.sid, потому что канал должен принадлежать интерактивному пользователю.
+
+Служба переводит ServiceHost в Running до старта IPC-потока и только затем сообщает SCM Running; pause/resume выполняются через SCM control loop, поэтому состояние SCM и состояние сервиса не расходятся.
+
+Мутирующие команды (config apply, domains add/remove, pause, resume, shutdown) требуют членства в Administrators и возвращают access_denied остальным. Владение каналом не даёт права менять состояние: неадминистратор-владелец остаётся read-only.
+
+В этой сборке packet pipeline не подключён: domains add/remove меняют только in-memory набор (ответ содержит applied=false, storage=memory_only), probe возвращает probe_unavailable, config apply возвращает config_apply_unavailable.
 
 ## 7. Автовыбор стратегии
 
@@ -147,6 +167,23 @@ WinDivert по умолчанию удаляет перехваченный па
 - cooldown не менее 60 секунд;
 - 0 BSOD в soak-тесте.
 
+Счётчики pipeline разделяют осознанный direct и fail-open:
+
+- `pipeline.direct` — успешно доставленные пакеты без изменений; неудачная отправка сюда не входит;
+- `pipeline.fail_open` — попытки fail-open (преобразование не удалось, недоступно или внутренний этап запаниковал); входит в `pipeline.direct` только когда fallback реально доставлен;
+- `pipeline.fail_open.transform` — стратегия вернула неизменённый пакет;
+- `pipeline.fail_open.sink` — sink не принял результат;
+- `pipeline.fail_open.reassembled` — домен получен пересборкой, преобразование недоступно;
+- `pipeline.fail_open.policy_panic`, `pipeline.fail_open.transform_panic` — запаниковал policy controller или стратегия;
+- `pipeline.fail_open.failed` — попытка fail-open, в которой оригинал не удалось доставить;
+- `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open.
+
+Аудит-записи получают `timestamp_ms` из wall clock. Значение `0` — существующий
+sentinel «время неизвестно»: pipeline пишет его, когда clock паникует, вместо
+выдуманного текущего момента. Такие записи нельзя упорядочивать по timestamp —
+порядок задаёт append-порядок журнала, а число неизвестных времён видно по
+`pipeline.clock_errors`.
+
 ## 9. Acceptance criteria MVP
 
 - fmt, clippy, unit, integration, property и contract тесты зелёные.
@@ -168,6 +205,8 @@ WinDivert по умолчанию удаляет перехваченный па
 - сравнение с AdaptiveDPI в mock/replay режиме;
 - проверка, что неизвестные домены и UDP не изменяются на синтетических пакетах.
 
+SCM и named pipe остаются runtime gate: реальный запуск под LocalSystem и подключение второго пользователя/администратора на живой системе не выполнялись. Тесты проверяют DACL реального канала и доверенный объектный owner, включая синтетический SYSTEM-owner поверх реального набора ACE и реальный DACL с лишней deny-ACE, но не объект, созданный службой под LocalSystem.
+
 Browser-проверка подтверждает только доступность сайта. Она не доказывает fail-open, корректность фильтра, отсутствие BSOD и работу SCM.
 
 ## 10. Известные ограничения
@@ -178,6 +217,7 @@ Browser-проверка подтверждает только доступно�
 - DoH и DNS-подмена осложняют классификацию.
 - QUIC требует отдельного UDP-контура.
 - Сигналы RST/retrans/timeout косвенные и могут давать ложные срабатывания.
+- Пересборка TCP-сегментов служит только классификации. Все MVP-стратегии требуют полного TLS ClientHello или HTTP request head в одном захваченном сегменте: поток, домен которого получен пересборкой, уходит direct с причиной `transform_unavailable_reassembled` и счётчиком `pipeline.fail_open.reassembled`. Преобразование пересобранного handshake не реализовано.
 - Драйвер требует Administrator, совместимости с AV, Secure Boot и корректной подписи.
 
 ## 11. Открытые решения перед публичным релизом

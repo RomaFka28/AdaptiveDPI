@@ -1,0 +1,484 @@
+//! Atomic configuration store with a monotonic applied version.
+//!
+//! The store starts from the three source documents (or a previously persisted
+//! snapshot) and only activates a candidate after validation. An activation is
+//! persisted as one TOML snapshot written to a temporary file, flushed with
+//! fsync and renamed over the previous snapshot. A failure before the rename
+//! leaves both the in-memory and on-disk configuration unchanged.
+
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use adpi_core::{Clock, ConfigStore as CoreConfigStore};
+use adpi_model::ConfigVersion;
+use serde::{Deserialize, Serialize};
+
+use crate::schema::{ConfigBundle, SCHEMA_VERSION};
+use crate::validate::ValidationError;
+use crate::{validate_bundle, ConfigError, ConfigResult, ConfigWarning};
+
+/// File name of the persisted active snapshot.
+pub const ACTIVE_FILE_NAME: &str = "active.toml";
+
+/// File name of the cooperative writer lock.
+///
+/// The lock is fail-closed: an existing lock file is never taken over, so an
+/// operator must remove a lock left behind by a crashed process.
+pub const LOCK_FILE_NAME: &str = ".config.lock";
+
+/// Outcome of a successful apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadReport {
+    /// Version that was active before the call.
+    pub old_version: ConfigVersion,
+    /// Version active after the call; equal to the old version for a no-op.
+    pub new_version: ConfigVersion,
+    /// Non-fatal findings produced while validating the candidate.
+    pub warnings: Vec<ConfigWarning>,
+    /// Wall-clock time of the call in milliseconds since the Unix epoch.
+    ///
+    /// Sourced from Clock::wall_clock_ms of the clock injected into the store.
+    pub applied_at_ms: u64,
+}
+
+/// Clock backed by the operating system.
+///
+/// The monotonic view uses Instant; the wall-clock view uses SystemTime and is
+/// only suitable for audit records.
+pub struct SystemClock {
+    origin: Instant,
+}
+
+impl SystemClock {
+    /// Creates a clock whose monotonic origin is the current instant.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+
+    fn wall_clock_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
+    }
+}
+
+/// Read and write access to the active configuration.
+///
+/// Extends the read-side ConfigStore port from adpi-core with the validated
+/// write path. A store is responsible for keeping the last known good bundle
+/// active when validation or persistence fails.
+pub trait ConfigStore: CoreConfigStore {
+    /// Returns a shared snapshot of the active bundle.
+    fn current(&self) -> Arc<ConfigBundle>;
+
+    /// Validates a candidate without activating it.
+    fn validate(&self, candidate: &ConfigBundle) -> Result<Vec<ConfigWarning>, ValidationError>;
+
+    /// Validates and atomically activates a candidate.
+    fn apply(&self, candidate: ConfigBundle) -> ConfigResult<ReloadReport>;
+
+    /// Loads the three source documents and activates them when they changed.
+    ///
+    /// This is the explicit way to import edits to service.toml, domains.toml
+    /// and strategies.toml after an active snapshot exists.
+    fn reload_from_sources(&self) -> ConfigResult<ReloadReport>;
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedSnapshot {
+    version: ConfigVersion,
+    config: ConfigBundle,
+}
+
+struct ActiveSnapshot {
+    version: ConfigVersion,
+    bundle: Arc<ConfigBundle>,
+    persisted: Option<Vec<u8>>,
+}
+
+/// File-backed configuration store.
+///
+/// Writers of one directory are serialized by a cooperative lock file
+/// (LOCK_FILE_NAME) held across the stale-state check and the snapshot rename.
+/// The lock excludes other AdaptiveDPI processes but not an arbitrary writer:
+/// a non-cooperative replacement of active.toml still returns
+/// ConfigError::StaleState instead of being overwritten.
+pub struct FileConfigStore {
+    directory: PathBuf,
+    clock: Arc<dyn Clock + Send + Sync>,
+    active: RwLock<ActiveSnapshot>,
+}
+
+impl FileConfigStore {
+    /// Opens the store in a configuration directory using the supplied clock.
+    ///
+    /// When active.toml exists it is treated as the last known good snapshot and
+    /// the three source documents are ignored. Call reload_from_sources() to
+    /// import edits to service.toml, domains.toml or strategies.toml.
+    pub fn open(
+        directory: impl Into<PathBuf>,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> ConfigResult<Self> {
+        Self::open_with_warnings(directory, clock).map(|(store, _)| store)
+    }
+
+    /// Opens the store and returns warnings produced while loading sources.
+    ///
+    /// A legacy service.toml without a version field loads successfully and
+    /// reports a schema.version_defaulted warning; callers should log it before
+    /// the first apply or reload.
+    pub fn open_with_warnings(
+        directory: impl Into<PathBuf>,
+        clock: Arc<dyn Clock + Send + Sync>,
+    ) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
+        let directory = directory.into();
+        let active_path = directory.join(ACTIVE_FILE_NAME);
+        let active_metadata = fs::symlink_metadata(&active_path);
+        if let Ok(metadata) = &active_metadata {
+            if !metadata.is_file() {
+                return Err(ConfigError::IncompatibleSnapshot {
+                    path: active_path.clone(),
+                    message: "active snapshot path is not a regular file".to_owned(),
+                });
+            }
+        } else if let Err(source) = &active_metadata {
+            if source.kind() != io::ErrorKind::NotFound {
+                return Err(ConfigError::Io {
+                    path: active_path.clone(),
+                    source: io::Error::new(source.kind(), source.to_string()),
+                });
+            }
+        }
+
+        let (version, bundle, persisted, mut warnings) = if active_metadata
+            .as_ref()
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            let raw = fs::read_to_string(&active_path).map_err(|source| ConfigError::Io {
+                path: active_path.clone(),
+                source,
+            })?;
+            let snapshot: PersistedSnapshot =
+                toml::from_str(&raw).map_err(|error| ConfigError::IncompatibleSnapshot {
+                    path: active_path.clone(),
+                    message: error.to_string(),
+                })?;
+            if snapshot.version.get() == 0 {
+                return Err(ConfigError::IncompatibleSnapshot {
+                    path: active_path.clone(),
+                    message: "snapshot version 0 is invalid".to_owned(),
+                });
+            }
+            if snapshot.config.service.version != SCHEMA_VERSION {
+                return Err(ConfigError::IncompatibleSnapshot {
+                    path: active_path.clone(),
+                    message: format!(
+                        "service schema version {} is not supported by this build",
+                        snapshot.config.service.version
+                    ),
+                });
+            }
+            (
+                snapshot.version,
+                snapshot.config,
+                Some(raw.into_bytes()),
+                Vec::new(),
+            )
+        } else {
+            let (bundle, warnings) = ConfigBundle::load_with_warnings(&directory)?;
+            (ConfigVersion::INITIAL, bundle, None, warnings)
+        };
+
+        warnings.extend(validate_bundle(&bundle).map_err(ConfigError::Validation)?);
+
+        Ok((
+            Self {
+                directory,
+                clock,
+                active: RwLock::new(ActiveSnapshot {
+                    version,
+                    bundle: Arc::new(bundle),
+                    persisted,
+                }),
+            },
+            warnings,
+        ))
+    }
+
+    /// Validates and persists a candidate while the caller holds the lock.
+    fn activate(
+        &self,
+        mut candidate: ConfigBundle,
+        mut warnings: Vec<ConfigWarning>,
+    ) -> ConfigResult<ReloadReport> {
+        candidate.canonicalize()?;
+        warnings.extend(validate_bundle(&candidate).map_err(ConfigError::Validation)?);
+        let mut active = self.write_active();
+        self.verify_persisted(&active)?;
+        let applied_at_ms = self.clock.wall_clock_ms();
+
+        if active.bundle.as_ref() == &candidate {
+            return Ok(ReloadReport {
+                old_version: active.version,
+                new_version: active.version,
+                warnings,
+                applied_at_ms,
+            });
+        }
+
+        let old_version = active.version;
+        let new_version = ConfigVersion::new(
+            old_version
+                .get()
+                .checked_add(1)
+                .ok_or(ConfigError::VersionOverflow)?,
+        );
+        let snapshot = PersistedSnapshot {
+            version: new_version,
+            config: candidate.clone(),
+        };
+        let document = toml::Value::try_from(&snapshot)
+            .map_err(|error| ConfigError::parse_message(ACTIVE_FILE_NAME, error.to_string()))?;
+        let encoded = toml::to_string_pretty(&document)
+            .map_err(|error| ConfigError::parse_message(ACTIVE_FILE_NAME, error.to_string()))?;
+
+        write_atomic(&self.directory.join(ACTIVE_FILE_NAME), encoded.as_bytes())?;
+
+        active.version = new_version;
+        active.bundle = Arc::new(candidate);
+        active.persisted = Some(encoded.into_bytes());
+
+        Ok(ReloadReport {
+            old_version,
+            new_version,
+            warnings,
+            applied_at_ms,
+        })
+    }
+
+    fn verify_persisted(&self, active: &ActiveSnapshot) -> ConfigResult<()> {
+        let path = self.directory.join(ACTIVE_FILE_NAME);
+        if !path.is_file() {
+            return if active.persisted.is_none() {
+                Ok(())
+            } else {
+                Err(stale_state(
+                    &path,
+                    active.version,
+                    "active snapshot disappeared while the store was open",
+                ))
+            };
+        }
+
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                return Err(stale_state(
+                    &path,
+                    active.version,
+                    "active snapshot disappeared while the store was open",
+                ));
+            }
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    path: path.clone(),
+                    source,
+                });
+            }
+        };
+        if active.persisted.as_deref() == Some(bytes.as_slice()) {
+            Ok(())
+        } else {
+            Err(stale_state(
+                &path,
+                active.version,
+                "another writer replaced the active snapshot",
+            ))
+        }
+    }
+
+    fn read_active(&self) -> RwLockReadGuard<'_, ActiveSnapshot> {
+        self.active.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_active(&self) -> RwLockWriteGuard<'_, ActiveSnapshot> {
+        self.active.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl CoreConfigStore for FileConfigStore {
+    fn current_version(&self) -> ConfigVersion {
+        self.read_active().version
+    }
+}
+
+impl ConfigStore for FileConfigStore {
+    fn current(&self) -> Arc<ConfigBundle> {
+        Arc::clone(&self.read_active().bundle)
+    }
+
+    fn validate(&self, candidate: &ConfigBundle) -> Result<Vec<ConfigWarning>, ValidationError> {
+        validate_bundle(candidate)
+    }
+
+    fn apply(&self, candidate: ConfigBundle) -> ConfigResult<ReloadReport> {
+        let _process_lock = PROCESS_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _lock = DirectoryLock::acquire(&self.directory)?;
+        self.activate(candidate, Vec::new())
+    }
+
+    fn reload_from_sources(&self) -> ConfigResult<ReloadReport> {
+        let _process_lock = PROCESS_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _lock = DirectoryLock::acquire(&self.directory)?;
+        let (bundle, warnings) = ConfigBundle::load_with_warnings(&self.directory)?;
+        self.activate(bundle, warnings)
+    }
+}
+
+static PROCESS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static LOCK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Cooperative lock file serializing writers of one configuration directory.
+///
+/// Acquisition uses create_new, so it is atomic across processes. A lock file
+/// left by a crash is never stolen: every writer fails closed until an operator
+/// removes it. The lock is released by Drop, including on validation errors,
+/// stale-state detection and failed renames.
+struct DirectoryLock {
+    path: PathBuf,
+    nonce: String,
+}
+
+impl DirectoryLock {
+    fn acquire(directory: &Path) -> ConfigResult<Self> {
+        let path = directory.join(LOCK_FILE_NAME);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_nanos());
+                let nonce = format!(
+                    "{}-{stamp}-{}",
+                    process::id(),
+                    LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                );
+                if let Err(source) = writeln!(file, "pid {}\nnonce {nonce}", process::id()) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(ConfigError::Io { path, source });
+                }
+                Ok(Self { path, nonce })
+            }
+            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                Err(ConfigError::Locked { path })
+            }
+            Err(source) => Err(ConfigError::Io { path, source }),
+        }
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let expected = format!("pid {}\nnonce {}\n", process::id(), self.nonce);
+        if fs::read_to_string(&self.path).ok().as_deref() == Some(expected.as_str()) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn stale_state(path: &Path, expected_version: ConfigVersion, message: &str) -> ConfigError {
+    ConfigError::StaleState {
+        path: path.to_path_buf(),
+        expected_version,
+        message: message.to_owned(),
+    }
+}
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> ConfigResult<()> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("configuration");
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let temp_path = directory.join(format!(".{name}.{}.{stamp}.{sequence}.tmp", process::id()));
+
+    let outcome = write_and_replace(&temp_path, path, bytes);
+    if outcome.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    outcome.map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn write_and_replace(temp: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file: File = OpenOptions::new().write(true).create_new(true).open(temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temp, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_drop_preserves_a_replaced_lock_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "adpi-lock-owner-{}-{}",
+            process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).expect("create lock test directory");
+        let lock = DirectoryLock::acquire(&directory).expect("acquire lock");
+        let path = directory.join(LOCK_FILE_NAME);
+        fs::write(&path, b"replacement owner").expect("replace lock file");
+
+        drop(lock);
+
+        assert_eq!(
+            fs::read(&path).expect("replacement lock remains"),
+            b"replacement owner"
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+}
