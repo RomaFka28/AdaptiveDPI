@@ -72,7 +72,8 @@ fn udp_packet(payload: &[u8]) -> Vec<u8> {
     );
     packet.extend_from_slice(&[0, 0]);
     packet.extend_from_slice(payload);
-    fix_ipv4_checksum(&mut packet).expect("ipv4 test packet");
+    let checksum = ipv4_header_checksum(&packet).expect("IPv4 header");
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
     packet
 }
 
