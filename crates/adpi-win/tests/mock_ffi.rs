@@ -440,6 +440,21 @@ fn capture_address(timestamp: i64, extra_flags: u32) -> Address {
     }
 }
 
+/// Адрес захваченного пакета: сетевой слой, входящий.
+fn inbound_address(timestamp: i64) -> Address {
+    Address {
+        timestamp,
+        flags: 0,
+        reserved2: 0,
+        body: AddressBody {
+            network: DataNetwork {
+                if_idx: 7,
+                sub_if_idx: 0,
+            },
+        },
+    }
+}
+
 fn sends(events: &[Event]) -> Vec<SentPacket> {
     events
         .iter()
@@ -660,6 +675,45 @@ fn impostor_and_loopback_packets_are_reinjected_direct() {
     let direct = sends(&state.events);
     assert_eq!(direct[0].bytes, impostor);
     assert_eq!(direct[1].bytes, loopback);
+}
+
+#[test]
+fn inbound_packets_reach_the_pipeline_without_adapter_direct_send() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"\x16\x03\x03\x00\x00");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((packet.clone(), inbound_address(21)));
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let captured = source.recv().expect("recv").expect("inbound packet");
+
+    assert_eq!(captured.bytes, packet);
+    assert_eq!(captured.addr.direction, PacketDirection::Inbound);
+    let stats = source.stats();
+    assert_eq!(stats.captured, 1);
+    assert_eq!(
+        stats.direct, 0,
+        "inbound evidence must go through the pipeline and the same handle, not an adapter-direct send"
+    );
+
+    let mut sink = source.sink();
+    PacketSink::send(&mut sink, &captured).expect("send");
+    let state = mock();
+    let sent = sends(&state.events);
+    assert_eq!(
+        sent.len(),
+        1,
+        "the pipeline reinjects the inbound packet once"
+    );
+    assert_eq!(sent[0].bytes, packet);
+    assert!(!sent[0].outbound);
+    assert_eq!(sent[0].if_idx, 7);
 }
 
 #[test]

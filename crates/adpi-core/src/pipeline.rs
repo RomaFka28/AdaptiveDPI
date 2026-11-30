@@ -12,6 +12,13 @@
 //! формы уходят direct с packet-level `pipeline.fail_open.reassembled`; брошенные
 //! пересборки без packet decision считает flow-level `pipeline.reassembly.abandoned`.
 //!
+//! Исходящий ClientHello привязывает handshake, а входящий ServerHello или RST
+//! коррелируется по обратному FlowKey и pin TTL. Исход уходит в controller
+//! ровно один раз. Входящий пакет всегда возвращается direct байт-в-байт:
+//! разбор не может изменить, задержать или потерять его. Одна ретрансмиссия —
+//! обычная потеря TCP; Timeout и Retransmit фиксируются только после
+//! исчерпания pin TTL или ограниченного бюджета ретрансмиссий.
+//!
 //! Новый SYN с другим ISN на переиспользованном пятикортеже считается новым
 //! соединением: запись flow, pin селектора и sticky-direct сбрасываются до
 //! классификации. Pin старше flow_ttl сбрасывается даже тогда, когда запись
@@ -28,7 +35,6 @@
 //! wall clock исключают fallback: явный адрес важнее кэша, а без времени
 //! свежесть записи неизвестна.
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
@@ -40,8 +46,9 @@ use adpi_model::{
     PacketRecord, StrategyId,
 };
 use adpi_packet::{
-    fix_ipv4_checksum, fix_tcp_checksum, tls::client_hello_record_len, PacketView, TCP_FLAG_FIN,
-    TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
+    fix_ipv4_checksum, fix_tcp_checksum,
+    tls::{client_hello_record_len, TLS_CONTENT_TYPE_HANDSHAKE},
+    PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
 use adpi_strategies::{OutPacket, OutPacketKind, StrategyProfile, TransformPlan};
 
@@ -54,13 +61,30 @@ use crate::metric_names::{
     ADAPTER_FAIL_OPEN_METRIC, HANDSHAKE_FAILURE_METRIC, HANDSHAKE_LATENCY_METRIC,
     HANDSHAKE_SUCCESS_METRIC,
 };
-use crate::traits::{Clock, Controller, DomainResolver, Metrics, PacketSink, PacketSource};
+use crate::traits::{
+    Clock, Controller, DomainResolver, HandshakeOutcome, Metrics, PacketSink, PacketSource,
+};
 
 /// Число байтов, достаточных для проверки framing одной TLS-записи.
 const CLIENT_HELLO_PREFIX_LEN: usize = 9;
 /// Совпадает с жёстким пределом классификатора: дальнейшие фрагменты не
 /// могут завершить пересборку, а значит не должны считаться безопасными.
 const MAX_SEGMENTED_CLIENT_HELLO_FRAGMENTS: usize = 16;
+/// Одна ретрансмиссия ClientHello — обычная потеря TCP-сегмента, а не признак
+/// DPI. Отказом считается только повтор, дошедший до этого бюджета:
+/// оригинал плюс две одинаковые ретрансмиссии.
+const MAX_CLIENT_HELLO_RETRANSMITS: u8 = 2;
+/// Минимальный интервал фоновой проверки истёкших pin'ов.
+///
+/// Реальный timeout равен pin TTL: для короткого TTL проверка идёт чаще, но
+/// не чаще одного раза в эту границу. Скан ограничен `handshake_capacity`,
+/// поэтому один проход в секунду не создаёт заметной нагрузки.
+const HANDSHAKE_REAP_INTERVAL: Duration = Duration::from_secs(1);
+/// Тип handshake-сообщения ServerHello (включая HelloRetryRequest).
+const HANDSHAKE_SERVER_HELLO: u8 = 2;
+/// Минимальная длина начала ServerHello: TLS record header и handshake header
+/// с типом и длиной. Тело не разбирается.
+const SERVER_HELLO_PREFIX_LEN: usize = 9;
 
 /// Состояние строго непрерывной пересборки одного TLS ClientHello.
 ///
@@ -135,6 +159,140 @@ impl SegmentedClientHello {
             && self.fragments > 1
             && self.expected_len == Some(self.total_len)
             && self.total_len <= MAX_HANDSHAKE_BYTES
+    }
+}
+
+/// Идентичность одного отправленного TLS ClientHello для распознавания
+/// ретрансмиссий.
+///
+/// Хранятся `seq`, длина и 64-битный fingerprint payload. Одного `seq` мало:
+/// split-выход Task 13 начинается с того же sequence number, но имеет другую
+/// длину и байты. Совпадение всех трёх полей означает повторную отправку того
+/// же сегмента, а не выход стратегии.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClientHelloId {
+    seq: u32,
+    len: usize,
+    fingerprint: u64,
+    /// Время захвата оригинала. Ненулевое совпадение означает тот же самый
+    /// захват (например, собственный output, вернувшийся в handle), а не
+    /// новую отправку TCP.
+    capture_timestamp: i64,
+}
+
+impl ClientHelloId {
+    /// Возвращает идентичность только для целой одиночной TLS-записи
+    /// ClientHello; пересобранный tail такой идентичности не имеет.
+    fn from_segment(seq: u32, payload: &[u8], capture_timestamp: i64) -> Option<Self> {
+        match client_hello_record_len(payload) {
+            Ok(len) if len == payload.len() => Some(Self {
+                seq,
+                len: payload.len(),
+                fingerprint: fingerprint(payload),
+                capture_timestamp,
+            }),
+            _ => None,
+        }
+    }
+
+    fn matches(&self, seq: u32, payload: &[u8], capture_timestamp: i64) -> bool {
+        if self.capture_timestamp != 0 && self.capture_timestamp == capture_timestamp {
+            // Тот же захват: это не новая отправка TCP. Так отсекается
+            // собственный output стратегии, если драйвер вернул его в handle.
+            return false;
+        }
+        self.seq == seq && self.len == payload.len() && self.fingerprint == fingerprint(payload)
+    }
+}
+
+/// FNV-1a: компактный fingerprint без внешних зависимостей.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Ожидающий ответа handshake с доказательством для observer'а.
+struct PendingHandshake {
+    /// Момент первого ClientHello: от него считаются latency и timeout.
+    first_seen: Duration,
+    /// Момент последнего пакета pinned-потока.
+    last_seen: Duration,
+    domain: DomainName,
+    strategy: StrategyId,
+    /// Наблюдается ли handshake. Только TLS: HTTP pin сохраняет прежнюю
+    /// семантику без ServerHello и без timeout-исхода.
+    observes: bool,
+    /// Идентичность одиночного ClientHello; None для пересобранного tail.
+    client_hello: Option<ClientHelloId>,
+    /// Сколько раз exact-сегмент ClientHello был отправлен повторно.
+    retransmits: u8,
+}
+
+impl PendingHandshake {
+    fn new(
+        now: Duration,
+        domain: DomainName,
+        strategy: StrategyId,
+        observes: bool,
+        client_hello: Option<ClientHelloId>,
+    ) -> Self {
+        Self {
+            first_seen: now,
+            last_seen: now,
+            domain,
+            strategy,
+            observes,
+            client_hello,
+            retransmits: 0,
+        }
+    }
+
+    fn is_stale(&self, now: Duration, ttl: Duration) -> bool {
+        // Timeout наблюдаемого handshake отсчитывается от ClientHello, а не от
+        // последнего пакета: иначе ретрансмиссия бесконечно продлевала бы
+        // ожидание и скрывала отказ. HTTP pin сохраняет прежний last_seen.
+        let anchor = if self.observes {
+            self.first_seen
+        } else {
+            self.last_seen
+        };
+        now.saturating_sub(anchor) >= ttl
+    }
+
+    /// Учитывает точную повторную отправку ClientHello.
+    ///
+    /// Возвращает true, когда исчерпан ограниченный бюджет ретрансмиссий.
+    /// Split-выходы и пересобранный tail не совпадают по seq/len/fingerprint,
+    /// поэтому не считаются ретрансмиссией.
+    fn note_retransmission(&mut self, seq: u32, payload: &[u8], capture_timestamp: i64) -> bool {
+        let Some(client_hello) = &self.client_hello else {
+            return false;
+        };
+        if !client_hello.matches(seq, payload, capture_timestamp) {
+            return false;
+        }
+        self.retransmits = self.retransmits.saturating_add(1);
+        self.retransmits >= MAX_CLIENT_HELLO_RETRANSMITS
+    }
+}
+
+/// Что входящий пакет доказывает об ожидающем handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InboundEvidence {
+    ServerHello,
+    Reset,
+}
+
+impl InboundEvidence {
+    fn outcome(self) -> HandshakeOutcome {
+        match self {
+            Self::ServerHello => HandshakeOutcome::Success,
+            Self::Reset => HandshakeOutcome::Reset,
+        }
     }
 }
 
@@ -298,8 +456,10 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     controller: Policy,
     flows: FlowTable,
     direct_flows: HashMap<FlowKey, DirectFlow>,
-    pending_handshakes: HashMap<FlowKey, Duration>,
+    pending_handshakes: HashMap<FlowKey, PendingHandshake>,
     segmented_client_hellos: HashMap<FlowKey, SegmentedClientHello>,
+    /// Последний фоновый проход timeout-проверки.
+    last_handshake_reap: Option<Duration>,
     paused: bool,
     shutdown: bool,
 }
@@ -345,6 +505,7 @@ where
             direct_flows: HashMap::new(),
             pending_handshakes: HashMap::new(),
             segmented_client_hellos: HashMap::new(),
+            last_handshake_reap: None,
             paused: false,
             shutdown: false,
         }
@@ -378,6 +539,7 @@ where
             direct_flows: self.direct_flows,
             pending_handshakes: self.pending_handshakes,
             segmented_client_hellos: self.segmented_client_hellos,
+            last_handshake_reap: self.last_handshake_reap,
             paused: self.paused,
             shutdown: self.shutdown,
         }
@@ -417,22 +579,127 @@ where
         &mut self.controller
     }
 
-    /// Удаляет pins handshake-потоков, неактивных дольше flow TTL.
+    /// Удаляет pins handshake-потоков, истёкшие по flow TTL.
+    ///
+    /// Для наблюдаемых TLS-handshake истечение pin — это bounded evidence
+    /// Timeout: исход записывается ровно один раз, а flow становится direct.
+    /// HTTP pins освобождаются молча, как и раньше.
     pub fn prune_pending_handshakes(&mut self) {
         let Some(now) = self.clock_now() else {
             return;
         };
+        self.last_handshake_reap = Some(now);
         self.prune_segmented_client_hellos(now);
+        self.reap_expired_handshakes(now, false);
+    }
+
+    /// Проводит timeout-проверку не чаще `min(flow_ttl, 1 s)`.
+    ///
+    /// Production packet loop не обязан вызывать prune: проверка выполняется
+    /// на ближайшем пакете, но ограничена по частоте, чтобы скан pending-карты
+    /// не выполнялся на каждом пакете. Полностью простаивающий поток получает
+    /// Timeout только через внешний prune (периодический вызов — Task 7).
+    fn maybe_reap_handshakes(&mut self, now: Duration) {
+        let interval = self.config.flow_ttl.min(HANDSHAKE_REAP_INTERVAL);
+        if self
+            .last_handshake_reap
+            .is_some_and(|last| now.saturating_sub(last) < interval)
+        {
+            return;
+        }
+        self.last_handshake_reap = Some(now);
+        self.reap_expired_handshakes(now, true);
+    }
+
+    /// Завершает истёкшие pins; наблюдаемые handshake получают Timeout.
+    ///
+    /// Фоновый проход ограничен наблюдаемыми TLS-pin'ами: HTTP pin, как и
+    /// раньше, освобождается явным prune или новым SYN. Иначе фоновая проверка
+    /// забирала бы stale HTTP-pin раньше reset_reused_flow и теряла бы
+    /// `pipeline.flow_reuse`.
+    fn reap_expired_handshakes(&mut self, now: Duration, observed_only: bool) {
+        let ttl = self.config.flow_ttl;
         let expired: Vec<FlowKey> = self
             .pending_handshakes
             .iter()
-            .filter(|(_, last_seen)| now.saturating_sub(**last_seen) >= self.config.flow_ttl)
+            .filter(|(_, pending)| {
+                (!observed_only || pending.observes) && pending.is_stale(now, ttl)
+            })
             .map(|(flow, _)| *flow)
             .collect();
         for flow in expired {
-            self.complete_flow(&flow);
-            self.pending_handshakes.remove(&flow);
+            let Some(pending) = self.pending_handshakes.remove(&flow) else {
+                continue;
+            };
+            if pending.observes {
+                self.finish_pending_handshake(flow, pending, HandshakeOutcome::Timeout, now);
+            } else {
+                self.complete_flow(&flow);
+            }
         }
+    }
+
+    /// Публикует исход и снимает pin.
+    ///
+    /// Вызывающий уже удалил запись из карты: это даёт exactly-once семантику
+    /// даже при повторном inbound-пакете или повторном prune.
+    fn finish_pending_handshake(
+        &mut self,
+        flow: FlowKey,
+        pending: PendingHandshake,
+        outcome: HandshakeOutcome,
+        now: Duration,
+    ) {
+        let latency = now.saturating_sub(pending.first_seen);
+        if outcome.is_success() {
+            self.increment(HANDSHAKE_SUCCESS_METRIC, 1);
+        } else {
+            self.increment(HANDSHAKE_FAILURE_METRIC, 1);
+        }
+        self.observe(HANDSHAKE_LATENCY_METRIC, latency);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.controller.record_outcome(
+                &flow,
+                &pending.domain,
+                &pending.strategy,
+                outcome,
+                latency,
+                now,
+            );
+        }));
+        if outcome.is_failure() {
+            // Повторная ретрансмиссия после зафиксированного отказа не должна
+            // снова классифицироваться и мутировать уже сломанный handshake.
+            let origin = self.flows.lookup(&flow, now).and_then(FlowEntry::origin);
+            self.mark_direct(flow, origin, now);
+        }
+        self.complete_flow(&flow);
+    }
+
+    /// Применяет входящее свидетельство к ожидающему TLS-handshake.
+    ///
+    /// Корреляция — точный обратный FlowKey плюс pin TTL. Неизвестный
+    /// входящий пакет ничего не создаёт и остаётся direct.
+    fn record_inbound_evidence(&mut self, flow: FlowKey, evidence: InboundEvidence, now: Duration) {
+        self.record_pending_outcome(flow, evidence.outcome(), now);
+    }
+
+    /// Публикует исход только для наблюдаемого pinned-handshake.
+    ///
+    /// Запись удаляется до публикации: повторный inbound-пакет или повторный
+    /// retransmit уже не найдут pin и не создадут второй исход.
+    fn record_pending_outcome(&mut self, flow: FlowKey, outcome: HandshakeOutcome, now: Duration) {
+        if !self
+            .pending_handshakes
+            .get(&flow)
+            .is_some_and(|pending| pending.observes)
+        {
+            return;
+        }
+        let Some(pending) = self.pending_handshakes.remove(&flow) else {
+            return;
+        };
+        self.finish_pending_handshake(flow, pending, outcome, now);
     }
 
     fn complete_flow(&mut self, flow: &FlowKey) {
@@ -602,18 +869,31 @@ where
             }
         };
 
-        if self.paused
-            || packet.addr.direction != PacketDirection::Outbound
-            || packet.addr.impostor
-            || packet.addr.loopback
-            || !view.is_tcp()
-            || !matches!(
-                view.tcp().map(|tcp| tcp.header.dst_port),
-                Some(HTTP_PORT | TLS_PORT)
-            )
-        {
+        if self.paused || packet.addr.impostor || packet.addr.loopback || !view.is_tcp() {
             return self.forward(packet);
         }
+
+        if packet.addr.direction == PacketDirection::Inbound {
+            // Входящий пакет — только observer-свидетельство. Он уходит direct
+            // байт-в-байт до любой записи исхода: сбой observer'а не может
+            // задержать или потерять reinject. Очередь и pin не создаются.
+            let evidence = inbound_evidence(&view);
+            let flow = view.flow_key().reversed();
+            let result = self.forward(packet);
+            self.maybe_reap_handshakes(started);
+            if let Some(evidence) = evidence {
+                self.record_inbound_evidence(flow, evidence, started);
+            }
+            return result;
+        }
+
+        if !matches!(
+            view.tcp().map(|tcp| tcp.header.dst_port),
+            Some(HTTP_PORT | TLS_PORT)
+        ) {
+            return self.forward(packet);
+        }
+        self.maybe_reap_handshakes(started);
 
         let key = view.flow_key();
         let tcp = match view.tcp() {
@@ -633,10 +913,20 @@ where
         }
 
         let payload = tcp.payload;
-        if let Entry::Occupied(mut entry) = self.pending_handshakes.entry(key) {
-            entry.insert(started);
+        if self.pending_handshakes.contains_key(&key) {
+            let retransmit = self
+                .pending_handshakes
+                .get_mut(&key)
+                .is_some_and(|pending| {
+                    pending.last_seen = started;
+                    pending.note_retransmission(tcp.header.seq, payload, packet.addr.timestamp)
+                });
             let _ = self.flows.get_or_create(key, started);
-            return self.forward(packet);
+            let result = self.forward(packet);
+            if retransmit {
+                self.record_pending_outcome(key, HandshakeOutcome::Retransmit, started);
+            }
+            return result;
         }
         let seq = if tcp.header.is_syn() {
             tcp.header.seq.wrapping_add(1)
@@ -861,7 +1151,23 @@ where
             return result;
         }
         self.segmented_client_hellos.remove(&key);
-        self.pending_handshakes.insert(key, started);
+        // Пересобранный tail не имеет одиночной идентичности ClientHello,
+        // поэтому ретрансмиссией не считается: только success/reset/timeout.
+        let client_hello = if reassembled {
+            None
+        } else {
+            ClientHelloId::from_segment(seq, payload, packet.addr.timestamp)
+        };
+        self.pending_handshakes.insert(
+            key,
+            PendingHandshake::new(
+                started,
+                domain.clone(),
+                strategy_id.clone(),
+                key.dst_port == TLS_PORT,
+                client_hello,
+            ),
+        );
         let result = self.inject(plan);
         let reason = match &result {
             Ok(PipelineStep::Injected(_)) if reassembled => {
@@ -975,7 +1281,7 @@ where
         let stale_pin = self
             .pending_handshakes
             .get(key)
-            .is_some_and(|last_seen| now.saturating_sub(*last_seen) >= self.config.flow_ttl);
+            .is_some_and(|pending| pending.is_stale(now, self.config.flow_ttl));
         if !flow_reused && !sticky_reused && !stale_pin {
             return;
         }
@@ -1193,6 +1499,37 @@ where
         }
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.observe(&event)));
     }
+}
+
+/// Извлекает bounded handshake-свидетельство из входящего TCP-пакета.
+///
+/// Разбирается только тип записи и тип handshake-сообщения: RST и начало
+/// ServerHello. Тело, сертификаты и ключи не читаются. Любой другой пакет
+/// (ACK, данные приложения, обрезанный заголовок) даёт None и остаётся
+/// неизвестным direct-трафиком.
+fn inbound_evidence(packet: &PacketView<'_>) -> Option<InboundEvidence> {
+    let tcp = packet.tcp()?;
+    if tcp.header.flags & TCP_FLAG_RST != 0 {
+        return Some(InboundEvidence::Reset);
+    }
+    looks_like_server_hello(tcp.payload).then_some(InboundEvidence::ServerHello)
+}
+
+/// Проверяет начало TLS-записи с handshake-сообщением ServerHello.
+///
+/// Проверка намеренно ограничена префиксом: ServerHello может быть разрезан
+/// на несколько TCP-сегментов, а тело для исхода не нужно. Случайный payload
+/// должен совпасть с TLS content type, major version, ненулевой длиной записи
+/// и типом ServerHello.
+fn looks_like_server_hello(payload: &[u8]) -> bool {
+    if payload.len() < SERVER_HELLO_PREFIX_LEN {
+        return false;
+    }
+    if payload[0] != TLS_CONTENT_TYPE_HANDSHAKE || payload[1] != 3 {
+        return false;
+    }
+    let record_len = u16::from_be_bytes([payload[3], payload[4]]);
+    record_len >= 4 && payload[5] == HANDSHAKE_SERVER_HELLO
 }
 
 /// Делит только последний непрерывный фрагмент ClientHello.
