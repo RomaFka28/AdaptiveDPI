@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
+use crate::spec::{check_use_path, revalidate_use_path};
 use crate::spec::{COMMIT_HEX_LEN, HASH_HEX_LEN, MAX_FILTER_ID_BYTES, MAX_WINDOW_ID_BYTES};
 use crate::state::WindivertState;
 use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
@@ -136,6 +138,22 @@ pub struct Counters {
     pub probe_wall_ms: u64,
 }
 
+/// Install command report captured from the CLI `--json` stdout.
+///
+/// The orchestrator parses the install command's stdout; a missing or
+/// unparsable report fails the window so evidence never claims an install it
+/// cannot describe.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallReportSummary {
+    /// Install root reported by the CLI.
+    pub install_root: String,
+    /// Data root reported by the CLI.
+    pub data_root: String,
+    /// Service state reported by the CLI.
+    pub state: String,
+}
+
 /// Window-scoped evidence document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,8 +188,23 @@ pub struct Evidence {
     pub finished_unix_ms: u64,
     /// Observed counters.
     pub counters: Counters,
+    /// Install command report parsed from the CLI stdout.
+    pub install: Option<InstallReportSummary>,
     /// Transition journal.
     pub transitions: Vec<Transition>,
+}
+
+/// Run inputs evidence must be bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunBinding<'a> {
+    /// Operator-supplied window identifier.
+    pub window_id: &'a str,
+    /// Per-run nonce.
+    pub nonce: &'a str,
+    /// Configuration version supplied to the window.
+    pub config_version: u64,
+    /// Filter id supplied to the window.
+    pub filter_id: &'a str,
 }
 
 impl Evidence {
@@ -220,6 +253,22 @@ impl Evidence {
         if self.finished_unix_ms < self.started_unix_ms {
             return Err(invalid("finished_unix_ms precedes started_unix_ms"));
         }
+        let mut previous: Option<u64> = None;
+        for transition in &self.transitions {
+            if let Some(previous) = previous {
+                if transition.unix_ms < previous {
+                    return Err(invalid(
+                        "transition journal times must be monotonically non-decreasing",
+                    ));
+                }
+            }
+            previous = Some(transition.unix_ms);
+        }
+        if let Some(last) = previous {
+            if self.finished_unix_ms < last {
+                return Err(invalid("finished_unix_ms precedes the last journal entry"));
+            }
+        }
         if self.counters.cli_failures > self.counters.cli_commands {
             return Err(invalid("cli_failures exceeds cli_commands"));
         }
@@ -232,12 +281,47 @@ impl Evidence {
         }
     }
 
+    /// Checks this evidence against the inputs of the run that produced it.
+    ///
+    /// Schema and invariant checks run first; the binding then proves the
+    /// document describes this window, nonce, config version and filter id
+    /// instead of another run.
+    ///
+    /// # Errors
+    ///
+    /// Returns a precise ASCII message for any schema, invariant or binding
+    /// violation.
+    pub fn validate_bound(&self, binding: &RunBinding<'_>) -> Result<(), EvidenceError> {
+        self.validate()?;
+        if self.window_id != binding.window_id {
+            return Err(invalid("evidence window_id does not match the run"));
+        }
+        if self.nonce != binding.nonce {
+            return Err(invalid("evidence nonce does not match the run"));
+        }
+        if self.config_version != binding.config_version {
+            return Err(invalid("evidence config_version does not match the run"));
+        }
+        if self.filter_id != binding.filter_id {
+            return Err(invalid("evidence filter_id does not match the run"));
+        }
+        Ok(())
+    }
+
     fn validate_pass(&self) -> Result<(), EvidenceError> {
         if self.failure.is_some() {
             return Err(invalid("a passing window must not carry a failure"));
         }
+        if self.counters.cli_commands != 4 {
+            return Err(invalid(format!("a passing window must record exactly 4 CLI commands (install/start/stop/uninstall), got {}", self.counters.cli_commands)));
+        }
         if self.counters.cli_failures != 0 {
             return Err(invalid("a passing window must not record CLI failures"));
+        }
+        if self.counters.total_processes < 1 {
+            return Err(invalid(
+                "a passing window must observe at least one probe process",
+            ));
         }
         if self.counters.probe_exit_code != Some(0) {
             return Err(invalid("a passing window requires probe exit code 0"));
@@ -251,6 +335,20 @@ impl Evidence {
             || self.counters.active_processes_at_close != 0
         {
             return Err(invalid("a passing window must leave no probe process"));
+        }
+        let Some(install) = &self.install else {
+            return Err(invalid("a passing window must carry the install report"));
+        };
+        for (label, value) in [
+            ("install_root", install.install_root.as_str()),
+            ("data_root", install.data_root.as_str()),
+            ("state", install.state.as_str()),
+        ] {
+            if !is_ascii_text(value) || value.is_empty() {
+                return Err(invalid(format!(
+                    "a passing window needs a non-empty ASCII install {label}"
+                )));
+            }
         }
         let sequence = JournalStep::required_sequence();
         if self.transitions.len() != sequence.len() {
@@ -362,6 +460,8 @@ pub struct ProtectedStaging;
 impl StagingFactory for ProtectedStaging {
     fn open(&self, output_dir: &Path, name: &str) -> Result<PathBuf, EvidenceError> {
         validate_staging_name(name)?;
+        check_use_path(output_dir, "the window output directory").map_err(invalid)?;
+        check_use_path(&output_dir.join(name), "the window staging directory").map_err(invalid)?;
         let sid = adpi_win::ipc_server::current_user_sid()
             .map_err(|error| invalid(format!("cannot resolve the current user SID: {error}")))?;
         let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})");
@@ -382,6 +482,7 @@ impl StagingFactory for ProtectedStaging {
                 ))
             },
         )?;
+        revalidate_use_path(&staging, "the window staging directory").map_err(invalid)?;
         Ok(staging)
     }
 }
@@ -408,10 +509,15 @@ fn validate_staging_name(name: &str) -> Result<(), EvidenceError> {
 #[derive(Clone, Debug)]
 pub struct EvidenceStore {
     staging: PathBuf,
+    window_id: String,
+    nonce: String,
 }
 
 impl EvidenceStore {
     /// Creates the output directory if needed and the exclusive staging child.
+    ///
+    /// The staging name is derived from the window id and nonce so a pending
+    /// file can only be published as final for the run that created it.
     ///
     /// # Errors
     ///
@@ -419,11 +525,18 @@ impl EvidenceStore {
     /// created with the requested protection.
     pub fn open(
         output_dir: &Path,
-        name: &str,
+        window_id: &str,
+        nonce: &str,
         factory: &dyn StagingFactory,
     ) -> Result<Self, EvidenceError> {
-        let staging = factory.open(output_dir, name)?;
-        Ok(Self { staging })
+        let name = format!("{window_id}-{nonce}");
+        validate_staging_name(&name)?;
+        let staging = factory.open(output_dir, &name)?;
+        Ok(Self {
+            staging,
+            window_id: window_id.to_owned(),
+            nonce: nonce.to_owned(),
+        })
     }
 
     /// Staging directory.
@@ -474,11 +587,22 @@ impl EvidenceStore {
 
     /// Renames validated passing evidence from pending to final.
     ///
+    /// The pending document must validate as a pass and belong to the window
+    /// id and nonce this store was opened for; an existing final file is
+    /// never overwritten.
+    ///
     /// # Errors
     ///
     /// Returns [EvidenceError] when pending is missing, does not validate as a
-    /// pass, or the rename fails because final already exists.
+    /// pass, belongs to another run, or final already exists.
     pub fn publish_pass(&self) -> Result<PathBuf, EvidenceError> {
+        let final_path = self.final_path();
+        if fs::symlink_metadata(&final_path).is_ok() {
+            return Err(invalid(format!(
+                "refusing to overwrite existing final evidence '{}'",
+                display_path(&final_path)
+            )));
+        }
         let pending = self.pending_path();
         let bytes = fs::read(&pending).map_err(|error| {
             invalid(format!("cannot read '{}': {error}", display_path(&pending)))
@@ -489,7 +613,11 @@ impl EvidenceStore {
         if evidence.outcome != Outcome::Pass {
             return Err(invalid("refusing to publish failed evidence as final"));
         }
-        let final_path = self.final_path();
+        if evidence.window_id != self.window_id || evidence.nonce != self.nonce {
+            return Err(invalid(
+                "pending evidence does not belong to this window and nonce",
+            ));
+        }
         fs::rename(&pending, &final_path).map_err(|error| {
             invalid(format!(
                 "cannot publish '{}': {error}",
@@ -563,8 +691,17 @@ mod tests {
     fn passing_counters() -> Counters {
         Counters {
             probe_exit_code: Some(0),
+            cli_commands: 4,
             total_processes: 1,
             ..Counters::default()
+        }
+    }
+
+    fn passing_install() -> super::InstallReportSummary {
+        super::InstallReportSummary {
+            install_root: "C:/ProgramData/AdaptiveDPI".to_owned(),
+            data_root: "C:/Program Files/AdaptiveDPI".to_owned(),
+            state: "running".to_owned(),
         }
     }
 
@@ -585,6 +722,7 @@ mod tests {
             started_unix_ms: 10,
             finished_unix_ms: 20,
             counters: passing_counters(),
+            install: Some(passing_install()),
             transitions: transitions(),
         }
     }
@@ -593,7 +731,17 @@ mod tests {
         let mut evidence = passing();
         evidence.outcome = Outcome::Fail;
         evidence.failure = Some("probe timed out".to_owned());
+        evidence.install = None;
         evidence
+    }
+
+    fn binding<'a>() -> super::RunBinding<'a> {
+        super::RunBinding {
+            window_id: "window-1",
+            nonce: NONCE,
+            config_version: 3,
+            filter_id: "filter-1",
+        }
     }
 
     #[test]
@@ -613,6 +761,66 @@ mod tests {
             .expect_err("survivor")
             .message()
             .contains("no probe process"));
+    }
+
+    #[test]
+    fn pass_binds_run_inputs_and_counts() {
+        assert!(passing().validate_bound(&binding()).is_ok());
+
+        for mutate in [
+            "window",
+            "nonce",
+            "config_version",
+            "filter_id",
+            "commands",
+            "processes",
+            "monotonic",
+            "install",
+        ] {
+            let mut evidence = passing();
+            let needle = match mutate {
+                "window" => {
+                    evidence.window_id = "window-2".to_owned();
+                    "window_id"
+                }
+                "nonce" => {
+                    evidence.nonce = "ffffffffffffffffffffffffffffffff".to_owned();
+                    "nonce"
+                }
+                "config_version" => {
+                    evidence.config_version = 4;
+                    "config_version"
+                }
+                "filter_id" => {
+                    evidence.filter_id = "filter-2".to_owned();
+                    "filter_id"
+                }
+                "commands" => {
+                    evidence.counters.cli_commands = 3;
+                    "4 CLI commands"
+                }
+                "processes" => {
+                    evidence.counters.total_processes = 0;
+                    "at least one probe process"
+                }
+                "monotonic" => {
+                    evidence.transitions[2].unix_ms = 1;
+                    "non-decreasing"
+                }
+                _ => {
+                    evidence.install = None;
+                    "install report"
+                }
+            };
+            assert!(
+                evidence
+                    .validate_bound(&binding())
+                    .expect_err(mutate)
+                    .message()
+                    .contains(needle),
+                "mutation {mutate} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -637,7 +845,7 @@ mod tests {
     #[test]
     fn pending_is_exclusive_and_final_is_created_only_for_pass() {
         let root = temp_root();
-        let store = EvidenceStore::open(&root, "window-1-nonce", &PlainStaging).expect("store");
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
         let evidence = passing();
         let pending = store.write_pending(&evidence).expect("pending");
         assert!(pending.exists());
@@ -654,7 +862,7 @@ mod tests {
     #[test]
     fn fail_stays_pending_and_cannot_be_published() {
         let root = temp_root();
-        let store = EvidenceStore::open(&root, "window-2-nonce", &PlainStaging).expect("store");
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
         store.write_pending(&failing()).expect("pending");
         assert!(store.publish_pass().is_err());
         assert!(store.pending_path().exists());
@@ -665,10 +873,33 @@ mod tests {
     }
 
     #[test]
+    fn publish_never_overwrites_final() {
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&passing()).expect("pending");
+        store.publish_pass().expect("publish");
+        let error = store.publish_pass().expect_err("second publish must fail");
+        assert!(error.message().contains("refusing to overwrite"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_refuses_foreign_pending() {
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-9", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&passing()).expect("pending");
+        let error = store.publish_pass().expect_err("foreign pending must fail");
+        assert!(error.message().contains("does not belong"));
+        assert!(store.pending_path().exists());
+        assert!(!store.final_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn staging_directory_is_exclusive() {
         let root = temp_root();
-        let _store = EvidenceStore::open(&root, "window-3-nonce", &PlainStaging).expect("store");
-        EvidenceStore::open(&root, "window-3-nonce", &PlainStaging).expect_err("duplicate");
+        let _store = EvidenceStore::open(&root, "window-3", NONCE, &PlainStaging).expect("store");
+        EvidenceStore::open(&root, "window-3", NONCE, &PlainStaging).expect_err("duplicate");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -684,10 +915,10 @@ mod tests {
     fn protected_staging_is_exclusive_and_plain() {
         use super::ProtectedStaging;
         let root = temp_root();
-        let store = EvidenceStore::open(&root, "window-4-nonce", &ProtectedStaging)
+        let store = EvidenceStore::open(&root, "window-4", NONCE, &ProtectedStaging)
             .expect("protected store");
         assert!(store.staging_dir().is_dir());
-        EvidenceStore::open(&root, "window-4-nonce", &ProtectedStaging).expect_err("duplicate");
+        EvidenceStore::open(&root, "window-4", NONCE, &ProtectedStaging).expect_err("duplicate");
         let _ = fs::remove_dir_all(&root);
     }
 }

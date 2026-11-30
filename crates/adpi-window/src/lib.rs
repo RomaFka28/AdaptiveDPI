@@ -44,29 +44,35 @@ pub mod text;
 #[allow(unsafe_code)]
 pub mod windivert_scm;
 
-pub use cli::{CliError, CliOutcome, CliRunner, CliStep, ProcessCliRunner};
+pub use cli::{
+    CliError, CliOutcome, CliRunner, CliStep, ProcessCliRunner, WINDIVERT_PACKAGE_ENV,
+    WINDIVERT_VERIFIER_ENV,
+};
 #[cfg(windows)]
 pub use elevation::TokenElevation;
 #[cfg(windows)]
 pub use evidence::ProtectedStaging;
 pub use evidence::{
-    Counters, Evidence, EvidenceError, EvidenceStore, JournalStep, Outcome, StagingFactory,
-    Transition, EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE, EVIDENCE_SCHEMA_VERSION,
+    Counters, Evidence, EvidenceError, EvidenceStore, InstallReportSummary, JournalStep, Outcome,
+    RunBinding, StagingFactory, Transition, EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE,
+    EVIDENCE_SCHEMA_VERSION,
 };
 pub use hash::FileHasher;
 #[cfg(windows)]
 pub use hash::{random_nonce, CngHasher};
 #[cfg(windows)]
 pub use job::JobProbeRunner;
+#[cfg(windows)]
+pub use orchestrator::ProductionVerifier;
 pub use orchestrator::{
     run_live, run_preflight, ElevationCheck, LiveError, LiveOutcome, Ports, PreflightError,
-    PreflightReport,
+    PreflightReport, VerifierCheck,
 };
 pub use probe::{ProbeReport, ProbeRequest, ProbeRunner};
 pub use spec::{
-    discover_repository_root, parse, ArgError, Invocation, Mode, WindowSpec, COMMIT_HEX_LEN,
-    ENV_PREFIX, HASH_HEX_LEN, MAX_COMMAND_TIMEOUT_MS, MAX_WINDOW_ID_BYTES, MIN_COMMAND_TIMEOUT_MS,
-    MIN_PROBE_TIMEOUT_MS, NONCE_HEX_LEN,
+    check_use_path, discover_repository_root, parse, revalidate_use_path, ArgError, Invocation,
+    Mode, WindowSpec, COMMIT_HEX_LEN, ENV_PREFIX, HASH_HEX_LEN, MAX_COMMAND_TIMEOUT_MS,
+    MAX_WINDOW_ID_BYTES, MIN_COMMAND_TIMEOUT_MS, MIN_PROBE_TIMEOUT_MS, NONCE_HEX_LEN,
 };
 pub use state::{StateReader, WindivertState};
 pub use text::sanitize;

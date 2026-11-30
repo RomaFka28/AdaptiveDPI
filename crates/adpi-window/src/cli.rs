@@ -1,13 +1,32 @@
 //! CLI invocation seam.
 //!
 //! The live window never runs Cargo and never builds anything. It invokes the
-//! prebuilt `adpi-cli` binary with exactly one subcommand and `--json`.
-//! Tests replace this seam with a recorder.
+//! prebuilt adpi-cli binary with exactly one subcommand and --json. Every
+//! invocation runs inside a kill-on-close job object (from a suspended spawn,
+//! like the probe), so a timed-out PowerShell verifier cannot leave children
+//! alive; stdout and stderr are captured for the install report. On install
+//! the verified WinDivert package and verifier script travel as environment
+//! variables. Tests replace this seam with a recorder, and the supervision
+//! loop is covered directly with harmless children.
 
 use std::fmt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::io::Read;
+#[cfg(windows)]
+use std::process::Child;
+#[cfg(windows)]
+use std::thread;
+
+#[cfg(windows)]
+use crate::job::{spawn_suspended, Job};
+#[cfg(windows)]
+use crate::spec::revalidate_use_path;
+#[cfg(windows)]
+use crate::text::display_path;
 
 /// One service CLI operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,13 +60,23 @@ impl fmt::Display for CliStep {
     }
 }
 
+/// Environment variable carrying the verified WinDivert package to install.
+pub const WINDIVERT_PACKAGE_ENV: &str = "ADPI_WINDIVERT_PACKAGE";
+
+/// Environment variable carrying the validated verifier script to install.
+pub const WINDIVERT_VERIFIER_ENV: &str = "ADPI_WINDIVERT_VERIFIER";
+
 /// Successful observation of one CLI invocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CliOutcome {
     /// Process exit code.
     pub exit_code: i32,
     /// Wall time of the invocation.
     pub wall_ms: u64,
+    /// Captured stdout (lossy UTF-8, capped).
+    pub stdout: String,
+    /// Captured stderr (lossy UTF-8, capped).
+    pub stderr: String,
 }
 
 /// CLI invocation failure.
@@ -80,12 +109,13 @@ pub trait CliRunner {
     fn run(&self, step: CliStep) -> Result<CliOutcome, CliError>;
 }
 
-/// Production runner for the prebuilt `adpi-cli` binary.
+/// Production runner for the prebuilt adpi-cli binary.
 #[derive(Clone, Debug)]
 pub struct ProcessCliRunner {
     cli: PathBuf,
     package_dir: PathBuf,
     windivert_zip: PathBuf,
+    windivert_verifier: PathBuf,
     timeout: Duration,
 }
 
@@ -93,26 +123,94 @@ impl ProcessCliRunner {
     /// Creates a runner bound to one CLI package.
     ///
     /// `package_dir` must be the directory that contains the prebuilt
-    /// `adpi-cli` and the candidate service package; the CLI install command
+    /// adpi-cli and the candidate service package; the CLI install command
     /// resolves its source files from its own executable directory.
+    /// `windivert_verifier` is the validated verifier script handed to the
+    /// CLI on install.
     #[must_use]
     pub fn new(
         cli: PathBuf,
         package_dir: PathBuf,
         windivert_zip: PathBuf,
+        windivert_verifier: PathBuf,
         timeout: Duration,
     ) -> Self {
         Self {
             cli,
             package_dir,
             windivert_zip,
+            windivert_verifier,
             timeout,
         }
     }
 }
 
+/// How long supervision waits for job accounting to reach zero after a
+/// timeout termination before closing the job.
+#[cfg(windows)]
+const CLI_ZERO_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Cap for one captured CLI stream; the JSON reports are small.
+#[cfg(windows)]
+const CLI_CAPTURE_CAP_BYTES: usize = 1024 * 1024;
+
 impl CliRunner for ProcessCliRunner {
+    #[cfg(windows)]
     fn run(&self, step: CliStep) -> Result<CliOutcome, CliError> {
+        let cli = revalidate_use_path(&self.cli, "the CLI binary").map_err(|message| CliError {
+            step,
+            message,
+            timed_out: false,
+        })?;
+        let package_dir = revalidate_use_path(&self.package_dir, "the CLI package directory")
+            .map_err(|message| CliError {
+                step,
+                message,
+                timed_out: false,
+            })?;
+        let mut command = Command::new(&cli);
+        command
+            .arg(step.as_str())
+            .arg("--json")
+            .current_dir(&package_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if step == CliStep::Install {
+            let zip = revalidate_use_path(&self.windivert_zip, "the WinDivert ZIP").map_err(
+                |message| CliError {
+                    step,
+                    message,
+                    timed_out: false,
+                },
+            )?;
+            let verifier =
+                revalidate_use_path(&self.windivert_verifier, "the WinDivert verifier script")
+                    .map_err(|message| CliError {
+                        step,
+                        message,
+                        timed_out: false,
+                    })?;
+            command.env(WINDIVERT_PACKAGE_ENV, &zip);
+            command.env(WINDIVERT_VERIFIER_ENV, &verifier);
+        }
+        let job = Job::create().map_err(|error| CliError {
+            step,
+            message: error.message().to_owned(),
+            timed_out: false,
+        })?;
+        let label = format!("CLI '{}'", display_path(&self.cli));
+        let child = spawn_suspended(&mut command, &job, &label).map_err(|error| CliError {
+            step,
+            message: error.message().to_owned(),
+            timed_out: false,
+        })?;
+        supervise_child(step, child, job, self.timeout)
+    }
+
+    #[cfg(not(windows))]
+    fn run(&self, step: CliStep) -> Result<CliOutcome, CliError> {
+        let _ = &self.windivert_verifier;
         let mut command = Command::new(&self.cli);
         command
             .arg(step.as_str())
@@ -122,7 +220,7 @@ impl CliRunner for ProcessCliRunner {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if step == CliStep::Install {
-            command.env("ADPI_WINDIVERT_PACKAGE", &self.windivert_zip);
+            command.env(WINDIVERT_PACKAGE_ENV, &self.windivert_zip);
         }
         let started = Instant::now();
         let mut child = command.spawn().map_err(|error| CliError {
@@ -138,6 +236,8 @@ impl CliRunner for ProcessCliRunner {
                         Some(0) => Ok(CliOutcome {
                             exit_code: 0,
                             wall_ms,
+                            stdout: String::new(),
+                            stderr: String::new(),
                         }),
                         Some(code) => Err(CliError {
                             step,
@@ -177,6 +277,217 @@ impl CliRunner for ProcessCliRunner {
     }
 }
 
+/// Supervises one job-contained child until it exits or the timeout expires.
+///
+/// Reader threads drain both pipes from the spawn so a verbose child can
+/// never block on a full pipe; on timeout the job is terminated, accounting
+/// is polled to zero, and the readers join because every pipe holder is dead.
+/// Leftover job processes after a clean child exit are terminated the same
+/// way. The job handle closes on every path, which remains the final safety
+/// net.
+///
+/// # Errors
+///
+/// Returns [CliError] for a non-zero exit, a wait failure, a timeout, or
+/// job accounting that does not reach zero.
+#[cfg(windows)]
+pub(crate) fn supervise_child(
+    step: CliStep,
+    mut child: Child,
+    job: Job,
+    timeout: Duration,
+) -> Result<CliOutcome, CliError> {
+    let fail = |step: CliStep, message: String, timed_out: bool| CliError {
+        step,
+        message,
+        timed_out,
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = thread::spawn(move || drain_capped(stdout_pipe));
+    let stderr_thread = thread::spawn(move || drain_capped(stderr_pipe));
+    let started = Instant::now();
+    let mut timed_out = false;
+    let mut problem: Option<String> = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                problem = Some(format!("wait failed: {error}"));
+                break;
+            }
+        }
+    }
+    if timed_out || problem.is_none() {
+        let accounting = job.accounting();
+        let active = accounting
+            .as_ref()
+            .map(|info| info.ActiveProcesses)
+            .unwrap_or(u32::MAX);
+        if timed_out || active > 0 {
+            if let Err(error) = job.terminate() {
+                problem = Some(error.message().to_owned());
+            }
+        }
+        if problem.is_none() {
+            if let Err(error) = job.wait_until_zero(CLI_ZERO_POLL_TIMEOUT) {
+                problem = Some(error.message().to_owned());
+            }
+        }
+    }
+    job.close();
+    let _ = child.kill();
+    let status = child.wait();
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    if timed_out && problem.is_none() {
+        return Err(fail(
+            step,
+            format!(
+                "timed out after {} ms; the job was terminated",
+                elapsed_ms(started)
+            ),
+            true,
+        ));
+    }
+    if let Some(message) = problem {
+        return Err(fail(step, message, timed_out));
+    }
+    let wall_ms = elapsed_ms(started);
+    let status =
+        status.map_err(|error| fail(step, format!("cannot reap the CLI: {error}"), false))?;
+    match status.code() {
+        Some(0) => Ok(CliOutcome {
+            exit_code: 0,
+            wall_ms,
+            stdout,
+            stderr,
+        }),
+        Some(code) => Err(fail(step, format!("exit code {code}"), false)),
+        None => Err(fail(step, "ended without an exit code".to_owned(), false)),
+    }
+}
+
+/// Reads one pipe to a capped lossy string.
+#[cfg(windows)]
+fn drain_capped(pipe: Option<impl Read + Send + 'static>) -> String {
+    let Some(mut pipe) = pipe else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                let room = CLI_CAPTURE_CAP_BYTES.saturating_sub(bytes.len());
+                if room == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..read.min(room)]);
+                if read >= room {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use super::{spawn_suspended, supervise_child, Job};
+    use crate::cli::CliStep;
+
+    fn powershell() -> PathBuf {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe")
+    }
+
+    fn sleeper_with_grandchild() -> Command {
+        let mut command = Command::new(powershell());
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' -WindowStyle Hidden; Start-Sleep -Seconds 30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn timeout_terminates_the_job_and_leaves_no_process() {
+        let job = Job::create().expect("job");
+        let mut command = sleeper_with_grandchild();
+        let child = spawn_suspended(&mut command, &job, "test sleeper").expect("spawn");
+        let started = std::time::Instant::now();
+        let error = supervise_child(CliStep::Start, child, job, Duration::from_secs(3))
+            .expect_err("timeout");
+        assert!(error.timed_out, "the bounded wait must expire");
+        assert!(error.message.contains("terminated"));
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "termination must be prompt"
+        );
+    }
+
+    #[test]
+    fn fast_child_stdout_is_captured() {
+        let job = Job::create().expect("job");
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/c", "echo", "installed-ok"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_suspended(&mut command, &job, "test echo").expect("spawn");
+        let outcome = supervise_child(CliStep::Install, child, job, Duration::from_secs(30))
+            .expect("capture");
+        assert_eq!(outcome.exit_code, 0);
+        assert!(
+            outcome.stdout.contains("installed-ok"),
+            "stdout must be captured, got {:?}",
+            outcome.stdout
+        );
+    }
+
+    #[test]
+    fn grandchild_leftovers_are_terminated_on_clean_exit() {
+        let job = Job::create().expect("job");
+        let mut command = Command::new(powershell());
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' -WindowStyle Hidden",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_suspended(&mut command, &job, "test parent").expect("spawn");
+        let outcome =
+            supervise_child(CliStep::Stop, child, job, Duration::from_secs(30)).expect("exit");
+        assert_eq!(outcome.exit_code, 0);
+    }
 }

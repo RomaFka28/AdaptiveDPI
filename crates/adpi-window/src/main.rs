@@ -30,6 +30,8 @@ Required values (flag or ADPI_WINDOW_* environment variable):
   --probe <absolute path>         prebuilt probe binary
   --probe-sha256 <64 hex>         pinned SHA-256 of the probe
   --probe-timeout-ms <ms>         100..600000
+  --windivert-verifier <path>     validated verifier script for install
+  --windivert-verifier-root <dir> protected root the script lives under
   --cli <absolute path>           prebuilt adpi-cli binary
   --cli-sha256 <64 hex>           pinned SHA-256 of the CLI
   --command-timeout-ms <ms>       1000..600000 per CLI command
@@ -123,9 +125,10 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
 
     let hasher = CngHasher;
     let state = ScmStateReader::windivert();
+    let verifier = adpi_window::ProductionVerifier;
 
     if spec.mode == Mode::Preflight {
-        let report = run_preflight(spec, &hasher, &state)
+        let report = run_preflight(spec, &hasher, &state, &verifier)
             .map_err(|error| CliFailure::new(EXIT_PREFLIGHT, error.to_string()))?;
         let document = serde_json::json!({
             "schema_version": 1,
@@ -167,6 +170,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
         spec.cli.clone(),
         package_dir.to_path_buf(),
         spec.windivert_zip.clone(),
+        spec.windivert_verifier.clone(),
         spec.command_timeout,
     );
     let elevation = TokenElevation;
@@ -176,6 +180,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
         hasher: &hasher,
         state: &state,
         elevation: &elevation,
+        verifier: &verifier,
         cli: &cli,
         probe: &probe,
         staging: &staging,

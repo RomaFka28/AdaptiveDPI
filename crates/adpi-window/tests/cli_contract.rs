@@ -29,6 +29,17 @@ fn missing_required_value_exits_two() {
 }
 
 #[test]
+fn help_with_other_arguments_is_rejected() {
+    let output = binary()
+        .args(["--help", "--window-id", "x"])
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("utf-8");
+    assert!(stderr.contains("unknown argument '--help'"));
+}
+
+#[test]
 fn unknown_argument_exits_two() {
     let output = binary().args(["--unknown", "x"]).output().expect("run");
     assert_eq!(output.status.code(), Some(2));

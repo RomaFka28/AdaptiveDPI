@@ -58,6 +58,11 @@ const FLAG_ENV: &[(&str, &str)] = &[
     ("--probe", "ADPI_WINDOW_PROBE"),
     ("--probe-sha256", "ADPI_WINDOW_PROBE_SHA256"),
     ("--probe-timeout-ms", "ADPI_WINDOW_PROBE_TIMEOUT_MS"),
+    ("--windivert-verifier", "ADPI_WINDOW_WINDIVERT_VERIFIER"),
+    (
+        "--windivert-verifier-root",
+        "ADPI_WINDOW_WINDIVERT_VERIFIER_ROOT",
+    ),
     ("--cli", "ADPI_WINDOW_CLI"),
     ("--cli-sha256", "ADPI_WINDOW_CLI_SHA256"),
     ("--command-timeout-ms", "ADPI_WINDOW_COMMAND_TIMEOUT_MS"),
@@ -120,6 +125,10 @@ pub struct WindowSpec {
     pub probe: PathBuf,
     /// Pinned SHA-256 of the probe binary.
     pub probe_sha256: String,
+    /// WinDivert verifier script handed to the CLI on install.
+    pub windivert_verifier: PathBuf,
+    /// Protected root the verifier script must live under.
+    pub windivert_verifier_root: PathBuf,
     /// Bound on the probe wait.
     pub probe_timeout: Duration,
     /// Prebuilt `adpi-cli` binary.
@@ -183,10 +192,7 @@ pub fn parse(
     environment: &BTreeMap<String, String>,
     repository_root: Option<&Path>,
 ) -> Result<Invocation, ArgError> {
-    if args
-        .iter()
-        .any(|argument| argument == "--help" || argument == "-h")
-    {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         return Ok(Invocation::Help);
     }
 
@@ -328,6 +334,8 @@ fn build(
     let output_dir = path_flag(values, "--output-dir", repository_root)?;
     let probe = path_flag(values, "--probe", repository_root)?;
     let probe_sha256 = hash_flag(values, "--probe-sha256")?;
+    let windivert_verifier = path_flag(values, "--windivert-verifier", repository_root)?;
+    let windivert_verifier_root = path_flag(values, "--windivert-verifier-root", repository_root)?;
     let cli = path_flag(values, "--cli", repository_root)?;
     let cli_sha256 = hash_flag(values, "--cli-sha256")?;
 
@@ -382,6 +390,8 @@ fn build(
         output_dir,
         probe,
         probe_sha256,
+        windivert_verifier,
+        windivert_verifier_root,
         probe_timeout: Duration::from_millis(probe_timeout_ms),
         cli,
         cli_sha256,
@@ -540,6 +550,86 @@ fn is_within(child: &Path, root: &Path) -> bool {
             .is_some_and(|rest| rest.starts_with('\\'))
 }
 
+/// Checks a path immediately before use without resolving it.
+///
+/// The parse-time check runs once; a junction swap or a device/UNC spelling
+/// introduced later must not reach an open, spawn or directory creation. This
+/// check rejects non-local namespaces and reparse ancestors for paths that
+/// may not exist yet (such as the not-yet-created output directory).
+///
+/// # Errors
+///
+/// Returns a precise ASCII message for a non-local or reparse-redirected path.
+#[cfg(windows)]
+pub fn check_use_path(path: &Path, context: &str) -> Result<(), String> {
+    adpi_win::installer_windows::validate_local_filesystem_path(path, context)
+        .map_err(|error| sanitize(&error.to_string()))
+}
+
+/// Checks a path immediately before use without resolving it.
+///
+/// Non-Windows fallback: only an absolute path is accepted. Local-drive and
+/// reparse enforcement is a Windows invariant; other platforms cannot run the
+/// live window.
+///
+/// # Errors
+///
+/// Returns a precise ASCII message for a relative path.
+#[cfg(not(windows))]
+pub fn check_use_path(path: &Path, context: &str) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "{context} '{}' must be an absolute path",
+            display_path(path)
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a path immediately before use and returns its canonical form.
+///
+/// The caller must use the returned path, not the original: canonicalization
+/// resolves exactly what the operating system will open, and the re-check
+/// rejects a canonical form that lands in a non-local namespace. Use this
+/// right before creating output/staging and before spawning the CLI/probe.
+///
+/// # Errors
+///
+/// Returns a precise ASCII message for a non-local, reparse-redirected or
+/// unresolvable path.
+#[cfg(windows)]
+pub fn revalidate_use_path(path: &Path, context: &str) -> Result<PathBuf, String> {
+    check_use_path(path, context)?;
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        format!(
+            "{context} '{}' cannot be resolved: {error}",
+            display_path(path)
+        )
+    })?;
+    check_use_path(&canonical, context)?;
+    Ok(canonical)
+}
+
+/// Validates a path immediately before use and returns its canonical form.
+///
+/// Non-Windows fallback: canonicalizes an absolute path. Local-drive and
+/// reparse enforcement is a Windows invariant; other platforms cannot run the
+/// live window.
+///
+/// # Errors
+///
+/// Returns a precise ASCII message for a relative or unresolvable path.
+#[cfg(not(windows))]
+pub fn revalidate_use_path(path: &Path, context: &str) -> Result<PathBuf, String> {
+    check_use_path(path, context)?;
+    fs::canonicalize(path).map_err(|error| {
+        format!(
+            "{context} '{}' cannot be resolved: {error}",
+            display_path(path)
+        )
+    })
+}
+
 /// Walks up from the working directory and the executable directory looking
 /// for a `.git` entry.
 #[must_use]
@@ -604,6 +694,12 @@ mod tests {
             temp.join("probe.exe").display().to_string(),
             "--probe-sha256".to_owned(),
             HASH_C.to_owned(),
+            "--windivert-verifier".to_owned(),
+            temp.join("verify-windivert-package.ps1")
+                .display()
+                .to_string(),
+            "--windivert-verifier-root".to_owned(),
+            temp.join("verifier-root").display().to_string(),
             "--probe-timeout-ms".to_owned(),
             "5000".to_owned(),
             "--cli".to_owned(),
@@ -644,6 +740,19 @@ mod tests {
     fn help_needs_no_values() {
         let invocation = parse_ok(&["--help".to_owned()], &BTreeMap::new());
         assert_eq!(invocation, Invocation::Help);
+        let invocation = parse_ok(&["-h".to_owned()], &BTreeMap::new());
+        assert_eq!(invocation, Invocation::Help);
+    }
+
+    #[test]
+    fn help_is_only_standalone() {
+        let mut args = base_args();
+        args.push("--help".to_owned());
+        expect_error(&args, &BTreeMap::new(), "unknown argument '--help'");
+
+        let mut args = base_args();
+        args.push("-h".to_owned());
+        expect_error(&args, &BTreeMap::new(), "positional argument");
     }
 
     #[test]
@@ -657,6 +766,8 @@ mod tests {
         assert_eq!(spec.filter_id, "filter-1");
         assert!(!spec.requires_elevation());
         assert_eq!(spec.probe_timeout.as_millis(), 5000);
+        assert!(spec.windivert_verifier.is_absolute());
+        assert!(spec.windivert_verifier_root.is_absolute());
     }
 
     #[test]
@@ -683,6 +794,8 @@ mod tests {
             "--output-dir",
             "--probe",
             "--probe-sha256",
+            "--windivert-verifier",
+            "--windivert-verifier-root",
             "--probe-timeout-ms",
             "--cli",
             "--cli-sha256",

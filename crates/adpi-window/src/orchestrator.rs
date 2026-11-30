@@ -8,14 +8,14 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::cli::{CliError, CliRunner, CliStep};
+use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
 use crate::evidence::{
-    Counters, Evidence, EvidenceStore, JournalStep, Outcome, StagingFactory, Transition,
-    EVIDENCE_SCHEMA_VERSION,
+    Counters, Evidence, EvidenceStore, InstallReportSummary, JournalStep, Outcome, RunBinding,
+    StagingFactory, Transition, EVIDENCE_SCHEMA_VERSION,
 };
 use crate::hash::FileHasher;
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
-use crate::spec::WindowSpec;
+use crate::spec::{revalidate_use_path, WindowSpec};
 use crate::state::{StateReader, WindivertState};
 use crate::text::{parse_hex_exact, sanitize, unix_now_ms};
 
@@ -27,12 +27,42 @@ pub struct Ports<'a> {
     pub state: &'a dyn StateReader,
     /// Token elevation check.
     pub elevation: &'a dyn ElevationCheck,
+    /// WinDivert verifier script and protected root check.
+    pub verifier: &'a dyn VerifierCheck,
     /// Prebuilt CLI invocation.
     pub cli: &'a dyn CliRunner,
     /// Probe process execution.
     pub probe: &'a dyn ProbeRunner,
     /// Exclusive staging directory.
     pub staging: &'a dyn StagingFactory,
+}
+
+/// WinDivert verifier check port.
+///
+/// Production validates the script and its protected root with the Task 15
+/// validator; tests inject an accepting or rejecting fake so no protected
+/// files are needed.
+pub trait VerifierCheck {
+    /// Validates the verifier script under its protected root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an ASCII message when the pair is missing, untrusted or
+    /// otherwise unusable for a real install.
+    fn check(&self, script: &std::path::Path, root: &std::path::Path) -> Result<PathBuf, String>;
+}
+
+/// Production verifier backed by the Task 15 validator.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProductionVerifier;
+
+#[cfg(windows)]
+impl VerifierCheck for ProductionVerifier {
+    fn check(&self, script: &std::path::Path, root: &std::path::Path) -> Result<PathBuf, String> {
+        adpi_win::installer_windows::validate_verifier_script(script, root)
+            .map_err(|error| sanitize(&error.to_string()))
+    }
 }
 
 /// Elevation check port.
@@ -73,6 +103,11 @@ pub enum PreflightError {
         /// Observed hash.
         actual: String,
     },
+    /// A path failed point-of-use containment before any side effect.
+    Path(String),
+    /// The verifier script/root pair is missing or untrusted; a real install
+    /// would fail after elevation, so the window blocks here instead.
+    Verifier(String),
     /// The WinDivert state could not be observed.
     State(String),
 }
@@ -89,6 +124,8 @@ impl fmt::Display for PreflightError {
                 formatter,
                 "{label} hash mismatch: expected {expected}, got {actual}"
             ),
+            Self::Path(message) => write!(formatter, "{message}"),
+            Self::Verifier(message) => write!(formatter, "{message}"),
             Self::State(message) => write!(formatter, "WinDivert state: {message}"),
         }
     }
@@ -149,7 +186,24 @@ pub fn run_preflight(
     spec: &WindowSpec,
     hasher: &dyn FileHasher,
     state: &dyn StateReader,
+    verifier: &dyn VerifierCheck,
 ) -> Result<PreflightReport, PreflightError> {
+    for (label, path) in [
+        ("candidate binary", spec.binary.as_path()),
+        ("WinDivert ZIP", spec.windivert_zip.as_path()),
+        ("probe binary", spec.probe.as_path()),
+        ("CLI binary", spec.cli.as_path()),
+        (
+            "WinDivert verifier script",
+            spec.windivert_verifier.as_path(),
+        ),
+        (
+            "WinDivert verifier protected root",
+            spec.windivert_verifier_root.as_path(),
+        ),
+    ] {
+        revalidate_use_path(path, label).map_err(PreflightError::Path)?;
+    }
     verify_hash(
         hasher,
         &spec.binary,
@@ -164,6 +218,9 @@ pub fn run_preflight(
     )?;
     verify_hash(hasher, &spec.probe, &spec.probe_sha256, "probe binary")?;
     verify_hash(hasher, &spec.cli, &spec.cli_sha256, "CLI binary")?;
+    verifier
+        .check(&spec.windivert_verifier, &spec.windivert_verifier_root)
+        .map_err(PreflightError::Verifier)?;
     let windivert = state
         .read()
         .map_err(|message| PreflightError::State(sanitize(&message)))?;
@@ -217,14 +274,11 @@ pub fn run_live(
         return Err(LiveError::ElevationRequired);
     }
 
-    let preflight = run_preflight(spec, ports.hasher, ports.state).map_err(LiveError::Preflight)?;
+    let preflight = run_preflight(spec, ports.hasher, ports.state, ports.verifier)
+        .map_err(LiveError::Preflight)?;
 
-    let store = EvidenceStore::open(
-        &spec.output_dir,
-        &format!("{}-{nonce}", spec.window_id),
-        ports.staging,
-    )
-    .map_err(|error| LiveError::Staging(error.to_string()))?;
+    let store = EvidenceStore::open(&spec.output_dir, &spec.window_id, nonce, ports.staging)
+        .map_err(|error| LiveError::Staging(error.to_string()))?;
 
     let started_unix_ms = unix_now_ms();
     let mut transitions = vec![Transition::new(
@@ -234,12 +288,23 @@ pub fn run_live(
     )];
     let mut counters = Counters::default();
     let mut failure: Option<String> = None;
+    let mut install_report: Option<InstallReportSummary> = None;
+    let install_attempted = true;
     let mut installed = false;
     let mut started_service = false;
+    let mut start_timed_out = false;
 
     match run_cli(ports.cli, CliStep::Install, &mut counters) {
-        Ok(()) => installed = true,
-        Err(message) => set_failure(&mut failure, format!("install failed: {message}")),
+        Ok(outcome) => {
+            installed = true;
+            match parse_install_report(&outcome.stdout) {
+                Ok(report) => install_report = Some(report),
+                Err(message) => {
+                    set_failure(&mut failure, format!("install report failed: {message}"))
+                }
+            }
+        }
+        Err(step) => set_failure(&mut failure, format!("install failed: {}", step.message)),
     }
     if installed {
         read_state(
@@ -253,8 +318,11 @@ pub fn run_live(
 
     if installed && failure.is_none() {
         match run_cli(ports.cli, CliStep::Start, &mut counters) {
-            Ok(()) => started_service = true,
-            Err(message) => set_failure(&mut failure, format!("start failed: {message}")),
+            Ok(_) => started_service = true,
+            Err(step) => {
+                start_timed_out = step.timed_out;
+                set_failure(&mut failure, format!("start failed: {}", step.message));
+            }
         }
         if started_service {
             read_state(
@@ -287,9 +355,9 @@ pub fn run_live(
         }
     }
 
-    if started_service {
-        if let Err(message) = run_cli(ports.cli, CliStep::Stop, &mut counters) {
-            set_failure(&mut failure, format!("stop failed: {message}"));
+    if started_service || start_timed_out {
+        if let Err(step) = run_cli(ports.cli, CliStep::Stop, &mut counters) {
+            set_failure(&mut failure, format!("stop failed: {}", step.message));
         }
     }
     read_state(
@@ -300,9 +368,9 @@ pub fn run_live(
         &mut failure,
     );
 
-    if installed {
-        if let Err(message) = run_cli(ports.cli, CliStep::Uninstall, &mut counters) {
-            set_failure(&mut failure, format!("uninstall failed: {message}"));
+    if install_attempted {
+        if let Err(step) = run_cli(ports.cli, CliStep::Uninstall, &mut counters) {
+            set_failure(&mut failure, format!("uninstall failed: {}", step.message));
         }
     }
     let restored = read_state(
@@ -345,8 +413,17 @@ pub fn run_live(
         started_unix_ms,
         finished_unix_ms: unix_now_ms(),
         counters,
+        install: install_report,
         transitions,
     };
+    evidence
+        .validate_bound(&RunBinding {
+            window_id: &spec.window_id,
+            nonce,
+            config_version: spec.config_version,
+            filter_id: &spec.filter_id,
+        })
+        .map_err(|error| LiveError::Evidence(error.to_string()))?;
 
     let pending_path = store
         .write_pending(&evidence)
@@ -369,24 +446,71 @@ pub fn run_live(
     })
 }
 
-fn run_cli(runner: &dyn CliRunner, step: CliStep, counters: &mut Counters) -> Result<(), String> {
+/// One failed CLI step: the message plus whether the bounded wait expired.
+///
+/// The timeout bit drives rollback: a timed-out step may still have taken
+/// effect, so the window stops or uninstalls afterwards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StepFailure {
+    message: String,
+    timed_out: bool,
+}
+
+fn run_cli(
+    runner: &dyn CliRunner,
+    step: CliStep,
+    counters: &mut Counters,
+) -> Result<CliOutcome, StepFailure> {
     counters.cli_commands = counters.cli_commands.saturating_add(1);
     match runner.run(step) {
-        Ok(outcome) if outcome.exit_code == 0 => Ok(()),
+        Ok(outcome) if outcome.exit_code == 0 => Ok(outcome),
         Ok(outcome) => {
             counters.cli_failures = counters.cli_failures.saturating_add(1);
-            Err(format!("exit code {}", outcome.exit_code))
+            Err(StepFailure {
+                message: sanitize(&format!("exit code {}", outcome.exit_code)),
+                timed_out: false,
+            })
         }
         Err(error) => {
             counters.cli_failures = counters.cli_failures.saturating_add(1);
-            Err(cli_error_text(&error))
+            Err(cli_failure_text(&error))
         }
     }
 }
 
-fn cli_error_text(error: &CliError) -> String {
+fn cli_failure_text(error: &CliError) -> StepFailure {
     let suffix = if error.timed_out { " (timeout)" } else { "" };
-    sanitize(&format!("{}{suffix}", error.message))
+    StepFailure {
+        message: sanitize(&format!("{}{suffix}", error.message)),
+        timed_out: error.timed_out,
+    }
+}
+
+/// Parses the install command stdout into the evidence-bound report.
+///
+/// # Errors
+///
+/// Returns a precise ASCII message when the stdout is not the expected
+/// install JSON document.
+fn parse_install_report(stdout: &str) -> Result<InstallReportSummary, String> {
+    let value: serde_json::Value = serde_json::from_str(stdout)
+        .map_err(|error| format!("install stdout is not JSON: {error}"))?;
+    if value.get("status").and_then(serde_json::Value::as_str) != Some("installed") {
+        return Err("install stdout does not report status installed".to_owned());
+    }
+    let field = |name: &str| {
+        value
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("install stdout has no usable field '{name}'"))
+    };
+    Ok(InstallReportSummary {
+        install_root: field("install_root")?,
+        data_root: field("data_root")?,
+        state: field("state")?,
+    })
 }
 
 fn read_state(
@@ -479,7 +603,7 @@ mod tests {
     use crate::evidence::{Outcome, StagingFactory, EVIDENCE_FINAL_FILE};
     use crate::hash::FileHasher;
     use crate::orchestrator::{
-        run_live, run_preflight, ElevationCheck, LiveError, Ports, PreflightError,
+        run_live, run_preflight, ElevationCheck, LiveError, Ports, PreflightError, VerifierCheck,
     };
     use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
     use crate::spec::{Mode, WindowSpec};
@@ -565,13 +689,20 @@ mod tests {
     struct FakeCli {
         calls: RefCell<Vec<CliStep>>,
         fail_at: Option<CliStep>,
+        timeout_at: Option<CliStep>,
+        corrupt_install: bool,
     }
+
+    const INSTALL_JSON: &str =
+        "{\"status\":\"installed\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"state\":\"running\"}";
 
     impl FakeCli {
         fn ok() -> Self {
             Self {
                 calls: RefCell::new(Vec::new()),
                 fail_at: None,
+                timeout_at: None,
+                corrupt_install: false,
             }
         }
 
@@ -579,6 +710,26 @@ mod tests {
             Self {
                 calls: RefCell::new(Vec::new()),
                 fail_at: Some(step),
+                timeout_at: None,
+                corrupt_install: false,
+            }
+        }
+
+        fn timeout_at(step: CliStep) -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                fail_at: None,
+                timeout_at: Some(step),
+                corrupt_install: false,
+            }
+        }
+
+        fn corrupt_install_report() -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                fail_at: None,
+                timeout_at: None,
+                corrupt_install: true,
             }
         }
 
@@ -597,10 +748,43 @@ mod tests {
                     timed_out: false,
                 });
             }
+            if self.timeout_at == Some(step) {
+                return Err(CliError {
+                    step,
+                    message: "fake timeout; the job was terminated".to_owned(),
+                    timed_out: true,
+                });
+            }
             Ok(CliOutcome {
                 exit_code: 0,
                 wall_ms: 1,
+                stdout: if step == CliStep::Install {
+                    if self.corrupt_install {
+                        "not json".to_owned()
+                    } else {
+                        INSTALL_JSON.to_owned()
+                    }
+                } else {
+                    String::new()
+                },
+                stderr: String::new(),
             })
+        }
+    }
+
+    struct AcceptVerifier;
+
+    impl VerifierCheck for AcceptVerifier {
+        fn check(&self, script: &Path, _root: &Path) -> Result<PathBuf, String> {
+            Ok(script.to_path_buf())
+        }
+    }
+
+    struct RejectVerifier;
+
+    impl VerifierCheck for RejectVerifier {
+        fn check(&self, _script: &Path, _root: &Path) -> Result<PathBuf, String> {
+            Err("the WinDivert verifier script is untrusted".to_owned())
         }
     }
 
@@ -638,20 +822,40 @@ mod tests {
         }
     }
 
+    fn input_tree() -> PathBuf {
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("adpi-window-input-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).expect("input tree");
+        for name in [
+            "adpi-service.exe",
+            "WinDivert.zip",
+            "probe.exe",
+            "adpi-cli.exe",
+            "verify-windivert-package.ps1",
+        ] {
+            fs::write(dir.join(name), b"fake input").expect("fake input file");
+        }
+        dir
+    }
+
     fn spec(output: PathBuf) -> WindowSpec {
+        let inputs = input_tree();
         WindowSpec {
             mode: Mode::Live,
             window_id: "window-9".to_owned(),
             commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-            binary: PathBuf::from("C:/staged/adpi-service.exe"),
+            binary: inputs.join("adpi-service.exe"),
             binary_sha256: HASH.to_owned(),
-            windivert_zip: PathBuf::from("C:/staged/WinDivert.zip"),
+            windivert_zip: inputs.join("WinDivert.zip"),
             windivert_zip_sha256: HASH.to_owned(),
             output_dir: output,
-            probe: PathBuf::from("C:/staged/probe.exe"),
+            probe: inputs.join("probe.exe"),
             probe_sha256: HASH.to_owned(),
+            windivert_verifier: inputs.join("verify-windivert-package.ps1"),
+            windivert_verifier_root: inputs.clone(),
             probe_timeout: Duration::from_secs(5),
-            cli: PathBuf::from("C:/staged/adpi-cli.exe"),
+            cli: inputs.join("adpi-cli.exe"),
             cli_sha256: HASH.to_owned(),
             command_timeout: Duration::from_secs(30),
             config_version: 4,
@@ -680,8 +884,13 @@ mod tests {
     #[test]
     fn preflight_is_read_only_and_does_not_check_elevation() {
         let spec = spec(output_dir());
-        let report = run_preflight(&spec, &FixedHasher(HASH), &SequenceState::running(1))
-            .expect("preflight");
+        let report = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &AcceptVerifier,
+        )
+        .expect("preflight");
         assert_eq!(report.windivert, WindivertState::Running);
         let _ = PanicElevation;
         assert!(!spec.output_dir.exists());
@@ -690,8 +899,13 @@ mod tests {
     #[test]
     fn preflight_reports_a_hash_mismatch_before_touching_state() {
         let spec = spec(output_dir());
-        let error = run_preflight(&spec, &FixedHasher(OTHER_HASH), &SequenceState::running(1))
-            .expect_err("mismatch");
+        let error = run_preflight(
+            &spec,
+            &FixedHasher(OTHER_HASH),
+            &SequenceState::running(1),
+            &AcceptVerifier,
+        )
+        .expect_err("mismatch");
         match error {
             PreflightError::Mismatch { label, .. } => assert_eq!(label, "candidate binary"),
             other => panic!("unexpected {other:?}"),
@@ -708,10 +922,12 @@ mod tests {
         let state = PanicState;
         let elevation = FakeElevation(false);
         let staging = PlainStaging;
+        let verifier = AcceptVerifier;
         let ports = Ports {
             hasher: &hasher,
             state: &state,
             elevation: &elevation,
+            verifier: &verifier,
             cli: &cli,
             probe: &probe,
             staging: &staging,
@@ -732,10 +948,12 @@ mod tests {
         let state = SequenceState::running(5);
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
+        let verifier = AcceptVerifier;
         let ports = Ports {
             hasher: &hasher,
             state: &state,
             elevation: &elevation,
+            verifier: &verifier,
             cli: &cli,
             probe: &probe,
             staging: &staging,
@@ -758,6 +976,11 @@ mod tests {
         assert_eq!(outcome.evidence.transitions.len(), 5);
         assert_eq!(outcome.evidence.counters.cli_commands, 4);
         assert_eq!(outcome.evidence.counters.cli_failures, 0);
+        assert!(outcome.evidence.counters.total_processes >= 1);
+        let install = outcome.evidence.install.as_ref().expect("install report");
+        assert_eq!(install.install_root, "C:/x");
+        assert_eq!(install.data_root, "C:/y");
+        assert_eq!(install.state, "running");
         assert!(outcome.staging_dir.exists());
         let _ = fs::remove_dir_all(output);
     }
@@ -772,10 +995,12 @@ mod tests {
         let state = SequenceState::running(4);
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
+        let verifier = AcceptVerifier;
         let ports = Ports {
             hasher: &hasher,
             state: &state,
             elevation: &elevation,
+            verifier: &verifier,
             cli: &cli,
             probe: &probe,
             staging: &staging,
@@ -799,6 +1024,133 @@ mod tests {
     }
 
     #[test]
+    fn install_failure_still_uninstalls_for_rollback() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::failing(CliStep::Install);
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(3);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome.final_path.is_none());
+        assert_eq!(cli.calls(), vec![CliStep::Install, CliStep::Uninstall]);
+        assert!(outcome
+            .evidence
+            .failure
+            .as_deref()
+            .expect("failure")
+            .contains("install failed"));
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
+    fn start_timeout_still_stops_and_uninstalls() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::timeout_at(CliStep::Start);
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(4);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome.final_path.is_none());
+        assert_eq!(
+            cli.calls(),
+            vec![
+                CliStep::Install,
+                CliStep::Start,
+                CliStep::Stop,
+                CliStep::Uninstall
+            ]
+        );
+        assert!(outcome
+            .evidence
+            .failure
+            .as_deref()
+            .expect("failure")
+            .contains("start failed"));
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
+    fn rejected_verifier_blocks_preflight() {
+        let spec = spec(output_dir());
+        let error = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &RejectVerifier,
+        )
+        .expect_err("verifier");
+        assert!(matches!(error, PreflightError::Verifier(_)));
+        assert!(error.to_string().contains("untrusted"));
+    }
+
+    #[test]
+    fn install_report_parse_rejects_garbage() {
+        assert!(super::parse_install_report("not json").is_err());
+        assert!(super::parse_install_report("{\"status\":\"error\"}").is_err());
+        assert!(super::parse_install_report(INSTALL_JSON).is_ok());
+    }
+
+    #[test]
+    fn corrupt_install_report_fails_closed() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::corrupt_install_report();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome.final_path.is_none());
+        assert!(outcome
+            .evidence
+            .failure
+            .as_deref()
+            .expect("failure")
+            .contains("install report failed"));
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
     fn probe_timeout_fails_and_never_publishes() {
         let output = output_dir();
         let spec = spec(output.clone());
@@ -816,10 +1168,12 @@ mod tests {
         let state = SequenceState::running(5);
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
+        let verifier = AcceptVerifier;
         let ports = Ports {
             hasher: &hasher,
             state: &state,
             elevation: &elevation,
+            verifier: &verifier,
             cli: &cli,
             probe: &probe,
             staging: &staging,
@@ -849,10 +1203,12 @@ mod tests {
         let hasher = FixedHasher(HASH);
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
+        let verifier = AcceptVerifier;
         let ports = Ports {
             hasher: &hasher,
             state: &states,
             elevation: &elevation,
+            verifier: &verifier,
             cli: &cli,
             probe: &probe,
             staging: &staging,
@@ -879,10 +1235,12 @@ mod tests {
         let state = SequenceState::running(5);
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
+        let verifier = AcceptVerifier;
         let ports = Ports {
             hasher: &hasher,
             state: &state,
             elevation: &elevation,
+            verifier: &verifier,
             cli: &cli,
             probe: &probe,
             staging: &staging,
@@ -908,10 +1266,12 @@ mod tests {
         let state = SequenceState::running(1);
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
+        let verifier = AcceptVerifier;
         let ports = Ports {
             hasher: &hasher,
             state: &state,
             elevation: &elevation,
+            verifier: &verifier,
             cli: &cli,
             probe: &probe,
             staging: &staging,
@@ -932,10 +1292,12 @@ mod tests {
         let state = SequenceState::running(1);
         let elevation = PanicElevation;
         let staging = PlainStaging;
+        let verifier = AcceptVerifier;
         let ports = Ports {
             hasher: &hasher,
             state: &state,
             elevation: &elevation,
+            verifier: &verifier,
             cli: &cli,
             probe: &probe,
             staging: &staging,

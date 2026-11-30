@@ -1,14 +1,18 @@
 //! Bounded probe process inside a Windows job object.
 //!
 //! The runner creates a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
-//! assigns the spawned probe and waits for a bounded time. A timeout calls
+//! spawns the probe suspended, assigns it to the job before its first thread
+//! can run, resumes it, and waits for a bounded time. A timeout calls
 //! `TerminateJobObject`, then job accounting (`ActiveProcesses`) is polled to
 //! zero while the job handle is still open, and only then is the handle closed.
 //! The handle cannot be queried after the last close, so the explicit
 //! termination is what makes `ActiveProcesses == 0` provable; closing the job
 //! remains the final safety net, and a dedicated test drops a job without
-//! terminating it to prove kill-on-close. Job accounting replaces recursive
-//! process-tree walking.
+//! terminating it to prove kill-on-close. Spawning suspended is what keeps a
+//! grandchild created by the probe's first instructions inside the job: without
+//! suspension that child escapes assignment and survives the pass. Every
+//! failure path kills the job and reaps the child. Job accounting replaces
+//! recursive process-tree walking.
 //!
 //! The job API is called directly; there is no mocked production path. Tests
 //! exercise the real calls with harmless children (`cmd /c exit` and a
@@ -16,21 +20,30 @@
 
 use std::fmt;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::{
+    OpenThread, ResumeThread, WaitForSingleObject, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+};
 
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
+use crate::spec::revalidate_use_path;
 use crate::text::{display_path, sanitize};
 
 /// How long the runner waits for job accounting to reach zero after terminate.
@@ -122,31 +135,22 @@ pub struct ProbeOutcome {
 pub fn run_probe(command: &ProbeCommand, timeout: Duration) -> Result<ProbeOutcome, JobError> {
     let job = Job::create()?;
 
-    let mut process_command = Command::new(&command.program);
+    let program =
+        revalidate_use_path(&command.program, "the probe binary").map_err(JobError::new)?;
+    let mut process_command = Command::new(&program);
     process_command
         .args(&command.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(directory) = &command.current_dir {
-        process_command.current_dir(directory);
+        let current =
+            revalidate_use_path(directory, "the probe working directory").map_err(JobError::new)?;
+        process_command.current_dir(current);
     }
-    let mut child = process_command.spawn().map_err(|error| {
-        JobError::new(format!(
-            "cannot start probe '{}': {error}",
-            display_path(&command.program)
-        ))
-    })?;
-
+    let label = format!("probe '{}'", display_path(&command.program));
+    let mut child = spawn_suspended(&mut process_command, &job, &label)?;
     let process = child.as_raw_handle() as HANDLE;
-    // SAFETY: both handles are live for the call; the job owns the process
-    // after a successful assignment.
-    if unsafe { AssignProcessToJobObject(job.0, process) } == 0 {
-        let error = JobError::os("AssignProcessToJobObject");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
 
     let started = Instant::now();
     let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
@@ -231,10 +235,110 @@ impl ProbeRunner for JobProbeRunner {
     }
 }
 
-struct Job(HANDLE);
+/// Spawns a suspended child, assigns it to the job before its first thread
+/// can run, then resumes it.
+///
+/// Suspension closes the race where a grandchild created between spawn and
+/// assignment escapes the job and survives the run. On every failure path the
+/// job is terminated and the child is killed and reaped before the error is
+/// returned.
+///
+/// # Errors
+///
+/// Returns [JobError] when the spawn, thread lookup, assignment or resume
+/// fails.
+pub(crate) fn spawn_suspended(
+    command: &mut Command,
+    job: &Job,
+    label: &str,
+) -> Result<Child, JobError> {
+    command.creation_flags(CREATE_SUSPENDED);
+    let mut child = command
+        .spawn()
+        .map_err(|error| JobError::new(format!("cannot start {label}: {error}")))?;
+    let failed = |child: &mut Child, message: JobError| {
+        let _ = job.terminate();
+        let _ = child.kill();
+        let _ = child.wait();
+        message
+    };
+    let thread = match open_primary_thread(child.id()) {
+        Ok(thread) => thread,
+        Err(error) => return Err(failed(&mut child, error)),
+    };
+    let thread = HandleGuard(thread);
+    let process = child.as_raw_handle() as HANDLE;
+    // SAFETY: the job and process handles are live for the call; the job
+    // owns the process after a successful assignment.
+    if unsafe { AssignProcessToJobObject(job.0, process) } == 0 {
+        return Err(failed(&mut child, JobError::os("AssignProcessToJobObject")));
+    }
+    // SAFETY: the thread handle was opened for suspend/resume on a suspended
+    // child of this process and is closed by the guard below.
+    if unsafe { ResumeThread(thread.0) } == u32::MAX {
+        return Err(failed(&mut child, JobError::os("ResumeThread")));
+    }
+    Ok(child)
+}
+
+/// Opens the single thread of a suspended child for resume.
+///
+/// The child was spawned suspended, so exactly one thread exists and it
+/// cannot exit on its own; the lookup cannot mistake a reused thread id.
+///
+/// # Errors
+///
+/// Returns [JobError] when the snapshot cannot be taken or the thread cannot
+/// be opened.
+fn open_primary_thread(pid: u32) -> Result<HANDLE, JobError> {
+    // SAFETY: a null handle is checked against INVALID_HANDLE_VALUE and
+    // closed by the guard.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(JobError::os("CreateToolhelp32Snapshot"));
+    }
+    let snapshot = HandleGuard(snapshot);
+    // SAFETY: dwSize is initialised for this exact structure and the snapshot
+    // handle is live; the entry is stack-owned.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = u32::try_from(std::mem::size_of::<THREADENTRY32>()).unwrap_or(0);
+    let mut more = unsafe { Thread32First(snapshot.0, &mut entry) };
+    while more != 0 {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: the thread id was observed live in this snapshot and
+            // belongs to our suspended child.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                return Err(JobError::os("OpenThread"));
+            }
+            return Ok(thread);
+        }
+        // SAFETY: same live snapshot and stack-owned entry as above.
+        more = unsafe { Thread32Next(snapshot.0, &mut entry) };
+    }
+    Err(JobError::new(format!(
+        "the suspended probe (pid {pid}) has no visible thread"
+    )))
+}
+
+/// Closes a Win32 handle exactly once.
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: the handle is owned by this guard and closes once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub(crate) struct Job(HANDLE);
 
 impl Job {
-    fn create() -> Result<Self, JobError> {
+    pub(crate) fn create() -> Result<Self, JobError> {
         // SAFETY: a null name creates an anonymous job; the handle is checked.
         let handle = unsafe { CreateJobObjectW(null(), null()) };
         if handle.is_null() {
@@ -263,7 +367,7 @@ impl Job {
         Ok(job)
     }
 
-    fn accounting(&self) -> Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobError> {
+    pub(crate) fn accounting(&self) -> Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobError> {
         // SAFETY: the structure is zero-initialised and the API writes at most
         // its own size.
         let mut information: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
@@ -285,7 +389,7 @@ impl Job {
         Ok(information)
     }
 
-    fn terminate(&self) -> Result<(), JobError> {
+    pub(crate) fn terminate(&self) -> Result<(), JobError> {
         // SAFETY: the job handle is live.
         if unsafe { TerminateJobObject(self.0, 1) } == 0 {
             return Err(JobError::os("TerminateJobObject"));
@@ -293,7 +397,7 @@ impl Job {
         Ok(())
     }
 
-    fn wait_until_zero(&self, timeout: Duration) -> Result<(), JobError> {
+    pub(crate) fn wait_until_zero(&self, timeout: Duration) -> Result<(), JobError> {
         let started = Instant::now();
         loop {
             let active = self.accounting()?.ActiveProcesses;
@@ -309,7 +413,7 @@ impl Job {
         }
     }
 
-    fn close(mut self) {
+    pub(crate) fn close(mut self) {
         if !self.0.is_null() {
             // SAFETY: the handle was created by CreateJobObjectW and is closed
             // once; Drop sees the null handle afterwards.
@@ -339,12 +443,16 @@ mod tests {
 
     use super::{run_probe, ProbeCommand};
 
+    fn system_root() -> PathBuf {
+        PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned()))
+    }
+
     fn cmd() -> PathBuf {
-        PathBuf::from("cmd.exe")
+        system_root().join("System32/cmd.exe")
     }
 
     fn powershell() -> PathBuf {
-        PathBuf::from("powershell.exe")
+        system_root().join("System32/WindowsPowerShell/v1.0/powershell.exe")
     }
 
     #[test]
@@ -421,8 +529,55 @@ mod tests {
 
     #[test]
     fn missing_program_is_an_error_without_a_process() {
-        let command = ProbeCommand::new(PathBuf::from("adpi-window-missing-probe.exe"));
+        let missing = std::env::temp_dir().join(format!(
+            "adpi-window-not-executable-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&missing, b"not a program").expect("fixture");
+        let command = ProbeCommand::new(missing.clone());
         let error = run_probe(&command, Duration::from_millis(500)).expect_err("missing");
-        assert!(error.message().contains("cannot start probe"));
+        assert!(
+            error.message().contains("cannot start probe"),
+            "unexpected: {}",
+            error.message()
+        );
+        let _ = std::fs::remove_file(&missing);
+    }
+
+    #[test]
+    fn relative_program_is_rejected_before_spawn() {
+        let command = ProbeCommand::new(PathBuf::from("probe.exe"));
+        let error = run_probe(&command, Duration::from_millis(500)).expect_err("relative");
+        assert!(
+            error.message().contains("must be an absolute path"),
+            "unexpected: {}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn grandchild_spawned_first_is_still_contained() {
+        let mut command = ProbeCommand::new(powershell());
+        command.args = vec![
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            "Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' -WindowStyle Hidden; Start-Sleep -Seconds 3".to_owned(),
+        ];
+        let outcome = run_probe(&command, Duration::from_secs(60)).expect("probe");
+        assert!(!outcome.timed_out, "the probe exits on its own");
+        assert!(outcome.killed, "the leftover grandchild must be terminated");
+        assert_eq!(
+            outcome.active_processes_at_close, 0,
+            "job accounting must report no survivor"
+        );
+        assert!(
+            outcome.total_processes >= 2,
+            "child and grandchild must both be counted"
+        );
     }
 }

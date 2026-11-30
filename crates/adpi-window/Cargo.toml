@@ -13,9 +13,9 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# Job object, SCM query, CNG hashing and token elevation calls. The same
-# windows-sys version is already pinned by adpi-win; this target enables only
-# the namespaces this binary calls directly.
+# Job object, suspended spawn (thread snapshot), SCM query, CNG hashing and
+# token elevation calls. The same windows-sys version is already pinned by
+# adpi-win; this target enables only the namespaces this binary calls directly.
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -23,6 +23,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_JobObjects",
     "Win32_System_Services",
     "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
 ] }
 
 [lints]
