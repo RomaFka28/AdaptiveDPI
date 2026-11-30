@@ -53,9 +53,9 @@ pub use elevation::TokenElevation;
 #[cfg(windows)]
 pub use evidence::ProtectedStaging;
 pub use evidence::{
-    Counters, Evidence, EvidenceError, EvidenceStore, InstallReportSummary, JournalStep, Outcome,
-    RunBinding, StagingFactory, Transition, EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE,
-    EVIDENCE_SCHEMA_VERSION,
+    CliCommandRecord, Counters, Evidence, EvidenceError, EvidenceStore, InstallReportSummary,
+    JournalStep, Outcome, RunBinding, StagingFactory, Transition, CLI_COMMAND_SEQUENCE,
+    EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE, EVIDENCE_SCHEMA_VERSION,
 };
 pub use hash::FileHasher;
 #[cfg(windows)]
@@ -65,14 +65,15 @@ pub use job::JobProbeRunner;
 #[cfg(windows)]
 pub use orchestrator::ProductionVerifier;
 pub use orchestrator::{
-    run_live, run_preflight, ElevationCheck, LiveError, LiveOutcome, Ports, PreflightError,
-    PreflightReport, VerifierCheck,
+    run_live, run_preflight, validated_install_paths, ElevationCheck, InstallPaths, LiveError,
+    LiveOutcome, Ports, PreflightError, PreflightReport, VerifierCheck,
 };
 pub use probe::{ProbeReport, ProbeRequest, ProbeRunner};
 pub use spec::{
-    check_use_path, discover_repository_root, parse, revalidate_use_path, ArgError, Invocation,
-    Mode, WindowSpec, COMMIT_HEX_LEN, ENV_PREFIX, HASH_HEX_LEN, MAX_COMMAND_TIMEOUT_MS,
-    MAX_WINDOW_ID_BYTES, MIN_COMMAND_TIMEOUT_MS, MIN_PROBE_TIMEOUT_MS, NONCE_HEX_LEN,
+    check_use_path, discover_repository_root, parse, revalidate_use_path, validate_probe_args,
+    ArgError, Invocation, Mode, WindowSpec, COMMIT_HEX_LEN, ENV_PREFIX, HASH_HEX_LEN,
+    MAX_COMMAND_TIMEOUT_MS, MAX_PROBE_ARGS, MAX_PROBE_ARG_BYTES, MAX_WINDOW_ID_BYTES,
+    MIN_COMMAND_TIMEOUT_MS, MIN_PROBE_TIMEOUT_MS, NONCE_HEX_LEN, PROBE_ARGS_ENV,
 };
 pub use state::{StateReader, WindivertState};
 pub use text::sanitize;

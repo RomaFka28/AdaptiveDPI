@@ -65,6 +65,15 @@ pub fn parse_hex_exact(value: &str, bytes: usize, label: &str) -> Result<String,
     Ok(value.to_ascii_lowercase())
 }
 
+/// Current UTC time in milliseconds, never earlier than `previous`.
+///
+/// Wall clocks can step backwards; journal timestamps must not. Every
+/// recorded step and the finish time go through this helper.
+#[must_use]
+pub fn monotonic_next(previous: u64) -> u64 {
+    unix_now_ms().max(previous)
+}
+
 /// Current UTC time in milliseconds since the Unix epoch.
 #[must_use]
 pub fn unix_now_ms() -> u64 {
@@ -76,7 +85,7 @@ pub fn unix_now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{hex_lower, is_ascii_text, parse_hex_exact, sanitize};
+    use super::{hex_lower, is_ascii_text, monotonic_next, parse_hex_exact, sanitize};
 
     #[test]
     fn hex_round_trip_is_lowercase() {
@@ -95,6 +104,13 @@ mod tests {
         assert!(parse_hex_exact("00zz", 2, "digest")
             .expect_err("non-hex")
             .contains("non-hexadecimal"));
+    }
+
+    #[test]
+    fn monotonic_next_never_moves_backwards() {
+        assert!(monotonic_next(u64::MAX) == u64::MAX);
+        let now = monotonic_next(0);
+        assert!(now >= monotonic_next(0).saturating_sub(1));
     }
 
     #[test]

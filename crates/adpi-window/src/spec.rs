@@ -44,6 +44,15 @@ pub const NONCE_HEX_LEN: usize = 32;
 /// Maximum accepted filter id length in bytes.
 pub const MAX_FILTER_ID_BYTES: usize = 64;
 
+/// Maximum number of repeatable probe arguments.
+pub const MAX_PROBE_ARGS: usize = 16;
+
+/// Maximum length of one probe argument in bytes.
+pub const MAX_PROBE_ARG_BYTES: usize = 256;
+
+/// Environment spelling of the repeatable probe arguments (one per line).
+pub const PROBE_ARGS_ENV: &str = "ADPI_WINDOW_PROBE_ARGS";
+
 /// `--flag` to environment variable mapping. Any environment key with
 /// [ENV_PREFIX] that is absent here is rejected.
 const FLAG_ENV: &[(&str, &str)] = &[
@@ -57,6 +66,7 @@ const FLAG_ENV: &[(&str, &str)] = &[
     ("--output-dir", "ADPI_WINDOW_OUTPUT_DIR"),
     ("--probe", "ADPI_WINDOW_PROBE"),
     ("--probe-sha256", "ADPI_WINDOW_PROBE_SHA256"),
+    ("--probe-arg", PROBE_ARGS_ENV),
     ("--probe-timeout-ms", "ADPI_WINDOW_PROBE_TIMEOUT_MS"),
     ("--windivert-verifier", "ADPI_WINDOW_WINDIVERT_VERIFIER"),
     (
@@ -125,6 +135,8 @@ pub struct WindowSpec {
     pub probe: PathBuf,
     /// Pinned SHA-256 of the probe binary.
     pub probe_sha256: String,
+    /// Validated arguments handed to the probe; a bare binary cannot run.
+    pub probe_args: Vec<String>,
     /// WinDivert verifier script handed to the CLI on install.
     pub windivert_verifier: PathBuf,
     /// Protected root the verifier script must live under.
@@ -197,6 +209,7 @@ pub fn parse(
     }
 
     let mut values: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut probe_args: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let argument = &args[index];
@@ -226,7 +239,8 @@ pub fn parse(
                 let Some(next) = args.get(index) else {
                     return Err(ArgError::new(missing_value(flag)));
                 };
-                if next.starts_with("--") {
+                // Probe arguments legitimately begin with `--` (curl flags).
+                if next.starts_with("--") && flag != "--probe-arg" {
                     return Err(ArgError::new(missing_value(flag)));
                 }
                 next.clone()
@@ -234,6 +248,11 @@ pub fn parse(
         };
         if value.is_empty() {
             return Err(ArgError::new(format!("argument '{flag}' is empty")));
+        }
+        if flag == "--probe-arg" {
+            probe_args.push(value);
+            index += 1;
+            continue;
         }
         if values.insert(flag, value).is_some() {
             return Err(ArgError::new(format!(
@@ -251,6 +270,9 @@ pub fn parse(
         }
     }
     for (flag, env_name) in FLAG_ENV {
+        if *flag == "--probe-arg" {
+            continue;
+        }
         let Some(env_value) = environment.get(*env_name) else {
             continue;
         };
@@ -272,7 +294,64 @@ pub fn parse(
         }
     }
 
-    build(&values, repository_root).map(|spec| Invocation::Run(Box::new(spec)))
+    if let Some(env_value) = environment.get(PROBE_ARGS_ENV) {
+        if env_value.is_empty() {
+            return Err(ArgError::new(format!(
+                "environment variable {PROBE_ARGS_ENV} is set but empty"
+            )));
+        }
+        let env_args = env_value.split('\n').map(str::to_owned).collect::<Vec<_>>();
+        if !probe_args.is_empty() && probe_args != env_args {
+            return Err(ArgError::new(format!(
+                "argument '--probe-arg' and environment variable {PROBE_ARGS_ENV} disagree"
+            )));
+        }
+        if probe_args.is_empty() {
+            probe_args = env_args;
+        }
+    }
+    build(&values, repository_root, probe_args).map(|spec| Invocation::Run(Box::new(spec)))
+}
+
+/// Validates every probe argument before it reaches a process creation.
+///
+/// A bounded count of printable ASCII values prevents embedded control
+/// characters, NUL bytes and unbounded command lines. At least one argument
+/// is required so a bare probe binary (for example `curl.exe` with no
+/// arguments) can never be launched as the window probe.
+///
+/// # Errors
+///
+/// Returns a precise ASCII message for an empty list or an invalid argument.
+pub fn validate_probe_args(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(format!(
+            "at least one '--probe-arg' (or {PROBE_ARGS_ENV}) is required"
+        ));
+    }
+    if args.len() > MAX_PROBE_ARGS {
+        return Err(format!(
+            "at most {MAX_PROBE_ARGS} probe arguments are accepted, got {}",
+            args.len()
+        ));
+    }
+    for (index, argument) in args.iter().enumerate() {
+        if argument.is_empty() {
+            return Err(format!("probe argument {index} is empty"));
+        }
+        if argument.len() > MAX_PROBE_ARG_BYTES {
+            return Err(format!(
+                "probe argument {index} must be at most {MAX_PROBE_ARG_BYTES} bytes, got {}",
+                argument.len()
+            ));
+        }
+        if !is_ascii_text(argument) {
+            return Err(format!(
+                "probe argument {index} must be printable ASCII text"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn missing_value(flag: &str) -> String {
@@ -301,6 +380,7 @@ fn required<'a>(
 fn build(
     values: &BTreeMap<&'static str, String>,
     repository_root: Option<&Path>,
+    probe_args: Vec<String>,
 ) -> Result<WindowSpec, ArgError> {
     let mode = match values
         .get("--mode")
@@ -318,7 +398,7 @@ fn build(
     };
 
     let window_id = required(values, "--window-id")?;
-    validate_token("--window-id", window_id, MAX_WINDOW_ID_BYTES, b"-._")?;
+    validate_token("--window-id", window_id, MAX_WINDOW_ID_BYTES, b"-_")?;
 
     let commit = parse_hex_exact(
         required(values, "--commit")?,
@@ -379,6 +459,8 @@ fn build(
         None => None,
     };
 
+    validate_probe_args(&probe_args).map_err(ArgError::new)?;
+
     Ok(WindowSpec {
         mode,
         window_id: window_id.to_owned(),
@@ -390,6 +472,7 @@ fn build(
         output_dir,
         probe,
         probe_sha256,
+        probe_args,
         windivert_verifier,
         windivert_verifier_root,
         probe_timeout: Duration::from_millis(probe_timeout_ms),
@@ -694,6 +777,12 @@ mod tests {
             temp.join("probe.exe").display().to_string(),
             "--probe-sha256".to_owned(),
             HASH_C.to_owned(),
+            "--probe-arg".to_owned(),
+            "--proto".to_owned(),
+            "--probe-arg".to_owned(),
+            "=https".to_owned(),
+            "--probe-arg".to_owned(),
+            "https://www.gstatic.com/generate_204".to_owned(),
             "--windivert-verifier".to_owned(),
             temp.join("verify-windivert-package.ps1")
                 .display()
@@ -766,6 +855,14 @@ mod tests {
         assert_eq!(spec.filter_id, "filter-1");
         assert!(!spec.requires_elevation());
         assert_eq!(spec.probe_timeout.as_millis(), 5000);
+        assert_eq!(
+            spec.probe_args,
+            vec![
+                "--proto".to_owned(),
+                "=https".to_owned(),
+                "https://www.gstatic.com/generate_204".to_owned()
+            ]
+        );
         assert!(spec.windivert_verifier.is_absolute());
         assert!(spec.windivert_verifier_root.is_absolute());
     }
@@ -794,6 +891,7 @@ mod tests {
             "--output-dir",
             "--probe",
             "--probe-sha256",
+            "--probe-arg",
             "--windivert-verifier",
             "--windivert-verifier-root",
             "--probe-timeout-ms",
@@ -804,9 +902,17 @@ mod tests {
             "--filter-id",
         ] {
             let mut args = base_args();
-            let index = args.iter().position(|arg| arg == flag).expect("flag");
-            args.remove(index);
-            args.remove(index);
+            if flag == "--probe-arg" {
+                for _ in 0..3 {
+                    let index = args.iter().position(|arg| arg == flag).expect("flag");
+                    args.remove(index);
+                    args.remove(index);
+                }
+            } else {
+                let index = args.iter().position(|arg| arg == flag).expect("flag");
+                args.remove(index);
+                args.remove(index);
+            }
             expect_error(&args, &BTreeMap::new(), flag);
         }
     }
@@ -860,6 +966,11 @@ mod tests {
         let index = args.iter().position(|arg| arg == "--window-id").unwrap();
         args[index + 1] = "window/one".to_owned();
         expect_error(&args, &BTreeMap::new(), "outside [A-Za-z0-9");
+
+        let mut args = base_args();
+        let index = args.iter().position(|arg| arg == "--window-id").unwrap();
+        args[index + 1] = "window.dot".to_owned();
+        expect_error(&args, &BTreeMap::new(), "outside [A-Za-z0-9-_]");
 
         let mut args = base_args();
         let index = args.iter().position(|arg| arg == "--filter-id").unwrap();
@@ -943,6 +1054,41 @@ mod tests {
 
         let mut env = BTreeMap::new();
         env.insert("ADPI_WINDOW_FILTER_ID".to_owned(), "env-id".to_owned());
+        expect_error(&base_args(), &env, "disagree");
+    }
+
+    #[test]
+    fn probe_arguments_are_validated_and_repeatable() {
+        let mut args = base_args();
+        let index = args.iter().position(|arg| arg == "--probe-arg").unwrap();
+        args[index + 1] = "bad\nargument".to_owned();
+        expect_error(&args, &BTreeMap::new(), "printable ASCII");
+
+        let mut args = base_args();
+        for _ in 0..super::MAX_PROBE_ARGS {
+            args.push("--probe-arg".to_owned());
+            args.push("extra".to_owned());
+        }
+        expect_error(&args, &BTreeMap::new(), "at most 16 probe arguments");
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            super::PROBE_ARGS_ENV.to_owned(),
+            "--proto\n=https".to_owned(),
+        );
+        let mut args = base_args();
+        for _ in 0..3 {
+            let index = args.iter().position(|arg| arg == "--probe-arg").unwrap();
+            args.remove(index);
+            args.remove(index);
+        }
+        let Invocation::Run(spec) = parse_ok(&args, &env) else {
+            panic!("expected a window");
+        };
+        assert_eq!(spec.probe_args, vec!["--proto", "=https"]);
+
+        let mut env = BTreeMap::new();
+        env.insert(super::PROBE_ARGS_ENV.to_owned(), "different".to_owned());
         expect_error(&base_args(), &env, "disagree");
     }
 

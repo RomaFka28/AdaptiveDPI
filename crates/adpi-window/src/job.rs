@@ -43,7 +43,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
-use crate::spec::revalidate_use_path;
+use crate::spec::{revalidate_use_path, validate_probe_args};
 use crate::text::{display_path, sanitize};
 
 /// How long the runner waits for job accounting to reach zero after terminate.
@@ -133,6 +133,7 @@ pub struct ProbeOutcome {
 /// cannot be spawned or assigned, the wait or accounting fails, or accounting
 /// does not reach zero after termination.
 pub fn run_probe(command: &ProbeCommand, timeout: Duration) -> Result<ProbeOutcome, JobError> {
+    validate_probe_args(&command.args).map_err(JobError::new)?;
     let job = Job::create()?;
 
     let program =
@@ -220,7 +221,8 @@ pub struct JobProbeRunner;
 
 impl ProbeRunner for JobProbeRunner {
     fn run(&self, request: &ProbeRequest) -> Result<ProbeReport, String> {
-        let command = ProbeCommand::new(request.program.clone());
+        let mut command = ProbeCommand::new(request.program.clone());
+        command.args = request.args.clone();
         run_probe(&command, request.timeout)
             .map(|outcome| ProbeReport {
                 exit_code: outcome.exit_code,
@@ -442,6 +444,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{run_probe, ProbeCommand};
+    use crate::job::JobProbeRunner;
+    use crate::probe::{ProbeRequest, ProbeRunner};
 
     fn system_root() -> PathBuf {
         PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned()))
@@ -465,6 +469,32 @@ mod tests {
         assert!(!outcome.killed);
         assert_eq!(outcome.active_processes_at_close, 0);
         assert!(outcome.total_processes >= 1);
+    }
+
+    #[test]
+    fn runner_passes_validated_probe_arguments() {
+        let request = ProbeRequest {
+            program: cmd(),
+            args: vec!["/c".to_owned(), "exit".to_owned(), "5".to_owned()],
+            timeout: Duration::from_secs(15),
+        };
+        let report = JobProbeRunner
+            .run(&request)
+            .expect("probe runner must pass the arguments");
+        assert_eq!(report.exit_code, Some(5));
+        assert_eq!(report.active_processes_at_close, 0);
+    }
+
+    #[test]
+    fn invalid_probe_arguments_are_rejected_before_spawn() {
+        let mut command = ProbeCommand::new(cmd());
+        command.args = vec!["/c".to_owned(), "bad\nargument".to_owned()];
+        let error = run_probe(&command, Duration::from_millis(500)).expect_err("invalid");
+        assert!(
+            error.message().contains("printable ASCII"),
+            "unexpected: {}",
+            error.message()
+        );
     }
 
     #[test]
@@ -538,7 +568,8 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::write(&missing, b"not a program").expect("fixture");
-        let command = ProbeCommand::new(missing.clone());
+        let mut command = ProbeCommand::new(missing.clone());
+        command.args = vec!["/c".to_owned()];
         let error = run_probe(&command, Duration::from_millis(500)).expect_err("missing");
         assert!(
             error.message().contains("cannot start probe"),
@@ -550,7 +581,8 @@ mod tests {
 
     #[test]
     fn relative_program_is_rejected_before_spawn() {
-        let command = ProbeCommand::new(PathBuf::from("probe.exe"));
+        let mut command = ProbeCommand::new(PathBuf::from("probe.exe"));
+        command.args = vec!["/c".to_owned()];
         let error = run_probe(&command, Duration::from_millis(500)).expect_err("relative");
         assert!(
             error.message().contains("must be an absolute path"),

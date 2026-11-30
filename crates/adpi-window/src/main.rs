@@ -20,7 +20,7 @@ Usage:
   adpi-window [--mode preflight|live] [options]
 
 Required values (flag or ADPI_WINDOW_* environment variable):
-  --window-id <token>             1..64 bytes, [A-Za-z0-9._-], not . or ..
+  --window-id <token>             1..64 bytes, [A-Za-z0-9_-]
   --commit <40 hex>               candidate Git commit
   --binary <absolute path>        prebuilt candidate service binary
   --binary-sha256 <64 hex>        pinned SHA-256 of the candidate binary
@@ -29,9 +29,11 @@ Required values (flag or ADPI_WINDOW_* environment variable):
   --output-dir <absolute path>    fresh directory for the protected staging tree
   --probe <absolute path>         prebuilt probe binary
   --probe-sha256 <64 hex>         pinned SHA-256 of the probe
+  --probe-arg <text>              repeatable; at least one required; printable
+                                  ASCII, up to 16 args of 256 bytes each
   --probe-timeout-ms <ms>         100..600000
-  --windivert-verifier <path>     validated verifier script for install
-  --windivert-verifier-root <dir> protected root the script lives under
+  --windivert-verifier <path>     validated verifier script in the CLI directory
+  --windivert-verifier-root <dir> must be the CLI directory (canonical)
   --cli <absolute path>           prebuilt adpi-cli binary
   --cli-sha256 <64 hex>           pinned SHA-256 of the CLI
   --command-timeout-ms <ms>       1000..600000 per CLI command
@@ -157,20 +159,13 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
             adpi_window::random_nonce().map_err(|message| CliFailure::new(EXIT_WINDOW, message))?
         }
     };
-    let package_dir = spec.cli.parent().ok_or_else(|| {
-        CliFailure::new(
-            EXIT_WINDOW,
-            format!(
-                "CLI path '{}' has no parent directory",
-                sanitize(&spec.cli.display().to_string())
-            ),
-        )
-    })?;
+    let install_paths = adpi_window::validated_install_paths(spec)
+        .map_err(|error| CliFailure::new(EXIT_PREFLIGHT, error.to_string()))?;
     let cli = ProcessCliRunner::new(
         spec.cli.clone(),
-        package_dir.to_path_buf(),
+        install_paths.cli_dir,
         spec.windivert_zip.clone(),
-        spec.windivert_verifier.clone(),
+        install_paths.verifier,
         spec.command_timeout,
     );
     let elevation = TokenElevation;

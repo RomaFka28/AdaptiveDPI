@@ -26,7 +26,7 @@ use crate::job::{spawn_suspended, Job};
 #[cfg(windows)]
 use crate::spec::revalidate_use_path;
 #[cfg(windows)]
-use crate::text::display_path;
+use crate::text::{display_path, sanitize};
 
 /// One service CLI operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +88,14 @@ pub struct CliError {
     pub message: String,
     /// The bounded wait expired and the child was killed.
     pub timed_out: bool,
+    /// Process exit code when the CLI produced one.
+    pub exit_code: Option<i32>,
+    /// Wall time of the failed invocation.
+    pub wall_ms: u64,
+    /// Capped, sanitized stdout from the failed invocation.
+    pub stdout: String,
+    /// Capped, sanitized stderr from the failed invocation.
+    pub stderr: String,
 }
 
 impl fmt::Display for CliError {
@@ -161,12 +169,20 @@ impl CliRunner for ProcessCliRunner {
             step,
             message,
             timed_out: false,
+            exit_code: None,
+            wall_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
         })?;
         let package_dir = revalidate_use_path(&self.package_dir, "the CLI package directory")
             .map_err(|message| CliError {
                 step,
                 message,
                 timed_out: false,
+                exit_code: None,
+                wall_ms: 0,
+                stdout: String::new(),
+                stderr: String::new(),
             })?;
         let mut command = Command::new(&cli);
         command
@@ -182,6 +198,10 @@ impl CliRunner for ProcessCliRunner {
                     step,
                     message,
                     timed_out: false,
+                    exit_code: None,
+                    wall_ms: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
                 },
             )?;
             let verifier =
@@ -190,6 +210,10 @@ impl CliRunner for ProcessCliRunner {
                         step,
                         message,
                         timed_out: false,
+                        exit_code: None,
+                        wall_ms: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
                     })?;
             command.env(WINDIVERT_PACKAGE_ENV, &zip);
             command.env(WINDIVERT_VERIFIER_ENV, &verifier);
@@ -198,12 +222,20 @@ impl CliRunner for ProcessCliRunner {
             step,
             message: error.message().to_owned(),
             timed_out: false,
+            exit_code: None,
+            wall_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
         })?;
         let label = format!("CLI '{}'", display_path(&self.cli));
         let child = spawn_suspended(&mut command, &job, &label).map_err(|error| CliError {
             step,
             message: error.message().to_owned(),
             timed_out: false,
+            exit_code: None,
+            wall_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
         })?;
         supervise_child(step, child, job, self.timeout)
     }
@@ -227,6 +259,10 @@ impl CliRunner for ProcessCliRunner {
             step,
             message: format!("cannot start the CLI: {error}"),
             timed_out: false,
+            exit_code: None,
+            wall_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
         })?;
         loop {
             match child.try_wait() {
@@ -243,11 +279,19 @@ impl CliRunner for ProcessCliRunner {
                             step,
                             message: format!("exit code {code}"),
                             timed_out: false,
+                            exit_code: None,
+                            wall_ms: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
                         }),
                         None => Err(CliError {
                             step,
                             message: "ended without an exit code".to_owned(),
                             timed_out: false,
+                            exit_code: None,
+                            wall_ms: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
                         }),
                     };
                 }
@@ -259,6 +303,10 @@ impl CliRunner for ProcessCliRunner {
                             step,
                             message: format!("timed out after {} ms", elapsed_ms(started)),
                             timed_out: true,
+                            exit_code: None,
+                            wall_ms: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
                         });
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -270,6 +318,10 @@ impl CliRunner for ProcessCliRunner {
                         step,
                         message: format!("wait failed: {error}"),
                         timed_out: false,
+                        exit_code: None,
+                        wall_ms: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
                     });
                 }
             }
@@ -297,11 +349,6 @@ pub(crate) fn supervise_child(
     job: Job,
     timeout: Duration,
 ) -> Result<CliOutcome, CliError> {
-    let fail = |step: CliStep, message: String, timed_out: bool| CliError {
-        step,
-        message,
-        timed_out,
-    };
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdout_thread = thread::spawn(move || drain_capped(stdout_pipe));
@@ -345,24 +392,30 @@ pub(crate) fn supervise_child(
     job.close();
     let _ = child.kill();
     let status = child.wait();
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let stdout = sanitize(&stdout_thread.join().unwrap_or_default());
+    let stderr = sanitize(&stderr_thread.join().unwrap_or_default());
+    let wall_ms = elapsed_ms(started);
+    let fail = |message: String, timed_out: bool, exit_code: Option<i32>| CliError {
+        step,
+        message,
+        timed_out,
+        exit_code,
+        wall_ms,
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+    };
     if timed_out && problem.is_none() {
         return Err(fail(
-            step,
-            format!(
-                "timed out after {} ms; the job was terminated",
-                elapsed_ms(started)
-            ),
+            format!("timed out after {wall_ms} ms; the job was terminated"),
             true,
+            None,
         ));
     }
     if let Some(message) = problem {
-        return Err(fail(step, message, timed_out));
+        return Err(fail(message, timed_out, None));
     }
-    let wall_ms = elapsed_ms(started);
     let status =
-        status.map_err(|error| fail(step, format!("cannot reap the CLI: {error}"), false))?;
+        status.map_err(|error| fail(format!("cannot reap the CLI: {error}"), false, None))?;
     match status.code() {
         Some(0) => Ok(CliOutcome {
             exit_code: 0,
@@ -370,8 +423,8 @@ pub(crate) fn supervise_child(
             stdout,
             stderr,
         }),
-        Some(code) => Err(fail(step, format!("exit code {code}"), false)),
-        None => Err(fail(step, "ended without an exit code".to_owned(), false)),
+        Some(code) => Err(fail(format!("exit code {code}"), false, Some(code))),
+        None => Err(fail("ended without an exit code".to_owned(), false, None)),
     }
 }
 
@@ -449,6 +502,29 @@ mod tests {
             started.elapsed() < Duration::from_secs(25),
             "termination must be prompt"
         );
+    }
+
+    #[test]
+    fn nonzero_exit_carries_sanitized_output_and_code() {
+        let job = Job::create().expect("job");
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/c", "echo bad-output & exit 3"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_suspended(&mut command, &job, "test failure").expect("spawn");
+        let error = supervise_child(CliStep::Install, child, job, Duration::from_secs(30))
+            .expect_err("non-zero exit");
+        assert_eq!(error.exit_code, Some(3));
+        assert!(error.message.contains("exit code 3"));
+        assert!(
+            error.stdout.contains("bad-output"),
+            "failure must carry stdout, got {:?}",
+            error.stdout
+        );
+        assert!(error.stdout.is_ascii());
+        assert!(error.wall_ms <= 30_000);
     }
 
     #[test]

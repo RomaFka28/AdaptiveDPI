@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
 use crate::spec::{check_use_path, revalidate_use_path};
-use crate::spec::{COMMIT_HEX_LEN, HASH_HEX_LEN, MAX_FILTER_ID_BYTES, MAX_WINDOW_ID_BYTES};
+use crate::spec::{
+    validate_probe_args, COMMIT_HEX_LEN, HASH_HEX_LEN, MAX_FILTER_ID_BYTES, MAX_WINDOW_ID_BYTES,
+};
 use crate::state::WindivertState;
 use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 
@@ -25,6 +27,12 @@ pub const EVIDENCE_PENDING_FILE: &str = "evidence.pending.json";
 
 /// Final evidence file name.
 pub const EVIDENCE_FINAL_FILE: &str = "evidence.final.json";
+
+/// The only CLI command steps, in the order a window may invoke them.
+pub const CLI_COMMAND_SEQUENCE: [&str; 4] = ["install", "start", "stop", "uninstall"];
+
+/// Maximum length of a captured CLI stream carried in evidence.
+pub const MAX_EVIDENCE_TEXT_BYTES: usize = 1024 * 1024;
 
 /// One transition-journal step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +146,22 @@ pub struct Counters {
     pub probe_wall_ms: u64,
 }
 
+/// One CLI invocation recorded in evidence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliCommandRecord {
+    /// Subcommand name.
+    pub step: String,
+    /// Process exit code, when one was produced.
+    pub exit_code: Option<i32>,
+    /// Bounded wait wall time in milliseconds.
+    pub wall_ms: u64,
+    /// Capped, sanitized stdout.
+    pub stdout: String,
+    /// Capped, sanitized stderr.
+    pub stderr: String,
+}
+
 /// Install command report captured from the CLI `--json` stdout.
 ///
 /// The orchestrator parses the install command's stdout; a missing or
@@ -178,6 +202,8 @@ pub struct Evidence {
     pub config_version: u64,
     /// Filter id supplied to the window.
     pub filter_id: String,
+    /// Arguments handed to the probe; a bare probe binary cannot run.
+    pub probe_args: Vec<String>,
     /// Final outcome.
     pub outcome: Outcome,
     /// Failure explanation; present exactly for a failed outcome.
@@ -190,6 +216,8 @@ pub struct Evidence {
     pub counters: Counters,
     /// Install command report parsed from the CLI stdout.
     pub install: Option<InstallReportSummary>,
+    /// Per-command step, exit code, wall time and captured streams.
+    pub commands: Vec<CliCommandRecord>,
     /// Transition journal.
     pub transitions: Vec<Transition>,
 }
@@ -205,6 +233,8 @@ pub struct RunBinding<'a> {
     pub config_version: u64,
     /// Filter id supplied to the window.
     pub filter_id: &'a str,
+    /// Arguments handed to the probe.
+    pub probe_args: &'a [String],
 }
 
 impl Evidence {
@@ -234,7 +264,7 @@ impl Evidence {
                 return Err(invalid(format!("{label} must be ASCII text")));
             }
         }
-        if !valid_token(&self.window_id, MAX_WINDOW_ID_BYTES, b"-._") {
+        if !valid_token(&self.window_id, MAX_WINDOW_ID_BYTES, b"-_") {
             return Err(invalid("window_id is not a valid token"));
         }
         if !valid_token(&self.filter_id, MAX_FILTER_ID_BYTES, b".:-") {
@@ -272,6 +302,9 @@ impl Evidence {
         if self.counters.cli_failures > self.counters.cli_commands {
             return Err(invalid("cli_failures exceeds cli_commands"));
         }
+        validate_probe_args(&self.probe_args)
+            .map_err(|message| invalid(format!("probe_args: {message}")))?;
+        self.validate_commands()?;
         if self.transitions.is_empty() {
             return Err(invalid("transition journal is empty"));
         }
@@ -305,9 +338,68 @@ impl Evidence {
         if self.filter_id != binding.filter_id {
             return Err(invalid("evidence filter_id does not match the run"));
         }
+        if self.probe_args != binding.probe_args {
+            return Err(invalid("evidence probe_args do not match the run"));
+        }
         Ok(())
     }
 
+    /// Checks that the recorded commands are a unique subsequence of the
+    /// allowed order, with bounded ASCII streams and a count that matches the
+    /// counters. A failed window may skip steps; it may never reorder them.
+    fn validate_commands(&self) -> Result<(), EvidenceError> {
+        if self.commands.len() != usize::try_from(self.counters.cli_commands).unwrap_or(usize::MAX)
+        {
+            return Err(invalid("the CLI command records do not match cli_commands"));
+        }
+        let mut previous_position: Option<usize> = None;
+        for (index, command) in self.commands.iter().enumerate() {
+            let Some(position) = CLI_COMMAND_SEQUENCE
+                .iter()
+                .position(|step| *step == command.step)
+            else {
+                return Err(invalid(format!(
+                    "unknown CLI command step '{}'",
+                    sanitize(&command.step)
+                )));
+            };
+            if self.commands[..index]
+                .iter()
+                .any(|earlier| earlier.step == command.step)
+            {
+                return Err(invalid(format!(
+                    "duplicate CLI command step '{}'",
+                    command.step
+                )));
+            }
+            if previous_position.is_some_and(|previous| previous >= position) {
+                return Err(invalid(format!(
+                    "CLI command order requires '{}' after '{}', got '{}'",
+                    CLI_COMMAND_SEQUENCE
+                        .get(position.saturating_add(1))
+                        .copied()
+                        .unwrap_or("no further command"),
+                    previous_position
+                        .and_then(|earlier| CLI_COMMAND_SEQUENCE.get(earlier))
+                        .copied()
+                        .unwrap_or("none"),
+                    sanitize(&command.step)
+                )));
+            }
+            previous_position = Some(position);
+            for (label, value) in [
+                ("stdout", command.stdout.as_str()),
+                ("stderr", command.stderr.as_str()),
+            ] {
+                if !is_ascii_text(value) || value.len() > MAX_EVIDENCE_TEXT_BYTES {
+                    return Err(invalid(format!(
+                        "CLI command {label} must be capped ASCII text"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
     fn validate_pass(&self) -> Result<(), EvidenceError> {
         if self.failure.is_some() {
             return Err(invalid("a passing window must not carry a failure"));
@@ -347,6 +439,19 @@ impl Evidence {
             if !is_ascii_text(value) || value.is_empty() {
                 return Err(invalid(format!(
                     "a passing window needs a non-empty ASCII install {label}"
+                )));
+            }
+        }
+        for entry in &self.transitions {
+            if matches!(
+                entry.step,
+                JournalStep::AfterInstall | JournalStep::AfterStart
+            ) && entry.windivert != WindivertState::Running
+            {
+                return Err(invalid(format!(
+                    "WinDivert must be running at {}, got '{}'",
+                    entry.step.as_str(),
+                    entry.windivert
                 )));
             }
         }
@@ -635,7 +740,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        Counters, Evidence, EvidenceStore, JournalStep, Outcome, StagingFactory, Transition,
+        CliCommandRecord, Counters, Evidence, EvidenceStore, JournalStep, Outcome, StagingFactory,
+        Transition, CLI_COMMAND_SEQUENCE,
     };
     use crate::state::WindivertState;
 
@@ -697,6 +803,27 @@ mod tests {
         }
     }
 
+    fn probe_args() -> Vec<String> {
+        vec![
+            "--proto".to_owned(),
+            "=https".to_owned(),
+            "https://example.com".to_owned(),
+        ]
+    }
+
+    fn commands() -> Vec<CliCommandRecord> {
+        CLI_COMMAND_SEQUENCE
+            .iter()
+            .map(|step| CliCommandRecord {
+                step: (*step).to_owned(),
+                exit_code: Some(0),
+                wall_ms: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+            .collect()
+    }
+
     fn passing_install() -> super::InstallReportSummary {
         super::InstallReportSummary {
             install_root: "C:/ProgramData/AdaptiveDPI".to_owned(),
@@ -717,12 +844,14 @@ mod tests {
             windivert_zip_sha256: HASH.to_owned(),
             config_version: 3,
             filter_id: "filter-1".to_owned(),
+            probe_args: probe_args(),
             outcome: Outcome::Pass,
             failure: None,
             started_unix_ms: 10,
             finished_unix_ms: 20,
             counters: passing_counters(),
             install: Some(passing_install()),
+            commands: commands(),
             transitions: transitions(),
         }
     }
@@ -732,15 +861,18 @@ mod tests {
         evidence.outcome = Outcome::Fail;
         evidence.failure = Some("probe timed out".to_owned());
         evidence.install = None;
+        evidence.counters.cli_commands = 1;
+        evidence.commands = commands()[..1].to_vec();
         evidence
     }
 
-    fn binding<'a>() -> super::RunBinding<'a> {
+    fn binding<'a>(args: &'a [String]) -> super::RunBinding<'a> {
         super::RunBinding {
             window_id: "window-1",
             nonce: NONCE,
             config_version: 3,
             filter_id: "filter-1",
+            probe_args: args,
         }
     }
 
@@ -765,17 +897,21 @@ mod tests {
 
     #[test]
     fn pass_binds_run_inputs_and_counts() {
-        assert!(passing().validate_bound(&binding()).is_ok());
+        assert!(passing().validate_bound(&binding(&probe_args())).is_ok());
 
         for mutate in [
             "window",
             "nonce",
             "config_version",
             "filter_id",
-            "commands",
+            "commands_count",
             "processes",
             "monotonic",
             "install",
+            "probe_args",
+            "commands",
+            "running",
+            "window_dot",
         ] {
             let mut evidence = passing();
             let needle = match mutate {
@@ -795,9 +931,9 @@ mod tests {
                     evidence.filter_id = "filter-2".to_owned();
                     "filter_id"
                 }
-                "commands" => {
+                "commands_count" => {
                     evidence.counters.cli_commands = 3;
-                    "4 CLI commands"
+                    "do not match cli_commands"
                 }
                 "processes" => {
                     evidence.counters.total_processes = 0;
@@ -807,14 +943,30 @@ mod tests {
                     evidence.transitions[2].unix_ms = 1;
                     "non-decreasing"
                 }
-                _ => {
+                "install" => {
                     evidence.install = None;
                     "install report"
+                }
+                "probe_args" => {
+                    evidence.probe_args = vec!["--proto".to_owned()];
+                    "probe_args do not match"
+                }
+                "commands" => {
+                    evidence.commands[1].step = "stop".to_owned();
+                    "duplicate CLI command"
+                }
+                "running" => {
+                    evidence.transitions[1].windivert = WindivertState::Absent;
+                    "must be running"
+                }
+                _ => {
+                    evidence.window_id = "window.1".to_owned();
+                    "window_id is not a valid token"
                 }
             };
             assert!(
                 evidence
-                    .validate_bound(&binding())
+                    .validate_bound(&binding(&probe_args()))
                     .expect_err(mutate)
                     .message()
                     .contains(needle),
@@ -840,6 +992,68 @@ mod tests {
             .expect_err("restore mismatch")
             .message()
             .contains("before the window"));
+    }
+
+    #[test]
+    fn pass_requires_running_windivert_after_install_and_start() {
+        for index in [1usize, 2usize] {
+            for state in [WindivertState::NotRunning, WindivertState::Absent] {
+                let mut evidence = passing();
+                evidence.transitions[index].windivert = state;
+                let message = evidence
+                    .validate()
+                    .expect_err("stopped or absent WinDivert must block a pass")
+                    .message()
+                    .to_owned();
+                assert!(message.contains("must be running"), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn cli_commands_must_be_ordered_unique_and_counted() {
+        let mut evidence = passing();
+        evidence.commands.swap(1, 2);
+        assert!(evidence
+            .validate()
+            .expect_err("reordered")
+            .message()
+            .contains("CLI command order"));
+
+        let mut evidence = passing();
+        evidence.commands[1].step = "install".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("duplicate")
+            .message()
+            .contains("duplicate CLI command"));
+
+        let mut evidence = passing();
+        evidence.commands.pop();
+        assert!(evidence
+            .validate()
+            .expect_err("count")
+            .message()
+            .contains("do not match cli_commands"));
+
+        let mut evidence = passing();
+        evidence.commands[0].stdout = "caf\u{e9}".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("non-ascii output")
+            .message()
+            .contains("capped ASCII"));
+    }
+
+    #[test]
+    fn window_id_dot_is_rejected_in_evidence() {
+        let mut evidence = passing();
+        evidence.window_id = "window.1".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("dot in window id")
+            .message()
+            .contains("window_id is not a valid token"));
     }
 
     #[test]

@@ -8,6 +8,8 @@ use std::time::Duration;
 pub struct ProbeRequest {
     /// Absolute path to the prebuilt probe binary.
     pub program: PathBuf,
+    /// Validated arguments handed to the probe.
+    pub args: Vec<String>,
     /// Bounded wait for the probe.
     pub timeout: Duration,
 }
