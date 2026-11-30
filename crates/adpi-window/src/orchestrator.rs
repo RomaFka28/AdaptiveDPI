@@ -6,6 +6,7 @@
 //! publishes final evidence.
 
 use std::fmt;
+use std::fs;
 use std::path::PathBuf;
 
 use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
@@ -16,7 +17,8 @@ use crate::evidence::{
 use crate::hash::FileHasher;
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
 use crate::spec::{revalidate_use_path, WindowSpec};
-use crate::state::{StateReader, WindivertState};
+use crate::state::{StateReader, WindivertState, WINDIVERT_SERVICE_NAME};
+use crate::status::{same_binary_path, StatusSampler, StatusSnapshot};
 use crate::text::{monotonic_next, parse_hex_exact, sanitize, unix_now_ms};
 
 /// Ports used by the orchestrator.
@@ -33,6 +35,8 @@ pub struct Ports<'a> {
     pub cli: &'a dyn CliRunner,
     /// Probe process execution.
     pub probe: &'a dyn ProbeRunner,
+    /// Pipeline status sampler (`adpi-cli status --json`).
+    pub status: &'a dyn StatusSampler,
     /// Exclusive staging directory.
     pub staging: &'a dyn StagingFactory,
 }
@@ -86,6 +90,22 @@ pub struct InstallPaths {
     pub binary: PathBuf,
 }
 
+/// Returns true when the canonical child lives strictly under the canonical
+/// directory. Both inputs are already canonicalized, so a symlink escape
+/// cannot spell its way under the prefix.
+fn is_within_dir(child: &std::path::Path, dir: &std::path::Path) -> bool {
+    let normalize = |path: &std::path::Path| {
+        path.to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('/', "\\")
+    };
+    let child = normalize(child);
+    let dir = normalize(dir);
+    child.len() > dir.len()
+        && child.starts_with(dir.as_str())
+        && child.as_bytes().get(dir.len()) == Some(&b'\\')
+}
+
 /// Compares two local paths without platform-specific case or separator noise.
 fn same_local_path(left: &std::path::Path, right: &std::path::Path) -> bool {
     let normalize = |path: &std::path::Path| {
@@ -125,13 +145,23 @@ pub fn validated_install_paths(spec: &WindowSpec) -> Result<InstallPaths, Prefli
     }
     let verifier = revalidate_use_path(&spec.windivert_verifier, "the WinDivert verifier script")
         .map_err(PreflightError::Path)?;
-    let verifier_parent = verifier.parent().ok_or_else(|| {
-        PreflightError::Verifier("the WinDivert verifier script has no parent".to_owned())
-    })?;
-    if !same_local_path(verifier_parent, &root) {
+    // The installer accepts the script anywhere below its protected root
+    // (for example scripts/verify-windivert-package.ps1), so any location
+    // under the CLI directory is accepted here. It must be a regular file:
+    // a symlink or junction could otherwise resolve outside the protected
+    // tree after this check.
+    if !is_within_dir(&verifier, &root) {
         return Err(PreflightError::Verifier(
-            "the WinDivert verifier script must live directly under the CLI directory".to_owned(),
+            "the WinDivert verifier script must live under the CLI directory".to_owned(),
         ));
+    }
+    match fs::symlink_metadata(&verifier) {
+        Ok(metadata) if metadata.is_file() => {}
+        _ => {
+            return Err(PreflightError::Verifier(
+                "the WinDivert verifier script must be a regular file".to_owned(),
+            ));
+        }
     }
     let binary =
         revalidate_use_path(&spec.binary, "the candidate binary").map_err(PreflightError::Path)?;
@@ -349,6 +379,12 @@ pub fn run_live(
 
     let preflight = run_preflight(spec, ports.hasher, ports.state, ports.verifier)
         .map_err(LiveError::Preflight)?;
+    // Read-only install-record proxy: an Absent service means no installation
+    // existed before the window, so an uncertain (timed-out) install may roll
+    // back. Any registered service may be pre-existing and must never be
+    // removed by this window's cleanup.
+    let pre_window_absent = preflight.windivert == WindivertState::Absent;
+    let install_paths = validated_install_paths(spec).map_err(LiveError::Preflight)?;
 
     let store = EvidenceStore::open(&spec.output_dir, &spec.window_id, nonce, ports.staging)
         .map_err(|error| LiveError::Staging(error.to_string()))?;
@@ -367,43 +403,97 @@ pub fn run_live(
     let mut install_uncertain = false;
     let mut started_service = false;
     let mut start_timed_out = false;
+    let mut status_before: Option<StatusSnapshot> = None;
+    let mut status_after: Option<StatusSnapshot> = None;
 
-    match run_cli(ports.cli, CliStep::Install, &mut counters, &mut commands) {
-        Ok(outcome) => match classify_install(&outcome.stdout) {
-            Ok(InstallStatus::Applied(report)) => {
-                install_applied = true;
-                install_report = Some(report);
-            }
-            Ok(InstallStatus::AlreadyInstalled) => set_failure(
-                &mut failure,
-                "install reported already_installed; a pre-existing installation blocks this window",
-            ),
-            Err(message) => set_failure(&mut failure, format!("install report failed: {message}")),
-        },
-        Err(step) => {
-            // A timeout may have applied the install even though the bounded
-            // wait expired; every other known failure did not mutate it.
-            install_uncertain = step.timed_out;
-            if step.stdout.contains("already_installed") {
-                set_failure(
+    // Re-hash every input immediately before its first use: preflight hashes
+    // prove the pins, but a swap between preflight and use must fail closed
+    // before any side effect.
+    if let Err(error) = verify_hash(ports.hasher, &spec.cli, &spec.cli_sha256, "CLI binary") {
+        set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
+    }
+    if failure.is_none() {
+        if let Err(error) = verify_hash(
+            ports.hasher,
+            &spec.binary,
+            &spec.binary_sha256,
+            "candidate binary",
+        ) {
+            set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
+        }
+    }
+
+    if failure.is_none() {
+        match run_cli(ports.cli, CliStep::Install, &mut counters, &mut commands) {
+            Ok(outcome) => match classify_install(&outcome.stdout, &outcome.stderr) {
+                InstallStatus::Applied(report) => {
+                    install_applied = true;
+                    install_report = Some(report);
+                }
+                InstallStatus::AppliedUnparsable(message) => {
+                    // CLI exit 0 means the install path ran, so rollback still
+                    // applies; the missing report is recorded separately.
+                    install_applied = true;
+                    set_failure(&mut failure, format!("install report failed: {message}"));
+                }
+                InstallStatus::AlreadyInstalled => set_failure(
                     &mut failure,
                     "install reported already_installed; a pre-existing installation blocks this window",
-                );
-            } else {
-                set_failure(&mut failure, format!("install failed: {}", step.message));
+                ),
+            },
+            Err(step) => {
+                if is_already_installed(&step.stdout, &step.stderr) {
+                    set_failure(
+                        &mut failure,
+                        "install reported already_installed; a pre-existing installation blocks this window",
+                    );
+                } else {
+                    // Only an Absent baseline allows rollback of an uncertain
+                    // install; a registered service may be pre-existing, and a
+                    // timeout must not delete it.
+                    install_uncertain = step.timed_out && pre_window_absent;
+                    if step.timed_out && !pre_window_absent {
+                        set_failure(
+                            &mut failure,
+                            "install timed out and a pre-existing installation was present before the window; uninstall is skipped, inspect residue manually",
+                        );
+                    } else {
+                        set_failure(&mut failure, format!("install failed: {}", step.message));
+                    }
+                }
             }
         }
     }
     if install_applied && failure.is_none() {
-        read_state(
+        let observed = read_state(
             ports.state,
             JournalStep::AfterInstall,
             "after install",
-            true,
+            false,
             last_ms(&transitions),
             &mut transitions,
             &mut failure,
         );
+        if let Some(state) = observed {
+            // Install registers the service but never starts the driver: a
+            // clean machine must show NotRunning here, while a foreign Running
+            // baseline must be unchanged. Running is required only at
+            // after_start, once the pipeline is proven attached.
+            let expected = if preflight.windivert == WindivertState::Running {
+                WindivertState::Running
+            } else {
+                WindivertState::NotRunning
+            };
+            if state != expected {
+                set_failure(
+                    &mut failure,
+                    format!(
+                        "after install WinDivert state is '{state}'; expected '{expected}' from the pre-window baseline ('{}')",
+                        preflight.windivert
+                    ),
+                );
+            }
+        }
     }
 
     if install_applied && failure.is_none() {
@@ -428,6 +518,35 @@ pub fn run_live(
     }
 
     if started_service && failure.is_none() {
+        if let Err(error) = verify_hash(
+            ports.hasher,
+            &spec.probe,
+            &spec.probe_sha256,
+            "probe binary",
+        ) {
+            set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
+        }
+    }
+    if started_service && failure.is_none() {
+        match ports.status.poll_until_attached(spec.command_timeout) {
+            Ok(poll) => {
+                match verify_status_sample(
+                    &poll.document,
+                    spec,
+                    &install_paths,
+                    "status before probe",
+                ) {
+                    None => status_before = Some(poll.document),
+                    Some(message) => set_failure(&mut failure, message),
+                }
+            }
+            Err(message) => set_failure(
+                &mut failure,
+                format!("status polling failed: {}", sanitize(&message)),
+            ),
+        }
+    }
+    if started_service && failure.is_none() {
         match ports.probe.run(&ProbeRequest {
             program: spec.probe.clone(),
             args: spec.probe_args.clone(),
@@ -447,6 +566,20 @@ pub fn run_live(
             }
         }
     }
+    if started_service && failure.is_none() {
+        match ports.status.sample_once() {
+            Ok(document) => {
+                match verify_status_sample(&document, spec, &install_paths, "status after probe") {
+                    None => status_after = Some(document),
+                    Some(message) => set_failure(&mut failure, message),
+                }
+            }
+            Err(message) => set_failure(
+                &mut failure,
+                format!("status after probe failed: {}", sanitize(&message)),
+            ),
+        }
+    }
 
     if started_service || start_timed_out {
         if let Err(step) = run_cli(ports.cli, CliStep::Stop, &mut counters, &mut commands) {
@@ -464,7 +597,8 @@ pub fn run_live(
     );
 
     // Never uninstall a pre-existing installation. Rollback is limited to an
-    // install this window applied or one whose outcome is uncertain.
+    // install this window applied (including exit-0 with an unparsable
+    // report) or an uncertain one over an Absent baseline.
     if install_applied || install_uncertain {
         if let Err(step) = run_cli(ports.cli, CliStep::Uninstall, &mut counters, &mut commands) {
             set_failure(&mut failure, format!("uninstall failed: {}", step.message));
@@ -514,17 +648,27 @@ pub fn run_live(
         finished_unix_ms: monotonic_next(last_ms(&transitions)),
         counters,
         install: install_report,
+        status_before,
+        status_after,
         commands,
         transitions,
     };
+    let service_binary = install_paths.binary.to_string_lossy();
+    let binding = RunBinding {
+        window_id: &spec.window_id,
+        nonce,
+        config_version: spec.config_version,
+        filter_id: &spec.filter_id,
+        probe_args: &spec.probe_args,
+        commit: &spec.commit,
+        binary_sha256: &spec.binary_sha256,
+        cli_sha256: &spec.cli_sha256,
+        probe_sha256: &spec.probe_sha256,
+        windivert_zip_sha256: &spec.windivert_zip_sha256,
+        service_binary: &service_binary,
+    };
     evidence
-        .validate_bound(&RunBinding {
-            window_id: &spec.window_id,
-            nonce,
-            config_version: spec.config_version,
-            filter_id: &spec.filter_id,
-            probe_args: &spec.probe_args,
-        })
+        .validate_bound(&binding)
         .map_err(|error| LiveError::Evidence(error.to_string()))?;
 
     let pending_path = store
@@ -533,7 +677,7 @@ pub fn run_live(
     let final_path = if outcome == Outcome::Pass {
         Some(
             store
-                .publish_pass()
+                .publish_pass(&binding)
                 .map_err(|error| LiveError::Evidence(error.to_string()))?,
         )
     } else {
@@ -648,25 +792,87 @@ fn cli_failure_text(error: &CliError) -> StepFailure {
 enum InstallStatus {
     /// The CLI installed this window's service; rollback is required.
     Applied(InstallReportSummary),
+    /// The CLI exited 0 but the report cannot be parsed; the install path
+    /// ran, so rollback still applies and the parse failure is recorded
+    /// separately.
+    AppliedUnparsable(String),
     /// The service was already installed before this window; it must not be
     /// stopped or uninstalled by this window.
     AlreadyInstalled,
 }
 
-/// Classifies the install command output.
+/// Verifies one observed status document against the run inputs and the
+/// attested install source. SCM Running alone can come from a foreign
+/// driver; only a document that agrees on service name, binary path,
+/// config version and filter id proves this window's pipeline.
 ///
-/// # Errors
-///
-/// Returns a precise ASCII message for an unparsable or unexpected report.
-fn classify_install(stdout: &str) -> Result<InstallStatus, String> {
-    let value: serde_json::Value = serde_json::from_str(stdout)
-        .map_err(|error| format!("install stdout is not JSON: {error}"))?;
-    let status = value.get("status").and_then(serde_json::Value::as_str);
-    let code = value.get("code").and_then(serde_json::Value::as_str);
-    if status == Some("already_installed") || code == Some("already_installed") {
-        return Ok(InstallStatus::AlreadyInstalled);
+/// Returns None when the sample is accepted, or the failure message.
+fn verify_status_sample(
+    sample: &StatusSnapshot,
+    spec: &WindowSpec,
+    install_paths: &InstallPaths,
+    label: &str,
+) -> Option<String> {
+    if sample.service != WINDIVERT_SERVICE_NAME {
+        return Some(format!(
+            "{label} service is '{}'; expected '{WINDIVERT_SERVICE_NAME}'",
+            sanitize(&sample.service)
+        ));
     }
-    parse_install_report(stdout).map(InstallStatus::Applied)
+    if !same_binary_path(&sample.binary_path, &install_paths.binary) {
+        return Some(format!(
+            "{label} binary path '{}' does not match the attested install source",
+            sanitize(&sample.binary_path)
+        ));
+    }
+    if sample.config_version != spec.config_version {
+        return Some(format!(
+            "{label} config version {} does not match the run input {}",
+            sample.config_version, spec.config_version
+        ));
+    }
+    if sample.filter_id != spec.filter_id {
+        return Some(format!(
+            "{label} filter id '{}' does not match the run input '{}'",
+            sanitize(&sample.filter_id),
+            sanitize(&spec.filter_id)
+        ));
+    }
+    None
+}
+
+/// Classifies the install command output from both streams.
+///
+/// A CLI exit 0 always counts as applied for rollback, even when the report
+/// cannot be parsed; only an already-installed document blocks the window
+/// without cleanup.
+fn classify_install(stdout: &str, stderr: &str) -> InstallStatus {
+    if is_already_installed(stdout, stderr) {
+        return InstallStatus::AlreadyInstalled;
+    }
+    match parse_install_report(stdout) {
+        Ok(report) => InstallStatus::Applied(report),
+        Err(message) => InstallStatus::AppliedUnparsable(message),
+    }
+}
+
+/// Returns true when either stream carries an already-installed document.
+///
+/// The real CLI writes error documents to stderr with exit 1, so stderr is
+/// checked first; stdout follows for producers that merge the streams. The
+/// gate is the machine-readable `code` field (with the legacy
+/// `status: already_installed` spelling accepted), never a substring.
+fn is_already_installed(stdout: &str, stderr: &str) -> bool {
+    is_already_installed_doc(stderr) || is_already_installed_doc(stdout)
+}
+
+/// Returns true when one stream is an already-installed JSON document.
+fn is_already_installed_doc(text: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    value.get("code").and_then(serde_json::Value::as_str) == Some("already_installed")
+        || value.get("status").and_then(serde_json::Value::as_str) == Some("already_installed")
 }
 
 /// Parses the install command stdout into the evidence-bound report.
@@ -807,6 +1013,7 @@ mod tests {
     use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
     use crate::spec::{Mode, WindowSpec};
     use crate::state::{StateReader, WindivertState};
+    use crate::status::{StatusPoll, StatusSampler, StatusSnapshot};
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER_HASH: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -998,14 +1205,16 @@ mod tests {
                 });
             }
             if step == CliStep::Install && self.already_installed {
+                // Like the real CLI: the error document goes to stderr with
+                // exit 1, and stdout stays empty.
                 return Err(CliError {
                     step,
                     message: "already installed".to_owned(),
                     timed_out: false,
                     exit_code: Some(1),
                     wall_ms: 1,
-                    stdout: ALREADY_INSTALLED_JSON.to_owned(),
-                    stderr: String::new(),
+                    stdout: String::new(),
+                    stderr: ALREADY_INSTALLED_JSON.to_owned(),
                 });
             }
             Ok(CliOutcome {
@@ -1024,6 +1233,103 @@ mod tests {
                 },
                 stderr: String::new(),
             })
+        }
+    }
+
+    /// Scripted pipeline status sampler.
+    ///
+    /// Tests queue poll/sample responses; an unattached poll response is
+    /// skipped like the production sampler skips it, so a script of several
+    /// unattached documents proves the bounded poll waits for attachment.
+    struct FakeStatus {
+        polls: RefCell<VecDeque<Result<StatusSnapshot, String>>>,
+        singles: RefCell<VecDeque<Result<StatusSnapshot, String>>>,
+        poll_calls: RefCell<u32>,
+        single_calls: RefCell<u32>,
+    }
+
+    impl FakeStatus {
+        fn attached(spec: &WindowSpec) -> Self {
+            let document = matching_doc(spec);
+            Self {
+                polls: RefCell::new(vec![Ok(document.clone())].into()),
+                singles: RefCell::new(vec![Ok(document)].into()),
+                poll_calls: RefCell::new(0),
+                single_calls: RefCell::new(0),
+            }
+        }
+
+        fn scripted(
+            polls: Vec<Result<StatusSnapshot, String>>,
+            singles: Vec<Result<StatusSnapshot, String>>,
+        ) -> Self {
+            Self {
+                polls: RefCell::new(polls.into()),
+                singles: RefCell::new(singles.into()),
+                poll_calls: RefCell::new(0),
+                single_calls: RefCell::new(0),
+            }
+        }
+    }
+
+    impl StatusSampler for FakeStatus {
+        fn poll_until_attached(&self, _timeout: std::time::Duration) -> Result<StatusPoll, String> {
+            *self.poll_calls.borrow_mut() += 1;
+            loop {
+                match self.polls.borrow_mut().pop_front() {
+                    Some(Ok(document)) if document.attached => {
+                        return Ok(StatusPoll {
+                            document,
+                            attempts: *self.poll_calls.borrow(),
+                        });
+                    }
+                    Some(Ok(_)) => continue,
+                    Some(Err(message)) => return Err(message),
+                    None => return Err("fake status: no more scripted polls".to_owned()),
+                }
+            }
+        }
+
+        fn sample_once(&self) -> Result<StatusSnapshot, String> {
+            *self.single_calls.borrow_mut() += 1;
+            self.singles
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Err("fake status: no more scripted samples".to_owned()))
+        }
+    }
+
+    fn matching_doc(spec: &WindowSpec) -> StatusSnapshot {
+        StatusSnapshot {
+            service: "WinDivert".to_owned(),
+            binary_path: fs::canonicalize(&spec.binary)
+                .expect("canonical")
+                .to_string_lossy()
+                .into_owned(),
+            config_version: spec.config_version,
+            filter_id: spec.filter_id.clone(),
+            attached: true,
+            injected: 10,
+            direct: 5,
+            fail_open: 0,
+            queue_drops: 1,
+        }
+    }
+
+    /// Hasher that answers the pinned hash for the four preflight reads and a
+    /// mismatch afterwards, proving inputs are re-hashed before first use.
+    struct CountingHasher {
+        calls: RefCell<u32>,
+    }
+
+    impl FileHasher for CountingHasher {
+        fn sha256_file(&self, _path: &Path) -> Result<String, String> {
+            *self.calls.borrow_mut() += 1;
+            if *self.calls.borrow() <= 4 {
+                Ok(HASH.to_owned())
+            } else {
+                Ok(OTHER_HASH.to_owned())
+            }
         }
     }
 
@@ -1183,6 +1489,7 @@ mod tests {
         let elevation = FakeElevation(false);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1190,6 +1497,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("elevation");
@@ -1209,6 +1517,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1216,6 +1525,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1241,7 +1551,80 @@ mod tests {
         assert_eq!(install.install_root, "C:/x");
         assert_eq!(install.data_root, "C:/y");
         assert_eq!(install.state, "running");
+        let before = outcome.evidence.status_before.as_ref().expect("before");
+        let after = outcome.evidence.status_after.as_ref().expect("after");
+        assert!(before.attached && after.attached);
+        assert_eq!(before.config_version, spec.config_version);
+        assert_eq!(after.filter_id, spec.filter_id);
+        assert_eq!(after.injected, 10);
+        assert_eq!(after.queue_drops, 1);
         assert!(outcome.staging_dir.exists());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
+    fn clean_machine_passes_without_running_after_install() {
+        // A clean machine has no WinDivert before the window; install must
+        // not start the driver, so after_install is NotRunning and only the
+        // attached status after start proves Running.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        assert_eq!(
+            cli.calls(),
+            vec![
+                CliStep::Install,
+                CliStep::Start,
+                CliStep::Stop,
+                CliStep::Uninstall
+            ]
+        );
+        assert!(outcome.final_path.as_ref().expect("final").exists());
+        assert_eq!(
+            outcome.evidence.transitions[0].windivert,
+            WindivertState::Absent
+        );
+        assert_eq!(
+            outcome.evidence.transitions[1].windivert,
+            WindivertState::NotRunning
+        );
+        assert_eq!(
+            outcome.evidence.transitions[2].windivert,
+            WindivertState::Running
+        );
+        assert!(
+            outcome
+                .evidence
+                .status_before
+                .as_ref()
+                .expect("before")
+                .attached
+        );
         let _ = fs::remove_dir_all(output);
     }
 
@@ -1256,6 +1639,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1263,6 +1647,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1294,6 +1679,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1301,6 +1687,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1327,6 +1714,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1334,6 +1722,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1368,6 +1757,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1375,6 +1765,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1390,7 +1781,9 @@ mod tests {
         let record = &outcome.evidence.commands[0];
         assert_eq!(record.step, "install");
         assert_eq!(record.exit_code, Some(1));
-        assert!(record.stdout.contains("already_installed"));
+        assert!(record.stdout.is_empty());
+        assert!(record.stderr.contains("already_installed"));
+        assert!(record.stderr.contains("\"code\""));
         let _ = fs::remove_dir_all(output);
     }
 
@@ -1405,6 +1798,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1412,6 +1806,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1427,7 +1822,45 @@ mod tests {
     }
 
     #[test]
-    fn install_timeout_is_uncertain_and_rolls_back() {
+    fn install_timeout_over_an_absent_baseline_rolls_back() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::timeout_at(CliStep::Install);
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert_eq!(cli.calls(), vec![CliStep::Install, CliStep::Uninstall]);
+        assert!(outcome
+            .evidence
+            .failure
+            .as_deref()
+            .expect("failure")
+            .contains("install failed"));
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
+    fn install_timeout_with_a_pre_existing_installation_skips_uninstall() {
         let output = output_dir();
         let spec = spec(output.clone());
         let cli = FakeCli::timeout_at(CliStep::Install);
@@ -1437,6 +1870,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1444,11 +1878,346 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
-        assert_eq!(cli.calls(), vec![CliStep::Install, CliStep::Uninstall]);
+        assert_eq!(cli.calls(), vec![CliStep::Install]);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("pre-existing"), "{failure}");
+        assert!(failure.contains("uninstall is skipped"), "{failure}");
+        assert!(failure.contains("residue"), "{failure}");
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
+    fn status_never_attached_fails_the_window() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status =
+            FakeStatus::scripted(vec![Err("fake status: pipeline down".to_owned())], vec![]);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome.final_path.is_none());
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("status polling failed"), "{failure}");
+        assert!(outcome.evidence.status_before.is_none());
+        assert_eq!(
+            cli.calls(),
+            vec![
+                CliStep::Install,
+                CliStep::Start,
+                CliStep::Stop,
+                CliStep::Uninstall
+            ]
+        );
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
+    fn status_poll_waits_for_attachment() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let mut waiting = matching_doc(&spec);
+        waiting.attached = false;
+        let attached = matching_doc(&spec);
+        let status = FakeStatus::scripted(
+            vec![Ok(waiting.clone()), Ok(waiting), Ok(attached)],
+            vec![Ok(matching_doc(&spec))],
+        );
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        assert!(outcome.final_path.as_ref().expect("final").exists());
+        assert_eq!(*status.poll_calls.borrow(), 1);
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
+    fn status_mismatch_with_run_inputs_fails_closed() {
+        #[allow(clippy::type_complexity)]
+        let cases: Vec<(&str, Box<dyn Fn(&WindowSpec) -> StatusSnapshot>, &str)> = vec![
+            (
+                "config version",
+                Box::new(|spec: &WindowSpec| {
+                    let mut document = matching_doc(spec);
+                    document.config_version += 1;
+                    document
+                }),
+                "config version",
+            ),
+            (
+                "filter id",
+                Box::new(|spec: &WindowSpec| {
+                    let mut document = matching_doc(spec);
+                    document.filter_id = "other-filter".to_owned();
+                    document
+                }),
+                "filter id",
+            ),
+            (
+                "service name",
+                Box::new(|spec: &WindowSpec| {
+                    let mut document = matching_doc(spec);
+                    document.service = "Other".to_owned();
+                    document
+                }),
+                "expected 'WinDivert'",
+            ),
+            (
+                "binary path",
+                Box::new(|spec: &WindowSpec| {
+                    let mut document = matching_doc(spec);
+                    document.binary_path = "C:/other/adpi-service.exe".to_owned();
+                    document
+                }),
+                "attested install source",
+            ),
+        ];
+        for (label, mismatch, needle) in cases {
+            let output = output_dir();
+            let spec = spec(output.clone());
+            let cli = FakeCli::ok();
+            let probe = clean_probe();
+            let hasher = FixedHasher(HASH);
+            let state = SequenceState::from(vec![
+                Ok(WindivertState::Absent),
+                Ok(WindivertState::NotRunning),
+                Ok(WindivertState::Running),
+                Ok(WindivertState::NotRunning),
+                Ok(WindivertState::Absent),
+            ]);
+            let elevation = FakeElevation(true);
+            let staging = PlainStaging;
+            let verifier = AcceptVerifier;
+            let status = FakeStatus::scripted(vec![Ok(mismatch(&spec))], vec![]);
+            let ports = Ports {
+                hasher: &hasher,
+                state: &state,
+                elevation: &elevation,
+                verifier: &verifier,
+                cli: &cli,
+                probe: &probe,
+                status: &status,
+                staging: &staging,
+            };
+            let outcome = run_live(&spec, &ports, NONCE).expect("live");
+            assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{label}");
+            assert!(outcome.final_path.is_none(), "{label}");
+            let failure = outcome.evidence.failure.as_deref().expect("failure");
+            assert!(failure.contains(needle), "{label}: {failure}");
+            let _ = fs::remove_dir_all(output);
+        }
+    }
+
+    #[test]
+    fn stop_failure_still_uninstalls() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::failing(CliStep::Stop);
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome.final_path.is_none());
+        assert_eq!(
+            cli.calls(),
+            vec![
+                CliStep::Install,
+                CliStep::Start,
+                CliStep::Stop,
+                CliStep::Uninstall
+            ]
+        );
+        assert!(outcome
+            .evidence
+            .failure
+            .as_deref()
+            .expect("failure")
+            .contains("stop failed"));
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
+    fn uninstall_failure_fails_the_window() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::failing(CliStep::Uninstall);
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome.final_path.is_none());
+        assert_eq!(
+            cli.calls(),
+            vec![
+                CliStep::Install,
+                CliStep::Start,
+                CliStep::Stop,
+                CliStep::Uninstall
+            ]
+        );
+        assert!(outcome
+            .evidence
+            .failure
+            .as_deref()
+            .expect("failure")
+            .contains("uninstall failed"));
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
+    fn probe_nonzero_exit_fails_and_skips_after_status() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = FakeProbe(ProbeReport {
+            exit_code: Some(1),
+            timed_out: false,
+            killed: false,
+            leftover_processes_terminated: 0,
+            active_processes_at_close: 0,
+            total_processes: 1,
+            wall_ms: 20,
+        });
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome.final_path.is_none());
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("probe exited with code 1"), "{failure}");
+        assert!(outcome.evidence.status_before.is_some());
+        assert!(outcome.evidence.status_after.is_none());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[test]
+    fn inputs_are_rehashed_before_first_use() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = CountingHasher {
+            calls: RefCell::new(0),
+        };
+        let state = SequenceState::running(3);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome.final_path.is_none());
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("pre-use hash check failed"), "{failure}");
+        assert!(cli.calls().is_empty());
         let _ = fs::remove_dir_all(output);
     }
 
@@ -1511,22 +2280,77 @@ mod tests {
     }
 
     #[test]
-    fn stopped_windivert_after_install_or_start_fails_the_window() {
-        for (index, state) in [
-            (1usize, WindivertState::NotRunning),
-            (2usize, WindivertState::Absent),
-        ] {
+    fn verifier_script_may_live_anywhere_under_the_cli_directory() {
+        let spec = spec(output_dir());
+        let scripts = spec.cli.parent().expect("cli dir").join("scripts");
+        fs::create_dir(&scripts).expect("scripts dir");
+        let script = scripts.join("verify-windivert-package.ps1");
+        fs::write(&script, b"fake verifier").expect("verifier");
+        let mut moved = spec.clone();
+        moved.windivert_verifier = script.clone();
+        let paths = validated_install_paths(&moved).expect("nested verifier");
+        assert_eq!(
+            paths.verifier,
+            fs::canonicalize(&script).expect("canonical")
+        );
+    }
+
+    #[test]
+    fn verifier_script_outside_the_cli_directory_is_rejected() {
+        let mut spec = spec(output_dir());
+        let sibling = spec
+            .cli
+            .parent()
+            .expect("cli dir")
+            .parent()
+            .expect("parent")
+            .join("verify-windivert-package.ps1");
+        fs::write(&sibling, b"fake verifier").expect("verifier");
+        spec.windivert_verifier = sibling.clone();
+        let error = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &AcceptVerifier,
+        )
+        .expect_err("sibling verifier");
+        assert!(matches!(error, PreflightError::Verifier(_)));
+        assert!(error.to_string().contains("under the CLI directory"));
+        let _ = fs::remove_file(sibling);
+    }
+
+    #[test]
+    fn verifier_script_must_be_a_regular_file() {
+        let spec = spec(output_dir());
+        let scripts = spec.cli.parent().expect("cli dir").join("scripts");
+        fs::create_dir(&scripts).expect("scripts dir");
+        let mut directory = spec.clone();
+        directory.windivert_verifier = scripts;
+        let error = validated_install_paths(&directory).expect_err("directory verifier");
+        assert!(matches!(error, PreflightError::Verifier(_)));
+        assert!(error.to_string().contains("regular file"));
+    }
+
+    #[test]
+    fn after_install_is_compared_with_the_pre_window_baseline() {
+        // Clean machine: the install registers the service but must not start
+        // the driver, so Running right after install fails the window.
+        for observed in [WindivertState::Absent, WindivertState::Running] {
             let output = output_dir();
             let spec = spec(output.clone());
             let cli = FakeCli::ok();
             let probe = clean_probe();
             let hasher = FixedHasher(HASH);
-            let mut states = vec![Ok(WindivertState::Running); 5];
-            states[index] = Ok(state);
-            let state = SequenceState::from(states);
+            let state = SequenceState::from(vec![
+                Ok(WindivertState::Absent),
+                Ok(observed),
+                Ok(WindivertState::Absent),
+                Ok(WindivertState::Absent),
+            ]);
             let elevation = FakeElevation(true);
             let staging = PlainStaging;
             let verifier = AcceptVerifier;
+            let status = FakeStatus::attached(&spec);
             let ports = Ports {
                 hasher: &hasher,
                 state: &state,
@@ -1534,6 +2358,7 @@ mod tests {
                 verifier: &verifier,
                 cli: &cli,
                 probe: &probe,
+                status: &status,
                 staging: &staging,
             };
             let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1543,9 +2368,51 @@ mod tests {
                 .failure
                 .as_deref()
                 .expect("failure")
-                .contains("must be running"));
+                .contains("after install WinDivert"));
+            // Exit 0 counts as applied even though the report described an
+            // install that never materialized, so rollback still runs.
+            assert_eq!(cli.calls(), vec![CliStep::Install, CliStep::Uninstall]);
             let _ = fs::remove_dir_all(output);
         }
+    }
+
+    #[test]
+    fn after_start_requires_running_windivert() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::Running),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome
+            .evidence
+            .failure
+            .as_deref()
+            .expect("failure")
+            .contains("must be running"));
+        let _ = fs::remove_dir_all(output);
     }
 
     #[test]
@@ -1580,6 +2447,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1587,6 +2455,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1598,6 +2467,8 @@ mod tests {
             .as_deref()
             .expect("failure")
             .contains("install report failed"));
+        // CLI exit 0 counts as applied even without a parsable report.
+        assert_eq!(cli.calls(), vec![CliStep::Install, CliStep::Uninstall]);
         let _ = fs::remove_dir_all(output);
     }
 
@@ -1620,6 +2491,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1627,6 +2499,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1655,6 +2528,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &states,
@@ -1662,6 +2536,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1687,6 +2562,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1694,6 +2570,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1718,6 +2595,7 @@ mod tests {
         let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1725,6 +2603,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("existing output");
@@ -1744,6 +2623,7 @@ mod tests {
         let elevation = PanicElevation;
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
         let ports = Ports {
             hasher: &hasher,
             state: &state,
@@ -1751,6 +2631,7 @@ mod tests {
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
+            status: &status,
             staging: &staging,
         };
         let error = run_live(&spec, &ports, "xyz").expect_err("nonce");

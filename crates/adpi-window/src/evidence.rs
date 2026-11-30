@@ -16,7 +16,8 @@ use crate::spec::{check_use_path, revalidate_use_path};
 use crate::spec::{
     validate_probe_args, COMMIT_HEX_LEN, HASH_HEX_LEN, MAX_FILTER_ID_BYTES, MAX_WINDOW_ID_BYTES,
 };
-use crate::state::WindivertState;
+use crate::state::{WindivertState, WINDIVERT_SERVICE_NAME};
+use crate::status::{same_binary_path, StatusSnapshot};
 use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 
 /// Evidence schema version understood by this binary.
@@ -216,6 +217,11 @@ pub struct Evidence {
     pub counters: Counters,
     /// Install command report parsed from the CLI stdout.
     pub install: Option<InstallReportSummary>,
+    /// Status sample taken after start, before the probe; it proves the
+    /// attached pipeline the probe ran against.
+    pub status_before: Option<StatusSnapshot>,
+    /// Status sample taken after the probe; it captures the real counters.
+    pub status_after: Option<StatusSnapshot>,
     /// Per-command step, exit code, wall time and captured streams.
     pub commands: Vec<CliCommandRecord>,
     /// Transition journal.
@@ -235,6 +241,18 @@ pub struct RunBinding<'a> {
     pub filter_id: &'a str,
     /// Arguments handed to the probe.
     pub probe_args: &'a [String],
+    /// Candidate Git commit the window attested.
+    pub commit: &'a str,
+    /// Pinned SHA-256 of the candidate binary.
+    pub binary_sha256: &'a str,
+    /// Pinned SHA-256 of the CLI binary.
+    pub cli_sha256: &'a str,
+    /// Pinned SHA-256 of the probe binary.
+    pub probe_sha256: &'a str,
+    /// Pinned SHA-256 of the WinDivert ZIP.
+    pub windivert_zip_sha256: &'a str,
+    /// Canonical attested install source the status binary path must match.
+    pub service_binary: &'a str,
 }
 
 impl Evidence {
@@ -279,6 +297,14 @@ impl Evidence {
             ("windivert_zip_sha256", self.windivert_zip_sha256.as_str()),
         ] {
             parse_hex_exact(value, HASH_HEX_LEN / 2, label).map_err(invalid)?;
+        }
+        for (label, sample) in [
+            ("status_before", &self.status_before),
+            ("status_after", &self.status_after),
+        ] {
+            if let Some(sample) = sample {
+                validate_snapshot(label, sample)?;
+            }
         }
         if self.finished_unix_ms < self.started_unix_ms {
             return Err(invalid("finished_unix_ms precedes started_unix_ms"));
@@ -340,6 +366,53 @@ impl Evidence {
         }
         if self.probe_args != binding.probe_args {
             return Err(invalid("evidence probe_args do not match the run"));
+        }
+        if self.commit != binding.commit {
+            return Err(invalid("evidence commit does not match the run"));
+        }
+        for (label, value, bound) in [
+            (
+                "binary_sha256",
+                self.binary_sha256.as_str(),
+                binding.binary_sha256,
+            ),
+            ("cli_sha256", self.cli_sha256.as_str(), binding.cli_sha256),
+            (
+                "probe_sha256",
+                self.probe_sha256.as_str(),
+                binding.probe_sha256,
+            ),
+            (
+                "windivert_zip_sha256",
+                self.windivert_zip_sha256.as_str(),
+                binding.windivert_zip_sha256,
+            ),
+        ] {
+            if value != bound {
+                return Err(invalid(format!("evidence {label} does not match the run")));
+            }
+        }
+        for (label, sample) in [
+            ("status_before", &self.status_before),
+            ("status_after", &self.status_after),
+        ] {
+            if let Some(sample) = sample {
+                if sample.service != WINDIVERT_SERVICE_NAME {
+                    return Err(invalid(format!(
+                        "{label} service '{}' is not {WINDIVERT_SERVICE_NAME}",
+                        sanitize(&sample.service)
+                    )));
+                }
+                if !same_binary_path(
+                    &sample.binary_path,
+                    std::path::Path::new(binding.service_binary),
+                ) {
+                    return Err(invalid(format!(
+                        "{label} binary path '{}' does not match the attested install source",
+                        sanitize(&sample.binary_path)
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -410,6 +483,15 @@ impl Evidence {
         if self.counters.cli_failures != 0 {
             return Err(invalid("a passing window must not record CLI failures"));
         }
+        if self
+            .commands
+            .iter()
+            .any(|command| command.exit_code != Some(0))
+        {
+            return Err(invalid(
+                "a passing window requires exit code 0 for every CLI command",
+            ));
+        }
         if self.counters.total_processes < 1 {
             return Err(invalid(
                 "a passing window must observe at least one probe process",
@@ -443,17 +525,47 @@ impl Evidence {
             }
         }
         for entry in &self.transitions {
-            if matches!(
-                entry.step,
-                JournalStep::AfterInstall | JournalStep::AfterStart
-            ) && entry.windivert != WindivertState::Running
-            {
+            if entry.step == JournalStep::AfterStart && entry.windivert != WindivertState::Running {
                 return Err(invalid(format!(
                     "WinDivert must be running at {}, got '{}'",
                     entry.step.as_str(),
                     entry.windivert
                 )));
             }
+        }
+        let (Some(before), Some(after)) = (&self.status_before, &self.status_after) else {
+            return Err(invalid(
+                "a passing window must carry status samples before and after the probe",
+            ));
+        };
+        for (label, sample) in [("status_before", before), ("status_after", after)] {
+            if !sample.attached {
+                return Err(invalid(format!("{label} must report an attached pipeline")));
+            }
+            if sample.config_version != self.config_version {
+                return Err(invalid(format!(
+                    "{label} config version {} does not match the run ({})",
+                    sample.config_version, self.config_version
+                )));
+            }
+            if sample.filter_id != self.filter_id {
+                return Err(invalid(format!(
+                    "{label} filter id '{}' does not match the run ('{}')",
+                    sanitize(&sample.filter_id),
+                    sanitize(&self.filter_id)
+                )));
+            }
+            if sample.service != WINDIVERT_SERVICE_NAME {
+                return Err(invalid(format!(
+                    "{label} service '{}' is not {WINDIVERT_SERVICE_NAME}",
+                    sanitize(&sample.service)
+                )));
+            }
+        }
+        if before.binary_path != after.binary_path {
+            return Err(invalid(
+                "status samples before and after the probe must agree on the binary path",
+            ));
         }
         let sequence = JournalStep::required_sequence();
         if self.transitions.len() != sequence.len() {
@@ -490,6 +602,21 @@ impl Evidence {
             None => Err(invalid("a failed window must carry a failure message")),
         }
     }
+}
+
+fn validate_snapshot(label: &str, sample: &StatusSnapshot) -> Result<(), EvidenceError> {
+    for (field, value) in [
+        ("service", sample.service.as_str()),
+        ("binary_path", sample.binary_path.as_str()),
+        ("filter_id", sample.filter_id.as_str()),
+    ] {
+        if value.is_empty() || !is_ascii_text(value) {
+            return Err(invalid(format!(
+                "{label} {field} must be non-empty ASCII text"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn valid_token(value: &str, maximum: usize, extra: &[u8]) -> bool {
@@ -700,7 +827,7 @@ impl EvidenceStore {
     ///
     /// Returns [EvidenceError] when pending is missing, does not validate as a
     /// pass, belongs to another run, or final already exists.
-    pub fn publish_pass(&self) -> Result<PathBuf, EvidenceError> {
+    pub fn publish_pass(&self, binding: &RunBinding<'_>) -> Result<PathBuf, EvidenceError> {
         let final_path = self.final_path();
         if fs::symlink_metadata(&final_path).is_ok() {
             return Err(invalid(format!(
@@ -714,7 +841,7 @@ impl EvidenceStore {
         })?;
         let evidence: Evidence = serde_json::from_slice(&bytes)
             .map_err(|error| invalid(format!("cannot parse pending evidence: {error}")))?;
-        evidence.validate()?;
+        evidence.validate_bound(binding)?;
         if evidence.outcome != Outcome::Pass {
             return Err(invalid("refusing to publish failed evidence as final"));
         }
@@ -851,6 +978,8 @@ mod tests {
             finished_unix_ms: 20,
             counters: passing_counters(),
             install: Some(passing_install()),
+            status_before: Some(passing_snapshot()),
+            status_after: Some(passing_snapshot()),
             commands: commands(),
             transitions: transitions(),
         }
@@ -861,9 +990,25 @@ mod tests {
         evidence.outcome = Outcome::Fail;
         evidence.failure = Some("probe timed out".to_owned());
         evidence.install = None;
+        evidence.status_before = None;
+        evidence.status_after = None;
         evidence.counters.cli_commands = 1;
         evidence.commands = commands()[..1].to_vec();
         evidence
+    }
+
+    fn passing_snapshot() -> super::StatusSnapshot {
+        super::StatusSnapshot {
+            service: "WinDivert".to_owned(),
+            binary_path: "C:/svc/adpi-service.exe".to_owned(),
+            config_version: 3,
+            filter_id: "filter-1".to_owned(),
+            attached: true,
+            injected: 10,
+            direct: 5,
+            fail_open: 0,
+            queue_drops: 1,
+        }
     }
 
     fn binding<'a>(args: &'a [String]) -> super::RunBinding<'a> {
@@ -873,6 +1018,12 @@ mod tests {
             config_version: 3,
             filter_id: "filter-1",
             probe_args: args,
+            commit: "0123456789abcdef0123456789abcdef01234567",
+            binary_sha256: HASH,
+            cli_sha256: HASH,
+            probe_sha256: HASH,
+            windivert_zip_sha256: HASH,
+            service_binary: "C:/svc/adpi-service.exe",
         }
     }
 
@@ -911,6 +1062,18 @@ mod tests {
             "probe_args",
             "commands",
             "running",
+            "commit",
+            "binary_hash",
+            "cli_hash",
+            "probe_hash",
+            "zip_hash",
+            "exit_code",
+            "status_missing",
+            "status_detached",
+            "status_config",
+            "status_filter",
+            "status_service",
+            "status_binary",
             "window_dot",
         ] {
             let mut evidence = passing();
@@ -925,11 +1088,11 @@ mod tests {
                 }
                 "config_version" => {
                     evidence.config_version = 4;
-                    "config_version"
+                    "config version"
                 }
                 "filter_id" => {
                     evidence.filter_id = "filter-2".to_owned();
-                    "filter_id"
+                    "filter id"
                 }
                 "commands_count" => {
                     evidence.counters.cli_commands = 3;
@@ -956,8 +1119,65 @@ mod tests {
                     "duplicate CLI command"
                 }
                 "running" => {
-                    evidence.transitions[1].windivert = WindivertState::Absent;
+                    evidence.transitions[2].windivert = WindivertState::Absent;
                     "must be running"
+                }
+                "commit" => {
+                    evidence.commit = "ffffffffffffffffffffffffffffffffffffffff".to_owned();
+                    "commit"
+                }
+                "binary_hash" => {
+                    evidence.binary_sha256 = "f".repeat(64);
+                    "binary_sha256"
+                }
+                "cli_hash" => {
+                    evidence.cli_sha256 = "f".repeat(64);
+                    "cli_sha256"
+                }
+                "probe_hash" => {
+                    evidence.probe_sha256 = "f".repeat(64);
+                    "probe_sha256"
+                }
+                "zip_hash" => {
+                    evidence.windivert_zip_sha256 = "f".repeat(64);
+                    "windivert_zip_sha256"
+                }
+                "exit_code" => {
+                    evidence.commands[0].exit_code = Some(1);
+                    "exit code 0 for every CLI command"
+                }
+                "status_missing" => {
+                    evidence.status_after = None;
+                    "status samples before and after"
+                }
+                "status_detached" => {
+                    evidence.status_before.as_mut().expect("before").attached = false;
+                    "attached pipeline"
+                }
+                "status_config" => {
+                    evidence
+                        .status_before
+                        .as_mut()
+                        .expect("before")
+                        .config_version = 9;
+                    "config version"
+                }
+                "status_filter" => {
+                    evidence.status_after.as_mut().expect("after").filter_id = "other".to_owned();
+                    "filter id"
+                }
+                "status_service" => {
+                    evidence.status_before.as_mut().expect("before").service = "Other".to_owned();
+                    "is not WinDivert"
+                }
+                "status_binary" => {
+                    for sample in [
+                        evidence.status_before.as_mut().expect("before"),
+                        evidence.status_after.as_mut().expect("after"),
+                    ] {
+                        sample.binary_path = "C:/other/adpi-service.exe".to_owned();
+                    }
+                    "attested install source"
                 }
                 _ => {
                     evidence.window_id = "window.1".to_owned();
@@ -995,18 +1215,16 @@ mod tests {
     }
 
     #[test]
-    fn pass_requires_running_windivert_after_install_and_start() {
-        for index in [1usize, 2usize] {
-            for state in [WindivertState::NotRunning, WindivertState::Absent] {
-                let mut evidence = passing();
-                evidence.transitions[index].windivert = state;
-                let message = evidence
-                    .validate()
-                    .expect_err("stopped or absent WinDivert must block a pass")
-                    .message()
-                    .to_owned();
-                assert!(message.contains("must be running"), "{message}");
-            }
+    fn pass_requires_running_windivert_after_start() {
+        for state in [WindivertState::NotRunning, WindivertState::Absent] {
+            let mut evidence = passing();
+            evidence.transitions[2].windivert = state;
+            let message = evidence
+                .validate()
+                .expect_err("stopped or absent WinDivert must block a pass")
+                .message()
+                .to_owned();
+            assert!(message.contains("must be running"), "{message}");
         }
     }
 
@@ -1067,7 +1285,9 @@ mod tests {
             .write_pending(&evidence)
             .expect_err("second pending write must fail");
         assert!(!store.final_path().exists());
-        let path = store.publish_pass().expect("publish");
+        let args = probe_args();
+        let binding = binding(&args);
+        let path = store.publish_pass(&binding).expect("publish");
         assert!(path.exists());
         assert!(!pending.exists());
         let _ = fs::remove_dir_all(&root);
@@ -1078,7 +1298,9 @@ mod tests {
         let root = temp_root();
         let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
         store.write_pending(&failing()).expect("pending");
-        assert!(store.publish_pass().is_err());
+        let args = probe_args();
+        let binding = binding(&args);
+        assert!(store.publish_pass(&binding).is_err());
         assert!(store.pending_path().exists());
         assert!(!store.final_path().exists());
         let text = fs::read_to_string(store.pending_path()).expect("read");
@@ -1091,8 +1313,12 @@ mod tests {
         let root = temp_root();
         let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
         store.write_pending(&passing()).expect("pending");
-        store.publish_pass().expect("publish");
-        let error = store.publish_pass().expect_err("second publish must fail");
+        let args = probe_args();
+        let binding = binding(&args);
+        store.publish_pass(&binding).expect("publish");
+        let error = store
+            .publish_pass(&binding)
+            .expect_err("second publish must fail");
         assert!(error.message().contains("refusing to overwrite"));
         let _ = fs::remove_dir_all(&root);
     }
@@ -1102,11 +1328,51 @@ mod tests {
         let root = temp_root();
         let store = EvidenceStore::open(&root, "window-9", NONCE, &PlainStaging).expect("store");
         store.write_pending(&passing()).expect("pending");
-        let error = store.publish_pass().expect_err("foreign pending must fail");
+        let args = probe_args();
+        let binding = binding(&args);
+        let error = store
+            .publish_pass(&binding)
+            .expect_err("foreign pending must fail");
         assert!(error.message().contains("does not belong"));
         assert!(store.pending_path().exists());
         assert!(!store.final_path().exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_refuses_binding_mismatch() {
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&passing()).expect("pending");
+        let args = probe_args();
+        let mut binding = binding(&args);
+        binding.commit = "ffffffffffffffffffffffffffffffffffffffff";
+        let error = store
+            .publish_pass(&binding)
+            .expect_err("commit mismatch must fail");
+        assert!(error.message().contains("commit"));
+        assert!(store.pending_path().exists());
+        assert!(!store.final_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pass_requires_attached_status_before_and_after() {
+        let mut evidence = passing();
+        evidence.status_after = None;
+        assert!(evidence
+            .validate()
+            .expect_err("missing after-probe status")
+            .message()
+            .contains("status samples before and after"));
+
+        let mut evidence = passing();
+        evidence.status_before.as_mut().expect("before").attached = false;
+        assert!(evidence
+            .validate()
+            .expect_err("detached status")
+            .message()
+            .contains("attached pipeline"));
     }
 
     #[test]

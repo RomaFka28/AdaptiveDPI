@@ -39,6 +39,7 @@ pub mod orchestrator;
 pub mod probe;
 pub mod spec;
 pub mod state;
+pub mod status;
 pub mod text;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -75,7 +76,8 @@ pub use spec::{
     MAX_COMMAND_TIMEOUT_MS, MAX_PROBE_ARGS, MAX_PROBE_ARG_BYTES, MAX_WINDOW_ID_BYTES,
     MIN_COMMAND_TIMEOUT_MS, MIN_PROBE_TIMEOUT_MS, NONCE_HEX_LEN, PROBE_ARGS_ENV,
 };
-pub use state::{StateReader, WindivertState};
+pub use state::{StateReader, WindivertState, WINDIVERT_SERVICE_NAME};
+pub use status::{CliStatusSampler, StatusPoll, StatusSampler, StatusSnapshot};
 pub use text::sanitize;
 #[cfg(windows)]
 pub use windivert_scm::ScmStateReader;

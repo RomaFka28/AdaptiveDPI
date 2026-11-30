@@ -4,6 +4,12 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// SCM service name of the official WinDivert driver service.
+///
+/// The orchestrator and evidence validation gate on this same constant so a
+/// status document for any other service can never prove this window's pipeline.
+pub const WINDIVERT_SERVICE_NAME: &str = "WinDivert";
+
 /// Observed state of the foreign WinDivert service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

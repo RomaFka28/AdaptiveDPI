@@ -121,8 +121,8 @@ fn window_environment() -> Result<BTreeMap<String, String>, CliFailure> {
 #[cfg(windows)]
 fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     use adpi_window::{
-        run_live, run_preflight, CngHasher, JobProbeRunner, Ports, ProcessCliRunner,
-        ProtectedStaging, ScmStateReader, TokenElevation,
+        run_live, run_preflight, CliStatusSampler, CngHasher, JobProbeRunner, Ports,
+        ProcessCliRunner, ProtectedStaging, ScmStateReader, TokenElevation,
     };
 
     let hasher = CngHasher;
@@ -170,6 +170,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     );
     let elevation = TokenElevation;
     let probe = JobProbeRunner;
+    let status_sampler = CliStatusSampler::new(&cli);
     let staging = ProtectedStaging;
     let ports = Ports {
         hasher: &hasher,
@@ -178,6 +179,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
         verifier: &verifier,
         cli: &cli,
         probe: &probe,
+        status: &status_sampler,
         staging: &staging,
     };
     let outcome = run_live(spec, &ports, &nonce).map_err(map_live_error)?;

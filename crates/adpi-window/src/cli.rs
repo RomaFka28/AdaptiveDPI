@@ -39,6 +39,8 @@ pub enum CliStep {
     Stop,
     /// Remove only the recorded AdaptiveDPI installation.
     Uninstall,
+    /// Query the running service over status JSON; read-only, never mutates.
+    Status,
 }
 
 impl CliStep {
@@ -50,6 +52,7 @@ impl CliStep {
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Uninstall => "uninstall",
+            Self::Status => "status",
         }
     }
 }
@@ -525,6 +528,12 @@ mod tests {
         );
         assert!(error.stdout.is_ascii());
         assert!(error.wall_ms <= 30_000);
+    }
+
+    #[test]
+    fn status_step_spells_the_read_only_command() {
+        assert_eq!(CliStep::Status.as_str(), "status");
+        assert_eq!(format!("{}", CliStep::Status), "status");
     }
 
     #[test]

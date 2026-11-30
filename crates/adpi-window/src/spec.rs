@@ -300,7 +300,7 @@ pub fn parse(
                 "environment variable {PROBE_ARGS_ENV} is set but empty"
             )));
         }
-        let env_args = env_value.split('\n').map(str::to_owned).collect::<Vec<_>>();
+        let env_args = env_value.lines().map(str::to_owned).collect::<Vec<_>>();
         if !probe_args.is_empty() && probe_args != env_args {
             return Err(ArgError::new(format!(
                 "argument '--probe-arg' and environment variable {PROBE_ARGS_ENV} disagree"
@@ -1090,6 +1090,25 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert(super::PROBE_ARGS_ENV.to_owned(), "different".to_owned());
         expect_error(&base_args(), &env, "disagree");
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            super::PROBE_ARGS_ENV.to_owned(),
+            "--proto\r\n=https\r\nhttps://www.gstatic.com/generate_204".to_owned(),
+        );
+        let mut args = base_args();
+        for _ in 0..3 {
+            let index = args.iter().position(|arg| arg == "--probe-arg").unwrap();
+            args.remove(index);
+            args.remove(index);
+        }
+        let Invocation::Run(spec) = parse_ok(&args, &env) else {
+            panic!("expected a window");
+        };
+        assert_eq!(
+            spec.probe_args,
+            vec!["--proto", "=https", "https://www.gstatic.com/generate_204"]
+        );
     }
 
     #[test]

@@ -18,8 +18,7 @@ use windows_sys::Win32::System::Services::{
 
 use crate::state::{StateReader, WindivertState};
 
-/// SCM service name of the official WinDivert driver service.
-pub const WINDIVERT_SERVICE_NAME: &str = "WinDivert";
+pub use crate::state::WINDIVERT_SERVICE_NAME;
 
 /// Read-only reader for one service name.
 #[derive(Clone, Debug)]
