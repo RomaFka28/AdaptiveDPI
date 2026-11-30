@@ -93,6 +93,49 @@ pub fn extract_sni(payload: &[u8]) -> Result<&str, TlsError> {
     parse_client_hello(record_body)
 }
 
+/// Возвращает объявленную длину одной TLS-записи ClientHello.
+///
+/// В отличие от [`extract_sni`], функция принимает непрерывный префикс записи:
+/// для проверки framing достаточно первых девяти байтов. Байты после первой
+/// записи отвергаются, чтобы пересборка не классифицировала поток с несколькими
+/// записями как один ClientHello.
+///
+/// # Errors
+///
+/// `Truncated` означает неполный заголовок, `NotTls` — другой content type или
+/// major version, `NotClientHello` — другой handshake type, `Malformed` —
+/// несогласованные длины или байты после первой записи.
+pub fn client_hello_record_len(payload: &[u8]) -> Result<usize, TlsError> {
+    if payload.len() < RECORD_HEADER_LEN + 4 {
+        return Err(TlsError::Truncated);
+    }
+    if payload[0] != TLS_CONTENT_TYPE_HANDSHAKE || payload[1] != 3 {
+        return Err(TlsError::NotTls);
+    }
+
+    let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+    if record_len < 4 {
+        return Err(TlsError::Malformed);
+    }
+    let record_end = RECORD_HEADER_LEN
+        .checked_add(record_len)
+        .ok_or(TlsError::Malformed)?;
+    if payload.len() > record_end {
+        return Err(TlsError::Malformed);
+    }
+    if payload[RECORD_HEADER_LEN] != HANDSHAKE_CLIENT_HELLO {
+        return Err(TlsError::NotClientHello);
+    }
+
+    let handshake_len =
+        (usize::from(payload[6]) << 16) | (usize::from(payload[7]) << 8) | usize::from(payload[8]);
+    if handshake_len.checked_add(4) != Some(record_len) {
+        return Err(TlsError::Malformed);
+    }
+
+    Ok(record_end)
+}
+
 /// Разбирает первое handshake-сообщение записи и достаёт server_name.
 fn parse_client_hello(record_body: &[u8]) -> Result<&str, TlsError> {
     let mut handshake = Cursor::new(record_body);
@@ -217,5 +260,62 @@ impl<'a> Cursor<'a> {
     fn u24(&mut self) -> Result<usize, TlsError> {
         let bytes = self.take(3)?;
         Ok((usize::from(bytes[0]) << 16) | (usize::from(bytes[1]) << 8) | usize::from(bytes[2]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn framed_client_hello(record_len: u16, handshake_len: u32) -> Vec<u8> {
+        let mut bytes = vec![TLS_CONTENT_TYPE_HANDSHAKE, 3, 1, 0, 0];
+        bytes[3..5].copy_from_slice(&record_len.to_be_bytes());
+        bytes.push(HANDSHAKE_CLIENT_HELLO);
+        bytes.extend_from_slice(&handshake_len.to_be_bytes()[1..]);
+        bytes
+    }
+
+    #[test]
+    fn client_hello_record_len_accepts_a_complete_single_record() {
+        let mut payload = framed_client_hello(8, 4);
+        payload.extend_from_slice(&[0; 4]);
+        assert_eq!(client_hello_record_len(&payload), Ok(payload.len()));
+    }
+
+    #[test]
+    fn client_hello_record_len_reports_the_extent_of_an_incomplete_prefix() {
+        let payload = framed_client_hello(8, 4);
+        assert_eq!(client_hello_record_len(&payload), Ok(13));
+    }
+
+    #[test]
+    fn client_hello_record_len_rejects_trailing_bytes() {
+        let mut payload = framed_client_hello(8, 4);
+        payload.extend_from_slice(&[0x17, 0x03, 0x03, 0, 0]);
+        assert_eq!(client_hello_record_len(&payload), Err(TlsError::Malformed));
+    }
+
+    #[test]
+    fn client_hello_record_len_rejects_inconsistent_handshake_length() {
+        let payload = framed_client_hello(8, 3);
+        assert_eq!(client_hello_record_len(&payload), Err(TlsError::Malformed));
+    }
+
+    #[test]
+    fn client_hello_record_len_rejects_another_handshake_type() {
+        let mut payload = framed_client_hello(8, 4);
+        payload[5] = 2;
+        assert_eq!(
+            client_hello_record_len(&payload),
+            Err(TlsError::NotClientHello)
+        );
+    }
+
+    #[test]
+    fn client_hello_record_len_rejects_a_short_header() {
+        assert_eq!(
+            client_hello_record_len(&[TLS_CONTENT_TYPE_HANDSHAKE, 3, 1, 0, 8]),
+            Err(TlsError::Truncated)
+        );
     }
 }

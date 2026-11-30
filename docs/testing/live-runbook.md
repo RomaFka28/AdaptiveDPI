@@ -45,6 +45,7 @@ packet pipeline и WinDivert composition в сборку не входят. Лю
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test -p adpi-core --test replay
+cargo test -p adpi-core --test replay real_pipeline_replay_measurement -- --exact --nocapture
 cargo test -p adpi-win --test filter
 cargo test -p adpi-core --test live_site_matrix
 cargo test -p adpi-core --test live_browser_baseline
@@ -180,7 +181,8 @@ cargo test --workspace --all-targets --locked
 | Malformed-пакеты не теряются | `malformed_packets_are_forwarded_not_dropped` | `cargo test -p adpi-core --test replay -- malformed_packets_are_forwarded_not_dropped` |
 | HTTP Host распознаётся и мутируется только для allowlist | `known_domain_is_mutated_and_injected` | `cargo test -p adpi-core --test replay -- known_domain_is_mutated_and_injected` |
 | TLS SNI извлекается без расшифровки (парсер Task 5) | `sni_is_extracted_without_decryption` | `cargo test -p adpi-core --test classifier -- sni_is_extracted_without_decryption` |
-| Разрезанный ClientHello не мутируется без reassembly | `segmented_client_hello_is_forwarded_without_reassembly` | `cargo test -p adpi-core --test replay -- segmented_client_hello_is_forwarded_without_reassembly` |
+| Непрерывный segmented ClientHello делит только последний фрагмент | `segmented_client_hello_transforms_only_the_contiguous_final_fragment` | `cargo test -p adpi-core --test pipeline -- segmented_client_hello_transforms_only_the_contiguous_final_fragment` |
+| Реальный Pipeline измеряет inert handshake rate на replay corpus | `real_pipeline_replay_measurement` | `cargo test -p adpi-core --test replay real_pipeline_replay_measurement -- --exact --nocapture` |
 | Duplicate не роняет счётчики | `duplicate_packets_are_replayed_without_drops` | `cargo test -p adpi-core --test replay -- duplicate_packets_are_replayed_without_drops` |
 | Out-of-order сохраняет порядок захвата | `out_of_order_packets_keep_capture_order` | `cargo test -p adpi-core --test replay -- out_of_order_packets_keep_capture_order` |
 | UDP только распознаётся, не мутируется | `udp_is_parsed_for_exclusion_only` | `cargo test -p adpi-packet --test parse -- udp_is_parsed_for_exclusion_only` |
@@ -196,7 +198,39 @@ cargo test --workspace --all-targets --locked
 Все команды используют mock-биндинг WinDivert и синтетические пакеты: драйвер не
 загружается, пользовательский трафик не читается.
 
-### 3.1 Mock synthetic accounting
+### 3.1 Real Pipeline replay measurement
+
+Команда использует общий `tests/fixtures/generate.rs` и реальный `Pipeline`,
+а не `StandInPipeline`; сеть, драйвер и служба не участвуют:
+
+```powershell
+cargo test -p adpi-core --test replay real_pipeline_replay_measurement -- --exact --nocapture
+```
+
+Корпус: full allowed TLS, contiguous segmented TLS, out-of-order, duplicate,
+overlap, truncated, trailing record, unsupported strategy, unknown TLS direct,
+malformed control и UDP control. TLS handshake flow — это один синтетический
+ClientHello вместе с SYN; control-пакеты исключены из handshake denominators.
+Input handshake packets включает SYN и все фрагменты ClientHello.
+
+Отношения:
+
+- `inert_handshake_rate = direct_unsupported_flows / reassembled_flows`;
+- `tail_transform_rate = reassembled_tail_transformed_flows / reassembled_flows`;
+- `abandonment_rate = abandonment_count / input_handshake_flows`;
+- `transform_rate = transformed_flows / input_handshake_flows`.
+
+Детерминированный результат corpus: 35 input packets, 9 handshake flows,
+33 handshake packets, 6 reassembled flows, 2 transformed flows, 1 tail transform,
+5 direct unsupported flows, 1 abandonment; `pipeline.injected=2`,
+`pipeline.fail_open.reassembled=5`, `pipeline.fail_open=5`, `adapter.fail_open=5`.
+Соответствующие rates: `5/6`, `1/6`, `1/9`, `2/9`.
+
+Это replay Step 1 Task 13, а не live measurement. Production packet loop должен
+периодически вызывать `prune_pending_handshakes` для TTL abandonment; вызов
+остаётся интеграционным требованием Task 7.
+
+### 3.2 Mock synthetic accounting
 
 ```powershell
 cargo test -p adpi-core --test live_mock_soak -- --nocapture
