@@ -896,10 +896,10 @@ impl ServiceApp {
 
     /// Возвращает handle локальных метрик процесса.
     ///
-    /// Клоны разделяют состояние, поэтому будущая production-композиция
-    /// сможет писать в тот же снимок, который отдаёт `status`. Сам сервис
-    /// Pipeline, Selector и WinDivert не создаёт: до появления композиции
-    /// счётчики остаются нулевыми и не выдаются за данные драйвера.
+    /// Клоны разделяют состояние с тем снимком, который отдаёт `status`.
+    /// `metrics.scope` и `driver_composition` отражают реальный прикреплённый
+    /// data path: `driver_composition=true` только пока pipeline attached;
+    /// после stop/fatal counters остаются process-local снимком.
     #[must_use]
     pub fn metrics(&self) -> LocalMetrics {
         self.metrics.clone()
@@ -1235,7 +1235,7 @@ impl ServiceApp {
             } else if !skipped_rules.is_empty() {
                 (
                     "config_store",
-                    "some domain rules stay direct because the active policy snapshot cannot represent them: ",
+                    "some domain rules stay direct because the active policy snapshot cannot represent them",
                 )
             } else if applied {
                 (
@@ -1262,7 +1262,7 @@ impl ServiceApp {
         let reason = if skipped_rules.is_empty() {
             reason.to_owned()
         } else {
-            format!("{reason}{}", skipped_rules.join("; "))
+            format!("{reason}. Skipped rules: {}", skipped_rules.join("; "))
         };
         json!({
             "domains": domains,

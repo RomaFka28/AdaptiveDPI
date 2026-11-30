@@ -79,14 +79,16 @@ Get-Content -LiteralPath .\checksums.txt | ForEach-Object {
 `uninstall` соседние файлы не читает: он работает по `install.json` и
 записанным путям. Назначение — `%ProgramFiles%\AdaptiveDPI` (бинарь) и
 `%ProgramData%\AdaptiveDPI` (конфигурация, `owner.sid`, `install.json`);
-существующие чужие каталоги не перехватываются.
+существующие чужие каталоги не перехватываются. `install` не копирует
+WinDivert: без opt-in ZIP с `WinDivert.dll`/`WinDivert64.sys` в install root
+последующий `start` завершится ошибкой старта.
 
 | Действие | Точная команда | Фактический результат в этой сборке |
 |---|---|---|
 | help | `.\adpi-cli.exe --help` | список команд, exit 0 |
 | install | `.\adpi-cli.exe install` | требует администратора; копирует только свои файлы, регистрирует demand-start службу AdaptiveDPI (LocalSystem), пишет `owner.sid` и `install.json`, регистрирует Event Log source; exit 0, в отчёте `install_root`, `data_root`, `state: stopped`. Служба не запускается. Ошибки exit 1: `admin_required`, `already_installed`, `invalid_config`, `io`, `scm` |
 | start | `.\adpi-cli.exe start` | локальный SCM, требует администратора; ждёт `running`, exit 0, `service state: running`. Без установки — `not_installed`; из `paused` — `invalid_state` с подсказкой `adpi resume`; при таймауте — `start_timeout` |
-| status | `.\adpi-cli.exe status` | требует работающего сервиса и доверенного owner SID; без сервиса — `transport_closed` (`IPC transport is closed`), exit 1. Ошибка SID даёт `owner_sid` ещё до подключения. Поля `applied=false`, `pipeline=not_attached`, `windivert=not_loaded` |
+| status | `.\adpi-cli.exe status` | требует работающего сервиса и доверенного owner SID; без сервиса — `transport_closed` (`IPC transport is closed`), exit 1. Ошибка SID даёт `owner_sid` ещё до подключения. При успешном старте data path — `pipeline=attached`, `windivert=loaded`, `driver_composition=true`; `applied=true` только при совпадении `config.version`/`pipeline_version` и пустом `skipped_rules`. Без data path — `not_attached`/`not_loaded` |
 | doctor | `.\adpi-cli.exe doctor --local` | локальные read-only пробы, без сервиса; exit 0 только при `healthy`. Warning `fail_open` (`AdapterNotRunning`/`Unknown`) даёт `degraded` и exit 1 |
 | doctor через IPC | `.\adpi-cli.exe doctor` | читает `DoctorReport` у сервиса; нужен работающий сервис |
 | config validate | `.\adpi-cli.exe config validate .` | локальная проверка трёх TOML, exit 0; предупреждения идут в stderr |
@@ -104,21 +106,29 @@ Owner SID разрешается как `ADPI_OWNER_SID` → доверенны�
 Флаг `--json` даёт один JSON-документ на запуск; ошибка сохраняет код в поле
 `code`. Подробности и ограничения — в [control-plane.md](https://github.com/RomaFka28/AdaptiveDPI/blob/feature/control-plane-mvp/docs/testing/control-plane.md).
 
-## Ограничение: packet pipeline отсутствует
+## Ограничение: live driver window
 
-Эта сборка не подключает packet pipeline и не загружает WinDivert. Поля
-`pipeline=not_attached`, `windivert=not_loaded` и `applied=false` есть в ответе
-`status`. У `doctor` таких полей нет: его `DoctorReport` состоит из проверок
-`service`, `driver`, `config`, `conflicts`, `fail_open` и добавленного CLI
-`verdict`. Отсутствие драйвера видно в проверке `driver`, а непроверенный
+Служба содержит production data path и при старте ищет `WinDivert.dll` и
+`WinDivert64.sys` в своём install root (`%ProgramFiles%\AdaptiveDPI`). Текущий
+installer эти файлы не копирует: они попадают туда только из отдельного
+opt-in WinDivert ZIP (Task 15). Поэтому `install` + `start` без этих файлов
+завершается ошибкой старта службы, а `status` не показывает `attached`/`loaded`.
+При успешном старте `status` отдаёт `pipeline=attached`, `windivert=loaded`,
+`driver_composition=true`; `applied=true` только когда версия store совпадает с
+версией активного policy snapshot и `skipped_rules` пуст. Реальный driver-level
+прогон на этой машине не выполнялся: driver window/soak остаются
+**NOT RUN / BLOCKED**.
+
+У `doctor` полей `pipeline`/`windivert` нет: его `DoctorReport` состоит из
+проверок `service`, `driver`, `config`, `conflicts`, `fail_open` и добавленного
+CLI `verdict`. Отсутствие драйвера видно в проверке `driver`, а непроверенный
 fail-open — в `fail_open`.
-`config apply` теперь реален, но меняет только control-plane-состояние:
-активный снимок FileConfigStore обновляется, а `applied=false` означает, что
-трафик не меняется. `domains add/remove` на установленной службе отклоняются
-кодом `config_store_authoritative`: правила задаются TOML и применяются через
+`config apply` меняет активный снимок FileConfigStore, но не заменяет policy
+snapshot до Task 5, поэтому `applied=false` означает, что трафик ещё не
+переключён. `domains add/remove` на установленной службе отклоняются кодом
+`config_store_authoritative`: правила задаются TOML и применяются через
 `config apply`. `probe` возвращает `probe_unavailable`; `update` заблокирован до
-pinned release transport и verifier. Любой результат, похожий на применённое
-сетевое правило, в этой сборке был бы ложным.
+pinned release transport и verifier.
 
 ## Rollback
 

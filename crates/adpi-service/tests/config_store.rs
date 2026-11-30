@@ -411,8 +411,10 @@ fn explicit_snapshot_version_drives_applied_and_can_be_replaced() {
 fn maintenance_mode_reports_applied_false() {
     let directory = TestDir::new("maintenance");
     let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
-    app.attach_owned_data_path(Box::new(OpenOwner))
-        .expect("data path attaches");
+    app.attach_owned_data_path(Box::new(SkippedOwner {
+        skipped_rules: vec!["*.example.com".to_owned()],
+    }))
+    .expect("data path attaches");
     app.service_start().expect("service starts");
     app.service_pause().expect("maintenance starts");
 
@@ -430,19 +432,25 @@ fn maintenance_mode_reports_applied_false() {
         .result
         .expect("domains list succeeds");
     assert_eq!(listed["applied"], json!(false));
+    let reason = listed["reason"].as_str().expect("reason");
     assert!(
-        listed["reason"]
-            .as_str()
-            .expect("reason")
-            .contains("maintenance"),
+        reason.contains("maintenance"),
         "the reason must name maintenance mode: {listed}"
+    );
+    assert!(
+        reason.contains(". Skipped rules: *.example.com"),
+        "the skipped-rule suffix must be separated from the paused reason: {listed}"
     );
 
     app.service_resume().expect("maintenance ends");
     let status = dispatch(&app, &request(29, Command::Status))
         .result
         .expect("status succeeds");
-    assert_eq!(status["applied"], json!(true));
+    assert_eq!(
+        status["applied"],
+        json!(false),
+        "the skipped rule still keeps the snapshot partial after resume"
+    );
 }
 
 #[test]
