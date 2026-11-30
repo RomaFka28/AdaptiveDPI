@@ -568,11 +568,37 @@ hex 7..40; в окне используется полный SHA из `git rev-p
 2. Исходное состояние. AdaptiveDPI остановлен (`sc.exe query AdaptiveDPI` даёт
    STOPPED либо служба не установлена); zapret работает как обычно.
 3. Control baseline (фаза `baseline`, AdaptiveDPI выключен). Выполнить HTTPS-
-   проверку вне allowlist Task 10:
-   `curl.exe -sS -o NUL -w "%{http_code}" https://example.com/`.
-   Принять только 200..399. Любой другой код, ошибка TLS/таймаут или
-   отсутствие ответа — `stop_reason=network_loss` и BLOCKED; journey не
-   начинаются. Записать UTC, длительность и ресурсы процесса браузера.
+   проверку вне allowlist Task 10 **тем же запросом, что и ignored-гейт**
+   (`control_https_probe` в `tests/live/journey_soak.rs`): HEAD,
+   `--proto =https`, без следования редиректам (`--max-redirs 0`), таймауты
+   подключения 5 с и полный 10 с, разбор первой строки ответа и приём только
+   2xx/3xx:
+
+   ```powershell
+   $head = curl.exe --silent --show-error --head --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 10 https://example.com/
+   $statusLine = ($head | Select-Object -First 1)
+   if ($statusLine -notmatch '^HTTP/[0-9.]+ (\d{3})') { $stopReason = "network_loss" }
+   else {
+     $status = [int]$Matches[1]
+     if ($status -lt 200 -or $status -ge 400) { $stopReason = "network_loss" }
+   }
+   ```
+
+   `-L` не используется: 3xx принимается как есть, без перехода. Любой другой
+   код, ошибка TLS, таймаут, неразбираемая строка или отсутствие `curl` —
+   `stop_reason=network_loss` и BLOCKED; journey не начинаются. Заголовки
+   ответа не сохраняются и не попадают в отчёт.
+
+   **Control-строка evidence JSON строится только из этого наблюдения шага 3.**
+   Повторить HEAD-пробу `iterations` раз (в примере 10), по одному sample
+   latency в миллисекундах на итерацию (в JSON значения в микросекундах).
+   `elapsed_ms` — полное время шага 3; `latency.samples` — число записанных
+   sample-ов; p50/p95 — nearest-rank по отсортированным sample-ам;
+   `throughput_ops_per_minute = iterations * 60000 / elapsed_ms` с
+   целочисленным делением. CPU и memory снимаются теми же командами, что и в
+   шаге 6. `queue_drops` — delta счётчика за шаг; при выключенном AdaptiveDPI
+   дропов быть не должно, поэтому завершённый pass-шаг с любым положительным
+   delta даёт `metrics_unavailable` и BLOCKED, а гейт такой JSON не примет.
 4. Вход в согласованное окно Task 9. Применить `config_version` и `filter_id`
    из approval, запустить службу AdaptiveDPI; `sc.exe query AdaptiveDPI`
    должен дать RUNNING. Если окно не открыто владельцем — шаг `not_run` и
@@ -597,9 +623,14 @@ hex 7..40; в окне используется полный SHA из `git rev-p
    MiB. Сумма `elapsed_ms` всех шести строк и span `started_at_utc..ended_at_utc`
    не должны превышать `duration_budget_seconds`.
 7. Stop и повтор control. Остановить службу AdaptiveDPI, выйти из окна Task 9.
-   Повторить HTTPS-control из шага 3 и записать результат как
-   `post_run_control` в provenance; вторая строка control в evidence JSON не
-   добавляется.
+   Повторить HTTPS-control из шага 3 тем же HEAD-запросом, тем же правилом
+   2xx/3xx, тем же запретом редиректов и записать UTC и
+   `post_run_control=<pass|fail>` в provenance раздела 10.6. Этот повтор —
+   **только provenance**: он не добавляет вторую control-строку в evidence
+   JSON, не участвует в расчёте `iterations`, latency, p50/p95 и throughput
+   control-строки и не заменяет наблюдение шага 3. При не-2xx/3xx после
+   останова записать fail и выполнить rollback по maintenance-window.md;
+   новый прогон — только с новым approval по 10.2.
 8. Evidence. Записать JSON по схеме 10.4 в файл вне репозитория (например,
    `%TEMP%\adpi-task14-soak.json`) и посчитать SHA-256. В git попадает только
    агрегат без данных.
@@ -613,19 +644,24 @@ $env:ADPI_LIVE_JOURNEYS="1"
 $env:ADPI_SOAK_SECONDS="120"
 $env:ADPI_SOAK_EVIDENCE=Join-Path $env:TEMP "adpi-task14-soak.json"
 $env:ADPI_CANDIDATE_COMMIT=(git rev-parse HEAD).Trim()
-cargo test -p adpi-core --test live_journey_soak -- --ignored --test-threads=1 --exact task14_live_soak_budget_is_bounded
+cargo test -p adpi-core --test live_journey_soak -- --ignored --test-threads=1 --exact task14_live_soak_budget_env_value_is_valid
 cargo test -p adpi-core --test live_journey_soak -- --ignored --test-threads=1 --exact task14_live_control_probe_marks_loss_as_blocked
 cargo test -p adpi-core --test live_journey_soak -- --ignored --test-threads=1 --exact task14_live_journey_soak_evidence_is_complete_and_unblocked
 Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SECONDS, Env:ADPI_SOAK_EVIDENCE, Env:ADPI_CANDIDATE_COMMIT
 ```
 
    `ADPI_SOAK_SECONDS` должен совпадать с `metadata.duration_budget_seconds`:
-   гейт сравнивает их и при расхождении даёт incomplete. Первый тест проверяет
-   бюджет без сети; второй делает один HTTPS-запрос к control и при не-2xx/3xx
-   падает с BLOCKED; третий связывает evidence с `ADPI_SOAK_SECONDS`,
-   `ADPI_CANDIDATE_COMMIT` и текущим HEAD, затем проверяет полноту, фазы,
-   сумму elapsed, span окна и здоровье control. Без гейтов тесты остаются
-   ignored; отсутствие evidence — ошибка, а не проход.
+   гейт сравнивает их и при расхождении даёт incomplete. Первый тест — только
+   валидация значения env (принято, не ноль, ровно то значение, которое видит
+   гейт), без сети; агрегатную проверку суммы elapsed и span делает третий
+   тест. Второй делает один HTTPS-запрос к control тем же HEAD-методом и
+   правилом 2xx/3xx, что и шаг 3, и при не-2xx/3xx падает с BLOCKED. Третий
+   связывает evidence с `ADPI_SOAK_SECONDS`, `ADPI_CANDIDATE_COMMIT`,
+   текущим HEAD и чистым `git status --porcelain` (грязный checkout —
+   incomplete), затем проверяет полноту, фазы, сумму elapsed, span окна,
+   нулевые `queue_drops` в завершённых pass-строках и здоровье control.
+   Без гейтов тесты остаются ignored; отсутствие evidence — ошибка, а не
+   проход.
 10. Rollback. Если драйвер был активен, вернуть исходное состояние по
     maintenance-window.md: служба остановлена, zapret работает, control
     повторён, UTC записан. Проверить `git status --short`: `config/` не изменён.
@@ -673,7 +709,7 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
 | throughput_ops_per_minute | number | ровно iterations * 60000 / elapsed_ms, целочисленное деление |
 | resources.cpu_peak_percent | number | 0..=100, нормализовано на число логических ядер |
 | resources.memory_peak_mb | number | MiB, 0..=1048576 |
-| resources.queue_drops | number | прирост счётчика за шаг (after - before), не абсолютное значение |
+| resources.queue_drops | number | прирост счётчика за шаг (after - before), не абсолютное значение; для `stop_reason=completed` и status=pass ровно 0, любое положительное значение — incomplete/BLOCKED |
 
 Пример формы (не результат; значения вымышлены):
 
@@ -724,10 +760,13 @@ URL с параметрами, HAR, скриншоты, содержимое с�
 4. Повторилась любая из stop conditions раздела 7.
 
 После остановки новые journey не выполняются. При активном драйвере — rollback
-по maintenance-window.md, повторный control и запись UTC. Гейт принимает только
-`stop_reason=completed`, healthy control pass/none с phase=baseline, пять
-сервисов pass/none с phase=adaptive, сумму elapsed и span окна в пределах
-бюджета. not_run, fail, blocked, неполный набор и неверная фаза не закрывают
+по maintenance-window.md, повторный control (только provenance) и запись UTC.
+Гейт принимает только `stop_reason=completed`, healthy control pass/none с
+phase=baseline, пять сервисов pass/none с phase=adaptive, сумму elapsed и span
+окна в пределах бюджета и `resources.queue_drops == 0` в каждой pass-строке.
+Control-строка считается по шагу 3 (iterations, latency, nearest-rank p50/p95,
+throughput); повторный control из шага 7 в неё не входит. not_run, fail,
+blocked, неполный набор, неверная фаза и положительные дропы не закрывают
 покрытие. Результат из replay, synthetic loopback или mock-soak не подходит ни
 для одной строки JSON.
 
@@ -745,6 +784,12 @@ operator=<роль> recorded_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
 post_run_control=<pass|fail> git_status=<чистый|изменения>
 ```
 
+`post_run_control` — итог повторного HEAD-запроса шага 7: provenance о
+доступности сети после останова, а не вторая control-строка и не источник её
+статистики. `git_status` фиксируется вручную в шаге 1; третий гейт
+дополнительно отклоняет грязный checkout через `git status --porcelain`.
+
 Эти вложения проверяет человек: зелёный гейт подтверждает форму, бюджет,
-кандидата и полноту, но не подлинность измерений. До согласованного окна все
-строки таблицы раздела 10 остаются BLOCKED, а продукт — alpha.
+кандидата, чистоту checkout и полноту, но не подлинность измерений. До
+согласованного окна все строки таблицы раздела 10 остаются BLOCKED, а продукт —
+alpha.

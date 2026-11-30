@@ -966,6 +966,15 @@ impl SoakEvidence {
                     "a non-pass or blocked service result cannot close the gate",
                 ));
             }
+            // StopReason::Completed was established above. A positive
+            // queue-drop delta contradicts a healthy completed pass: the
+            // runbook makes any growth a metrics_unavailable stop, so the row
+            // cannot close the gate. A non-completed row may record drops.
+            if result.resources.queue_drops > 0 {
+                return Err(EvidenceError::Incomplete(
+                    "a completed pass row reports queue drops; stop_reason must be metrics_unavailable",
+                ));
+            }
             if result.iterations == 0 || result.latency.samples == 0 || result.elapsed_ms == 0 {
                 return Err(EvidenceError::Incomplete(
                     "a service result without measured samples is not evidence",
@@ -1048,6 +1057,18 @@ pub fn verify_soak_budget(metadata: &SoakMetadata, budget: Duration) -> Result<(
     if metadata.duration_budget_seconds != budget.as_secs() {
         return Err(EvidenceError::Incomplete(
             "duration_budget_seconds does not match ADPI_SOAK_SECONDS",
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects evidence recorded from a checkout with uncommitted changes. A
+/// candidate commit cannot be bound to a tree that differs from that commit;
+/// the flag comes from `git status --porcelain` at the live gate only.
+pub fn verify_clean_checkout(dirty: bool) -> Result<(), EvidenceError> {
+    if dirty {
+        return Err(EvidenceError::Incomplete(
+            "the checkout has uncommitted changes; commit or stash before recording evidence",
         ));
     }
     Ok(())
@@ -1190,15 +1211,43 @@ fn git_head() -> Option<String> {
     (!head.is_empty()).then(|| head.to_owned())
 }
 
+/// Whether the checkout has uncommitted changes. A missing or failing `git`
+/// call is treated as dirty: the gate cannot prove a clean candidate tree.
+/// Read-only local command, used only by the ignored evidence gate.
+fn git_checkout_dirty() -> bool {
+    let Ok(output) = Command::new("git").args(["status", "--porcelain"]).output() else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+}
+
+/// Validates the `ADPI_SOAK_SECONDS` value only. `parse_soak_budget` has
+/// already blocked every out-of-range or non-numeric value, so this case
+/// confirms the approved value was accepted, is non-zero and is the value the
+/// gate actually uses. The aggregate sum/span gate is the third live test,
+/// `task14_live_journey_soak_evidence_is_complete_and_unblocked`, which runs
+/// `ensure_complete` on the operator's JSON.
 #[test]
-#[ignore = "Task 14 soak budget: needs ADPI_LIVE_SITE_MATRIX=1 and ADPI_LIVE_JOURNEYS=1; no network"]
-fn task14_live_soak_budget_is_bounded() {
+#[ignore = "Task 14 soak budget env value: needs ADPI_LIVE_SITE_MATRIX=1 and ADPI_LIVE_JOURNEYS=1; no network"]
+fn task14_live_soak_budget_env_value_is_valid() {
     require_journey_live();
     let budget = soak_budget_from_env().unwrap_or_else(|error| blocked_soak(&error));
     assert!(
-        budget <= Duration::from_secs(SOAK_MAX_SECONDS),
-        "the approved soak budget must not exceed {SOAK_MAX_SECONDS}s"
+        (1..=SOAK_MAX_SECONDS).contains(&budget.as_secs()),
+        "the approved soak budget must be 1..={SOAK_MAX_SECONDS}s"
     );
+    if let Ok(value) = std::env::var(SOAK_SECONDS_ENV) {
+        assert_eq!(
+            budget.as_secs(),
+            value
+                .parse::<u64>()
+                .expect("the gate already validated the env value"),
+            "the gate must use the operator's approved budget"
+        );
+    }
 }
 
 #[test]
@@ -1230,6 +1279,7 @@ fn task14_live_journey_soak_evidence_is_complete_and_unblocked() {
         git_head().as_deref(),
     )
     .unwrap_or_else(|error| blocked_soak(&error));
+    verify_clean_checkout(git_checkout_dirty()).unwrap_or_else(|error| blocked_soak(&error));
     evidence
         .ensure_complete()
         .unwrap_or_else(|error| blocked_soak(&error));
@@ -1763,5 +1813,121 @@ mod task14_tests {
             .expect_err("p95 longer than the step"),
             EvidenceError::InvalidValue { field: "p95_us" }
         );
+    }
+
+    #[test]
+    fn completed_pass_rows_must_have_zero_queue_drops() {
+        // Hand-written fixture: every field is valid and the document parses,
+        // but one service row reports a positive queue-drop delta while the
+        // stop reason says the run completed. The gate must reject it.
+        let fixture = r#"{
+  "schema_version": "task14-journey-soak-v2",
+  "window_id": "window-2026-11-30-01",
+  "operator": "owner",
+  "candidate_commit": "bada87e",
+  "config_version": "config-v3",
+  "filter_id": "filter-v2",
+  "started_at_utc": "2026-11-30T10:00:00Z",
+  "ended_at_utc": "2026-11-30T10:02:00Z",
+  "duration_budget_seconds": 120,
+  "stop_reason": "completed",
+  "control": {
+    "journey": "control_baseline",
+    "phase": "baseline",
+    "status": "pass",
+    "error_category": "none",
+    "iterations": 10,
+    "elapsed_ms": 6000,
+    "latency": { "samples": 10, "p50_us": 1000, "p95_us": 1000 },
+    "throughput_ops_per_minute": 100,
+    "resources": { "cpu_peak_percent": 12, "memory_peak_mb": 512, "queue_drops": 0 }
+  },
+  "services": [
+    {
+      "journey": "discord_connect",
+      "phase": "adaptive",
+      "status": "pass",
+      "error_category": "none",
+      "iterations": 10,
+      "elapsed_ms": 6000,
+      "latency": { "samples": 10, "p50_us": 1000, "p95_us": 1000 },
+      "throughput_ops_per_minute": 100,
+      "resources": { "cpu_peak_percent": 12, "memory_peak_mb": 512, "queue_drops": 3 }
+    },
+    {
+      "journey": "discord_voice",
+      "phase": "adaptive",
+      "status": "pass",
+      "error_category": "none",
+      "iterations": 10,
+      "elapsed_ms": 6000,
+      "latency": { "samples": 10, "p50_us": 1000, "p95_us": 1000 },
+      "throughput_ops_per_minute": 100,
+      "resources": { "cpu_peak_percent": 12, "memory_peak_mb": 512, "queue_drops": 0 }
+    },
+    {
+      "journey": "youtube_playback",
+      "phase": "adaptive",
+      "status": "pass",
+      "error_category": "none",
+      "iterations": 10,
+      "elapsed_ms": 6000,
+      "latency": { "samples": 10, "p50_us": 1000, "p95_us": 1000 },
+      "throughput_ops_per_minute": 100,
+      "resources": { "cpu_peak_percent": 12, "memory_peak_mb": 512, "queue_drops": 0 }
+    },
+    {
+      "journey": "twitter_feed",
+      "phase": "adaptive",
+      "status": "pass",
+      "error_category": "none",
+      "iterations": 10,
+      "elapsed_ms": 6000,
+      "latency": { "samples": 10, "p50_us": 1000, "p95_us": 1000 },
+      "throughput_ops_per_minute": 100,
+      "resources": { "cpu_peak_percent": 12, "memory_peak_mb": 512, "queue_drops": 0 }
+    },
+    {
+      "journey": "github_clone",
+      "phase": "adaptive",
+      "status": "pass",
+      "error_category": "none",
+      "iterations": 10,
+      "elapsed_ms": 6000,
+      "latency": { "samples": 10, "p50_us": 1000, "p95_us": 1000 },
+      "throughput_ops_per_minute": 100,
+      "resources": { "cpu_peak_percent": 12, "memory_peak_mb": 512, "queue_drops": 0 }
+    }
+  ]
+}"#;
+        let parsed = SoakEvidence::parse_json(fixture).expect("hand-written fixture parses");
+        assert!(matches!(
+            parsed.ensure_complete(),
+            Err(EvidenceError::Incomplete(_))
+        ));
+
+        // The same gate applies to the control row: repair the service row and
+        // move the positive delta into the control baseline.
+        let mut value: serde_json::Value = serde_json::from_str(fixture).expect("fixture JSON");
+        value["services"][0]["resources"]["queue_drops"] = serde_json::json!(0);
+        value["control"]["resources"]["queue_drops"] = serde_json::json!(2);
+        let control_dirty = SoakEvidence::parse_json(&value.to_string()).expect("parses");
+        assert!(matches!(
+            control_dirty.ensure_complete(),
+            Err(EvidenceError::Incomplete(_))
+        ));
+
+        // A failed/stopped run may still record a positive delta; the gate
+        // rejects that stop reason anyway, so the parser stays permissive.
+        ResourceSummary::new(12, 512, 3).expect("a metric-failure row records drops");
+    }
+
+    #[test]
+    fn dirty_checkout_cannot_close_the_gate() {
+        assert!(verify_clean_checkout(false).is_ok());
+        assert!(matches!(
+            verify_clean_checkout(true),
+            Err(EvidenceError::Incomplete(_))
+        ));
     }
 }
