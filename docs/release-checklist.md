@@ -7,16 +7,17 @@
 ## Текущий статус
 
 Task 8: **VERIFIER IMPLEMENTED / LIVE GATE BLOCKED**. Trust anchor зафиксирован,
-fail-closed verifier локального пакета и 34 fixture-теста зелёные. Реальный
-архив 2.2.2-A проверен локально с подготовленным install root (exit 0, JSON
-в evidence); установка и загрузка драйвера не выполнялись.
+fail-closed verifier локального пакета и 36 детерминированных тестов зелёные.
+Реальный архив 2.2.2-A проверен локально с подготовленным install root (exit 0,
+JSON в evidence); установка и загрузка драйвера не выполнялись.
 
 Task 16: **PARTIAL / BLOCKED**. Подготовка unsigned-манифеста реализована и
-проверяется; control-plane install/start/stop/uninstall существуют, но
-production-installer с WinDivert, подпись релиза, HTTPS transport, production
-trust, LGPL-поставка и реальные runtime gates не реализованы. WinDivert
-trust anchor и локальный verifier добавлены в Task 8, но в installer ещё
-не подключены.
+проверяется; control-plane install/start/stop/uninstall существуют. Production
+installer подключает локальный Task 8 verifier: официальный ZIP полностью
+проверяется в protected staging до первой записи в install/data root или
+service, затем immutable-пакет ставится без загрузки драйвера. Downloader,
+подпись релиза, HTTPS transport, production trust, LGPL-поставка, реальный
+admin/live gate и loopback self-test остаются заблокированы.
 
 ## Code / CI
 

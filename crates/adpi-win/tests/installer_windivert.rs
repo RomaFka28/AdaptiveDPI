@@ -26,10 +26,11 @@ use adpi_win::installer_windows::{
     read_windivert_record, resolve_system_powershell, sha256_file_hex, system_powershell,
     system_powershell_path, uninstall_windivert, uninstall_windivert_with_anchor,
     validate_ancestor_path, validate_verifier_script_object, verifier_acl_policy,
-    verify_archive_pin, PathAce, VerifiedWindivertFile, VerifiedWindivertPackage,
-    WindivertInstallOptions, WindivertInstallRecord, WindivertInstaller, WindivertPackageKind,
-    WindivertPackageVerifier, WindivertSelfTest, WindivertTrustAnchor, WINDIVERT_DLL_FILE,
-    WINDIVERT_LICENSE_FILE, WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT, WINDIVERT_RECORD_FILE,
+    verify_archive_pin, write_windivert_record_with_fault, PathAce, RecordWriteFault,
+    VerifiedWindivertFile, VerifiedWindivertPackage, WindivertInstallOptions,
+    WindivertInstallRecord, WindivertInstaller, WindivertPackageKind, WindivertPackageVerifier,
+    WindivertSelfTest, WindivertTrustAnchor, WINDIVERT_DLL_FILE, WINDIVERT_LICENSE_FILE,
+    WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT, WINDIVERT_RECORD_FILE,
     WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT, WINDIVERT_SYS_FILE,
 };
 use windows_sys::Win32::Globalization::{
@@ -1602,7 +1603,7 @@ fn protected_cli_layout(tag: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
         return None;
     }
     let staging = create_protected_staging_directory(&base).ok()?;
-    Some((base, script, staging))
+    Some((base, script, staging.path().to_path_buf()))
 }
 
 #[test]
@@ -1732,23 +1733,170 @@ fn a_lowercase_anchor_thumbprint_is_accepted() {
         .eq_ignore_ascii_case(&anchor.x64.publisher_thumbprint));
 }
 
+const TEST_STAGE_MARKER: &str = ".adpi-windivert-stage.json";
+const TEST_STAGE_LOCK: &str = ".adpi-windivert-stage.lock";
+const TEST_STAGE_MARKER_PREFIX: &str = "AdaptiveDPI WinDivert staging v2";
+
+fn write_test_marker(stage: &Path) {
+    std::fs::write(
+        stage.join(TEST_STAGE_MARKER),
+        format!(
+            "{TEST_STAGE_MARKER_PREFIX}\npid={}\nnonce=1\n",
+            std::process::id()
+        ),
+    )
+    .expect("ownership marker");
+}
+
+fn owned_test_stage(root: &Path, tag: &str) -> PathBuf {
+    let stage = root.join(format!("adpi-windivert-stage-{tag}"));
+    std::fs::create_dir_all(stage.join("package")).expect("stale package");
+    std::fs::write(stage.join("package").join("WinDivert.dll"), b"dll")
+        .expect("stale package file");
+    std::fs::write(stage.join("package.zip"), b"zip").expect("stale archive");
+    std::fs::create_dir(stage.join("install-root")).expect("stale install root");
+    std::fs::write(
+        stage.join("install-root").join(WINDIVERT_NOTICE_FILE),
+        WINDIVERT_NOTICE_TEXT,
+    )
+    .expect("stale notice");
+    std::fs::write(
+        stage.join("install-root").join(WINDIVERT_SOURCE_OFFER_FILE),
+        WINDIVERT_SOURCE_OFFER_TEXT,
+    )
+    .expect("stale source offer");
+    std::fs::write(stage.join(".adpi-windivert-anchor-1-1.json"), b"{}").expect("stale anchor");
+    let verify = stage.join("adpi-windivert-verify-0123456789abcdef0123456789abcdef");
+    std::fs::create_dir(&verify).expect("stale verifier temp");
+    std::fs::write(verify.join("WinDivert.dll"), b"temp").expect("verifier temp file");
+    write_test_marker(&stage);
+    std::fs::write(stage.join(TEST_STAGE_LOCK), b"").expect("stage lock file");
+    stage
+}
+
 #[test]
-fn stale_staging_directories_are_reaped_only_when_known() {
-    let root = temp_dir("stale-staging");
+fn an_owned_stage_with_the_known_recursive_layout_is_reaped() {
+    let root = temp_dir("stale-owned");
+    std::fs::create_dir_all(&root).expect("data root");
+    let stage = owned_test_stage(&root, "owned");
+
+    reap_stale_staging_directories(&root).expect("a known owned stale stage is reaped");
+
+    assert!(!stage.exists());
+    assert!(root.is_dir(), "the data root itself is not removed here");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_empty_stage_without_the_ownership_marker_is_preserved() {
+    let root = temp_dir("stale-foreign-empty");
     std::fs::create_dir_all(&root).expect("data root");
     let empty = root.join("adpi-windivert-stage-empty");
     std::fs::create_dir(&empty).expect("empty stale stage");
-    reap_stale_staging_directories(&root).expect("empty stale stage is reaped");
-    assert!(!empty.exists());
 
-    let unknown = root.join("adpi-windivert-stage-unknown");
-    std::fs::create_dir(&unknown).expect("unknown stale stage");
-    std::fs::write(unknown.join("Foreign.txt"), b"not ours").expect("foreign file");
-    let error =
-        reap_stale_staging_directories(&root).expect_err("unknown contents must not be deleted");
-    assert!(error.to_string().contains("unknown entry"), "{error}");
-    assert!(unknown.join("Foreign.txt").is_file());
+    reap_stale_staging_directories(&root).expect("a foreign stage is skipped, not fatal");
+
+    assert!(empty.is_dir(), "prefix alone never authorizes deletion");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_owned_stage_with_an_unknown_nested_file_is_preserved() {
+    let root = temp_dir("stale-unknown-nested");
+    std::fs::create_dir_all(&root).expect("data root");
+    let stage = owned_test_stage(&root, "unknown");
+    std::fs::write(stage.join("install-root").join("Foreign.dll"), b"not ours")
+        .expect("unknown nested file");
+
+    let error =
+        reap_stale_staging_directories(&root).expect_err("unknown nested content must fail closed");
+
+    assert!(error.to_string().contains("unknown entry"), "{error}");
+    assert_eq!(
+        std::fs::read(stage.join("install-root").join("Foreign.dll"))
+            .expect("foreign nested file survives"),
+        b"not ours"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_foreign_user_owned_stage_is_preserved() {
+    let root = temp_dir("stale-foreign-owned");
+    std::fs::create_dir_all(&root).expect("data root");
+    let stage = root.join("adpi-windivert-stage-foreign");
+    std::fs::create_dir_all(stage.join("package")).expect("foreign stage");
+    std::fs::write(stage.join("package").join("Foreign.dll"), b"foreign").expect("foreign package");
+    std::fs::write(stage.join("Foreign.txt"), b"not ours").expect("foreign file");
+
+    reap_stale_staging_directories(&root).expect("a foreign user-owned stage is skipped");
+
+    assert!(stage.join("Foreign.txt").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_active_parallel_stage_is_preserved() {
+    let root = temp_dir("stale-active");
+    std::fs::create_dir_all(&root).expect("data root");
+    let stage = owned_test_stage(&root, "active");
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(stage.join(TEST_STAGE_LOCK))
+        .expect("hold the stage lock");
+
+    reap_stale_staging_directories(&root).expect("an active stage is skipped");
+
+    assert!(stage.is_dir(), "a live parallel installer keeps its stage");
+    drop(held);
+    reap_stale_staging_directories(&root).expect("after release the stage is stale and reaped");
+    assert!(!stage.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_junction_staging_root_is_rejected_before_enumeration() {
+    let base = temp_dir("stale-junction");
+    let target = base.join("target");
+    std::fs::create_dir_all(target.join("adpi-windivert-stage-victim")).expect("target stage");
+    std::fs::write(
+        target
+            .join("adpi-windivert-stage-victim")
+            .join("Foreign.txt"),
+        b"not ours",
+    )
+    .expect("foreign file");
+    let link = base.join("data-root");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .status()
+        .expect("junction command");
+    if !status.success() {
+        eprintln!("SKIP: junction creation is unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+
+    let error =
+        reap_stale_staging_directories(&link).expect_err("a reparse data root must be rejected");
+
+    assert!(
+        error.to_string().contains("reparse") || error.to_string().contains("plain directory"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(
+            target
+                .join("adpi-windivert-stage-victim")
+                .join("Foreign.txt")
+        )
+        .expect("foreign file through the junction survives"),
+        b"not ours"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1835,4 +1983,71 @@ fn a_preserved_payload_keeps_the_record_for_a_repeated_uninstall() {
         std::fs::read(fixture.install_file(WINDIVERT_DLL_FILE)).expect("foreign DLL survives"),
         b"foreign replacement"
     );
+}
+
+#[test]
+fn a_post_publication_temp_delete_failure_reports_owned_residue() {
+    let fixture = Fixture::new("record-temp-failure");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    let record: WindivertInstallRecord =
+        read_windivert_record(&fixture.record_path()).expect("record");
+    std::fs::remove_file(fixture.record_path()).expect("remove the record for republication");
+
+    let failure = write_windivert_record_with_fault(
+        &fixture.record_path(),
+        &record,
+        RecordWriteFault::AfterPublish,
+    )
+    .expect_err("the blocked temporary cannot be removed");
+
+    assert!(failure.ownership.published);
+    assert!(failure.ownership.temporary_created);
+    assert!(failure.ownership.temporary.is_file());
+    assert!(
+        failure.error.to_string().contains("cannot be removed"),
+        "{}",
+        failure.error
+    );
+    let residue = failure.ownership.cleanup_created();
+    assert!(residue.is_empty(), "{residue:?}");
+    assert!(!fixture.record_path().exists());
+    assert!(!failure.ownership.temporary.exists());
+}
+
+#[test]
+fn a_readback_failure_reports_the_published_record_for_rollback() {
+    let fixture = Fixture::new("record-readback-failure");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    let record: WindivertInstallRecord =
+        read_windivert_record(&fixture.record_path()).expect("record");
+    std::fs::remove_file(fixture.record_path()).expect("remove the record for republication");
+
+    let failure = write_windivert_record_with_fault(
+        &fixture.record_path(),
+        &record,
+        RecordWriteFault::BeforeReadback,
+    )
+    .expect_err("the blocked record cannot be read back");
+
+    assert!(failure.ownership.published);
+    assert!(!failure.ownership.temporary_created);
+    assert!(fixture.record_path().is_file());
+    assert!(
+        failure.error.to_string().contains("read-back"),
+        "{}",
+        failure.error
+    );
+    let residue = failure.ownership.cleanup_created();
+    assert!(residue.is_empty(), "{residue:?}");
+    assert!(!fixture.record_path().exists());
 }

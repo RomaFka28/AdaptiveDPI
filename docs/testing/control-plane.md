@@ -142,7 +142,10 @@ packet-level корректность.
 - **Portable-пакет до install:** удалить каталог `AdaptiveDPI` и ZIP.
   Системного состояния пакет не создаёт.
 - **После install:** `adpi-cli.exe uninstall` удалит только записанную установку,
-  её Event Log source и файлы. WinDivert, zapret, маршруты и DNS не трогаются.
+  её Event Log source и только те записанные WinDivert-файлы, чьи SHA-256/size
+  совпадают с trust anchor. Чужие или подменённые WinDivert-файлы, zapret,
+  маршруты и DNS сохраняются. Если какие-то записанные файлы сохранены,
+  `install.json` и `windivert.json` остаются для повторной попытки.
 - **Обновление (updater пока заблокирован):**
   `scripts/rollback-restore.ps1 -DryRun`, затем восстановление по
   [docs/rollback.md](../rollback.md) с явными `-BackupVersion` и

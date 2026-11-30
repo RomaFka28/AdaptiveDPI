@@ -22,8 +22,9 @@ use std::ffi::c_void;
 use std::fs::File as StdFile;
 use std::io::Read;
 use std::mem::size_of;
+use std::ops::Deref;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Command;
 use std::ptr::{null, null_mut};
@@ -559,19 +560,20 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
             return Ok(());
         };
         let anchor = pinned_windivert_trust_anchor()?;
-        let staging_root = create_protected_staging_directory(staging_parent)?;
-        let verifier = match ScriptWindivertVerifier::new_with_staging(
+        let staging = create_protected_staging_directory(staging_parent)?;
+        let verifier = match ScriptWindivertVerifier::new_prepared_staging(
             config.verifier_script.clone(),
             config.verifier_root.clone(),
-            staging_root.clone(),
         ) {
             Ok(verifier) => verifier,
             Err(error) => {
-                let _ = std::fs::remove_dir_all(&staging_root);
+                let path = staging.path().to_path_buf();
+                drop(staging);
+                let _ = std::fs::remove_dir_all(path);
                 return Err(error);
             }
         };
-        let verified = verifier.verify(&config.package, &anchor)?;
+        let verified = verifier.verify_in_staging(&config.package, &anchor, staging)?;
         *self.prepared.lock().expect("prepared package lock") = Some(verified);
         Ok(())
     }
@@ -1418,6 +1420,8 @@ pub struct VerifiedWindivertPackage {
     /// Warnings reported by the verifier, decoded from console output.
     warnings: Vec<String>,
     staging: Option<PathBuf>,
+    /// Held until drop so a concurrent reaper never treats this stage as stale.
+    staging_guard: Option<ProtectedStaging>,
 }
 
 impl VerifiedWindivertPackage {
@@ -1444,6 +1448,7 @@ impl VerifiedWindivertPackage {
             publisher_thumbprint,
             warnings: Vec::new(),
             staging: None,
+            staging_guard: None,
         }
     }
 
@@ -1472,10 +1477,17 @@ impl VerifiedWindivertPackage {
         self.staging = staging;
         self
     }
+
+    fn with_staging_guard(mut self, staging_guard: Option<ProtectedStaging>) -> Self {
+        self.staging_guard = staging_guard;
+        self
+    }
 }
 
 impl Drop for VerifiedWindivertPackage {
     fn drop(&mut self) {
+        // Release the stage lock before deleting the directory that holds it.
+        self.staging_guard.take();
         if let Some(staging) = self.staging.take() {
             let _ = std::fs::remove_dir_all(staging);
         }
@@ -1838,11 +1850,7 @@ pub fn validate_ancestor_path(path: &Path) -> Result<(), ServiceControlError> {
 ///
 /// Returns [ServiceControlError::Io] for an unprivileged owner or a writable
 /// ACE owned by another SID.
-pub fn verifier_acl_policy(
-    owner_sid: &str,
-    aces: &[PathAce],
-    allowed_owner_sids: &[&str],
-) -> Result<(), ServiceControlError> {
+pub fn write_aces_are_trusted(aces: &[PathAce]) -> Result<(), ServiceControlError> {
     const WRITE_ACCESS_MASK: u32 = 0x4000_0000
         | 0x1000_0000
         | 0x0000_0002
@@ -1853,14 +1861,6 @@ pub fn verifier_acl_policy(
         | 0x0001_0000
         | 0x0004_0000
         | 0x0008_0000;
-    if !allowed_owner_sids
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(owner_sid))
-    {
-        return Err(io_error(format!(
-            "the owner {owner_sid} is not in the allowed owner set"
-        )));
-    }
     for ace in aces {
         if ace.flags & INHERIT_ONLY_ACE != 0 {
             continue;
@@ -1880,6 +1880,29 @@ pub fn verifier_acl_policy(
         }
     }
     Ok(())
+}
+
+/// Applies the owner allow-list and the trusted write-ACE policy.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for a disallowed owner or a write ACE
+/// granted to a subject outside SYSTEM, Administrators, TrustedInstaller or
+/// CREATOR OWNER.
+pub fn verifier_acl_policy(
+    owner_sid: &str,
+    aces: &[PathAce],
+    allowed_owner_sids: &[&str],
+) -> Result<(), ServiceControlError> {
+    if !allowed_owner_sids
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(owner_sid))
+    {
+        return Err(io_error(format!(
+            "the owner {owner_sid} is not in the allowed owner set"
+        )));
+    }
+    write_aces_are_trusted(aces)
 }
 
 fn allowed_verifier_owners() -> Vec<String> {
@@ -1929,12 +1952,13 @@ pub fn verify_archive_pin(
 }
 
 /// Runs the Task 8 PowerShell verifier and unpacks the accepted archive.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ScriptWindivertVerifier {
     script: PathBuf,
     protected_root: PathBuf,
     system: SystemPowerShell,
     staging_root: PathBuf,
+    #[cfg(debug_assertions)]
     test_existing_staging: bool,
     #[cfg(debug_assertions)]
     test_skip_ancestors: bool,
@@ -1971,6 +1995,7 @@ impl ScriptWindivertVerifier {
             protected_root,
             system: system_powershell()?,
             staging_root,
+            #[cfg(debug_assertions)]
             test_existing_staging: false,
             #[cfg(debug_assertions)]
             test_skip_ancestors: false,
@@ -1979,42 +2004,58 @@ impl ScriptWindivertVerifier {
         })
     }
 
-    /// Creates a verifier that uses an already-created protected staging
-    /// directory directly.
+    /// Creates a verifier for an already-created staging directory.
     ///
-    /// The pre-install verification path creates the staging directory before
-    /// any final root exists, validates it here and lets the verified package
-    /// own (and remove) it. No nested stage is created, so a successful or
-    /// failed verification leaves no empty stage behind.
+    /// The pre-install verification path creates the protected stage before
+    /// any final root exists, then calls [Self::verify_in_staging]. No nested
+    /// stage is created, so a successful or failed verification leaves no
+    /// empty stage behind.
     ///
     /// # Errors
     ///
-    /// Returns [ServiceControlError::Io] for an unprotected script, staging
-    /// root or a missing fixed PowerShell.
-    pub fn new_with_staging(
+    /// Returns [ServiceControlError::Io] for an unprotected script or a
+    /// missing fixed PowerShell.
+    pub fn new_prepared_staging(
         script: PathBuf,
         protected_root: PathBuf,
-        staging_root: PathBuf,
     ) -> Result<Self, ServiceControlError> {
         let script = validate_verifier_script(&script, &protected_root)?;
-        if !is_plain_directory(&staging_root)? {
-            return Err(io_error(format!(
-                "the staging root {} must be a plain directory",
-                staging_root.display()
-            )));
-        }
-        require_staging_root_acl(&staging_root)?;
         Ok(Self {
             script,
             protected_root,
             system: system_powershell()?,
-            staging_root,
-            test_existing_staging: true,
+            staging_root: PathBuf::new(),
+            #[cfg(debug_assertions)]
+            test_existing_staging: false,
             #[cfg(debug_assertions)]
             test_skip_ancestors: false,
             #[cfg(debug_assertions)]
             test_plain_staging: false,
         })
+    }
+
+    /// Verifies a package in an already-created protected staging directory.
+    ///
+    /// The guard is moved into the verified package, so the stage stays locked
+    /// until the package is dropped and then is removed with it.
+    ///
+    /// # Errors
+    ///
+    /// Forwards every verification failure.
+    pub fn verify_in_staging(
+        &self,
+        package: &Path,
+        anchor: &WindivertTrustAnchor,
+        staging: ProtectedStaging,
+    ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
+        if !is_plain_directory(&staging)? {
+            return Err(io_error(format!(
+                "the staging root {} must be a plain directory",
+                staging.display()
+            )));
+        }
+        require_staging_root_acl(&staging)?;
+        self.verify_with_mode(package, anchor, false, Some(staging))
     }
 
     /// Test seam: builds a verifier around a synthetic protected script and an
@@ -2096,7 +2137,7 @@ impl ScriptWindivertVerifier {
         package: &Path,
         anchor: &WindivertTrustAnchor,
     ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
-        self.verify_with_mode(package, anchor, true)
+        self.verify_with_mode(package, anchor, true, None)
     }
 
     fn verify_with_mode(
@@ -2104,6 +2145,7 @@ impl ScriptWindivertVerifier {
         package: &Path,
         anchor: &WindivertTrustAnchor,
         allow_directory: bool,
+        provided_staging: Option<ProtectedStaging>,
     ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
         validate_windivert_anchor(anchor)?;
         #[cfg(debug_assertions)]
@@ -2125,16 +2167,24 @@ impl ScriptWindivertVerifier {
         }
 
         #[cfg(debug_assertions)]
-        let staging = if self.test_existing_staging {
-            self.staging_root.clone()
-        } else if self.test_plain_staging {
-            create_test_staging_directory(&self.staging_root)?
-        } else {
-            create_protected_staging_directory(&self.staging_root)?
+        let staging_guard = match provided_staging {
+            Some(staging) => Some(staging),
+            None if self.test_existing_staging => None,
+            None if self.test_plain_staging => {
+                Some(create_test_staging_directory(&self.staging_root)?)
+            }
+            None => Some(create_protected_staging_directory(&self.staging_root)?),
         };
         #[cfg(not(debug_assertions))]
-        let staging = create_protected_staging_directory(&self.staging_root)?;
-        let result = self.verify_staged(package, anchor, kind, &staging, &script);
+        let staging_guard = match provided_staging {
+            Some(staging) => Some(staging),
+            None => Some(create_protected_staging_directory(&self.staging_root)?),
+        };
+        let staging = staging_guard.as_ref().map_or_else(
+            || self.staging_root.clone(),
+            |guard| guard.path().to_path_buf(),
+        );
+        let result = self.verify_staged(package, anchor, kind, &staging, &script, staging_guard);
         if result.is_err() {
             let _ = std::fs::remove_dir_all(&staging);
         }
@@ -2171,6 +2221,7 @@ impl ScriptWindivertVerifier {
         kind: WindivertPackageKind,
         staging: &Path,
         script: &Path,
+        staging_guard: Option<ProtectedStaging>,
     ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
         let documents = staging.join("install-root");
         std::fs::create_dir(&documents).map_err(|error| {
@@ -2311,7 +2362,8 @@ impl ScriptWindivertVerifier {
         )
         .with_documents_root(documents)
         .with_warnings(result.warnings.clone())
-        .with_staging_opt(Some(staging.to_path_buf())))
+        .with_staging_opt(Some(staging.to_path_buf()))
+        .with_staging_guard(staging_guard))
     }
 }
 
@@ -2487,7 +2539,7 @@ impl WindivertPackageVerifier for ScriptWindivertVerifier {
         package: &Path,
         anchor: &WindivertTrustAnchor,
     ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
-        self.verify_with_mode(package, anchor, false)
+        self.verify_with_mode(package, anchor, false, None)
     }
 }
 
@@ -2992,6 +3044,105 @@ impl Drop for TempAnchor {
     }
 }
 
+/// Ownership marker written atomically when this installer creates a stage.
+pub const STAGE_MARKER_FILE: &str = ".adpi-windivert-stage.json";
+/// Lock file held open for the stage lifetime.
+pub const STAGE_LOCK_FILE: &str = ".adpi-windivert-stage.lock";
+/// Exact first line of the ownership marker.
+pub const STAGE_MARKER_PREFIX: &str = "AdaptiveDPI WinDivert staging v2";
+
+/// A staging directory that this process still owns.
+///
+/// The lock file is held open without sharing for the whole lifetime, so a
+/// concurrent reaper can distinguish a live stage from a stale one without
+/// trusting a process id. Dropping the value releases the lock; the directory
+/// itself is removed by the verified package or by the explicit cleanup path.
+#[derive(Debug)]
+pub struct ProtectedStaging {
+    path: PathBuf,
+    _lock: StdFile,
+}
+
+impl ProtectedStaging {
+    /// Returns the staging directory path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Deref for ProtectedStaging {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for ProtectedStaging {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn stage_marker_bytes() -> Vec<u8> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{STAGE_MARKER_PREFIX}\npid={}\nnonce={nonce}\n",
+        std::process::id()
+    )
+    .into_bytes()
+}
+
+fn open_stage_lock(stage: &Path) -> Result<StdFile, ServiceControlError> {
+    let path = stage.join(STAGE_LOCK_FILE);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&path)
+        .map_err(|error| {
+            io_error(format!(
+                "the staging lock {} cannot be created: {error}",
+                path.display()
+            ))
+        })
+}
+
+fn finish_staging(path: PathBuf, protected: bool) -> Result<ProtectedStaging, ServiceControlError> {
+    #[cfg(not(debug_assertions))]
+    let _ = protected;
+    // A protected DACL grants write access only to SYSTEM and Administrators.
+    // An elevated production installer can still write the marker; a
+    // non-elevated debug test cannot. Grant the current user write access for
+    // the two creation writes and restore the exact production DACL after.
+    #[cfg(debug_assertions)]
+    if protected {
+        if let Ok(user) = crate::ipc_server::current_user_sid() {
+            let temporary = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})");
+            let _ = set_dacl_sddl(&path, &temporary);
+        }
+    }
+    let created = (|| -> Result<StdFile, ServiceControlError> {
+        write_new_file(&path.join(STAGE_MARKER_FILE), &stage_marker_bytes())?;
+        open_stage_lock(&path)
+    })();
+    #[cfg(debug_assertions)]
+    if protected {
+        let _ = set_dacl_sddl(&path, INSTALL_ROOT_SDDL);
+    }
+    match created {
+        Ok(lock) => Ok(ProtectedStaging { path, _lock: lock }),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&path);
+            Err(error)
+        }
+    }
+}
+
 /// Creates a unique staging directory under an administrator-protected parent
 /// with the installer DACL.
 ///
@@ -3003,7 +3154,9 @@ impl Drop for TempAnchor {
 ///
 /// Returns [ServiceControlError::Io] when the parent is not a plain directory
 /// or the protected directory cannot be created.
-pub fn create_protected_staging_directory(parent: &Path) -> Result<PathBuf, ServiceControlError> {
+pub fn create_protected_staging_directory(
+    parent: &Path,
+) -> Result<ProtectedStaging, ServiceControlError> {
     if !is_plain_directory(parent)? {
         return Err(io_error(format!(
             "the staging parent {} must be a plain directory",
@@ -3021,7 +3174,7 @@ pub fn create_protected_staging_directory(parent: &Path) -> Result<PathBuf, Serv
             continue;
         }
         match create_secured_directory(&path, INSTALL_ROOT_SDDL) {
-            Ok(()) => return Ok(path),
+            Ok(()) => return finish_staging(path, true),
             Err(_) if std::fs::symlink_metadata(&path).is_ok() => continue,
             Err(error) => return Err(error),
         }
@@ -3032,7 +3185,7 @@ pub fn create_protected_staging_directory(parent: &Path) -> Result<PathBuf, Serv
 }
 
 #[cfg(debug_assertions)]
-fn create_test_staging_directory(parent: &Path) -> Result<PathBuf, ServiceControlError> {
+fn create_test_staging_directory(parent: &Path) -> Result<ProtectedStaging, ServiceControlError> {
     if !is_plain_directory(parent)? {
         return Err(io_error(format!(
             "the test staging parent {} must be a plain directory",
@@ -3050,7 +3203,7 @@ fn create_test_staging_directory(parent: &Path) -> Result<PathBuf, ServiceContro
             continue;
         }
         match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => return finish_staging(path, false),
             Err(_) if std::fs::symlink_metadata(&path).is_ok() => continue,
             Err(error) => {
                 return Err(io_error(format!(
@@ -3664,7 +3817,6 @@ impl<'a> WindivertInstaller<'a> {
         };
 
         let mut created: Vec<PathBuf> = Vec::new();
-        let mut record_created = false;
         let result = (|| -> Result<(), ServiceControlError> {
             for file in &files {
                 let destination = options.install_root.join(&file.name);
@@ -3677,17 +3829,18 @@ impl<'a> WindivertInstaller<'a> {
             // rolls back without ever loading the image.
             verify_installed_files(&options.install_root, &files)?;
             self.self_test.check(&options.install_root)?;
-            write_windivert_record(&record_path, &record)?;
-            record_created = true;
-            Ok(())
+            match write_windivert_record_owned(&record_path, &record, |_, _| None) {
+                Ok(()) => Ok(()),
+                Err(failure) => {
+                    let residue = failure.ownership.cleanup_created();
+                    Err(with_record_residue(failure.error, &residue))
+                }
+            }
         })();
 
         if let Err(error) = result {
             for path in created.iter().rev() {
                 let _ = std::fs::remove_file(path);
-            }
-            if record_created {
-                let _ = std::fs::remove_file(&record_path);
             }
             return Err(error);
         }
@@ -4043,64 +4196,213 @@ fn validate_windivert_record(record: &WindivertInstallRecord) -> Result<(), Serv
     Ok(())
 }
 
-fn write_windivert_record(
+/// Which paths a windivert.json publication attempt created.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindivertRecordOwnership {
+    /// Destination record path.
+    pub path: PathBuf,
+    /// Temporary file used for publication.
+    pub temporary: PathBuf,
+    /// The destination was created by this attempt.
+    pub published: bool,
+    /// The temporary file was created by this attempt.
+    pub temporary_created: bool,
+}
+
+impl WindivertRecordOwnership {
+    /// Removes every path this attempt created and returns what remains.
+    ///
+    /// A foreign path is never claimed: only flags set by this attempt are
+    /// touched. A path that cannot be removed is reported as residue so the
+    /// caller can surface a retryable partial publication.
+    #[must_use]
+    pub fn cleanup_created(&self) -> Vec<PathBuf> {
+        let mut residue = Vec::new();
+        if self.published {
+            remove_owned_record_path(&self.path, &mut residue);
+        }
+        if self.temporary_created {
+            remove_owned_record_path(&self.temporary, &mut residue);
+        }
+        residue
+    }
+}
+
+fn remove_owned_record_path(path: &Path, residue: &mut Vec<PathBuf>) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => residue.push(path.to_path_buf()),
+    }
+}
+
+/// A publication failure together with this attempt's ownership state.
+#[derive(Debug)]
+pub struct WindivertRecordWriteFailure {
+    /// The original publication error.
+    pub error: ServiceControlError,
+    /// Paths this attempt created and may clean up.
+    pub ownership: WindivertRecordOwnership,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordWritePoint {
+    AfterPublish,
+    BeforeReadback,
+}
+
+/// Injects a blocking handle at a publication point in debug tests.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RecordWriteFault {
+    /// Block removal of the temporary after the destination is published.
+    AfterPublish,
+    /// Block read-back of the published record.
+    BeforeReadback,
+}
+
+fn record_write_failure(
+    error: ServiceControlError,
+    ownership: WindivertRecordOwnership,
+) -> WindivertRecordWriteFailure {
+    WindivertRecordWriteFailure { error, ownership }
+}
+
+fn with_record_residue(error: ServiceControlError, residue: &[PathBuf]) -> ServiceControlError {
+    if residue.is_empty() {
+        return error;
+    }
+    let list = residue
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    ServiceControlError::Io(format!("{error}; unremoved residue: {list}"))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn write_windivert_record_with_fault(
     path: &Path,
     record: &WindivertInstallRecord,
-) -> Result<(), ServiceControlError> {
-    let bytes = serde_json::to_vec_pretty(record).map_err(|error| {
-        io_error(format!(
-            "the WinDivert record cannot be serialized: {error}"
-        ))
-    })?;
+    fault: RecordWriteFault,
+) -> Result<(), WindivertRecordWriteFailure> {
+    write_windivert_record_owned(path, record, |point, target| {
+        let inject = matches!(
+            (fault, point),
+            (
+                RecordWriteFault::AfterPublish,
+                RecordWritePoint::AfterPublish
+            ) | (
+                RecordWriteFault::BeforeReadback,
+                RecordWritePoint::BeforeReadback
+            )
+        );
+        if inject {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .open(target)
+                .ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn write_windivert_record_owned<F>(
+    path: &Path,
+    record: &WindivertInstallRecord,
+    mut fault: F,
+) -> Result<(), WindivertRecordWriteFailure>
+where
+    F: FnMut(RecordWritePoint, &Path) -> Option<StdFile>,
+{
     let temporary = path.with_file_name(format!("{WINDIVERT_RECORD_FILE}.tmp"));
-    let mut file = std::fs::OpenOptions::new()
+    let mut ownership = WindivertRecordOwnership {
+        path: path.to_path_buf(),
+        temporary: temporary.clone(),
+        published: false,
+        temporary_created: false,
+    };
+    let bytes = serde_json::to_vec_pretty(record).map_err(|error| {
+        record_write_failure(
+            io_error(format!(
+                "the WinDivert record cannot be serialized: {error}"
+            )),
+            ownership.clone(),
+        )
+    })?;
+    let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
-        .map_err(|error| {
-            io_error(format!(
-                "{} cannot be created: {error}",
-                temporary.display()
+    {
+        Ok(file) => {
+            ownership.temporary_created = true;
+            file
+        }
+        Err(error) => {
+            return Err(record_write_failure(
+                io_error(format!(
+                    "{} cannot be created: {error}",
+                    temporary.display()
+                )),
+                ownership,
             ))
-        })?;
+        }
+    };
     let written = std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(error) = written {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(io_error(format!(
-            "{} cannot be written: {error}",
-            temporary.display()
-        )));
+        return Err(record_write_failure(
+            io_error(format!(
+                "{} cannot be written: {error}",
+                temporary.display()
+            )),
+            ownership,
+        ));
     }
     if let Err(error) = std::fs::hard_link(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(io_error(format!(
-            "{} cannot be published without overwriting it: {error}",
-            path.display()
-        )));
+        return Err(record_write_failure(
+            io_error(format!(
+                "{} cannot be published without overwriting it: {error}",
+                path.display()
+            )),
+            ownership,
+        ));
+    }
+    ownership.published = true;
+    let mut held = Vec::new();
+    if let Some(handle) = fault(RecordWritePoint::AfterPublish, &temporary) {
+        held.push(handle);
     }
     if let Err(error) = std::fs::remove_file(&temporary) {
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_file(&temporary);
-        return Err(io_error(format!(
-            "{} cannot be removed after publication: {error}",
-            temporary.display()
-        )));
+        return Err(record_write_failure(
+            io_error(format!(
+                "{} cannot be removed after publication: {error}",
+                temporary.display()
+            )),
+            ownership,
+        ));
     }
-    match read_windivert_record(path) {
+    ownership.temporary_created = false;
+    if let Some(handle) = fault(RecordWritePoint::BeforeReadback, path) {
+        held.push(handle);
+    }
+    let readback = read_windivert_record(path);
+    drop(held);
+    match readback {
         Ok(actual) if actual == *record => Ok(()),
-        Ok(_) => {
-            let _ = std::fs::remove_file(path);
-            Err(io_error(
-                "windivert.json read-back differs from the written record",
-            ))
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(path);
-            Err(io_error(format!(
-                "windivert.json read-back failed: {error}"
-            )))
-        }
+        Ok(_) => Err(record_write_failure(
+            io_error("windivert.json read-back differs from the written record"),
+            ownership,
+        )),
+        Err(error) => Err(record_write_failure(
+            io_error(format!("windivert.json read-back failed: {error}")),
+            ownership,
+        )),
     }
 }
 
@@ -4432,28 +4734,321 @@ pub fn reap_stale_staging_roots(
     }
     // Only the data root is a candidate for removal: the staging parent is an
     // existing base directory such as %ProgramData% and must never be pruned.
-    if !data_root.join(INSTALL_RECORD_FILE).exists()
-        && std::fs::read_dir(data_root)
-            .map(|mut entries| entries.next().is_none())
-            .unwrap_or(false)
-    {
-        let _ = std::fs::remove_dir(data_root);
+    if let Some(canonical) = canonical_plain_root(data_root)? {
+        if !canonical.join(INSTALL_RECORD_FILE).exists()
+            && std::fs::read_dir(&canonical)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false)
+        {
+            let _ = std::fs::remove_dir(canonical);
+        }
     }
     Ok(())
 }
 
-/// Reaps known stale staging directories directly under `root`.
+/// Resolves a root that may hold stages and rejects every reparse form.
 ///
-/// Only `adpi-windivert-stage-*` entries are considered. A verifier temp
-/// (`adpi-windivert-verify-*`) is removed only when it is nested inside a
-/// stage this installer owns; a top-level one is left untouched because it may
-/// belong to a running verification.
+/// A missing root is not an error. Canonicalization plus the ancestor reparse
+/// check happens before any enumeration, so a junction cannot redirect the
+/// reaper into a foreign tree.
+fn canonical_plain_root(root: &Path) -> Result<Option<PathBuf>, ServiceControlError> {
+    let metadata = match std::fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(io_error(format!(
+                "{} cannot be inspected: {error}",
+                root.display()
+            )))
+        }
+    };
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io_error(format!(
+            "{} is not a plain directory; refusing to enumerate staging entries",
+            root.display()
+        )));
+    }
+    let canonical = std::fs::canonicalize(root).map_err(|error| {
+        io_error(format!(
+            "{} cannot be canonicalized: {error}",
+            root.display()
+        ))
+    })?;
+    let mut parent = canonical.parent();
+    while let Some(directory) = parent {
+        if directory.parent().is_none() {
+            break;
+        }
+        let metadata = std::fs::symlink_metadata(directory).map_err(|error| {
+            io_error(format!(
+                "{} cannot be inspected: {error}",
+                directory.display()
+            ))
+        })?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io_error(format!(
+                "{} is a reparse point; refusing to enumerate staging entries",
+                directory.display()
+            )));
+        }
+        parent = directory.parent();
+    }
+    Ok(Some(canonical))
+}
+
+fn stage_marker_is_valid(stage: &Path) -> bool {
+    let path = stage.join(STAGE_MARKER_FILE);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(_) => return false,
+    };
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.len() > 512
+    {
+        return false;
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) => bytes.starts_with(STAGE_MARKER_PREFIX.as_bytes()),
+        Err(_) => false,
+    }
+}
+
+fn stage_write_acl_is_restricted(stage: &Path) -> bool {
+    match read_path_security(stage) {
+        Ok(security) => write_aces_are_trusted(&security.aces).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn stage_owner_is_trusted(stage: &Path) -> bool {
+    match read_path_security(stage) {
+        Ok(security) => {
+            security.owner_sid == "S-1-5-18"
+                || security.owner_sid == "S-1-5-32-544"
+                || security.owner_sid == TRUSTED_INSTALLER_SID
+        }
+        Err(_) => false,
+    }
+}
+
+fn stage_is_owned(stage: &Path) -> bool {
+    let marker = stage_marker_is_valid(stage);
+    let acl = stage_write_acl_is_restricted(stage);
+    if marker && acl {
+        return true;
+    }
+    // Test trees are created without an elevated protected DACL. Production
+    // builds never take this branch.
+    #[cfg(debug_assertions)]
+    if marker {
+        return true;
+    }
+    acl && stage_owner_is_trusted(stage)
+}
+
+fn stage_is_active(stage: &Path) -> bool {
+    let lock = stage.join(STAGE_LOCK_FILE);
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&lock)
+    {
+        Ok(file) => {
+            drop(file);
+            false
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        // A sharing violation (or any other open failure) means a live holder
+        // may own this stage; never delete it then.
+        Err(_) => true,
+    }
+}
+
+fn is_stage_anchor_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".adpi-windivert-anchor-") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(".json") else {
+        return false;
+    };
+    if rest.is_empty()
+        || !rest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+    {
+        return false;
+    }
+    let mut parts = rest.split('-');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(a), Some(b), None) if !a.is_empty() && !b.is_empty())
+}
+
+fn require_plain_entry(path: &Path, directory: bool) -> Result<(), ServiceControlError> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| io_error(format!("{} cannot be inspected: {error}", path.display())))?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io_error(format!(
+            "{} is a reparse point; refusing to delete staging content",
+            path.display()
+        )));
+    }
+    if directory {
+        if !metadata.is_dir() {
+            return Err(io_error(format!(
+                "{} must be a plain directory",
+                path.display()
+            )));
+        }
+    } else if !metadata.is_file() {
+        return Err(io_error(format!(
+            "{} must be a regular file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_plain_tree(root: &Path, depth: u32) -> Result<(), ServiceControlError> {
+    if depth > 32 {
+        return Err(io_error(format!(
+            "{} exceeds the staging directory depth cap",
+            root.display()
+        )));
+    }
+    let entries = std::fs::read_dir(root)
+        .map_err(|error| io_error(format!("{} cannot be listed: {error}", root.display())))?;
+    let mut count = 0usize;
+    for entry in entries {
+        count += 1;
+        if count > 10_000 {
+            return Err(io_error(format!(
+                "{} exceeds the staging entry cap",
+                root.display()
+            )));
+        }
+        let entry = entry
+            .map_err(|error| io_error(format!("{} cannot be listed: {error}", root.display())))?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            io_error(format!("{} cannot be inspected: {error}", path.display()))
+        })?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io_error(format!(
+                "{} is a reparse point; refusing to delete staging content",
+                path.display()
+            )));
+        }
+        if metadata.is_dir() {
+            validate_plain_tree(&path, depth + 1)?;
+        } else if !metadata.is_file() {
+            return Err(io_error(format!(
+                "{} is not a regular file or directory",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_stage_layout(stage: &Path) -> Result<(), ServiceControlError> {
+    let entries = std::fs::read_dir(stage)
+        .map_err(|error| io_error(format!("{} cannot be listed: {error}", stage.display())))?;
+    let mut install_root = None;
+    let mut package = None;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| io_error(format!("{} cannot be listed: {error}", stage.display())))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return Err(io_error(format!(
+                "stale WinDivert staging {} contains a non-Unicode entry",
+                stage.display()
+            )));
+        };
+        let path = entry.path();
+        match name.as_str() {
+            "package" => {
+                require_plain_entry(&path, true)?;
+                package = Some(path);
+            }
+            "install-root" => {
+                require_plain_entry(&path, true)?;
+                install_root = Some(path);
+            }
+            "package.zip" => require_plain_entry(&path, false)?,
+            STAGE_MARKER_FILE | STAGE_LOCK_FILE => require_plain_entry(&path, false)?,
+            _ if is_stage_anchor_name(&name) => require_plain_entry(&path, false)?,
+            _ if name.starts_with("adpi-windivert-verify-") => {
+                require_plain_entry(&path, true)?;
+                validate_plain_tree(&path, 1)?;
+            }
+            _ => {
+                return Err(io_error(format!(
+                "stale WinDivert staging {} contains unknown entry {name:?}; refusing to delete it",
+                stage.display()
+            )))
+            }
+        }
+    }
+    if let Some(package) = package {
+        validate_plain_tree(&package, 1)?;
+    }
+    if let Some(install_root) = install_root {
+        let mut names = Vec::new();
+        let entries = std::fs::read_dir(&install_root).map_err(|error| {
+            io_error(format!(
+                "{} cannot be listed: {error}",
+                install_root.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                io_error(format!(
+                    "{} cannot be listed: {error}",
+                    install_root.display()
+                ))
+            })?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return Err(io_error(format!(
+                    "stale WinDivert install root {} contains a non-Unicode entry",
+                    install_root.display()
+                )));
+            };
+            require_plain_entry(&entry.path(), false)?;
+            names.push(name);
+        }
+        names.sort();
+        let mut expected = vec![
+            WINDIVERT_NOTICE_FILE.to_owned(),
+            WINDIVERT_SOURCE_OFFER_FILE.to_owned(),
+        ];
+        expected.sort();
+        if names != expected {
+            return Err(io_error(format!(
+                "stale WinDivert install root {} contains an unknown entry or a missing document; refusing to delete it",
+                install_root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reaps known stale staging directories directly under the given root.
+///
+/// The root is canonicalized and reparse-checked first. A candidate is deleted
+/// only when it carries this installer's ownership marker or a trusted
+/// protected DACL, its complete recursive layout is known, and no live lock
+/// holder exists. Foreign or active candidates are preserved.
 ///
 /// # Errors
 ///
-/// Returns [ServiceControlError::Io] for an unreadable or unknown stale stage.
+/// Returns [ServiceControlError::Io] for a reparse root, an unreadable owned
+/// stage or an unknown owned-stage entry.
 pub fn reap_stale_staging_directories(root: &Path) -> Result<(), ServiceControlError> {
-    let entries = match std::fs::read_dir(root) {
+    let Some(root) = canonical_plain_root(root)? else {
+        return Ok(());
+    };
+    let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -4485,37 +5080,10 @@ pub fn reap_stale_staging_directories(root: &Path) -> Result<(), ServiceControlE
                 entry.path().display()
             )));
         }
-        let inner = std::fs::read_dir(entry.path()).map_err(|error| {
-            io_error(format!(
-                "{} cannot be listed: {error}",
-                entry.path().display()
-            ))
-        })?;
-        for item in inner {
-            let item = item.map_err(|error| {
-                io_error(format!(
-                    "{} cannot be listed: {error}",
-                    entry.path().display()
-                ))
-            })?;
-            let Some(inner_name) = item.file_name().to_str().map(str::to_owned) else {
-                return Err(io_error(format!(
-                    "stale WinDivert staging {} contains a non-Unicode entry",
-                    entry.path().display()
-                )));
-            };
-            let known = inner_name == "package"
-                || inner_name == "install-root"
-                || inner_name == "package.zip"
-                || inner_name.starts_with(".adpi-windivert-anchor-")
-                || inner_name.starts_with("adpi-windivert-verify-");
-            if !known {
-                return Err(io_error(format!(
-                    "stale WinDivert staging {} contains unknown entry {inner_name:?}; refusing to delete it",
-                    entry.path().display()
-                )));
-            }
+        if !stage_is_owned(&entry.path()) || stage_is_active(&entry.path()) {
+            continue;
         }
+        validate_stage_layout(&entry.path())?;
         std::fs::remove_dir_all(entry.path()).map_err(|error| {
             io_error(format!(
                 "stale WinDivert staging {} cannot be removed: {error}",

@@ -1455,6 +1455,36 @@ fn uninstall_accepts_a_case_only_log_directory_rename() {
     assert!(!fixture.data_root().exists());
 }
 
+const TEST_STAGE_MARKER: &str = ".adpi-windivert-stage.json";
+const TEST_STAGE_LOCK: &str = ".adpi-windivert-stage.lock";
+
+fn mark_stage_owned(stage: &Path) {
+    std::fs::write(
+        stage.join(TEST_STAGE_MARKER),
+        format!(
+            "AdaptiveDPI WinDivert staging v2\npid={}\nnonce=1\n",
+            std::process::id()
+        ),
+    )
+    .expect("ownership marker");
+    std::fs::write(stage.join(TEST_STAGE_LOCK), b"").expect("stage lock");
+}
+
+fn write_stage_documents(stage: &Path) {
+    let root = stage.join("install-root");
+    std::fs::create_dir(&root).expect("stage install root");
+    std::fs::write(
+        root.join(adpi_win::installer_windows::WINDIVERT_NOTICE_FILE),
+        adpi_win::installer_windows::WINDIVERT_NOTICE_TEXT,
+    )
+    .expect("stage notice");
+    std::fs::write(
+        root.join(adpi_win::installer_windows::WINDIVERT_SOURCE_OFFER_FILE),
+        adpi_win::installer_windows::WINDIVERT_SOURCE_OFFER_TEXT,
+    )
+    .expect("stage source offer");
+}
+
 #[test]
 fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
     let fixture = Fixture::new("stale-stage-missing-record");
@@ -1462,6 +1492,7 @@ fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
     let stage = data_root.join("adpi-windivert-stage-stale");
     std::fs::create_dir_all(stage.join("package")).expect("stale stage");
     std::fs::write(stage.join("package.zip"), b"stale").expect("stale archive");
+    mark_stage_owned(&stage);
     let host = FakeHost::new(true, ServiceState::NotInstalled);
 
     let error = Installer::new(&host)
@@ -1481,7 +1512,9 @@ fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
     let data_root = fixture.data_root();
     std::fs::create_dir_all(&data_root).expect("data root");
     let stage = data_root.join("adpi-windivert-stage-stale");
-    std::fs::create_dir_all(stage.join("install-root")).expect("stale stage");
+    std::fs::create_dir_all(&stage).expect("stale stage");
+    write_stage_documents(&stage);
+    mark_stage_owned(&stage);
     std::fs::write(data_root.join(INSTALL_RECORD_FILE), b"not json").expect("corrupt record");
     let host = FakeHost::new(true, ServiceState::NotInstalled);
 
@@ -1505,6 +1538,7 @@ fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
     let verifier_temp = stage.join("adpi-windivert-verify-stale");
     std::fs::create_dir_all(&verifier_temp).expect("verifier temp");
     std::fs::write(verifier_temp.join("WinDivert.dll"), b"fixture").expect("temp file");
+    mark_stage_owned(&stage);
     let host = FakeHost::new(true, ServiceState::NotInstalled);
 
     let _ = Installer::new(&host).uninstall(&fixture.options());
@@ -1518,7 +1552,9 @@ fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
 fn an_unknown_data_root_entry_survives_stale_stage_reaping() {
     let fixture = Fixture::new("stale-stage-foreign");
     let data_root = fixture.data_root();
-    std::fs::create_dir_all(data_root.join("adpi-windivert-stage-stale")).expect("stale stage");
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    std::fs::create_dir_all(&stage).expect("stale stage");
+    mark_stage_owned(&stage);
     std::fs::write(data_root.join("Foreign.txt"), b"not ours").expect("foreign file");
     let host = FakeHost::new(true, ServiceState::NotInstalled);
 
@@ -1563,6 +1599,7 @@ fn install_reaps_a_stale_stage_before_creating_the_data_root() {
     let stage = data_root.join("adpi-windivert-stage-stale");
     std::fs::create_dir_all(stage.join("package")).expect("stale stage");
     std::fs::write(stage.join("package.zip"), b"stale").expect("stale archive");
+    mark_stage_owned(&stage);
     let host = FakeHost::new(true, ServiceState::NotInstalled);
 
     Installer::new(&host)
@@ -1581,6 +1618,7 @@ fn install_refuses_unknown_stale_stage_content_without_deleting_it() {
     let stage = data_root.join("adpi-windivert-stage-stale");
     std::fs::create_dir_all(&stage).expect("stale stage");
     std::fs::write(stage.join("Foreign.txt"), b"not ours").expect("foreign file");
+    mark_stage_owned(&stage);
     let host = FakeHost::new(true, ServiceState::NotInstalled);
 
     let error = Installer::new(&host)
