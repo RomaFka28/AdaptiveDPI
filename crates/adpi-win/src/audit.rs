@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use adpi_core::traits::Controller;
+use adpi_core::traits::{Controller, HandshakeOutcome};
 use adpi_model::{AuditCategory, AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 use serde::Serialize;
 
@@ -787,6 +787,19 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
     ) {
         self.inner
             .record_failure(flow, domain, strategy, latency, now);
+    }
+
+    fn record_outcome(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+    ) {
+        self.inner
+            .record_outcome(flow, domain, strategy, outcome, latency, now);
     }
 }
 

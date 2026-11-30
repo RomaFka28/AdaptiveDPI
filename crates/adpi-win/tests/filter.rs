@@ -1,27 +1,35 @@
 //! Тесты узкого фильтра WinDivert.
 //!
 //! Фильтр строится только из `ServiceConfig`; тесты фиксируют точную строку,
-//! чтобы расширение захвата нельзя было протащить незаметно.
+//! чтобы расширение захвата нельзя было протащить незаметно. Один handle
+//! ловит объединение исходящих DstPort и входящих SrcPort: входящие пакеты
+//! нужны только как observer-свидетельство handshake.
 
 use adpi_config::ServiceConfig;
 use adpi_win::filter::build_filter;
 
-const DEFAULT_FILTER: &str =
-    "ip and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443) and outbound and !loopback and !impostor";
+const DEFAULT_FILTER: &str = "ip and tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443))) and !loopback and !impostor";
 
 #[test]
-fn default_config_builds_narrow_ipv4_tcp_filter() {
+fn default_config_builds_one_union_tcp_filter() {
     assert_eq!(build_filter(&ServiceConfig::default()), DEFAULT_FILTER);
 }
 
 #[test]
-fn filter_narrows_capture_to_outbound_packets() {
+fn filter_is_a_direction_union_without_a_global_direction_predicate() {
     let filter = build_filter(&ServiceConfig::default());
-    assert!(filter.contains("outbound"), "{filter}");
-    assert!(!filter.contains("!outbound"), "{filter}");
+    assert!(filter.contains("outbound and"), "{filter}");
     assert!(
-        filter.ends_with("outbound and !loopback and !impostor"),
-        "outbound must be a positive predicate before the exclusions: {filter}"
+        filter.contains("inbound and (tcp.SrcPort == 80"),
+        "inbound ServerHello/RST capture is required: {filter}"
+    );
+    assert!(
+        !filter.contains(" and outbound and !loopback"),
+        "a global outbound predicate would hide inbound packets: {filter}"
+    );
+    assert!(
+        filter.ends_with("!loopback and !impostor"),
+        "exclusions must stay last: {filter}"
     );
 }
 
@@ -41,7 +49,7 @@ fn single_custom_port_replaces_the_mvp_ports() {
     config.filter.ports = vec![8443];
     assert_eq!(
         build_filter(&config),
-        "ip and tcp and tcp.DstPort == 8443 and outbound and !loopback and !impostor"
+        "ip and tcp and ((outbound and tcp.DstPort == 8443) or (inbound and tcp.SrcPort == 8443)) and !loopback and !impostor"
     );
 }
 
@@ -84,17 +92,17 @@ fn empty_port_list_with_udp_never_adds_a_tcp_branch() {
 }
 
 #[test]
-fn enabling_udp_adds_a_udp_branch() {
+fn enabling_udp_adds_an_outbound_only_udp_branch() {
     let mut config = ServiceConfig::default();
     config.filter.udp = true;
     assert_eq!(
         build_filter(&config),
-        "ip and ((tcp and (tcp.DstPort == 80 or tcp.DstPort == 443)) or udp) and outbound and !loopback and !impostor"
+        "ip and ((tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443)))) or (udp and outbound)) and !loopback and !impostor"
     );
 }
 
 #[test]
-fn disabling_tcp_leaves_udp_only() {
+fn disabling_tcp_leaves_udp_only_and_outbound() {
     let mut config = ServiceConfig::default();
     config.filter.tcp = false;
     config.filter.udp = true;
@@ -105,12 +113,12 @@ fn disabling_tcp_leaves_udp_only() {
 }
 
 #[test]
-fn quic_branch_is_udp_on_443() {
+fn quic_branch_is_outbound_udp_on_443() {
     let mut config = ServiceConfig::default();
     config.filter.quic = true;
     assert_eq!(
         build_filter(&config),
-        "ip and ((tcp and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (udp and udp.DstPort == 443)) and outbound and !loopback and !impostor"
+        "ip and ((tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443)))) or (udp and udp.DstPort == 443 and outbound)) and !loopback and !impostor"
     );
 }
 
@@ -143,6 +151,10 @@ fn disabling_both_address_families_matches_nothing() {
         filter.contains("tcp.DstPort == 80"),
         "transport clause is kept: {filter}"
     );
+    assert!(
+        filter.contains("tcp.SrcPort == 80"),
+        "inbound observer clause is kept: {filter}"
+    );
 }
 
 #[test]
@@ -151,7 +163,7 @@ fn ipv6_is_added_only_when_enabled() {
     config.filter.ipv6 = true;
     assert_eq!(
         build_filter(&config),
-        "(ip or ipv6) and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443) and outbound and !loopback and !impostor"
+        "(ip or ipv6) and tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443))) and !loopback and !impostor"
     );
 }
 

@@ -86,6 +86,38 @@ pub trait ConfigStore {
     fn current_version(&self) -> ConfigVersion;
 }
 
+/// Наблюдённый исход TLS handshake.
+///
+/// Значение — сигнал качества для controller'а, а не замена EWMA-оценке,
+/// Wilson lower bound, dwell/hysteresis, quarantine и глобальному breaker'у.
+/// Pipeline публикует исход ровно один раз на handshake и снимает pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HandshakeOutcome {
+    /// Входящий ServerHello коррелирован с исходящим ClientHello.
+    Success,
+    /// Входящий RST коррелирован с ожидающим ответа ClientHello.
+    Reset,
+    /// Pin истёк по TTL, не увидев ServerHello или RST.
+    Timeout,
+    /// ClientHello повторно отправлен после исчерпания ограниченного бюджета
+    /// ретрансмиссий и без ответа.
+    Retransmit,
+}
+
+impl HandshakeOutcome {
+    /// Возвращает true только для [`HandshakeOutcome::Success`].
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Success)
+    }
+
+    /// Возвращает true для исходов, которые controller учитывает как отказ.
+    #[must_use]
+    pub const fn is_failure(self) -> bool {
+        !self.is_success()
+    }
+}
+
 /// Политика превращает поток и его домен в решение.
 pub trait Controller {
     /// Совместимый вход без явного времени.
@@ -131,6 +163,25 @@ pub trait Controller {
         _flow: &FlowKey,
         _domain: &DomainName,
         _strategy: &adpi_model::StrategyId,
+        _latency: Duration,
+        _now: Duration,
+    ) {
+    }
+
+    /// Учитывает наблюдённый исход handshake вместе с его доказательством.
+    ///
+    /// Pipeline вызывает метод ровно один раз на handshake. Реализация по
+    /// умолчанию намеренно ничего не делает: до Task 12 автоматическое
+    /// переключение стратегий выключено, и наблюдение не должно незаметно
+    /// включать адаптацию. Task 12 переопределяет метод, проверяет
+    /// `auto_switch` и только затем передаёт исход в record_success или
+    /// record_failure.
+    fn record_outcome(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: &DomainName,
+        _strategy: &adpi_model::StrategyId,
+        _outcome: HandshakeOutcome,
         _latency: Duration,
         _now: Duration,
     ) {

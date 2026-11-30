@@ -8,8 +8,11 @@
 //! WinDivert удаляет перехваченный пакет из обычного пути, поэтому забыть про
 //! пакет означает потерять трафик. Адаптер соблюдает четыре правила:
 //!
-//! * impostor, loopback и входящие пакеты не отдаются в pipeline, а сразу
-//!   возвращаются в сеть;
+//! * impostor и loopback не отдаются в pipeline, а сразу возвращаются в сеть;
+//!   входящие TCP 80/443 отдаются в pipeline только как observer-свидетельство
+//!   handshake и немедленно возвращаются в сеть теми же байтами, без pin. Их
+//!   копия в pending — только loss tracking для reinject при close, не
+//!   observation-очередь;
 //! * пакет, который не помещается в ограниченную очередь in-flight, тоже
 //!   уходит direct;
 //! * ошибка `send` возвращает исходный пакет (`send_with_fallback`) и не
@@ -1089,12 +1092,21 @@ fn absorb_recv(
         return Absorbed::Done(Ok(None));
     }
 
-    let direct = channel.pending.len() >= channel.capacity
-        || packet.addr.impostor
-        || packet.addr.loopback
-        || packet.addr.direction != PacketDirection::Outbound;
+    let direct =
+        channel.pending.len() >= channel.capacity || packet.addr.impostor || packet.addr.loopback;
 
     if !direct {
+        // Inbound TCP 80/443 reaches the pipeline only as handshake evidence.
+        // The pipeline forwards the same bytes direct on this turn, so observer
+        // work cannot gate reinjection. The clone in pending is loss tracking,
+        // not an observation queue: it is removed by the exact-match send and
+        // is reinjected if close happens while the packet is still in flight.
+        // Overflow and impostor/loopback packets stay on the immediate
+        // adapter-direct path above, even when they arrive inbound.
+        if packet.addr.direction == PacketDirection::Inbound {
+            channel.pending.push(packet.clone());
+            return Absorbed::Done(Ok(Some(packet)));
+        }
         channel.pending.push(packet.clone());
         return Absorbed::Done(Ok(Some(packet)));
     }
