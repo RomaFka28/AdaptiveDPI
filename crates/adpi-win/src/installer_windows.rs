@@ -574,13 +574,16 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
         Ok(())
     }
 
+    fn reap_stale_staging(&self, data_root: &Path) -> Result<(), ServiceControlError> {
+        reap_stale_staging_directories(data_root)
+    }
+
     fn preflight_windivert(
         &self,
         install_root: &Path,
         data_root: &Path,
     ) -> Result<crate::installer::WindivertRemoval, ServiceControlError> {
-        let anchor = pinned_windivert_trust_anchor()?;
-        let plan = plan_windivert_uninstall(install_root, data_root, &anchor)?;
+        let plan = plan_windivert_uninstall_for_production(install_root, data_root)?;
         Ok(crate::installer::WindivertRemoval {
             removed: Vec::new(),
             preserved: plan.preserved,
@@ -1609,11 +1612,11 @@ fn has_unc_prefix(path: &Path) -> bool {
 /// Validates that a verifier script lives in an administrator-protected root.
 ///
 /// The script must be an absolute regular file without reparse points, under
-/// protected_root. The owner may be SYSTEM, Administrators, TrustedInstaller
-/// or the installing administrator SID. Every effective (not INHERIT_ONLY)
-/// write/delete ACE must belong to SYSTEM, Administrators, TrustedInstaller or
-/// CREATOR OWNER; inherited DACLs are accepted. Ancestors are checked up to,
-/// but not including, the drive root.
+/// protected_root. The owner must be SYSTEM, Administrators or
+/// TrustedInstaller; the interactive installing user is rejected. Every
+/// effective (not INHERIT_ONLY) write/delete ACE must belong to SYSTEM,
+/// Administrators, TrustedInstaller or CREATOR OWNER; inherited DACLs are
+/// accepted. Ancestors are checked up to, but not including, the drive root.
 ///
 /// # Errors
 ///
@@ -1636,8 +1639,8 @@ pub fn validate_verifier_script(
 /// walk.
 ///
 /// Production [validate_verifier_script] calls this first, then checks every
-/// ancestor. The object policy accepts the installing administrator's owner
-/// SID only together with the restricted SY/BA write DACL.
+/// ancestor. The object owner must be SYSTEM, Administrators or
+/// TrustedInstaller, with the restricted write DACL.
 ///
 /// # Errors
 ///
@@ -1647,7 +1650,7 @@ pub fn validate_verifier_script_object(
     script: &Path,
     protected_root: &Path,
 ) -> Result<PathBuf, ServiceControlError> {
-    validate_verifier_script_inner(script, protected_root, false, true)
+    validate_verifier_script_inner(script, protected_root, false, false)
 }
 
 /// Test-only variant that skips the real ancestor walk.
@@ -1722,13 +1725,19 @@ const TRUSTED_INSTALLER_SID: &str =
 const CREATOR_OWNER_SID: &str = "S-1-3-0";
 const INHERIT_ONLY_ACE: u8 = 0x08;
 
-fn require_protected_acl(path: &Path) -> Result<(), ServiceControlError> {
-    let security = read_path_security(path)?;
-    let allowed = allowed_verifier_owners();
+fn require_staging_root_acl(path: &Path) -> Result<(), ServiceControlError> {
+    // The staging root is the install data root created by this elevated
+    // installer; its owner may be the installing administrator. It is not the
+    // verifier deployment root, so only the write ACE policy remains strict.
+    let mut allowed = allowed_verifier_owners();
+    if let Ok(sid) = crate::ipc_server::current_user_sid() {
+        allowed.push(sid);
+    }
     let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    let security = read_path_security(path)?;
     verifier_acl_policy(&security.owner_sid, &security.aces, &allowed).map_err(|error| {
         io_error(format!(
-            "{} is not administrator-protected: {error}",
+            "{} is not a protected staging root: {error}",
             path.display()
         ))
     })
@@ -1746,9 +1755,7 @@ fn require_verifier_object_acl(
     ];
     if allow_current_owner {
         if let Ok(sid) = crate::ipc_server::current_user_sid() {
-            if !allowed.iter().any(|owner| owner.eq_ignore_ascii_case(&sid)) {
-                allowed.push(sid);
-            }
+            allowed.push(sid);
         }
     }
     let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
@@ -1815,7 +1822,7 @@ pub fn verifier_acl_policy(
         .any(|allowed| allowed.eq_ignore_ascii_case(owner_sid))
     {
         return Err(io_error(format!(
-            "the owner {owner_sid} is not SYSTEM, Administrators, TrustedInstaller, CREATOR OWNER or the installing administrator"
+            "the owner {owner_sid} is not in the allowed owner set"
         )));
     }
     for ace in aces {
@@ -1840,21 +1847,13 @@ pub fn verifier_acl_policy(
 }
 
 fn allowed_verifier_owners() -> Vec<String> {
-    let mut owners = vec!["S-1-5-18".to_owned(), "S-1-5-32-544".to_owned()];
-    if let Ok(sid) = crate::ipc_server::current_user_sid() {
-        if !owners.iter().any(|owner| owner.eq_ignore_ascii_case(&sid)) {
-            owners.push(sid);
-        }
-    }
-    owners
+    vec!["S-1-5-18".to_owned(), "S-1-5-32-544".to_owned()]
 }
 
 fn allowed_ancestor_owners() -> Vec<String> {
     let mut owners = allowed_verifier_owners();
     for sid in [TRUSTED_INSTALLER_SID, CREATOR_OWNER_SID] {
-        if !owners.iter().any(|owner| owner.eq_ignore_ascii_case(sid)) {
-            owners.push(sid.to_owned());
-        }
+        owners.push(sid.to_owned());
     }
     owners
 }
@@ -1928,7 +1927,7 @@ impl ScriptWindivertVerifier {
                 staging_root.display()
             )));
         }
-        require_protected_acl(&staging_root)?;
+        require_staging_root_acl(&staging_root)?;
         Ok(Self {
             script,
             protected_root,
@@ -2026,9 +2025,6 @@ impl ScriptWindivertVerifier {
             )));
         }
 
-        if kind == WindivertPackageKind::Zip {
-            verify_archive_pin(package, anchor)?;
-        }
         let staging = if self.test_existing_staging {
             self.staging_root.clone()
         } else {
@@ -2092,11 +2088,15 @@ impl ScriptWindivertVerifier {
         // process; the DACL is already restrictive when PowerShell starts.
         set_dacl_sddl(&documents, INSTALL_ROOT_SDDL)?;
 
-        let package_root = match kind {
+        let script_package = match kind {
             WindivertPackageKind::Zip => {
+                let archive = staging.join("package.zip");
+                copy_archive_capped(package, &archive, MAX_ARCHIVE_BYTES)?;
+                verify_archive_pin(&archive, anchor)?;
+                inspect_zip_limits(&archive, MAX_ZIP_ENTRIES, MAX_EXTRACTED_BYTES)?;
                 let root = staging.join("package");
-                extract_zip(&self.system, package, &root, staging)?;
-                root
+                extract_zip(&self.system, &archive, &root, staging)?;
+                archive
             }
             WindivertPackageKind::Directory => std::fs::canonicalize(package).map_err(|error| {
                 io_error(format!(
@@ -2104,6 +2104,10 @@ impl ScriptWindivertVerifier {
                     package.display()
                 ))
             })?,
+        };
+        let package_root = match kind {
+            WindivertPackageKind::Zip => staging.join("package"),
+            WindivertPackageKind::Directory => script_package.clone(),
         };
         let package_root = std::fs::canonicalize(&package_root).map_err(|error| {
             io_error(format!(
@@ -2132,7 +2136,7 @@ impl ScriptWindivertVerifier {
             ])
             .arg(script)
             .arg("-PackagePath")
-            .arg(package)
+            .arg(&script_package)
             .arg("-TrustAnchorPath")
             .arg(anchor_file.path())
             .arg("-InstallRoot")
@@ -2205,6 +2209,172 @@ impl ScriptWindivertVerifier {
         .with_warnings(result.warnings.clone())
         .with_staging_opt(Some(staging.to_path_buf())))
     }
+}
+
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 4096;
+
+/// Copies a source archive into protected staging with a hard byte cap.
+///
+/// Hashing and extraction later use the copy, so replacing the caller's source
+/// after this call cannot change what is verified or extracted.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] when the source is missing, larger than
+/// the cap, or the copy fails.
+pub fn copy_archive_capped(
+    source: &Path,
+    destination: &Path,
+    max_bytes: u64,
+) -> Result<(), ServiceControlError> {
+    let metadata = std::fs::symlink_metadata(source).map_err(|error| {
+        io_error(format!(
+            "WinDivert package {} cannot be inspected: {error}",
+            source.display()
+        ))
+    })?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io_error(format!(
+            "WinDivert package {} must be a regular file",
+            source.display()
+        )));
+    }
+    if metadata.len() > max_bytes {
+        return Err(io_error(format!(
+            "WinDivert package {} is larger than the {max_bytes}-byte cap",
+            source.display()
+        )));
+    }
+    let mut input = StdFile::open(source)
+        .map_err(|error| io_error(format!("{} cannot be opened: {error}", source.display())))?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| {
+            io_error(format!(
+                "{} cannot be created: {error}",
+                destination.display()
+            ))
+        })?;
+    let result = (|| -> Result<(), ServiceControlError> {
+        let mut total = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = input.read(&mut buffer).map_err(|error| {
+                io_error(format!("{} cannot be read: {error}", source.display()))
+            })?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            if total > max_bytes {
+                return Err(io_error(format!(
+                    "WinDivert package {} grew beyond the {max_bytes}-byte cap",
+                    source.display()
+                )));
+            }
+            std::io::Write::write_all(&mut output, &buffer[..read]).map_err(|error| {
+                io_error(format!(
+                    "{} cannot be written: {error}",
+                    destination.display()
+                ))
+            })?;
+        }
+        output.sync_all().map_err(|error| {
+            io_error(format!(
+                "{} cannot be flushed: {error}",
+                destination.display()
+            ))
+        })
+    })();
+    if result.is_err() {
+        drop(output);
+        let _ = std::fs::remove_file(destination);
+    }
+    result
+}
+
+/// Reads the ZIP central directory and enforces entry-count and uncompressed
+/// size limits before extraction.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for a malformed archive, unsupported
+/// Zip64, too many entries or too much uncompressed data.
+pub fn inspect_zip_limits(
+    archive: &Path,
+    max_entries: usize,
+    max_total: u64,
+) -> Result<(), ServiceControlError> {
+    let bytes = std::fs::read(archive)
+        .map_err(|error| io_error(format!("{} cannot be read: {error}", archive.display())))?;
+    if bytes.len() < 22 {
+        return Err(io_error("the WinDivert ZIP has no end record"));
+    }
+    let search_start = bytes.len().saturating_sub(65_557);
+    let eocd = (search_start..=bytes.len() - 22)
+        .rev()
+        .find(|offset| bytes[*offset..*offset + 4] == [0x50, 0x4b, 0x05, 0x06])
+        .ok_or_else(|| io_error("the WinDivert ZIP has no end record"))?;
+    let entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let central_size = u32::from_le_bytes([
+        bytes[eocd + 12],
+        bytes[eocd + 13],
+        bytes[eocd + 14],
+        bytes[eocd + 15],
+    ]);
+    let central_offset = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]) as usize;
+    if entries == 0xffff || central_size == u32::MAX || central_offset == u32::MAX as usize {
+        return Err(io_error("Zip64 WinDivert archives are not supported"));
+    }
+    if entries > max_entries {
+        return Err(io_error(format!(
+            "the WinDivert ZIP has {entries} entries, over the {max_entries} cap"
+        )));
+    }
+    let central_end = central_offset
+        .checked_add(central_size as usize)
+        .ok_or_else(|| io_error("the WinDivert ZIP central directory overflows"))?;
+    if central_end > bytes.len() {
+        return Err(io_error("the WinDivert ZIP central directory is truncated"));
+    }
+    let mut offset = central_offset;
+    let mut total = 0u64;
+    for _ in 0..entries {
+        if offset + 46 > central_end || bytes[offset..offset + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err(io_error("the WinDivert ZIP central directory is malformed"));
+        }
+        let uncompressed = u32::from_le_bytes([
+            bytes[offset + 24],
+            bytes[offset + 25],
+            bytes[offset + 26],
+            bytes[offset + 27],
+        ]);
+        if uncompressed == u32::MAX {
+            return Err(io_error("Zip64 WinDivert archives are not supported"));
+        }
+        total = total.saturating_add(u64::from(uncompressed));
+        if total > max_total {
+            return Err(io_error(format!(
+                "the WinDivert ZIP expands beyond the {max_total}-byte cap"
+            )));
+        }
+        let name_len = u16::from_le_bytes([bytes[offset + 28], bytes[offset + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[offset + 30], bytes[offset + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[offset + 32], bytes[offset + 33]]) as usize;
+        offset = offset
+            .checked_add(46 + name_len + extra_len + comment_len)
+            .ok_or_else(|| io_error("the WinDivert ZIP central directory overflows"))?;
+    }
+    Ok(())
 }
 
 impl WindivertPackageVerifier for ScriptWindivertVerifier {
@@ -3750,6 +3920,79 @@ pub struct WindivertUninstallPlan {
     pub preserved: Vec<String>,
 }
 
+/// Returns the anchors this build will uninstall against.
+///
+/// History is explicit: an old install is only removable when its record's
+/// package SHA-256 and version match an entry here. Unknown records are kept.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] when the current embedded anchor is
+/// invalid.
+pub fn supported_windivert_anchors() -> Result<Vec<WindivertTrustAnchor>, ServiceControlError> {
+    Ok(vec![pinned_windivert_trust_anchor()?])
+}
+
+/// Selects the supported anchor for an existing record.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::InstallRecord] when the record's package hash
+/// or version is not in the supported history. The caller must preserve every
+/// recorded file and keep windivert.json.
+pub fn anchor_for_windivert_record(
+    record: &WindivertInstallRecord,
+) -> Result<WindivertTrustAnchor, ServiceControlError> {
+    let anchors = supported_windivert_anchors()?;
+    for anchor in anchors {
+        if record.version == anchor.version
+            && record
+                .package_sha256
+                .as_deref()
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&anchor.package_sha256))
+        {
+            return Ok(anchor);
+        }
+    }
+    Err(record_error(format!(
+        "windivert.json package {} version {} is not in the supported anchor history; recorded files and the record were preserved",
+        record.package_sha256.as_deref().unwrap_or("<none>"),
+        record.version
+    )))
+}
+
+/// Plans a production uninstall using the anchor selected from the record.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::InstallRecord] for an unusable or unknown
+/// record before anything is deleted.
+pub fn plan_windivert_uninstall_for_production(
+    install_root: &Path,
+    data_root: &Path,
+) -> Result<WindivertUninstallPlan, ServiceControlError> {
+    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
+    match std::fs::symlink_metadata(&record_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return plan_windivert_uninstall(
+                install_root,
+                data_root,
+                &pinned_windivert_trust_anchor()?,
+            )
+        }
+        Err(error) => {
+            return Err(record_error(format!(
+                "{} cannot be inspected: {error}",
+                record_path.display()
+            )))
+        }
+        Ok(_) => {}
+    }
+    let record = read_windivert_record(&record_path)?;
+    let anchor = anchor_for_windivert_record(&record)?;
+    plan_windivert_uninstall(install_root, data_root, &anchor)
+}
+
 /// Builds the removal plan without deleting anything.
 ///
 /// This is the preflight used before the service or Event Log is touched. It
@@ -3783,6 +4026,16 @@ pub fn plan_windivert_uninstall(
         Ok(_) => {}
     }
     let record = read_windivert_record(&record_path)?;
+    if record.version != anchor.version
+        || record
+            .package_sha256
+            .as_deref()
+            .is_none_or(|hash| !hash.eq_ignore_ascii_case(&anchor.package_sha256))
+    {
+        return Err(record_error(
+            "windivert.json does not match the supplied trust anchor; recorded files and the record were preserved",
+        ));
+    }
     match std::fs::symlink_metadata(install_root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -3853,8 +4106,8 @@ pub fn uninstall_windivert(
     install_root: &Path,
     data_root: &Path,
 ) -> Result<WindivertUninstallReport, ServiceControlError> {
-    let anchor = pinned_windivert_trust_anchor()?;
-    uninstall_windivert_with_anchor(install_root, data_root, &anchor)
+    let plan = plan_windivert_uninstall_for_production(install_root, data_root)?;
+    apply_windivert_plan(install_root, data_root, plan)
 }
 
 /// Removes recorded files after validating their pins against an explicit
@@ -3874,6 +4127,14 @@ pub fn uninstall_windivert_with_anchor(
     anchor: &WindivertTrustAnchor,
 ) -> Result<WindivertUninstallReport, ServiceControlError> {
     let plan = plan_windivert_uninstall(install_root, data_root, anchor)?;
+    apply_windivert_plan(install_root, data_root, plan)
+}
+
+fn apply_windivert_plan(
+    install_root: &Path,
+    data_root: &Path,
+    plan: WindivertUninstallPlan,
+) -> Result<WindivertUninstallReport, ServiceControlError> {
     let mut report = WindivertUninstallReport {
         removed: Vec::new(),
         preserved: plan.preserved,
@@ -3939,6 +4200,88 @@ fn anchored_file_pin(
         )?));
     }
     Ok(None)
+}
+
+/// Removes only staging directories this installer could have created.
+///
+/// A stale stage may contain package/, install-root/, package.zip and anchor
+/// JSON files. Any other entry, reparse point or non-directory blocks deletion
+/// with an explicit error.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for an unreadable or unknown stale stage.
+pub fn reap_stale_staging_directories(data_root: &Path) -> Result<(), ServiceControlError> {
+    let entries = match std::fs::read_dir(data_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(io_error(format!(
+                "{} cannot be listed: {error}",
+                data_root.display()
+            )))
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            io_error(format!("{} cannot be listed: {error}", data_root.display()))
+        })?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with("adpi-windivert-stage-") {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(entry.path()).map_err(|error| {
+            io_error(format!(
+                "{} cannot be inspected: {error}",
+                entry.path().display()
+            ))
+        })?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io_error(format!(
+                "stale WinDivert staging {} is not a plain directory",
+                entry.path().display()
+            )));
+        }
+        let inner = std::fs::read_dir(entry.path()).map_err(|error| {
+            io_error(format!(
+                "{} cannot be listed: {error}",
+                entry.path().display()
+            ))
+        })?;
+        for item in inner {
+            let item = item.map_err(|error| {
+                io_error(format!(
+                    "{} cannot be listed: {error}",
+                    entry.path().display()
+                ))
+            })?;
+            let Some(inner_name) = item.file_name().to_str().map(str::to_owned) else {
+                return Err(io_error(format!(
+                    "stale WinDivert staging {} contains a non-Unicode entry",
+                    entry.path().display()
+                )));
+            };
+            let known = inner_name == "package"
+                || inner_name == "install-root"
+                || inner_name == "package.zip"
+                || inner_name.starts_with(".adpi-windivert-anchor-");
+            if !known {
+                return Err(io_error(format!(
+                    "stale WinDivert staging {} contains unknown entry {inner_name:?}; refusing to delete it",
+                    entry.path().display()
+                )));
+            }
+        }
+        std::fs::remove_dir_all(entry.path()).map_err(|error| {
+            io_error(format!(
+                "stale WinDivert staging {} cannot be removed: {error}",
+                entry.path().display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn is_product_owned_name(name: &str, recorded_files: &[WindivertFileRecord]) -> bool {

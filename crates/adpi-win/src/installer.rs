@@ -252,6 +252,13 @@ pub trait InstallerHost: Send + Sync {
     ) -> Result<(), ServiceControlError> {
         Ok(())
     }
+    /// Reaps known stale payload staging directories before preflight.
+    ///
+    /// The default does nothing. An implementation must never delete unknown
+    /// contents.
+    fn reap_stale_staging(&self, _data_root: &Path) -> Result<(), ServiceControlError> {
+        Ok(())
+    }
     /// Builds the optional payload removal plan without deleting anything.
     ///
     /// The installer calls this before stopping the service or deleting the
@@ -371,6 +378,7 @@ impl<'a> Installer<'a> {
         let data_root = options.data_root();
         let record = read_install_record(&data_root.join(INSTALL_RECORD_FILE))?;
         record.validate(options)?;
+        self.host.reap_stale_staging(&data_root)?;
         verify_data_root_removable(&data_root, self.host.data_root_extra_entries())?;
         let windivert_plan = self.host.preflight_windivert(&install_root, &data_root)?;
         verify_install_root_removable(

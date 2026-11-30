@@ -18,19 +18,19 @@ use std::sync::Mutex;
 
 use adpi_win::installer::SERVICE_BINARY_FILE;
 use adpi_win::installer_windows::{
-    create_protected_staging_directory, pinned_windivert_trust_anchor, read_path_security,
-    read_windivert_record, resolve_system_powershell, sha256_file_hex, system_powershell,
-    system_powershell_path, uninstall_windivert_with_anchor, validate_ancestor_path,
-    validate_verifier_script_object, verifier_acl_policy, verify_archive_pin, PathAce,
-    VerifiedWindivertFile, VerifiedWindivertPackage, WindivertInstallOptions,
-    WindivertInstallRecord, WindivertInstaller, WindivertPackageKind, WindivertPackageVerifier,
-    WindivertSelfTest, WindivertTrustAnchor, WINDIVERT_DLL_FILE, WINDIVERT_LICENSE_FILE,
-    WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT, WINDIVERT_RECORD_FILE,
-    WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT, WINDIVERT_SYS_FILE,
+    copy_archive_capped, create_secured_directory, decode_code_page_strict, inspect_zip_limits,
+    reap_stale_staging_directories, set_dacl_sddl, ScriptWindivertVerifier, INSTALL_ROOT_SDDL,
 };
 use adpi_win::installer_windows::{
-    create_secured_directory, decode_code_page_strict, set_dacl_sddl, ScriptWindivertVerifier,
-    INSTALL_ROOT_SDDL,
+    create_protected_staging_directory, pinned_windivert_trust_anchor, read_path_security,
+    read_windivert_record, resolve_system_powershell, sha256_file_hex, system_powershell,
+    system_powershell_path, uninstall_windivert, uninstall_windivert_with_anchor,
+    validate_ancestor_path, validate_verifier_script_object, verifier_acl_policy,
+    verify_archive_pin, PathAce, VerifiedWindivertFile, VerifiedWindivertPackage,
+    WindivertInstallOptions, WindivertInstallRecord, WindivertInstaller, WindivertPackageKind,
+    WindivertPackageVerifier, WindivertSelfTest, WindivertTrustAnchor, WINDIVERT_DLL_FILE,
+    WINDIVERT_LICENSE_FILE, WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT, WINDIVERT_RECORD_FILE,
+    WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT, WINDIVERT_SYS_FILE,
 };
 use windows_sys::Win32::Globalization::{
     MultiByteToWideChar, WideCharToMultiByte, CP_OEMCP, CP_UTF8,
@@ -868,7 +868,10 @@ fn a_wrong_archive_hash_is_refused_by_the_pin() {
         .expect_err("a wrong archive hash must fail before extraction");
 
     assert!(error.to_string().contains("pinned archive"), "{error}");
-    assert!(read_path_security(&package).is_err() || package.is_file());
+    assert_eq!(
+        std::fs::read(&package).expect("package remains"),
+        b"not the pinned archive"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1101,6 +1104,30 @@ fn foreign_detection_excludes_product_owned_service_binary() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn cleanup_protected(root: &Path) {
+    fn relax(path: &Path) {
+        if let Ok(metadata) = std::fs::symlink_metadata(path) {
+            if metadata.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(path) {
+                    for entry in entries.flatten() {
+                        relax(&entry.path());
+                    }
+                }
+            }
+            if let Ok(user) = adpi_win::ipc_server::current_user_sid() {
+                let sddl = format!("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})");
+                let _ = set_dacl_sddl(path, &sddl);
+            }
+        }
+    }
+    relax(root);
+    if root.exists() {
+        if let Err(error) = std::fs::remove_dir_all(root) {
+            eprintln!("test cleanup failed for {}: {error}", root.display());
+        }
+    }
+}
+
 struct ScriptFixture {
     root: PathBuf,
     zip: PathBuf,
@@ -1196,6 +1223,12 @@ impl ScriptFixture {
             self.staging.clone(),
         )
         .expect("test verifier")
+    }
+}
+
+impl Drop for ScriptFixture {
+    fn drop(&mut self) {
+        cleanup_protected(&self.root);
     }
 }
 
@@ -1300,13 +1333,10 @@ fn a_wrong_archive_pin_prevents_staging_and_script_execution() {
         .verify(&fixture.zip, &anchor)
         .expect_err("the archive pin must fail first");
     assert!(error.to_string().contains("pinned archive"), "{error}");
-    assert_eq!(
-        std::fs::read_dir(&fixture.staging)
-            .expect("staging listing")
-            .count(),
-        0
+    assert!(
+        !fixture.staging.exists(),
+        "the failed attempt removes the protected staging directory"
     );
-    let _ = std::fs::remove_dir_all(&fixture.root);
 }
 
 fn oem_round_trip(text: &str) -> Option<Vec<u8>> {
@@ -1403,7 +1433,7 @@ fn oem_bytes_that_are_valid_utf8_are_decoded_as_oem_first() {
 }
 
 #[test]
-fn the_production_verifier_object_accepts_the_installing_user_with_a_restricted_dacl() {
+fn the_production_verifier_object_rejects_the_installing_user_owner() {
     let root = temp_dir("production-owner");
     let protected = root.join("protected");
     std::fs::create_dir_all(&protected).expect("protected root");
@@ -1412,11 +1442,14 @@ fn the_production_verifier_object_accepts_the_installing_user_with_a_restricted_
     set_dacl_sddl(&script, INSTALL_ROOT_SDDL).expect("script ACL");
     set_dacl_sddl(&protected, INSTALL_ROOT_SDDL).expect("root ACL");
 
-    let resolved = validate_verifier_script_object(&script, &protected)
-        .expect("the installing user owns the protected root and its DACL is restricted");
+    let error = validate_verifier_script_object(&script, &protected)
+        .expect_err("an interactive user owner must not be trusted");
 
-    assert_eq!(resolved, std::fs::canonicalize(&script).expect("canonical"));
-    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        error.to_string().contains("O:BA") || error.to_string().contains("owner"),
+        "{error}"
+    );
+    cleanup_protected(&root);
 }
 
 #[test]
@@ -1467,9 +1500,14 @@ fn the_script_verifier_uses_system32_cwd_and_sanitized_environment() {
         warnings[0].eq_ignore_ascii_case(&system.system_directory.to_string_lossy()),
         "cwd must be System32: {warnings:?}"
     );
-    assert_eq!(Path::new(&warnings[1]), fixture.zip);
-    assert!(
-        Path::new(&warnings[2]).ends_with("install-root"),
+    assert_eq!(
+        Path::new(&warnings[1]),
+        fixture.staging.join("package.zip"),
+        "the verifier receives the immutable staged archive: {warnings:?}"
+    );
+    assert_eq!(
+        Path::new(&warnings[2]),
+        fixture.staging.join("install-root"),
         "InstallRoot must be the staged document root: {warnings:?}"
     );
     assert!(
@@ -1595,24 +1633,110 @@ fn the_script_verifier_decodes_oem_stdout_for_a_non_ascii_package_path() {
         return;
     }
     let fixture = ScriptFixture::new("script-non-ascii");
-    let non_ascii = fixture.root.join("пакет");
-    std::fs::create_dir_all(&non_ascii).expect("non-ASCII directory");
-    let package = non_ascii.join("WinDivert-пакет.zip");
-    std::fs::copy(&fixture.zip, &package).expect("non-ASCII package");
-    let verifier = fixture.verifier();
+    let staging = fixture.root.join("временный");
+    std::fs::create_dir_all(&staging).expect("non-ASCII staging");
+    let verifier = ScriptWindivertVerifier::for_test(
+        fixture.script.clone(),
+        fixture.protected.clone(),
+        staging.clone(),
+    )
+    .expect("test verifier");
 
     let verified = verifier
-        .verify(&package, &fixture.anchor)
-        .expect("OEM-decoded stdout must parse a non-ASCII package path");
+        .verify(&fixture.zip, &fixture.anchor)
+        .expect("OEM-decoded stdout must parse a non-ASCII staging path");
 
     assert_eq!(verified.kind, WindivertPackageKind::Zip);
     assert!(
         verified
             .warnings()
             .iter()
-            .any(|warning| warning == &package.to_string_lossy()),
+            .any(|warning| warning.contains("временный")),
         "non-ASCII stdout fields must survive OEM decoding: {:?}",
         verified.warnings()
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
+fn an_unknown_anchor_preserves_files_and_the_record() {
+    let fixture = Fixture::new("unknown-anchor");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    let mut record: WindivertInstallRecord =
+        read_windivert_record(&fixture.record_path()).expect("record");
+    record.package_sha256 = Some("f".repeat(64));
+    std::fs::write(
+        fixture.record_path(),
+        serde_json::to_vec_pretty(&record).expect("tampered record"),
+    )
+    .expect("tampered record");
+
+    let error = uninstall_windivert(&fixture.install_root, &fixture.data_root)
+        .expect_err("an unknown anchor must not authorize deletion");
+    assert!(error.to_string().contains("anchor history"), "{error}");
+    assert!(fixture.record_path().is_file());
+    for name in INSTALL_FILES {
+        assert!(fixture.install_file(name).is_file(), "{name} is preserved");
+    }
+}
+
+#[test]
+fn a_lowercase_anchor_thumbprint_is_accepted() {
+    let fixture = ScriptFixture::new("lowercase-thumbprint");
+    let mut anchor = fixture.anchor.clone();
+    anchor.x64.publisher_thumbprint = anchor.x64.publisher_thumbprint.to_ascii_lowercase();
+    let verifier = fixture.verifier();
+    verifier
+        .verify(&fixture.zip, &anchor)
+        .expect("thumbprint comparison is case-insensitive");
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+#[test]
+fn stale_staging_directories_are_reaped_only_when_known() {
+    let root = temp_dir("stale-staging");
+    std::fs::create_dir_all(&root).expect("data root");
+    let empty = root.join("adpi-windivert-stage-empty");
+    std::fs::create_dir(&empty).expect("empty stale stage");
+    reap_stale_staging_directories(&root).expect("empty stale stage is reaped");
+    assert!(!empty.exists());
+
+    let unknown = root.join("adpi-windivert-stage-unknown");
+    std::fs::create_dir(&unknown).expect("unknown stale stage");
+    std::fs::write(unknown.join("Foreign.txt"), b"not ours").expect("foreign file");
+    let error =
+        reap_stale_staging_directories(&root).expect_err("unknown contents must not be deleted");
+    assert!(error.to_string().contains("unknown entry"), "{error}");
+    assert!(unknown.join("Foreign.txt").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_source_swap_after_archive_copy_cannot_change_the_staged_bytes() {
+    let fixture = ScriptFixture::new("archive-copy-immutable");
+    let copy = fixture.root.join("immutable.zip");
+    copy_archive_capped(&fixture.zip, &copy, 256 * 1024 * 1024).expect("archive copy");
+    let original = std::fs::read(&copy).expect("copied archive");
+    std::fs::write(&fixture.zip, b"swapped source after copy").expect("source swap");
+    assert_eq!(
+        std::fs::read(&copy).expect("staged archive survives"),
+        original,
+        "the staged archive must not follow the swapped source"
+    );
+}
+
+#[test]
+fn zip_entry_and_expansion_limits_are_enforced_before_extraction() {
+    let fixture = ScriptFixture::new("zip-limits");
+    let error = inspect_zip_limits(&fixture.zip, 0, 256 * 1024 * 1024)
+        .expect_err("zero entry cap rejects the archive");
+    assert!(error.to_string().contains("entries"), "{error}");
+    let error = inspect_zip_limits(&fixture.zip, 4096, 1)
+        .expect_err("one-byte expansion cap rejects the archive");
+    assert!(error.to_string().contains("expands"), "{error}");
 }

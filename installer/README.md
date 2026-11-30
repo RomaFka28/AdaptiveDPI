@@ -76,7 +76,8 @@ loader self-test и запись `windivert.json` реализованы. Офи
   перехватывать. Распакованный ZIP в профиле пользователя не подходит:
   `current_exe().parent()` — это каталог CLI, а не создаваемый install root.
   Write/delete ACE в CLI-каталоге разрешены только
-  SYSTEM/Administrators/TrustedInstaller; owner может быть installing admin.
+  SYSTEM/Administrators/TrustedInstaller; owner должен быть O:BA или O:SY,
+  interactive user owner отклоняется.
 - Verifier проверяет archive SHA-256/size до extraction, DLL/SYS/LICENSE/NOTICE/
   SOURCE-OFFER, Authenticode SYS и publisher thumbprint. Extraction идёт в
   protected staging; установленные destination-хеши проверяются до loader
