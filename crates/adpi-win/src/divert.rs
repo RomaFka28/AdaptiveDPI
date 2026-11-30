@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 use adpi_config::ServiceConfig;
 use adpi_core::metric_names::ADAPTER_QUEUE_DROP_METRIC;
 use adpi_core::{Metrics, PacketSink, PacketSource};
-use adpi_model::{PacketAddr, PacketDirection, PacketRecord};
+use adpi_model::{PacketAddr, PacketRecord};
 
 use crate::addr;
 use crate::binding::{
@@ -1102,11 +1102,8 @@ fn absorb_recv(
         // not an observation queue: it is removed by the exact-match send and
         // is reinjected if close happens while the packet is still in flight.
         // Overflow and impostor/loopback packets stay on the immediate
-        // adapter-direct path above, even when they arrive inbound.
-        if packet.addr.direction == PacketDirection::Inbound {
-            channel.pending.push(packet.clone());
-            return Absorbed::Done(Ok(Some(packet)));
-        }
+        // adapter-direct path above, even when they arrive inbound. Outbound and
+        // inbound share this path; direction only changes the send address.
         channel.pending.push(packet.clone());
         return Absorbed::Done(Ok(Some(packet)));
     }

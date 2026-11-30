@@ -10,7 +10,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ($Publish) {
-    throw 'Publication is disabled until the owner approves the tag, signing policy, installer gates and the remaining release checklist items.'
+    throw 'Publication is disabled until the owner approves the tag, signing policy, installer/downloader and the remaining release checklist items.'
 }
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -353,12 +353,12 @@ try {
     $blockedLines = @(
         "AdaptiveDPI $Version release candidate. Publication is disabled.",
         'UNSIGNED: release.json carries the placeholder attestation signature; no release key exists and no signature is verified anywhere.',
-        'BLOCKED: installer is not implemented.',
+        'BLOCKED: official WinDivert package downloader is not implemented; installation accepts only a local ZIP supplied through ADPI_WINDIVERT_PACKAGE.',
+        'BLOCKED: release signing and publication are not enabled: no pinned release public key exists and publication stays disabled.',
         'Assets: executable names are limited to adpi-cli.exe (required) and adpi-service.exe; the set is whatever the current cargo build reports, plus service.toml, domains.toml and strategies.toml.',
-        'BLOCKED: WinDivert trust anchor is pinned; installer wiring is pending.',
-        'BLOCKED: LGPL notice and source offer for WinDivert are not shipped.',
+        'BLOCKED: real admin install/uninstall and live driver gates have not run on a real service.',
+        'BLOCKED: loopback self-test, queue overflow and runtime/soak gates have not run.',
         'BLOCKED: HTTPS release transport and production attestation trust are FailClosedTrust stubs.',
-        'BLOCKED: real WinDivert/service/pipe/runtime gates have not run.',
         'See docs/security-review.md and docs/release-checklist.md.'
     )
     [System.IO.File]::WriteAllText(
@@ -386,4 +386,4 @@ catch {
 }
 
 Write-Output "Prepared unsigned release assets in $dist"
-Write-Output 'Publication remains disabled until the signature, installer, WinDivert trust anchor, licence notices and runtime gates are approved.'
+Write-Output 'Publication remains disabled until signing, the official downloader, admin/live/loopback/runtime gates and the remaining checklist items are approved.'

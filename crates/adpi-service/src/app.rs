@@ -836,12 +836,18 @@ impl SelectionView {
     }
 
     /// Renders only the admin confirmation summary, never the domain list.
+    ///
+    /// The empty list is a deliberate omission, not truncation: truncated stays
+    /// false and details_omitted says why the list is empty. Reporting
+    /// truncated=true here would claim data was cut for size when the caller
+    /// never asked for the details.
     fn summary_json(&self) -> Value {
         json!({
             "auto_switch": self.auto_switch,
             "domains": [],
             "total_domains": self.total_domains,
-            "truncated": self.total_domains > 0,
+            "truncated": false,
+            "details_omitted": self.total_domains > 0,
         })
     }
 }
@@ -2040,5 +2046,38 @@ impl App for ServiceApp {
     fn shutdown(&self) -> AppResult {
         self.service_shutdown().map_err(Self::lifecycle_error)?;
         Ok(json!({ "status": "shutdown_requested" }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DomainSelectionView, SelectionView};
+    use serde_json::json;
+
+    #[test]
+    fn summary_json_reports_omitted_details_instead_of_truncation() {
+        let empty = SelectionView::new(false, Vec::new()).summary_json();
+        assert_eq!(empty["domains"], json!([]));
+        assert_eq!(empty["truncated"], json!(false));
+        assert_eq!(empty["details_omitted"], json!(false));
+
+        let populated = SelectionView::new(
+            true,
+            vec![DomainSelectionView {
+                domain: "example.com".to_owned(),
+                active_strategy: Some("tls_split".to_owned()),
+                last_switch_reason: None,
+                switches: 0,
+            }],
+        )
+        .summary_json();
+        assert_eq!(populated["domains"], json!([]));
+        assert_eq!(populated["total_domains"], json!(1));
+        assert_eq!(
+            populated["truncated"],
+            json!(false),
+            "an intentionally empty confirmation list is not truncation"
+        );
+        assert_eq!(populated["details_omitted"], json!(true));
     }
 }

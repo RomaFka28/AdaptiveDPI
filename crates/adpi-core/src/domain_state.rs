@@ -348,9 +348,16 @@ impl DomainState {
     ///
     /// Используется, когда администратор выключил auto_switch: активная
     /// стратегия остаётся той, что выбрана явной политикой, а исторические
-    /// оценки не могут её повысить. Breaker остаётся предохранителем: Open,
-    /// HalfOpen или истёкшая проба дают Direct, а не Apply. Это не переключение,
-    /// а отказ от применения заблокированной стратегии.
+    /// оценки не могут её повысить. Breaker остаётся предохранителем: пока
+    /// Open или в полёте half-open проба, решение — Direct. Это не
+    /// переключение, а отказ от применения заблокированной стратегии.
+    ///
+    /// После истечения cooldown текущая стратегия восстанавливается: breaker
+    /// готов, но адаптивная half-open проба не выдаётся, потому что исходы
+    /// выключены вместе с auto_switch и никто не смог бы её закрыть. Без этого
+    /// Open/HalfOpen навсегда оставлял бы домен в Direct, пока status продолжает
+    /// называть стратегию активной. Восстановление применяет ровно ту же
+    /// стратегию, не меняет current и не расходует switch budget.
     pub(crate) fn stable_decision(&mut self, now: Duration) -> Decision {
         let Some(current) = self.current.clone() else {
             return Decision::Direct;
@@ -359,10 +366,16 @@ impl DomainState {
             return Decision::Apply(current);
         };
         breaker.refresh(now);
-        if breaker.state() == CircuitBreaker::Closed {
-            Decision::Apply(current)
-        } else {
-            Decision::Direct
+        match breaker.state() {
+            CircuitBreaker::Closed => Decision::Apply(current),
+            CircuitBreaker::HalfOpen if breaker.ready(now) => {
+                // Cooldown is over and no probe is in flight. Record the
+                // recovery as a success for this strategy only: the gate is
+                // off, so no adaptive decision is permitted.
+                breaker.record_success(now);
+                Decision::Apply(current)
+            }
+            CircuitBreaker::Open(_) | CircuitBreaker::HalfOpen => Decision::Direct,
         }
     }
 

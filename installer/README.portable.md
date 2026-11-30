@@ -111,9 +111,10 @@ Owner SID разрешается как `ADPI_OWNER_SID` → доверенны�
 ## Ограничение: live driver window
 
 Служба содержит production data path и при старте ищет `WinDivert.dll` и
-`WinDivert64.sys` в своём install root (`%ProgramFiles%\AdaptiveDPI`). Текущий
-installer эти файлы не копирует: они попадают туда только из отдельного
-opt-in WinDivert ZIP (Task 15). Поэтому `install` + `start` без этих файлов
+`WinDivert64.sys` в своём install root (`%ProgramFiles%\AdaptiveDPI`). Без
+`ADPI_WINDIVERT_PACKAGE` установщик эти файлы не копирует; с заданным
+проверенным локальным opt-in WinDivert ZIP (Task 15) он копирует DLL/SYS/
+LICENSE/NOTICE/SOURCE-OFFER в install root. Поэтому `install` + `start` без этих файлов
 завершается ошибкой старта службы, а `status` не показывает `attached`/`loaded`.
 При успешном старте `status` отдаёт `pipeline=attached`, `windivert=loaded`,
 `driver_composition=true`; `applied=true` только когда версия store совпадает с

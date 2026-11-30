@@ -822,6 +822,15 @@ where
         }
     }
 
+    /// Возвращает monotonic время для замены policy controller'а.
+    ///
+    /// None означает панику clock: вызывающий не должен подменять время нулём,
+    /// иначе dwell и TTL домена выглядели бы ложно истёкшими.
+    #[must_use]
+    pub fn monotonic_now(&self) -> Option<Duration> {
+        self.clock_now()
+    }
+
     /// Возвращает wall clock для аудита и проверки свежести resolver.
     ///
     /// Паника clock означает, что время неизвестно, поэтому возвращается None,
@@ -1995,9 +2004,11 @@ mod tests {
             pipeline.config.strategy(&split).is_some(),
             "the removed strategy is retained while a pin references it"
         );
-        pipeline
-            .controller_mut()
-            .replace_policy(SelectionPolicy::default(), BTreeMap::new());
+        pipeline.controller_mut().replace_policy(
+            SelectionPolicy::default(),
+            BTreeMap::new(),
+            Duration::ZERO,
+        );
 
         assert!(matches!(
             pipeline.run_next().expect("pinned SYN"),
@@ -2037,9 +2048,11 @@ mod tests {
         // the registry no longer contains a profile for it.
         let mut late_candidates = BTreeMap::new();
         late_candidates.insert(domain, vec![split]);
-        pipeline
-            .controller_mut()
-            .replace_policy(SelectionPolicy::default(), late_candidates);
+        pipeline.controller_mut().replace_policy(
+            SelectionPolicy::default(),
+            late_candidates,
+            Duration::ZERO,
+        );
         assert!(matches!(
             pipeline.run_next().expect("late SYN"),
             PipelineStep::Forwarded(_)

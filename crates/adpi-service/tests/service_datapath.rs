@@ -342,6 +342,22 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
     .result
     .expect("auto-switch enable succeeds on an attached data path");
     assert_eq!(enabled["auto_switch"], serde_json::json!(true));
+    assert_eq!(
+        enabled["selection"]["domains"],
+        serde_json::json!([]),
+        "the confirmation summary deliberately omits the domain list"
+    );
+    assert_eq!(enabled["selection"]["total_domains"], serde_json::json!(1));
+    assert_eq!(
+        enabled["selection"]["truncated"],
+        serde_json::json!(false),
+        "omitting a list on purpose is not truncation"
+    );
+    assert_eq!(
+        enabled["selection"]["details_omitted"],
+        serde_json::json!(true),
+        "the summary must say that details were omitted"
+    );
 
     let snapshot = status(app.as_ref());
     assert_eq!(

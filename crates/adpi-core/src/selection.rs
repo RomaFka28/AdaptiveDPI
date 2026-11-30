@@ -1094,16 +1094,16 @@ impl SelectorController {
     /// Так заменяется живой policy snapshot: новые потоки видят новый набор
     /// кандидатов, а уже привязанные доигрывают свою стратегию до
     /// complete_handshake или pin TTL. Домены и история наблюдений остаются.
+    ///
+    /// `now` — время самой замены из clock пакетного потока, а не время
+    /// последнего решения: иначе last_seen домена сдвинулся бы назад, а
+    /// починенная стратегия получила бы dwell, уже истёкший к моменту swap.
     pub fn replace_policy(
         &mut self,
         policy: SelectionPolicy,
         candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+        now: Duration,
     ) {
-        let now = self
-            .last_now
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unwrap_or(Duration::ZERO);
         {
             let mut selector = self
                 .selector

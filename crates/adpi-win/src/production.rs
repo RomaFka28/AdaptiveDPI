@@ -1447,10 +1447,18 @@ fn apply_pending_policy<Source, Sink>(
     let Some((generation, version, skipped_rules, policy)) = live.pending() else {
         return;
     };
+    // The swap time comes from the packet thread clock, not from the last
+    // decision: a config apply can arrive long after the last packet and must
+    // not move last_seen backwards or restart dwell at a stale instant. A
+    // clock panic leaves the snapshot pending for the next packet instead of
+    // claiming it was installed.
+    let Some(now) = pipeline.monotonic_now() else {
+        return;
+    };
     pipeline.replace_config(policy.pipeline);
     pipeline
         .controller_mut()
-        .replace_policy(policy.selection, policy.candidates);
+        .replace_policy(policy.selection, policy.candidates, now);
     live.mark_applied(generation, version, skipped_rules);
 }
 
