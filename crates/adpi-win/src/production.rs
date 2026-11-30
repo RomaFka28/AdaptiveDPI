@@ -145,11 +145,13 @@ const POLICY_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 /// Bounded cadence of the packet-loop maintenance pass.
 ///
 /// The pass scans pending handshakes and abandoned ClientHello reassemblies at
-/// most once per second, matching the pipeline's own per-packet reap gate. A
-/// fully idle loop still cannot tick while it is blocked in a driver recv:
-/// the pass runs on the next loop iteration after the first packet returns, or
-/// at shutdown, which accounts every remaining abandoned reassembly exactly
-/// once. Nothing is reaped retroactively on the returning packet.
+/// most once per second. It keeps its own cadence instant, independent of the
+/// pipeline's per-packet reap gate: packets arriving at or above the cadence
+/// refresh that gate on every packet and must not starve this pass. A fully
+/// idle loop still cannot tick while it is blocked in a driver recv: the pass
+/// runs on the next loop iteration after the first packet returns, or at
+/// shutdown, which accounts every remaining abandoned reassembly exactly once.
+/// Nothing is reaped retroactively on the returning packet.
 pub const HANDSHAKE_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Caller-supplied production data path inputs.
@@ -440,6 +442,15 @@ pub trait DataPathFactory {
     /// is covered by stop's join-error path.
     fn packet_thread_hook(&self) -> Box<dyn FnOnce() + Send + 'static> {
         Box::new(|| ())
+    }
+
+    /// Test-only seam: makes the next strategy transform panic.
+    ///
+    /// Production returns false and never reads it. Tests override it to drive
+    /// the real transform-panic fail-open path through the composition. The
+    /// pipeline side of this seam exists only in debug builds.
+    fn transform_panic_for_test(&self) -> bool {
+        false
     }
 
     /// Runs the pipeline job on a new thread.
@@ -1319,6 +1330,8 @@ where
     } = opened;
     let shutdown = Arc::clone(&state);
     let hook = factory.packet_thread_hook();
+    #[cfg(debug_assertions)]
+    let transform_panic_for_test = factory.transform_panic_for_test();
     let job_live = Arc::clone(&live);
     let resolver = control.resolver.clone();
     let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
@@ -1355,6 +1368,10 @@ where
                 resolver,
             )
             .with_controller(controller);
+            #[cfg(debug_assertions)]
+            if transform_panic_for_test {
+                pipeline = pipeline.with_test_transform_panic();
+            }
             job_live.mark_applied(generation, version, skipped_rules);
             run_packet_loop(&mut pipeline, &state, &job_live);
         }));

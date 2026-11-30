@@ -430,6 +430,7 @@ struct FakeFactory {
     panic_on_close: bool,
     panic_before_loop: bool,
     panic_in_job: bool,
+    transform_panic: bool,
     sink_failure_sets_sticky: bool,
     close_outcome: CloseOutcome,
     close_gate: Option<Arc<CloseGate>>,
@@ -453,6 +454,7 @@ impl FakeFactory {
             panic_on_close: false,
             panic_before_loop: false,
             panic_in_job: false,
+            transform_panic: false,
             sink_failure_sets_sticky: true,
             close_outcome: CloseOutcome::Closed,
             close_gate: None,
@@ -472,6 +474,10 @@ impl DataPathFactory for FakeFactory {
     type Loader = FakeLoader;
     type Source = FakeSource;
     type Sink = FakeSink;
+
+    fn transform_panic_for_test(&self) -> bool {
+        self.transform_panic
+    }
 
     fn packet_thread_hook(&self) -> Box<dyn FnOnce() + Send + 'static> {
         let panic_in_job = self.panic_in_job;
@@ -842,6 +848,54 @@ fn a_transform_fail_open_delivers_the_original_exactly_once() {
         1,
         "the delivered original counts once"
     );
+    assert_eq!(counter(&metrics, "pipeline.injected"), 0);
+    assert_eq!(counter(&metrics, "pipeline.fail_open.failed"), 0);
+    drop(data_path);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_transform_panic_fails_open_with_exactly_one_original_send() {
+    let mut factory = FakeFactory::new();
+    factory.transform_panic = true;
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("discord.com", 51_515, 1);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+    wait_for_counter(&metrics, "pipeline.fail_open.transform_panic", 1);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !factory
+        .sent()
+        .iter()
+        .any(|packet| packet.bytes == hello.bytes)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let sent = factory.sent();
+    assert_eq!(
+        sent.iter()
+            .filter(|packet| packet.bytes == hello.bytes)
+            .count(),
+        1,
+        "a panicking transform must deliver the original exactly once"
+    );
+    assert_eq!(
+        counter(&metrics, "pipeline.fail_open.transform_panic"),
+        1,
+        "the panic is counted as a transform fail-open, not retried"
+    );
+    assert_eq!(
+        counter(&metrics, "pipeline.fail_open.transform"),
+        0,
+        "a panic is not an inert transform fail-open"
+    );
+    assert_eq!(counter(&metrics, "pipeline.fail_open"), 1);
+    assert_eq!(counter(&metrics, "adapter.fail_open"), 1);
     assert_eq!(counter(&metrics, "pipeline.injected"), 0);
     assert_eq!(counter(&metrics, "pipeline.fail_open.failed"), 0);
     drop(data_path);

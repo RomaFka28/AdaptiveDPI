@@ -27,8 +27,9 @@
 //! только для настоящих потерь. Потеря — пакет, возвращённый драйвером после
 //! close, неудачная переинжекция очереди при close и неудачная direct-отправка
 //! вытесненного, impostor- или loopback-пакета: он уже изъят у драйвера и
-//! вернуть его нечем. Успешная direct-отправка вытесненного пакета потерей не
-//! считается.
+//! вернуть его нечем. Очередь, потерянная из-за close-timeout, тоже считается:
+//! каждая запись, которую уже нельзя переинжектировать, — настоящая потеря.
+//! Успешная direct-отправка вытесненного пакета потерей не считается.
 //!
 //! Мьютекс состояния **не** удерживается во время блокирующего
 //! `WinDivertRecv`: `close` из другого потока сначала вызывает
@@ -598,6 +599,7 @@ impl Shared {
                 // и не удерживается в памяти.
                 let lost = u64::try_from(channel.pending.len()).unwrap_or(u64::MAX);
                 channel.stats.lost_after_close += lost;
+                count_lost_packets(&channel, lost);
                 channel.pending.clear();
                 channel.stats.close_timeouts += 1;
                 channel.closing = false;
@@ -1041,13 +1043,24 @@ enum Absorbed {
 /// неудачная direct-отправка вытесненного/impostor/loopback пакета. Успешная
 /// overflow-direct пытается вернуть пакет в сеть и потерей не является.
 fn count_lost_packet(channel: &Channel) {
+    count_lost_packets(channel, 1);
+}
+
+/// Публикует несколько настоящих потерь одним обращением к sink.
+///
+/// Нужен для close-timeout: вся очередь, которая уже не может быть
+/// переинжектирована, учитывается одним вызовом, а не молча очищается.
+fn count_lost_packets(channel: &Channel, count: u64) {
+    if count == 0 {
+        return;
+    }
     let Some(metrics) = &channel.metrics else {
         return;
     };
     // Метрики — внешний порт: паника sinks не должна разворачивать recv/close
     // и оставлять мьютекс состояния отравленным на середине учёта пакета.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        metrics.increment(ADAPTER_QUEUE_DROP_METRIC, 1);
+        metrics.increment(ADAPTER_QUEUE_DROP_METRIC, count);
     }));
 }
 
@@ -1552,6 +1565,43 @@ mod tests {
         assert!(channel.pending.is_empty());
         assert_eq!(channel.stats.reinjected_on_close, 0);
         assert_eq!(counter.queue_drops(), 1);
+    }
+
+    #[test]
+    fn a_close_timeout_counts_every_pending_packet_as_a_queue_drop() {
+        let counter = Arc::new(CountingMetrics::default());
+        let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
+        let mut channel = channel_with(Some(metrics), false, false);
+        // A recv that never leaves the driver: close gives up after the
+        // fail-open budget while the pending queue is still unreturned.
+        channel.recv_in_flight = true;
+        for _ in 0..3 {
+            channel
+                .pending
+                .push(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
+        }
+        let shared = Shared {
+            inner: Mutex::new(channel),
+            settled: Condvar::new(),
+            sticky_close_failure: AtomicBool::new(false),
+        };
+
+        let started = Instant::now();
+        assert_eq!(shared.close_shared(), CloseOutcome::Failed);
+        assert!(
+            started.elapsed() >= CLOSE_WAIT_TIMEOUT,
+            "close must exhaust the fail-open budget before giving up"
+        );
+
+        let channel = shared.lock();
+        assert_eq!(channel.stats.lost_after_close, 3);
+        assert_eq!(channel.stats.close_timeouts, 1);
+        assert_eq!(
+            counter.queue_drops(),
+            3,
+            "every pending packet lost to the close timeout is a real loss"
+        );
+        assert!(channel.pending.is_empty(), "the lost queue is not retained");
     }
 
     #[test]
