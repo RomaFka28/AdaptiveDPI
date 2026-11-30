@@ -20,27 +20,34 @@ use adpi_win::installer::SERVICE_BINARY_FILE;
 use adpi_win::installer_windows::{
     apply_windivert_plan_with_hook_for_test, cleanup_empty_directory_for_test,
     cleanup_staging_with_hook_for_test, copy_archive_capped,
-    create_protected_staging_directory_for_test, create_secured_directory, decode_code_page_strict,
-    inspect_zip_limits, reap_stale_staging_directories, remove_stage_if_identity_for_test,
-    set_dacl_sddl, stage_creator_is_alive_for_test, stage_identity_for_test,
-    stage_ownership_for_test, validate_local_path_with_drive_type_for_test,
-    ScriptWindivertVerifier, INSTALL_ROOT_SDDL, STAGING_ROOT_SDDL,
+    create_protected_staging_directory_for_test,
+    create_protected_staging_directory_with_identity_failure_for_test, create_secured_directory,
+    decode_code_page_strict, inspect_zip_limits, reap_stale_staging_directories,
+    remove_stage_if_identity_for_test, set_dacl_sddl, stage_creator_is_alive_for_test,
+    stage_identity_for_test, stage_ownership_for_test,
+    validate_local_path_with_drive_type_for_test, ScriptWindivertVerifier, INSTALL_ROOT_SDDL,
+    STAGING_ROOT_SDDL,
 };
 use adpi_win::installer_windows::{
     create_protected_staging_directory, pinned_windivert_trust_anchor, plan_windivert_uninstall,
+    plan_windivert_uninstall_for_production_with_hook_for_test,
     plan_windivert_uninstall_with_hook_for_test, read_path_security, read_windivert_record,
     reap_stale_staging_roots, resolve_system_powershell, sha256_bytes_hex, sha256_file_hex,
     system_powershell, system_powershell_path, uninstall_windivert,
     uninstall_windivert_with_anchor, validate_ancestor_path, validate_verifier_script_object,
     verifier_acl_policy, verify_archive_pin, write_windivert_record_with_fault, PathAce,
-    RecordWriteFault, VerifiedWindivertFile, VerifiedWindivertPackage, WindivertInstallOptions,
-    WindivertInstallRecord, WindivertInstaller, WindivertPackageKind, WindivertPackageVerifier,
-    WindivertSelfTest, WindivertTrustAnchor, WINDIVERT_DLL_FILE, WINDIVERT_LICENSE_FILE,
-    WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT, WINDIVERT_RECORD_FILE,
-    WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT, WINDIVERT_SYS_FILE,
+    RecordWriteFault, VerifiedWindivertFile, VerifiedWindivertPackage, WindivertFileRecord,
+    WindivertInstallOptions, WindivertInstallRecord, WindivertInstaller, WindivertPackageKind,
+    WindivertPackageVerifier, WindivertSelfTest, WindivertTrustAnchor, WINDIVERT_DLL_FILE,
+    WINDIVERT_LICENSE_FILE, WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT, WINDIVERT_RECORD_FILE,
+    WINDIVERT_RECORD_SCHEMA_VERSION, WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT,
+    WINDIVERT_SYS_FILE,
 };
 use windows_sys::Win32::Globalization::{
     MultiByteToWideChar, WideCharToMultiByte, CP_OEMCP, CP_UTF8,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 use adpi_win::ServiceControlError;
@@ -2497,7 +2504,7 @@ fn a_replacement_at_the_stage_path_survives_staging_cleanup() {
     let parent = temp_dir("stage-cleanup-replacement");
     std::fs::create_dir_all(&parent).expect("staging parent");
     let stage = create_protected_staging_directory(&parent).expect("protected stage");
-    let identity = stage.identity().expect("stage identity");
+    let identity = stage.identity();
     let path = stage.path().to_path_buf();
     drop(stage);
     let moved = parent.join("moved");
@@ -2526,13 +2533,14 @@ fn staging_cleanup_holds_the_handle_through_lock_release() {
     let move_target_for_hook = move_target.clone();
     let mut points = Vec::new();
 
-    let removed = cleanup_staging_with_hook_for_test(&path, Some(lock), identity, |point: u8| {
-        points.push(point);
-        assert!(
-            std::fs::rename(&path_for_hook, &move_target_for_hook).is_err(),
-            "the open root handle blocks rename at point {point}"
-        );
-    });
+    let removed =
+        cleanup_staging_with_hook_for_test(&path, Some(lock), Some(identity), |point: u8| {
+            points.push(point);
+            assert!(
+                std::fs::rename(&path_for_hook, &move_target_for_hook).is_err(),
+                "the open root handle blocks rename at point {point}"
+            );
+        });
 
     assert!(removed);
     assert_eq!(points, vec![1, 2], "both fault points are exercised");
@@ -2682,5 +2690,107 @@ fn a_late_entry_aborts_empty_root_cleanup() {
     } else {
         assert!(removed);
     }
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn an_external_share_delete_handle_keeps_the_entry_and_records() {
+    let fixture = Fixture::new("delete-pending-share");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(fixture.install_file(WINDIVERT_DLL_FILE))
+        .expect("external share-delete handle");
+
+    let report =
+        uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+            .expect("a delete-pending file is reported as preserved");
+
+    assert!(
+        report.preserved.contains(&WINDIVERT_DLL_FILE.to_owned()),
+        "a pending delete must not be reported as removed: {report:?}"
+    );
+    assert!(fixture.record_path().is_file(), "the record is retained");
+
+    drop(holder);
+    uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+        .expect("after the external handle closes the retry completes");
+    assert!(!fixture.record_path().exists());
+}
+
+#[test]
+fn a_record_replaced_between_anchor_selection_and_planning_is_rejected() {
+    let fixture = Fixture::new("production-plan-replacement");
+    let pinned = pinned_windivert_trust_anchor().expect("pinned anchor");
+    std::fs::create_dir_all(&fixture.data_root).expect("data root");
+    std::fs::create_dir_all(&fixture.install_root).expect("install root");
+    let record = WindivertInstallRecord {
+        schema_version: WINDIVERT_RECORD_SCHEMA_VERSION,
+        product: "WinDivert".to_owned(),
+        version: pinned.version.clone(),
+        package_kind: "zip".to_owned(),
+        package_sha256: Some(pinned.package_sha256.clone()),
+        package_size: Some(pinned.package_size),
+        publisher_thumbprint: pinned.x64.publisher_thumbprint.clone(),
+        files: [
+            WINDIVERT_DLL_FILE,
+            WINDIVERT_SYS_FILE,
+            WINDIVERT_LICENSE_FILE,
+            WINDIVERT_NOTICE_FILE,
+            WINDIVERT_SOURCE_OFFER_FILE,
+        ]
+        .into_iter()
+        .map(|name| WindivertFileRecord {
+            name: name.to_owned(),
+            sha256: "a".repeat(64),
+            size: 1,
+        })
+        .collect(),
+    };
+    std::fs::write(
+        fixture.record_path(),
+        serde_json::to_vec_pretty(&record).expect("record bytes"),
+    )
+    .expect("write record");
+
+    let error = plan_windivert_uninstall_for_production_with_hook_for_test(
+        &fixture.install_root,
+        &fixture.data_root,
+        |record_path| {
+            std::fs::write(record_path, b"{\"tampered\":true}")
+                .expect("replace record after anchor selection");
+            Ok(())
+        },
+    )
+    .expect_err("the plan must use the bytes read before anchor selection");
+
+    assert!(
+        error
+            .to_string()
+            .contains("changed while the uninstall plan was built"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_unreadable_stage_identity_cleans_the_directory_and_fails() {
+    let parent = temp_dir("stage-identity-failure");
+    std::fs::create_dir_all(&parent).expect("staging parent");
+
+    let error = create_protected_staging_directory_with_identity_failure_for_test(&parent)
+        .expect_err("an unreadable identity must be fatal");
+
+    assert!(error.to_string().contains("identity"), "{error}");
+    assert_eq!(
+        std::fs::read_dir(&parent).expect("parent listing").count(),
+        0,
+        "the failed stage is cleaned"
+    );
     let _ = std::fs::remove_dir_all(&parent);
 }

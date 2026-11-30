@@ -623,7 +623,7 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
         ) {
             Ok(verifier) => verifier,
             Err(error) => {
-                let expected = staging.identity();
+                let expected = Some(staging.identity());
                 let (path, lock, _identity) = staging.into_parts();
                 let _ = cleanup_staging(&path, Some(lock), expected);
                 return Err(error);
@@ -1554,7 +1554,7 @@ impl Drop for VerifiedWindivertPackage {
             let guard = self.staging_guard.take();
             let expected = guard
                 .as_ref()
-                .and_then(ProtectedStaging::identity)
+                .map(ProtectedStaging::identity)
                 .or(self.staging_identity);
             let lock = guard.map(|guard| {
                 let (_path, lock, _identity) = guard.into_parts();
@@ -2135,7 +2135,7 @@ impl ScriptWindivertVerifier {
             require_staging_root_acl(&staging)
         })();
         if let Err(error) = checked {
-            let expected = staging.identity();
+            let expected = Some(staging.identity());
             let (_path, lock, _identity) = staging.into_parts();
             let _ = cleanup_staging(&path, Some(lock), expected);
             return Err(error);
@@ -2259,7 +2259,7 @@ impl ScriptWindivertVerifier {
         let result = self.verify_with_mode_inner(package, anchor, allow_directory, &mut provided);
         if result.is_err() {
             if let Some(guard) = provided.take() {
-                let expected = guard.identity();
+                let expected = Some(guard.identity());
                 let (path, lock, _identity) = guard.into_parts();
                 let _ = cleanup_staging(&path, Some(lock), expected);
             }
@@ -2315,7 +2315,7 @@ impl ScriptWindivertVerifier {
             self.verify_staged(package, anchor, kind, &staging, &script, &mut staging_guard);
         if result.is_err() {
             if let Some(guard) = staging_guard.take() {
-                let expected = guard.identity();
+                let expected = Some(guard.identity());
                 let (path, lock, _identity) = guard.into_parts();
                 let _ = cleanup_staging(&path, Some(lock), expected);
             }
@@ -3193,7 +3193,7 @@ pub const STAGE_MARKER_PREFIX: &str = "AdaptiveDPI WinDivert staging v2";
 pub struct ProtectedStaging {
     path: PathBuf,
     _lock: StdFile,
-    identity: Option<StageIdentity>,
+    identity: StageIdentity,
 }
 
 impl ProtectedStaging {
@@ -3205,13 +3205,13 @@ impl ProtectedStaging {
 
     /// Directory identity captured at creation.
     #[must_use]
-    pub fn identity(&self) -> Option<StageIdentity> {
+    pub fn identity(&self) -> StageIdentity {
         self.identity
     }
 
     /// Splits the guard into its path, held lock and identity.
     #[must_use]
-    pub fn into_parts(self) -> (PathBuf, StdFile, Option<StageIdentity>) {
+    pub fn into_parts(self) -> (PathBuf, StdFile, StageIdentity) {
         (self.path, self._lock, self.identity)
     }
 }
@@ -3257,7 +3257,11 @@ fn open_stage_lock(stage: &Path) -> Result<StdFile, ServiceControlError> {
         })
 }
 
-fn finish_staging(path: PathBuf, protected: bool) -> Result<ProtectedStaging, ServiceControlError> {
+fn finish_staging(
+    path: PathBuf,
+    protected: bool,
+    identity_ok: bool,
+) -> Result<ProtectedStaging, ServiceControlError> {
     #[cfg(not(debug_assertions))]
     let _ = protected;
     // A protected DACL grants write access only to SYSTEM and Administrators.
@@ -3287,7 +3291,19 @@ fn finish_staging(path: PathBuf, protected: bool) -> Result<ProtectedStaging, Se
     }
     match created {
         Ok(lock) => {
-            let identity = stage_identity(&path);
+            let identity = if identity_ok {
+                stage_identity(&path)
+            } else {
+                None
+            };
+            let Some(identity) = identity else {
+                drop(lock);
+                let _ = cleanup_staging(&path, None, None);
+                return Err(io_error(format!(
+                    "the staging directory {} identity cannot be read",
+                    path.display()
+                )));
+            };
             Ok(ProtectedStaging {
                 path,
                 _lock: lock,
@@ -3315,7 +3331,7 @@ fn finish_staging(path: PathBuf, protected: bool) -> Result<ProtectedStaging, Se
 pub fn create_protected_staging_directory(
     parent: &Path,
 ) -> Result<ProtectedStaging, ServiceControlError> {
-    create_protected_staging_directory_with_hook(parent, |_| Ok(()))
+    create_protected_staging_directory_with_hook(parent, |_| Ok(()), true)
 }
 
 #[cfg(debug_assertions)]
@@ -3327,12 +3343,21 @@ pub fn create_protected_staging_directory_for_test<F>(
 where
     F: FnMut(&Path) -> Result<(), ServiceControlError>,
 {
-    create_protected_staging_directory_with_hook(parent, hook)
+    create_protected_staging_directory_with_hook(parent, hook, true)
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn create_protected_staging_directory_with_identity_failure_for_test(
+    parent: &Path,
+) -> Result<ProtectedStaging, ServiceControlError> {
+    create_protected_staging_directory_with_hook(parent, |_| Ok(()), false)
 }
 
 fn create_protected_staging_directory_with_hook<F>(
     parent: &Path,
     mut hook: F,
+    identity_ok: bool,
 ) -> Result<ProtectedStaging, ServiceControlError>
 where
     F: FnMut(&Path) -> Result<(), ServiceControlError>,
@@ -3372,7 +3397,7 @@ where
                     let _ = std::fs::remove_dir_all(&path);
                     return Err(error);
                 }
-                return finish_staging(path, true);
+                return finish_staging(path, true, identity_ok);
             }
             Err(_) if std::fs::symlink_metadata(&path).is_ok() => continue,
             Err(error) => return Err(error),
@@ -3406,7 +3431,7 @@ fn create_test_staging_directory(parent: &Path) -> Result<ProtectedStaging, Serv
             continue;
         }
         match std::fs::create_dir(&path) {
-            Ok(()) => return finish_staging(path, false),
+            Ok(()) => return finish_staging(path, false, true),
             Err(_) if std::fs::symlink_metadata(&path).is_ok() => continue,
             Err(error) => {
                 return Err(io_error(format!(
@@ -4748,32 +4773,63 @@ pub fn plan_windivert_uninstall_for_production(
     install_root: &Path,
     data_root: &Path,
 ) -> Result<WindivertUninstallPlan, ServiceControlError> {
+    plan_windivert_uninstall_for_production_with_hook(install_root, data_root, |_| Ok(()))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn plan_windivert_uninstall_for_production_with_hook_for_test<F>(
+    install_root: &Path,
+    data_root: &Path,
+    hook: F,
+) -> Result<WindivertUninstallPlan, ServiceControlError>
+where
+    F: FnMut(&Path) -> Result<(), ServiceControlError>,
+{
+    plan_windivert_uninstall_for_production_with_hook(install_root, data_root, hook)
+}
+
+fn plan_windivert_uninstall_for_production_with_hook<F>(
+    install_root: &Path,
+    data_root: &Path,
+    mut hook: F,
+) -> Result<WindivertUninstallPlan, ServiceControlError>
+where
+    F: FnMut(&Path) -> Result<(), ServiceControlError>,
+{
     let record_path = data_root.join(WINDIVERT_RECORD_FILE);
-    match std::fs::symlink_metadata(&record_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return plan_windivert_uninstall(
-                install_root,
-                data_root,
-                &pinned_windivert_trust_anchor()?,
-            )
-        }
-        Err(error) => {
-            return Err(record_error(format!(
-                "{} cannot be inspected: {error}",
+    let record_bytes = read_record_bytes_if_exists(&record_path)?;
+    let Some(record_bytes) = record_bytes else {
+        let anchor = pinned_windivert_trust_anchor()?;
+        return plan_windivert_uninstall_with_bytes(install_root, data_root, &anchor, None, |_| {
+            Ok(())
+        });
+    };
+    let record: WindivertInstallRecord =
+        serde_json::from_slice(&record_bytes).map_err(|error| {
+            record_error(format!(
+                "{} is not a valid WinDivert install record: {error}",
                 record_path.display()
-            )))
-        }
-        Ok(_) => {}
-    }
-    let record = read_windivert_record(&record_path)?;
+            ))
+        })?;
+    validate_windivert_record(&record)?;
     let anchor = anchor_for_windivert_record(&record)?;
-    plan_windivert_uninstall(install_root, data_root, &anchor)
+    hook(&record_path)?;
+    plan_windivert_uninstall_with_bytes(
+        install_root,
+        data_root,
+        &anchor,
+        Some(record_bytes),
+        |_| Ok(()),
+    )
 }
 
 /// Builds the removal plan without deleting anything.
 ///
 /// This is the preflight used before the service or Event Log is touched. It
-/// validates the record, pins and every install-root entry.
+/// validates the record, pins and every install-root entry. The record bytes
+/// are read once and the same bytes are parsed, hashed and compared with the
+/// open handle.
 ///
 /// # Errors
 ///
@@ -4784,7 +4840,9 @@ pub fn plan_windivert_uninstall(
     data_root: &Path,
     anchor: &WindivertTrustAnchor,
 ) -> Result<WindivertUninstallPlan, ServiceControlError> {
-    plan_windivert_uninstall_with_hook(install_root, data_root, anchor, |_| Ok(()))
+    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
+    let record_bytes = read_record_bytes_if_exists(&record_path)?;
+    plan_windivert_uninstall_with_bytes(install_root, data_root, anchor, record_bytes, |_| Ok(()))
 }
 
 #[cfg(debug_assertions)]
@@ -4798,28 +4856,14 @@ pub fn plan_windivert_uninstall_with_hook_for_test<F>(
 where
     F: FnMut(&Path) -> Result<(), ServiceControlError>,
 {
-    plan_windivert_uninstall_with_hook(install_root, data_root, anchor, hook)
+    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
+    let record_bytes = read_record_bytes_if_exists(&record_path)?;
+    plan_windivert_uninstall_with_bytes(install_root, data_root, anchor, record_bytes, hook)
 }
 
-fn plan_windivert_uninstall_with_hook<F>(
-    install_root: &Path,
-    data_root: &Path,
-    anchor: &WindivertTrustAnchor,
-    mut hook: F,
-) -> Result<WindivertUninstallPlan, ServiceControlError>
-where
-    F: FnMut(&Path) -> Result<(), ServiceControlError>,
-{
-    validate_windivert_anchor(anchor)?;
-    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
-    let mut plan = WindivertUninstallPlan::default();
-    match std::fs::symlink_metadata(&record_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            collect_unrecorded_entries(install_root, &[], &mut plan.preserved)?;
-            plan.preserved.sort_unstable();
-            plan.preserved.dedup();
-            return Ok(plan);
-        }
+fn read_record_bytes_if_exists(record_path: &Path) -> Result<Option<Vec<u8>>, ServiceControlError> {
+    match std::fs::symlink_metadata(record_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(record_error(format!(
                 "{} cannot be inspected: {error}",
@@ -4836,15 +4880,37 @@ where
             }
         }
     }
-    let record_bytes = std::fs::read(&record_path).map_err(|error| {
+    let bytes = std::fs::read(record_path).map_err(|error| {
         record_error(format!("{} cannot be read: {error}", record_path.display()))
     })?;
-    if record_bytes.len() as u64 > WINDIVERT_RECORD_MAX_BYTES {
+    if bytes.len() as u64 > WINDIVERT_RECORD_MAX_BYTES {
         return Err(record_error(format!(
             "{} is larger than {WINDIVERT_RECORD_MAX_BYTES} bytes",
             record_path.display()
         )));
     }
+    Ok(Some(bytes))
+}
+
+fn plan_windivert_uninstall_with_bytes<F>(
+    install_root: &Path,
+    data_root: &Path,
+    anchor: &WindivertTrustAnchor,
+    record_bytes: Option<Vec<u8>>,
+    mut hook: F,
+) -> Result<WindivertUninstallPlan, ServiceControlError>
+where
+    F: FnMut(&Path) -> Result<(), ServiceControlError>,
+{
+    validate_windivert_anchor(anchor)?;
+    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
+    let mut plan = WindivertUninstallPlan::default();
+    let Some(record_bytes) = record_bytes else {
+        collect_unrecorded_entries(install_root, &[], &mut plan.preserved)?;
+        plan.preserved.sort_unstable();
+        plan.preserved.dedup();
+        return Ok(plan);
+    };
     hook(&record_path)?;
     let record: WindivertInstallRecord =
         serde_json::from_slice(&record_bytes).map_err(|error| {
@@ -4854,6 +4920,34 @@ where
             ))
         })?;
     validate_windivert_record(&record)?;
+    if record.version != anchor.version
+        || record
+            .package_sha256
+            .as_deref()
+            .is_none_or(|hash| !hash.eq_ignore_ascii_case(&anchor.package_sha256))
+    {
+        return Err(record_error(
+            "windivert.json does not match the supplied trust anchor; recorded files and the record were preserved",
+        ));
+    }
+    match std::fs::symlink_metadata(install_root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(io_error(format!(
+                "{} cannot be inspected: {error}",
+                install_root.display()
+            )))
+        }
+        Ok(metadata) => {
+            if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(io_error(format!(
+                    "the install root {} must be a plain directory",
+                    install_root.display()
+                )));
+            }
+        }
+    }
     let (record_sha256, record_size) = sha256_bytes_hex(&record_bytes)?;
     match open_no_follow(
         &record_path,
@@ -4891,35 +4985,6 @@ where
             )));
         }
     }
-    if record.version != anchor.version
-        || record
-            .package_sha256
-            .as_deref()
-            .is_none_or(|hash| !hash.eq_ignore_ascii_case(&anchor.package_sha256))
-    {
-        return Err(record_error(
-            "windivert.json does not match the supplied trust anchor; recorded files and the record were preserved",
-        ));
-    }
-    match std::fs::symlink_metadata(install_root) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(io_error(format!(
-                "{} cannot be inspected: {error}",
-                install_root.display()
-            )))
-        }
-        Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            {
-                return Err(io_error(format!(
-                    "the install root {} must be a plain directory",
-                    install_root.display()
-                )));
-            }
-        }
-    }
-
     for file in &record.files {
         let path = install_root.join(&file.name);
         let Some(object) = open_no_follow(
@@ -5064,7 +5129,10 @@ where
         }
         hook(&path, &planned.name)?;
         delete_open_object(&object, &planned.name)?;
-        report.removed.push(planned.name);
+        match finish_delete(object, &path) {
+            DeleteOutcome::Absent => report.removed.push(planned.name),
+            DeleteOutcome::StillPresent => report.preserved.push(planned.name),
+        }
     }
     // A preserved foreign payload file keeps windivert.json: it is the
     // ownership evidence a later elevated retry needs, and deleting it would
@@ -5101,6 +5169,12 @@ where
                     }
                     hook(&record_path, WINDIVERT_RECORD_FILE)?;
                     delete_open_object(&object, WINDIVERT_RECORD_FILE)?;
+                    if finish_delete(object, &record_path) == DeleteOutcome::StillPresent {
+                        return Err(record_error(format!(
+                            "{} is still present after deletion (delete pending); retry the uninstall",
+                            record_path.display()
+                        )));
+                    }
                 }
             }
         }
@@ -5713,6 +5787,26 @@ fn delete_object_tree(path: &Path) -> bool {
         return false;
     }
     delete_open_object(&object, &path.display().to_string()).is_ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteOutcome {
+    Absent,
+    StillPresent,
+}
+
+/// Closes the delete handle and checks that the directory entry is really gone.
+///
+/// A delete-on-close disposition is only pending while another handle keeps
+/// the object open; callers must not report such an object removed or delete
+/// its ownership records.
+fn finish_delete(object: OpenedObject, path: &Path) -> DeleteOutcome {
+    drop(object);
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DeleteOutcome::Absent,
+        Err(_) => DeleteOutcome::StillPresent,
+        Ok(_) => DeleteOutcome::StillPresent,
+    }
 }
 
 fn delete_std_handle(file: &StdFile) -> bool {

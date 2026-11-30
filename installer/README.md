@@ -23,9 +23,10 @@ loader self-test и запись `windivert.json` реализованы. Офи
   соседние файлы не читают; `uninstall` работает по `install.json` и записанным
   путям, поэтому siblings ему не нужны.
 - Удаление AdaptiveDPI удаляет только записанные в windivert.json файлы
-  WinDivert.dll, WinDivert64.sys, LICENSE, NOTICE и SOURCE-OFFER, если их байты
-  совпадают с pinned anchor; чужие или изменённые файлы сохраняются и попадают
-  в preserved_files. WinDivert-компоненты, не записанные этой установкой,
+  WinDivert.dll, WinDivert64.sys и LICENSE после сверки с pinned anchor, а
+  авторские NOTICE и SOURCE-OFFER — после сверки с их hash/size в самой записи
+  windivert.json (текущий embedded-текст для старой записи не используется).
+  Чужие или изменённые файлы сохраняются и попадают в preserved_files. WinDivert-компоненты, не записанные этой установкой,
   zapret/winws, чужие службы, маршруты и DNS не трогаются. Event Log source
   AdaptiveDPI снимается только свой.
 - Ручной `sc.exe create` вне процедуры не разрешён: установка выполняется только
@@ -82,8 +83,9 @@ loader self-test и запись `windivert.json` реализованы. Офи
   SOURCE-OFFER, Authenticode SYS и publisher thumbprint. Extraction идёт в
   protected staging; установленные destination-хеши проверяются до loader
   self-test. Запись `windivert.json` хранит имена, размеры и SHA-256.
-- Uninstall удаляет только записанные WinDivert-файлы, сверяет их с pinned
-  anchor и сохраняет чужие/изменённые файлы с отчётом `preserved_files`.
+- Uninstall сверяет DLL/SYS/LICENSE с pinned anchor, а авторские NOTICE/
+  SOURCE-OFFER — с hash/size установленной записи; чужие/изменённые файлы
+  сохраняются с отчётом `preserved_files`.
 - Официальный downloader отсутствует: пакет должен быть предоставлен локально.
 
 ## Crash and manual recovery

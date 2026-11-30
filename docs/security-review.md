@@ -86,8 +86,13 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 - `WinDivert64.sys`: pinned SHA-256/size, `authenticode = Valid`,
   publisher thumbprint и file version; publisher subject только
   информационный.
-- `LICENSE`, `WinDivert-NOTICE.txt` и `WinDivert-SOURCE-OFFER.txt`:
-  pinned SHA-256/size и точные имена.
+- `LICENSE`: pinned SHA-256/size и точное имя (как DLL/SYS, сверяется с
+  anchor).
+- `WinDivert-NOTICE.txt` и `WinDivert-SOURCE-OFFER.txt`: авторские документы.
+  При установке они проверяются по текущему embedded-тексту, но для уже
+  существующей записи uninstall использует только hash/size из
+  `windivert.json`; ревизия текста не делает старую запись несовместимой, а
+  подменённый установленный файл сохраняется.
 
 ## Остаточные риски
 

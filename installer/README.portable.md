@@ -94,7 +94,7 @@ Get-Content -LiteralPath .\checksums.txt | ForEach-Object {
 | config validate | `.\adpi-cli.exe config validate .` | локальная проверка трёх TOML, exit 0; предупреждения идут в stderr |
 | config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML до IPC: неверный кандидат даёт exit 2 и `invalid_config`, не доходя до службы. Корректный кандидат служба применяет через FileConfigStore и возвращает `scope=control_plane`, `old_version`, `new_version`, `warnings`, `applied=false`. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Отказ службы (`invalid_config`, `config_unreadable`) относится к кандидату, дошедшему до IPC, и сохраняет активный снимок |
 | stop | `.\adpi-cli.exe stop` | локальный SCM, требует администратора; ждёт `stopped`, exit 0, `service state: stopped`. `sc.exe stop AdaptiveDPI` — альтернатива; `shutdown` — терминальная IPC-команда администратора, а не синоним stop |
-| uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером этой установки, записанные файлы AdaptiveDPI и WinDivert-файлы из `windivert.json`, только если их байты совпадают с pinned anchor; чужие/изменённые файлы сохраняются в `preserved_files`. Без `install.json` — `install_record`. WinDivert-компоненты, не записанные этой установкой, zapret/routes/DNS не трогаются |
+| uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером этой установки, записанные файлы AdaptiveDPI и WinDivert-файлы из `windivert.json`: DLL/SYS/LICENSE сверяются с pinned anchor, авторские NOTICE/SOURCE-OFFER — с hash/size записи; чужие/изменённые файлы сохраняются в `preserved_files`. Без `install.json` — `install_record`. WinDivert-компоненты, не записанные этой установкой, zapret/routes/DNS не трогаются |
 | update | `.\adpi-cli.exe update --check` | exit 1, `update_unavailable`: pinned release transport и verifier не подключены |
 
 Owner SID разрешается как `ADPI_OWNER_SID` → доверенный
@@ -128,7 +128,8 @@ pinned release transport и verifier. Любой результат, похож�
 системного состояния пакет не создаёт. После `install` откат —
 `.\adpi-cli.exe uninstall`: он удаляет только службу, Event Log source с маркером
 этой установки, файлы из `install.json` и записанные WinDivert-файлы из
-`windivert.json` после сверки с pinned anchor; чужие/изменённые файлы
+`windivert.json`: DLL/SYS/LICENSE после сверки с pinned anchor, авторские
+NOTICE/SOURCE-OFFER — после сверки с hash/size записи; чужие/изменённые файлы
 сохраняются и перечисляются в `preserved_files`. WinDivert-компоненты, не
 записанные этой установкой, zapret/winws, маршруты и DNS не трогаются. Когда
 updater перестанет быть заблокирован, откат обновления выполняется по
