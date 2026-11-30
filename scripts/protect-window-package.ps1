@@ -29,11 +29,15 @@
   compare the resolved final path as well as the lexical one, so a link
   spelling cannot smuggle the package into a product root or the checkout.
   ACLs are applied per object, never with a recursive icacls switch, and
-  every object is re-checked immediately before each apply: it must still
-  exist, must not have become a reparse point, and must still carry the
-  container kind, timestamps and size recorded at walk time (Fail 2 on any
-  mismatch). The re-check narrows a post-walk swap to the microseconds
-  between the check and the apply; a privileged swap inside that window is
+  immediately before each apply the whole directory chain is re-checked:
+  every ancestor directory from PackageDir down to the item's parent must
+  still be a directory, must still exist, must not have become a reparse
+  point, and must still carry the kind, timestamps and size recorded at
+  walk time, and the item itself must still exist with its own walk-time
+  identity (Fail 2 on any mismatch). An intermediate directory swapped for
+  a junction is therefore refused before the apply, not after it. The
+  re-check narrows a post-walk swap to the microseconds between the check
+  and the apply; a privileged swap inside that window is
   still not detectable by this script. Only the unprivileged same-user path
   is closed, by the re-check plus the admin-protected ancestors. After the
   DACL apply the tree is re-enumerated and any object-set change or any new
@@ -139,6 +143,19 @@ function Assert-PackageDirNotReparse([object]$Dir) {
     }
 }
 
+function Get-PathRootOrDevicePrefix([string]$Full) {
+    # GetPathRoot reports an empty root for the volume and device spellings
+    # a junction Target can carry ('\\?\Volume{GUID}\', '\\.\C:\'), and a
+    # walk without a root would start from a relative spelling and resolve
+    # against the process directory. The prefix is matched explicitly and
+    # treated as the root, so the suffix walk stays absolute.
+    $root = [System.IO.Path]::GetPathRoot($Full)
+    if (-not [string]::IsNullOrEmpty($root)) { return $root }
+    $device = [regex]::Match($Full, '^(\\\\[?.]\\(?:Volume\{[^}]*\}|[A-Za-z]:)\\)')
+    if ($device.Success) { return $device.Groups[1].Value }
+    return ''
+}
+
 function Get-ResolvedPath([string]$Path) {
     # Follow every component's reparse target (junction, symlink, volume
     # mount point) so the dangerous-target guards compare the real location,
@@ -149,7 +166,7 @@ function Get-ResolvedPath([string]$Path) {
     # stops at the cap and the residual lexical path is returned.
     $remaining = 64
     $full = [System.IO.Path]::GetFullPath($Path)
-    $root = [System.IO.Path]::GetPathRoot($full)
+    $root = Get-PathRootOrDevicePrefix $full
     if ([string]::IsNullOrEmpty($root)) { return (Get-ComparablePath $full) }
     $separator = [System.IO.Path]::DirectorySeparatorChar
     $queue = New-Object System.Collections.Queue
@@ -188,7 +205,13 @@ function Get-ResolvedPath([string]$Path) {
         }
         $target = [System.IO.Path]::GetFullPath($target)
         $remaining--
-        $targetRoot = [System.IO.Path]::GetPathRoot($target)
+        $targetRoot = Get-PathRootOrDevicePrefix $target
+        if ([string]::IsNullOrEmpty($targetRoot)) {
+            # No root component at all: keep the target spelling as the
+            # current path instead of starting a relative walk.
+            $current = $target
+            continue
+        }
         $front = @($target.Substring($targetRoot.Length).Split(
             [char[]]@([char]92, [char]47), [System.StringSplitOptions]::RemoveEmptyEntries))
         $rest = @()
@@ -241,16 +264,64 @@ function Get-ObjectFingerprint([object]$Item) {
     return ($kind + '|' + $Item.CreationTimeUtc.Ticks + '|' + $Item.LastWriteTimeUtc.Ticks + '|' + $length)
 }
 
-function Assert-ObjectUnchanged([object]$Item, [hashtable]$Fingerprints) {
-    # Re-check immediately before each per-object apply: the object must
-    # still exist, must not have become a reparse point, and must still be
-    # the object the walk saw. icacls, Get-Acl and Set-Acl all follow links
-    # by default, so without this check a junction swapped in after the walk
-    # would redirect the apply outside the package. Fail 2 on any mismatch.
-    # A handle-based apply (FILE_FLAG_OPEN_REPARSE_POINT) is impractical
-    # from this script: neither icacls nor Set-Acl accepts a handle, so the
-    # residual risk is a privileged swap in the microseconds between this
-    # check and the apply, which this script cannot detect.
+function Get-AncestorChain([string]$Path, [string]$PackageRoot) {
+    # Every directory from PackageDir down to the item's parent, deepest
+    # first. The walk records a fingerprint for each of them, so the
+    # per-apply re-check can verify the whole chain instead of only the
+    # leaf: an intermediate directory swapped for a junction redirects
+    # everything below it, including the item's own name.
+    $chain = @()
+    $root = Get-ComparablePath $PackageRoot
+    $current = [System.IO.Path]::GetDirectoryName($Path)
+    while (-not [string]::IsNullOrEmpty($current)) {
+        $comparable = Get-ComparablePath $current
+        if (-not [string]::Equals($comparable, $root, [StringComparison]::OrdinalIgnoreCase) -and
+            -not (Test-UnderPath $comparable $root)) { break }
+        $chain += $current
+        if ([string]::Equals($comparable, $root, [StringComparison]::OrdinalIgnoreCase)) { break }
+        $parent = [System.IO.Path]::GetDirectoryName($current)
+        if ([string]::IsNullOrEmpty($parent) -or
+            [string]::Equals($parent, $current, [StringComparison]::OrdinalIgnoreCase)) { break }
+        $current = $parent
+    }
+    return $chain
+}
+
+function Assert-AncestorsUnchanged([string]$Path, [string]$PackageRoot, [hashtable]$DirectoryFingerprints) {
+    # The ancestor half of the per-apply re-check. icacls, Get-Acl and
+    # Set-Acl resolve every path component, so a single swapped intermediate
+    # directory sends the apply outside the package even when the leaf name
+    # is untouched. Fail 2 on a vanished ancestor, a new reparse point or a
+    # changed walk-time identity, before the caller touches the item.
+    foreach ($ancestor in @(Get-AncestorChain $Path $PackageRoot)) {
+        $current = Get-Item -LiteralPath $ancestor -Force -ErrorAction SilentlyContinue
+        if ($null -eq $current) {
+            Fail ("protect-window-package: refusing to apply: ancestor directory disappeared after the walk: " + $ancestor) 2
+        }
+        if ($current.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            Fail ("protect-window-package: refusing to apply: ancestor directory became a reparse point after the walk: " + $ancestor) 2
+        }
+        $expected = $DirectoryFingerprints[(Get-ComparablePath $ancestor)]
+        if ($null -eq $expected -or (Get-ObjectFingerprint $current) -cne $expected) {
+            Fail ("protect-window-package: refusing to apply: ancestor directory identity changed after the walk: " + $ancestor) 2
+        }
+    }
+}
+
+function Assert-ObjectUnchanged([object]$Item, [hashtable]$Fingerprints, [hashtable]$DirectoryFingerprints, [string]$PackageRoot) {
+    # Re-check immediately before each per-object apply: every ancestor
+    # directory from PackageDir down to the item's parent, then the item
+    # itself. Each must still exist, must not have become a reparse point,
+    # and must still be the object the walk saw. icacls, Get-Acl and Set-Acl
+    # resolve every path component and follow links by default, so without
+    # this check a junction swapped in after the walk -- at the leaf or at
+    # any directory above it -- would redirect the apply outside the
+    # package. Fail 2 on any mismatch. A handle-based apply
+    # (FILE_FLAG_OPEN_REPARSE_POINT) is impractical from this script:
+    # neither icacls nor Set-Acl accepts a handle, so the residual risk is a
+    # privileged swap in the microseconds between this check and the apply,
+    # which this script cannot detect.
+    Assert-AncestorsUnchanged $Item.FullName $PackageRoot $DirectoryFingerprints
     $path = $Item.FullName
     $current = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
     if ($null -eq $current) {
@@ -442,10 +513,13 @@ $expectedAccessFile = Get-ExpectedAccess $PackageSddl ([System.Security.AccessCo
 # package before the first mutation. Every walked object donates a
 # fingerprint (kind, timestamps, size) that Assert-ObjectUnchanged re-checks
 # immediately before each per-object apply below, together with a fresh
-# reparse-point check: a swapped-in junction can no longer silently redirect
-# icacls or Set-Acl, which both follow links by default. The residual race is
-# a privileged swap in the microseconds between one re-check and its apply,
-# which this script cannot detect (see Assert-ObjectUnchanged).
+# reparse-point check. Directories are recorded separately so the same
+# re-check covers every ancestor from PackageDir down to the item's parent:
+# an intermediate directory swapped for a junction can no longer silently
+# redirect icacls or Set-Acl, which both follow links by default. The
+# residual race is a privileged swap in the microseconds between one
+# re-check and its apply, which this script cannot detect (see
+# Assert-ObjectUnchanged).
 $walk = Get-PackageItems $full
 if ($walk.Reparse.Count -gt 0) {
     $found = ($walk.Reparse | ForEach-Object { '  ' + $_.FullName }) -join [Environment]::NewLine
@@ -454,8 +528,12 @@ if ($walk.Reparse.Count -gt 0) {
 }
 $items = @($walk.Items)
 $fingerprints = @{}
+$directoryFingerprints = @{}
 foreach ($item in $items) {
     $fingerprints[$item.FullName] = Get-ObjectFingerprint $item
+    if ($item -is [System.IO.DirectoryInfo]) {
+        $directoryFingerprints[(Get-ComparablePath $item.FullName)] = Get-ObjectFingerprint $item
+    }
 }
 $verifierHash = (Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash.ToLowerInvariant()
 
@@ -470,7 +548,7 @@ $applyOrder = $items | Sort-Object { $_.FullName.Length } -Descending
 # its exit code covers a whole tree. No /C: a partial owner change must
 # fail the script, so every call's exit code is checked.
 foreach ($item in $items) {
-    Assert-ObjectUnchanged $item $fingerprints
+    Assert-ObjectUnchanged $item $fingerprints $directoryFingerprints $full
     try {
         & icacls $item.FullName /setowner $IcaclsAdministratorsSid /Q 2>&1 | Out-Null
     }
@@ -497,7 +575,7 @@ foreach ($item in $items) {
 # 3. Locked DACL from the declared SDDL (owner part O:BA agrees with step 1),
 # deepest-first so the parent is applied last.
 foreach ($item in $applyOrder) {
-    Assert-ObjectUnchanged $item $fingerprints
+    Assert-ObjectUnchanged $item $fingerprints $directoryFingerprints $full
     try {
         $acl = Get-Acl -LiteralPath $item.FullName
         $acl.SetSecurityDescriptorSddlForm($PackageSddl)
@@ -530,7 +608,7 @@ if (-not (Test-SameObjectSet $items $afterWalk.Items)) {
 $bad = @()
 $readback = @()
 foreach ($item in $items) {
-    Assert-ObjectUnchanged $item $fingerprints
+    Assert-ObjectUnchanged $item $fingerprints $directoryFingerprints $full
     $acl = Get-Acl -LiteralPath $item.FullName
     $ownerSid = Get-OwnerSid $acl
     $access = $acl.GetSecurityDescriptorSddlForm(
@@ -556,7 +634,7 @@ if ($bad.Count -gt 0) {
 # 5. Per-object icacls readback for the journal. No recursive switch here
 # either: the journal must equal the objects that were actually checked.
 foreach ($item in $items) {
-    Assert-ObjectUnchanged $item $fingerprints
+    Assert-ObjectUnchanged $item $fingerprints $directoryFingerprints $full
     try {
         $icaclsOutput = & icacls $item.FullName 2>&1
     }
