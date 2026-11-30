@@ -4,11 +4,11 @@
 //! пакет без изменений. Pipeline не знает о Windows, драйвере, сети и времени
 //! ожидания: все порты приходят из traits, поэтому тесты полностью детерминированы.
 //!
-//! Классификация может собрать домен из нескольких TCP-сегментов, но
-//! преобразование этого не поддерживает: все MVP-стратегии требуют полного
-//! TLS ClientHello или HTTP request head в одном захваченном сегменте. Такой
-//! поток уходит direct с причиной transform_unavailable_reassembled, чтобы
-//! ограничение было видно в аудите и метриках, а не выглядело ошибкой стратегии.
+//! Классификация может собрать домен из нескольких TCP-сегментов. Для одного
+//! непрерывного TLS ClientHello безопасен только TCP split последнего фрагмента:
+//! предыдущие байты уже отправлены, поэтому стратегия не может переписать их или
+//! повторно отправить собранный handshake. Остальные формы пересборки уходят
+//! direct с причиной transform_unavailable_reassembled.
 //!
 //! Новый SYN с другим ISN на переиспользованном пятикортеже считается новым
 //! соединением: запись flow, pin селектора и sticky-direct сбрасываются до
@@ -37,10 +37,15 @@ use adpi_model::{
     AuditCategory, AuditEvent, Decision, DomainName, FlowKey, PacketAddr, PacketDirection,
     PacketRecord, StrategyId,
 };
-use adpi_packet::PacketView;
-use adpi_strategies::{OutPacket, TransformPlan};
+use adpi_packet::{
+    fix_ipv4_checksum, fix_tcp_checksum, tls::client_hello_record_len, PacketView, TCP_FLAG_FIN,
+    TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
+};
+use adpi_strategies::{OutPacket, OutPacketKind, StrategyProfile, TcpSplitProfile, TransformPlan};
 
-use crate::classify::{classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, TLS_PORT};
+use crate::classify::{
+    classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
+};
 pub use crate::decision::{PipelineConfig, PipelineStep};
 use crate::flow_table::{FlowEntry, FlowTable, FlowTableConfig, FlowUpdate};
 use crate::metric_names::{
@@ -48,6 +53,88 @@ use crate::metric_names::{
     HANDSHAKE_SUCCESS_METRIC,
 };
 use crate::traits::{Clock, Controller, DomainResolver, Metrics, PacketSink, PacketSource};
+
+/// Число байтов, достаточных для проверки framing одной TLS-записи.
+const CLIENT_HELLO_PREFIX_LEN: usize = 9;
+/// Совпадает с жёстким пределом классификатора: дальнейшие фрагменты не
+/// могут завершить пересборку, а значит не должны считаться безопасными.
+const MAX_SEGMENTED_CLIENT_HELLO_FRAGMENTS: usize = 16;
+
+/// Состояние строго непрерывной пересборки одного TLS ClientHello.
+///
+/// Хранит только framing-префикс и границы сегментов: полный payload остаётся
+/// в классификаторе и используется только для выбора стратегии. Любая дыра,
+/// перестановка, повтор или перекрытие окончательно делает форму небезопасной.
+#[derive(Debug)]
+struct SegmentedClientHello {
+    origin: u32,
+    flow_first_seen: Duration,
+    next_seq: u32,
+    prefix: Vec<u8>,
+    expected_len: Option<usize>,
+    total_len: usize,
+    fragments: usize,
+    invalid: bool,
+    last_seen: Duration,
+}
+
+impl SegmentedClientHello {
+    fn new(origin: u32, flow_first_seen: Duration, now: Duration) -> Self {
+        Self {
+            origin,
+            flow_first_seen,
+            next_seq: origin,
+            prefix: Vec::new(),
+            expected_len: None,
+            total_len: 0,
+            fragments: 0,
+            invalid: false,
+            last_seen: now,
+        }
+    }
+
+    fn observe(&mut self, seq: u32, payload: &[u8], flags: u8, now: Duration) {
+        self.last_seen = now;
+        if self.invalid || payload.is_empty() {
+            return;
+        }
+        if seq != self.next_seq
+            || flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST) != 0
+            || self.fragments >= MAX_SEGMENTED_CLIENT_HELLO_FRAGMENTS
+        {
+            self.invalid = true;
+            return;
+        }
+
+        if self.prefix.len() < CLIENT_HELLO_PREFIX_LEN {
+            let take = (CLIENT_HELLO_PREFIX_LEN - self.prefix.len()).min(payload.len());
+            self.prefix.extend_from_slice(&payload[..take]);
+        }
+        if self.prefix.len() == CLIENT_HELLO_PREFIX_LEN && self.expected_len.is_none() {
+            match client_hello_record_len(&self.prefix) {
+                Ok(len) => self.expected_len = Some(len),
+                Err(_) => self.invalid = true,
+            }
+        }
+
+        self.total_len = self.total_len.saturating_add(payload.len());
+        self.next_seq = seq.wrapping_add(payload.len() as u32);
+        self.fragments += 1;
+        if self
+            .expected_len
+            .is_some_and(|expected| self.total_len > expected)
+        {
+            self.invalid = true;
+        }
+    }
+
+    fn is_safe(&self) -> bool {
+        !self.invalid
+            && self.fragments > 1
+            && self.expected_len == Some(self.total_len)
+            && self.total_len <= MAX_HANDSHAKE_BYTES
+    }
+}
 
 /// Внутренняя ошибка одной отправки: отказ sink или его паника.
 enum DeliveryError<SinkError> {
@@ -197,6 +284,7 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     flows: FlowTable,
     direct_flows: HashMap<FlowKey, DirectFlow>,
     pending_handshakes: HashMap<FlowKey, Duration>,
+    segmented_client_hellos: HashMap<FlowKey, SegmentedClientHello>,
     paused: bool,
     shutdown: bool,
 }
@@ -241,6 +329,7 @@ where
             flows,
             direct_flows: HashMap::new(),
             pending_handshakes: HashMap::new(),
+            segmented_client_hellos: HashMap::new(),
             paused: false,
             shutdown: false,
         }
@@ -273,6 +362,7 @@ where
             flows: self.flows,
             direct_flows: self.direct_flows,
             pending_handshakes: self.pending_handshakes,
+            segmented_client_hellos: self.segmented_client_hellos,
             paused: self.paused,
             shutdown: self.shutdown,
         }
@@ -317,6 +407,7 @@ where
         let Some(now) = self.clock_now() else {
             return;
         };
+        self.prune_segmented_client_hellos(now);
         let expired: Vec<FlowKey> = self
             .pending_handshakes
             .iter()
@@ -330,7 +421,22 @@ where
     }
 
     fn complete_flow(&mut self, flow: &FlowKey) {
+        self.segmented_client_hellos.remove(flow);
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.complete_flow(flow)));
+    }
+
+    /// Считает незавершённые пересборки, у которых истёк flow TTL.
+    fn prune_segmented_client_hellos(&mut self, now: Duration) {
+        let expired: Vec<FlowKey> = self
+            .segmented_client_hellos
+            .iter()
+            .filter(|(_, state)| now.saturating_sub(state.last_seen) >= self.config.flow_ttl)
+            .map(|(flow, _)| *flow)
+            .collect();
+        for flow in expired {
+            self.segmented_client_hellos.remove(&flow);
+            self.count_fail_open(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED, true);
+        }
     }
 
     /// Возвращает monotonic time, не разворачивая pipeline при панике clock.
@@ -365,6 +471,14 @@ where
             self.complete_flow(&flow);
         }
         self.pending_handshakes.clear();
+
+        // Незавершённый ClientHello уже ушёл direct по своим фрагментам, но
+        // без явного события завершения TCP это видно только при shutdown.
+        let incomplete = self.segmented_client_hellos.len();
+        self.segmented_client_hellos.clear();
+        for _ in 0..incomplete {
+            self.count_fail_open(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED, true);
+        }
     }
 
     /// Завершает handshake потока и снимает pin.
@@ -537,6 +651,14 @@ where
         let segment = segment_outcome(key.dst_port, payload);
         let incomplete = matches!(segment, SegmentOutcome::Incomplete);
         let non_domain = matches!(segment, SegmentOutcome::NonDomain);
+        self.observe_segmented_client_hello(
+            &key,
+            seq,
+            payload,
+            tcp.header.flags,
+            started,
+            &segment,
+        );
         if domain.is_none()
             && resolver_eligible
             && !payload.is_empty()
@@ -562,14 +684,20 @@ where
             return self.forward(packet);
         }
 
-        // Домен получен пересборкой нескольких сегментов: текущий сегмент не
-        // содержит полного handshake, поэтому известные стратегии применить
-        // нельзя. Причина фиксируется отдельно от transform_fail_open.
-        if self
+        // Пересборка разрешена только для одного непрерывного TLS ClientHello.
+        // HTTP, перестановки, повторы, перекрытия, лишние записи и усечённые
+        // формы остаются direct; причина отделена от transform_fail_open.
+        let reassembled = self
             .flows
             .lookup(&key, started)
             .and_then(FlowEntry::classification)
-            .is_some_and(|classification| classification.evidence.is_reassembled())
+            .is_some_and(|classification| classification.evidence.is_reassembled());
+        if reassembled
+            && !(key.dst_port == TLS_PORT
+                && self
+                    .segmented_client_hellos
+                    .get(&key)
+                    .is_some_and(SegmentedClientHello::is_safe))
         {
             return self.fail_open_direct(
                 &key,
@@ -617,7 +745,10 @@ where
         };
         let is_probe = matches!(decision, Decision::Probe(_));
         let strategy_id = match decision {
-            Decision::Direct | Decision::Quarantine(_) => return self.forward(packet),
+            Decision::Direct | Decision::Quarantine(_) => {
+                self.segmented_client_hellos.remove(&key);
+                return self.forward(packet);
+            }
             Decision::Apply(id) | Decision::Probe(id) => id,
         };
         let Some(strategy) = self.config.strategy(&strategy_id) else {
@@ -626,16 +757,43 @@ where
             return self.forward(packet);
         };
 
-        let plan = match catch_unwind(AssertUnwindSafe(|| strategy.apply(&view))) {
-            Ok(plan) => plan,
-            Err(_) => {
+        let plan = if reassembled {
+            // MVP-стратегии получают полный ClientHello в одном пакете. Для
+            // последнего фрагмента безопасен только TCP split: он не меняет
+            // TLS-bytes и не отправляет уже прошедшие фрагменты повторно.
+            let StrategyProfile::TcpSplit(profile) = &strategy.profile else {
                 return self.fail_open_direct(
                     &key,
                     &domain,
                     Some(&strategy_id),
-                    REASON_TRANSFORM_PANIC,
+                    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
                     packet,
                 );
+            };
+            match split_final_tcp_fragment(&view, profile) {
+                Some(plan) => plan,
+                None => {
+                    return self.fail_open_direct(
+                        &key,
+                        &domain,
+                        Some(&strategy_id),
+                        REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
+                        packet,
+                    );
+                }
+            }
+        } else {
+            match catch_unwind(AssertUnwindSafe(|| strategy.apply(&view))) {
+                Ok(plan) => plan,
+                Err(_) => {
+                    return self.fail_open_direct(
+                        &key,
+                        &domain,
+                        Some(&strategy_id),
+                        REASON_TRANSFORM_PANIC,
+                        packet,
+                    );
+                }
             }
         };
         if plan.is_fail_open() {
@@ -650,6 +808,7 @@ where
             self.record_decision(&key, &domain, Some(&strategy_id), reason);
             return result;
         }
+        self.segmented_client_hellos.remove(&key);
         self.pending_handshakes.insert(key, started);
         let result = self.inject(plan);
         let reason = match &result {
@@ -672,6 +831,70 @@ where
             self.pending_handshakes.remove(&key);
         }
         result
+    }
+
+    /// Наблюдает только TLS-поток, который может быть собран из фрагментов.
+    ///
+    /// Неизвестный порядок запоминается как небезопасный даже до появления
+    /// первого сегмента: классификатор умеет ждать перестановку, но мутировать
+    /// такой handshake после пересборки уже нельзя.
+    fn observe_segmented_client_hello(
+        &mut self,
+        key: &FlowKey,
+        seq: u32,
+        payload: &[u8],
+        flags: u8,
+        now: Duration,
+        segment: &SegmentOutcome,
+    ) {
+        if key.dst_port != TLS_PORT || payload.is_empty() {
+            return;
+        }
+        let Some(entry) = self.flows.lookup(key, now) else {
+            return;
+        };
+        let Some(origin) = entry.origin() else {
+            return;
+        };
+        let flow_first_seen = entry.first_seen();
+        let offset = seq.wrapping_sub(origin);
+        let classified = entry.is_classified();
+        let pending = entry.has_pending_handshake();
+
+        if self
+            .segmented_client_hellos
+            .get(key)
+            .is_some_and(|state| state.origin != origin || state.flow_first_seen != flow_first_seen)
+        {
+            self.segmented_client_hellos.remove(key);
+            self.count_fail_open(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED, true);
+        }
+        if let Some(state) = self.segmented_client_hellos.get_mut(key) {
+            state.observe(seq, payload, flags, now);
+            return;
+        }
+        if classified {
+            return;
+        }
+
+        let should_track = if offset == 0 {
+            matches!(segment, SegmentOutcome::Incomplete)
+        } else {
+            !pending
+        };
+        if !should_track {
+            return;
+        }
+        if self.segmented_client_hellos.len() >= self.config.flow_capacity {
+            self.prune_segmented_client_hellos(now);
+            if self.segmented_client_hellos.len() >= self.config.flow_capacity {
+                return;
+            }
+        }
+
+        let mut state = SegmentedClientHello::new(origin, flow_first_seen, now);
+        state.observe(seq, payload, flags, now);
+        self.segmented_client_hellos.insert(*key, state);
     }
 
     /// Сбрасывает состояние пятикортежа при новом SYN.
@@ -759,6 +982,7 @@ where
     }
 
     fn mark_direct(&mut self, key: FlowKey, origin: Option<u32>, now: Duration) {
+        self.segmented_client_hellos.remove(&key);
         if self.config.flow_capacity > 0
             && !self.direct_flows.contains_key(&key)
             && self.direct_flows.len() >= self.config.flow_capacity
@@ -909,6 +1133,88 @@ where
         }
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.observe(&event)));
     }
+}
+
+/// Делит только последний непрерывный фрагмент ClientHello.
+///
+/// Полная пересборка используется классификатором, но сюда не попадает: иначе
+/// strategy.apply повторно отправил бы уже прошедшие TCP-сегменты. TLS payload
+/// остаётся побайтово тем же, меняются только TCP-границы и sequence numbers.
+fn split_final_tcp_fragment(
+    packet: &PacketView<'_>,
+    profile: &TcpSplitProfile,
+) -> Option<TransformPlan> {
+    let tcp = packet.tcp()?;
+    if tcp.header.flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST) != 0 {
+        return None;
+    }
+    let payload = packet.tcp_payload()?;
+    let split_at = profile.split_at();
+    if split_at == 0 || split_at >= payload.len() {
+        return None;
+    }
+    let seq_offset = u32::try_from(split_at).ok()?;
+    let first = rebuild_tcp_payload(
+        packet,
+        tcp.header.seq,
+        tcp.header.flags & !TCP_FLAG_PSH,
+        &payload[..split_at],
+    )?;
+    let second = rebuild_tcp_payload(
+        packet,
+        tcp.header.seq.wrapping_add(seq_offset),
+        tcp.header.flags,
+        &payload[split_at..],
+    )?;
+    let address = *packet.addr();
+
+    Some(TransformPlan {
+        original: PacketRecord::new(packet.bytes(), address),
+        outputs: vec![
+            OutPacket {
+                bytes: first,
+                kind: OutPacketKind::Rewritten,
+                address,
+                impostor: address.impostor,
+            },
+            OutPacket {
+                bytes: second,
+                kind: OutPacketKind::Rewritten,
+                address,
+                impostor: address.impostor,
+            },
+        ],
+        fake_packets: Vec::new(),
+        seq_delta: 0,
+    })
+}
+
+/// Копирует IPv4/TCP-заголовки с опциями и пересобирает один сегмент.
+fn rebuild_tcp_payload(
+    packet: &PacketView<'_>,
+    seq: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let tcp = packet.tcp()?;
+    let ip_header_len = usize::from(packet.ipv4().header_len);
+    let tcp_header_len = usize::from(tcp.header.header_len);
+    let total_len = u16::try_from(ip_header_len + tcp_header_len + payload.len()).ok()?;
+    let tcp_start = ip_header_len;
+    let tcp_end = tcp_start.checked_add(tcp_header_len)?;
+
+    let mut rebuilt = Vec::with_capacity(usize::from(total_len));
+    rebuilt.extend_from_slice(packet.bytes().get(..ip_header_len)?);
+    rebuilt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    rebuilt.extend_from_slice(packet.bytes().get(tcp_start..tcp_end)?);
+    rebuilt[tcp_start + 4..tcp_start + 8].copy_from_slice(&seq.to_be_bytes());
+    rebuilt[tcp_start + 13] = flags;
+    rebuilt[tcp_start + 16..tcp_start + 18].copy_from_slice(&[0, 0]);
+    rebuilt.extend_from_slice(payload);
+
+    fix_ipv4_checksum(&mut rebuilt).ok()?;
+    fix_tcp_checksum(&mut rebuilt).ok()?;
+    Some(rebuilt)
 }
 
 fn packet_from_output(output: &OutPacket) -> PacketRecord {
