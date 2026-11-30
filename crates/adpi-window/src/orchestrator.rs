@@ -16,7 +16,7 @@ use crate::evidence::{
 };
 use crate::hash::FileHasher;
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
-use crate::spec::{revalidate_use_path, WindowSpec, LIVE_DISABLED_MESSAGE};
+use crate::spec::{check_use_path, revalidate_use_path, WindowSpec, LIVE_DISABLED_MESSAGE};
 use crate::state::{ServiceObservation, StateReader, WindivertState};
 use crate::status::{StatusAttempt, StatusSampler, StatusSnapshot, STATUS_SERVICE_NAME};
 use crate::text::{display_path, parse_hex_exact, sanitize, unix_now_ms};
@@ -189,6 +189,13 @@ pub trait ElevationCheck {
     fn is_elevated(&self) -> Result<bool, String>;
 }
 
+/// Configuration files the CLI install copies from its own directory.
+///
+/// The release package ships these three TOMLs next to the prebuilt
+/// binaries, and the install command reads them from the CLI directory;
+/// preflight pins them the same way it pins the service binary.
+pub const INSTALL_CONFIG_NAMES: [&str; 3] = ["service.toml", "domains.toml", "strategies.toml"];
+
 /// Canonical paths that the install command actually uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallPaths {
@@ -286,6 +293,35 @@ pub fn validated_install_paths(spec: &WindowSpec) -> Result<InstallPaths, Prefli
             "the attested binary must be <cli_dir>/adpi-service.exe, the file install copies"
                 .to_owned(),
         ));
+    }
+    // The install command copies these three TOMLs from the CLI directory
+    // alongside the service binary. Each must be a regular file directly
+    // under the canonical CLI directory: `symlink_metadata` does not follow
+    // a final-component link, so a symlink or junction leaf is rejected here
+    // instead of redirecting the install after this check.
+    for name in INSTALL_CONFIG_NAMES {
+        let path = cli_dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(PreflightError::InstallSource(format!(
+                    "the install config '{name}' under the CLI directory '{}' must be a regular file",
+                    display_path(&cli_dir)
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PreflightError::InstallSource(format!(
+                    "the install config '{name}' is missing under the CLI directory '{}'",
+                    display_path(&cli_dir)
+                )));
+            }
+            Err(error) => {
+                return Err(PreflightError::InstallSource(format!(
+                    "the install config '{name}' under the CLI directory '{}' cannot be inspected: {error}",
+                    display_path(&cli_dir)
+                )));
+            }
+        }
     }
     Ok(InstallPaths {
         cli_dir,
@@ -461,6 +497,35 @@ pub fn run_preflight(
     record: &dyn InstallRecordCheck,
 ) -> Result<PreflightReport, PreflightError> {
     let install_paths = validated_install_paths(spec)?;
+    // Point-of-use output checks mirror what the live staging creation
+    // enforces: a UNC/device/junction spelling or a missing parent must fail
+    // here, before any hash or state read, instead of deep in the window.
+    check_use_path(&spec.output_dir, "the window output directory")
+        .map_err(PreflightError::Path)?;
+    let parent = spec.output_dir.parent().ok_or_else(|| {
+        PreflightError::Path("the window output directory has no parent directory".to_owned())
+    })?;
+    match fs::symlink_metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(PreflightError::Path(format!(
+                "the window output directory parent '{}' is not a directory",
+                display_path(parent)
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PreflightError::Path(format!(
+                "the window output directory parent '{}' does not exist",
+                display_path(parent)
+            )));
+        }
+        Err(error) => {
+            return Err(PreflightError::Path(format!(
+                "the window output directory parent '{}' cannot be inspected: {error}",
+                display_path(parent)
+            )));
+        }
+    }
     for (label, path) in [
         ("WinDivert ZIP", spec.windivert_zip.as_path()),
         ("probe binary", spec.probe.as_path()),
@@ -711,9 +776,11 @@ fn run_live_impl(
     let mut start_timed_out = false;
     let mut status_before: Option<StatusSnapshot> = None;
     let mut status_after: Option<StatusSnapshot> = None;
-    // A checkpoint write is diagnostics, not a lifecycle step: it must never
-    // stop stop/uninstall/restore. Errors are collected and folded into the
-    // failure text so a checkpoint problem cannot publish a pass.
+    // A later checkpoint write is diagnostics, not a lifecycle step: it must
+    // never stop stop/uninstall/restore. Errors are collected and folded into
+    // the failure text so a checkpoint problem cannot publish a pass. The
+    // first checkpoint is the exception: without a journal on disk the
+    // window must not proceed to any hash re-check, CLI call or transition.
     let mut checkpoint_errors: Vec<String> = Vec::new();
 
     // The first pending document is on disk before any hash re-check, CLI
@@ -758,7 +825,9 @@ fn run_live_impl(
         &transitions,
         true,
     ) {
-        checkpoint_errors.push(format!("initial checkpoint: {error}"));
+        // Fatal: a window with an unwritable journal must not install, start
+        // or probe. Later checkpoints stay non-fatal so cleanup always runs.
+        return Err(LiveError::Evidence(format!("initial checkpoint: {error}")));
     }
 
     // Re-hash every input immediately before its first use: preflight hashes
@@ -923,14 +992,14 @@ fn run_live_impl(
             .poll_until_attached(spec.command_timeout, &mut status_attempts)
         {
             Ok(poll) => {
-                record_status_attempts(&mut commands, &mut counters, status_attempts);
+                record_status_attempts(&mut commands, &mut counters, status_attempts, true);
                 match verify_status_sample(&poll.document, spec, "status before probe") {
                     None => status_before = Some(poll.document),
                     Some(message) => set_failure(&mut failure, message),
                 }
             }
             Err(message) => {
-                record_status_attempts(&mut commands, &mut counters, status_attempts);
+                record_status_attempts(&mut commands, &mut counters, status_attempts, false);
                 set_failure(
                     &mut failure,
                     format!("status polling failed: {}", sanitize(&message)),
@@ -964,14 +1033,14 @@ fn run_live_impl(
         let mut status_attempts = Vec::new();
         match ports.status.sample_once(&mut status_attempts) {
             Ok(document) => {
-                record_status_attempts(&mut commands, &mut counters, status_attempts);
+                record_status_attempts(&mut commands, &mut counters, status_attempts, true);
                 match verify_status_sample(&document, spec, "status after probe") {
                     None => status_after = Some(document),
                     Some(message) => set_failure(&mut failure, message),
                 }
             }
             Err(message) => {
-                record_status_attempts(&mut commands, &mut counters, status_attempts);
+                record_status_attempts(&mut commands, &mut counters, status_attempts, false);
                 set_failure(
                     &mut failure,
                     format!("status after probe failed: {}", sanitize(&message)),
@@ -1058,12 +1127,12 @@ fn run_live_impl(
             None => failure = Some(sanitize(&message)),
         }
     }
-    let outcome = if failure.is_none() {
+    let mut outcome = if failure.is_none() {
         Outcome::Pass
     } else {
         Outcome::Fail
     };
-    let evidence = build_evidence(
+    let mut evidence = build_evidence(
         spec,
         nonce,
         started_unix_ms,
@@ -1093,12 +1162,40 @@ fn run_live_impl(
         .validate_bound(&binding)
         .map_err(|error| LiveError::Evidence(error.to_string()))?;
 
-    // Cleanup is already complete here. A failed final checkpoint is
-    // recorded in the outcome, not allowed to hide the cleanup that ran.
+    // Cleanup is already complete here. A failed final checkpoint cannot hide
+    // the cleanup that ran, but it means the window did not finish
+    // journaling: fold it into the outcome so the returned failure explains
+    // the missing pending document instead of surfacing later as a publish
+    // refusal for "failed evidence".
     let pending_path = match store.overwrite_pending(&evidence) {
         Ok(path) => path,
         Err(error) => {
-            checkpoint_errors.push(format!("final checkpoint: {error}"));
+            let message = sanitize(&format!("final checkpoint: {error}"));
+            match failure.as_mut() {
+                Some(existing) => {
+                    existing.push_str("; ");
+                    existing.push_str(&message);
+                }
+                None => failure = Some(message),
+            }
+            outcome = Outcome::Fail;
+            evidence = build_evidence(
+                spec,
+                nonce,
+                started_unix_ms,
+                ports.clock,
+                outcome,
+                failure.clone(),
+                &counters,
+                &install_report,
+                &status_before,
+                &status_after,
+                &commands,
+                &transitions,
+            );
+            evidence
+                .validate_bound(&binding)
+                .map_err(|error| LiveError::Evidence(error.to_string()))?;
             store.pending_path()
         }
     };
@@ -1245,17 +1342,23 @@ fn record_command(
 
 /// Journals one batch of status attempts as repeatable `status` commands.
 ///
-/// Every invocation counts toward `cli_commands` and a non-zero exit counts
-/// toward `cli_failures`, so the command journal mirrors the counter and a
-/// passing window must carry its polling history.
+/// Every invocation counts toward `cli_commands` so the command journal
+/// mirrors the counter and a passing window carries its polling history.
+/// Only the accepted sample of a successful batch (the attached document a
+/// poll or sample returns, always the last attempt) can count toward
+/// `cli_failures`: a superseded non-zero retry is journaled history, not a
+/// pass gate. A failed batch has no accepted sample, so it never counts;
+/// the window failure it produces already blocks a pass on its own.
 fn record_status_attempts(
     commands: &mut Vec<CliCommandRecord>,
     counters: &mut Counters,
     attempts: Vec<StatusAttempt>,
+    accepted: bool,
 ) {
-    for attempt in attempts {
+    let last = attempts.len();
+    for (index, attempt) in attempts.into_iter().enumerate() {
         counters.cli_commands = counters.cli_commands.saturating_add(1);
-        if attempt.exit_code != Some(0) {
+        if accepted && index + 1 == last && attempt.exit_code != Some(0) {
             counters.cli_failures = counters.cli_failures.saturating_add(1);
         }
         record_command(
@@ -1862,12 +1965,17 @@ mod tests {
     /// Tests queue poll/sample responses; an unattached poll response is
     /// skipped like the production sampler skips it, so a script of several
     /// unattached documents proves the bounded poll waits for attachment.
+    /// One attempt-level scripted poll: journaled attempts plus the batch result.
+    #[cfg(feature = "live-mode")]
+    type ScriptedPoll = (Vec<StatusAttempt>, Result<StatusSnapshot, String>);
+
     #[cfg(feature = "live-mode")]
     struct FakeStatus {
         polls: RefCell<VecDeque<Result<StatusSnapshot, String>>>,
         singles: RefCell<VecDeque<Result<StatusSnapshot, String>>>,
         poll_calls: RefCell<u32>,
         single_calls: RefCell<u32>,
+        raw_polls: RefCell<VecDeque<ScriptedPoll>>,
     }
 
     #[cfg(feature = "live-mode")]
@@ -1887,6 +1995,7 @@ mod tests {
                 singles: RefCell::new(vec![Ok(after)].into()),
                 poll_calls: RefCell::new(0),
                 single_calls: RefCell::new(0),
+                raw_polls: RefCell::new(VecDeque::new()),
             }
         }
 
@@ -1899,6 +2008,24 @@ mod tests {
                 singles: RefCell::new(singles.into()),
                 poll_calls: RefCell::new(0),
                 single_calls: RefCell::new(0),
+                raw_polls: RefCell::new(VecDeque::new()),
+            }
+        }
+
+        /// A poll scripted at the attempt level: the queued attempts are
+        /// journaled verbatim (including a non-zero superseded retry) and the
+        /// paired result decides the batch, so a retry-then-attached poll is
+        /// scriptable without changing the document-level scripted poll.
+        fn scripted_raw(
+            polls: Vec<(Vec<StatusAttempt>, Result<StatusSnapshot, String>)>,
+            singles: Vec<Result<StatusSnapshot, String>>,
+        ) -> Self {
+            Self {
+                polls: RefCell::new(VecDeque::new()),
+                singles: RefCell::new(singles.into()),
+                poll_calls: RefCell::new(0),
+                single_calls: RefCell::new(0),
+                raw_polls: RefCell::new(polls.into()),
             }
         }
     }
@@ -1932,6 +2059,14 @@ mod tests {
             attempts: &mut Vec<StatusAttempt>,
         ) -> Result<StatusPoll, String> {
             *self.poll_calls.borrow_mut() += 1;
+            if let Some((scripted, result)) = self.raw_polls.borrow_mut().pop_front() {
+                let count = scripted.len() as u32;
+                attempts.extend(scripted);
+                return result.map(|document| StatusPoll {
+                    document,
+                    attempts: count,
+                });
+            }
             let mut count = 0u32;
             loop {
                 match self.polls.borrow_mut().pop_front() {
@@ -2135,6 +2270,9 @@ mod tests {
             "probe.exe",
             "adpi-cli.exe",
             "verify-windivert-package.ps1",
+            "service.toml",
+            "domains.toml",
+            "strategies.toml",
         ] {
             fs::write(dir.join(name), b"fake input").expect("fake input file");
         }
@@ -2417,6 +2555,125 @@ mod tests {
     }
 
     #[test]
+    fn missing_install_config_blocks_preflight() {
+        for name in super::INSTALL_CONFIG_NAMES {
+            let spec = spec(output_dir());
+            fs::remove_file(spec.cli.parent().expect("cli dir").join(name)).expect("remove config");
+            let error = run_preflight(
+                &spec,
+                &FixedHasher(HASH),
+                &SequenceState::running(1),
+                &ABSENT_STATE,
+                &FakeElevation(true),
+                &AcceptVerifier,
+                &NO_RECORD,
+            )
+            .expect_err("missing config");
+            assert!(
+                matches!(error, PreflightError::InstallSource(_)),
+                "{name}: {error:?}"
+            );
+            assert!(error.to_string().contains(name), "{name}: {error}");
+            assert!(error.to_string().contains("missing"), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn install_config_must_be_a_regular_file() {
+        let spec = spec(output_dir());
+        let path = spec.cli.parent().expect("cli dir").join("service.toml");
+        fs::remove_file(&path).expect("remove config");
+        fs::create_dir(&path).expect("directory config");
+        let error = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &FakeElevation(true),
+            &AcceptVerifier,
+            &NO_RECORD,
+        )
+        .expect_err("directory config");
+        assert!(
+            matches!(error, PreflightError::InstallSource(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("regular file"), "{error}");
+        let _ = fs::remove_dir(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_config_symlink_is_rejected() {
+        let spec = spec(output_dir());
+        let dir = spec.cli.parent().expect("cli dir").to_path_buf();
+        let link = dir.join("service.toml");
+        fs::remove_file(&link).expect("remove config");
+        if std::os::windows::fs::symlink_file(dir.join("domains.toml"), &link).is_err() {
+            eprintln!("SKIP: symlink privilege unavailable");
+            fs::write(&link, b"fake input").expect("restore config");
+            return;
+        }
+        let error = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &FakeElevation(true),
+            &AcceptVerifier,
+            &NO_RECORD,
+        )
+        .expect_err("symlink config");
+        assert!(
+            matches!(error, PreflightError::InstallSource(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("regular file"), "{error}");
+        let _ = fs::remove_file(&link);
+    }
+
+    #[test]
+    fn output_dir_point_of_use_path_is_checked_before_hashes() {
+        // A UNC spelling is rejected without touching the filesystem, the
+        // same way the live staging creation rejects it.
+        let mut unc = spec(output_dir());
+        unc.output_dir = PathBuf::from(r"\\nonexistent-host\share\adpi-window-out");
+        let error = run_preflight(
+            &unc,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &FakeElevation(true),
+            &AcceptVerifier,
+            &NO_RECORD,
+        )
+        .expect_err("UNC output");
+        assert!(matches!(error, PreflightError::Path(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("window output directory"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn missing_output_parent_blocks_preflight() {
+        let mut spec = spec(output_dir());
+        spec.output_dir = output_dir().join("out");
+        let error = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &FakeElevation(true),
+            &AcceptVerifier,
+            &NO_RECORD,
+        )
+        .expect_err("missing parent");
+        assert!(matches!(error, PreflightError::Path(_)), "{error:?}");
+        assert!(error.to_string().contains("does not exist"), "{error}");
+    }
+
+    #[test]
     fn not_ready_when_adpi_service_is_present() {
         for state in [WindivertState::Running, WindivertState::NotRunning] {
             let spec = spec(output_dir());
@@ -2657,9 +2914,51 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    /// A CLI runner that sabotages the pending evidence file at one step:
+    /// the pending path is replaced by a directory, so every later checkpoint
+    /// rewrite (and the final one) fails while the lifecycle still runs to
+    /// completion. The sabotage point decides which checkpoints fail: at
+    /// `Install` every post-install checkpoint fails, at `Uninstall` only the
+    /// after-restore and final writes fail.
+    #[cfg(feature = "live-mode")]
+    struct SabotagingCli {
+        inner: FakeCli,
+        pending: PathBuf,
+        sabotage_at: CliStep,
+        sabotaged: RefCell<bool>,
+    }
+
+    #[cfg(feature = "live-mode")]
+    impl SabotagingCli {
+        fn calls(&self) -> Vec<CliStep> {
+            self.inner.calls()
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    impl CliRunner for SabotagingCli {
+        fn run(&self, step: CliStep, timeout: Duration) -> Result<CliOutcome, CliError> {
+            if step == self.sabotage_at && !*self.sabotaged.borrow() {
+                *self.sabotaged.borrow_mut() = true;
+                let _ = fs::remove_file(&self.pending);
+                let _ = fs::create_dir(&self.pending);
+            }
+            self.inner.run(step, timeout)
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    fn sabotage_pending(spec: &WindowSpec) -> PathBuf {
+        spec.output_dir
+            .join(format!("{}-{}", spec.window_id, NONCE))
+            .join(crate::evidence::EVIDENCE_PENDING_FILE)
+    }
+
+    /// The first checkpoint is fatal: a window with an unwritable journal
+    /// must not reach any hash re-check, CLI call or state transition.
     #[cfg(feature = "live-mode")]
     #[test]
-    fn checkpoint_write_failure_does_not_skip_cleanup() {
+    fn initial_checkpoint_failure_aborts_before_any_side_effect() {
         let output = output_dir();
         let spec = spec(output.clone());
         let cli = FakeCli::ok();
@@ -2683,11 +2982,52 @@ mod tests {
             clock: &WALL_CLOCK,
             staging: &staging,
         };
+        let error = run_live(&spec, &ports, NONCE).expect_err("initial checkpoint must be fatal");
+        assert!(matches!(error, LiveError::Evidence(_)), "{error:?}");
+        assert!(error.to_string().contains("initial checkpoint"), "{error}");
+        assert!(cli.calls().is_empty());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    /// A later checkpoint failure stays non-fatal: cleanup always runs and
+    /// the collected checkpoint text fails the window instead of passing it.
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn later_checkpoint_failure_does_not_skip_cleanup() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let pending = sabotage_pending(&spec);
+        let cli = SabotagingCli {
+            inner: FakeCli::ok(),
+            pending,
+            sabotage_at: CliStep::Install,
+            sabotaged: RefCell::new(false),
+        };
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+        };
         let outcome = run_live(&spec, &ports, NONCE).expect("live must finish cleanup");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
         assert!(outcome.final_path.is_none());
         let failure = outcome.evidence.failure.as_deref().expect("failure");
-        assert!(failure.contains("checkpoint"), "{failure}");
+        assert!(failure.contains("checkpoint 'after install'"), "{failure}");
         assert_eq!(
             cli.calls(),
             vec![
@@ -2698,6 +3038,58 @@ mod tests {
             ]
         );
         assert_eq!(outcome.evidence.transitions.len(), 5);
+        let _ = fs::remove_dir_all(output);
+    }
+
+    /// A failed final checkpoint is folded into the returned failure text:
+    /// the window reports what journaling missed, not a publish refusal for
+    /// "failed evidence".
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn final_checkpoint_failure_is_folded_into_the_outcome() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let pending = sabotage_pending(&spec);
+        let cli = SabotagingCli {
+            inner: FakeCli::ok(),
+            pending,
+            sabotage_at: CliStep::Uninstall,
+            sabotaged: RefCell::new(false),
+        };
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live must finish cleanup");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome.final_path.is_none());
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("final checkpoint"), "{failure}");
+        assert_eq!(
+            cli.calls(),
+            vec![
+                CliStep::Install,
+                CliStep::Start,
+                CliStep::Stop,
+                CliStep::Uninstall
+            ]
+        );
         let _ = fs::remove_dir_all(output);
     }
 
@@ -3287,7 +3679,10 @@ mod tests {
         assert_eq!(status_records.len(), 1);
         assert_eq!(status_records[0].exit_code, Some(1));
         assert_eq!(outcome.evidence.counters.cli_commands, 5);
-        assert_eq!(outcome.evidence.counters.cli_failures, 1);
+        // A failed batch has no accepted sample, so it never counts toward
+        // `cli_failures`; the window failure it produces already blocks a
+        // pass on its own.
+        assert_eq!(outcome.evidence.counters.cli_failures, 0);
         assert_eq!(
             cli.calls(),
             vec![
@@ -3360,6 +3755,73 @@ mod tests {
             .iter()
             .filter(|command| command.step == "status")
             .all(|command| command.exit_code == Some(0)));
+        let _ = fs::remove_dir_all(output);
+    }
+
+    /// A superseded non-zero status retry neither counts as a CLI failure
+    /// nor blocks a pass: every attempt is journaled, but only the accepted
+    /// (attached) sample gates the outcome.
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn superseded_status_retry_does_not_block_pass() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::NotRunning),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let attached = matching_doc(&spec);
+        let mut after = attached.clone();
+        after.counters.insert("pipeline.direct".to_owned(), 25);
+        let retry = StatusAttempt {
+            exit_code: Some(1),
+            wall_ms: 1,
+            stdout: String::new(),
+            stderr: "fake status: pipeline down".to_owned(),
+        };
+        let status = FakeStatus::scripted_raw(
+            vec![(vec![retry, FakeStatus::attempt(&attached)], Ok(attached))],
+            vec![Ok(after)],
+        );
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        assert!(outcome.final_path.as_ref().expect("final").exists());
+        // Four lifecycle commands plus the retry, the accepted poll sample
+        // and the after-probe sample: every status attempt is journaled.
+        assert_eq!(outcome.evidence.counters.cli_commands, 7);
+        assert_eq!(outcome.evidence.counters.cli_failures, 0);
+        let records: Vec<&crate::evidence::CliCommandRecord> = outcome
+            .evidence
+            .commands
+            .iter()
+            .filter(|command| command.step == "status")
+            .collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].exit_code, Some(1));
+        assert_eq!(records[1].exit_code, Some(0));
+        assert_eq!(records[2].exit_code, Some(0));
         let _ = fs::remove_dir_all(output);
     }
 

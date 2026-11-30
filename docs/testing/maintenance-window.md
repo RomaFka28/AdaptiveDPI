@@ -83,7 +83,6 @@ release gate остаётся открытым.
 Выполняется до окна и в T0. Команды ничего не меняют:
 
 ```powershell
-whoami /groups | findstr /C:"S-1-5-32-544"
 sc.exe query AdaptiveDPI
 sc.exe query WinDivert
 sc.exe query state= all | findstr /I "<ZAPRET_SERVICE>"
@@ -93,7 +92,9 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 
 Ожидается:
 
-- административная группа видна (иначе окно не начинается);
+- elevation фиксируется документом preflight (§2.2, поле `elevated`):
+  это read-only проба, а не предусловие — принадлежность к группе
+  администраторов отдельной проверкой не требуется;
 - `AdaptiveDPI` отсутствует: это требование стадии preflight (раздел 2.2).
   Существующая служба, включая `STOPPED`, фиксируется как BLOCKED и даёт
   `ready=false`; не путать с требованием «служба должна быть остановлена»

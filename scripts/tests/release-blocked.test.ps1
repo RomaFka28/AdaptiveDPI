@@ -208,6 +208,13 @@ Assert-Case 'blocked notice keeps every open gate' {
     Assert-True ($blockedCount -ge 5) "expected at least 5 BLOCKED lines, found $blockedCount"
 }
 
+Assert-Case 'non-packaged executables warn instead of failing the build' {
+    Assert-True ($sourceText -notmatch 'Unexpected release binaries') 'non-packaged executables (for example adpi-window.exe from a prior workspace build) must not fail packaging'
+    Assert-True ($sourceText -match 'Write-Warning') 'non-packaged executables left in the release dir must warn'
+    Assert-True ($sourceText -match 'Ignoring non-packaged executable') 'the warning must name the ignored executable'
+    Assert-True ($sourceText -match 'Stale build output') 'stale copies of the packaged names must still fail hard'
+}
+
 Write-Output "release blocked-notice tests: $($script:passed) passed, $($script:failed) failed"
 if ($script:failed -gt 0) {
     exit 1

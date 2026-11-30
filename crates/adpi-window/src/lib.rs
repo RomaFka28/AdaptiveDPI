@@ -6,8 +6,8 @@
 //! 1. strict argument and environment validation (including repository
 //!    containment; no discoverable checkout refuses to run);
 //! 2. read-only preflight (hashes, containment, a reported-but-not-required
-//!    elevation, install-record/service/output-dir readiness, current
-//!    WinDivert state);
+//!    elevation, install-record/install-root/data-root/service/output-dir
+//!    readiness, current WinDivert state);
 //! 3. exclusive protected staging with a first CreateNew pending checkpoint;
 //!    later checkpoints rewrite the pending file;
 //! 4. install/start/stop/uninstall through a narrow command seam;

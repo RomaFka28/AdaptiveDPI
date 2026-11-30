@@ -104,6 +104,8 @@ jobs:
       # regression it powers has to run in this job to keep its coverage.
       - name: Run gated job-object containment tests
         run: cargo test -p adpi-window --features live-mode --test grandchild_containment --locked
+      - name: Run feature-gated CLI contract tests
+        run: cargo test -p adpi-window --features live-mode --test cli_contract --locked
       - name: Reject live-mode in a release build
         shell: pwsh
         run: |

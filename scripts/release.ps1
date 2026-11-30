@@ -261,9 +261,13 @@ if ($stale.Count -gt 0) {
     throw ("Stale build output $(($stale.Name) -join ', ') exists in $releaseDir but was not produced by this build; " +
         'remove it (cargo clean) and rebuild instead of packaging an old executable')
 }
+# Anything outside the two packaged names (for example adpi-window.exe left
+# by a prior release-profile workspace build) is ignored with a warning: the
+# packaged set comes only from $expectedBinaries, and stale copies of the
+# packaged names themselves still fail hard above.
 $unexpected = @($onDisk | Where-Object { $allowedBinaries -cnotcontains $_.Name })
-if ($unexpected.Count -gt 0) {
-    throw "Unexpected release binaries: $(($unexpected.Name) -join ', ')"
+foreach ($name in @($unexpected | ForEach-Object { $_.Name } | Sort-Object -Unique)) {
+    Write-Warning "Ignoring non-packaged executable in release dir: $name (only $($allowedBinaries -join ', ') are packaged; remove it or run cargo clean)"
 }
 $binaries = @($expectedBinaries | ForEach-Object { Get-Item -LiteralPath (Join-Path $releaseDir $_) })
 

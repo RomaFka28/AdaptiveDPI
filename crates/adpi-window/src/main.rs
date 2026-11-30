@@ -53,8 +53,8 @@ Modes:
   live                 disabled until phase 2; preflight only
 
 Preflight prints a JSON document with `ready` and `elevated` flags and exits
-6 when a readiness condition fails (existing output directory, install record
-or AdaptiveDPI service). Elevation is reported, never required: a
+6 when a readiness condition fails (existing output directory, install/data
+root residue, install record or AdaptiveDPI service). Elevation is reported, never required: a
 non-elevated shell still prints ready=true and exits 0, while live refuses a
 non-elevated token separately. Other diagnostics use exit 2 (arguments, live
 disabled, or no discoverable repository checkout), 3 (preflight read/hash/path

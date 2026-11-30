@@ -540,14 +540,37 @@ impl Evidence {
         if self.counters.cli_failures != 0 {
             return Err(invalid("a passing window must not record CLI failures"));
         }
-        if self
-            .commands
-            .iter()
-            .any(|command| command.exit_code != Some(0))
-        {
-            return Err(invalid(
-                "a passing window requires exit code 0 for every CLI command",
-            ));
+        // Lifecycle steps never retry, so each must be exit 0. Status
+        // sampling retries read-only reads: every attempt is journaled, but
+        // only the accepted sample of each sampling operation (the last
+        // record of each contiguous `status` run) gates a pass. A superseded
+        // non-zero retry is journaled history, not a failure.
+        let mut pending_status: Option<&CliCommandRecord> = None;
+        for command in &self.commands {
+            if command.step == STATUS_COMMAND_STEP {
+                pending_status = Some(command);
+                continue;
+            }
+            if let Some(accepted) = pending_status.take() {
+                if accepted.exit_code != Some(0) {
+                    return Err(invalid(
+                        "a passing window requires exit code 0 for the accepted status sample",
+                    ));
+                }
+            }
+            if command.exit_code != Some(0) {
+                return Err(invalid(format!(
+                    "a passing window requires exit code 0 for lifecycle command '{}'",
+                    sanitize(&command.step)
+                )));
+            }
+        }
+        if let Some(accepted) = pending_status {
+            if accepted.exit_code != Some(0) {
+                return Err(invalid(
+                    "a passing window requires exit code 0 for the accepted status sample",
+                ));
+            }
         }
         if self.counters.total_processes < 1 {
             return Err(invalid(
@@ -933,8 +956,10 @@ impl EvidenceStore {
     ///
     /// # Errors
     ///
-    /// Returns [EvidenceError] when pending is missing, does not validate as a
-    /// pass, belongs to another run, or final already exists.
+    /// Returns [EvidenceError] when pending is missing or torn (reported as
+    /// stale or unreadable, distinct from a genuine failed-evidence refusal),
+    /// does not validate as a pass, belongs to another run, or final already
+    /// exists.
     pub fn publish_pass(&self, binding: &RunBinding<'_>) -> Result<PathBuf, EvidenceError> {
         let final_path = self.final_path();
         if fs::symlink_metadata(&final_path).is_ok() {
@@ -945,10 +970,16 @@ impl EvidenceStore {
         }
         let pending = self.pending_path();
         let bytes = fs::read(&pending).map_err(|error| {
-            invalid(format!("cannot read '{}': {error}", display_path(&pending)))
+            invalid(format!(
+                "pending evidence is stale or unreadable and cannot be published as final: cannot read '{}': {error}",
+                display_path(&pending)
+            ))
         })?;
-        let evidence: Evidence = serde_json::from_slice(&bytes)
-            .map_err(|error| invalid(format!("cannot parse pending evidence: {error}")))?;
+        let evidence: Evidence = serde_json::from_slice(&bytes).map_err(|error| {
+            invalid(format!(
+                "pending evidence is stale or unreadable and cannot be published as final: cannot parse: {error}"
+            ))
+        })?;
         evidence.validate_bound(binding)?;
         if evidence.outcome != Outcome::Pass {
             return Err(invalid("refusing to publish failed evidence as final"));
@@ -1273,7 +1304,7 @@ mod tests {
                 }
                 "exit_code" => {
                     evidence.commands[0].exit_code = Some(1);
-                    "exit code 0 for every CLI command"
+                    "requires exit code 0 for lifecycle command 'install'"
                 }
                 "status_missing" => {
                     evidence.status_after = None;
@@ -1422,13 +1453,69 @@ mod tests {
     }
 
     #[test]
+    fn pass_tolerates_a_superseded_nonzero_status_retry() {
+        // A non-zero status retry journaled before the accepted sample of
+        // the same sampling operation does not block a pass.
+        let mut evidence = passing();
+        let retry = CliCommandRecord {
+            step: super::STATUS_COMMAND_STEP.to_owned(),
+            exit_code: Some(1),
+            wall_ms: 1,
+            stdout: String::new(),
+            stderr: "pipeline down".to_owned(),
+        };
+        evidence.commands.insert(2, retry);
+        evidence.counters.cli_commands = 7;
+        let args = probe_args();
+        assert!(evidence.validate_bound(&binding(&args)).is_ok());
+
+        // The accepted sample itself is still gated: a non-zero last record
+        // of a status run blocks a pass.
+        let mut gated = passing();
+        gated.commands[3].exit_code = Some(1);
+        assert!(gated
+            .validate()
+            .expect_err("accepted status sample must be exit 0")
+            .message()
+            .contains("accepted status sample"),);
+    }
+
+    #[test]
+    fn publish_distinguishes_stale_pending_from_failed_evidence() {
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        fs::write(store.pending_path(), b"not json").expect("torn pending");
+        let args = probe_args();
+        let binding = binding(&args);
+        let error = store
+            .publish_pass(&binding)
+            .expect_err("torn pending must fail");
+        assert!(
+            error.message().contains("stale or unreadable"),
+            "{}",
+            error.message()
+        );
+        assert!(!store.final_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fail_stays_pending_and_cannot_be_published() {
         let root = temp_root();
         let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
         store.write_pending(&failing()).expect("pending");
         let args = probe_args();
         let binding = binding(&args);
-        assert!(store.publish_pass(&binding).is_err());
+        let error = store
+            .publish_pass(&binding)
+            .expect_err("failed evidence must fail");
+        assert!(
+            error
+                .message()
+                .contains("refusing to publish failed evidence"),
+            "{}",
+            error.message()
+        );
         assert!(store.pending_path().exists());
         assert!(!store.final_path().exists());
         let text = fs::read_to_string(store.pending_path()).expect("read");
