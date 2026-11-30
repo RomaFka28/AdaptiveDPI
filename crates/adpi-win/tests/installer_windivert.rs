@@ -18,18 +18,19 @@ use std::sync::Mutex;
 
 use adpi_win::installer::SERVICE_BINARY_FILE;
 use adpi_win::installer_windows::{
-    apply_windivert_plan_with_hook_for_test, cleanup_staging_with_hook_for_test,
-    copy_archive_capped, create_protected_staging_directory_for_test, create_secured_directory,
-    decode_code_page_strict, inspect_zip_limits, reap_stale_staging_directories,
-    remove_stage_if_identity_for_test, set_dacl_sddl, stage_creator_is_alive_for_test,
-    stage_identity_for_test, stage_ownership_for_test,
-    validate_local_path_with_drive_type_for_test, ScriptWindivertVerifier, INSTALL_ROOT_SDDL,
-    STAGING_ROOT_SDDL,
+    apply_windivert_plan_with_hook_for_test, cleanup_empty_directory_for_test,
+    cleanup_staging_with_hook_for_test, copy_archive_capped,
+    create_protected_staging_directory_for_test, create_secured_directory, decode_code_page_strict,
+    inspect_zip_limits, reap_stale_staging_directories, remove_stage_if_identity_for_test,
+    set_dacl_sddl, stage_creator_is_alive_for_test, stage_identity_for_test,
+    stage_ownership_for_test, validate_local_path_with_drive_type_for_test,
+    ScriptWindivertVerifier, INSTALL_ROOT_SDDL, STAGING_ROOT_SDDL,
 };
 use adpi_win::installer_windows::{
     create_protected_staging_directory, pinned_windivert_trust_anchor, plan_windivert_uninstall,
-    read_path_security, read_windivert_record, reap_stale_staging_roots, resolve_system_powershell,
-    sha256_file_hex, system_powershell, system_powershell_path, uninstall_windivert,
+    plan_windivert_uninstall_with_hook_for_test, read_path_security, read_windivert_record,
+    reap_stale_staging_roots, resolve_system_powershell, sha256_bytes_hex, sha256_file_hex,
+    system_powershell, system_powershell_path, uninstall_windivert,
     uninstall_windivert_with_anchor, validate_ancestor_path, validate_verifier_script_object,
     verifier_acl_policy, verify_archive_pin, write_windivert_record_with_fault, PathAce,
     RecordWriteFault, VerifiedWindivertFile, VerifiedWindivertPackage, WindivertInstallOptions,
@@ -1706,7 +1707,10 @@ fn an_unknown_anchor_preserves_files_and_the_record() {
 
     let error = uninstall_windivert(&fixture.install_root, &fixture.data_root)
         .expect_err("an unknown anchor must not authorize deletion");
-    assert!(error.to_string().contains("anchor history"), "{error}");
+    let text = error.to_string();
+    assert!(text.contains("anchor history"), "{text}");
+    assert!(text.contains("Manual recovery"), "{text}");
+    assert!(text.contains("windivert.json"), "{text}");
     assert!(fixture.record_path().is_file());
     for name in INSTALL_FILES {
         assert!(fixture.install_file(name).is_file(), "{name} is preserved");
@@ -2545,5 +2549,138 @@ fn a_foreign_empty_data_root_is_not_pruned() {
     reap_stale_staging_roots(&data_root, &parent).expect("foreign empty root is preserved");
 
     assert!(data_root.is_dir(), "a user-owned empty root is not ours");
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn an_authored_document_matching_the_record_is_removed_after_text_revision() {
+    let fixture = Fixture::new("authored-doc-revision");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    let revised = b"revised authored notice bytes";
+    let (hash, size) = sha256_bytes_hex(revised).expect("revised digest");
+    let mut record: WindivertInstallRecord =
+        read_windivert_record(&fixture.record_path()).expect("record");
+    let entry = record
+        .files
+        .iter_mut()
+        .find(|file| file.name == WINDIVERT_NOTICE_FILE)
+        .expect("notice entry");
+    entry.sha256 = hash;
+    entry.size = size;
+    std::fs::write(
+        fixture.record_path(),
+        serde_json::to_vec_pretty(&record).expect("record bytes"),
+    )
+    .expect("rewrite record");
+    std::fs::write(fixture.install_file(WINDIVERT_NOTICE_FILE), revised)
+        .expect("rewrite installed notice");
+
+    let report =
+        uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+            .expect("the record is authoritative for authored documents");
+
+    assert!(
+        report.removed.contains(&WINDIVERT_NOTICE_FILE.to_owned()),
+        "notice matching the record is removed: {report:?}"
+    );
+    assert!(
+        !report.preserved.contains(&WINDIVERT_NOTICE_FILE.to_owned()),
+        "a revised embedded text must not preserve the file"
+    );
+    assert!(!fixture.install_file(WINDIVERT_NOTICE_FILE).exists());
+}
+
+#[test]
+fn a_tampered_authored_document_is_preserved() {
+    let fixture = Fixture::new("authored-doc-tampered");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    std::fs::write(
+        fixture.install_file(WINDIVERT_NOTICE_FILE),
+        b"tampered notice",
+    )
+    .expect("tamper notice");
+
+    let report =
+        uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+            .expect("uninstall preserves the tampered file");
+
+    assert!(report.preserved.contains(&WINDIVERT_NOTICE_FILE.to_owned()));
+    assert_eq!(
+        std::fs::read(fixture.install_file(WINDIVERT_NOTICE_FILE)).expect("tampered survives"),
+        b"tampered notice"
+    );
+}
+
+#[test]
+fn a_record_replaced_between_read_and_handle_compare_is_rejected() {
+    let fixture = Fixture::new("record-middle-replacement");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+
+    let error = plan_windivert_uninstall_with_hook_for_test(
+        &fixture.install_root,
+        &fixture.data_root,
+        &anchor,
+        |record_path| {
+            std::fs::write(record_path, b"{\"tampered\":true}")
+                .expect("replace record after the single read");
+            Ok(())
+        },
+    )
+    .expect_err("the handle must hash the same bytes that were read");
+
+    assert!(
+        error
+            .to_string()
+            .contains("changed while the uninstall plan was built"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_empty_owned_root_is_removed_through_the_cleanup_seam() {
+    let parent = temp_dir("empty-root-seam");
+    let empty = parent.join("empty");
+    std::fs::create_dir_all(&empty).expect("empty root");
+
+    assert!(cleanup_empty_directory_for_test(&empty, None, || {}));
+    assert!(!empty.exists());
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn a_late_entry_aborts_empty_root_cleanup() {
+    let parent = temp_dir("late-entry-root");
+    let root = parent.join("root");
+    std::fs::create_dir_all(&root).expect("root");
+    let late = root.join("late.txt");
+
+    let removed = cleanup_empty_directory_for_test(&root, None, || {
+        let _ = std::fs::write(&late, b"late entry");
+    });
+
+    if late.exists() {
+        assert!(!removed, "a late entry must abort deletion");
+        assert_eq!(
+            std::fs::read(&late).expect("late entry survives"),
+            b"late entry"
+        );
+    } else {
+        assert!(removed);
+    }
     let _ = std::fs::remove_dir_all(&parent);
 }

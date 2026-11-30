@@ -4732,7 +4732,7 @@ pub fn anchor_for_windivert_record(
         }
     }
     Err(record_error(format!(
-        "windivert.json package {} version {} is not in the supported anchor history; recorded files and the record were preserved",
+        "windivert.json package {} version {} is not in the supported anchor history. No files were deleted and windivert.json was preserved. Manual recovery: keep both roots and windivert.json, re-run the installer version that produced this record, or verify and remove only the recorded files listed in windivert.json, then delete windivert.json and the service/data records manually",
         record.package_sha256.as_deref().unwrap_or("<none>"),
         record.version
     )))
@@ -4784,6 +4784,32 @@ pub fn plan_windivert_uninstall(
     data_root: &Path,
     anchor: &WindivertTrustAnchor,
 ) -> Result<WindivertUninstallPlan, ServiceControlError> {
+    plan_windivert_uninstall_with_hook(install_root, data_root, anchor, |_| Ok(()))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn plan_windivert_uninstall_with_hook_for_test<F>(
+    install_root: &Path,
+    data_root: &Path,
+    anchor: &WindivertTrustAnchor,
+    hook: F,
+) -> Result<WindivertUninstallPlan, ServiceControlError>
+where
+    F: FnMut(&Path) -> Result<(), ServiceControlError>,
+{
+    plan_windivert_uninstall_with_hook(install_root, data_root, anchor, hook)
+}
+
+fn plan_windivert_uninstall_with_hook<F>(
+    install_root: &Path,
+    data_root: &Path,
+    anchor: &WindivertTrustAnchor,
+    mut hook: F,
+) -> Result<WindivertUninstallPlan, ServiceControlError>
+where
+    F: FnMut(&Path) -> Result<(), ServiceControlError>,
+{
     validate_windivert_anchor(anchor)?;
     let record_path = data_root.join(WINDIVERT_RECORD_FILE);
     let mut plan = WindivertUninstallPlan::default();
@@ -4800,11 +4826,34 @@ pub fn plan_windivert_uninstall(
                 record_path.display()
             )))
         }
-        Ok(_) => {}
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(record_error(format!(
+                    "{} must be a regular file without reparse points",
+                    record_path.display()
+                )));
+            }
+        }
     }
-    let record = read_windivert_record(&record_path)?;
-    let record_bytes = std::fs::read(&record_path)
-        .map_err(|error| io_error(format!("{} cannot be read: {error}", record_path.display())))?;
+    let record_bytes = std::fs::read(&record_path).map_err(|error| {
+        record_error(format!("{} cannot be read: {error}", record_path.display()))
+    })?;
+    if record_bytes.len() as u64 > WINDIVERT_RECORD_MAX_BYTES {
+        return Err(record_error(format!(
+            "{} is larger than {WINDIVERT_RECORD_MAX_BYTES} bytes",
+            record_path.display()
+        )));
+    }
+    hook(&record_path)?;
+    let record: WindivertInstallRecord =
+        serde_json::from_slice(&record_bytes).map_err(|error| {
+            record_error(format!(
+                "{} is not a valid WinDivert install record: {error}",
+                record_path.display()
+            ))
+        })?;
+    validate_windivert_record(&record)?;
     let (record_sha256, record_size) = sha256_bytes_hex(&record_bytes)?;
     match open_no_follow(
         &record_path,
@@ -5081,22 +5130,21 @@ fn anchored_file_pin(
             anchor.license_size,
         )));
     }
-    if name.eq_ignore_ascii_case(&anchor.notice_file) {
-        return Ok(Some(sha256_bytes_hex(WINDIVERT_NOTICE_TEXT.as_bytes())?));
-    }
-    if name.eq_ignore_ascii_case(&anchor.source_offer_file) {
-        return Ok(Some(sha256_bytes_hex(
-            WINDIVERT_SOURCE_OFFER_TEXT.as_bytes(),
-        )?));
-    }
+    // The notice and source offer are authored installer documents, not
+    // bytes from the archived package. Their authority for an existing record
+    // is the hash/size recorded at install time; comparing them with the
+    // current embedded text would make every record mismatch after a wording
+    // revision and orphan otherwise valid files.
     Ok(None)
 }
 
 /// Reaps known stale staging directories under both owned roots.
 ///
-/// The installer calls this before its own data-root checks, so a crash after
-/// staging but before `install.json` cannot block the next install or
-/// uninstall. Unknown entries are never deleted.
+/// The installer calls this before its own data-root checks. Only known
+/// staging directories and an owned empty data root are recovered
+/// automatically. A non-empty install or data root without `install.json` is
+/// preserved and still blocks install/uninstall until explicit manual
+/// recovery; unknown entries are never deleted.
 ///
 /// # Errors
 ///
@@ -5123,7 +5171,7 @@ pub fn reap_stale_staging_roots(
             // DACL plus a trusted owner. Foreign empty roots are preserved for
             // the normal data-root checks to report.
             let expected = stage_identity(&canonical);
-            let _ = cleanup_staging(&canonical, None, expected);
+            let _ = cleanup_empty_directory(&canonical, expected, &mut || {});
         }
     }
     Ok(())
@@ -5574,6 +5622,57 @@ where
     }
     hook(StagingCleanupPoint::AfterLockRelease);
     delete_open_object(&root, &path.display().to_string()).is_ok()
+}
+
+/// Deletes an empty root while holding its directory handle open.
+///
+/// The directory is re-enumerated after the handle is open; any entry present
+/// at that point aborts the deletion so a late file is never removed.
+fn cleanup_empty_directory<F>(path: &Path, expected: Option<StageIdentity>, hook: &mut F) -> bool
+where
+    F: FnMut(),
+{
+    let root = match open_no_follow(
+        path,
+        DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ,
+    ) {
+        Ok(Some(root)) => root,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    if root.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || root.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return false;
+    }
+    if let Some(expected) = expected {
+        if (root.volume, root.index) != expected {
+            return false;
+        }
+    }
+    hook();
+    let mut entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+    if entries.next().is_some() {
+        return false;
+    }
+    delete_open_object(&root, &path.display().to_string()).is_ok()
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn cleanup_empty_directory_for_test<F>(
+    path: &Path,
+    expected: Option<(u32, u64)>,
+    mut hook: F,
+) -> bool
+where
+    F: FnMut(),
+{
+    cleanup_empty_directory(path, expected, &mut hook)
 }
 
 fn delete_tree_children(path: &Path, lock_path: Option<&Path>) -> bool {
