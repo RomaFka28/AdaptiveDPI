@@ -30,9 +30,11 @@
       install/start/stop/uninstall и config apply, а не unavailable-заглушки.
 - [ ] Ни один документ не утверждает, что install/uninstall/config apply,
       WinDivert-часть установщика и packet pipeline не реализованы: они
-      реализованы и покрыты mock-тестами. Явно BLOCKED остаются только updater
-      (dispatch не подключён, release public key не закреплён) и live-окно с
-      реальным драйвером.
+      реализованы и покрыты mock-тестами. BLOCKED остаются updater (dispatch
+      не подключён, release public key не закреплён) и live-окно с реальным
+      драйвером; официальный downloader, подпись релиза/transport, loopback
+      self-test, cross-user ACL, browser baseline и soak перечислены в
+      [release-checklist](release-checklist.md) и [security-review](security-review.md).
 - [ ] Maintenance-window различает локальную проверку CLI до IPC и отказ службы
       для кандидата, дошедшего до IPC; `active.toml` описан как
       last-known-good, который позволяет службе стартовать при испорченных

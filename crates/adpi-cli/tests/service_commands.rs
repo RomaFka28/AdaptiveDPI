@@ -408,8 +408,11 @@ mod windivert_verifier_location {
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-    /// Test-only DACL that grants delete/write back to the test process.
-    const CLEANUP_SDDL: &str = "D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)";
+    /// Test-only DACL that grants delete/write back to the object owner only.
+    /// PROTECTED stops inheritance from re-opening the tree, and OW gives the
+    /// non-elevated test process (the owner of these temp objects) full access
+    /// without granting every local user write access to a leaked tree.
+    const CLEANUP_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
 
     struct TempRoot(PathBuf);
 

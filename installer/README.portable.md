@@ -130,8 +130,9 @@ fail-open — в `fail_open`.
 `config apply` атомарно публикует и устанавливает новый policy snapshot;
 `applied=true` означает, что packet thread уже переключил трафик на него. `domains add/remove` на установленной службе отклоняются кодом
 `config_store_authoritative`: правила задаются TOML и применяются через
-`config apply`. `probe` возвращает `probe_unavailable`; `update` заблокирован до
-pinned release transport и verifier.
+`config apply`. `probe` возвращает `probe_unavailable`; `update` заблокирован, пока dispatch
+не подключён и не закреплён production release public key (`PINNED_RELEASE_PUBLIC_KEY = None`);
+transport и verifier подготовлены.
 
 ## Rollback
 
