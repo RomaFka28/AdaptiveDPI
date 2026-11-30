@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use adpi_config::{FileConfigStore, SystemClock};
-use adpi_ipc::{Command, ConfigCommand, Request, PROTOCOL_VERSION};
+use adpi_ipc::{Command, ConfigCommand, Request, MAX_FRAME_SIZE, PROTOCOL_VERSION};
 use adpi_service::app::dispatch;
 use adpi_service::app::{DomainSelectionView, SelectionView};
 use adpi_service::{
@@ -76,10 +76,7 @@ impl FakeStatus {
                 version: None,
                 skipped_rules: Vec::new(),
             }),
-            selection: Mutex::new(SelectionView {
-                auto_switch: false,
-                domains: Vec::new(),
-            }),
+            selection: Mutex::new(SelectionView::new(false, Vec::new())),
         }
     }
 
@@ -328,15 +325,15 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
     *control
         .selection
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = SelectionView {
-        auto_switch: false,
-        domains: vec![DomainSelectionView {
+        .unwrap_or_else(PoisonError::into_inner) = SelectionView::new(
+        false,
+        vec![DomainSelectionView {
             domain: "example.com".to_owned(),
             active_strategy: Some("tls_split".to_owned()),
             last_switch_reason: Some("sustained_advantage".to_owned()),
             switches: 2,
         }],
-    };
+    );
 
     let enabled = dispatch(
         app.as_ref(),
@@ -799,6 +796,87 @@ fn config_apply_through_an_owner_attachment_reports_the_new_snapshot() {
     assert_eq!(snapshot["applied"], serde_json::json!(true));
     assert_eq!(snapshot["pipeline_version"], serde_json::json!(2));
     assert_eq!(snapshot["config"]["version"], serde_json::json!(2));
+
+    app.service_stop().expect("service stops");
+}
+
+#[test]
+fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+    let long_suffix = "a".repeat(220);
+
+    for (count, near_or_over) in [(250_usize, "near"), (900_usize, "over")] {
+        let domains = (0..count)
+            .map(|index| DomainSelectionView {
+                domain: format!("{index:04}-{long_suffix}.example.com"),
+                active_strategy: Some("tls_split".to_owned()),
+                last_switch_reason: Some("sustained_advantage".to_owned()),
+                switches: 1,
+            })
+            .collect::<Vec<_>>();
+        *control
+            .selection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = SelectionView::new(true, domains);
+
+        let status_value = dispatch(app.as_ref(), &request(20, Command::Status))
+            .result
+            .expect("status succeeds");
+        let status_bytes = serde_json::to_vec(&status_value).expect("status serializes");
+        assert!(
+            status_bytes.len() < MAX_FRAME_SIZE,
+            "{near_or_over} status is {} bytes",
+            status_bytes.len()
+        );
+        assert_eq!(
+            status_value["selection"]["total_domains"],
+            serde_json::json!(count)
+        );
+        assert_eq!(
+            status_value["selection"]["truncated"],
+            serde_json::json!(true)
+        );
+        assert!(
+            status_value["selection"]["domains"]
+                .as_array()
+                .expect("domains array")
+                .len()
+                < count
+        );
+
+        let doctor_value = dispatch(app.as_ref(), &request(21, Command::Doctor))
+            .result
+            .expect("doctor succeeds");
+        let doctor_bytes = serde_json::to_vec(&doctor_value).expect("doctor serializes");
+        assert!(
+            doctor_bytes.len() < MAX_FRAME_SIZE,
+            "{near_or_over} doctor is {} bytes",
+            doctor_bytes.len()
+        );
+        let report: adpi_win::doctor::DoctorReport =
+            serde_json::from_value(doctor_value).expect("doctor shape");
+        let selection = report.selection.expect("selection is reported");
+        assert_eq!(selection.total_domains, count);
+        assert!(selection.truncated);
+        assert!(selection.domains.len() < count);
+
+        let confirmation = dispatch(
+            app.as_ref(),
+            &request(22, Command::AutoSwitch { enabled: true }),
+        )
+        .result
+        .expect("auto-switch succeeds");
+        assert_eq!(
+            confirmation["selection"]["total_domains"],
+            serde_json::json!(count)
+        );
+        assert_eq!(
+            confirmation["selection"]["domains"],
+            serde_json::json!([]),
+            "the mutation confirmation must not echo the domain list"
+        );
+    }
 
     app.service_stop().expect("service stops");
 }

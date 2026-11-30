@@ -1021,10 +1021,15 @@ fn process_exit_codes_follow_the_documented_contract() {
 
     let help = run(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("exit codes"), "{help_text}");
     assert!(
-        String::from_utf8_lossy(&help.stdout).contains("exit codes"),
-        "{}",
-        String::from_utf8_lossy(&help.stdout)
+        help_text.contains("production data path attaches the packet pipeline"),
+        "composition help must describe the attached production pipeline: {help_text}"
+    );
+    assert!(
+        help_text.contains("control_only") && help_text.contains("not_attached"),
+        "composition help must name the control-only and standalone exceptions: {help_text}"
     );
     assert!(help.stderr.is_empty());
 

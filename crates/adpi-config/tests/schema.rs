@@ -943,3 +943,33 @@ fn legacy_parse_diagnostic_removes_the_injected_version_line() {
         other => panic!("expected a parse error, got {other}"),
     }
 }
+
+#[test]
+fn selector_safety_bounds_are_enforced() {
+    for (from, to, field) in [
+        (
+            "max_switches_per_domain_per_hour = 6",
+            "max_switches_per_domain_per_hour = 7",
+            "limits.max_switches_per_domain_per_hour",
+        ),
+        (
+            "min_dwell_seconds = 60",
+            "min_dwell_seconds = 59",
+            "limits.min_dwell_seconds",
+        ),
+        (
+            "cooldown_seconds = 60",
+            "cooldown_seconds = 59",
+            "service.breaker.cooldown_seconds",
+        ),
+    ] {
+        let service = SERVICE.replace(from, to);
+        let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
+        assert_issue(&error, ValidationCode::ThresholdOutOfRange, field);
+    }
+
+    assert!(
+        validate_bundle(&bundle_with_service(SERVICE)).is_ok(),
+        "the boundary values 6 switches, 60 s dwell and 60 s cooldown are valid"
+    );
+}

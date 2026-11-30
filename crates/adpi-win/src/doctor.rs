@@ -567,6 +567,12 @@ impl FailOpenCheck {
 pub struct SelectionCheck {
     /// Явный административный переключатель автоматических смен.
     pub auto_switch: bool,
+    /// Число доменов до ограничения IPC-снимка.
+    #[serde(default)]
+    pub total_domains: usize,
+    /// True, когда часть доменов не помещена в отчёт.
+    #[serde(default)]
+    pub truncated: bool,
     /// Активная стратегия и причина последней смены по доменам.
     pub domains: Vec<SelectionDomainCheck>,
 }

@@ -118,11 +118,24 @@ impl HandshakeOutcome {
     }
 }
 
+/// Identifies one concrete domain-probe reservation.
+///
+/// The generation makes an outcome idempotent: expiry already records one
+/// breaker failure, and a late outcome carrying an older token must not record
+/// a second one or remove a newer probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeToken {
+    /// Monotonic probe generation within the domain state.
+    pub generation: u64,
+    /// Absolute probe deadline.
+    pub deadline: Duration,
+}
+
 /// Probe ownership captured while a handshake pin is still alive.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlowProbeOwnership {
-    /// The flow was executing a planned domain probe.
-    pub domain_probe: bool,
+    /// The concrete domain-probe token, when the flow owned one.
+    pub domain_probe: Option<ProbeToken>,
     /// The flow was executing the global half-open probe.
     pub global_probe: bool,
 }
@@ -196,7 +209,7 @@ pub trait Controller {
     ) {
     }
 
-    /// Returns (domain_probe, global_probe) ownership for a pinned flow.
+    /// Returns probe ownership for a pinned flow.
     ///
     /// The pipeline captures this when it creates the pending handshake. A pin
     /// can expire before a Timeout outcome is published, and losing that

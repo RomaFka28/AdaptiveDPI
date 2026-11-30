@@ -467,8 +467,11 @@ Elevation:
   config validate, domains list, probe, log-tail.
 
 Service composition:
-  This build does not attach the packet pipeline. The installed service uses
-  FileConfigStore: domains add/remove are rejected with config_store_authoritative.
+  The production data path attaches the packet pipeline when the install root
+  contains WinDivert.dll and WinDivert64.sys. Control-only diagnostics and a
+  standalone service without those files keep pipeline=control_only or
+  not_attached. The installed service uses FileConfigStore: domains add/remove
+  are rejected with config_store_authoritative.
   Edit the TOML configs and run config apply; probe returns probe_unavailable.
 
 Not implemented in this build:

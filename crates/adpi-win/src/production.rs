@@ -105,7 +105,7 @@ use adpi_core::selection::{
 };
 use adpi_core::{
     BreakerConfig, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig, PipelineError,
-    PipelineStep,
+    PipelineStep, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL,
 };
 use adpi_model::{DomainName, StrategyId};
 use adpi_strategies::Strategy;
@@ -1493,13 +1493,20 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
 
 /// Maps the validated service limits onto the selector policy.
 fn selection_policy(service: &ServiceConfig) -> SelectionPolicy {
+    let safe_cooldown = BreakerConfig::default().cooldown;
     SelectionPolicy {
-        min_dwell: Duration::from_secs(service.limits.min_dwell_seconds),
-        max_switches_per_domain_per_hour: service.limits.max_switches_per_domain_per_hour,
+        // Hard safety bounds independent of validation: even a config that
+        // bypassed validate_bundle cannot raise switches above 6/hour, lower
+        // dwell below 60 s or shorten the breaker cooldown below 60 s.
+        min_dwell: Duration::from_secs(service.limits.min_dwell_seconds).max(DEFAULT_MIN_DWELL),
+        max_switches_per_domain_per_hour: service
+            .limits
+            .max_switches_per_domain_per_hour
+            .min(DEFAULT_MAX_SWITCHES_PER_HOUR),
         breaker: BreakerConfig {
             failures: service.breaker.failures,
             window: Duration::from_secs(service.breaker.window_seconds),
-            cooldown: Duration::from_secs(service.breaker.cooldown_seconds),
+            cooldown: Duration::from_secs(service.breaker.cooldown_seconds).max(safe_cooldown),
             ..BreakerConfig::default()
         },
         ..SelectionPolicy::default()
@@ -1773,11 +1780,33 @@ mod tests {
 
         let policy = selection_policy(&service);
 
-        assert_eq!(policy.min_dwell, std::time::Duration::from_secs(5));
+        assert_eq!(
+            policy.min_dwell,
+            std::time::Duration::from_secs(60),
+            "the 60 s dwell floor is a hard safety bound"
+        );
         assert_eq!(policy.max_switches_per_domain_per_hour, 3);
         assert_eq!(policy.breaker.failures, 4);
         assert_eq!(policy.breaker.window, std::time::Duration::from_secs(11));
-        assert_eq!(policy.breaker.cooldown, std::time::Duration::from_secs(13));
+        assert_eq!(
+            policy.breaker.cooldown,
+            std::time::Duration::from_secs(60),
+            "the 60 s cooldown floor is a hard safety bound"
+        );
+    }
+
+    #[test]
+    fn selection_policy_clamps_unsafe_switch_and_dwell_values() {
+        let mut service = ServiceConfig::default();
+        service.limits.max_switches_per_domain_per_hour = 60;
+        service.limits.min_dwell_seconds = 10;
+        service.breaker.cooldown_seconds = 1;
+
+        let policy = selection_policy(&service);
+
+        assert_eq!(policy.max_switches_per_domain_per_hour, 6);
+        assert_eq!(policy.min_dwell, std::time::Duration::from_secs(60));
+        assert_eq!(policy.breaker.cooldown, std::time::Duration::from_secs(60));
     }
 
     #[test]

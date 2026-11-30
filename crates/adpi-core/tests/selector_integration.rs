@@ -1480,6 +1480,8 @@ fn domain_probe_timeout_after_pin_release_does_not_count_globally() {
         controller.decide_at(&probe_flow, Some(&domain), Duration::ZERO),
         Decision::Probe(strategy.clone())
     );
+    let ownership = controller.flow_probe_ownership(&probe_flow);
+    assert!(ownership.domain_probe.is_some());
 
     // Another decision after pin TTL releases the probe pin before the
     // pipeline publishes the Timeout outcome.
@@ -1496,10 +1498,7 @@ fn domain_probe_timeout_after_pin_release_does_not_count_globally() {
         HandshakeOutcome::Timeout,
         Duration::from_millis(100),
         Duration::from_millis(2),
-        FlowProbeOwnership {
-            domain_probe: true,
-            global_probe: false,
-        },
+        ownership,
     );
 
     let state = controller.domain_state(&domain).expect("domain state");
@@ -1606,4 +1605,139 @@ fn pipeline_domain_probe_timeout_after_pin_expiry_stays_local() {
             .is_some_and(|breaker| breaker.state().blocks(Duration::from_millis(12))),
         "the timed-out domain probe still trips its own strategy breaker"
     );
+}
+
+#[test]
+fn stale_probe_outcome_is_idempotent_and_preserves_a_newer_probe() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let strategy = StrategyId::new("b");
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        breaker: BreakerConfig {
+            failures: 3,
+            probe_timeout: Duration::from_millis(1),
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a", "b"]));
+    controller.set_auto_switch(true);
+
+    let old_flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_651,
+    ));
+    assert!(matches!(
+        controller.decide_at(&old_flow, Some(&domain), Duration::ZERO),
+        Decision::Probe(_)
+    ));
+    let old = controller
+        .flow_probe_ownership(&old_flow)
+        .domain_probe
+        .expect("the first domain probe has a token");
+
+    // The next decision expires the old probe and issues a newer one.
+    let new_flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_652,
+    ));
+    assert!(matches!(
+        controller.decide_at(&new_flow, Some(&domain), Duration::from_millis(2)),
+        Decision::Probe(_)
+    ));
+    let newer = controller
+        .flow_probe_ownership(&new_flow)
+        .domain_probe
+        .expect("the second domain probe has a token");
+    assert!(newer.generation > old.generation);
+
+    // The late Timeout for the exhausted probe must not add a second breaker
+    // failure or remove the newer probe token.
+    controller.record_outcome_with_probe(
+        &old_flow,
+        &domain,
+        &strategy,
+        HandshakeOutcome::Timeout,
+        Duration::from_millis(100),
+        Duration::from_millis(2),
+        FlowProbeOwnership {
+            domain_probe: Some(old),
+            global_probe: false,
+        },
+    );
+
+    let state = controller.domain_state(&domain).expect("domain state");
+    let breaker = state.breaker(&strategy).expect("strategy breaker");
+    assert_eq!(
+        breaker.failures_in_window(Duration::from_millis(3)),
+        1,
+        "the expiry already recorded one failure; the late outcome must not record a second"
+    );
+    assert_eq!(
+        controller
+            .flow_probe_ownership(&new_flow)
+            .domain_probe
+            .map(|token| token.generation),
+        Some(newer.generation),
+        "a late old outcome must not delete or change the newer probe"
+    );
+}
+
+#[test]
+fn config_apply_does_not_create_domains_or_evict_an_active_pin() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let active = StrategyId::new("a");
+    let policy = SelectionPolicy {
+        domain_capacity: 1,
+        ..SelectionPolicy::default()
+    };
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a"]));
+    controller.set_auto_switch(true);
+
+    let flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_661,
+    ));
+    assert_eq!(
+        controller.decide_at(&flow, Some(&domain), Duration::ZERO),
+        Decision::Apply(active.clone())
+    );
+
+    let mut replacement = candidates(&domain, &["a"]);
+    for index in 0..200_u16 {
+        let other = DomainName::parse(&format!("domain-{index}.example")).unwrap();
+        replacement.insert(other, vec![StrategyId::new("a")]);
+    }
+    controller.replace_policy(policy, replacement);
+
+    assert_eq!(
+        controller.pinned_strategy(&flow),
+        Some(active.clone()),
+        "an over-capacity config apply must not evict the active domain/pin"
+    );
+    let status = controller.selection_status();
+    assert_eq!(status.domains.len(), 1, "new domains are created lazily");
+    assert_eq!(status.domains[0].domain, domain);
+}
+
+#[test]
+fn a_configured_domain_is_created_on_its_first_decision() {
+    let first = DomainName::parse("first.example").unwrap();
+    let second = DomainName::parse("second.example").unwrap();
+    let policy = SelectionPolicy::default();
+    let mut configured = BTreeMap::new();
+    configured.insert(first.clone(), vec![StrategyId::new("a")]);
+    configured.insert(second.clone(), vec![StrategyId::new("a")]);
+    let mut controller = SelectorController::new(policy, BTreeMap::new());
+
+    controller.replace_policy(policy, configured);
+    assert!(controller.domain_state(&first).is_none());
+    assert!(controller.domain_state(&second).is_none());
+
+    let flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_671,
+    ));
+    let _ = controller.decide_at(&flow, Some(&second), Duration::ZERO);
+    assert!(controller.domain_state(&second).is_some());
 }

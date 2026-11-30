@@ -54,5 +54,5 @@ pub use selection::{
 };
 pub use traits::{
     Clock, ConfigStore, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics,
-    MetricsDebug, PacketSink, PacketSource,
+    MetricsDebug, PacketSink, PacketSource, ProbeToken,
 };

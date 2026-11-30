@@ -157,10 +157,7 @@ impl OpenStatus {
                 version: None,
                 skipped_rules: Vec::new(),
             }),
-            selection: Mutex::new(SelectionView {
-                auto_switch: false,
-                domains: Vec::new(),
-            }),
+            selection: Mutex::new(SelectionView::new(false, Vec::new())),
             apply_policy,
             pause_on_replace: false,
             paused: AtomicBool::new(false),

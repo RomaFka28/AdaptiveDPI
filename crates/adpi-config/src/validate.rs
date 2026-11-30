@@ -240,21 +240,21 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             "updates must be automatic and sourced from GitHub Releases",
         );
     }
-    if !(1..=60).contains(&limits.max_switches_per_domain_per_hour) {
+    if !(1..=6).contains(&limits.max_switches_per_domain_per_hour) {
         push_threshold(
             issues,
             "service.limits.max_switches_per_domain_per_hour",
             limits.max_switches_per_domain_per_hour,
             1,
-            60,
+            6,
         );
     }
-    if !(10..=3_600).contains(&limits.min_dwell_seconds) {
+    if !(60..=3_600).contains(&limits.min_dwell_seconds) {
         push_threshold(
             issues,
             "service.limits.min_dwell_seconds",
             limits.min_dwell_seconds,
-            10,
+            60,
             3_600,
         );
     }
@@ -281,12 +281,12 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             600,
         );
     }
-    if !(1..=3_600).contains(&breaker.cooldown_seconds) {
+    if !(60..=3_600).contains(&breaker.cooldown_seconds) {
         push_threshold(
             issues,
             "service.breaker.cooldown_seconds",
             breaker.cooldown_seconds,
-            1,
+            60,
             3_600,
         );
     }

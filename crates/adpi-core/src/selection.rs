@@ -432,13 +432,14 @@ impl Selector {
 
     /// Возвращает владение пробами для привязанного потока.
     ///
-    /// Пара (domain_probe, global_probe) фиксируется pipeline-ом при создании
-    /// handshake: исход может прийти после истечения pin, и тогда потеря
-    /// владения не должна превращать доменную пробу в глобальную деградацию.
+    /// Конкретный токен доменной пробы и признак глобальной пробы фиксируются
+    /// pipeline-ом при создании handshake: исход может прийти после истечения
+    /// pin, и тогда потеря владения не должна превращать доменную пробу в
+    /// глобальную деградацию или снимать более новую пробу.
     #[must_use]
     pub fn pin_probe_ownership(&self, flow: &FlowKey) -> Option<FlowProbeOwnership> {
         self.pins.get(flow).map(|pin| FlowProbeOwnership {
-            domain_probe: pin.domain_probe.is_some(),
+            domain_probe: pin.domain_probe.map(ProbeOwnership::token),
             global_probe: pin.global_probe.is_some(),
         })
     }
@@ -514,19 +515,38 @@ impl Selector {
             })
             .cloned()
             .collect();
+        let removed_any = !removed.is_empty();
         for domain in removed {
             self.evict_domain(&domain);
         }
 
-        let repaired: Vec<(DomainName, Vec<StrategyId>)> = candidates
-            .iter()
-            .filter(|(_, strategies)| !strategies.is_empty())
-            .map(|(domain, strategies)| (domain.clone(), strategies.clone()))
+        // Repair only domains that already exist. A configured domain with no
+        // traffic yet is created lazily by its first decision, so a large config
+        // apply cannot evict active domains through domain_capacity.
+        let existing: Vec<(DomainName, Vec<StrategyId>)> = self
+            .domains
+            .keys()
+            .filter_map(|domain| {
+                candidates
+                    .get(domain)
+                    .filter(|strategies| !strategies.is_empty())
+                    .map(|strategies| (domain.clone(), strategies.clone()))
+            })
             .collect();
-        for (domain, strategies) in repaired {
-            self.ensure_domain(&domain, &strategies, now);
+        let mut repaired_any = false;
+        for (domain, strategies) in existing {
+            let Some(state) = self.domains.get_mut(&domain) else {
+                continue;
+            };
+            state.touch(now);
+            let before = state.current().cloned();
+            state.ensure_candidates(&strategies, now);
+            repaired_any |= before != state.current().cloned();
         }
-        self.bump_status_generation();
+
+        if removed_any || repaired_any {
+            self.bump_status_generation();
+        }
     }
 
     /// Возвращает состояние домена, создавая его при необходимости.
@@ -894,6 +914,38 @@ impl Selector {
             });
         let count_global = global_probe || !domain_probe;
         self.record_failure_internal(domain, strategy, latency, now, count_global);
+    }
+
+    /// Учитывает исход вместе с токеном пробы, зафиксированным pipeline-ом.
+    ///
+    /// Доменный probe-исход проходит через observe_owned: истёкшая или более
+    /// новая проба не меняет breaker и не снимается поздним исходом.
+    fn record_outcome_owned(
+        &mut self,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        ownership: FlowProbeOwnership,
+    ) {
+        if let Some(state) = self.domains.get_mut(domain) {
+            if state.score(strategy).is_some() {
+                let attempt = if outcome.is_success() {
+                    AttemptOutcome::Success
+                } else {
+                    AttemptOutcome::Failure
+                };
+                state.observe_owned(strategy, attempt, latency, now, ownership.domain_probe);
+            }
+            state.touch(now);
+        }
+
+        if outcome.is_success() {
+            self.global.record_success(now);
+        } else if ownership.global_probe || ownership.domain_probe.is_none() {
+            self.global.record_failure(now);
+        }
     }
 
     fn record_failure_internal(
@@ -1296,16 +1348,10 @@ impl Controller for SelectorController {
         if !self.auto_switch() {
             return;
         }
-        let mut selector = self
-            .selector
+        self.selector
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if outcome.is_success() {
-            selector.record_success(domain, strategy, latency, now);
-        } else {
-            let count_global = ownership.global_probe || !ownership.domain_probe;
-            selector.record_failure_internal(domain, strategy, latency, now, count_global);
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_outcome_owned(domain, strategy, outcome, latency, now, ownership);
     }
 }
 

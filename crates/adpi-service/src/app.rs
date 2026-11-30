@@ -258,9 +258,9 @@ impl DataPathStatus for DataPathControl {
 
     fn selection_status(&self) -> Option<SelectionView> {
         let selection = DataPathControl::selection_status(self);
-        Some(SelectionView {
-            auto_switch: selection.auto_switch,
-            domains: selection
+        Some(SelectionView::new(
+            selection.auto_switch,
+            selection
                 .domains
                 .into_iter()
                 .map(|domain| DomainSelectionView {
@@ -274,7 +274,7 @@ impl DataPathStatus for DataPathControl {
                     switches: domain.switches,
                 })
                 .collect(),
-        })
+        ))
     }
 
     fn set_auto_switch(&self, enabled: bool) -> Result<(), String> {
@@ -744,6 +744,11 @@ struct PipelineReport {
     selection: Option<SelectionView>,
 }
 
+/// Maximum domain rows returned in a status/doctor selection snapshot.
+pub const SELECTION_STATUS_MAX_DOMAINS: usize = 64;
+/// Soft byte budget for the serialized selection domain rows.
+pub const SELECTION_STATUS_MAX_BYTES: usize = 16 * 1024;
+
 /// Serialisable selection state for status and doctor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionView {
@@ -751,6 +756,10 @@ pub struct SelectionView {
     pub auto_switch: bool,
     /// Active strategy and last switch reason per known domain.
     pub domains: Vec<DomainSelectionView>,
+    /// Number of domains before bounding.
+    pub total_domains: usize,
+    /// True when domain rows were omitted to fit the IPC frame.
+    pub truncated: bool,
 }
 
 /// One domain's active strategy and last switch reason.
@@ -767,6 +776,46 @@ pub struct DomainSelectionView {
 }
 
 impl SelectionView {
+    /// Builds a view that knows the unbounded total.
+    pub fn new(auto_switch: bool, domains: Vec<DomainSelectionView>) -> Self {
+        let total_domains = domains.len();
+        Self {
+            auto_switch,
+            domains,
+            total_domains,
+            truncated: false,
+        }
+    }
+
+    /// Bounds domain rows by count and approximate serialized bytes.
+    ///
+    /// The 64 KiB IPC frame must never be filled by selection diagnostics. The
+    /// caller keeps the total and a truncated flag, so operators can tell that
+    /// the list is partial instead of seeing a schema error.
+    fn bounded(mut self) -> Self {
+        let total = self.domains.len();
+        self.total_domains = total;
+        self.truncated = false;
+        let mut kept = Vec::new();
+        let mut used = 0_usize;
+        for domain in self.domains.drain(..) {
+            let cost = domain.domain.len()
+                + domain.active_strategy.as_deref().map_or(0, str::len)
+                + domain.last_switch_reason.as_deref().map_or(0, str::len)
+                + 96;
+            if kept.len() >= SELECTION_STATUS_MAX_DOMAINS
+                || used.saturating_add(cost) > SELECTION_STATUS_MAX_BYTES
+            {
+                self.truncated = true;
+                break;
+            }
+            used += cost;
+            kept.push(domain);
+        }
+        self.domains = kept;
+        self
+    }
+
     /// Renders the selection snapshot as the stable status/doctor JSON shape.
     fn to_json(&self) -> Value {
         json!({
@@ -781,6 +830,18 @@ impl SelectionView {
                     "switches": domain.switches,
                 }))
                 .collect::<Vec<_>>(),
+            "total_domains": self.total_domains,
+            "truncated": self.truncated,
+        })
+    }
+
+    /// Renders only the admin confirmation summary, never the domain list.
+    fn summary_json(&self) -> Value {
+        json!({
+            "auto_switch": self.auto_switch,
+            "domains": [],
+            "total_domains": self.total_domains,
+            "truncated": self.total_domains > 0,
         })
     }
 }
@@ -1239,7 +1300,7 @@ impl ServiceApp {
             )
         };
         let status = status.as_ref();
-        let selection = status.selection_status();
+        let selection = status.selection_status().map(SelectionView::bounded);
         let policy = status.policy_snapshot();
         let snapshot_version = policy.version.or(fallback_version);
         let skipped_rules = policy.skipped_rules;
@@ -1650,6 +1711,8 @@ impl App for ServiceApp {
         };
         let selection = self.pipeline_report().selection.map(|view| SelectionCheck {
             auto_switch: view.auto_switch,
+            total_domains: view.total_domains,
+            truncated: view.truncated,
             domains: view
                 .domains
                 .into_iter()
@@ -1906,7 +1969,7 @@ impl App for ServiceApp {
         let selection = status.selection_status();
         Ok(json!({
             "auto_switch": enabled,
-            "selection": selection.as_ref().map(SelectionView::to_json),
+            "selection": selection.as_ref().map(SelectionView::summary_json),
         }))
     }
 
