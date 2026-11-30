@@ -441,18 +441,29 @@ mod windivert_verifier_location {
             // so plain remove_dir_all silently leaks the directory. Restore a
             // writable DACL on every synthetic node before removing it.
             relax_dacl(&self.0);
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("test cleanup failed for {}: {error}", self.0.display());
+            }
         }
     }
 
     fn relax_dacl(path: &Path) {
-        let _ = set_dacl_sddl(path, CLEANUP_SDDL);
+        if let Err(error) = set_dacl_sddl(path, CLEANUP_SDDL) {
+            eprintln!(
+                "test cleanup: relax DACL failed for {}: {error}",
+                path.display()
+            );
+        }
         let Ok(entries) = std::fs::read_dir(path) else {
             return;
         };
         for entry in entries.flatten() {
             let child = entry.path();
-            // Junctions are test fixtures: never follow or relax their target.
+            // Junctions are test fixtures: never follow the link. Its own
+            // DACL does not need relaxing because the parent was just relaxed
+            // with CLEANUP_SDDL, which grants FILE_DELETE_CHILD; that is what
+            // authorises remove_dir_all to unlink the reparse point. The
+            // target is owned by another fixture and keeps its own DACL.
             let Ok(metadata) = std::fs::symlink_metadata(&child) else {
                 continue;
             };
@@ -461,8 +472,11 @@ mod windivert_verifier_location {
             }
             if metadata.is_dir() {
                 relax_dacl(&child);
-            } else {
-                let _ = set_dacl_sddl(&child, CLEANUP_SDDL);
+            } else if let Err(error) = set_dacl_sddl(&child, CLEANUP_SDDL) {
+                eprintln!(
+                    "test cleanup: relax DACL failed for {}: {error}",
+                    child.display()
+                );
             }
         }
     }
@@ -506,6 +520,7 @@ mod windivert_verifier_location {
         std::fs::create_dir_all(&target).expect("junction target");
         std::fs::create_dir(target.join("verify-windivert-package.ps1"))
             .expect("directory with the candidate name");
+        std::fs::write(target.join("sentinel.txt"), b"not accessed").expect("sentinel");
         let scripts = protected.join("scripts");
         let status = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
@@ -522,6 +537,51 @@ mod windivert_verifier_location {
             .expect_err("the scripts junction must be rejected before is_file");
 
         assert!(error.to_string().contains("reparse"), "{error}");
+        // The resolver rejects the reparse point without following it, so
+        // the target content is untouched.
+        assert_eq!(
+            std::fs::read(target.join("sentinel.txt")).expect("sentinel survives"),
+            b"not accessed"
+        );
+    }
+
+    #[test]
+    fn a_junction_inside_a_protected_parent_is_removed_on_drop() {
+        // Regression coverage only: this proves the protected temp tree is
+        // removed on drop, because relaxing the parent restores
+        // FILE_DELETE_CHILD. It does not require or exercise any change to the
+        // junction's own DACL. The target lives outside the temp root and the
+        // link must not be followed into it.
+        let outer = TempRoot::new("protected-junction-outer");
+        let target = outer.0.join("target");
+        std::fs::create_dir_all(&target).expect("junction target");
+        std::fs::write(target.join("sentinel.txt"), b"not accessed").expect("sentinel");
+
+        let root_path = {
+            let root = TempRoot::new("protected-junction");
+            let protected = protected_root(&root.0);
+            let scripts = protected.join("scripts");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&scripts)
+                .arg(&target)
+                .status()
+                .expect("junction command");
+            if !status.success() {
+                eprintln!("SKIP: junction creation is unavailable");
+                return;
+            }
+            protect_root(&protected);
+            root.0.clone()
+        };
+        assert!(
+            !root_path.exists(),
+            "a protected temp root with a junction must be gone after drop"
+        );
+        assert_eq!(
+            std::fs::read(target.join("sentinel.txt")).expect("sentinel survives"),
+            b"not accessed"
+        );
     }
 
     #[test]

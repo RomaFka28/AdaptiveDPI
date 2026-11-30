@@ -75,7 +75,7 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 | Cross-user ACL | BLOCKED | второй пользователь и установленная LocalSystem-служба |
 | Browser baseline / A/B | BLOCKED | Discord/YouTube/X/GitHub evidence |
 | Driver soak/performance | BLOCKED | p50/p95, throughput, CPU, memory, queue drops, stop/kill/overflow |
-| Release signature | BLOCKED | pinned key и криптографический verifier |
+| Release signature | BLOCKED | pinned release key и подключение verifier к release.ps1/dispatch отсутствуют; transport и verifier подготовлены |
 | HTTPS release transport | BLOCKED | production client с pinned policy |
 | Installer / WinDivert trust | PARTIAL / BLOCKED | Task 15 подключил Task 8 verifier к installer: принимается только локальный ZIP с package_sha256_verified=true, проверяются DLL/SYS, подпись и publisher thumbprint, копируются LICENSE и авторские WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt, пишется windivert.json, loader self-test и откат покрыты тестами. BLOCKED: официальный downloader, реальная admin-установка/удаление, loopback self-test и release-доставка verifier/assets |
 | Publication | DISABLED | release.ps1 -Publish всегда отклоняется |
