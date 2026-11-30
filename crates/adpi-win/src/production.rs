@@ -146,9 +146,10 @@ const POLICY_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 ///
 /// The pass scans pending handshakes and abandoned ClientHello reassemblies at
 /// most once per second, matching the pipeline's own per-packet reap gate. A
-/// fully idle loop still cannot tick while it is blocked in a driver recv; the
-/// first packet after idleness applies the pass before classification, and
-/// shutdown accounts every remaining abandoned reassembly exactly once.
+/// fully idle loop still cannot tick while it is blocked in a driver recv:
+/// the pass runs on the next loop iteration after the first packet returns, or
+/// at shutdown, which accounts every remaining abandoned reassembly exactly
+/// once. Nothing is reaped retroactively on the returning packet.
 pub const HANDSHAKE_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Caller-supplied production data path inputs.

@@ -636,12 +636,14 @@ where
     ///
     /// Для наблюдаемых TLS-handshake истечение pin — это bounded evidence
     /// Timeout: исход записывается ровно один раз, а flow становится direct.
-    /// HTTP pins освобождаются молча, как и раньше.
+    /// HTTP pins освобождаются молча, как и раньше. Явный вызов и shutdown —
+    /// единственные пути, которые снимают HTTP pin по TTL: фоновый проход
+    /// оставляет его для reset_reused_flow и pipeline.flow_reuse.
     pub fn prune_pending_handshakes(&mut self) {
         let Some(now) = self.clock_now() else {
             return;
         };
-        self.prune_at(now);
+        self.prune_at(now, false);
     }
 
     /// Runs the periodic maintenance pass only when the cadence has elapsed.
@@ -651,6 +653,13 @@ where
     /// once per cadence instead of on every packet. Returns true when the pass
     /// ran. A clock panic leaves the schedule untouched and returns false: the
     /// packet itself stays direct and no timeout is invented.
+    ///
+    /// The pass is TLS-pinned: it abandons expired ClientHello reassemblies and
+    /// times out observed TLS handshakes, but leaves stale HTTP pins alone so
+    /// reset_reused_flow can still report pipeline.flow_reuse. A full pin sweep
+    /// stays reserved for prune_pending_handshakes and shutdown. While the
+    /// packet thread is blocked in recv, the pass applies on the next loop
+    /// iteration (or at shutdown), not retroactively on the returning packet.
     pub fn prune_pending_handshakes_if_due(&mut self, cadence: Duration) -> bool {
         let Some(now) = self.clock_now() else {
             return false;
@@ -661,18 +670,20 @@ where
         {
             return false;
         }
-        self.prune_at(now);
+        self.prune_at(now, true);
         true
     }
 
     /// Applies one prune pass at an already sampled clock instant.
     ///
     /// The caller samples the clock once so the TTL comparison and the
-    /// recorded reap instant cannot disagree after a slow scan.
-    fn prune_at(&mut self, now: Duration) {
+    /// recorded reap instant cannot disagree after a slow scan. `observed_only`
+    /// keeps stale HTTP pins for reset_reused_flow in periodic passes; explicit
+    /// prune and shutdown sweep every pin.
+    fn prune_at(&mut self, now: Duration, observed_only: bool) {
         self.last_handshake_reap = Some(now);
         self.prune_segmented_client_hellos(now);
-        self.reap_expired_handshakes(now, false);
+        self.reap_expired_handshakes(now, observed_only);
     }
 
     /// Проводит timeout-проверку не чаще `min(flow_ttl, 1 s)`.
@@ -681,8 +692,8 @@ where
     /// pending-карты не шёл на каждом пакете. Production packet loop
     /// дополнительно вызывает [`Self::prune_pending_handshakes_if_due`] перед
     /// блокирующим recv на той же границе. Пока recv заблокирован, прохода нет:
-    /// истёкший timeout применится на первом пакете после простоя или при
-    /// shutdown, который освобождает все pins.
+    /// истёкший timeout применится на следующей итерации цикла после возврата
+    /// первого пакета или при shutdown, который освобождает все pins.
     fn maybe_reap_handshakes(&mut self, now: Duration) {
         let interval = self.config.flow_ttl.min(HANDSHAKE_REAP_INTERVAL);
         if self

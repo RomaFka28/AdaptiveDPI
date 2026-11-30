@@ -796,7 +796,7 @@ fn the_pipeline_forwards_an_unknown_flow_direct() {
 }
 
 #[test]
-fn a_strategy_error_delivers_the_original_exactly_once() {
+fn a_transform_fail_open_delivers_the_original_exactly_once() {
     let factory = FakeFactory::new();
     let metrics = LocalMetrics::new();
     let data_path = start_with_factory(
