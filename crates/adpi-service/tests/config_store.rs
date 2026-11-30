@@ -713,8 +713,14 @@ fn concurrent_apply_gate_blocks_a_newer_store_write_while_publication_is_in_flig
         let _ = second_tx.send(apply(&second_app, &second_candidate));
     });
     assert!(
-        second_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        second_rx.recv_timeout(Duration::from_millis(500)).is_err(),
         "the second apply must not store a newer version while the first publication is in flight"
+    );
+    let gated = App::status(app.as_ref()).expect("status succeeds");
+    assert_eq!(
+        gated["config"]["version"],
+        json!(2),
+        "the second candidate must not reach store.apply while the gate is held"
     );
 
     release.wait();
