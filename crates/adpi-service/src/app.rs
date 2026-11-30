@@ -29,7 +29,7 @@ use adpi_win::doctor::{
 use adpi_win::metrics::LocalMetrics;
 #[cfg(windows)]
 use adpi_win::production::{DataPath, DataPathControl};
-use adpi_win::CloseOutcome;
+use adpi_win::{CloseOutcome, PolicySnapshot};
 use serde_json::{json, Value};
 
 use crate::service::{ServiceControl, ServiceError, ServiceHost, ServiceState};
@@ -141,6 +141,20 @@ pub trait DataPathStatus: Send + Sync {
     fn skipped_rules(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Читает версию и skipped rules одной блокировкой control state.
+    ///
+    /// Fakes without a version return `None`; production `DataPathControl`
+    /// returns both fields atomically.
+    fn policy_snapshot(&self) -> PolicySnapshot {
+        PolicySnapshot {
+            version: None,
+            skipped_rules: self.skipped_rules(),
+        }
+    }
+
+    /// Task 5 version seam; real control stores it with the policy snapshot.
+    fn set_policy_snapshot_version(&self, _version: Option<u64>) {}
 }
 
 #[cfg(windows)]
@@ -183,6 +197,14 @@ impl DataPathStatus for DataPathControl {
 
     fn skipped_rules(&self) -> Vec<String> {
         self.policy().skipped_rules.clone()
+    }
+
+    fn policy_snapshot(&self) -> PolicySnapshot {
+        DataPathControl::policy_snapshot(self)
+    }
+
+    fn set_policy_snapshot_version(&self, version: Option<u64>) {
+        DataPathControl::set_policy_snapshot_version(self, version);
     }
 }
 
@@ -744,6 +766,8 @@ impl ServiceApp {
         if lock(&self.host).state() != ServiceState::Stopped {
             return Err(DataPathAttachError::HostActive);
         }
+        let snapshot_version = self.current_store_version();
+        status.set_policy_snapshot_version(snapshot_version);
         let mut guard = lock(&self.data_path);
         if guard
             .as_ref()
@@ -751,7 +775,6 @@ impl ServiceApp {
         {
             return Err(DataPathAttachError::OwnerAttached);
         }
-        let snapshot_version = self.current_store_version();
         *guard = Some(AttachedDataPath {
             status,
             owner: None,
@@ -806,6 +829,8 @@ impl ServiceApp {
         if lock(&self.host).state() != ServiceState::Stopped {
             return Err(DataPathAttachError::HostActive);
         }
+        let status = owner.status();
+        status.set_policy_snapshot_version(snapshot_version);
         let mut guard = lock(&self.data_path);
         if guard
             .as_ref()
@@ -813,7 +838,6 @@ impl ServiceApp {
         {
             return Err(DataPathAttachError::OwnerAttached);
         }
-        let status = owner.status();
         *guard = Some(AttachedDataPath {
             status,
             owner: Some(owner),
@@ -832,6 +856,15 @@ impl ServiceApp {
     /// новую версию со старым набором правил. Возвращает false, если data path
     /// ещё не прикреплён. Версия не выдумывается из store.
     pub fn record_policy_snapshot_version(&self, snapshot_version: Option<u64>) -> bool {
+        let status = {
+            let guard = lock(&self.data_path);
+            let Some(attached) = guard.as_ref() else {
+                return false;
+            };
+            Arc::clone(&attached.status)
+        };
+        // Never hold the service data_path lock while taking the control lock.
+        status.set_policy_snapshot_version(snapshot_version);
         let mut guard = lock(&self.data_path);
         let Some(attached) = guard.as_mut() else {
             return false;
@@ -1000,26 +1033,37 @@ impl ServiceApp {
     }
 
     fn pipeline_report_with_version(&self, store_version: Option<u64>) -> PipelineReport {
-        let guard = lock(&self.data_path);
-        let Some(attached) = guard.as_ref() else {
-            return PipelineReport {
-                pipeline: "not_attached",
-                windivert: "not_loaded",
-                applied: false,
-                fatal: false,
-                snapshot_version: None,
-                skipped_rules: Vec::new(),
+        // Take the service-side view first and release the data_path lock:
+        // the control lock must never be acquired under it.
+        let (status, fallback_version, fatal_latched, loader_released) = {
+            let guard = lock(&self.data_path);
+            let Some(attached) = guard.as_ref() else {
+                return PipelineReport {
+                    pipeline: "not_attached",
+                    windivert: "not_loaded",
+                    applied: false,
+                    fatal: false,
+                    snapshot_version: None,
+                    skipped_rules: Vec::new(),
+                };
             };
+            (
+                Arc::clone(&attached.status),
+                attached.snapshot_version,
+                attached.fatal,
+                attached.loader_released,
+            )
         };
-        let snapshot_version = attached.snapshot_version;
-        let status = attached.status.as_ref();
-        let skipped_rules = status.skipped_rules();
-        let windivert = if attached.loader_released {
+        let status = status.as_ref();
+        let policy = status.policy_snapshot();
+        let snapshot_version = policy.version.or(fallback_version);
+        let skipped_rules = policy.skipped_rules;
+        let windivert = if loader_released {
             "released"
         } else {
             "loaded"
         };
-        if attached.fatal {
+        if fatal_latched {
             return PipelineReport {
                 pipeline: "failed",
                 windivert,

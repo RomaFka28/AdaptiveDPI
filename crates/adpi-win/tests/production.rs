@@ -1080,14 +1080,25 @@ strategy_candidates = ["tls_split"]
     let data_path =
         start_with_factory(&factory, data_path_config, LocalMetrics::new()).expect("start");
 
-    let skipped = &data_path.policy().skipped_rules;
+    let policy = data_path.policy();
     assert!(
-        skipped
+        policy
+            .skipped_rules
             .iter()
             .any(|rule| rule.contains("*.doubleclick.net")),
-        "the wildcard allow must be visible in the policy snapshot: {skipped:?}"
+        "the wildcard allow must be visible in the policy snapshot: {:?}",
+        policy.skipped_rules
     );
-    assert!(data_path.policy().candidates.is_empty());
+    assert!(policy.candidates.is_empty());
+
+    let control = data_path.control();
+    let snapshot = control.policy_snapshot();
+    assert_eq!(snapshot.skipped_rules, policy.skipped_rules);
+    assert_eq!(snapshot.version, None);
+    control.set_policy_snapshot_version(Some(5));
+    let snapshot = control.policy_snapshot();
+    assert_eq!(snapshot.version, Some(5));
+    assert_eq!(snapshot.skipped_rules, policy.skipped_rules);
     drop(data_path);
 }
 

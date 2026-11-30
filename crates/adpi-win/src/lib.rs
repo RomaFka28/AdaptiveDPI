@@ -122,7 +122,7 @@ pub use owner_file::{OwnerFileError, OwnerFilePolicy};
 #[cfg(windows)]
 pub use production::{
     build_runtime_policy, start, start_with_factory, AdapterHandle, DataPath, DataPathConfig,
-    DataPathControl, DataPathError, DataPathFactory, DataPathLoader, OpenedAdapter,
+    DataPathControl, DataPathError, DataPathFactory, DataPathLoader, OpenedAdapter, PolicySnapshot,
     RecoverableSourceError, RuntimePolicy, WindowsDataPathFactory, PACKET_THREAD_NAME,
 };
 pub use service_manager::{

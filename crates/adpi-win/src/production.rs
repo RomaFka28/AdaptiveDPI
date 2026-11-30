@@ -576,6 +576,22 @@ impl DataPathState {
     }
 }
 
+/// Version and skipped rules of the active runtime policy, read together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicySnapshot {
+    /// Config-store version the policy was built from, when known.
+    pub version: Option<u64>,
+    /// Rules the active policy cannot represent and leaves direct.
+    pub skipped_rules: Vec<String>,
+}
+
+/// Policy and its version under one lock so Task 5 can swap them atomically.
+#[derive(Debug)]
+struct LivePolicy {
+    version: Option<u64>,
+    policy: RuntimePolicy,
+}
+
 /// Pause and stop surface shared with the service lifecycle.
 ///
 /// A clone is cheap and refers to the same state. Closing through this handle
@@ -584,7 +600,7 @@ impl DataPathState {
 #[derive(Clone, Debug)]
 pub struct DataPathControl {
     state: Arc<DataPathState>,
-    policy: Arc<RuntimePolicy>,
+    policy: Arc<Mutex<LivePolicy>>,
 }
 
 impl DataPathControl {
@@ -654,13 +670,47 @@ impl DataPathControl {
         self.state.is_failed()
     }
 
-    /// Returns the immutable runtime policy snapshot this data path started with.
+    /// Returns a copy of the active runtime policy.
     ///
-    /// Diagnostics can read the skipped rules and the effective candidates, and
-    /// Task 5 can use the same snapshot as the base for a runtime policy swap.
+    /// Diagnostics can read the skipped rules and the effective candidates.
+    /// Task 5 replaces the policy through the same lock that guards
+    /// [DataPathControl::policy_snapshot].
     #[must_use]
-    pub fn policy(&self) -> &RuntimePolicy {
-        &self.policy
+    pub fn policy(&self) -> RuntimePolicy {
+        self.policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy
+            .clone()
+    }
+
+    /// Reads the policy version and skipped rules from one locked snapshot.
+    ///
+    /// Status uses this accessor so it cannot observe a new version with old
+    /// skipped rules. Task 5 `replace_policy` must update both fields under the
+    /// same lock before publishing the new version here.
+    #[must_use]
+    pub fn policy_snapshot(&self) -> PolicySnapshot {
+        let live = self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PolicySnapshot {
+            version: live.version,
+            skipped_rules: live.policy.skipped_rules.clone(),
+        }
+    }
+
+    /// Updates the snapshot version under the policy lock.
+    ///
+    /// Task 5 `replace_policy` must call this together with the policy swap in
+    /// one critical section; this method is the version-only seam for the
+    /// current control plane.
+    pub fn set_policy_snapshot_version(&self, version: Option<u64>) {
+        self.policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .version = version;
     }
 
     /// Returns the first close outcome, or None while the handle is still open.
@@ -746,9 +796,9 @@ impl<L> DataPath<L> {
         self.control.close_outcome()
     }
 
-    /// Returns the immutable runtime policy snapshot this data path started with.
+    /// Returns a copy of the active runtime policy.
     #[must_use]
-    pub fn policy(&self) -> &RuntimePolicy {
+    pub fn policy(&self) -> RuntimePolicy {
         self.control.policy()
     }
 
@@ -887,7 +937,7 @@ where
         metrics.clone(),
     ));
     let policy = match build_runtime_policy(&config.config) {
-        Ok(policy) => Arc::new(policy),
+        Ok(policy) => policy,
         Err(error) => {
             let outcome = state.close();
             drop(opened);
@@ -899,7 +949,10 @@ where
     let candidates = policy.candidates.clone();
     let control = DataPathControl {
         state: Arc::clone(&state),
-        policy: Arc::clone(&policy),
+        policy: Arc::new(Mutex::new(LivePolicy {
+            version: None,
+            policy,
+        })),
     };
     let OpenedAdapter {
         source,
