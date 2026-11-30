@@ -1606,10 +1606,10 @@ fn a_rejected_windivert_package_leaves_final_roots_and_service_untouched() {
 }
 
 #[test]
-fn install_reaps_a_stale_stage_before_creating_the_data_root() {
+fn install_reaps_a_stale_stage_in_the_staging_parent() {
     let fixture = Fixture::new("install-stale-stage");
-    let data_root = fixture.data_root();
-    let stage = data_root.join("adpi-windivert-stage-stale");
+    let staging_parent = fixture.options().program_data_dir;
+    let stage = staging_parent.join("adpi-windivert-stage-stale");
     std::fs::create_dir_all(stage.join("package")).expect("stale stage");
     std::fs::write(stage.join("package.zip"), b"stale").expect("stale archive");
     mark_stage_owned(&stage);

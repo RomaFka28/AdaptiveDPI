@@ -18,6 +18,7 @@ use std::sync::Mutex;
 
 use adpi_win::installer::SERVICE_BINARY_FILE;
 use adpi_win::installer_windows::{
+    apply_windivert_plan_with_hook_for_test, cleanup_staging_with_hook_for_test,
     copy_archive_capped, create_protected_staging_directory_for_test, create_secured_directory,
     decode_code_page_strict, inspect_zip_limits, reap_stale_staging_directories,
     remove_stage_if_identity_for_test, set_dacl_sddl, stage_creator_is_alive_for_test,
@@ -26,12 +27,12 @@ use adpi_win::installer_windows::{
     STAGING_ROOT_SDDL,
 };
 use adpi_win::installer_windows::{
-    create_protected_staging_directory, pinned_windivert_trust_anchor, read_path_security,
-    read_windivert_record, resolve_system_powershell, sha256_file_hex, system_powershell,
-    system_powershell_path, uninstall_windivert, uninstall_windivert_with_anchor,
-    validate_ancestor_path, validate_verifier_script_object, verifier_acl_policy,
-    verify_archive_pin, write_windivert_record_with_fault, PathAce, RecordWriteFault,
-    VerifiedWindivertFile, VerifiedWindivertPackage, WindivertInstallOptions,
+    create_protected_staging_directory, pinned_windivert_trust_anchor, plan_windivert_uninstall,
+    read_path_security, read_windivert_record, reap_stale_staging_roots, resolve_system_powershell,
+    sha256_file_hex, system_powershell, system_powershell_path, uninstall_windivert,
+    uninstall_windivert_with_anchor, validate_ancestor_path, validate_verifier_script_object,
+    verifier_acl_policy, verify_archive_pin, write_windivert_record_with_fault, PathAce,
+    RecordWriteFault, VerifiedWindivertFile, VerifiedWindivertPackage, WindivertInstallOptions,
     WindivertInstallRecord, WindivertInstaller, WindivertPackageKind, WindivertPackageVerifier,
     WindivertSelfTest, WindivertTrustAnchor, WINDIVERT_DLL_FILE, WINDIVERT_LICENSE_FILE,
     WINDIVERT_NOTICE_FILE, WINDIVERT_NOTICE_TEXT, WINDIVERT_RECORD_FILE,
@@ -2384,4 +2385,165 @@ fn the_loader_normalizes_parent_components_before_rejecting_a_junction() {
 
     assert_eq!(error, adpi_win::windivert_loader::LoaderError::ReparsePoint);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_replacement_after_the_uninstall_plan_is_preserved() {
+    let fixture = Fixture::new("plan-replacement");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    let plan = plan_windivert_uninstall(&fixture.install_root, &fixture.data_root, &anchor)
+        .expect("the uninstall plan is built");
+    std::fs::write(
+        fixture.install_file(WINDIVERT_DLL_FILE),
+        b"foreign replacement after plan",
+    )
+    .expect("replace the planned file");
+
+    let report = apply_windivert_plan_with_hook_for_test(
+        &fixture.install_root,
+        &fixture.data_root,
+        plan,
+        |_, _| Ok(()),
+    )
+    .expect("apply revalidates instead of deleting by path");
+
+    assert!(report.preserved.contains(&WINDIVERT_DLL_FILE.to_owned()));
+    assert!(!report.removed.contains(&WINDIVERT_DLL_FILE.to_owned()));
+    assert_eq!(
+        std::fs::read(fixture.install_file(WINDIVERT_DLL_FILE)).expect("foreign file survives"),
+        b"foreign replacement after plan"
+    );
+    assert!(
+        fixture.record_path().is_file(),
+        "a preserved payload keeps windivert.json for a retry"
+    );
+}
+
+#[test]
+fn a_replaced_record_after_the_uninstall_plan_is_preserved() {
+    let fixture = Fixture::new("plan-record-replacement");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    let plan = plan_windivert_uninstall(&fixture.install_root, &fixture.data_root, &anchor)
+        .expect("the uninstall plan is built");
+    std::fs::write(fixture.record_path(), b"{\"tampered\":true}").expect("replace the record");
+
+    let error = apply_windivert_plan_with_hook_for_test(
+        &fixture.install_root,
+        &fixture.data_root,
+        plan,
+        |_, _| Ok(()),
+    )
+    .expect_err("a replaced record must not be deleted");
+
+    assert!(
+        error
+            .to_string()
+            .contains("changed after the uninstall plan"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(fixture.record_path()).expect("record survives"),
+        b"{\"tampered\":true}"
+    );
+}
+
+#[test]
+fn the_delete_handle_excludes_writers_and_replacers() {
+    let fixture = Fixture::new("delete-handle-sharing");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    let plan = plan_windivert_uninstall(&fixture.install_root, &fixture.data_root, &anchor)
+        .expect("the uninstall plan is built");
+    let mut attempted = false;
+
+    let report = apply_windivert_plan_with_hook_for_test(
+        &fixture.install_root,
+        &fixture.data_root,
+        plan,
+        |path, _| {
+            attempted = true;
+            let write = std::fs::OpenOptions::new().write(true).open(path);
+            assert!(write.is_err(), "a writer must not share the delete handle");
+            Ok(())
+        },
+    )
+    .expect("apply deletes the validated file through its handle");
+
+    assert!(attempted);
+    assert!(report.removed.contains(&WINDIVERT_DLL_FILE.to_owned()));
+    assert!(!fixture.install_file(WINDIVERT_DLL_FILE).exists());
+}
+
+#[test]
+fn a_replacement_at_the_stage_path_survives_staging_cleanup() {
+    let parent = temp_dir("stage-cleanup-replacement");
+    std::fs::create_dir_all(&parent).expect("staging parent");
+    let stage = create_protected_staging_directory(&parent).expect("protected stage");
+    let identity = stage.identity().expect("stage identity");
+    let path = stage.path().to_path_buf();
+    drop(stage);
+    let moved = parent.join("moved");
+    std::fs::rename(&path, &moved).expect("move the validated stage");
+    std::fs::create_dir(&path).expect("replacement at the same path");
+    std::fs::write(path.join("foreign.txt"), b"not ours").expect("foreign replacement content");
+
+    let removed = cleanup_staging_with_hook_for_test(&path, None, Some(identity), |_| {});
+
+    assert!(!removed, "a replacement identity must not be deleted");
+    assert_eq!(
+        std::fs::read(path.join("foreign.txt")).expect("replacement survives"),
+        b"not ours"
+    );
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn staging_cleanup_holds_the_handle_through_lock_release() {
+    let parent = temp_dir("stage-cleanup-handle");
+    std::fs::create_dir_all(&parent).expect("staging parent");
+    let stage = create_protected_staging_directory(&parent).expect("protected stage");
+    let (path, lock, identity) = stage.into_parts();
+    let move_target = parent.join("renamed");
+    let path_for_hook = path.clone();
+    let move_target_for_hook = move_target.clone();
+    let mut points = Vec::new();
+
+    let removed = cleanup_staging_with_hook_for_test(&path, Some(lock), identity, |point: u8| {
+        points.push(point);
+        assert!(
+            std::fs::rename(&path_for_hook, &move_target_for_hook).is_err(),
+            "the open root handle blocks rename at point {point}"
+        );
+    });
+
+    assert!(removed);
+    assert_eq!(points, vec![1, 2], "both fault points are exercised");
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn a_foreign_empty_data_root_is_not_pruned() {
+    let parent = temp_dir("foreign-empty-data-root");
+    let data_root = parent.join("AdaptiveDPI");
+    std::fs::create_dir_all(&data_root).expect("foreign data root");
+
+    reap_stale_staging_roots(&data_root, &parent).expect("foreign empty root is preserved");
+
+    assert!(data_root.is_dir(), "a user-owned empty root is not ours");
+    let _ = std::fs::remove_dir_all(&parent);
 }

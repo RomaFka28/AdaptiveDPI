@@ -25,6 +25,7 @@ use std::mem::size_of;
 use std::ops::Deref;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Command;
 use std::ptr::{null, null_mut};
@@ -35,13 +36,13 @@ use serde::{Deserialize, Serialize};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INVALID_OWNER,
-    ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GENERIC_WRITE, HANDLE,
-    HLOCAL, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS,
+    GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WIN32_ERROR,
 };
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, SDDL_REVISION, SE_FILE_OBJECT,
+    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
@@ -54,10 +55,13 @@ use windows_sys::Win32::Security::{
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, FlushFileBuffers, GetDriveTypeW, GetFileInformationByHandle,
-    MoveFileExW, WriteFile, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    CreateDirectoryW, CreateFileW, FileDispositionInfo, FlushFileBuffers, GetDriveTypeW,
+    GetFileInformationByHandle, MoveFileExW, ReadFile, SetFileInformationByHandle, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
+    READ_CONTROL,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -94,6 +98,12 @@ pub const INSTALL_ROOT_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;
 /// Configuration and state are readable by BUILTIN\Users because the CLI must
 /// open `owner.sid`; every write right stays with SYSTEM and Administrators.
 pub const DATA_ROOT_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
+
+/// Data root DACL used by the elevated installer: the same restricted write
+/// policy with Administrators as the explicit owner so an empty crashed root
+/// can be safely pruned.
+pub const DATA_ROOT_SDDL_TRUSTED: &str =
+    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
 
 /// Full Event Log source key.
 pub const EVENT_LOG_SOURCE_KEY: &str =
@@ -240,11 +250,44 @@ pub fn read_path_security(path: &Path) -> Result<PathSecurity, ServiceControlErr
         )));
     }
     let _descriptor = OwnedDescriptor(descriptor);
-    if owner.is_null() || dacl.is_null() {
+    parse_path_security(owner, dacl, descriptor, &path.display().to_string())
+}
+
+fn read_handle_security(handle: HANDLE, label: &str) -> Result<PathSecurity, ServiceControlError> {
+    let mut owner: PSID = null_mut();
+    let mut dacl: *mut ACL = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: the handle is open for READ_CONTROL; the descriptor is released
+    // by the guard below.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
         return Err(io_error(format!(
-            "{} has no owner or no DACL",
-            path.display()
+            "GetSecurityInfo failed for {label} with Win32 error {status}"
         )));
+    }
+    let _descriptor = OwnedDescriptor(descriptor);
+    parse_path_security(owner, dacl, descriptor, label)
+}
+
+fn parse_path_security(
+    owner: PSID,
+    dacl: *mut ACL,
+    descriptor: PSECURITY_DESCRIPTOR,
+    label: &str,
+) -> Result<PathSecurity, ServiceControlError> {
+    if owner.is_null() || dacl.is_null() {
+        return Err(io_error(format!("{label} has no owner or no DACL")));
     }
 
     let mut control = 0u16;
@@ -253,7 +296,9 @@ pub fn read_path_security(path: &Path) -> Result<PathSecurity, ServiceControlErr
     let controlled =
         unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
     if controlled == 0 {
-        return Err(win32_error("GetSecurityDescriptorControl", path));
+        return Err(io_error(format!(
+            "GetSecurityDescriptorControl failed for {label}"
+        )));
     }
 
     let mut info = ACL_SIZE_INFORMATION {
@@ -271,7 +316,7 @@ pub fn read_path_security(path: &Path) -> Result<PathSecurity, ServiceControlErr
         )
     };
     if sized == 0 {
-        return Err(win32_error("GetAclInformation", path));
+        return Err(io_error(format!("GetAclInformation failed for {label}")));
     }
 
     let mut aces = Vec::with_capacity(info.AceCount as usize);
@@ -279,15 +324,14 @@ pub fn read_path_security(path: &Path) -> Result<PathSecurity, ServiceControlErr
         let mut ace: *mut c_void = null_mut();
         // SAFETY: index is within AceCount and the DACL outlives the loop.
         if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
-            return Err(win32_error("GetAce", path));
+            return Err(io_error(format!("GetAce failed for {label}")));
         }
         // SAFETY: the ACE header is shared by every ACE type; mask and SID are
         // read only for plain allow-ACEs.
         let ace = unsafe { &*(ace.cast::<ACCESS_ALLOWED_ACE>()) };
         if u32::from(ace.Header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
             return Err(io_error(format!(
-                "{} contains ACE type {} which is not modelled",
-                path.display(),
+                "{label} contains ACE type {} which is not modelled",
                 ace.Header.AceType
             )));
         }
@@ -538,7 +582,7 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
     }
 
     fn prepare_data_root(&self, path: &Path) -> Result<(), ServiceControlError> {
-        create_secured_directory(path, DATA_ROOT_SDDL)
+        create_secured_directory(path, DATA_ROOT_SDDL_TRUSTED)
     }
 
     fn write_owner_sid(&self, path: &Path, sid: &str) -> Result<(), ServiceControlError> {
@@ -579,9 +623,9 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
         ) {
             Ok(verifier) => verifier,
             Err(error) => {
-                let path = staging.path().to_path_buf();
-                drop(staging);
-                let _ = std::fs::remove_dir_all(path);
+                let expected = staging.identity();
+                let (path, lock, _identity) = staging.into_parts();
+                let _ = cleanup_staging(&path, Some(lock), expected);
                 return Err(error);
             }
         };
@@ -1432,6 +1476,8 @@ pub struct VerifiedWindivertPackage {
     /// Warnings reported by the verifier, decoded from console output.
     warnings: Vec<String>,
     staging: Option<PathBuf>,
+    /// Directory identity captured when verification took ownership.
+    staging_identity: Option<StageIdentity>,
     /// Held until drop so a concurrent reaper never treats this stage as stale.
     staging_guard: Option<ProtectedStaging>,
 }
@@ -1460,6 +1506,7 @@ impl VerifiedWindivertPackage {
             publisher_thumbprint,
             warnings: Vec::new(),
             staging: None,
+            staging_identity: None,
             staging_guard: None,
         }
     }
@@ -1490,18 +1537,32 @@ impl VerifiedWindivertPackage {
         self
     }
 
-    fn with_staging_guard(mut self, staging_guard: Option<ProtectedStaging>) -> Self {
+    fn with_staging_guard(
+        mut self,
+        staging_guard: Option<ProtectedStaging>,
+        staging_identity: Option<StageIdentity>,
+    ) -> Self {
         self.staging_guard = staging_guard;
+        self.staging_identity = staging_identity;
         self
     }
 }
 
 impl Drop for VerifiedWindivertPackage {
     fn drop(&mut self) {
-        // Release the stage lock before deleting the directory that holds it.
-        self.staging_guard.take();
         if let Some(staging) = self.staging.take() {
-            let _ = std::fs::remove_dir_all(staging);
+            let guard = self.staging_guard.take();
+            let expected = guard
+                .as_ref()
+                .and_then(ProtectedStaging::identity)
+                .or(self.staging_identity);
+            let lock = guard.map(|guard| {
+                let (_path, lock, _identity) = guard.into_parts();
+                lock
+            });
+            // One cleanup path holds the root handle through deletion and
+            // validates the object identity before removing anything.
+            let _ = cleanup_staging(&staging, lock, expected);
         }
     }
 }
@@ -2074,8 +2135,9 @@ impl ScriptWindivertVerifier {
             require_staging_root_acl(&staging)
         })();
         if let Err(error) = checked {
-            drop(staging);
-            let _ = std::fs::remove_dir_all(&path);
+            let expected = staging.identity();
+            let (_path, lock, _identity) = staging.into_parts();
+            let _ = cleanup_staging(&path, Some(lock), expected);
             return Err(error);
         }
         self.verify_with_mode(package, anchor, false, Some(staging))
@@ -2193,16 +2255,13 @@ impl ScriptWindivertVerifier {
         allow_directory: bool,
         provided_staging: Option<ProtectedStaging>,
     ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
-        let provided_path = provided_staging
-            .as_ref()
-            .map(|staging| staging.path().to_path_buf());
-        let result =
-            self.verify_with_mode_inner(package, anchor, allow_directory, provided_staging);
+        let mut provided = provided_staging;
+        let result = self.verify_with_mode_inner(package, anchor, allow_directory, &mut provided);
         if result.is_err() {
-            if let Some(path) = provided_path {
-                // Early errors before the package takes ownership must not
-                // leave the caller-provided stage behind.
-                let _ = std::fs::remove_dir_all(path);
+            if let Some(guard) = provided.take() {
+                let expected = guard.identity();
+                let (path, lock, _identity) = guard.into_parts();
+                let _ = cleanup_staging(&path, Some(lock), expected);
             }
         }
         result
@@ -2213,7 +2272,7 @@ impl ScriptWindivertVerifier {
         package: &Path,
         anchor: &WindivertTrustAnchor,
         allow_directory: bool,
-        provided_staging: Option<ProtectedStaging>,
+        provided_staging: &mut Option<ProtectedStaging>,
     ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
         validate_windivert_anchor(anchor)?;
         #[cfg(debug_assertions)]
@@ -2235,7 +2294,7 @@ impl ScriptWindivertVerifier {
         }
 
         #[cfg(debug_assertions)]
-        let staging_guard = match provided_staging {
+        let mut staging_guard = match provided_staging.take() {
             Some(staging) => Some(staging),
             None if self.test_existing_staging => None,
             None if self.test_plain_staging => {
@@ -2244,7 +2303,7 @@ impl ScriptWindivertVerifier {
             None => Some(create_protected_staging_directory(&self.staging_root)?),
         };
         #[cfg(not(debug_assertions))]
-        let staging_guard = match provided_staging {
+        let mut staging_guard = match provided_staging.take() {
             Some(staging) => Some(staging),
             None => Some(create_protected_staging_directory(&self.staging_root)?),
         };
@@ -2252,9 +2311,14 @@ impl ScriptWindivertVerifier {
             || self.staging_root.clone(),
             |guard| guard.path().to_path_buf(),
         );
-        let result = self.verify_staged(package, anchor, kind, &staging, &script, staging_guard);
+        let result =
+            self.verify_staged(package, anchor, kind, &staging, &script, &mut staging_guard);
         if result.is_err() {
-            let _ = std::fs::remove_dir_all(&staging);
+            if let Some(guard) = staging_guard.take() {
+                let expected = guard.identity();
+                let (path, lock, _identity) = guard.into_parts();
+                let _ = cleanup_staging(&path, Some(lock), expected);
+            }
         }
         result
     }
@@ -2289,7 +2353,7 @@ impl ScriptWindivertVerifier {
         kind: WindivertPackageKind,
         staging: &Path,
         script: &Path,
-        staging_guard: Option<ProtectedStaging>,
+        staging_guard: &mut Option<ProtectedStaging>,
     ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
         let documents = staging.join("install-root");
         std::fs::create_dir(&documents).map_err(|error| {
@@ -2431,7 +2495,7 @@ impl ScriptWindivertVerifier {
         .with_documents_root(documents)
         .with_warnings(result.warnings.clone())
         .with_staging_opt(Some(staging.to_path_buf()))
-        .with_staging_guard(staging_guard))
+        .with_staging_guard(staging_guard.take(), stage_identity(staging)))
     }
 }
 
@@ -3129,6 +3193,7 @@ pub const STAGE_MARKER_PREFIX: &str = "AdaptiveDPI WinDivert staging v2";
 pub struct ProtectedStaging {
     path: PathBuf,
     _lock: StdFile,
+    identity: Option<StageIdentity>,
 }
 
 impl ProtectedStaging {
@@ -3136,6 +3201,18 @@ impl ProtectedStaging {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Directory identity captured at creation.
+    #[must_use]
+    pub fn identity(&self) -> Option<StageIdentity> {
+        self.identity
+    }
+
+    /// Splits the guard into its path, held lock and identity.
+    #[must_use]
+    pub fn into_parts(self) -> (PathBuf, StdFile, Option<StageIdentity>) {
+        (self.path, self._lock, self.identity)
     }
 }
 
@@ -3168,7 +3245,7 @@ fn stage_marker_bytes() -> Vec<u8> {
 fn open_stage_lock(stage: &Path) -> Result<StdFile, ServiceControlError> {
     let path = stage.join(STAGE_LOCK_FILE);
     std::fs::OpenOptions::new()
-        .write(true)
+        .access_mode(DELETE | GENERIC_WRITE)
         .create_new(true)
         .share_mode(0)
         .open(&path)
@@ -3209,7 +3286,14 @@ fn finish_staging(path: PathBuf, protected: bool) -> Result<ProtectedStaging, Se
         let _ = set_dacl_sddl(&path, INSTALL_ROOT_SDDL);
     }
     match created {
-        Ok(lock) => Ok(ProtectedStaging { path, _lock: lock }),
+        Ok(lock) => {
+            let identity = stage_identity(&path);
+            Ok(ProtectedStaging {
+                path,
+                _lock: lock,
+                identity,
+            })
+        }
         Err(error) => {
             let _ = std::fs::remove_dir_all(&path);
             Err(error)
@@ -3507,7 +3591,38 @@ pub fn sha256_file_hex(path: &Path) -> Result<(String, u64), ServiceControlError
     let size = metadata.len();
     let mut file = StdFile::open(path)
         .map_err(|error| io_error(format!("{} cannot be opened: {error}", path.display())))?;
+    let digest = sha256_reader(&mut file, &path.display().to_string())?;
+    Ok((digest, size))
+}
 
+struct HandleReader(HANDLE);
+
+impl Read for HandleReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let mut read = 0u32;
+        // SAFETY: the handle is open and the buffer is valid for its length.
+        let ok = unsafe {
+            ReadFile(
+                self.0,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                &mut read,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(read as usize)
+    }
+}
+
+fn sha256_handle(handle: HANDLE, label: &str) -> Result<String, ServiceControlError> {
+    let mut reader = HandleReader(handle);
+    sha256_reader(&mut reader, label)
+}
+
+fn sha256_reader<R: Read>(reader: &mut R, label: &str) -> Result<String, ServiceControlError> {
     let mut algorithm: BCRYPT_ALG_HANDLE = null_mut();
     // SAFETY: the algorithm name is a static NUL-terminated wide string and the
     // out-handle is valid. The handle is closed by the guard below.
@@ -3564,9 +3679,9 @@ pub fn sha256_file_hex(path: &Path) -> Result<(String, u64), ServiceControlError
 
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let read = file
+        let read = reader
             .read(&mut buffer)
-            .map_err(|error| io_error(format!("{} cannot be read: {error}", path.display())))?;
+            .map_err(|error| io_error(format!("{label} cannot be read: {error}")))?;
         if read == 0 {
             break;
         }
@@ -3588,7 +3703,7 @@ pub fn sha256_file_hex(path: &Path) -> Result<(String, u64), ServiceControlError
             "BCryptFinishHash failed with status {status}"
         )));
     }
-    Ok((hex_lower(&digest), size))
+    Ok(hex_lower(&digest))
 }
 
 /// Computes the SHA-256 of an in-memory byte slice through Windows CNG.
@@ -4537,14 +4652,49 @@ where
 /// Returns [ServiceControlError::InstallRecord] for a malformed record and
 /// [ServiceControlError::Io] when an owned file or the record cannot be
 /// removed.
+/// One file the plan expects to delete, with the identity and checks that
+/// apply must revalidate through an open handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedRemoval {
+    /// Recorded file name below the install root.
+    pub name: String,
+    /// Volume serial number of the validated object.
+    pub volume: u32,
+    /// File index of the validated object.
+    pub file_index: u64,
+    /// Owner and DACL observed at plan time.
+    pub security: PathSecurity,
+    /// SHA-256 of the validated bytes.
+    pub sha256: String,
+    /// Byte length of the validated object.
+    pub size: u64,
+}
+
+/// Identity of the windivert.json record captured at plan time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedRecord {
+    /// Volume serial number of the record object.
+    pub volume: u32,
+    /// File index of the record object.
+    pub file_index: u64,
+    /// Owner and DACL observed at plan time.
+    pub security: PathSecurity,
+    /// SHA-256 of the record bytes read at plan time.
+    pub sha256: String,
+    /// Byte length of the record.
+    pub size: u64,
+}
+
 /// Plan of the files a WinDivert uninstall would remove or preserve.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindivertUninstallPlan {
-    /// Recorded files whose bytes and pins match.
-    pub removable: Vec<String>,
+    /// Recorded files whose bytes and pins match, with their identity.
+    pub removable: Vec<PlannedRemoval>,
     /// Files left in place because they are foreign or modified. Unreadable recorded
     /// files abort the preflight instead.
     pub preserved: Vec<String>,
+    /// Identity of windivert.json when it existed at plan time.
+    pub record: Option<PlannedRecord>,
 }
 
 /// Returns the anchors this build will uninstall against.
@@ -4653,6 +4803,45 @@ pub fn plan_windivert_uninstall(
         Ok(_) => {}
     }
     let record = read_windivert_record(&record_path)?;
+    let record_bytes = std::fs::read(&record_path)
+        .map_err(|error| io_error(format!("{} cannot be read: {error}", record_path.display())))?;
+    let (record_sha256, record_size) = sha256_bytes_hex(&record_bytes)?;
+    match open_no_follow(
+        &record_path,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )? {
+        Some(object) => {
+            if object.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || object.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            {
+                return Err(record_error(format!(
+                    "{} is not a plain record file",
+                    record_path.display()
+                )));
+            }
+            let observed = sha256_handle(object.handle.0, &record_path.display().to_string())?;
+            if !observed.eq_ignore_ascii_case(&record_sha256) || object.size != record_size {
+                return Err(record_error(format!(
+                    "{} changed while the uninstall plan was built",
+                    record_path.display()
+                )));
+            }
+            plan.record = Some(PlannedRecord {
+                volume: object.volume,
+                file_index: object.index,
+                security: object.security,
+                sha256: record_sha256,
+                size: record_size,
+            });
+        }
+        None => {
+            return Err(record_error(format!(
+                "{} disappeared while the uninstall plan was built",
+                record_path.display()
+            )));
+        }
+    }
     if record.version != anchor.version
         || record
             .package_sha256
@@ -4684,38 +4873,39 @@ pub fn plan_windivert_uninstall(
 
     for file in &record.files {
         let path = install_root.join(&file.name);
-        match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(io_error(format!(
-                    "{} cannot be inspected: {error}",
-                    path.display()
-                )))
-            }
-            Ok(metadata) => {
-                if !metadata.is_file()
-                    || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                {
-                    plan.preserved.push(file.name.clone());
-                    continue;
-                }
-                if let Some((expected_hash, expected_size)) = anchored_file_pin(&file.name, anchor)?
-                {
-                    if !file.sha256.eq_ignore_ascii_case(&expected_hash)
-                        || file.size != expected_size
-                    {
-                        plan.preserved.push(file.name.clone());
-                        continue;
-                    }
-                }
-                let (sha256, size) = sha256_file_hex(&path)?;
-                if !sha256.eq_ignore_ascii_case(&file.sha256) || size != file.size {
-                    plan.preserved.push(file.name.clone());
-                    continue;
-                }
-                plan.removable.push(file.name.clone());
+        let Some(object) = open_no_follow(
+            &path,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )?
+        else {
+            continue;
+        };
+        if object.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || object.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        {
+            plan.preserved.push(file.name.clone());
+            continue;
+        }
+        if let Some((expected_hash, expected_size)) = anchored_file_pin(&file.name, anchor)? {
+            if !file.sha256.eq_ignore_ascii_case(&expected_hash) || file.size != expected_size {
+                plan.preserved.push(file.name.clone());
+                continue;
             }
         }
+        let sha256 = sha256_handle(object.handle.0, &path.display().to_string())?;
+        if !sha256.eq_ignore_ascii_case(&file.sha256) || object.size != file.size {
+            plan.preserved.push(file.name.clone());
+            continue;
+        }
+        plan.removable.push(PlannedRemoval {
+            name: file.name.clone(),
+            volume: object.volume,
+            file_index: object.index,
+            security: object.security,
+            sha256,
+            size: object.size,
+        });
     }
     collect_unrecorded_entries(install_root, &record.files, &mut plan.preserved)?;
     plan.preserved.sort_unstable();
@@ -4762,40 +4952,107 @@ fn apply_windivert_plan(
     data_root: &Path,
     plan: WindivertUninstallPlan,
 ) -> Result<WindivertUninstallReport, ServiceControlError> {
+    apply_windivert_plan_with_hook(install_root, data_root, plan, |_, _| Ok(()))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn apply_windivert_plan_with_hook_for_test<F>(
+    install_root: &Path,
+    data_root: &Path,
+    plan: WindivertUninstallPlan,
+    hook: F,
+) -> Result<WindivertUninstallReport, ServiceControlError>
+where
+    F: FnMut(&Path, &str) -> Result<(), ServiceControlError>,
+{
+    apply_windivert_plan_with_hook(install_root, data_root, plan, hook)
+}
+
+fn apply_windivert_plan_with_hook<F>(
+    install_root: &Path,
+    data_root: &Path,
+    plan: WindivertUninstallPlan,
+    mut hook: F,
+) -> Result<WindivertUninstallReport, ServiceControlError>
+where
+    F: FnMut(&Path, &str) -> Result<(), ServiceControlError>,
+{
+    let WindivertUninstallPlan {
+        removable,
+        preserved,
+        record,
+    } = plan;
+    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
     let mut report = WindivertUninstallReport {
         removed: Vec::new(),
-        preserved: plan.preserved,
+        preserved,
     };
-    for name in plan.removable {
-        let path = install_root.join(&name);
-        match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(io_error(format!(
-                    "{} cannot be inspected: {error}",
-                    path.display()
-                )))
-            }
-            Ok(_) => {}
+    for planned in removable {
+        let path = install_root.join(&planned.name);
+        let Some(object) = open_no_follow(
+            &path,
+            DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ,
+        )?
+        else {
+            continue;
+        };
+        if object.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || object.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            || object.volume != planned.volume
+            || object.index != planned.file_index
+            || object.size != planned.size
+            || object.security != planned.security
+        {
+            report.preserved.push(planned.name);
+            continue;
         }
-        std::fs::remove_file(&path)
-            .map_err(|error| io_error(format!("{} cannot be removed: {error}", path.display())))?;
-        report.removed.push(name);
+        let sha256 = sha256_handle(object.handle.0, &path.display().to_string())?;
+        if !sha256.eq_ignore_ascii_case(&planned.sha256) {
+            report.preserved.push(planned.name);
+            continue;
+        }
+        hook(&path, &planned.name)?;
+        delete_open_object(&object, &planned.name)?;
+        report.removed.push(planned.name);
     }
     // A preserved foreign payload file keeps windivert.json: it is the
     // ownership evidence a later elevated retry needs, and deleting it would
     // orphan those files. The record is retried once every recorded file is
     // gone.
     if report.preserved.is_empty() {
-        let record_path = data_root.join(WINDIVERT_RECORD_FILE);
-        match std::fs::remove_file(&record_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(io_error(format!(
-                    "{} cannot be removed: {error}",
-                    record_path.display()
-                )))
+        if let Some(planned) = record {
+            match open_no_follow(
+                &record_path,
+                DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ,
+            )? {
+                None => {}
+                Some(object) => {
+                    if object.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                        || object.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                        || object.volume != planned.volume
+                        || object.index != planned.file_index
+                        || object.size != planned.size
+                        || object.security != planned.security
+                    {
+                        return Err(record_error(format!(
+                            "{} changed after the uninstall plan; the record was preserved",
+                            record_path.display()
+                        )));
+                    }
+                    let sha256 =
+                        sha256_handle(object.handle.0, &record_path.display().to_string())?;
+                    if !sha256.eq_ignore_ascii_case(&planned.sha256) {
+                        return Err(record_error(format!(
+                            "{} changed after the uninstall plan; the record was preserved",
+                            record_path.display()
+                        )));
+                    }
+                    hook(&record_path, WINDIVERT_RECORD_FILE)?;
+                    delete_open_object(&object, WINDIVERT_RECORD_FILE)?;
+                }
             }
         }
     }
@@ -4859,8 +5116,14 @@ pub fn reap_stale_staging_roots(
             && std::fs::read_dir(&canonical)
                 .map(|mut entries| entries.next().is_none())
                 .unwrap_or(false)
+            && stage_write_acl_is_restricted(&canonical)
+            && stage_owner_is_trusted(&canonical)
         {
-            let _ = std::fs::remove_dir(canonical);
+            // Prune only an empty root that this installer owns: a restricted
+            // DACL plus a trusted owner. Foreign empty roots are preserved for
+            // the normal data-root checks to report.
+            let expected = stage_identity(&canonical);
+            let _ = cleanup_staging(&canonical, None, expected);
         }
     }
     Ok(())
@@ -5099,6 +5362,91 @@ fn stage_owner_is_trusted(stage: &Path) -> bool {
     }
 }
 
+struct OpenedObject {
+    handle: FileGuard,
+    attributes: u32,
+    volume: u32,
+    index: u64,
+    size: u64,
+    security: PathSecurity,
+}
+
+fn open_no_follow(
+    path: &Path,
+    access: u32,
+    share: u32,
+) -> Result<Option<OpenedObject>, ServiceControlError> {
+    let wide = wide_path(path);
+    // SAFETY: the path is NUL-terminated and the returned handle is owned by
+    // the guard below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            share,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        // SAFETY: GetLastError takes no arguments.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        return Err(io_error(format!(
+            "{} cannot be opened: Win32 error {code}",
+            path.display()
+        )));
+    }
+    let guard = FileGuard(handle);
+    // SAFETY: the handle is open; the structure is filled by the API.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open and the pointer is valid for one structure.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return Err(io_error(format!(
+            "GetFileInformationByHandle failed for {}",
+            path.display()
+        )));
+    }
+    let security = read_handle_security(handle, &path.display().to_string())?;
+    Ok(Some(OpenedObject {
+        handle: guard,
+        attributes: info.dwFileAttributes,
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+        security,
+    }))
+}
+
+fn delete_open_object(object: &OpenedObject, label: &str) -> Result<(), ServiceControlError> {
+    let mut info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle is open with DELETE access and the structure is valid
+    // for the call.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            object.handle.0,
+            FileDispositionInfo,
+            (&mut info as *mut FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io_error(format!(
+            "{label} cannot be marked for deletion: Win32 error {}",
+            {
+                // SAFETY: GetLastError takes no arguments.
+                unsafe { GetLastError() }
+            }
+        )));
+    }
+    Ok(())
+}
+
 fn stage_creator_pid(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("adpi-windivert-stage-")?;
     let (pid, counter) = rest.split_once('-')?;
@@ -5168,6 +5516,140 @@ fn stage_identity(path: &Path) -> Option<StageIdentity> {
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StagingCleanupPoint {
+    AfterIdentityCheck,
+    AfterLockRelease,
+}
+
+/// Deletes a stage while holding its root directory handle open.
+///
+/// The lock file, when present, is marked delete-on-close through its own
+/// handle; the root directory is marked through the root handle, so no caller
+/// can rename or replace it between validation and deletion. Missing content
+/// is treated as already clean. A replacement with a different identity is
+/// preserved.
+fn cleanup_staging(path: &Path, lock: Option<StdFile>, expected: Option<StageIdentity>) -> bool {
+    cleanup_staging_with_hook(path, lock, expected, &mut |_| {})
+}
+
+fn cleanup_staging_with_hook<F>(
+    path: &Path,
+    lock: Option<StdFile>,
+    expected: Option<StageIdentity>,
+    hook: &mut F,
+) -> bool
+where
+    F: FnMut(StagingCleanupPoint),
+{
+    let root = match open_no_follow(
+        path,
+        DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ,
+    ) {
+        Ok(Some(root)) => root,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    if root.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || root.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return false;
+    }
+    if let Some(expected) = expected {
+        if (root.volume, root.index) != expected {
+            return false;
+        }
+    }
+    hook(StagingCleanupPoint::AfterIdentityCheck);
+    let lock_path = lock.as_ref().map(|_| path.join(STAGE_LOCK_FILE));
+    if !delete_tree_children(path, lock_path.as_deref()) {
+        return false;
+    }
+    if let Some(lock) = lock {
+        if !delete_std_handle(&lock) {
+            return false;
+        }
+        drop(lock);
+    }
+    hook(StagingCleanupPoint::AfterLockRelease);
+    delete_open_object(&root, &path.display().to_string()).is_ok()
+}
+
+fn delete_tree_children(path: &Path, lock_path: Option<&Path>) -> bool {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let child = entry.path();
+        if lock_path.is_some_and(|lock| lock == child) {
+            continue;
+        }
+        if !delete_object_tree(&child) {
+            return false;
+        }
+    }
+    true
+}
+
+fn delete_object_tree(path: &Path) -> bool {
+    let object = match open_no_follow(
+        path,
+        DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ,
+    ) {
+        Ok(Some(object)) => object,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    if object.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        && object.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        && !delete_tree_children(path, None)
+    {
+        return false;
+    }
+    delete_open_object(&object, &path.display().to_string()).is_ok()
+}
+
+fn delete_std_handle(file: &StdFile) -> bool {
+    let mut info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle is open with DELETE access and the structure is valid.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            FileDispositionInfo,
+            (&mut info as *mut FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    ok != 0
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn cleanup_staging_with_hook_for_test<F>(
+    path: &Path,
+    lock: Option<StdFile>,
+    expected: Option<(u32, u64)>,
+    mut hook: F,
+) -> bool
+where
+    F: FnMut(u8),
+{
+    let mut translate = |point: StagingCleanupPoint| {
+        hook(match point {
+            StagingCleanupPoint::AfterIdentityCheck => 1,
+            StagingCleanupPoint::AfterLockRelease => 2,
+        })
+    };
+    cleanup_staging_with_hook(path, lock, expected, &mut translate)
+}
+
 /// Deletes a stage only when its owner, DACL, lock state, layout and object
 /// identity are all still the ones validated by the caller.
 fn remove_stage_if_unchanged(stage: &Path, expected: Option<StageIdentity>, name: &str) -> bool {
@@ -5203,7 +5685,7 @@ fn remove_stage_if_unchanged(stage: &Path, expected: Option<StageIdentity>, name
     if stage_identity(stage) != Some(expected) {
         return false;
     }
-    std::fs::remove_dir_all(stage).is_ok()
+    cleanup_staging(stage, None, Some(expected))
 }
 
 #[cfg(debug_assertions)]
