@@ -6,7 +6,7 @@
 .DESCRIPTION
   Locks a window package directory (recursively, including the Task 8
   verifier script) to owner Administrators (SID S-1-5-32-544) and the
-  declared DACL O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU):
+  declared DACL O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU):
   full control for SYSTEM/Administrators, read-execute for Users, no
   parent inheritance (P).
 
@@ -24,9 +24,18 @@
 
   Verification never compares raw SDDL strings or localized owner names:
   the owner is read as a SecurityIdentifier and compared with S-1-5-32-544,
-  and only the Access section is compared against an expectation built by
-  the same .NET API from the declared SDDL (with the same descriptor type
-  as the object under test).
+  and the DACL is compared as an ordered ACE list (type, inheritance and
+  propagation flags, rights mask, trustee SID) against an expectation built
+  by the same .NET API from the declared SDDL (with the same descriptor
+  type as the object under test). Control flags (AI/AR/P) live outside the
+  ACE list, so the comparison is immune to the AI flag a parent apply
+  stamps on children. The DACL is applied deepest-first so the parent,
+  whose ACEs carry OI/CI, is applied last.
+
+  The ancestor owner check is a coarse pre-screen, not a preflight
+  readiness signal: preflight (Task 15 validator) additionally requires
+  that every effective write ACE belongs to a trusted subject. A script OK
+  does not imply preflight readiness.
 
   Fails closed: any apply or verification error exits non-zero before
   preflight. The readback (owner SID and Access SDDL per object), the
@@ -50,7 +59,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$PackageSddl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)'
+# File-specific read-execute (FRFX) instead of generic (GRGX): the two name
+# the same effective rights, but the OS rewrites a generic OICI ACE on
+# persist into an effective plus inherit-only pair with mapped masks, which
+# no in-memory expectation can match. The FRFX form round-trips exactly,
+# so the applied DACL stays verifiable ACE by ACE.
+$PackageSddl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)'
 $AdministratorsSid = 'S-1-5-32-544'
 $IcaclsAdministratorsSid = '*S-1-5-32-544'
 # Preflight accepts these owners on ancestors; the package itself is always
@@ -86,6 +100,38 @@ function Test-UnderPath([string]$Path, [string]$Parent) {
 function Get-OwnerSid([object]$Acl) {
     # SID comparison is culture independent; the display name is localized.
     return $Acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+}
+
+function Get-ExpectedDescriptor([string]$Sddl, [type]$DescriptorType) {
+    # Same .NET API that Set-Acl uses, same concrete descriptor type.
+    $expected = [System.Activator]::CreateInstance($DescriptorType)
+    $expected.SetSecurityDescriptorSddlForm($Sddl)
+    return $expected
+}
+
+function Get-AceFingerprint([object]$Acl) {
+    # Ordered ACE identity: type, inheritance and propagation flags, rights
+    # mask and trustee SID. Descriptor control flags (AI/AR/P) live outside
+    # the ACE list, so this comparison is immune to the AI flag that
+    # applying a parent DACL with OI/CI stamps on not-yet-protected children
+    # (which is why a raw Access-string comparison can never be trusted).
+    $list = @()
+    foreach ($ace in $acl.Access) {
+        $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        $list += ($ace.AccessControlType.ToString() + '|' +
+            $ace.InheritanceFlags.ToString() + '|' +
+            $ace.PropagationFlags.ToString() + '|' +
+            ([int]$ace.FileSystemRights).ToString() + '|' + $sid)
+    }
+    return $list
+}
+
+function Test-AceListsEqual([object[]]$Actual, [object[]]$Expected) {
+    if ($Actual.Count -ne $Expected.Count) { return $false }
+    for ($i = 0; $i -lt $Actual.Count; $i++) {
+        if (-not [string]::Equals($Actual[$i], $Expected[$i], [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    return $true
 }
 
 function Get-ExpectedAccess([string]$Sddl, [type]$DescriptorType) {
@@ -148,11 +194,22 @@ if (-not (Test-Path -LiteralPath $verifier -PathType Leaf)) {
     Fail "protect-window-package: verifier script missing in the package directory: $verifier" 2
 }
 
-# The ancestors are checked by preflight too. Do not widen their DACL here:
-# refuse and hand the operator the exact repair command instead.
+# Coarse ancestor pre-screen only (see the script synopsis: a script OK is
+# NOT a preflight readiness signal). Do not widen their DACL here: refuse
+# and hand the operator the exact repair command instead. The walk stops
+# before the volume root, which is the trust boundary preflight excludes.
 $ancestor = [System.IO.Path]::GetDirectoryName($full)
 while (-not [string]::IsNullOrEmpty($ancestor)) {
-    $ancestorAcl = Get-Acl -LiteralPath $ancestor
+    if ([string]::Equals((Get-ComparablePath $ancestor), $root, [StringComparison]::OrdinalIgnoreCase)) { break }
+    try {
+        $ancestorAcl = Get-Acl -LiteralPath $ancestor
+    }
+    catch {
+        $repair = '  icacls "' + $ancestor + '" /setowner ' + $IcaclsAdministratorsSid
+        Fail ('protect-window-package: ancestor ' + $ancestor + ' is unreadable: ' + $_.Exception.Message +
+            [Environment]::NewLine +
+            'Run this from an elevated shell, then re-run the script:' + [Environment]::NewLine + $repair) 2
+    }
     $ancestorSid = Get-OwnerSid $ancestorAcl
     if ($ProtectedOwnerSids -notcontains $ancestorSid) {
         $detail = 'protect-window-package: ancestor ' + $ancestor + ' has owner SID ' + $ancestorSid +
@@ -178,6 +235,11 @@ $expectedAccess = Get-ExpectedAccess $PackageSddl $template.GetType()
 $verifierHash = (Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash.ToLowerInvariant()
 
 $items = @($dir) + @(Get-ChildItem -LiteralPath $full -Recurse -Force)
+# Deepest-first: the parent DACL carries OI/CI, so applying it first would
+# stamp inherited ACEs (and the AI control flag) on not-yet-protected
+# children. The parent is applied last, when every child is already
+# protected (P) and immune to that inheritance.
+$applyOrder = $items | Sort-Object { $_.FullName.Length } -Descending
 
 # 1. Owner Administrators on the whole tree (explicit icacls, SID form).
 # No /C: a partial owner change must make icacls return non-zero.
@@ -201,8 +263,9 @@ foreach ($item in $items) {
     }
 }
 
-# 3. Locked DACL from the declared SDDL (owner part O:BA agrees with step 1).
-foreach ($item in $items) {
+# 3. Locked DACL from the declared SDDL (owner part O:BA agrees with step 1),
+# deepest-first so the parent is applied last.
+foreach ($item in $applyOrder) {
     try {
         $acl = Get-Acl -LiteralPath $item.FullName
         $acl.SetSecurityDescriptorSddlForm($PackageSddl)
@@ -213,8 +276,10 @@ foreach ($item in $items) {
     }
 }
 
-# 4. Verify every object: owner SID and the canonical Access section from an
+# 4. Verify every object: owner SID and the ordered ACE list against an
 # expectation built with the same .NET API and the same descriptor type.
+# The canonical Access string is printed for the journal only, never
+# compared (it carries the AI/AR control flags).
 $bad = @()
 $readback = @()
 foreach ($item in $items) {
@@ -222,11 +287,13 @@ foreach ($item in $items) {
     $ownerSid = Get-OwnerSid $acl
     $access = $acl.GetSecurityDescriptorSddlForm(
         [System.Security.AccessControl.AccessControlSections]::Access)
-    $expectedItemAccess = Get-ExpectedAccess $PackageSddl $acl.GetType()
+    $expectedItem = Get-ExpectedDescriptor $PackageSddl $acl.GetType()
+    $expectedItemAccess = $expectedItem.GetSecurityDescriptorSddlForm(
+        [System.Security.AccessControl.AccessControlSections]::Access)
     $readback += ('protect-window-package: readback ' + $item.FullName +
         ' ownerSid=' + $ownerSid + ' access=' + $access)
-    if (-not [string]::Equals($ownerSid, $AdministratorsSid, [StringComparison]::OrdinalIgnoreCase) -or
-        -not [string]::Equals($access, $expectedItemAccess, [StringComparison]::OrdinalIgnoreCase)) {
+    $acesMatch = Test-AceListsEqual (Get-AceFingerprint $acl) (Get-AceFingerprint $expectedItem)
+    if (-not [string]::Equals($ownerSid, $AdministratorsSid, [StringComparison]::OrdinalIgnoreCase) -or -not $acesMatch) {
         $bad += ($item.FullName + ' ownerSid=' + $ownerSid + ' access=' + $access +
             ' expectedAccess=' + $expectedItemAccess)
     }

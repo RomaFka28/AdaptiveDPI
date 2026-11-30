@@ -5,27 +5,39 @@
 
 .DESCRIPTION
   The protection script is never executed: it changes ACLs and needs an
-  elevated shell. These checks only parse its source, inspect the source
-  text, and build security descriptors in memory.
+  elevated shell. These checks parse its source, inspect the source text,
+  build security descriptors in memory, and run one persisted DACL
+  round-trip on a temp tree (DACL-only SDDL, no owner change, no
+  elevation; the sandbox is removed afterwards).
 
     * the protection script parses with zero errors;
     * no raw SDDL string comparison or localized owner-name comparison
-      survives; the owner is read as a SID and only the Access section from
-      the same .NET API is compared;
+      survives; the owner is read as a SID and the DACL is compared as an
+      ordered ACE list (type, flags, mask, SID) built by the same .NET API,
+      never as an Access string carrying AI/AR control flags; the DACL is
+      applied deepest-first so the parent is applied last;
     * the icacls owner change has no /C switch, and every object's owner is
       checked by SID before any DACL is applied;
-    * dangerous targets and an incomplete layout are refused, ancestors are
-      checked, and the journal prints verifier SHA-256 plus readback;
+    * dangerous targets and an incomplete layout are refused, the ancestor
+      walk stops before the volume root and an unreadable ancestor fails
+      with exit 2 naming the ancestor and the repair command, the ancestor
+      check is documented as not a preflight readiness signal, and the
+      journal prints verifier SHA-256 plus readback;
     * canonicalization: a descriptor built from the declared SDDL with
       SetSecurityDescriptorSddlForm has owner SID S-1-5-32-544; its Access
       section differs from the raw SDDL string (a raw comparison could
-      never pass), is stable across builds, equals the Access section of a
-      descriptor to which the same SDDL was applied, respects the concrete
+      never pass), is stable across builds, respects the concrete
       descriptor type (FileSecurity drops OICI), and detects a DACL change;
+      the shipped ACE helpers match an applied descriptor, are order
+      sensitive, and detect a DACL change;
+    * the persisted round-trip applies a DACL-only SDDL deepest-first with
+      the same Get-Acl -> SetSecurityDescriptorSddlForm -> Set-Acl ->
+      Get-Acl sequence on a temp directory tree and compares the ordered
+      ACE lists, with no inherited ACE left behind;
     * Fail returns the requested exit code under ErrorActionPreference
       'Stop' (verified in a child PowerShell process).
 
-  No elevation, ACL mutation, driver, service or network operation.
+  No elevation, driver, service or network operation.
 #>
 $ErrorActionPreference = 'Stop'
 
@@ -73,11 +85,15 @@ try {
     Assert-Case 'no raw SDDL or localized owner comparison remains' {
         Assert-True ($source -notmatch '\$sddl\s+-ne\s+\$PackageSddl') 'raw SDDL comparison with the declared SDDL is still present'
         Assert-True ($source -notmatch '\$access\s+-ne\s+\$PackageSddl') 'raw Access SDDL comparison is still present'
+        Assert-True ($source -notmatch '\$access\s+-ne\s+\$expected') 'raw Access-string comparison is still present in verification'
         Assert-True ($source -notmatch '\$acl\.Owner') 'localized $acl.Owner is still used'
         Assert-True ($source -notmatch '\$ExpectedOwner\b') 'localized $ExpectedOwner is still used'
         Assert-True ($source -match 'GetOwner\(\[System\.Security\.Principal\.SecurityIdentifier\]\)') 'owner must be read as a SID'
-        Assert-True ($source -match 'AccessControlSections\]::Access') 'only the Access section may be compared'
+        Assert-True ($source -match 'function Get-AceFingerprint') 'ordered ACE fingerprint helper is missing'
+        Assert-True ($source -match 'Test-AceListsEqual \(Get-AceFingerprint') 'verification must compare ordered ACE lists'
         Assert-True ($source -match 'SetSecurityDescriptorSddlForm\(\$Sddl\)') 'expectation must be built by the same .NET API'
+        Assert-True ($source -match 'Sort-Object.*FullName\.Length.*-Descending') 'DACL must be applied deepest-first'
+        Assert-True ($source -match 'applied last') 'deepest-first rationale comment is missing'
     }
 
     Assert-Case 'icacls owner change is strict and owner is checked before DACL' {
@@ -93,6 +109,9 @@ try {
         Assert-True ($source.Contains('refusing the repository checkout as PackageDir')) 'repo-root refusal is missing'
         Assert-True ($source.Contains('incomplete package layout, missing:')) 'package layout check is missing'
         Assert-True ($source.Contains('which is not one of')) 'ancestor owner refusal is missing'
+        Assert-True ($source.Contains('is unreadable:')) 'unreadable-ancestor refusal is missing'
+        Assert-True ($source.Contains('stops')) 'volume-root stop comment is missing'
+        Assert-True ($source.Contains('NOT a preflight readiness signal')) 'ancestor pre-screen disclaimer is missing'
         Assert-True ($source.Contains('/setowner ')) 'exact icacls repair command is missing'
         Assert-True ($source.Contains('sha256=')) 'verifier SHA-256 journal line is missing'
         Assert-True ($source.Contains('readback ')) 'observed SDDL readback journal line is missing'
@@ -131,22 +150,87 @@ try {
         Assert-True ($fileAccess -notmatch 'OICI') 'container-inherit flags must not survive on FileSecurity'
     }
 
-    Assert-Case 'shipped helpers verify an applied descriptor by SID and Access section' {
+    Assert-Case 'shipped helpers verify an applied descriptor by SID and ordered ACE list' {
         $ownerHelper = [regex]::Match($source, 'function Get-OwnerSid[\s\S]*?\r?\n}')
         $accessHelper = [regex]::Match($source, 'function Get-ExpectedAccess[\s\S]*?\r?\n}')
+        $descHelper = [regex]::Match($source, 'function Get-ExpectedDescriptor[\s\S]*?\r?\n}')
+        $aceHelper = [regex]::Match($source, 'function Get-AceFingerprint[\s\S]*?\r?\n}')
+        $cmpHelper = [regex]::Match($source, 'function Test-AceListsEqual[\s\S]*?\r?\n}')
         Assert-True $ownerHelper.Success 'cannot extract Get-OwnerSid'
         Assert-True $accessHelper.Success 'cannot extract Get-ExpectedAccess'
-        Invoke-Expression ($ownerHelper.Value + [Environment]::NewLine + $accessHelper.Value)
+        Assert-True $descHelper.Success 'cannot extract Get-ExpectedDescriptor'
+        Assert-True $aceHelper.Success 'cannot extract Get-AceFingerprint'
+        Assert-True $cmpHelper.Success 'cannot extract Test-AceListsEqual'
+        Invoke-Expression ($ownerHelper.Value + [Environment]::NewLine + $accessHelper.Value +
+            [Environment]::NewLine + $descHelper.Value + [Environment]::NewLine +
+            $aceHelper.Value + [Environment]::NewLine + $cmpHelper.Value)
 
         $sddlMatch = [regex]::Match($source, '^\$PackageSddl\s*=\s*''([^'']+)''', [System.Text.RegularExpressions.RegexOptions]::Multiline)
         $declared = $sddlMatch.Groups[1].Value
         foreach ($typeName in @('System.Security.AccessControl.DirectorySecurity', 'System.Security.AccessControl.FileSecurity')) {
             $applied = New-Object $typeName
             $applied.SetSecurityDescriptorSddlForm($declared)
+            $expected = Get-ExpectedDescriptor $declared $applied.GetType()
+            Assert-True (Test-AceListsEqual (Get-AceFingerprint $applied) (Get-AceFingerprint $expected)) "shipped ACE comparison must match the applied descriptor for $typeName"
             $expectedAccess = Get-ExpectedAccess $declared $applied.GetType()
             $actualAccess = $applied.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)
-            Assert-Equal $expectedAccess $actualAccess "shipped expectation must match the applied Access section for $typeName"
+            Assert-Equal $expectedAccess $actualAccess "shipped Access display must match the applied Access section for $typeName"
             Assert-Equal 'S-1-5-32-544' (Get-OwnerSid $applied) "shipped owner SID helper for $typeName"
+            $reversed = @(Get-AceFingerprint $expected)
+            [array]::Reverse($reversed)
+            Assert-True (-not (Test-AceListsEqual (Get-AceFingerprint $applied) $reversed)) "ACE comparison must be order sensitive for $typeName"
+            $drift = New-Object $typeName
+            $drift.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)')
+            Assert-True (-not (Test-AceListsEqual (Get-AceFingerprint $drift) (Get-AceFingerprint $expected))) "ACE comparison must detect a DACL change for $typeName"
+        }
+    }
+
+    Assert-Case 'persisted DACL round-trip on a temp tree without elevation' {
+        $descHelper = [regex]::Match($source, 'function Get-ExpectedDescriptor[\s\S]*?\r?\n}')
+        $aceHelper = [regex]::Match($source, 'function Get-AceFingerprint[\s\S]*?\r?\n}')
+        $cmpHelper = [regex]::Match($source, 'function Test-AceListsEqual[\s\S]*?\r?\n}')
+        Assert-True $descHelper.Success 'cannot extract Get-ExpectedDescriptor'
+        Assert-True $aceHelper.Success 'cannot extract Get-AceFingerprint'
+        Assert-True $cmpHelper.Success 'cannot extract Test-AceListsEqual'
+        Invoke-Expression ($descHelper.Value + [Environment]::NewLine +
+            $aceHelper.Value + [Environment]::NewLine + $cmpHelper.Value)
+
+        # DACL-only SDDL: no owner change, so no elevation is required, but
+        # the sequence mirrors the protection script step for step.
+        $daclOnly = 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)'
+        $sandbox = Join-Path ([System.IO.Path]::GetTempPath()) ('adpi-acl-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $sandbox | Out-Null
+        try {
+            $child = New-Item -ItemType Directory -Path (Join-Path $sandbox 'child')
+            $leaf = New-Item -ItemType File -Path (Join-Path $child.FullName 'probe.txt')
+            Set-Content -LiteralPath $leaf.FullName -Value 'acl probe' | Out-Null
+            $targets = @((Get-Item -LiteralPath $sandbox)) + @(Get-ChildItem -LiteralPath $sandbox -Recurse -Force)
+            $deepest = $targets | Sort-Object { $_.FullName.Length } -Descending
+            Assert-Equal $sandbox $deepest[-1].FullName 'deepest-first order must apply the parent last'
+            foreach ($target in $deepest) {
+                $staged = Get-Acl -LiteralPath $target.FullName
+                $staged.SetSecurityDescriptorSddlForm($daclOnly)
+                Set-Acl -LiteralPath $target.FullName -AclObject $staged
+            }
+            foreach ($target in $targets) {
+                $actual = Get-Acl -LiteralPath $target.FullName
+                $expected = Get-ExpectedDescriptor $daclOnly $actual.GetType()
+                Assert-True (Test-AceListsEqual (Get-AceFingerprint $actual) (Get-AceFingerprint $expected)) ('persisted ACE list mismatch for ' + $target.FullName)
+                foreach ($ace in $actual.Access) {
+                    Assert-True (-not $ace.IsInherited) ('no inherited ACE may survive on ' + $target.FullName)
+                }
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $sandbox) {
+                # Re-enable inheritance first so the sandbox deletes with the
+                # ambient rights even though its DACL was just locked down.
+                # (A Set-Acl restore round-trips the SACL and needs
+                # SeSecurityPrivilege here, so icacls /reset does the job
+                # instead; it only touches the sandbox below %TEMP%.)
+                try { & icacls $sandbox /reset /T /C /Q 2>&1 | Out-Null } catch { }
+                Remove-Item -LiteralPath $sandbox -Recurse -Force
+            }
         }
     }
 
@@ -180,5 +264,6 @@ try {
     if ($script:failed -gt 0) { exit 1 }
 }
 finally {
-    # No filesystem or ACL fixture is created by these checks.
+    # Only the temp-tree round-trip touches the filesystem, and it removes
+    # its sandbox; no ACL outside %TEMP% is ever changed.
 }
