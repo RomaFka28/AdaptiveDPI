@@ -163,6 +163,10 @@ pub enum DataPathError {
     CloseFailed,
     /// The data path is already stopped; pause and resume are refused.
     Stopped,
+    /// The requested policy version is not newer than the desired one.
+    ///
+    /// A stale config request must never replace a newer desired snapshot.
+    StaleVersion,
 }
 
 impl fmt::Display for DataPathError {
@@ -176,6 +180,9 @@ impl fmt::Display for DataPathError {
                 f.write_str("the data path is fatally degraded; the process must terminate")
             }
             Self::Stopped => f.write_str("the data path is stopped"),
+            Self::StaleVersion => {
+                f.write_str("the policy snapshot is stale; a newer version is already desired")
+            }
         }
     }
 }
@@ -186,7 +193,7 @@ impl std::error::Error for DataPathError {
             Self::Loader(error) => Some(error),
             Self::Adapter(error) => Some(error),
             Self::Thread(error) => Some(error),
-            Self::Policy(_) | Self::CloseFailed | Self::Stopped => None,
+            Self::Policy(_) | Self::CloseFailed | Self::Stopped | Self::StaleVersion => None,
         }
     }
 }
@@ -620,7 +627,7 @@ impl LivePolicyState {
                 version: None,
                 policy,
                 generation: 1,
-                applied_generation: 0,
+                applied_generation: 1,
                 active_version: None,
                 active_skipped_rules: skipped_rules,
                 thread_ended: false,
@@ -810,6 +817,12 @@ impl DataPathControl {
             if live.thread_ended {
                 return Err(DataPathError::Stopped);
             }
+            if let Some(current) = live.version {
+                match version {
+                    Some(requested) if requested > current => {}
+                    _ => return Err(DataPathError::StaleVersion),
+                }
+            }
             live.policy = policy;
             live.version = version;
             live.generation = live.generation.wrapping_add(1);
@@ -852,16 +865,20 @@ impl DataPathControl {
         }
     }
 
-    /// Updates the snapshot version recorded for an already active policy.
+    /// Records the version of the initial snapshot attached at startup.
     ///
-    /// This is attach/control-plane bookkeeping, not a policy swap: the
-    /// packet thread is already running this exact policy, so both the desired
-    /// and active versions move together. It must not be used as the config
-    /// apply writer; [DataPathControl::replace_policy] is that writer.
+    /// This is attach bookkeeping only: it is accepted only while the first
+    /// snapshot is still the active one (generation 1). Once a replacement has
+    /// been published, the setter is ignored so a late attach/bookkeeping call
+    /// cannot rewrite a pending or newer desired version, nor regress the
+    /// installed version. Config apply uses
+    /// [DataPathControl::replace_policy].
     pub fn set_policy_snapshot_version(&self, version: Option<u64>) {
         let mut live = self.policy.lock();
-        live.version = version;
-        live.active_version = version;
+        if live.generation == 1 && live.applied_generation == 1 {
+            live.version = version;
+            live.active_version = version;
+        }
     }
 
     /// Returns the first close outcome, or None while the handle is still open.
@@ -947,7 +964,12 @@ impl<L> DataPath<L> {
         self.control.close_outcome()
     }
 
-    /// Returns a copy of the active runtime policy.
+    /// Returns the latest desired runtime policy.
+    ///
+    /// This is the snapshot the control plane most recently published, which
+    /// may still be pending until the packet thread installs it. Use
+    /// [DataPathControl::policy_snapshot] for the installed version and
+    /// skipped rules.
     #[must_use]
     pub fn policy(&self) -> RuntimePolicy {
         self.control.policy()

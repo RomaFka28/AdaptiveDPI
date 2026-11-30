@@ -27,8 +27,8 @@ use adpi_win::metrics::{
     LocalMetrics, CLOSE_TIMEOUT_METRIC, LOST_PACKET_METRIC, SHUTDOWN_FAILURE_METRIC,
 };
 use adpi_win::production::{
-    build_runtime_policy, start_with_factory, DataPathConfig, DataPathError, DataPathFactory,
-    DataPathLoader, OpenedAdapter, RuntimePolicy,
+    build_runtime_policy, start_with_factory, DataPathConfig, DataPathControl, DataPathError,
+    DataPathFactory, DataPathLoader, OpenedAdapter, RuntimePolicy,
 };
 use adpi_win::windivert_loader::LoaderError;
 
@@ -1591,6 +1591,205 @@ fn pause_cannot_resurrect_maintenance_mode_after_stop() {
         "a racing pause must not resurrect maintenance mode"
     );
     assert_eq!(factory.log.count("loader.drop"), 1);
+}
+
+fn wait_for_installed_version(control: &DataPathControl, version: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while control.policy_snapshot().version != Some(version) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        control.policy_snapshot().version,
+        Some(version),
+        "the packet thread did not install the expected snapshot"
+    );
+}
+
+#[test]
+fn stale_policy_version_cannot_replace_a_newer_desired_snapshot() {
+    let factory = FakeFactory::new();
+    let data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+    control.set_policy_snapshot_version(Some(3));
+
+    let policy = replacement_policy(DOMAINS);
+    assert!(matches!(
+        control.replace_policy(policy.clone(), Some(3)),
+        Err(DataPathError::StaleVersion)
+    ));
+    assert!(matches!(
+        control.replace_policy(policy.clone(), Some(2)),
+        Err(DataPathError::StaleVersion)
+    ));
+    assert!(matches!(
+        control.replace_policy(policy.clone(), None),
+        Err(DataPathError::StaleVersion)
+    ));
+    assert_eq!(control.policy_snapshot().version, Some(3));
+
+    control
+        .replace_policy(policy.clone(), Some(4))
+        .expect("a newer version publishes");
+    assert!(matches!(
+        control.replace_policy(policy, Some(3)),
+        Err(DataPathError::StaleVersion)
+    ));
+    assert_eq!(
+        control.policy_snapshot().version,
+        Some(3),
+        "a pending newer snapshot is not installed until traffic arrives"
+    );
+
+    drop(data_path);
+}
+
+#[test]
+fn late_snapshot_version_bookkeeping_cannot_rewrite_pending_or_newer_state() {
+    let factory = FakeFactory::new();
+    let data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+    control.set_policy_snapshot_version(Some(1));
+    assert_eq!(control.policy_snapshot().version, Some(1));
+
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    control
+        .replace_policy(replacement_policy(domains), Some(2))
+        .expect("the swap publishes while the thread is blocked in recv");
+    assert_eq!(
+        control.policy_snapshot().version,
+        Some(1),
+        "the pending swap is not installed yet"
+    );
+
+    control.set_policy_snapshot_version(Some(99));
+    assert_eq!(
+        control.policy_snapshot().version,
+        Some(1),
+        "late bookkeeping must not rewrite a pending snapshot"
+    );
+
+    factory
+        .source
+        .push(generate::tcp_packet(443, 77, 0x18, b"wake"));
+    wait_for_installed_version(&control, 2);
+
+    control.set_policy_snapshot_version(Some(1));
+    assert_eq!(
+        control.policy_snapshot().version,
+        Some(2),
+        "bookkeeping after a swap must not regress the installed version"
+    );
+
+    drop(data_path);
+}
+
+#[test]
+fn replace_policy_after_stop_is_refused() {
+    let factory = FakeFactory::new();
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+    control.set_policy_snapshot_version(Some(1));
+
+    data_path.stop();
+
+    assert!(matches!(
+        control.replace_policy(replacement_policy(DOMAINS), Some(2)),
+        Err(DataPathError::Stopped)
+    ));
+    assert_eq!(control.policy_snapshot().version, Some(1));
+}
+
+#[test]
+fn replace_policy_after_a_failed_close_is_close_failed() {
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::Failed;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+
+    data_path.stop();
+    assert!(control.is_failed());
+
+    assert!(matches!(
+        control.replace_policy(replacement_policy(DOMAINS), Some(2)),
+        Err(DataPathError::CloseFailed)
+    ));
+
+    factory.source.close();
+    factory.log.wait_for("thread.exit");
+    data_path.stop();
+}
+
+#[test]
+fn stop_while_a_swap_waits_reports_stopped() {
+    use std::sync::mpsc;
+
+    let factory = FakeFactory::new();
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+    control.set_policy_snapshot_version(Some(1));
+
+    let (tx, rx) = mpsc::channel();
+    let waiter = control.clone();
+    std::thread::spawn(move || {
+        let result = waiter.replace_policy(replacement_policy(DOMAINS), Some(2));
+        let _ = tx.send(result);
+    });
+    std::thread::sleep(Duration::from_millis(20));
+
+    data_path.stop();
+
+    let result = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the swap waiter finishes");
+    assert!(
+        matches!(result, Err(DataPathError::Stopped)),
+        "stop must release the swap waiter with Stopped, got {result:?}"
+    );
+}
+
+#[test]
+fn failed_close_while_a_swap_waits_reports_close_failed() {
+    use std::sync::mpsc;
+
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::Failed;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+    control.set_policy_snapshot_version(Some(1));
+
+    let (tx, rx) = mpsc::channel();
+    let waiter = control.clone();
+    std::thread::spawn(move || {
+        let result = waiter.replace_policy(replacement_policy(DOMAINS), Some(2));
+        let _ = tx.send(result);
+    });
+    std::thread::sleep(Duration::from_millis(20));
+
+    data_path.stop();
+
+    let result = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the swap waiter finishes");
+    assert!(
+        matches!(result, Err(DataPathError::CloseFailed)),
+        "a failed close must release the swap waiter with CloseFailed, got {result:?}"
+    );
+
+    factory.source.close();
+    factory.log.wait_for("thread.exit");
+    data_path.stop();
 }
 
 /// Rewrites the TCP source port and repairs both checksums.

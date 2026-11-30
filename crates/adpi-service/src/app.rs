@@ -719,6 +719,12 @@ fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
 pub struct ServiceApp {
     host: Mutex<ServiceHost<LocalControl>>,
     data_path: Mutex<Option<AttachedDataPath>>,
+    /// Serializes config apply from store write through live install/response.
+    ///
+    /// Without one gate, two concurrent candidates can interleave store
+    /// versions and policy publications, so a request can report another
+    /// request's installed snapshot or leave an older policy live.
+    config_apply: Mutex<()>,
     /// Sticky terminal failure; reattach/start must never clear it.
     terminal_fatal: AtomicBool,
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
@@ -740,6 +746,7 @@ impl ServiceApp {
         Self {
             host: Mutex::new(ServiceHost::new(LocalControl::default())),
             data_path: Mutex::new(None),
+            config_apply: Mutex::new(()),
             terminal_fatal: AtomicBool::new(false),
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
@@ -1544,6 +1551,10 @@ impl App for ServiceApp {
                 "config validate needs a directory and is served by the local CLI",
             )),
             ConfigCommand::Apply(path) => {
+                // One gate covers store.apply, live publication/install and
+                // response construction. Concurrent candidates therefore
+                // cannot mix store versions or report each other's snapshot.
+                let _apply_gate = lock(&self.config_apply);
                 let store = self.config_store.as_ref().ok_or_else(|| {
                     error(
                         "config_apply_unavailable",
@@ -1575,24 +1586,46 @@ impl App for ServiceApp {
                     ),
                 })?;
                 let new_version = report.new_version.get();
+                let mut swap_failure: Option<ErrorPayload> = None;
                 #[cfg(windows)]
                 let pipeline_attached = if self.pipeline_report().pipeline == "attached" {
-                    let status = self.attached_status().ok_or_else(|| {
-                        error(
-                            "policy_apply_failed",
-                            "the attached data path disappeared during config apply",
-                        )
-                    })?;
-                    // Lock order: data_path has already been released; the
-                    // control policy lock is taken only here.
-                    status
-                        .replace_policy(runtime_policy, Some(new_version))
-                        .map_err(|message| error("policy_apply_failed", message))?;
-                    // A pending swap that the packet thread has not installed
-                    // yet must not move the fallback version: status keeps
-                    // reporting the previous snapshot until it is active.
-                    if status.policy_snapshot().version == Some(new_version) {
-                        self.record_attached_snapshot_version(Some(new_version));
+                    let no_op = new_version == report.old_version.get();
+                    match self.attached_status() {
+                        Some(_) if no_op => {
+                            // An identical candidate leaves the store version
+                            // unchanged. There is no new snapshot to publish;
+                            // equal versions are never accepted as a replace.
+                        }
+                        Some(status) => {
+                            // Lock order: data_path has already been released;
+                            // the control policy lock is taken only here.
+                            match status.replace_policy(runtime_policy, Some(new_version)) {
+                                Ok(()) => {
+                                    // A pending swap that the packet thread has
+                                    // not installed yet must not move the
+                                    // fallback version.
+                                    if status.policy_snapshot().version == Some(new_version) {
+                                        self.record_attached_snapshot_version(Some(new_version));
+                                    }
+                                }
+                                Err(message) => {
+                                    swap_failure = Some(error(
+                                        "policy_apply_failed",
+                                        format!(
+                                            "{message}; the configuration store advanced to version {new_version} but the live pipeline kept its previous policy"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        None => {
+                            swap_failure = Some(error(
+                                "policy_apply_failed",
+                                format!(
+                                    "the attached data path disappeared during config apply; the configuration store advanced to version {new_version} but no live pipeline received the policy"
+                                ),
+                            ));
+                        }
                     }
                     true
                 } else {
@@ -1600,21 +1633,33 @@ impl App for ServiceApp {
                 };
                 #[cfg(not(windows))]
                 let pipeline_attached = false;
+                // The store advanced even when publication failed. Refresh the
+                // control-plane domain view in both cases so it never shows
+                // the previous candidate after a policy_apply_failed response.
                 self.replace_domains_from_bundle(&store.current());
-                let snapshot = self.pipeline_report();
+                if let Some(failure) = swap_failure {
+                    return Err(failure);
+                }
+                let store_version = self.current_store_version();
+                let snapshot = self.pipeline_report_with_version(store_version);
+                let installed_this_version = snapshot.snapshot_version == Some(new_version);
+                let applied = pipeline_attached
+                    && snapshot.pipeline == "attached"
+                    && installed_this_version
+                    && store_version == Some(new_version)
+                    && snapshot.skipped_rules.is_empty()
+                    && !self.maintenance_active();
                 let mut response = json!({
                     "scope": "control_plane",
                     "pipeline_attached": pipeline_attached,
                     "old_version": report.old_version.get(),
                     "new_version": new_version,
+                    "store_version": store_version,
                     "warnings": report.warnings,
-                    "applied": pipeline_attached
-                        && snapshot.applied
-                        && !self.maintenance_active(),
+                    "applied": applied,
                 });
                 if let Some(version) = snapshot.snapshot_version {
                     response["snapshot_version"] = json!(version);
-                    response["store_version"] = json!(new_version);
                 }
                 if !snapshot.skipped_rules.is_empty() {
                     response["skipped_rules"] = json!(snapshot.skipped_rules);
