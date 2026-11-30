@@ -69,6 +69,11 @@ loader self-test и запись `windivert.json` реализованы. Офи
   принимается только локальный ZIP; каталог — diagnostic-only и отклоняется.
 - `ADPI_WINDIVERT_VERIFIER` задаёт абсолютный путь к Task 8 verifier-скрипту в
   защищённом install root CLI. PowerShell берётся только из System32.
+- CLI и verifier должны лежать в admin-created protected directory (например,
+  `%ProgramFiles%\AdaptiveDPI`). Распакованный ZIP в профиле пользователя не
+  подходит: `current_exe().parent()` — это каталог CLI, а не install root,
+  который создаёт установщик. Write/delete ACE в этом каталоге разрешены только
+  SYSTEM/Administrators/TrustedInstaller; owner может быть installing admin.
 - Verifier проверяет archive SHA-256/size до extraction, DLL/SYS/LICENSE/NOTICE/
   SOURCE-OFFER, Authenticode SYS и publisher thumbprint. Extraction идёт в
   protected staging; установленные destination-хеши проверяются до loader
