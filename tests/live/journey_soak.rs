@@ -491,13 +491,6 @@ impl ServiceResult {
                 field: "iterations",
             });
         }
-        // Physical bound: the median samples recorded inside one step cannot
-        // add up to more wall-clock time than the step itself lasted. u128
-        // avoids overflow on hostile JSON numbers. The bound is inclusive.
-        if u128::from(latency.samples) * u128::from(latency.p50_us) > u128::from(elapsed_ms) * 1_000
-        {
-            return Err(EvidenceError::InvalidValue { field: "p50_us" });
-        }
         let elapsed = Duration::from_millis(elapsed_ms);
         if throughput_ops_per_minute != Self::expected_throughput(iterations, elapsed) {
             return Err(EvidenceError::InvalidValue {
@@ -1187,11 +1180,25 @@ pub fn verify_candidate_commit(
     Ok(())
 }
 
+/// Validates the range an approved soak may use. A budget shorter than the
+/// documented worst case cannot contain the run; anything above the ceiling
+/// was never approved. This is the executable minimum gate.
+fn validate_soak_budget_seconds(seconds: u64) -> Result<(), EvidenceError> {
+    if seconds < worst_case_soak_seconds() || seconds > SOAK_MAX_SECONDS {
+        return Err(EvidenceError::InvalidValue {
+            field: "duration_budget_seconds",
+        });
+    }
+    Ok(())
+}
+
 /// Links the evidence budget to the operator's `ADPI_SOAK_SECONDS` value.
 ///
 /// A gate that reads a different budget than the run was approved for cannot
-/// prove the run was bounded, so a mismatch is incomplete evidence.
+/// prove the run was bounded, so a mismatch is incomplete evidence. A budget
+/// below the worst case is rejected before the equality check.
 pub fn verify_soak_budget(metadata: &SoakMetadata, budget: Duration) -> Result<(), EvidenceError> {
+    validate_soak_budget_seconds(metadata.duration_budget_seconds)?;
     if metadata.duration_budget_seconds != budget.as_secs() {
         return Err(EvidenceError::Incomplete(
             "duration_budget_seconds does not match ADPI_SOAK_SECONDS",
@@ -1213,7 +1220,7 @@ pub fn verify_clean_checkout(dirty: bool) -> Result<(), EvidenceError> {
 }
 
 /// Parses the optional soak budget. Absent means the default; any present but
-/// invalid value is BLOCKED and never silently clamped.
+/// invalid or too-short value is BLOCKED and never silently clamped.
 fn parse_soak_budget(value: Option<&str>) -> Result<Duration, EvidenceError> {
     let Some(value) = value else {
         return Ok(Duration::from_secs(SOAK_DEFAULT_SECONDS));
@@ -1223,11 +1230,7 @@ fn parse_soak_budget(value: Option<&str>) -> Result<Duration, EvidenceError> {
         .map_err(|_| EvidenceError::InvalidValue {
             field: "duration_budget_seconds",
         })?;
-    if !(1..=SOAK_MAX_SECONDS).contains(&seconds) {
-        return Err(EvidenceError::InvalidValue {
-            field: "duration_budget_seconds",
-        });
-    }
+    validate_soak_budget_seconds(seconds)?;
     Ok(Duration::from_secs(seconds))
 }
 
@@ -1436,8 +1439,9 @@ fn task14_live_soak_budget_env_value_is_valid() {
     require_journey_live();
     let budget = soak_budget_from_env().unwrap_or_else(|error| blocked_soak(&error));
     assert!(
-        (1..=SOAK_MAX_SECONDS).contains(&budget.as_secs()),
-        "the approved soak budget must be 1..={SOAK_MAX_SECONDS}s"
+        (worst_case_soak_seconds()..=SOAK_MAX_SECONDS).contains(&budget.as_secs()),
+        "the approved soak budget must cover {}+ seconds and fit {SOAK_MAX_SECONDS}s",
+        worst_case_soak_seconds()
     );
     if let Ok(value) = std::env::var(SOAK_SECONDS_ENV) {
         assert_eq!(
@@ -1644,9 +1648,12 @@ mod task14_tests {
             parse_soak_budget(None),
             Ok(Duration::from_secs(SOAK_DEFAULT_SECONDS))
         );
-        assert_eq!(parse_soak_budget(Some("120")), Ok(Duration::from_secs(120)));
+        assert_eq!(parse_soak_budget(Some("470")), Ok(Duration::from_secs(470)));
+        assert_eq!(parse_soak_budget(Some("600")), Ok(Duration::from_secs(600)));
         assert_eq!(parse_soak_budget(Some("900")), Ok(Duration::from_secs(900)));
-        for bad in ["", "0", "901", "-1", "60s", "1.5"] {
+        // Anything below the measured 470 s worst case is BLOCKED, never
+        // silently extended to the default.
+        for bad in ["", "0", "120", "300", "469", "901", "-1", "60s", "1.5"] {
             assert_eq!(
                 parse_soak_budget(Some(bad)),
                 Err(EvidenceError::InvalidValue {
@@ -1988,10 +1995,39 @@ mod task14_tests {
     }
 
     #[test]
-    fn soak_budget_must_match_the_approved_metadata() {
-        assert!(verify_soak_budget(&metadata(), Duration::from_secs(120)).is_ok());
+    fn soak_budget_must_cover_the_worst_case_and_match_the_approved_metadata() {
+        let with_budget = |seconds| {
+            SoakMetadata::new(
+                "window-2026-11-30-01",
+                "owner",
+                FIXTURE_COMMIT,
+                "config-v3",
+                "filter-v2",
+                "2026-11-30T10:00:00Z",
+                "2026-11-30T10:02:00Z",
+                seconds,
+            )
+            .expect("valid metadata")
+        };
+        // The procedure's worst case is 470 s. A shorter approved window
+        // cannot contain it, whatever the evidence claims.
+        for short in [120, 300] {
+            assert_eq!(
+                verify_soak_budget(&with_budget(short), Duration::from_secs(short)),
+                Err(EvidenceError::InvalidValue {
+                    field: "duration_budget_seconds"
+                }),
+                "{short}s cannot cover the worst case"
+            );
+        }
+        for approved in [470, 600, 900] {
+            assert!(
+                verify_soak_budget(&with_budget(approved), Duration::from_secs(approved)).is_ok(),
+                "{approved}s is an approved budget"
+            );
+        }
         assert!(matches!(
-            verify_soak_budget(&metadata(), Duration::from_secs(121)),
+            verify_soak_budget(&with_budget(600), Duration::from_secs(601)),
             Err(EvidenceError::Incomplete(_))
         ));
     }
@@ -2353,31 +2389,40 @@ mod task14_tests {
     }
 
     #[test]
-    fn sample_sum_p50_bound_is_checked_at_the_boundary() {
-        let build = |samples: u64, p50_us: u64, elapsed_ms: u64| {
+    fn nearest_rank_p50_is_not_a_wall_clock_sum_bound() {
+        let build = |p50_us: u64, p95_us: u64, elapsed_ms: u64| {
             ServiceResult::new(
                 Journey::DiscordConnect,
                 Phase::Adaptive,
                 SoakStatus::Pass,
                 ErrorCategory::None,
-                samples,
+                10,
                 elapsed_ms,
                 LatencySummary {
-                    samples,
+                    samples: 10,
                     p50_us,
-                    p95_us: p50_us,
+                    p95_us,
                 },
-                throughput_ops_per_minute(samples, Duration::from_millis(elapsed_ms)),
+                throughput_ops_per_minute(10, Duration::from_millis(elapsed_ms)),
                 ResourceSummary::new(12, 512, 0).expect("resources"),
             )
         };
-        // 10 * 100_000 us == 1_000 ms * 1000: the bound is inclusive. The
-        // median samples recorded in one step cannot add up to more
-        // wall-clock time than the step lasted.
-        assert!(build(10, 100_000, 1_000).is_ok(), "equality is allowed");
+        // Nearest-rank p50 is the fifth of ten ascending samples, so at least
+        // six samples are >= p50. Multiplying p50 by all ten samples invents
+        // an invariant the operator cannot record and rejects a real step:
+        // 6*166_000 us fits 1_000 ms, while 10*166_000 us does not.
+        assert!(
+            build(166_000, 900_000, 1_000).is_ok(),
+            "p50 must not be multiplied by every sample"
+        );
+        // The bounds that can actually be recorded still apply.
         assert_eq!(
-            build(10, 100_001, 1_000).expect_err("sum above the bound"),
-            EvidenceError::InvalidValue { field: "p50_us" }
+            build(166_000, 1_000_001, 1_000).expect_err("p95 above the step"),
+            EvidenceError::InvalidValue { field: "p95_us" }
+        );
+        assert_eq!(
+            build(1_000_001, 1_000_001, 1_000).expect_err("p50 above the step"),
+            EvidenceError::InvalidValue { field: "p95_us" }
         );
     }
 
@@ -2554,8 +2599,12 @@ mod task14_tests {
             Path::new("/repo")
         ));
         // Behavioural: the live gate resolves the real checkout root, so an
-        // in-repo path is rejected even if git status cannot see it.
-        let root = repo_root().expect("default tests run inside a checkout");
+        // in-repo path is rejected even if git status cannot see it. A harness
+        // started outside a checkout has no worktree to protect: skip this
+        // half cleanly instead of panicking.
+        let Some(root) = repo_root() else {
+            return;
+        };
         assert!(reject_evidence_inside_repo(&root.join("tests/live/journey_soak.rs")).is_err());
         assert!(reject_evidence_inside_repo(
             &std::env::temp_dir().join("adpi-task14-outside.json")
