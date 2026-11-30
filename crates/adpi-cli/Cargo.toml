@@ -15,5 +15,11 @@ adpi-service = { path = "../adpi-service" }
 adpi-win = { path = "../adpi-win" }
 serde_json.workspace = true
 
+[dev-dependencies]
+# Enables the test-only CNG signer in adpi-win for the Task 16 dry run. A
+# development or release build of this crate never sees that feature because
+# dev-dependencies are not part of a normal build.
+adpi-win = { path = "../adpi-win", features = ["test-signer"] }
+
 [lints]
 workspace = true

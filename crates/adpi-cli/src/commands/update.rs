@@ -341,6 +341,11 @@ fn has_dot_components(path: &Path) -> bool {
         .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
 }
 
+/// Task 16 dry run: test-only signing, a local mock transport and the
+/// verifier accept/reject matrix. Compiled only into unit tests.
+#[cfg(test)]
+mod dryrun;
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

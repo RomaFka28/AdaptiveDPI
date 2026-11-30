@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Dev-only ECDSA P-256 signing helper for the Task 16 dry run. It is never
+# enabled by a production build: only adpi-cli's dev-dependencies request it,
+# and every release path is built without dev-dependencies.
+test-signer = []
+
 [dependencies]
 adpi-config.workspace = true
 adpi-core.workspace = true
