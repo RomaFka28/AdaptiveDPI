@@ -364,15 +364,37 @@ where
                     .join("verify-windivert-package.ps1"),
                 protected_root.join("verify-windivert-package.ps1"),
             ];
-            candidates
-                .into_iter()
-                .find(|candidate| candidate.is_file())
-                .ok_or_else(|| {
-                    ServiceControlError::Io(format!(
+            let mut found = None;
+            let mut candidate_error = None;
+            for candidate in candidates {
+                // Validate the full candidate path before is_file so a
+                // junction below the protected root is never followed.
+                match adpi_win::installer_windows::validate_local_filesystem_path(
+                    &candidate,
+                    "the WinDivert verifier script",
+                ) {
+                    Ok(()) => {
+                        if candidate.is_file() {
+                            found = Some(candidate);
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        candidate_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            match (found, candidate_error) {
+                (Some(script), _) => script,
+                (None, Some(error)) => return Err(error),
+                (None, None) => {
+                    return Err(ServiceControlError::Io(format!(
                         "the WinDivert verifier script was not found below the protected install root {}; set {WINDIVERT_VERIFIER_ENV} or ship the verifier with the release",
                         protected_root.display()
-                    ))
-                })?
+                    )))
+                }
+            }
         }
     };
 

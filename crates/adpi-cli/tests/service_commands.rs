@@ -459,6 +459,32 @@ mod windivert_verifier_location {
     }
 
     #[test]
+    fn a_scripts_junction_is_rejected_before_candidate_is_file() {
+        let root = TempRoot::new("scripts-junction");
+        let protected = protected_root(&root.0);
+        let target = root.0.join("target");
+        std::fs::create_dir_all(&target).expect("junction target");
+        std::fs::create_dir(target.join("verify-windivert-package.ps1"))
+            .expect("directory with the candidate name");
+        let scripts = protected.join("scripts");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&scripts)
+            .arg(&target)
+            .status()
+            .expect("junction command");
+        if !status.success() {
+            eprintln!("SKIP: junction creation is unavailable");
+            return;
+        }
+
+        let error = resolve_windivert_verifier_script_for_test(None, &protected)
+            .expect_err("the scripts junction must be rejected before is_file");
+
+        assert!(error.to_string().contains("reparse"), "{error}");
+    }
+
+    #[test]
     fn a_relative_verifier_path_is_rejected() {
         let root = TempRoot::new("relative");
         let protected = protected_root(&root.0);
@@ -559,6 +585,51 @@ mod windivert_package_path {
                 "{configured:?}: {text}"
             );
         }
+    }
+
+    #[test]
+    fn a_missing_parent_then_junction_path_is_rejected_before_access() {
+        let base = std::env::temp_dir().join(format!(
+            "adpi-package-dotdot-junction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).expect("junction target");
+        std::fs::write(target.join("sentinel.txt"), b"not accessed").expect("sentinel");
+        let link = base.join("junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("junction command");
+        if !status.success() {
+            eprintln!("SKIP: junction creation is unavailable");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+
+        let disguised = base
+            .join("missing")
+            .join("..")
+            .join("junction")
+            .join("WinDivert.zip");
+        let error = resolve_windivert_package_path(&disguised)
+            .expect_err("a lexical parent component must not hide a junction");
+
+        assert!(
+            error.to_string().contains("relative path component"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(target.join("sentinel.txt")).expect("sentinel survives"),
+            b"not accessed"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -4912,6 +4912,15 @@ fn reject_non_local_namespace(
             path.display()
         )));
     }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return Err(io_error(format!(
+            "{context} {} contains a relative path component; refusing to resolve it",
+            path.display()
+        )));
+    }
     let text = path.as_os_str().to_string_lossy();
     let lower = text.to_ascii_lowercase();
     if lower.starts_with("\\\\?\\unc\\") || lower.starts_with("//?/unc/") {
@@ -4984,6 +4993,18 @@ fn reject_non_local_namespace(
 }
 
 fn reject_reparse_components(path: &Path) -> Result<(), ServiceControlError> {
+    // A lexical .. can point at a junction that a later canonicalize would
+    // resolve before the reparse walk sees it, and a missing component stops
+    // the walk early. Reject relative components before any metadata access.
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return Err(io_error(format!(
+            "{} contains a relative path component; refusing to resolve it",
+            path.display()
+        )));
+    }
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());

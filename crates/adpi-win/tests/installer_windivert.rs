@@ -2359,3 +2359,29 @@ fn a_replacement_at_the_same_stage_path_is_not_deleted() {
     assert!(replacement.is_dir());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn the_loader_normalizes_parent_components_before_rejecting_a_junction() {
+    let base = temp_dir("loader-dotdot-junction");
+    let target = base.join("target");
+    std::fs::create_dir_all(&target).expect("junction target");
+    let link = base.join("junction");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .status()
+        .expect("junction command");
+    if !status.success() {
+        eprintln!("SKIP: junction creation is unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+
+    let disguised = base.join("missing").join("..").join("junction");
+    let error = adpi_win::windivert_loader::load_from_install_root(&disguised)
+        .expect_err("the loader must reject the normalized junction");
+
+    assert_eq!(error, adpi_win::windivert_loader::LoaderError::ReparsePoint);
+    let _ = std::fs::remove_dir_all(&base);
+}
