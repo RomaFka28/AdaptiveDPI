@@ -43,7 +43,7 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 - Сервисные и широкие групповые SID запрещены как настроенный `owner.sid`.
 - DACL защищён от наследования и содержит ровно владельца и Administrators; число ACE обязано совпадать с числом allow-ACE, лишняя запись любого типа отклоняется, маски побайтно не сравниваются.
 - Объектный owner pipe может быть ожидаемым пользователем, SYSTEM, LocalService, NetworkService или Administrators; точный DACL обязателен. Это нужно для LocalSystem-службы и не требует SeRestorePrivilege.
-- status отдаёт `config.version` (текущий FileConfigStore) и `pipeline_version` (версия снимка, из которого построен активный RuntimePolicy); `applied=true` только при их совпадении, открытом data path и пустом `skipped_rules`. Config apply меняет store, но не заменяет snapshot до Task 5, поэтому после apply `applied=false`.
+- status отдаёт `config.version` (текущий FileConfigStore) и `pipeline_version` (версия снимка, из которого построен активный RuntimePolicy); `applied=true` только при их совпадении, открытом data path, пустом `skipped_rules` и отсутствии maintenance/paused. Config apply меняет store, но не заменяет snapshot до Task 5, поэтому после apply `applied=false`.
 - Реальная LocalSystem/cross-user проверка остаётся runtime gate.
 
 ## Update / supply chain

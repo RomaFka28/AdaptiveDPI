@@ -300,6 +300,33 @@ fn recoverable_stop_failure_still_reverts_to_running() {
 }
 
 #[test]
+fn running_publication_failure_cleans_up_and_preserves_the_error() {
+    let reporter = RecordingReporter {
+        fail_running: true,
+        ..RecordingReporter::default()
+    };
+    let mut driver = LifecycleDriver::new(reporter, RecordingLifecycle::default());
+
+    let error = driver
+        .begin()
+        .expect_err("Running publication failure must propagate");
+    assert!(matches!(error, ServiceRunError::Status(_)));
+    assert_eq!(
+        driver.lifecycle().calls,
+        vec!["start", "stop"],
+        "started resources must be cleaned up after a Running publish failure"
+    );
+    assert_eq!(driver.state(), RuntimeState::Stopped);
+    let last = driver
+        .reporter()
+        .statuses
+        .last()
+        .expect("best-effort Stopped status");
+    assert_eq!(last.state, RuntimeState::Stopped);
+    assert_ne!(last.exit_code, 0);
+}
+
+#[test]
 fn wrapper_drives_the_existing_service_host() {
     let mut driver = LifecycleDriver::new(
         RecordingReporter::default(),

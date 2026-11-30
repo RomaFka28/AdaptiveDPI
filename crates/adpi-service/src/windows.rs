@@ -369,6 +369,7 @@ impl WindowsLifecycle {
                         let _ = log_ipc_failure(&mut log, &format!("IPC server stopped: {error}"));
                     }
                 }
+                thread_app.record("IPC server thread stopped");
             });
         match spawned {
             Ok(thread) => {
@@ -410,10 +411,17 @@ impl Lifecycle for WindowsLifecycle {
     }
 
     fn stop(&mut self) -> Result<(), String> {
+        let app = self.app()?;
+        // Close/join the packet thread before stopping IPC: a pause/resume
+        // handler can be waiting on this loop while the loop would otherwise
+        // wait for the IPC join.
+        let data_path_error = app.close_data_path();
         self.stop_server();
-        self.app()?
-            .service_stop()
-            .map_err(|error| error.to_string())?;
+        let stop_result = app.service_stop();
+        if let Some(message) = data_path_error {
+            return Err(message);
+        }
+        stop_result.map_err(|error| error.to_string())?;
         self.event(
             EventLevel::Information,
             SERVICE_STOPPED_EVENT_ID,
@@ -423,10 +431,14 @@ impl Lifecycle for WindowsLifecycle {
     }
 
     fn shutdown(&mut self) -> Result<(), String> {
+        let app = self.app()?;
+        let data_path_error = app.close_data_path();
         self.stop_server();
-        self.app()?
-            .service_shutdown()
-            .map_err(|error| error.to_string())?;
+        let shutdown_result = app.service_shutdown();
+        if let Some(message) = data_path_error {
+            return Err(message);
+        }
+        shutdown_result.map_err(|error| error.to_string())?;
         self.event(
             EventLevel::Information,
             SERVICE_STOPPED_EVENT_ID,
@@ -706,6 +718,89 @@ mod tests {
         );
     }
 
+    /// Open non-fatal control surface for lifecycle-order tests.
+    #[derive(Debug)]
+    struct LiveStatus;
+
+    impl DataPathStatus for LiveStatus {
+        fn is_failed(&self) -> bool {
+            false
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+
+        fn is_paused(&self) -> bool {
+            false
+        }
+
+        fn close_outcome(&self) -> Option<CloseOutcome> {
+            None
+        }
+
+        fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> CloseOutcome {
+            CloseOutcome::Closed
+        }
+    }
+
+    #[derive(Debug)]
+    struct LiveOwner;
+
+    impl DataPathOwner for LiveOwner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            Arc::new(LiveStatus)
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn stop_closes_the_data_path_before_joining_ipc() {
+        let sid = current_user_sid().expect("current user SID");
+        let endpoint = LocalEndpoint::new(sid.clone()).expect("valid endpoint");
+        let name = unique_name(&sid);
+        let server = PipeServer::bind_with_name(&name, endpoint.acl(), DEFAULT_MAX_INSTANCES)
+            .expect("pipe instance is created");
+        let app = Arc::new(ServiceApp::new(Some(name.clone())));
+        app.attach_owned_data_path(Box::new(LiveOwner))
+            .expect("data path attaches");
+        let mut lifecycle = WindowsLifecycle::with_event_log(Arc::new(Mutex::new(None)), None);
+        lifecycle
+            .start_bound(app.clone(), server, None, serve_request)
+            .expect("startup succeeds");
+
+        lifecycle.stop().expect("service stops");
+
+        let tail = App::log_tail(app.as_ref(), 100).expect("log is readable");
+        let lines: Vec<&str> = tail["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .filter_map(|line| line.as_str())
+            .collect();
+        let data = lines
+            .iter()
+            .position(|line| line.contains("data path stopped"))
+            .unwrap_or_else(|| panic!("missing data path stop: {lines:?}"));
+        let ipc = lines
+            .iter()
+            .position(|line| line.contains("IPC server thread stopped"))
+            .unwrap_or_else(|| panic!("missing IPC thread stop: {lines:?}"));
+        assert!(
+            data < ipc,
+            "data path must close before IPC join, got {lines:?}"
+        );
+    }
+
     #[test]
     fn the_data_path_starts_before_the_host_is_running() {
         let sid = current_user_sid().expect("current user SID");
@@ -973,6 +1068,79 @@ mod tests {
         }
 
         fn stop(&mut self) {}
+    }
+
+    /// is_closing flips true only after the first status read.
+    #[derive(Debug)]
+    struct RacyClosingStatus {
+        closing_reads: Arc<AtomicUsize>,
+    }
+
+    impl DataPathStatus for RacyClosingStatus {
+        fn is_failed(&self) -> bool {
+            false
+        }
+
+        fn is_open(&self) -> bool {
+            false
+        }
+
+        fn is_paused(&self) -> bool {
+            false
+        }
+
+        fn close_outcome(&self) -> Option<CloseOutcome> {
+            None
+        }
+
+        fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> CloseOutcome {
+            CloseOutcome::AlreadyClosed
+        }
+
+        fn is_closing(&self) -> bool {
+            self.closing_reads.fetch_add(1, Ordering::SeqCst) > 0
+        }
+    }
+
+    #[derive(Debug)]
+    struct RacyClosingOwner {
+        status: Arc<RacyClosingStatus>,
+    }
+
+    impl DataPathOwner for RacyClosingOwner {
+        fn status(&self) -> Arc<dyn DataPathStatus> {
+            self.status.clone()
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn a_close_starting_between_reads_is_reported_as_closing() {
+        let status = Arc::new(RacyClosingStatus {
+            closing_reads: Arc::new(AtomicUsize::new(0)),
+        });
+        let app = Arc::new(ServiceApp::new(None));
+        app.attach_owned_data_path(Box::new(RacyClosingOwner {
+            status: Arc::clone(&status),
+        }))
+        .expect("data path attaches");
+
+        assert!(
+            !app.data_path_failed(),
+            "a close that started between reads must not be fatal"
+        );
+        let snapshot = App::status(app.as_ref()).expect("status succeeds");
+        assert_eq!(snapshot["pipeline"], serde_json::json!("closing"));
+        assert_eq!(snapshot["fatal"], serde_json::json!(false));
     }
 
     #[test]

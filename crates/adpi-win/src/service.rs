@@ -324,7 +324,15 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             return Err(ServiceRunError::Lifecycle(message));
         }
         self.state = RuntimeState::Running;
-        self.report(RuntimeStatus::running())?;
+        if let Err(error) = self.report(RuntimeStatus::running()) {
+            // Lifecycle::start already started the data path and IPC. Clean up
+            // before returning the original status error; the Stopped report is
+            // best-effort and must not replace the cause.
+            self.state = RuntimeState::Stopped;
+            let _ = self.lifecycle.stop();
+            let _ = self.report(RuntimeStatus::stopped(1));
+            return Err(error);
+        }
         self.lifecycle.running();
         Ok(())
     }

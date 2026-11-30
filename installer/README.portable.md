@@ -88,7 +88,7 @@ WinDivert: без opt-in ZIP с `WinDivert.dll`/`WinDivert64.sys` в install roo
 | help | `.\adpi-cli.exe --help` | список команд, exit 0 |
 | install | `.\adpi-cli.exe install` | требует администратора; копирует только свои файлы, регистрирует demand-start службу AdaptiveDPI (LocalSystem), пишет `owner.sid` и `install.json`, регистрирует Event Log source; exit 0, в отчёте `install_root`, `data_root`, `state: stopped`. Служба не запускается. Ошибки exit 1: `admin_required`, `already_installed`, `invalid_config`, `io`, `scm` |
 | start | `.\adpi-cli.exe start` | локальный SCM, требует администратора; ждёт `running`, exit 0, `service state: running`. Без установки — `not_installed`; из `paused` — `invalid_state` с подсказкой `adpi resume`; при таймауте — `start_timeout` |
-| status | `.\adpi-cli.exe status` | требует работающего сервиса и доверенного owner SID; без сервиса — `transport_closed` (`IPC transport is closed`), exit 1. Ошибка SID даёт `owner_sid` ещё до подключения. При успешном старте data path — `pipeline=attached`, `windivert=loaded`, `driver_composition=true`; `applied=true` только при совпадении `config.version`/`pipeline_version` и пустом `skipped_rules`. Без data path — `not_attached`/`not_loaded` |
+| status | `.\adpi-cli.exe status` | требует работающего сервиса и доверенного owner SID; без сервиса — `transport_closed` (`IPC transport is closed`), exit 1. Ошибка SID даёт `owner_sid` ещё до подключения. При успешном старте data path — `pipeline=attached`, `windivert=loaded`, `driver_composition=true`; `applied=true` только при совпадении `config.version`/`pipeline_version`, пустом `skipped_rules` и отсутствии maintenance/paused. Без data path — `not_attached`/`not_loaded` |
 | doctor | `.\adpi-cli.exe doctor --local` | локальные read-only пробы, без сервиса; exit 0 только при `healthy`. Warning `fail_open` (`AdapterNotRunning`/`Unknown`) даёт `degraded` и exit 1 |
 | doctor через IPC | `.\adpi-cli.exe doctor` | читает `DoctorReport` у сервиса; нужен работающий сервис |
 | config validate | `.\adpi-cli.exe config validate .` | локальная проверка трёх TOML, exit 0; предупреждения идут в stderr |
@@ -115,7 +115,8 @@ opt-in WinDivert ZIP (Task 15). Поэтому `install` + `start` без эти
 завершается ошибкой старта службы, а `status` не показывает `attached`/`loaded`.
 При успешном старте `status` отдаёт `pipeline=attached`, `windivert=loaded`,
 `driver_composition=true`; `applied=true` только когда версия store совпадает с
-версией активного policy snapshot и `skipped_rules` пуст. Реальный driver-level
+версией активного policy snapshot, `skipped_rules` пуст и сервис не находится в
+maintenance/paused. Реальный driver-level
 прогон на этой машине не выполнялся: driver window/soak остаются
 **NOT RUN / BLOCKED**.
 

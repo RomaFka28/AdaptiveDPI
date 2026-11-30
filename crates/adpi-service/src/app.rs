@@ -1207,6 +1207,15 @@ impl ServiceApp {
 
     /// Закрывает data path и присоединяет packet thread.
     ///
+    /// Lifecycle вызывает это до остановки IPC, чтобы длинный close не
+    /// удерживал сервисный цикл на join IPC-потока.
+    #[doc(hidden)]
+    pub fn close_data_path(&self) -> Option<String> {
+        self.stop_data_path()
+    }
+
+    /// Закрывает data path и присоединяет packet thread.
+    ///
     /// Возвращает сообщение о fatal close: вызывающий обязан завершить
     /// процесс и не публиковать нормальный Stopped.
     fn stop_data_path(&self) -> Option<String> {
@@ -1223,6 +1232,7 @@ impl ServiceApp {
         } else {
             attached.status.close();
         }
+        self.record("data path stopped");
         if control_only {
             attached.fatal = true;
             self.terminal_fatal.store(true, Ordering::SeqCst);

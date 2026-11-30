@@ -26,7 +26,7 @@ Browser-результат подтверждает только доступн�
 production data path входит в службу, но реальный WinDivert не загружался и
 live-прогон не выполнялся. Status показывает `pipeline=attached` только при
 успешно прикреплённом data path; `applied=true` только при совпадении
-`config.version` и `pipeline_version` и отсутствии skipped rules.
+`config.version` и `pipeline_version`, пустом списке skipped rules и отсутствии maintenance/paused.
 
 ## 1. Предусловия
 
@@ -110,7 +110,8 @@ cargo run -p adpi-cli -- --help
   `owner_sid` означает проблему с SID, а не отсутствие службы.
 - `status`, `domains`, `log-tail` отвечают честно: при прикреплённом data path
   `pipeline=attached`, `windivert=loaded`, а `applied=true` только при
-  совпадении версий store/pipeline и пустом списке skipped rules. Домены без
+  совпадении версий store/pipeline, пустом списке skipped rules и отсутствии
+  maintenance/paused. Домены без
   FileConfigStore остаются `memory_only` и не применяются к трафику.
 - `doctor` получает от службы сериализованный `DoctorReport` и печатает его
   текст или JSON с вердиктом; exit code 0 только для `healthy`, иначе 1.
