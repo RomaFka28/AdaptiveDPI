@@ -376,6 +376,198 @@ impl DataPathOwner for NonLiveOwner {
     fn stop(&mut self) {}
 }
 
+struct WriteOnceVersionStatus {
+    snapshot: Mutex<PolicySnapshot>,
+    recorded: AtomicBool,
+}
+
+impl WriteOnceVersionStatus {
+    fn new() -> Self {
+        Self {
+            snapshot: Mutex::new(PolicySnapshot {
+                version: None,
+                skipped_rules: Vec::new(),
+            }),
+            recorded: AtomicBool::new(false),
+        }
+    }
+}
+
+impl DataPathStatus for WriteOnceVersionStatus {
+    fn is_failed(&self) -> bool {
+        false
+    }
+
+    fn is_open(&self) -> bool {
+        true
+    }
+
+    fn is_paused(&self) -> bool {
+        false
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        None
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&self) -> CloseOutcome {
+        CloseOutcome::Closed
+    }
+
+    fn policy_snapshot(&self) -> PolicySnapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_policy_snapshot_version(&self, version: Option<u64>) {
+        if version.is_some() && !self.recorded.swap(true, Ordering::SeqCst) {
+            self.snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .version = version;
+        }
+    }
+
+    #[cfg(windows)]
+    fn replace_policy(
+        &self,
+        _policy: adpi_win::RuntimePolicy,
+        _version: Option<u64>,
+    ) -> Result<(), String> {
+        Err("unexpected replacement in the write-once test".to_owned())
+    }
+}
+
+struct WriteOnceOwner {
+    status: Arc<WriteOnceVersionStatus>,
+}
+
+impl DataPathOwner for WriteOnceOwner {
+    fn status(&self) -> Arc<dyn DataPathStatus> {
+        self.status.clone()
+    }
+
+    fn stop(&mut self) {}
+}
+
+struct TransitionStatus {
+    snapshot: Mutex<PolicySnapshot>,
+    state: Mutex<Option<NonLiveKind>>,
+    target: NonLiveKind,
+}
+
+impl TransitionStatus {
+    fn new(target: NonLiveKind) -> Self {
+        Self {
+            snapshot: Mutex::new(PolicySnapshot {
+                version: None,
+                skipped_rules: Vec::new(),
+            }),
+            state: Mutex::new(None),
+            target,
+        }
+    }
+}
+
+impl DataPathStatus for TransitionStatus {
+    fn is_failed(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            Some(NonLiveKind::Failed)
+        )
+    }
+
+    fn is_open(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+    }
+
+    fn is_paused(&self) -> bool {
+        false
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        match *self.state.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(NonLiveKind::Failed) => Some(CloseOutcome::Failed),
+            Some(NonLiveKind::Stopped) => Some(CloseOutcome::Closed),
+            _ => None,
+        }
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&self) -> CloseOutcome {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = Some(NonLiveKind::Stopped);
+        CloseOutcome::Closed
+    }
+
+    fn is_closing(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            Some(NonLiveKind::Closing)
+        )
+    }
+
+    fn policy_snapshot(&self) -> PolicySnapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_policy_snapshot_version(&self, version: Option<u64>) {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .version = version;
+    }
+
+    #[cfg(windows)]
+    fn replace_policy(
+        &self,
+        policy: adpi_win::RuntimePolicy,
+        version: Option<u64>,
+    ) -> Result<(), String> {
+        {
+            let mut snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+            snapshot.version = version;
+            snapshot.skipped_rules = policy.skipped_rules;
+        }
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = Some(self.target);
+        Ok(())
+    }
+}
+
+struct TransitionOwner {
+    target: NonLiveKind,
+}
+
+impl DataPathOwner for TransitionOwner {
+    fn status(&self) -> Arc<dyn DataPathStatus> {
+        Arc::new(TransitionStatus::new(self.target))
+    }
+
+    fn stop(&mut self) {}
+}
+
 /// Control surface that reports rules the active policy left direct.
 struct SkippedStatus {
     skipped_rules: Vec<String>,
@@ -819,6 +1011,87 @@ fn control_only_config_apply_keeps_the_control_plane_result() {
     assert_eq!(status_json["pipeline"], json!("control_only"));
     assert_eq!(status_json["config"]["version"], json!(2));
     assert_eq!(status_json["applied"], json!(false));
+}
+
+#[cfg(windows)]
+#[test]
+fn service_fallback_version_only_moves_when_the_control_accepts_it() {
+    let directory = TestDir::new("write-once-version");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let status = Arc::new(WriteOnceVersionStatus::new());
+    app.attach_owned_data_path_with_version(
+        Box::new(WriteOnceOwner {
+            status: Arc::clone(&status),
+        }),
+        Some(7),
+    )
+    .expect("data path attaches with the bundle version");
+
+    assert_eq!(status.policy_snapshot().version, Some(7));
+    assert!(
+        !app.record_policy_snapshot_version(Some(1)),
+        "the control rejects the older version"
+    );
+    assert!(
+        !app.record_policy_snapshot_version(None),
+        "the control rejects erasing the recorded version"
+    );
+
+    let status_json = App::status(&app).expect("status succeeds");
+    assert_eq!(
+        status_json["pipeline_version"],
+        json!(7),
+        "the service fallback must not move to a rejected version"
+    );
+    assert_eq!(status_json["config"]["version"], json!(1));
+    assert_eq!(status_json["applied"], json!(false));
+}
+
+#[cfg(windows)]
+#[test]
+fn pipeline_transition_during_publication_fails_config_apply() {
+    for kind in [
+        NonLiveKind::Failed,
+        NonLiveKind::Stopped,
+        NonLiveKind::Closing,
+        NonLiveKind::Unknown,
+    ] {
+        let label = kind.label();
+        let directory = TestDir::new(&format!("transition-{label}"));
+        let app =
+            ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+        app.attach_owned_data_path(Box::new(TransitionOwner { target: kind }))
+            .expect("data path attaches live");
+
+        let candidate = directory.sources("candidate", APPLIED_DOMAINS);
+        let failure = apply(&app, &candidate)
+            .expect_err("a transition away from attached must not look successful");
+        assert_eq!(failure.code, "policy_apply_failed");
+        assert!(
+            failure.message.contains("transitioned to"),
+            "the error must describe the transition: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains(label),
+            "the error must name the final {label} state: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("advanced to version 2"),
+            "the error must say the store advanced: {}",
+            failure.message
+        );
+
+        let listed = dispatch(&app, &request(60, Command::Domains(DomainCommand::List)))
+            .result
+            .expect("domains list succeeds");
+        assert_eq!(listed["domains"], json!(["youtube.com"]));
+        let status_json = App::status(&app).expect("status succeeds");
+        assert_eq!(status_json["pipeline"], json!(label));
+        assert_eq!(status_json["config"]["version"], json!(2));
+        assert_eq!(status_json["applied"], json!(false));
+    }
 }
 
 #[cfg(windows)]

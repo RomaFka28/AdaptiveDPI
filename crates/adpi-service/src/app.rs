@@ -920,6 +920,11 @@ impl ServiceApp {
         // Lock order: data_path snapshot -> release -> control policy lock.
         // Never hold data_path while taking the control policy lock.
         status.set_policy_snapshot_version(snapshot_version);
+        if status.policy_snapshot().version != snapshot_version {
+            // The control kept its own (newer or write-once) version. Do not
+            // move the service fallback to a version the data path rejected.
+            return false;
+        }
         let mut guard = lock(&self.data_path);
         let Some(attached) = guard.as_mut() else {
             return false;
@@ -1659,6 +1664,15 @@ impl App for ServiceApp {
                 }
                 let store_version = self.current_store_version();
                 let snapshot = self.pipeline_report_with_version(store_version);
+                if pipeline_attached && snapshot.pipeline != "attached" {
+                    return Err(error(
+                        "policy_apply_failed",
+                        format!(
+                            "the data path transitioned to {} during config apply; the configuration store advanced to version {new_version} but no live pipeline kept the policy",
+                            snapshot.pipeline
+                        ),
+                    ));
+                }
                 let installed_this_version = snapshot.snapshot_version == Some(new_version);
                 let applied = pipeline_attached
                     && snapshot.pipeline == "attached"

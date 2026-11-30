@@ -1617,6 +1617,53 @@ fn wait_for_installed_version(control: &DataPathControl, version: u64) {
 }
 
 #[test]
+fn initial_snapshot_version_is_write_once() {
+    let factory = FakeFactory::new();
+    let data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+
+    control.set_policy_snapshot_version(Some(5));
+    assert_eq!(control.policy_snapshot().version, Some(5));
+
+    control.set_policy_snapshot_version(None);
+    assert_eq!(
+        control.policy_snapshot().version,
+        Some(5),
+        "a later None must not erase the recorded startup version"
+    );
+    control.set_policy_snapshot_version(Some(4));
+    assert_eq!(
+        control.policy_snapshot().version,
+        Some(5),
+        "an older startup version must not regress the recorded one"
+    );
+
+    control
+        .replace_policy(replacement_policy(DOMAINS), Some(6))
+        .expect("a newer swap publishes");
+    control.set_policy_snapshot_version(Some(7));
+    assert_eq!(
+        control.policy_snapshot().version,
+        Some(5),
+        "the startup setter must not rewrite a newer pending snapshot"
+    );
+
+    factory
+        .source
+        .push(generate::tcp_packet(443, 90, 0x18, b"wake"));
+    wait_for_installed_version(&control, 6);
+    control.set_policy_snapshot_version(Some(1));
+    assert_eq!(
+        control.policy_snapshot().version,
+        Some(6),
+        "the startup setter is ignored after the first swap"
+    );
+
+    drop(data_path);
+}
+
+#[test]
 fn stale_policy_version_cannot_replace_a_newer_desired_snapshot() {
     let factory = FakeFactory::new();
     let data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");

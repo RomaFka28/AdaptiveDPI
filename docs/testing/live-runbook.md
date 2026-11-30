@@ -147,8 +147,8 @@ cargo run -p adpi-cli -- --help
   кандидат даёт exit 2 и `invalid_config`, не доходя до службы. Отказ службы
   (`invalid_config`, `config_unreadable`) относится к кандидату, который дошёл
   до IPC, например если файлы изменились между проверкой и применением.
-- `probe` отвечает `probe_unavailable`: при прикреплённом pipeline live
-  probe/apply ещё не подключён.
+- `probe` отвечает `probe_unavailable`: при прикреплённом pipeline не
+  подключён live per-domain probe; `config apply` уже подключён.
 - `install`, `start`, `stop`, `uninstall` — реальные локальные SCM-команды,
   а не заглушки. На этой машине они не выполнялись: это **NOT RUN**, а не
   доказанный успех. `uninstall` не требует соседних `adpi-service.exe`/TOML —

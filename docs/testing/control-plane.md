@@ -110,7 +110,7 @@ CLI `verdict`; полей `pipeline` и `windivert` в ней нет. Состо
 `config apply` заменяет активный policy snapshot; `applied` становится true только
 после того, как packet thread установил его. Привязанные потоки доигрывают
 старую стратегию, новые потоки используют новые кандидаты. `probe` возвращает
-явный `unavailable`, пока live probe/apply не подключён. Реальный driver-level прогон,
+явный `unavailable`, пока не подключён live per-domain probe. Реальный driver-level прогон,
 soak и stop/kill остаются NOT RUN / BLOCKED.
 
 ## 5. Безопасный live-test порядок

@@ -36,7 +36,7 @@
 //! wall clock исключают fallback: явный адрес важнее кэша, а без времени
 //! свежесть записи неизвестна.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -465,6 +465,9 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     /// alive until the pin is released; new flows resolve from the current
     /// config.
     pinned_strategies: HashMap<FlowKey, Strategy>,
+    /// Strategy ids kept in the registry only because a pin snapshot needs
+    /// them. They are removed as soon as the last such pin is released.
+    retained_strategies: HashSet<StrategyId>,
     segmented_client_hellos: HashMap<FlowKey, SegmentedClientHello>,
     /// Последний фоновый проход timeout-проверки.
     last_handshake_reap: Option<Duration>,
@@ -513,6 +516,7 @@ where
             direct_flows: HashMap::new(),
             pending_handshakes: HashMap::new(),
             pinned_strategies: HashMap::new(),
+            retained_strategies: HashSet::new(),
             segmented_client_hellos: HashMap::new(),
             last_handshake_reap: None,
             paused: false,
@@ -548,6 +552,7 @@ where
             direct_flows: self.direct_flows,
             pending_handshakes: self.pending_handshakes,
             pinned_strategies: self.pinned_strategies,
+            retained_strategies: self.retained_strategies,
             segmented_client_hellos: self.segmented_client_hellos,
             last_handshake_reap: self.last_handshake_reap,
             paused: self.paused,
@@ -572,6 +577,7 @@ where
         let mut config = config.sanitized();
         config.flow_capacity = startup_flow_capacity;
         config.flow_ttl = startup_flow_ttl;
+        let mut retained = HashSet::new();
         for old in &self.config.strategies {
             let removed = !config.strategies.iter().any(|new| new.id == old.id);
             let pinned = self
@@ -580,9 +586,11 @@ where
                 .any(|strategy| strategy.id == old.id);
             if removed && pinned {
                 config.strategies.push(old.clone());
+                retained.insert(old.id.clone());
             }
         }
         self.config = config;
+        self.retained_strategies = retained;
     }
 
     /// Включает maintenance direct mode.
@@ -751,9 +759,27 @@ where
     }
 
     fn complete_flow(&mut self, flow: &FlowKey) {
-        self.pinned_strategies.remove(flow);
+        if let Some(strategy) = self.pinned_strategies.remove(flow) {
+            self.release_retained_strategy(&strategy.id);
+        }
         self.segmented_client_hellos.remove(flow);
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.complete_flow(flow)));
+    }
+
+    /// Drops a pin-only strategy from the registry after its last pin is gone.
+    fn release_retained_strategy(&mut self, id: &StrategyId) {
+        if !self.retained_strategies.contains(id) {
+            return;
+        }
+        if self
+            .pinned_strategies
+            .values()
+            .any(|strategy| strategy.id == *id)
+        {
+            return;
+        }
+        self.config.strategies.retain(|strategy| strategy.id != *id);
+        self.retained_strategies.remove(id);
     }
 
     /// Завершает abandoned reassembly без packet-level fail-open счётчиков.
@@ -812,6 +838,10 @@ where
         }
         self.pending_handshakes.clear();
         self.pinned_strategies.clear();
+        let retained: Vec<StrategyId> = self.retained_strategies.iter().cloned().collect();
+        for id in retained {
+            self.release_retained_strategy(&id);
+        }
 
         // Незавершённый ClientHello уже ушёл direct по своим фрагментам, но
         // без явного события завершения TCP это видно только при shutdown.
@@ -1903,6 +1933,8 @@ mod tests {
         let (pinned_syn, pinned_input) = handshake(pinned_retry);
         let new_flow = with_source_port(generate::http_get(generate::ALLOWED_HOST, 10), 51_516);
         let (new_syn, new_input) = handshake(new_flow);
+        let late_flow = with_source_port(generate::http_get(generate::ALLOWED_HOST, 20), 51_517);
+        let (late_syn, late_input) = handshake(late_flow);
 
         let initial = PipelineConfig {
             strategies: vec![Strategy::tcp_split(split.clone(), 1).expect("split profile")],
@@ -1917,6 +1949,8 @@ mod tests {
                 pinned_input,
                 new_syn,
                 new_input,
+                late_syn,
+                late_input,
             ]),
             FakePacketSink::new(),
             FakeClock::new(),
@@ -1980,10 +2014,41 @@ mod tests {
         );
 
         pipeline.complete_handshake(&first_flow);
-        pipeline.replace_config(replacement);
+        assert!(
+            !pipeline.retained_strategies.contains(&split),
+            "the retained-id bookkeeping is released with the last pin"
+        );
         assert!(
             pipeline.config.strategy(&split).is_none(),
-            "without a pin the removed strategy is no longer retained"
+            "the registry entry is removed when the last pin completes"
+        );
+
+        // A selector that still returns the removed id now fails open direct:
+        // the registry no longer contains a profile for it.
+        let mut late_candidates = BTreeMap::new();
+        late_candidates.insert(domain, vec![split]);
+        pipeline
+            .controller_mut()
+            .replace_policy(SelectionPolicy::default(), late_candidates);
+        assert!(matches!(
+            pipeline.run_next().expect("late SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(
+            matches!(
+                pipeline.run_next().expect("late ClientHello"),
+                PipelineStep::Forwarded(_)
+            ),
+            "a new flow cannot use a removed strategy that has no pin"
+        );
+
+        pipeline.replace_config(replacement);
+        assert!(
+            pipeline
+                .config
+                .strategy(&StrategyId::new("split"))
+                .is_none(),
+            "without a pin the removed strategy is no longer retained after a swap"
         );
     }
 

@@ -620,6 +620,8 @@ struct LivePolicy {
     active_version: Option<u64>,
     /// Skipped rules of the snapshot the packet thread is running.
     active_skipped_rules: Vec<String>,
+    /// True after the startup version was recorded once.
+    initial_version_recorded: bool,
     /// True once the packet thread can no longer install a snapshot.
     thread_ended: bool,
 }
@@ -648,6 +650,7 @@ impl LivePolicyState {
                 applied_generation: 1,
                 active_version: None,
                 active_skipped_rules: skipped_rules,
+                initial_version_recorded: false,
                 thread_ended: false,
             }),
             changed: Condvar::new(),
@@ -914,11 +917,10 @@ impl DataPathControl {
         let mut live = self.policy.lock();
         loop {
             if live.applied_generation >= target {
-                // A newer publication can be installed first. The waiter is
-                // acknowledged only when the installed version is its own
-                // version; otherwise the explicit Superseded result keeps the
-                // caller from reporting another request's snapshot.
-                return if live.active_version == version {
+                // Only the exact generation may acknowledge this waiter.
+                // A later generation (including a versionless one, where both
+                // active versions are None) means this snapshot was superseded.
+                return if live.applied_generation == target && live.active_version == version {
                     Ok(())
                 } else {
                     Err(DataPathError::Superseded)
@@ -954,16 +956,20 @@ impl DataPathControl {
     /// Records the version of the initial snapshot attached at startup.
     ///
     /// This is attach bookkeeping only: it is accepted only while the first
-    /// snapshot is still the active one (generation 1). Once a replacement has
-    /// been published, the setter is ignored so a late attach/bookkeeping call
-    /// cannot rewrite a pending or newer desired version, nor regress the
-    /// installed version. Config apply uses
-    /// [DataPathControl::replace_policy].
+    /// snapshot is still active (generation 1) and only once for a concrete
+    /// version. Repeated calls, a later None, or an older version are ignored,
+    /// so bookkeeping cannot regress the desired or installed version. Config
+    /// apply uses [DataPathControl::replace_policy].
     pub fn set_policy_snapshot_version(&self, version: Option<u64>) {
         let mut live = self.policy.lock();
-        if live.generation == 1 && live.applied_generation == 1 {
+        if live.generation == 1
+            && live.applied_generation == 1
+            && !live.initial_version_recorded
+            && version.is_some()
+        {
             live.version = version;
             live.active_version = version;
+            live.initial_version_recorded = true;
         }
     }
 
@@ -1786,6 +1792,78 @@ mod tests {
             adpi_model::Decision::Apply(candidates[1].clone())
         );
         assert_eq!(metrics.snapshot().strategy_switches, 1);
+    }
+
+    #[test]
+    fn two_pending_versionless_publications_only_acknowledge_the_exact_generation() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use adpi_core::selection::SelectionPolicy;
+        use adpi_core::PipelineConfig;
+
+        use super::RuntimePolicy;
+        use crate::divert::CloseOutcome;
+        use crate::metrics::LocalMetrics;
+
+        use super::AdapterHandle;
+
+        #[derive(Debug)]
+        struct TestHandle;
+
+        impl AdapterHandle for TestHandle {
+            fn close(&self) -> CloseOutcome {
+                CloseOutcome::Closed
+            }
+
+            fn is_open(&self) -> bool {
+                true
+            }
+        }
+
+        fn policy() -> RuntimePolicy {
+            RuntimePolicy {
+                pipeline: PipelineConfig::default(),
+                selection: SelectionPolicy::default(),
+                candidates: BTreeMap::new(),
+                skipped_rules: Vec::new(),
+            }
+        }
+
+        let state = Arc::new(super::DataPathState::new(
+            Arc::new(TestHandle),
+            LocalMetrics::new(),
+        ));
+        let live = Arc::new(super::LivePolicyState::new(policy()));
+        let control = super::DataPathControl {
+            state,
+            policy: Arc::clone(&live),
+        };
+
+        {
+            let mut live = live.lock();
+            live.policy = policy();
+            live.version = None;
+            live.generation = 2;
+        }
+        {
+            let mut live = live.lock();
+            live.policy = policy();
+            live.version = None;
+            live.generation = 3;
+        }
+        live.mark_applied(3, None, Vec::new());
+
+        assert!(
+            matches!(
+                control.wait_for_policy(2, None),
+                Err(super::DataPathError::Superseded)
+            ),
+            "when both active versions are None, only the exact generation succeeds"
+        );
+        control
+            .wait_for_policy(3, None)
+            .expect("the exact installed generation is acknowledged");
     }
 
     #[test]
