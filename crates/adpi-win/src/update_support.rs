@@ -445,9 +445,17 @@ pub mod test_signer {
         sha256, Algorithm, Key, UpdateSupportError, P256_PUBLIC_KEY_BYTES, P256_SIGNATURE_BYTES,
     };
 
-    /// Audit marker that must appear in a dev/test artifact and never in a
-    /// release binary. Release evidence scans the shipped executable for it.
-    pub const TEST_ONLY_MARKER: &str = "ADPI-TEST-ONLY-P256-SIGNER-NEVER-SHIP";
+    /// Audit marker that must appear in every binary that links this module
+    /// and never in a shipped one. Release evidence scans the executable for it.
+    ///
+    /// Declared as a `#[used]` static rather than a `const` on purpose: a
+    /// constant referenced only from `debug_assert!` is optimised away when
+    /// debug assertions are off, so a release build with this feature enabled
+    /// would lose the marker and the release scan could report "absent" for
+    /// an artifact that really carries the signer. `#[used]` keeps the bytes in
+    /// the object file of every profile.
+    #[used]
+    pub static TEST_ONLY_MARKER: &str = "ADPI-TEST-ONLY-P256-SIGNER-NEVER-SHIP";
 
     /// Failure of the test-only signing helper.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -513,9 +521,8 @@ pub mod test_signer {
     impl TestP256Key {
         /// Generates a fresh P-256 key pair and exports its public point.
         pub fn generate() -> Result<Self, TestSignerError> {
-            // Keep the audit marker materialized in every artifact that links
-            // this module, so the release scan can tell a dev build from a
-            // shipped binary by the marker alone.
+            // Fail loudly in debug builds if the marker text is ever edited;
+            // the marker itself survives release through the `#[used]` static.
             debug_assert_eq!(
                 TEST_ONLY_MARKER, "ADPI-TEST-ONLY-P256-SIGNER-NEVER-SHIP",
                 "dev-only signer marker"

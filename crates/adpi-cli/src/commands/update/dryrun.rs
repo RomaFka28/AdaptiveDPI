@@ -8,11 +8,11 @@
 //! created, and the production WinHTTP transport is never constructed.
 //!
 //! The matrix proves the prepared pipeline end to end without enabling
-//! updates: a valid signature installs, while a wrong key, a wrong pinned
-//! thumbprint, a tampered manifest, a tampered asset, a replayed or expired
-//! version and an oversized response are all refused. Production stays
-//! fail-closed: PINNED_RELEASE_PUBLIC_KEY is None, update dispatch is unwired
-//! and the CLI reports update_unavailable before any I/O.
+//! updates: a valid signature installs, while a wrong key, a pinned key that
+//! did not sign the manifest, a tampered manifest, a tampered asset, a
+//! replayed older version and an oversized response are all refused.
+//! Production stays fail-closed: PINNED_RELEASE_PUBLIC_KEY is None, update
+//! dispatch is unwired and the CLI reports update_unavailable before any I/O.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -389,8 +389,10 @@ fn a_manifest_signed_by_a_key_that_is_not_pinned_is_rejected() {
 }
 
 #[test]
-fn a_pinned_thumbprint_that_did_not_sign_the_manifest_is_rejected() {
-    let root = TempRoot::new("wrong-thumbprint");
+fn a_pinned_key_that_did_not_sign_the_manifest_is_rejected() {
+    let root = TempRoot::new("pinned-other-key");
+    // The contract has no thumbprint field: the trust anchor is a single
+    // pinned P-256 point, so this case pins a key other than the signer's.
     let release_key = TestP256Key::generate().unwrap();
     let unrelated_key = TestP256Key::generate().unwrap();
     let release = SignedRelease::signed(DRYRUN_VERSION, &release_key);
