@@ -1084,3 +1084,1319 @@ mod live_response_tests {
         assert_eq!(accepted_response(Ok(512)), Ok(512));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 14 — guided journey and bounded soak harness (code-only preparation)
+// ---------------------------------------------------------------------------
+//
+// Nothing in this section runs in the default suite. The planner, statistics,
+// stop logic and evidence validator are pure and tested below. The three
+// ignored cases at the end need both live gates and are the only paths that
+// may touch the network; CI never runs them. Qualitative steps (voice,
+// playback, feed) are confirmed by the operator inside the approved window
+// using the fixed URLs in this module and the runbook procedure. The harness
+// stores only coarse tokens and numbers: no page body, header, cookie, token
+// or session URL can enter the evidence schema.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Second gate for Task 14 guided journeys. It is required in addition to
+/// LIVE_GATE_ENV, so an approved site-matrix window cannot be silently
+/// reused for a soak run.
+pub const LIVE_JOURNEY_GATE_ENV: &str = "ADPI_LIVE_JOURNEYS";
+
+/// Optional bounded soak duration, in seconds. Absent means the default; an
+/// empty, non-numeric or out-of-range value is BLOCKED, never clamped.
+pub const SOAK_SECONDS_ENV: &str = "ADPI_SOAK_SECONDS";
+
+/// Path to the operator-written Task 14 JSON evidence file, outside the repo.
+pub const SOAK_EVIDENCE_ENV: &str = "ADPI_SOAK_EVIDENCE";
+
+/// Default soak budget when the operator does not set SOAK_SECONDS_ENV.
+pub const SOAK_DEFAULT_SECONDS: u64 = 120;
+
+/// Hard upper bound for an approved soak window.
+pub const SOAK_MAX_SECONDS: u64 = 900;
+
+/// Control site: outside the AdaptiveDPI allowlist matrix, measured with
+/// AdaptiveDPI disabled before any target journey.
+pub const CONTROL_HOST: &str = "example.com";
+/// HTTPS URL shown to the operator for the control baseline.
+pub const CONTROL_URL: &str = "https://example.com/";
+
+/// Fixed public clone target. No credentials, query string or fragment is
+/// allowed; evidence records the service slug, never this URL.
+pub const GITHUB_CLONE_URL: &str = "https://github.com/octocat/Hello-World.git";
+
+/// Only evidence schema version accepted by the Task 14 validator.
+pub const SOAK_SCHEMA_VERSION: &str = "task14-journey-soak-v1";
+
+/// One guided journey in the approved window. The control baseline is first
+/// and uses a site outside the Task 10 allowlist matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Journey {
+    /// Reachability of the Discord web app.
+    DiscordConnect,
+    /// Voice channel join and short audio check, confirmed by the operator.
+    DiscordVoice,
+    /// Public video playback start and continued playback.
+    YouTubePlayback,
+    /// Public feed load; authenticated content stays out of scope.
+    TwitterFeed,
+    /// Shallow clone of the fixed public GitHub repository.
+    GitHubClone,
+    /// Baseline control probe against a site outside the allowlist.
+    ControlBaseline,
+}
+
+impl Journey {
+    /// Control first, then the four target services in runbook order.
+    pub const ALL: [Self; 6] = [
+        Self::ControlBaseline,
+        Self::DiscordConnect,
+        Self::DiscordVoice,
+        Self::YouTubePlayback,
+        Self::TwitterFeed,
+        Self::GitHubClone,
+    ];
+
+    /// The five measured services; the control is kept separate in evidence.
+    pub const SERVICES: [Self; 5] = [
+        Self::DiscordConnect,
+        Self::DiscordVoice,
+        Self::YouTubePlayback,
+        Self::TwitterFeed,
+        Self::GitHubClone,
+    ];
+
+    /// Stable lowercase slug used as a JSON token.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::DiscordConnect => "discord_connect",
+            Self::DiscordVoice => "discord_voice",
+            Self::YouTubePlayback => "youtube_playback",
+            Self::TwitterFeed => "twitter_feed",
+            Self::GitHubClone => "github_clone",
+            Self::ControlBaseline => "control_baseline",
+        }
+    }
+
+    /// Task 10 site covered by this journey, if any.
+    #[must_use]
+    pub const fn site(self) -> Option<SiteId> {
+        match self {
+            Self::DiscordConnect | Self::DiscordVoice => Some(SiteId::Discord),
+            Self::YouTubePlayback => Some(SiteId::YouTube),
+            Self::TwitterFeed => Some(SiteId::TwitterX),
+            Self::GitHubClone => Some(SiteId::GitHub),
+            Self::ControlBaseline => None,
+        }
+    }
+
+    /// Fixed URL used to launch or verify the journey. No session parameters.
+    #[must_use]
+    pub const fn url(self) -> &'static str {
+        match self {
+            Self::DiscordConnect => "https://discord.com/app",
+            Self::DiscordVoice => "https://discord.com/app",
+            Self::YouTubePlayback => "https://www.youtube.com/",
+            Self::TwitterFeed => "https://x.com/",
+            Self::GitHubClone => GITHUB_CLONE_URL,
+            Self::ControlBaseline => CONTROL_URL,
+        }
+    }
+
+    /// Whether this is the out-of-allowlist control probe.
+    #[must_use]
+    pub const fn is_control(self) -> bool {
+        matches!(self, Self::ControlBaseline)
+    }
+
+    /// Parses the evidence token.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|journey| journey.slug() == token)
+    }
+}
+
+impl fmt::Display for Journey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.slug())
+    }
+}
+
+/// Outcome of one guided journey. Blocked is not a performance result: it
+/// means the run stopped before the journey could be measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoakStatus {
+    /// The operator confirmed the journey in the approved window.
+    Pass,
+    /// A coarse failure was observed.
+    Fail,
+    /// The step was not attempted; it cannot close coverage.
+    NotRun,
+    /// The run was stopped by a loss or a stop condition.
+    Blocked,
+}
+
+impl SoakStatus {
+    /// Stable token used in evidence JSON.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::NotRun => "not_run",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    /// Parses the evidence token.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "pass" => Some(Self::Pass),
+            "fail" => Some(Self::Fail),
+            "not_run" => Some(Self::NotRun),
+            "blocked" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+}
+
+/// Why a soak run ended. Only completed can close the evidence gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The full bounded plan finished.
+    Completed,
+    /// A control probe lost the network; the run is BLOCKED.
+    NetworkLoss,
+    /// The control site could not be used as a baseline; the run is BLOCKED.
+    ControlUnavailable,
+    /// The approved duration elapsed before completion.
+    DurationExceeded,
+    /// CPU, memory or queue-drop telemetry was unavailable or unhealthy.
+    MetricsUnavailable,
+    /// The owner aborted the window.
+    OwnerAbort,
+}
+
+impl StopReason {
+    /// Stable token used in evidence JSON.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::NetworkLoss => "network_loss",
+            Self::ControlUnavailable => "control_unavailable",
+            Self::DurationExceeded => "duration_exceeded",
+            Self::MetricsUnavailable => "metrics_unavailable",
+            Self::OwnerAbort => "owner_abort",
+        }
+    }
+
+    /// Parses the evidence token.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "completed" => Some(Self::Completed),
+            "network_loss" => Some(Self::NetworkLoss),
+            "control_unavailable" => Some(Self::ControlUnavailable),
+            "duration_exceeded" => Some(Self::DurationExceeded),
+            "metrics_unavailable" => Some(Self::MetricsUnavailable),
+            "owner_abort" => Some(Self::OwnerAbort),
+            _ => None,
+        }
+    }
+}
+
+/// Pure stop decision for one soak iteration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunDecision {
+    /// Continue with the next journey iteration.
+    Continue,
+    /// The bounded duration ended normally.
+    Finish,
+    /// Stop immediately and mark the run BLOCKED.
+    Blocked(StopReason),
+}
+
+/// Decides whether the run continues, finishes or is BLOCKED.
+///
+/// Loss takes precedence over the budget: a failed control probe is never
+/// reported as a successful soak just because time ran out.
+#[must_use]
+pub fn run_decision(control_reachable: bool, elapsed: Duration, budget: Duration) -> RunDecision {
+    if !control_reachable {
+        return RunDecision::Blocked(StopReason::NetworkLoss);
+    }
+    if elapsed >= budget {
+        return RunDecision::Finish;
+    }
+    RunDecision::Continue
+}
+
+/// Nearest-rank percentile over microsecond samples.
+fn percentile_us(sorted: &[u64], percent: u64) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let len = u128::try_from(sorted.len()).ok()?;
+    let rank = (len * u128::from(percent)).div_ceil(100).max(1);
+    let index = usize::try_from(rank - 1).ok()?;
+    sorted.get(index).copied()
+}
+
+/// Nearest-rank p50/p95 summary. Empty input is not a measurement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatencySummary {
+    /// Number of latency samples.
+    pub samples: u64,
+    /// 50th percentile, in microseconds.
+    pub p50_us: u64,
+    /// 95th percentile, in microseconds.
+    pub p95_us: u64,
+}
+
+impl LatencySummary {
+    /// Builds a summary from microsecond samples.
+    #[must_use]
+    pub fn from_us(samples: &[u64]) -> Option<Self> {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        Some(Self {
+            samples: u64::try_from(samples.len()).ok()?,
+            p50_us: percentile_us(&sorted, 50)?,
+            p95_us: percentile_us(&sorted, 95)?,
+        })
+    }
+
+    /// Builds a summary from durations, truncated to whole microseconds.
+    #[must_use]
+    pub fn from_durations(samples: &[Duration]) -> Option<Self> {
+        let values: Vec<u64> = samples
+            .iter()
+            .map(|sample| u64::try_from(sample.as_micros()).unwrap_or(u64::MAX))
+            .collect();
+        Self::from_us(&values)
+    }
+}
+
+/// Completed journeys per minute, using integer arithmetic so the value is
+/// reproducible from the stored iteration count and elapsed time.
+#[must_use]
+pub fn throughput_ops_per_minute(iterations: u64, elapsed: Duration) -> u64 {
+    let millis = elapsed.as_millis();
+    if millis == 0 {
+        return 0;
+    }
+    let value = u128::from(iterations) * 60_000 / millis;
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+/// Peak resource numbers for one journey. Only numbers are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceSummary {
+    /// Peak normalized CPU use, 0..=100.
+    pub cpu_peak_percent: u32,
+    /// Peak working set, in MiB.
+    pub memory_peak_mb: u64,
+    /// Adapter queue drops observed during the journey.
+    pub queue_drops: u64,
+}
+
+impl ResourceSummary {
+    /// Builds a resource summary, rejecting impossible ranges.
+    pub fn new(
+        cpu_peak_percent: u32,
+        memory_peak_mb: u64,
+        queue_drops: u64,
+    ) -> Result<Self, EvidenceError> {
+        if cpu_peak_percent > 100 || memory_peak_mb > 1_048_576 {
+            return Err(EvidenceError::InvalidValue { field: "resources" });
+        }
+        Ok(Self {
+            cpu_peak_percent,
+            memory_peak_mb,
+            queue_drops,
+        })
+    }
+}
+
+/// One measured service result: the control and each of the five journeys use
+/// the same shape, so no free-text field can be added for one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceResult {
+    /// Journey that produced the numbers.
+    pub journey: Journey,
+    /// Coarse outcome.
+    pub status: SoakStatus,
+    /// Coarse failure category.
+    pub error_category: ErrorCategory,
+    /// Completed iterations inside the bounded window.
+    pub iterations: u64,
+    /// Measured duration of the journey, in milliseconds.
+    pub elapsed_ms: u64,
+    /// Per-iteration journey latency summary.
+    pub latency: LatencySummary,
+    /// Throughput recomputed from iterations and elapsed time.
+    pub throughput_ops_per_minute: u64,
+    /// Peak CPU, memory and queue drops.
+    pub resources: ResourceSummary,
+}
+
+impl ServiceResult {
+    /// Builds a result and recomputes throughput to detect inconsistent input.
+    #[allow(clippy::too_many_arguments)] // all fields are evidence columns, not optional knobs
+    pub fn new(
+        journey: Journey,
+        status: SoakStatus,
+        error_category: ErrorCategory,
+        iterations: u64,
+        elapsed_ms: u64,
+        latency: LatencySummary,
+        throughput_ops_per_minute: u64,
+        resources: ResourceSummary,
+    ) -> Result<Self, EvidenceError> {
+        match (status, error_category) {
+            (SoakStatus::Fail, ErrorCategory::None) => {
+                return Err(EvidenceError::InvalidValue {
+                    field: "error_category",
+                });
+            }
+            (SoakStatus::Pass | SoakStatus::NotRun | SoakStatus::Blocked, category)
+                if category != ErrorCategory::None =>
+            {
+                return Err(EvidenceError::InvalidValue {
+                    field: "error_category",
+                });
+            }
+            _ => {}
+        }
+        if status != SoakStatus::NotRun && (iterations == 0 || latency.samples == 0) {
+            return Err(EvidenceError::InvalidValue {
+                field: "iterations",
+            });
+        }
+        let elapsed = Duration::from_millis(elapsed_ms);
+        if throughput_ops_per_minute != Self::expected_throughput(iterations, elapsed) {
+            return Err(EvidenceError::InvalidValue {
+                field: "throughput_ops_per_minute",
+            });
+        }
+        Ok(Self {
+            journey,
+            status,
+            error_category,
+            iterations,
+            elapsed_ms,
+            latency,
+            throughput_ops_per_minute,
+            resources,
+        })
+    }
+
+    fn expected_throughput(iterations: u64, elapsed: Duration) -> u64 {
+        throughput_ops_per_minute(iterations, elapsed)
+    }
+}
+
+/// Identity and timing of an approved soak window. Every string is a restricted
+/// token, so a pasted credential cannot be smuggled into the evidence file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoakMetadata {
+    /// Identifier of the owner-approved window.
+    pub window_id: String,
+    /// Operator role that ran and recorded the window.
+    pub operator: String,
+    /// Candidate commit under test.
+    pub candidate_commit: String,
+    /// Config version applied in the window.
+    pub config_version: String,
+    /// Filter identifier applied in the window.
+    pub filter_id: String,
+    /// Start of the window, RFC 3339 UTC.
+    pub started_at_utc: String,
+    /// End of the window, RFC 3339 UTC.
+    pub ended_at_utc: String,
+    /// Approved duration budget in seconds, at most SOAK_MAX_SECONDS.
+    pub duration_budget_seconds: u64,
+}
+
+impl SoakMetadata {
+    /// Validates metadata tokens, timestamps and the duration budget.
+    #[allow(clippy::too_many_arguments)] // all fields are evidence columns, not optional knobs
+    pub fn new(
+        window_id: &str,
+        operator: &str,
+        candidate_commit: &str,
+        config_version: &str,
+        filter_id: &str,
+        started_at_utc: &str,
+        ended_at_utc: &str,
+        duration_budget_seconds: u64,
+    ) -> Result<Self, EvidenceError> {
+        validate_token(window_id, "window_id")?;
+        validate_token(operator, "operator")?;
+        validate_commit(candidate_commit, "candidate_commit")?;
+        validate_token(config_version, "config_version")?;
+        validate_token(filter_id, "filter_id")?;
+        if !is_utc_timestamp(started_at_utc) {
+            return Err(EvidenceError::InvalidValue {
+                field: "started_at_utc",
+            });
+        }
+        if !is_utc_timestamp(ended_at_utc) || ended_at_utc < started_at_utc {
+            return Err(EvidenceError::InvalidValue {
+                field: "ended_at_utc",
+            });
+        }
+        if !(1..=SOAK_MAX_SECONDS).contains(&duration_budget_seconds) {
+            return Err(EvidenceError::InvalidValue {
+                field: "duration_budget_seconds",
+            });
+        }
+        Ok(Self {
+            window_id: window_id.to_owned(),
+            operator: operator.to_owned(),
+            candidate_commit: candidate_commit.to_owned(),
+            config_version: config_version.to_owned(),
+            filter_id: filter_id.to_owned(),
+            started_at_utc: started_at_utc.to_owned(),
+            ended_at_utc: ended_at_utc.to_owned(),
+            duration_budget_seconds,
+        })
+    }
+}
+
+/// Complete Task 14 evidence document: metadata, control baseline and one
+/// result per service. It contains no body, header, cookie or token field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoakEvidence {
+    /// Fixed schema token.
+    pub schema_version: String,
+    /// Approved window identity and timing.
+    pub metadata: SoakMetadata,
+    /// Why the run ended.
+    pub stop_reason: StopReason,
+    /// Control-site baseline with AdaptiveDPI disabled.
+    pub control: ServiceResult,
+    /// Per-service results, one per Journey::SERVICES member.
+    pub services: Vec<ServiceResult>,
+}
+
+/// Why an evidence document cannot be used as a Task 14 result. Values and
+/// unknown field names are never rendered: only known field names are named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvidenceError {
+    /// No evidence path was supplied.
+    MissingInput,
+    /// The evidence path cannot be read.
+    Unreadable {
+        /// Operating-system error kind.
+        kind: std::io::ErrorKind,
+        /// Path that was read.
+        path: PathBuf,
+    },
+    /// The document is not a JSON object.
+    BadJson,
+    /// A field outside the fixed schema appeared; the name is redacted.
+    UnexpectedField,
+    /// A required field is absent.
+    MissingField(&'static str),
+    /// A value failed its range or token check.
+    InvalidValue {
+        /// Known field name.
+        field: &'static str,
+    },
+    /// Coverage or health requirement was not met.
+    Incomplete(&'static str),
+}
+
+impl fmt::Display for EvidenceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingInput => write!(
+                formatter,
+                "no soak evidence supplied: set {SOAK_EVIDENCE_ENV} to a completed JSON file"
+            ),
+            Self::Unreadable { kind, path } => write!(
+                formatter,
+                "soak evidence cannot be read ({kind:?}): {}",
+                path.display()
+            ),
+            Self::BadJson => formatter.write_str("soak evidence is not a JSON object"),
+            Self::UnexpectedField => {
+                formatter.write_str("field outside the Task 14 evidence schema (name redacted)")
+            }
+            Self::MissingField(field) => write!(formatter, "missing field: {field}"),
+            Self::InvalidValue { field } => {
+                write!(formatter, "invalid value for {field} (value redacted)")
+            }
+            Self::Incomplete(detail) => write!(formatter, "incomplete soak evidence: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for EvidenceError {}
+
+fn validate_token(value: &str, field: &'static str) -> Result<(), EvidenceError> {
+    let bytes = value.as_bytes();
+    let lowered = value.to_ascii_lowercase();
+    let looks_like_secret = [
+        "bearer",
+        "token",
+        "secret",
+        "cookie",
+        "password",
+        "credential",
+        "authorization",
+        "session",
+    ]
+    .iter()
+    .any(|word| lowered.contains(word));
+    if bytes.is_empty()
+        || bytes.len() > 128
+        || looks_like_secret
+        || !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(EvidenceError::InvalidValue { field });
+    }
+    Ok(())
+}
+
+fn validate_commit(value: &str, field: &'static str) -> Result<(), EvidenceError> {
+    let bytes = value.as_bytes();
+    if !(7..=40).contains(&bytes.len()) || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(EvidenceError::InvalidValue { field });
+    }
+    Ok(())
+}
+
+fn expect_object<'a>(
+    value: &'a serde_json::Value,
+    field: &'static str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, EvidenceError> {
+    value
+        .as_object()
+        .ok_or(EvidenceError::InvalidValue { field })
+}
+
+fn expect_keys(
+    object: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+) -> Result<(), EvidenceError> {
+    if object.len() != allowed.len() || allowed.iter().any(|key| !object.contains_key(*key)) {
+        return Err(EvidenceError::UnexpectedField);
+    }
+    Ok(())
+}
+
+fn string_field<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<&'a str, EvidenceError> {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or(EvidenceError::InvalidValue { field: key })
+}
+
+fn number_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<u64, EvidenceError> {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(EvidenceError::InvalidValue { field: key })
+}
+
+fn service_to_json(result: &ServiceResult) -> serde_json::Value {
+    serde_json::json!({
+        "journey": result.journey.slug(),
+        "status": result.status.as_str(),
+        "error_category": result.error_category.as_str(),
+        "iterations": result.iterations,
+        "elapsed_ms": result.elapsed_ms,
+        "latency": {
+            "samples": result.latency.samples,
+            "p50_us": result.latency.p50_us,
+            "p95_us": result.latency.p95_us,
+        },
+        "throughput_ops_per_minute": result.throughput_ops_per_minute,
+        "resources": {
+            "cpu_peak_percent": result.resources.cpu_peak_percent,
+            "memory_peak_mb": result.resources.memory_peak_mb,
+            "queue_drops": result.resources.queue_drops,
+        },
+    })
+}
+
+const SERVICE_KEYS: [&str; 8] = [
+    "journey",
+    "status",
+    "error_category",
+    "iterations",
+    "elapsed_ms",
+    "latency",
+    "throughput_ops_per_minute",
+    "resources",
+];
+
+fn parse_service(value: &serde_json::Value) -> Result<ServiceResult, EvidenceError> {
+    let object = expect_object(value, "service")?;
+    expect_keys(object, &SERVICE_KEYS)?;
+    let journey = Journey::from_token(string_field(object, "journey")?)
+        .ok_or(EvidenceError::InvalidValue { field: "journey" })?;
+    let status = SoakStatus::from_token(string_field(object, "status")?)
+        .ok_or(EvidenceError::InvalidValue { field: "status" })?;
+    let error_category = ErrorCategory::from_token(string_field(object, "error_category")?).ok_or(
+        EvidenceError::InvalidValue {
+            field: "error_category",
+        },
+    )?;
+    let iterations = number_field(object, "iterations")?;
+    let elapsed_ms = number_field(object, "elapsed_ms")?;
+    let throughput = number_field(object, "throughput_ops_per_minute")?;
+
+    let latency_object = expect_object(
+        object
+            .get("latency")
+            .ok_or(EvidenceError::MissingField("latency"))?,
+        "latency",
+    )?;
+    expect_keys(latency_object, &["samples", "p50_us", "p95_us"])?;
+    let latency = LatencySummary {
+        samples: number_field(latency_object, "samples")?,
+        p50_us: number_field(latency_object, "p50_us")?,
+        p95_us: number_field(latency_object, "p95_us")?,
+    };
+    if latency.samples > iterations {
+        return Err(EvidenceError::InvalidValue { field: "samples" });
+    }
+
+    let resources_object = expect_object(
+        object
+            .get("resources")
+            .ok_or(EvidenceError::MissingField("resources"))?,
+        "resources",
+    )?;
+    expect_keys(
+        resources_object,
+        &["cpu_peak_percent", "memory_peak_mb", "queue_drops"],
+    )?;
+    let resources = ResourceSummary::new(
+        u32::try_from(number_field(resources_object, "cpu_peak_percent")?).map_err(|_| {
+            EvidenceError::InvalidValue {
+                field: "cpu_peak_percent",
+            }
+        })?,
+        number_field(resources_object, "memory_peak_mb")?,
+        number_field(resources_object, "queue_drops")?,
+    )?;
+
+    ServiceResult::new(
+        journey,
+        status,
+        error_category,
+        iterations,
+        elapsed_ms,
+        latency,
+        throughput,
+        resources,
+    )
+}
+
+impl SoakEvidence {
+    /// Builds an evidence document from validated metadata and results.
+    #[must_use]
+    pub fn new(
+        metadata: SoakMetadata,
+        stop_reason: StopReason,
+        control: ServiceResult,
+        services: Vec<ServiceResult>,
+    ) -> Self {
+        Self {
+            schema_version: SOAK_SCHEMA_VERSION.to_owned(),
+            metadata,
+            stop_reason,
+            control,
+            services,
+        }
+    }
+
+    /// Serializes only the fixed schema fields as pretty JSON.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let document = serde_json::json!({
+            "schema_version": self.schema_version,
+            "window_id": self.metadata.window_id,
+            "operator": self.metadata.operator,
+            "candidate_commit": self.metadata.candidate_commit,
+            "config_version": self.metadata.config_version,
+            "filter_id": self.metadata.filter_id,
+            "started_at_utc": self.metadata.started_at_utc,
+            "ended_at_utc": self.metadata.ended_at_utc,
+            "duration_budget_seconds": self.metadata.duration_budget_seconds,
+            "stop_reason": self.stop_reason.as_str(),
+            "control": service_to_json(&self.control),
+            "services": self.services.iter().map(service_to_json).collect::<Vec<_>>(),
+        });
+        serde_json::to_string_pretty(&document).expect("fixed schema is serializable")
+    }
+
+    /// Parses an evidence document, rejecting any field outside the schema.
+    pub fn parse_json(text: &str) -> Result<Self, EvidenceError> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| EvidenceError::BadJson)?;
+        let object = expect_object(&value, "schema_version")?;
+        expect_keys(
+            object,
+            &[
+                "schema_version",
+                "window_id",
+                "operator",
+                "candidate_commit",
+                "config_version",
+                "filter_id",
+                "started_at_utc",
+                "ended_at_utc",
+                "duration_budget_seconds",
+                "stop_reason",
+                "control",
+                "services",
+            ],
+        )?;
+        if string_field(object, "schema_version")? != SOAK_SCHEMA_VERSION {
+            return Err(EvidenceError::InvalidValue {
+                field: "schema_version",
+            });
+        }
+        let metadata = SoakMetadata::new(
+            string_field(object, "window_id")?,
+            string_field(object, "operator")?,
+            string_field(object, "candidate_commit")?,
+            string_field(object, "config_version")?,
+            string_field(object, "filter_id")?,
+            string_field(object, "started_at_utc")?,
+            string_field(object, "ended_at_utc")?,
+            number_field(object, "duration_budget_seconds")?,
+        )?;
+        let stop_reason = StopReason::from_token(string_field(object, "stop_reason")?).ok_or(
+            EvidenceError::InvalidValue {
+                field: "stop_reason",
+            },
+        )?;
+        let control = parse_service(
+            object
+                .get("control")
+                .ok_or(EvidenceError::MissingField("control"))?,
+        )?;
+        let services_value = object
+            .get("services")
+            .and_then(serde_json::Value::as_array)
+            .ok_or(EvidenceError::InvalidValue { field: "services" })?;
+        let services = services_value
+            .iter()
+            .map(parse_service)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::new(metadata, stop_reason, control, services))
+    }
+
+    /// Checks coverage and health. A failed or stopped run is BLOCKED, not a
+    /// successful soak result; a missing service cannot be inferred from a
+    /// replay or a synthetic loopback.
+    pub fn ensure_complete(&self) -> Result<(), EvidenceError> {
+        if self.schema_version != SOAK_SCHEMA_VERSION {
+            return Err(EvidenceError::InvalidValue {
+                field: "schema_version",
+            });
+        }
+        if self.stop_reason != StopReason::Completed {
+            return Err(EvidenceError::Incomplete(
+                "the run did not complete; its stop reason marks it BLOCKED",
+            ));
+        }
+        if !self.control.journey.is_control()
+            || self.control.status != SoakStatus::Pass
+            || self.control.error_category != ErrorCategory::None
+        {
+            return Err(EvidenceError::Incomplete(
+                "the control baseline is not a healthy pass",
+            ));
+        }
+        if self.services.len() != Journey::SERVICES.len() {
+            return Err(EvidenceError::Incomplete(
+                "expected exactly one result per service journey",
+            ));
+        }
+        for journey in Journey::SERVICES {
+            let matches = self
+                .services
+                .iter()
+                .filter(|result| result.journey == journey)
+                .count();
+            if matches != 1 {
+                return Err(EvidenceError::Incomplete(
+                    "each service journey must appear exactly once",
+                ));
+            }
+        }
+        for result in self.services.iter().chain(std::iter::once(&self.control)) {
+            if result.status != SoakStatus::Pass || result.error_category != ErrorCategory::None {
+                return Err(EvidenceError::Incomplete(
+                    "a non-pass or blocked service result cannot close the gate",
+                ));
+            }
+            if result.iterations == 0 || result.latency.samples == 0 {
+                return Err(EvidenceError::Incomplete(
+                    "a service result without measured samples is not evidence",
+                ));
+            }
+            let elapsed = Duration::from_millis(result.elapsed_ms);
+            if elapsed > Duration::from_secs(self.metadata.duration_budget_seconds) {
+                return Err(EvidenceError::InvalidValue {
+                    field: "elapsed_ms",
+                });
+            }
+            if result.throughput_ops_per_minute
+                != ServiceResult::expected_throughput(result.iterations, elapsed)
+            {
+                return Err(EvidenceError::InvalidValue {
+                    field: "throughput_ops_per_minute",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parses the optional soak budget. Absent means the default; any present but
+/// invalid value is BLOCKED and never silently clamped.
+fn parse_soak_budget(value: Option<&str>) -> Result<Duration, EvidenceError> {
+    let Some(value) = value else {
+        return Ok(Duration::from_secs(SOAK_DEFAULT_SECONDS));
+    };
+    let seconds = value
+        .parse::<u64>()
+        .map_err(|_| EvidenceError::InvalidValue {
+            field: "duration_budget_seconds",
+        })?;
+    if !(1..=SOAK_MAX_SECONDS).contains(&seconds) {
+        return Err(EvidenceError::InvalidValue {
+            field: "duration_budget_seconds",
+        });
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+fn soak_budget_from_env() -> Result<Duration, EvidenceError> {
+    let value = std::env::var(SOAK_SECONDS_ENV).ok();
+    parse_soak_budget(value.as_deref())
+}
+
+fn journey_gate() -> Result<(), String> {
+    live_gate()?;
+    match std::env::var(LIVE_JOURNEY_GATE_ENV).as_deref() {
+        Ok("1") => Ok(()),
+        _ => Err(format!(
+            "journey/soak harness is gated: set {LIVE_JOURNEY_GATE_ENV}=1 in addition to              {LIVE_GATE_ENV}=1 inside an owner-approved window"
+        )),
+    }
+}
+
+fn require_journey_live() {
+    if let Err(reason) = journey_gate() {
+        panic!("BLOCKED: {reason}");
+    }
+}
+
+fn blocked_soak(error: &EvidenceError) -> ! {
+    panic!(
+        "BLOCKED: {error}
+         Task 14 journey/soak evidence is missing, invalid or not healthy.          Do not fabricate results and do not turn this test into a no-op."
+    )
+}
+
+fn soak_evidence_path() -> Result<PathBuf, EvidenceError> {
+    match std::env::var_os(SOAK_EVIDENCE_ENV) {
+        Some(path) if !path.is_empty() => Ok(PathBuf::from(path)),
+        _ => Err(EvidenceError::MissingInput),
+    }
+}
+
+fn load_soak_evidence() -> Result<SoakEvidence, EvidenceError> {
+    let path = soak_evidence_path()?;
+    let text = fs::read_to_string(&path).map_err(|error| EvidenceError::Unreadable {
+        kind: error.kind(),
+        path,
+    })?;
+    SoakEvidence::parse_json(&text)
+}
+
+#[test]
+#[ignore = "Task 14 soak budget: needs ADPI_LIVE_SITE_MATRIX=1 and ADPI_LIVE_JOURNEYS=1; no network"]
+fn task14_live_soak_budget_is_bounded() {
+    require_journey_live();
+    let budget = soak_budget_from_env().unwrap_or_else(|error| blocked_soak(&error));
+    assert!(
+        budget <= Duration::from_secs(SOAK_MAX_SECONDS),
+        "the approved soak budget must not exceed {SOAK_MAX_SECONDS}s"
+    );
+}
+
+#[test]
+#[ignore = "Task 14 control probe: opens one real HTTP request to example.com; needs both live gates"]
+fn task14_live_control_probe_marks_loss_as_blocked() {
+    require_journey_live();
+    let budget = soak_budget_from_env().unwrap_or_else(|error| blocked_soak(&error));
+    let started = Instant::now();
+    // A real round trip: a closed connection or timeout is a loss, not a pass.
+    // The host, port and request are fixed; no response byte is retained.
+    let reachable = std::panic::catch_unwind(|| {
+        exchange(CONTROL_HOST, HTTP_PORT, &http_request(CONTROL_HOST));
+    })
+    .is_ok();
+    if let RunDecision::Blocked(reason) = run_decision(reachable, started.elapsed(), budget) {
+        panic!(
+            "BLOCKED: the control probe lost the network ({}); the run stops before any journey",
+            reason.as_str()
+        );
+    }
+}
+
+#[test]
+#[ignore = "Task 14 evidence gate: needs ADPI_SOAK_EVIDENCE from an owner-approved window"]
+fn task14_live_journey_soak_evidence_is_complete_and_unblocked() {
+    require_journey_live();
+    let evidence = load_soak_evidence().unwrap_or_else(|error| blocked_soak(&error));
+    evidence
+        .ensure_complete()
+        .unwrap_or_else(|error| blocked_soak(&error));
+}
+
+#[cfg(test)]
+mod task14_tests {
+    use super::*;
+
+    fn latency() -> LatencySummary {
+        LatencySummary::from_us(&[1_000; 10]).expect("ten samples")
+    }
+
+    fn result(journey: Journey) -> ServiceResult {
+        // Ten iterations in six seconds = 100 operations per minute.
+        ServiceResult::new(
+            journey,
+            SoakStatus::Pass,
+            ErrorCategory::None,
+            10,
+            6_000,
+            latency(),
+            100,
+            ResourceSummary::new(12, 512, 0).expect("valid resources"),
+        )
+        .expect("valid result")
+    }
+
+    fn metadata() -> SoakMetadata {
+        SoakMetadata::new(
+            "window-2026-11-30-01",
+            "owner",
+            "bada87e",
+            "config-v3",
+            "filter-v2",
+            "2026-11-30T10:00:00Z",
+            "2026-11-30T10:02:00Z",
+            120,
+        )
+        .expect("valid metadata")
+    }
+
+    fn evidence() -> SoakEvidence {
+        SoakEvidence::new(
+            metadata(),
+            StopReason::Completed,
+            result(Journey::ControlBaseline),
+            Journey::SERVICES
+                .iter()
+                .map(|journey| result(*journey))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn journey_plan_covers_control_and_the_four_services_exactly_once() {
+        assert_eq!(Journey::ALL.len(), 6);
+        assert_eq!(Journey::SERVICES.len(), 5);
+        let mut slugs: Vec<&str> = Journey::ALL.iter().map(|journey| journey.slug()).collect();
+        slugs.sort_unstable();
+        slugs.dedup();
+        assert_eq!(slugs.len(), 6);
+        assert_eq!(Journey::ControlBaseline.site(), None);
+        assert_eq!(Journey::DiscordConnect.site(), Some(SiteId::Discord));
+        assert_eq!(Journey::DiscordVoice.site(), Some(SiteId::Discord));
+        assert_eq!(Journey::YouTubePlayback.site(), Some(SiteId::YouTube));
+        assert_eq!(Journey::TwitterFeed.site(), Some(SiteId::TwitterX));
+        assert_eq!(Journey::GitHubClone.site(), Some(SiteId::GitHub));
+        for journey in Journey::ALL {
+            assert_eq!(Journey::from_token(journey.slug()), Some(journey));
+            assert!(journey.url().starts_with("https://"));
+        }
+    }
+
+    #[test]
+    fn journey_urls_carry_no_credentials_or_session_parameters() {
+        for journey in Journey::ALL {
+            let url = journey.url();
+            assert!(!url.contains('@'), "{url} contains userinfo");
+            assert!(!url.contains('?'), "{url} contains a query string");
+            assert!(!url.contains('#'), "{url} contains a fragment");
+        }
+        assert_eq!(
+            GITHUB_CLONE_URL,
+            "https://github.com/octocat/Hello-World.git"
+        );
+        assert_eq!(
+            matrix_site(CONTROL_HOST),
+            None,
+            "control stays outside the allowlist"
+        );
+    }
+
+    #[test]
+    fn nearest_rank_percentiles_use_one_based_ranks() {
+        let summary = LatencySummary::from_us(&[5, 1, 3, 2, 4]).expect("samples");
+        assert_eq!(summary.samples, 5);
+        assert_eq!(summary.p50_us, 3);
+        assert_eq!(summary.p95_us, 5);
+        let even = LatencySummary::from_us(&[10, 20, 30, 40]).expect("samples");
+        assert_eq!((even.p50_us, even.p95_us), (20, 40));
+        assert_eq!(LatencySummary::from_us(&[]), None);
+        assert_eq!(
+            LatencySummary::from_durations(&[Duration::from_micros(7)]),
+            Some(LatencySummary {
+                samples: 1,
+                p50_us: 7,
+                p95_us: 7
+            })
+        );
+    }
+
+    #[test]
+    fn throughput_is_reproducible_from_iterations_and_elapsed_time() {
+        assert_eq!(throughput_ops_per_minute(10, Duration::from_secs(6)), 100);
+        assert_eq!(
+            throughput_ops_per_minute(1, Duration::from_millis(500)),
+            120
+        );
+        assert_eq!(throughput_ops_per_minute(1, Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn budget_accepts_default_and_rejects_out_of_range_or_garbage() {
+        assert_eq!(
+            parse_soak_budget(None),
+            Ok(Duration::from_secs(SOAK_DEFAULT_SECONDS))
+        );
+        assert_eq!(parse_soak_budget(Some("120")), Ok(Duration::from_secs(120)));
+        assert_eq!(parse_soak_budget(Some("900")), Ok(Duration::from_secs(900)));
+        for bad in ["", "0", "901", "-1", "60s", "1.5"] {
+            assert_eq!(
+                parse_soak_budget(Some(bad)),
+                Err(EvidenceError::InvalidValue {
+                    field: "duration_budget_seconds"
+                }),
+                "{bad} must be BLOCKED"
+            );
+        }
+    }
+
+    #[test]
+    fn network_loss_takes_precedence_over_the_budget() {
+        assert_eq!(
+            run_decision(false, Duration::from_secs(1_000), Duration::from_secs(1)),
+            RunDecision::Blocked(StopReason::NetworkLoss)
+        );
+        assert_eq!(
+            run_decision(true, Duration::from_secs(900), Duration::from_secs(900)),
+            RunDecision::Finish
+        );
+        assert_eq!(
+            run_decision(true, Duration::from_secs(1), Duration::from_secs(900)),
+            RunDecision::Continue
+        );
+    }
+
+    #[test]
+    fn valid_evidence_round_trips_through_json_and_passes_the_gate() {
+        let original = evidence();
+        let json = original.to_json();
+        let parsed = SoakEvidence::parse_json(&json).expect("fixture parses");
+        assert_eq!(parsed, original);
+        assert!(parsed.ensure_complete().is_ok());
+        for field in [
+            "window_id",
+            "candidate_commit",
+            "config_version",
+            "filter_id",
+            "control",
+            "services",
+            "throughput_ops_per_minute",
+            "queue_drops",
+        ] {
+            assert!(json.contains(field), "missing evidence field: {field}");
+        }
+    }
+
+    #[test]
+    fn evidence_rejects_unknown_fields_without_echoing_them() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&evidence().to_json()).expect("fixture JSON");
+        let secret = "TOPSECRET-COOKIE-VALUE";
+        value
+            .as_object_mut()
+            .expect("object")
+            .insert(secret.to_owned(), serde_json::json!("x"));
+        let text = serde_json::to_string(&value).expect("serialized");
+        let error = SoakEvidence::parse_json(&text).expect_err("extra field is rejected");
+        let rendered = error.to_string();
+        assert!(!rendered.contains(secret), "leaked field name: {rendered}");
+        assert_eq!(error, EvidenceError::UnexpectedField);
+    }
+
+    #[test]
+    fn evidence_rejects_credentials_in_token_fields() {
+        let secret = "Bearer-abcdef-token";
+        let error = SoakMetadata::new(
+            secret,
+            "owner",
+            "bada87e",
+            "config-v3",
+            "filter-v2",
+            "2026-11-30T10:00:00Z",
+            "2026-11-30T10:02:00Z",
+            120,
+        )
+        .expect_err("a credential is not a window id");
+        assert_eq!(error, EvidenceError::InvalidValue { field: "window_id" });
+        assert!(
+            !error.to_string().contains(secret),
+            "parser error leaked a rejected value"
+        );
+    }
+
+    #[test]
+    fn blocked_or_incomplete_runs_cannot_close_the_gate() {
+        let stopped = SoakEvidence::new(
+            metadata(),
+            StopReason::NetworkLoss,
+            result(Journey::ControlBaseline),
+            Journey::SERVICES
+                .iter()
+                .map(|journey| result(*journey))
+                .collect(),
+        );
+        assert!(matches!(
+            stopped.ensure_complete(),
+            Err(EvidenceError::Incomplete(_))
+        ));
+
+        let mut blocked_service = result(Journey::DiscordVoice);
+        blocked_service.status = SoakStatus::Blocked;
+        let mut services: Vec<ServiceResult> = Journey::SERVICES
+            .iter()
+            .map(|journey| result(*journey))
+            .collect();
+        services[1] = blocked_service;
+        let blocked = SoakEvidence::new(
+            metadata(),
+            StopReason::Completed,
+            result(Journey::ControlBaseline),
+            services,
+        );
+        assert!(matches!(
+            blocked.ensure_complete(),
+            Err(EvidenceError::Incomplete(_))
+        ));
+
+        let missing = SoakEvidence::new(
+            metadata(),
+            StopReason::Completed,
+            result(Journey::ControlBaseline),
+            Journey::SERVICES[..4]
+                .iter()
+                .map(|journey| result(*journey))
+                .collect(),
+        );
+        assert!(matches!(
+            missing.ensure_complete(),
+            Err(EvidenceError::Incomplete(_))
+        ));
+    }
+
+    #[test]
+    fn control_must_be_a_healthy_pass_outside_the_allowlist() {
+        let mut control = result(Journey::ControlBaseline);
+        control.status = SoakStatus::Fail;
+        let error = SoakEvidence::new(
+            metadata(),
+            StopReason::Completed,
+            control,
+            Journey::SERVICES
+                .iter()
+                .map(|journey| result(*journey))
+                .collect(),
+        )
+        .ensure_complete()
+        .expect_err("a failed control is not a baseline");
+        assert!(matches!(error, EvidenceError::Incomplete(_)));
+    }
+
+    #[test]
+    fn inconsistent_numbers_and_resource_ranges_are_rejected() {
+        let mut service = result(Journey::GitHubClone);
+        service.throughput_ops_per_minute = 999;
+        assert_eq!(
+            ServiceResult::new(
+                service.journey,
+                service.status,
+                service.error_category,
+                service.iterations,
+                service.elapsed_ms,
+                service.latency,
+                service.throughput_ops_per_minute,
+                service.resources,
+            ),
+            Err(EvidenceError::InvalidValue {
+                field: "throughput_ops_per_minute"
+            })
+        );
+        assert_eq!(
+            ResourceSummary::new(101, 512, 0),
+            Err(EvidenceError::InvalidValue { field: "resources" })
+        );
+        assert_eq!(
+            ServiceResult::new(
+                Journey::DiscordConnect,
+                SoakStatus::Fail,
+                ErrorCategory::None,
+                1,
+                1,
+                latency(),
+                60_000,
+                ResourceSummary::new(1, 1, 0).expect("resources"),
+            ),
+            Err(EvidenceError::InvalidValue {
+                field: "error_category"
+            })
+        );
+    }
+}

@@ -12,6 +12,9 @@
 |---|---|
 | Baseline Discord, YouTube, Twitter/X, GitHub через Browser MCP | **BLOCKED** — live-прогон не выполнялся, доказательств нет |
 | Browser A/B с включённым AdaptiveDPI | **NOT RUN** — нужен согласованный драйверный прогон |
+| Control-site baseline (example.com, AdaptiveDPI выключен) | **BLOCKED** — живой прогон не выполнялся |
+| Journey: Discord connect/voice, YouTube playback, X feed, GitHub clone | **BLOCKED** — живой прогон не выполнялся |
+| Journey/soak harness и схема JSON в коде | подготовлены, обычные тесты зелёные; live-кейсы ignored + env-gated |
 | IPC/CLI-контур (real named pipe, doctor producer) | выполнен локально: focused-тесты зелёные, реальная SCM-служба не устанавливалась |
 | Mock/replay suite | выполняется локально и в CI, команды ниже |
 | Реальный WinDivert | **NOT RUN** — окно не согласовано |
@@ -498,3 +501,201 @@ operator=<имя/роль> recorded_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
   p50/p95 и throughput нельзя приводить как driver-level или сетевые показатели.
 - IP-блокировки не обходятся, ECH скрывает SNI, QUIC в MVP не обрабатывается.
 - Пока реальное окно не выполнено, продукт остаётся alpha.
+
+## 10. Task 14: реальные journey и ограниченный soak
+
+Код подготовлен, но ни один live-шаг Task 14 не выполнялся: результаты ниже
+помечены BLOCKED. Раздел 4 задаёт схему browser A/B из пяти полей; этот раздел
+задаёт вторую, отдельную схему JSON для journey/soak. Они не заменяют друг
+друга и не закрывают driver-level gate.
+
+### 10.1 Что делает код и что делает оператор
+
+tests/live/site_matrix.rs содержит:
+
+- чистый план из шести шагов: control baseline плюс пять journey;
+- расчёт p50/p95 nearest-rank, throughput, stop-решения и валидатор JSON;
+- три ignored/env-gated теста: проверка бюджета, control-проба с реальным
+  HTTP-запросом и гейт готового JSON.
+
+Обычный прогон cargo test -p adpi-core --test live_site_matrix не открывает
+сокеты, не трогает драйвер и не запускает браузер: live-тесты пропущены как
+ignored. Control-проба — единственный сетевой путь в коде Task 14 — работает
+только при двух одновременно выставленных гейтах. Остальные journey выполняет
+оператор вручную в согласованном окне: Discord connect/voice, YouTube playback
+и X feed требуют браузера и визуального подтверждения; GitHub clone выполняется
+фиксированной командой. Код не сохраняет тело ответа, заголовки, cookie, токены
+и URL с параметрами сессии.
+
+### 10.2 Owner approval до запуска
+
+Без approval поля остаются not_run/blocked, а live-тесты не запускаются.
+Владелец фиксирует в отчёте:
+
+```text
+window_id=<идентификатор окна: латиница, цифры, - _ .; без пробелов>
+owner_approver=<роль> approved_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
+candidate_commit=<hex 7..40> config_version=<токен> filter_id=<токен>
+window_utc=<начало>..<конец>
+budget_seconds=<1..900>
+adapter=<реальный адаптер> owner_of_session=<роль оператора>
+```
+
+window_id, operator, config_version, filter_id — только токены из
+[A-Za-z0-9._-], не длиннее 128 символов; слова bearer, token, secret, cookie,
+password, credential, authorization, session отклоняются. candidate_commit —
+hex 7..40. Попытка записать credential вместо токена приводит к отказу, а
+значение не попадает в сообщение об ошибке.
+
+### 10.3 Точная процедура
+
+1. Из корня репозитория на зафиксированном коммите прогнать pre-check из раздела
+   2 и подтвердить чистый git status --short.
+2. Убедиться, что AdaptiveDPI остановлен: sc.exe query AdaptiveDPI даёт
+   STOPPED либо служба не установлена. zapret работает как обычно.
+3. Control baseline: открыть `https://example.com/` (домен вне allowlist
+   Task 10), зафиксировать доступность и время UTC. Допустима проверка без
+   сохранения тела: `curl.exe -sS -o NUL -w "%{http_code}" https://example.com/`.
+   Любой отказ control означает BLOCKED: journey не начинаются.
+4. Для каждой journey из таблицы сделать один цикл в рамках бюджета. Один цикл =
+   один sample latency (мс) и одна пара cpu/memory/queue-drops. Повтор после
+   отказа не выполняется без нового approval.
+
+| Journey | slug | Действие в окне | Подтверждение |
+|---|---|---|---|
+| Discord connect | `discord_connect` | `https://discord.com/app`, основной документ загружен | доступность; за стеной логина — отдельная пометка по 4.1 |
+| Discord voice | `discord_voice` | тот же URL, оператор подключается к согласованному голосовому каналу и слышит звук | визуально/на слух оператором; логин и 2FA не вводятся |
+| YouTube playback | `youtube_playback` | `https://www.youtube.com/`, публичное видео запущено и воспроизведение продолжается | оператор подтверждает ход воспроизведения |
+| X feed | `twitter_feed` | `https://x.com/`, лента загружена | по 4.1 стена логина = pass доступности, контент за ней — not_run отдельно |
+| GitHub clone | `github_clone` | `git clone --depth 1 https://github.com/octocat/Hello-World.git <temp dir>`, затем удалить только созданный каталог | код возврата 0 и завершение клона |
+
+5. Метрики: CPU (% процессора) и memory (MiB working set) снимаются для
+   согласованного процесса через Get-Counter/Get-Process, queue drops — из
+   `adpi-cli status --json`, поле `metrics.snapshot.queue_drops`.
+   Service-side p50/p95 из metrics.snapshot.latency можно записать только как
+   перекрёстную проверку в отчёте, не вместо journey-latency. Если источник
+   недоступен — stop_reason=metrics_unavailable, прогон BLOCKED; нули не
+   подставляются.
+6. Записать JSON в файл вне репозитория (например, adpi-task14-soak.json в
+   %TEMP%) и посчитать SHA-256. В git попадает только агрегат без данных.
+7. Гейт (только внутри окна, после измерений):
+
+```powershell
+$env:ADPI_LIVE_SITE_MATRIX="1"
+$env:ADPI_LIVE_JOURNEYS="1"
+$env:ADPI_SOAK_SECONDS="120"
+$env:ADPI_SOAK_EVIDENCE=Join-Path $env:TEMP "adpi-task14-soak.json"
+cargo test -p adpi-core --test live_site_matrix -- --ignored task14_
+Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SECONDS, Env:ADPI_SOAK_EVIDENCE
+```
+
+task14_live_soak_budget_is_bounded требует оба гейта и проверяет бюджет без
+сети. task14_live_control_probe_marks_loss_as_blocked делает один реальный
+HTTP-запрос к control и падает с BLOCKED при потере связи.
+task14_live_journey_soak_evidence_is_complete_and_unblocked читает JSON и
+проверяет полноту, здоровье control и отсутствие stop-причин. Без гейтов тесты
+остаются ignored; отсутствие ADPI_SOAK_EVIDENCE — ошибка, а не проход.
+
+### 10.4 Схема evidence JSON
+
+Верхний уровень (ровно эти 12 ключей, лишние отклоняются):
+
+| Поле | Тип | Правило |
+|---|---|---|
+| schema_version | string | только task14-journey-soak-v1 |
+| window_id | string | токен approval |
+| operator | string | токен роли |
+| candidate_commit | string | hex 7..40 |
+| config_version | string | токен |
+| filter_id | string | токен |
+| started_at_utc | string | YYYY-MM-DDTHH:MM:SSZ |
+| ended_at_utc | string | тот же формат, не раньше начала |
+| duration_budget_seconds | number | 1..=900 |
+| stop_reason | string | completed, network_loss, control_unavailable, duration_exceeded, metrics_unavailable, owner_abort |
+| control | object | результат control baseline, 8 ключей ниже |
+| services | array | ровно пять объектов, по одному на journey slug |
+
+Объект результата (ровно 8 ключей; control и каждый элемент services):
+
+| Поле | Тип | Правило |
+|---|---|---|
+| journey | string | control_baseline, discord_connect, discord_voice, youtube_playback, twitter_feed, github_clone |
+| status | string | pass, fail, not_run, blocked |
+| error_category | string | none, dns, tls, timeout, http_status, navigation, unknown; fail требует не-none, остальные — none |
+| iterations | number | завершённые циклы, > 0 для pass |
+| elapsed_ms | number | длительность шага, не больше бюджета |
+| latency.samples | number | число sample-ов, > 0 и не больше iterations |
+| latency.p50_us | number | nearest-rank p50 в микросекундах |
+| latency.p95_us | number | nearest-rank p95 в микросекундах |
+| throughput_ops_per_minute | number | ровно iterations * 60000 / elapsed_ms, целочисленное деление |
+| resources.cpu_peak_percent | number | 0..=100 |
+| resources.memory_peak_mb | number | MiB, 0..=1048576 |
+| resources.queue_drops | number | счётчик дропов за шаг |
+
+Пример формы (не результат; значения вымышлены):
+
+```json
+{
+  "schema_version": "task14-journey-soak-v1",
+  "window_id": "window-2026-11-30-01",
+  "operator": "owner",
+  "candidate_commit": "bada87ef1c2d",
+  "config_version": "config-v3",
+  "filter_id": "filter-v2",
+  "started_at_utc": "2026-11-30T10:00:00Z",
+  "ended_at_utc": "2026-11-30T10:02:00Z",
+  "duration_budget_seconds": 120,
+  "stop_reason": "completed",
+  "control": {
+    "journey": "control_baseline",
+    "status": "pass",
+    "error_category": "none",
+    "iterations": 10,
+    "elapsed_ms": 6000,
+    "latency": { "samples": 10, "p50_us": 1000, "p95_us": 1000 },
+    "throughput_ops_per_minute": 100,
+    "resources": { "cpu_peak_percent": 12, "memory_peak_mb": 512, "queue_drops": 0 }
+  },
+  "services": []
+}
+```
+
+В реальном файле services содержит пять таких же объектов, по одному на
+каждый slug. Запрещены дополнительные ключи, комментарии, произвольный текст,
+URL с параметрами, HAR, скриншоты, содержимое страниц и заголовки. Ошибки
+парсера называют известное поле или позицию, но не значение.
+
+### 10.5 Stop conditions и BLOCKED
+
+Прогон помечается BLOCKED и останавливается немедленно, если:
+
+1. control-проба не дала реальный ответ два раза подряд или потеряна сеть:
+   stop_reason=network_loss либо control_unavailable;
+2. источник метрик недоступен, queue drops растут, CPU занят на 100% дольше
+   минуты, появляются BSOD/зависания: stop_reason=metrics_unavailable;
+3. истёк согласованный бюджет (duration_exceeded) или владелец прервал окно
+   (owner_abort);
+4. повторилась любая из stop conditions раздела 7.
+
+После остановки новые journey не выполняются. При активном драйвере — rollback
+по maintenance-window.md, повторный control и запись UTC. Гейт принимает только
+stop_reason=completed, healthy control pass/none и пять сервисов со статусом
+pass/none; not_run, fail, blocked и неполный набор не закрывают покрытие.
+Результат из replay, synthetic loopback или mock-soak не подходит ни для одной
+строки JSON.
+
+### 10.6 Provenance отчёта
+
+В отчёте рядом с JSON (но не внутри evidence-файла) фиксируются:
+
+```text
+window_id=<id из approval> window_utc=<начало>..<конец>
+evidence_path=<путь к файлу вне репозитория> evidence_sha256=<sha256>
+mcp_log=<путь> sha256=<sha256 журнала>
+operator=<роль> recorded_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
+post_run_control=<pass|fail> git_status=<чистый|изменения>
+```
+
+Эти вложения проверяет человек: зелёный гейт подтверждает форму и полноту, но
+не подлинность измерений. До согласованного окна все строки таблицы раздела 10
+остаются BLOCKED, а продукт — alpha.
