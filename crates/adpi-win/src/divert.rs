@@ -293,9 +293,11 @@ pub struct AdapterStats {
     pub reinjected_on_close: u64,
     /// Пакеты, которые не удалось вернуть в сеть.
     ///
-    /// Сюда попадают пакеты, пришедшие после закрытия handle, и очередь,
+    /// Сюда попадают пакеты, пришедшие после закрытия handle, очередь,
     /// которая осталась не переинжектированной, когда закрытие сдалось по
-    /// [`CLOSE_WAIT_TIMEOUT`]. Потеря учитывается здесь, а не исчезает молча.
+    /// [`CLOSE_WAIT_TIMEOUT`], и overflow-direct пакет, который драйвер
+    /// отклонил при немедленной отправке. Потеря учитывается здесь, а не
+    /// исчезает молча.
     pub lost_after_close: u64,
     /// `WinDivertShutdown` вернул FALSE: recv мог не проснуться.
     pub shutdown_failures: u64,
@@ -1108,10 +1110,17 @@ fn absorb_recv(
         return Absorbed::Done(Ok(Some(packet)));
     }
 
-    channel.stats.direct += 1;
-    // Пакет уже изъят из обычного пути, поэтому вернуть его нужно даже ценой
-    // игнорирования ошибки: потерю пакета здесь не исправить.
-    let _ = send_one(channel, &packet);
+    // Пакет уже изъят из обычного пути, поэтому вернуть его нужно немедленно.
+    // Только успешная отправка считается direct-доставкой. Если драйвер
+    // отклонил direct-отправку, исправить это нечем, но потеря не должна
+    // остаться незамеченной: она попадает в stats и в opt-in
+    // adapter.queue_drops. Успешный overflow-direct потерей не считается.
+    if send_one(channel, &packet).is_ok() {
+        channel.stats.direct += 1;
+    } else {
+        channel.stats.lost_after_close += 1;
+        count_lost_packet(channel);
+    }
     if std::mem::take(&mut channel.close_requested) {
         // Сторож сработал на direct-отправке в потоке recv: FFI уже вернулся,
         // поэтому закрытие идёт на месте, без общего барьера (он бы ждал сам
@@ -1541,9 +1550,11 @@ mod tests {
     }
 
     #[test]
-    fn an_overflow_direct_reinject_is_not_a_queue_drop() {
+    fn an_overflow_direct_without_a_live_handle_is_counted_as_a_loss() {
         let counter = Arc::new(CountingMetrics::default());
         let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
+        // handle 0 makes the direct send fail: the packet is already out of the
+        // driver path, so the failure is a real loss, not a silent drop.
         let mut channel = channel_with(Some(metrics), false, false);
         channel.capacity = 1;
         channel
@@ -1560,11 +1571,12 @@ mod tests {
         );
 
         assert!(matches!(absorbed, Absorbed::Again));
-        assert_eq!(channel.stats.direct, 1);
+        assert_eq!(channel.stats.direct, 0);
+        assert_eq!(channel.stats.lost_after_close, 1);
         assert_eq!(
             counter.queue_drops(),
-            0,
-            "overflow direct is a reinjection attempt, not a lost queue entry"
+            1,
+            "a failed overflow-direct send is not a successful reinjection"
         );
     }
 

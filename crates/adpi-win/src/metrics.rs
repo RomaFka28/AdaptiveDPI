@@ -59,6 +59,41 @@ pub struct LatencySnapshot {
     pub max_micros: u64,
 }
 
+impl LatencySnapshot {
+    /// Медиана в микросекундах под именем evidence-поля p50_us.
+    #[must_use]
+    pub const fn p50_us(&self) -> u64 {
+        self.p50_micros
+    }
+
+    /// 95-й перцентиль в микросекундах под именем evidence-поля p95_us.
+    #[must_use]
+    pub const fn p95_us(&self) -> u64 {
+        self.p95_micros
+    }
+}
+
+/// Плоская проекция снимка для live-evidence и отчётов.
+///
+/// Поля совпадают с именами, которые требует согласованное окно Task 7:
+/// p50_us, p95_us, queue_drops, fail_open, close_timeouts. Значения берутся
+/// из того же bounded-окна и счётчиков, что видит status, поэтому evidence не
+/// может показать другой percentile или счётчик. Это только чтение: структура
+/// не создаёт фоновых отправителей и не включает телеметрию.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsEvidence {
+    /// Медиана handshake latency в микросекундах.
+    pub p50_us: u64,
+    /// 95-й перцентиль handshake latency в микросекундах.
+    pub p95_us: u64,
+    /// Настоящие потери очереди адаптера.
+    pub queue_drops: u64,
+    /// Доставленные fail-open оригиналы.
+    pub fail_open: u64,
+    /// Закрытия, сдавшиеся по fail-open бюджету.
+    pub close_timeouts: u64,
+}
+
 /// Неизменяемый снимок локальных метрик.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsSnapshot {
@@ -128,6 +163,23 @@ impl LocalMetrics {
                 max_micros: micros(max),
             },
             counters: state.counters.clone(),
+        }
+    }
+
+    /// Возвращает плоскую evidence-проекцию текущего снимка.
+    ///
+    /// Один снимок читается под одним lock, поэтому p50/p95 и счётчики
+    /// относятся к одному и тому же моменту. Поля p50_us/p95_us — те же
+    /// значения, что p50_micros/p95_micros в status.
+    #[must_use]
+    pub fn evidence(&self) -> MetricsEvidence {
+        let snapshot = self.snapshot();
+        MetricsEvidence {
+            p50_us: snapshot.latency.p50_us(),
+            p95_us: snapshot.latency.p95_us(),
+            queue_drops: snapshot.queue_drops,
+            fail_open: snapshot.fail_open,
+            close_timeouts: counter(&snapshot.counters, CLOSE_TIMEOUT_METRIC),
         }
     }
 
@@ -230,6 +282,30 @@ mod tests {
         assert_eq!(latency.samples, (MAX_LATENCY_SAMPLES + 10) as u64);
         assert_eq!(latency.window, MAX_LATENCY_SAMPLES as u64);
         assert_eq!(latency.max_micros, (MAX_LATENCY_SAMPLES + 9) as u64);
+    }
+
+    #[test]
+    fn evidence_projection_exposes_runtime_percentiles_and_loss_counters() {
+        let metrics = LocalMetrics::new();
+        for value in [100, 200, 300, 400] {
+            metrics.observe(LATENCY_METRIC, Duration::from_micros(value));
+        }
+        metrics.increment(FAIL_OPEN_METRIC, 2);
+        metrics.increment(QUEUE_DROP_METRIC, 3);
+        metrics.increment(CLOSE_TIMEOUT_METRIC, 1);
+
+        let evidence = metrics.evidence();
+
+        assert_eq!(evidence.p50_us, 200);
+        assert_eq!(evidence.p95_us, 400);
+        assert_eq!(evidence.fail_open, 2);
+        assert_eq!(evidence.queue_drops, 3);
+        assert_eq!(evidence.close_timeouts, 1);
+    }
+
+    #[test]
+    fn empty_evidence_projection_is_all_zero() {
+        assert_eq!(LocalMetrics::new().evidence(), MetricsEvidence::default());
     }
 
     #[test]

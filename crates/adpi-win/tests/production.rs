@@ -564,6 +564,20 @@ cost = 10
 split_offset = 1
 "#;
 
+/// A valid profile whose offset is inert for the test ClientHello: the
+/// strategy returns a fail-open plan without touching the packet.
+const INERT_TLS_STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 16000
+"#;
+
 const DOMAINS: &str = r#"version = 1
 
 [[rules]]
@@ -778,6 +792,58 @@ fn the_pipeline_forwards_an_unknown_flow_direct() {
         Some(&1),
         "the real pipeline must process the packet"
     );
+    drop(data_path);
+}
+
+#[test]
+fn a_strategy_error_delivers_the_original_exactly_once() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(
+        &factory,
+        DataPathConfig {
+            config: bundle(INERT_TLS_STRATEGIES, DOMAINS),
+            install_root: config().install_root,
+        },
+        metrics.clone(),
+    )
+    .expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("discord.com", 51_515, 1);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+    wait_for_counter(&metrics, "pipeline.fail_open", 1);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !factory
+        .sent()
+        .iter()
+        .any(|packet| packet.bytes == hello.bytes)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let sent = factory.sent();
+    assert_eq!(
+        sent.iter()
+            .filter(|packet| packet.bytes == hello.bytes)
+            .count(),
+        1,
+        "the original packet must be delivered exactly once"
+    );
+    assert_eq!(
+        counter(&metrics, "pipeline.fail_open.transform"),
+        1,
+        "the inert strategy is a transform fail-open"
+    );
+    assert_eq!(
+        counter(&metrics, "adapter.fail_open"),
+        1,
+        "the delivered original counts once"
+    );
+    assert_eq!(counter(&metrics, "pipeline.injected"), 0);
+    assert_eq!(counter(&metrics, "pipeline.fail_open.failed"), 0);
     drop(data_path);
 }
 

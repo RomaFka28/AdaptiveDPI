@@ -641,6 +641,35 @@ where
         let Some(now) = self.clock_now() else {
             return;
         };
+        self.prune_at(now);
+    }
+
+    /// Runs the periodic maintenance pass only when the cadence has elapsed.
+    ///
+    /// The production packet loop calls this before blocking in recv, so a
+    /// busy loop scans pending handshakes and abandoned reassemblies at most
+    /// once per cadence instead of on every packet. Returns true when the pass
+    /// ran. A clock panic leaves the schedule untouched and returns false: the
+    /// packet itself stays direct and no timeout is invented.
+    pub fn prune_pending_handshakes_if_due(&mut self, cadence: Duration) -> bool {
+        let Some(now) = self.clock_now() else {
+            return false;
+        };
+        if self
+            .last_handshake_reap
+            .is_some_and(|last| now.saturating_sub(last) < cadence)
+        {
+            return false;
+        }
+        self.prune_at(now);
+        true
+    }
+
+    /// Applies one prune pass at an already sampled clock instant.
+    ///
+    /// The caller samples the clock once so the TTL comparison and the
+    /// recorded reap instant cannot disagree after a slow scan.
+    fn prune_at(&mut self, now: Duration) {
         self.last_handshake_reap = Some(now);
         self.prune_segmented_client_hellos(now);
         self.reap_expired_handshakes(now, false);
@@ -648,10 +677,12 @@ where
 
     /// Проводит timeout-проверку не чаще `min(flow_ttl, 1 s)`.
     ///
-    /// Production packet loop не обязан вызывать prune: проверка выполняется
-    /// на ближайшем пакете, но ограничена по частоте, чтобы скан pending-карты
-    /// не выполнялся на каждом пакете. Полностью простаивающий поток получает
-    /// Timeout только через внешний prune (периодический вызов — Task 7).
+    /// Проверка выполняется на пакете, но ограничена по частоте, чтобы скан
+    /// pending-карты не шёл на каждом пакете. Production packet loop
+    /// дополнительно вызывает [`Self::prune_pending_handshakes_if_due`] перед
+    /// блокирующим recv на той же границе. Пока recv заблокирован, прохода нет:
+    /// истёкший timeout применится на первом пакете после простоя или при
+    /// shutdown, который освобождает все pins.
     fn maybe_reap_handshakes(&mut self, now: Duration) {
         let interval = self.config.flow_ttl.min(HANDSHAKE_REAP_INTERVAL);
         if self

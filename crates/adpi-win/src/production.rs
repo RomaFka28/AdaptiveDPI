@@ -75,6 +75,17 @@
 //! observation is TTL-bounded; an unresolved or IP-literal flow never becomes
 //! transformed traffic.
 //!
+//! # Periodic maintenance
+//!
+//! The packet loop runs a bounded maintenance pass before each blocking recv.
+//! It scans expired handshake pins and abandoned ClientHello reassemblies at
+//! most once per [`HANDSHAKE_PRUNE_INTERVAL`], so a busy loop cannot turn the
+//! scan into per-packet work. The pass is inside the loop's panic guard: a
+//! panic there is a fatal data-path state, exactly like a panic in run_next.
+//! A thread blocked in recv cannot tick; the first packet after idleness or
+//! shutdown applies the accounting, and every abandoned reassembly is counted
+//! exactly once by removing it before the increment.
+//!
 //! # Packet-loop panic
 //!
 //! The packet loop catches a panic from pause/resume or run_next. A panic is a
@@ -130,6 +141,15 @@ pub const PACKET_THREAD_NAME: &str = "adpi-datapath";
 /// published and pending instead and status keeps reporting the last installed
 /// snapshot until the next captured packet.
 const POLICY_ACK_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Bounded cadence of the packet-loop maintenance pass.
+///
+/// The pass scans pending handshakes and abandoned ClientHello reassemblies at
+/// most once per second, matching the pipeline's own per-packet reap gate. A
+/// fully idle loop still cannot tick while it is blocked in a driver recv; the
+/// first packet after idleness applies the pass before classification, and
+/// shutdown accounts every remaining abandoned reassembly exactly once.
+pub const HANDSHAKE_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Caller-supplied production data path inputs.
 ///
@@ -1410,6 +1430,10 @@ fn run_packet_loop<Source, Sink>(
         // A panic must not leave the handle open without a reader. The loop
         // catches it here, marks the data path fatal and closes in cleanup.
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Periodic maintenance on a bounded cadence: expired handshakes
+            // and abandoned reassemblies are accounted independently of the
+            // per-packet work, and a panic here is a fatal loop panic.
+            pipeline.prune_pending_handshakes_if_due(HANDSHAKE_PRUNE_INTERVAL);
             if state.is_paused() {
                 pipeline.pause();
             } else {

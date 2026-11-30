@@ -2639,6 +2639,56 @@ fn abandoned_reassembly_ttl_is_counted_once_without_packet_fail_open() {
 }
 
 #[test]
+fn periodic_prune_runs_on_bounded_cadence_and_counts_abandonment_once() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let first = generate::tcp_packet(generate::HTTPS_PORT, 2, 0x18, &hello[..25]);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![split_strategy()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, first]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().unwrap();
+    pipeline.run_next().unwrap();
+
+    // The packet path already records a reap instant; the periodic pass must
+    // honour the same cadence and must not scan before the interval elapses.
+    assert!(!pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    clock.advance(Duration::from_millis(999));
+    assert!(!pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    clock.advance(Duration::from_millis(1));
+    assert!(pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 0);
+
+    // The first pass that reaches the flow TTL abandons the reassembly once.
+    clock.advance(Duration::from_secs(119));
+    assert!(pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 1);
+
+    // A repeated pass at the same instant, and later passes, must not count
+    // the same abandoned reassembly again.
+    assert!(!pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 1);
+    clock.advance(Duration::from_secs(1));
+    assert!(pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 1);
+
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 0);
+}
+
+#[test]
 fn new_isn_abandons_old_reassembly_once_and_allows_new_flow() {
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
     let old_syn = generate::tcp_packet(generate::HTTPS_PORT, 1_000, 0x02, b"");

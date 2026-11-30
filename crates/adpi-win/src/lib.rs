@@ -113,9 +113,10 @@ pub use installer_windows::WindowsInstallerHost;
 #[cfg(windows)]
 pub use ipc_server::{IpcServerError, PipeServer, PipeStats, WindowsPipeClient};
 pub use metrics::{
-    LatencySnapshot, LocalMetrics, MetricsSnapshot, CLOSE_TIMEOUT_METRIC, FAILURE_METRIC,
-    FAIL_OPEN_METRIC, LATENCY_METRIC, LOST_PACKET_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC,
-    SHUTDOWN_FAILURE_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC, TELEMETRY_ENABLED,
+    LatencySnapshot, LocalMetrics, MetricsEvidence, MetricsSnapshot, CLOSE_TIMEOUT_METRIC,
+    FAILURE_METRIC, FAIL_OPEN_METRIC, LATENCY_METRIC, LOST_PACKET_METRIC, MAX_LATENCY_SAMPLES,
+    QUEUE_DROP_METRIC, SHUTDOWN_FAILURE_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC,
+    TELEMETRY_ENABLED,
 };
 
 /// Порт метрик, который реализует [`LocalMetrics`].
@@ -130,7 +131,8 @@ pub use policy_types::PolicySnapshot;
 pub use production::{
     build_runtime_policy, start, start_with_factory, AdapterHandle, DataPath, DataPathConfig,
     DataPathControl, DataPathError, DataPathFactory, DataPathLoader, OpenedAdapter,
-    RecoverableSourceError, RuntimePolicy, WindowsDataPathFactory, PACKET_THREAD_NAME,
+    RecoverableSourceError, RuntimePolicy, WindowsDataPathFactory, HANDSHAKE_PRUNE_INTERVAL,
+    PACKET_THREAD_NAME,
 };
 pub use service_manager::{
     Scm, ServiceControl, ServiceControlError, ServiceState, SERVICE_POLL_INTERVAL,
