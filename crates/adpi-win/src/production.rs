@@ -167,6 +167,11 @@ pub enum DataPathError {
     ///
     /// A stale config request must never replace a newer desired snapshot.
     StaleVersion,
+    /// A newer snapshot was installed before this generation could be.
+    ///
+    /// The caller's version was not the one that became active; it must not be
+    /// reported as applied.
+    Superseded,
 }
 
 impl fmt::Display for DataPathError {
@@ -183,6 +188,9 @@ impl fmt::Display for DataPathError {
             Self::StaleVersion => {
                 f.write_str("the policy snapshot is stale; a newer version is already desired")
             }
+            Self::Superseded => {
+                f.write_str("the policy snapshot was superseded by a newer installation")
+            }
         }
     }
 }
@@ -193,7 +201,11 @@ impl std::error::Error for DataPathError {
             Self::Loader(error) => Some(error),
             Self::Adapter(error) => Some(error),
             Self::Thread(error) => Some(error),
-            Self::Policy(_) | Self::CloseFailed | Self::Stopped | Self::StaleVersion => None,
+            Self::Policy(_)
+            | Self::CloseFailed
+            | Self::Stopped
+            | Self::StaleVersion
+            | Self::Superseded => None,
         }
     }
 }
@@ -839,7 +851,7 @@ impl DataPathControl {
         // Publication is complete before the waiter is counted. Tests use the
         // counter to stop/fail the data path only after this point.
         self.policy.waiters.fetch_add(1, Ordering::SeqCst);
-        let result = self.wait_for_policy(target);
+        let result = self.wait_for_policy(target, version);
         self.policy.waiters.fetch_sub(1, Ordering::SeqCst);
         result
     }
@@ -860,12 +872,20 @@ impl DataPathControl {
     /// blocked in recv and no traffic arrives. The snapshot is already
     /// published at that point; the next captured packet installs it before
     /// classification, and status flips to it at that moment.
-    fn wait_for_policy(&self, target: u64) -> Result<(), DataPathError> {
+    fn wait_for_policy(&self, target: u64, version: Option<u64>) -> Result<(), DataPathError> {
         let deadline = Instant::now() + POLICY_ACK_TIMEOUT;
         let mut live = self.policy.lock();
         loop {
             if live.applied_generation >= target {
-                return Ok(());
+                // A newer publication can be installed first. The waiter is
+                // acknowledged only when the installed version is its own
+                // version; otherwise the explicit Superseded result keeps the
+                // caller from reporting another request's snapshot.
+                return if live.active_version == version {
+                    Ok(())
+                } else {
+                    Err(DataPathError::Superseded)
+                };
             }
             if self.state.is_failed() {
                 return Err(DataPathError::CloseFailed);
@@ -1722,6 +1742,80 @@ mod tests {
             adpi_model::Decision::Apply(candidates[1].clone())
         );
         assert_eq!(metrics.snapshot().strategy_switches, 1);
+    }
+
+    #[test]
+    fn two_pending_publications_leave_the_older_waiter_superseded() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use adpi_core::selection::SelectionPolicy;
+        use adpi_core::PipelineConfig;
+
+        use super::RuntimePolicy;
+        use crate::divert::CloseOutcome;
+        use crate::metrics::LocalMetrics;
+
+        use super::AdapterHandle;
+
+        #[derive(Debug)]
+        struct TestHandle;
+
+        impl AdapterHandle for TestHandle {
+            fn close(&self) -> CloseOutcome {
+                CloseOutcome::Closed
+            }
+
+            fn is_open(&self) -> bool {
+                true
+            }
+        }
+
+        fn policy() -> RuntimePolicy {
+            RuntimePolicy {
+                pipeline: PipelineConfig::default(),
+                selection: SelectionPolicy::default(),
+                candidates: BTreeMap::new(),
+                skipped_rules: Vec::new(),
+            }
+        }
+
+        let state = Arc::new(super::DataPathState::new(
+            Arc::new(TestHandle),
+            LocalMetrics::new(),
+        ));
+        let live = Arc::new(super::LivePolicyState::new(policy()));
+        let control = super::DataPathControl {
+            state,
+            policy: Arc::clone(&live),
+        };
+        control.set_policy_snapshot_version(Some(1));
+
+        // Two publications are pending when the newer generation is installed.
+        {
+            let mut live = live.lock();
+            live.policy = policy();
+            live.version = Some(2);
+            live.generation = 2;
+        }
+        {
+            let mut live = live.lock();
+            live.policy = policy();
+            live.version = Some(3);
+            live.generation = 3;
+        }
+        live.mark_applied(3, Some(3), Vec::new());
+
+        assert!(
+            matches!(
+                control.wait_for_policy(2, Some(2)),
+                Err(super::DataPathError::Superseded)
+            ),
+            "the older waiter must not be acknowledged by the newer installation"
+        );
+        control
+            .wait_for_policy(3, Some(3))
+            .expect("the installed waiter is acknowledged");
     }
 
     #[test]
