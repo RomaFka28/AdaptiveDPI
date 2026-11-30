@@ -2153,7 +2153,11 @@ fn a_dns_observation_classifies_an_ip_only_flow() {
 fn a_dns_observation_never_overrides_an_ip_literal_host() {
     let factory = FakeFactory::new();
     let metrics = LocalMetrics::new();
-    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    // `ip_only_config` enables http_host_split for discord.com, so a resolver
+    // fallback that overrode the IP-literal Host would inject here. The sibling
+    // test proves the same config and observation do inject for a domain-only
+    // request, so this is a discriminating negative case, not an inert one.
+    let data_path = start_with_factory(&factory, ip_only_config(), metrics.clone()).expect("start");
     factory.log.wait_for("pipeline.recv");
     let control = data_path.control();
 
@@ -2179,6 +2183,41 @@ fn a_dns_observation_never_overrides_an_ip_literal_host() {
     assert!(
         sent.iter().any(|packet| packet.bytes == data.bytes),
         "the IP-literal flow must stay byte-identical direct"
+    );
+    drop(data_path);
+}
+
+#[test]
+fn a_dns_observation_never_overrides_an_ip_literal_sni() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    // `config` enables tls_split for discord.com, so a resolver fallback that
+    // replaced the IP-literal SNI would inject the real ClientHello.
+    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+
+    assert!(control.observe_dns(
+        IpAddr::V4(generate::SERVER_IP.into()),
+        DomainName::parse("discord.com").expect("valid domain"),
+        Duration::from_secs(60),
+    ));
+
+    let hello = with_source_port(generate::tls_client_hello("198.51.100.20", 2_000), 51_702);
+    let syn = with_source_port(generate::tcp_packet(443, 1_999, 0x02, b""), 51_702);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+
+    wait_for_sent(&factory, &hello);
+    assert_eq!(
+        counter(&metrics, "pipeline.injected"),
+        0,
+        "the IP-literal SNI rule must win over the DNS observation"
+    );
+    let sent = factory.sent();
+    assert!(
+        sent.iter().any(|packet| packet.bytes == hello.bytes),
+        "the IP-literal SNI flow must stay byte-identical direct"
     );
     drop(data_path);
 }

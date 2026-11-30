@@ -807,6 +807,53 @@ const LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Response bytes read only to make the exchange a real round trip.
 const LIVE_READ_LIMIT: usize = 512;
 
+/// Why a live exchange did not produce a real server response.
+///
+/// A successful live check requires at least one byte back. EOF, a timeout, a
+/// reset and every other I/O error are failures: an ignored test that "passes"
+/// because the server closed the connection proves nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseError {
+    /// The peer closed the connection without sending any byte.
+    Eof,
+    /// The read timed out or would block.
+    Timeout,
+    /// The peer reset, aborted or broke the connection.
+    Reset,
+    /// Any other I/O failure.
+    Io(std::io::ErrorKind),
+}
+
+impl fmt::Display for ResponseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => formatter.write_str("the peer closed the connection without a response"),
+            Self::Timeout => formatter.write_str("the response read timed out"),
+            Self::Reset => formatter.write_str("the peer reset the connection"),
+            Self::Io(kind) => write!(formatter, "the response read failed ({kind:?})"),
+        }
+    }
+}
+
+/// Requires a bounded, non-empty response from one real exchange.
+///
+/// The returned count is the number of bytes read into the caller's bounded
+/// buffer; the bytes themselves are never returned, stored or logged. Zero
+/// bytes is EOF, not success.
+fn accepted_response(read: std::io::Result<usize>) -> Result<usize, ResponseError> {
+    match read {
+        Ok(0) => Err(ResponseError::Eof),
+        Ok(received) => Ok(received),
+        Err(error) => Err(match error.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ResponseError::Timeout,
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe => ResponseError::Reset,
+            kind => ResponseError::Io(kind),
+        }),
+    }
+}
+
 /// Returns Ok only when the operator explicitly enabled the live harness.
 fn live_gate() -> Result<(), String> {
     match std::env::var(LIVE_GATE_ENV).as_deref() {
@@ -859,9 +906,11 @@ fn exchange(host: &str, port: u16, request: &[u8]) -> Vec<u8> {
         .flush()
         .unwrap_or_else(|error| panic!("flush {host}:{port} failed: {error}"));
     let mut response = [0u8; LIVE_READ_LIMIT];
-    // A server may answer and close, or close without a body. Either way the
-    // request was really sent; a read error is not a classification failure.
-    let _ = stream.read(&mut response);
+    // A real exchange must return at least one byte. The buffer is bounded and
+    // the bytes are discarded: only the fact that the server answered counts.
+    let received = accepted_response(stream.read(&mut response))
+        .unwrap_or_else(|error| panic!("read {host}:{port} failed: {error}"));
+    debug_assert!(received > 0 && received <= LIVE_READ_LIMIT);
     request.to_vec()
 }
 
@@ -980,4 +1029,58 @@ fn live_preexisting_and_interrupted_flows_stay_direct() {
         &[expected_preexisting, expected_interrupted],
         "both flows must be reinjected byte-identically"
     );
+}
+
+#[cfg(test)]
+mod live_response_tests {
+    use super::{accepted_response, ResponseError};
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn zero_byte_eof_is_not_a_response() {
+        assert_eq!(accepted_response(Ok(0)), Err(ResponseError::Eof));
+    }
+
+    #[test]
+    fn would_block_and_timed_out_are_timeouts() {
+        assert_eq!(
+            accepted_response(Err(Error::from(ErrorKind::WouldBlock))),
+            Err(ResponseError::Timeout)
+        );
+        assert_eq!(
+            accepted_response(Err(Error::from(ErrorKind::TimedOut))),
+            Err(ResponseError::Timeout)
+        );
+    }
+
+    #[test]
+    fn reset_and_aborted_connections_are_resets() {
+        assert_eq!(
+            accepted_response(Err(Error::from(ErrorKind::ConnectionReset))),
+            Err(ResponseError::Reset)
+        );
+        assert_eq!(
+            accepted_response(Err(Error::from(ErrorKind::ConnectionAborted))),
+            Err(ResponseError::Reset)
+        );
+        assert_eq!(
+            accepted_response(Err(Error::from(ErrorKind::BrokenPipe))),
+            Err(ResponseError::Reset)
+        );
+    }
+
+    #[test]
+    fn any_other_io_error_stays_an_io_failure() {
+        let error = Error::from(ErrorKind::UnexpectedEof);
+        assert_eq!(
+            accepted_response(Err(error)),
+            Err(ResponseError::Io(ErrorKind::UnexpectedEof))
+        );
+    }
+
+    #[test]
+    fn one_or_more_response_bytes_are_accepted() {
+        assert_eq!(accepted_response(Ok(1)), Ok(1));
+        assert_eq!(accepted_response(Ok(512)), Ok(512));
+    }
 }
