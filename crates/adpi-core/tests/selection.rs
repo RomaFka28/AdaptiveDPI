@@ -380,6 +380,119 @@ fn switch_budget_blocks_another_switch() {
 }
 
 #[test]
+fn set_policy_updates_existing_breakers_and_global_limits_in_place() {
+    let example = domain("update-breakers.example");
+    let candidates = [strategy("tcp_split")];
+    let mut selector = Selector::new(SelectionPolicy::default());
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    selector.record_failure(&example, &candidates[0], millis(1), Duration::ZERO);
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .unwrap()
+            .breaker(&candidates[0])
+            .unwrap()
+            .state(),
+        CircuitBreaker::Closed,
+        "the default threshold needs three failures"
+    );
+
+    selector.set_policy(SelectionPolicy {
+        breaker: BreakerConfig {
+            failures: 1,
+            ..BreakerConfig::default()
+        },
+        global_breaker: BreakerConfig {
+            failures: 1,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    });
+
+    selector.record_failure(&example, &candidates[0], millis(1), Duration::from_secs(1));
+
+    assert!(
+        matches!(
+            selector
+                .domain_state(&example)
+                .unwrap()
+                .breaker(&candidates[0])
+                .unwrap()
+                .state(),
+            CircuitBreaker::Open(_)
+        ),
+        "the existing domain breaker must use the new threshold"
+    );
+    assert!(
+        matches!(selector.global_breaker().state(), CircuitBreaker::Open(_)),
+        "the global breaker must use the new threshold"
+    );
+}
+
+#[test]
+fn set_policy_updates_an_existing_domain_switch_budget_in_place() {
+    let old = SelectionPolicy {
+        max_switches_per_domain_per_hour: 1,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(old);
+    let example = domain("update-budget.example");
+    let candidates = [
+        strategy("tcp_split"),
+        strategy("fake_tls"),
+        strategy("tls_record_split"),
+    ];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[0], millis(20), Duration::ZERO);
+        selector.record_success(&example, &candidates[1], Duration::ZERO, Duration::ZERO);
+        selector.record_success(&example, &candidates[2], Duration::ZERO, Duration::ZERO);
+    }
+    assert_eq!(
+        selector.decide(&flow(106), &example, &candidates, Duration::from_secs(61)),
+        Decision::Apply(candidates[1].clone())
+    );
+
+    for _ in 0..10 {
+        selector.record_success(
+            &example,
+            &candidates[1],
+            millis(100),
+            Duration::from_secs(70),
+        );
+    }
+    for _ in 0..5 {
+        selector.record_success(
+            &example,
+            &candidates[2],
+            Duration::ZERO,
+            Duration::from_secs(70),
+        );
+    }
+
+    selector.set_policy(SelectionPolicy {
+        max_switches_per_domain_per_hour: 2,
+        ..old
+    });
+    let state = selector.domain_state(&example).expect("domain state");
+    assert_eq!(state.switch_budget().max(), 2);
+    assert_eq!(state.switch_budget().window(), old.switch_window);
+    assert_eq!(
+        state.switches(),
+        1,
+        "the recorded switch history is preserved"
+    );
+
+    assert_eq!(
+        selector.decide(&flow(107), &example, &candidates, Duration::from_secs(180)),
+        Decision::Apply(candidates[2].clone()),
+        "the raised budget allows the second switch"
+    );
+}
+
+#[test]
 fn circuit_breaker_forces_direct_until_a_successful_probe() {
     let mut selector = Selector::new(SelectionPolicy::default());
     let example = domain("example.com");
@@ -1266,7 +1379,7 @@ fn a_pinned_flow_does_not_consume_the_global_probe() {
     );
 }
 #[test]
-fn a_pin_is_dropped_when_its_strategy_leaves_the_candidates() {
+fn a_pin_survives_candidate_replacement_until_handshake_completion() {
     let mut selector = Selector::new(SelectionPolicy::default());
     let example = domain("example.com");
     let candidates = [strategy("tcp_split"), strategy("fake_tls")];
@@ -1278,16 +1391,23 @@ fn a_pin_is_dropped_when_its_strategy_leaves_the_candidates() {
         Decision::Apply(candidates[0].clone())
     );
 
+    // A live policy swap changes the candidates, but an active flow keeps its
+    // pin until handshake completion: new flows use the new set, the pinned
+    // flow finishes the strategy it already started.
     let replacement = [strategy("fake_tls")];
     assert_eq!(
         selector.decide(&pinned, &example, &replacement, Duration::from_secs(1)),
-        Decision::Apply(candidates[1].clone()),
-        "a pin that is no longer a candidate must not be applied"
+        Decision::Apply(candidates[0].clone()),
+        "a pinned flow keeps its strategy across a candidate replacement"
     );
+    assert_eq!(selector.pinned_strategy(&pinned), Some(&candidates[0]));
+
+    selector.complete_handshake(&pinned);
+    assert_eq!(selector.pinned_strategy(&pinned), None);
     assert_eq!(
-        selector.pinned_strategy(&pinned),
-        Some(&candidates[1]),
-        "the flow is re-pinned to a current candidate"
+        selector.decide(&pinned, &example, &replacement, Duration::from_secs(2)),
+        Decision::Apply(candidates[1].clone()),
+        "the next decision after release uses the current candidates"
     );
 }
 

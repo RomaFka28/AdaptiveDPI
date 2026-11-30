@@ -55,7 +55,7 @@ SCM; `uninstall` читает `install.json` и записанные пути, �
 | doctor (локально) | `.\adpi-cli.exe doctor --local` | read-only пробы без сервиса; exit 0 только при `healthy`. Не подтверждает fail-open и загруженный драйвер |
 | doctor (сервис) | `.\adpi-cli.exe doctor` | получает `DoctorReport` по IPC; exit 0 только при `healthy`, при любом другом вердикте 1 |
 | config validate | `.\adpi-cli.exe config validate .` | локальная схема и семантика трёх TOML; exit 0, предупреждения миграции в stderr |
-| config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML; служба применяет кандидат через FileConfigStore и возвращает `scope=control_plane`, `old_version`, `new_version`, `warnings`, `applied=false`. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Неверный кандидат сохраняет активный снимок и даёт `invalid_config` |
+| config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML; служба применяет кандидат через FileConfigStore, атомарно публикует новый policy snapshot и возвращает `scope=control_plane`, `pipeline_attached`, `old_version`, `new_version`, `warnings`; `applied=true` только после установки snapshot packet thread. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Неверный кандидат сохраняет активный снимок и даёт `invalid_config`; `policy_apply_failed` после записи store означает, что store уже новая, а pipeline сохранил прежнюю policy |
 | stop (SCM) | `.\adpi-cli.exe stop` | локальный SCM, требует администратора; ждёт `stopped`, exit 0, `service state: stopped`. `sc.exe stop AdaptiveDPI` — альтернатива; `shutdown` остаётся терминальной IPC-командой администратора |
 | uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером установки и только записанные файлы; exit 0, `service uninstalled` и пути. Без `install.json` — `install_record`. WinDivert/zapret/routes/DNS не трогаются |
 | update | `.\adpi-cli.exe update --check` | exit 1, `update_unavailable`: pinned release transport и verifier не подключены |
@@ -107,9 +107,10 @@ Production-композиция WinDivert loader → pipeline → служба �
 другая: `service`, `driver`, `config`, `conflicts`, `fail_open` плюс добавленный
 CLI `verdict`; полей `pipeline` и `windivert` в ней нет. Состояние драйвера
 отражает проверка `driver`, а непроверенный fail-open — `fail_open`.
-`config apply` применяет configuration store, но не заменяет активный policy
-snapshot; `applied` остаётся false до Task 5. `probe` возвращает явный
-`unavailable`, пока live probe/apply не подключён. Реальный driver-level прогон,
+`config apply` заменяет активный policy snapshot; `applied` становится true только
+после того, как packet thread установил его. Привязанные потоки доигрывают
+старую стратегию, новые потоки используют новые кандидаты. `probe` возвращает
+явный `unavailable`, пока не подключён live per-domain probe. Реальный driver-level прогон,
 soak и stop/kill остаются NOT RUN / BLOCKED.
 
 ## 5. Безопасный live-test порядок

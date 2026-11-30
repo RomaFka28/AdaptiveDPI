@@ -88,6 +88,22 @@ impl DomainState {
         }
     }
 
+    /// Применяет новые пороги, сохраняя историю, состояние и текущую стратегию.
+    ///
+    /// Breaker state, записанные отказы, пробы и switches не сбрасываются:
+    /// config apply меняет только конфигурацию. Новые пороги начинают
+    /// действовать при следующих наблюдениях и чтениях бюджета.
+    pub(crate) fn set_policy(&mut self, policy: SelectionPolicy) {
+        self.breaker_config = policy.breaker;
+        self.budget.set_config(
+            policy.max_switches_per_domain_per_hour,
+            policy.switch_window,
+        );
+        for breaker in self.breakers.values_mut() {
+            breaker.set_config(policy.breaker);
+        }
+    }
+
     /// Отмечает активность домена для TTL-эвикции.
     pub(crate) fn touch(&mut self, now: Duration) {
         self.last_seen = now;

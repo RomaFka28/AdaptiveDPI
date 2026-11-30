@@ -211,6 +211,21 @@ impl Selector {
         &self.policy
     }
 
+    /// Заменяет настройки выбора, сохраняя историю доменов и pins.
+    ///
+    /// Так применяется живая замена policy snapshot: уже привязанные потоки
+    /// доигрывают свои решения, а новые решения используют новые пороги.
+    /// Пороги глобального и доменных breaker'ов и switch budget обновляются
+    /// на месте: state, записанные отказы и switches сохраняются, поэтому
+    /// замена конфигурации не выдаёт деградировавший домен за здоровый.
+    pub fn set_policy(&mut self, policy: SelectionPolicy) {
+        self.policy = policy;
+        self.global.set_config(policy.global_breaker);
+        for state in self.domains.values_mut() {
+            state.set_policy(policy);
+        }
+    }
+
     /// Возвращает глобальный breaker.
     #[must_use]
     pub const fn global_breaker(&self) -> &Breaker {
@@ -323,7 +338,10 @@ impl Selector {
     /// Уже привязанный поток не участвует в half-open: повторный или
     /// ретранслированный пакет продолжает ту же стратегию, не расходуя новую
     /// пробу. HalfOpen сам по себе не переводит такой поток в Direct; это
-    /// делают только открытый breaker или исчезновение стратегии из кандидатов.
+    /// делает только открытый breaker. Замена кандидатов на лету не снимает
+    /// существующую привязку: активный поток доигрывает её до
+    /// complete_handshake или истечения pin TTL, а новые потоки видят новый
+    /// набор кандидатов.
     ///
     /// После решения публикуется прирост strategy.switches: смена текущей
     /// стратегии считается один раз, а повторное применение текущей — нет.
@@ -360,30 +378,25 @@ impl Selector {
         }
 
         if let Some(pin) = self.pins.get_mut(flow) {
-            if !candidates.contains(&pin.strategy) {
-                // Стратегия исчезла из конфигурации: привязка недействительна.
-                self.release_pin(flow);
-            } else {
-                pin.last_seen = now;
-                // Pinned-поток — тоже активность домена: иначе живой поток не
-                // обновлял бы TTL и домен мог быть вытеснен вместе с breaker.
-                if let Some(state) = self.domains.get_mut(domain) {
-                    state.touch(now);
-                }
-                let domain_blocked = self
-                    .domains
-                    .get(domain)
-                    .is_some_and(|state| state.strategy_blocked(&pin.strategy, now));
-                let strategy = pin.strategy.clone();
-                let probe = pin.probe;
-                return if domain_blocked || self.global.state().blocks(now) {
-                    Decision::Direct
-                } else if probe {
-                    Decision::Probe(strategy)
-                } else {
-                    Decision::Apply(strategy)
-                };
+            pin.last_seen = now;
+            // Pinned-поток — тоже активность домена: иначе живой поток не
+            // обновлял бы TTL и домен мог быть вытеснен вместе с breaker.
+            if let Some(state) = self.domains.get_mut(domain) {
+                state.touch(now);
             }
+            let domain_blocked = self
+                .domains
+                .get(domain)
+                .is_some_and(|state| state.strategy_blocked(&pin.strategy, now));
+            let strategy = pin.strategy.clone();
+            let probe = pin.probe;
+            return if domain_blocked || self.global.state().blocks(now) {
+                Decision::Direct
+            } else if probe {
+                Decision::Probe(strategy)
+            } else {
+                Decision::Apply(strategy)
+            };
         }
 
         self.global.refresh(now);
@@ -700,6 +713,10 @@ impl SelectorController {
     }
 
     /// Заменяет карту кандидатов после config apply и снимает старые pins.
+    ///
+    /// Это явная диагностическая/тестовая операция. Живая замена policy
+    /// snapshot использует [SelectorController::replace_policy], которая
+    /// сохраняет привязки активных потоков.
     pub fn set_candidates(&mut self, candidates: BTreeMap<DomainName, Vec<StrategyId>>) {
         *self
             .candidates
@@ -709,6 +726,26 @@ impl SelectorController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_pins();
+    }
+
+    /// Применяет новые пороги и кандидатов, сохраняя активные pins.
+    ///
+    /// Так заменяется живой policy snapshot: новые потоки видят новый набор
+    /// кандидатов, а уже привязанные доигрывают свою стратегию до
+    /// complete_handshake или pin TTL. Домены и история наблюдений остаются.
+    pub fn replace_policy(
+        &mut self,
+        policy: SelectionPolicy,
+        candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+    ) {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_policy(policy);
+        *self
+            .candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = candidates;
     }
 
     /// Возвращает привязанную стратегию потока.

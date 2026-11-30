@@ -7,19 +7,21 @@
 //! They drive the public ServiceApp lifecycle and assert that status fields
 //! match the real state.
 
+use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use adpi_ipc::{Command, Request, PROTOCOL_VERSION};
+use adpi_config::{FileConfigStore, SystemClock};
+use adpi_ipc::{Command, ConfigCommand, Request, PROTOCOL_VERSION};
 use adpi_service::app::dispatch;
 use adpi_service::{
     App, DataPathAttachError, DataPathOwner, DataPathStatus, ServiceApp, ServiceError,
 };
 use adpi_win::metrics::SUCCESS_METRIC;
-use adpi_win::CloseOutcome;
-use adpi_win::Metrics;
+use adpi_win::{CloseOutcome, Metrics, PolicySnapshot};
 
 /// Ordered journal shared by the fake composition.
 #[derive(Clone, Debug, Default)]
@@ -56,6 +58,7 @@ struct FakeStatus {
     failed: AtomicBool,
     outcome: Mutex<Option<CloseOutcome>>,
     close_result: CloseOutcome,
+    snapshot: Mutex<PolicySnapshot>,
 }
 
 impl FakeStatus {
@@ -67,7 +70,18 @@ impl FakeStatus {
             failed: AtomicBool::new(false),
             outcome: Mutex::new(None),
             close_result,
+            snapshot: Mutex::new(PolicySnapshot {
+                version: None,
+                skipped_rules: Vec::new(),
+            }),
         }
+    }
+
+    fn snapshot(&self) -> PolicySnapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn open(&self) -> bool {
@@ -132,6 +146,28 @@ impl DataPathStatus for FakeStatus {
             self.failed.store(true, Ordering::SeqCst);
         }
         self.close_result
+    }
+
+    fn policy_snapshot(&self) -> PolicySnapshot {
+        self.snapshot()
+    }
+
+    fn set_policy_snapshot_version(&self, version: Option<u64>) {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .version = version;
+    }
+
+    fn replace_policy(
+        &self,
+        policy: adpi_win::RuntimePolicy,
+        version: Option<u64>,
+    ) -> Result<(), String> {
+        let mut snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+        snapshot.version = version;
+        snapshot.skipped_rules = policy.skipped_rules;
+        Ok(())
     }
 }
 
@@ -540,6 +576,115 @@ fn attached_probe_explains_that_live_probe_is_not_wired() {
         "the message must say probe/apply is not wired: {}",
         failure.message
     );
+
+    app.service_stop().expect("service stops");
+}
+
+const SERVICE_CONFIG: &str = "version = 1\n";
+
+const STRATEGIES_CONFIG: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+"#;
+
+const INITIAL_DOMAINS_CONFIG: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+
+const NEXT_DOMAINS_CONFIG: &str = r#"version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+
+struct ConfigDir(PathBuf);
+
+impl ConfigDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "adpi-service-datapath-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create config directory");
+        Self(path)
+    }
+
+    fn sources(&self, name: &str, domains: &str) -> PathBuf {
+        let directory = self.0.join(name);
+        fs::create_dir_all(&directory).expect("create config source directory");
+        fs::write(directory.join("service.toml"), SERVICE_CONFIG).expect("write service config");
+        fs::write(directory.join("domains.toml"), domains).expect("write domains config");
+        fs::write(directory.join("strategies.toml"), STRATEGIES_CONFIG)
+            .expect("write strategies config");
+        directory
+    }
+
+    fn store(&self, domains: &str) -> Arc<FileConfigStore> {
+        Arc::new(
+            FileConfigStore::open(
+                self.sources("active", domains),
+                Arc::new(SystemClock::new()),
+            )
+            .expect("open config store"),
+        )
+    }
+}
+
+impl Drop for ConfigDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn config_apply_through_an_owner_attachment_reports_the_new_snapshot() {
+    let directory = ConfigDir::new("apply");
+    let log = Log::default();
+    let owner = FakeOwner::new(log.clone(), CloseOutcome::Closed);
+    let control = owner.status();
+    let app = ServiceApp::new(None).with_config_store(directory.store(INITIAL_DOMAINS_CONFIG));
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+    app.service_start().expect("service starts");
+
+    let candidate = directory.sources("candidate", NEXT_DOMAINS_CONFIG);
+    let response = dispatch(
+        &app,
+        &request(
+            30,
+            Command::Config(ConfigCommand::Apply(
+                candidate.to_string_lossy().into_owned(),
+            )),
+        ),
+    )
+    .result
+    .expect("config apply succeeds");
+
+    assert_eq!(response["scope"], serde_json::json!("control_plane"));
+    assert_eq!(response["pipeline_attached"], serde_json::json!(true));
+    assert_eq!(response["applied"], serde_json::json!(true));
+    assert_eq!(response["snapshot_version"], serde_json::json!(2));
+    assert_eq!(control.snapshot().version, Some(2));
+
+    let snapshot = status(&app);
+    assert_eq!(snapshot["pipeline"], serde_json::json!("attached"));
+    assert_eq!(snapshot["applied"], serde_json::json!(true));
+    assert_eq!(snapshot["pipeline_version"], serde_json::json!(2));
+    assert_eq!(snapshot["config"]["version"], serde_json::json!(2));
 
     app.service_stop().expect("service stops");
 }

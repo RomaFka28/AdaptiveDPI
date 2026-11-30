@@ -36,7 +36,7 @@
 //! wall clock исключают fallback: явный адрес важнее кэша, а без времени
 //! свежесть записи неизвестна.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -51,7 +51,7 @@ use adpi_packet::{
     tls::{client_hello_record_len, TLS_CONTENT_TYPE_HANDSHAKE},
     PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
-use adpi_strategies::{OutPacket, OutPacketKind, StrategyProfile, TransformPlan};
+use adpi_strategies::{OutPacket, OutPacketKind, Strategy, StrategyProfile, TransformPlan};
 
 use crate::classify::{
     classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
@@ -458,6 +458,16 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     flows: FlowTable,
     direct_flows: HashMap<FlowKey, DirectFlow>,
     pending_handshakes: HashMap<FlowKey, PendingHandshake>,
+    /// Exact strategy profile captured for each active flow pin.
+    ///
+    /// A same-id strategy reconfiguration must not change the transform of a
+    /// flow that is already pinned. The clone keeps the old immutable profile
+    /// alive until the pin is released; new flows resolve from the current
+    /// config.
+    pinned_strategies: HashMap<FlowKey, Strategy>,
+    /// Strategy ids kept in the registry only because a pin snapshot needs
+    /// them. They are removed as soon as the last such pin is released.
+    retained_strategies: HashSet<StrategyId>,
     segmented_client_hellos: HashMap<FlowKey, SegmentedClientHello>,
     /// Последний фоновый проход timeout-проверки.
     last_handshake_reap: Option<Duration>,
@@ -505,6 +515,8 @@ where
             flows,
             direct_flows: HashMap::new(),
             pending_handshakes: HashMap::new(),
+            pinned_strategies: HashMap::new(),
+            retained_strategies: HashSet::new(),
             segmented_client_hellos: HashMap::new(),
             last_handshake_reap: None,
             paused: false,
@@ -539,11 +551,46 @@ where
             flows: self.flows,
             direct_flows: self.direct_flows,
             pending_handshakes: self.pending_handshakes,
+            pinned_strategies: self.pinned_strategies,
+            retained_strategies: self.retained_strategies,
             segmented_client_hellos: self.segmented_client_hellos,
             last_handshake_reap: self.last_handshake_reap,
             paused: self.paused,
             shutdown: self.shutdown,
         }
+    }
+
+    /// Заменяет runtime-настройки pipeline, сохраняя flow state и pins.
+    ///
+    /// Ёмкость и TTL таблицы потоков фиксируются при старте: она уже
+    /// выделена, поэтому входящие значения этих двух полей игнорируются, а
+    /// не создают расхождение между config и live FlowTable.
+    ///
+    /// Стратегия, удалённая из нового набора, остаётся в registry только пока
+    /// на неё ссылается хотя бы один активный pin. Это сохраняет разрешение
+    /// стратегии для pinned-flow (точный профиль всё равно берётся из
+    /// pin snapshot); после освобождения pin следующий swap её уже не
+    /// удерживает. Новые потоки используют только новый набор.
+    pub fn replace_config(&mut self, config: PipelineConfig) {
+        let startup_flow_capacity = self.config.flow_capacity;
+        let startup_flow_ttl = self.config.flow_ttl;
+        let mut config = config.sanitized();
+        config.flow_capacity = startup_flow_capacity;
+        config.flow_ttl = startup_flow_ttl;
+        let mut retained = HashSet::new();
+        for old in &self.config.strategies {
+            let removed = !config.strategies.iter().any(|new| new.id == old.id);
+            let pinned = self
+                .pinned_strategies
+                .values()
+                .any(|strategy| strategy.id == old.id);
+            if removed && pinned {
+                config.strategies.push(old.clone());
+                retained.insert(old.id.clone());
+            }
+        }
+        self.config = config;
+        self.retained_strategies = retained;
     }
 
     /// Включает maintenance direct mode.
@@ -712,8 +759,27 @@ where
     }
 
     fn complete_flow(&mut self, flow: &FlowKey) {
+        if let Some(strategy) = self.pinned_strategies.remove(flow) {
+            self.release_retained_strategy(&strategy.id);
+        }
         self.segmented_client_hellos.remove(flow);
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.complete_flow(flow)));
+    }
+
+    /// Drops a pin-only strategy from the registry after its last pin is gone.
+    fn release_retained_strategy(&mut self, id: &StrategyId) {
+        if !self.retained_strategies.contains(id) {
+            return;
+        }
+        if self
+            .pinned_strategies
+            .values()
+            .any(|strategy| strategy.id == *id)
+        {
+            return;
+        }
+        self.config.strategies.retain(|strategy| strategy.id != *id);
+        self.retained_strategies.remove(id);
     }
 
     /// Завершает abandoned reassembly без packet-level fail-open счётчиков.
@@ -771,6 +837,11 @@ where
             self.complete_flow(&flow);
         }
         self.pending_handshakes.clear();
+        self.pinned_strategies.clear();
+        let retained: Vec<StrategyId> = self.retained_strategies.iter().cloned().collect();
+        for id in retained {
+            self.release_retained_strategy(&id);
+        }
 
         // Незавершённый ClientHello уже ушёл direct по своим фрагментам, но
         // без явного события завершения TCP это видно только при shutdown.
@@ -841,6 +912,22 @@ where
 
     /// Обрабатывает следующий захваченный пакет.
     pub fn run_next(&mut self) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        self.run_next_with(|_| ())
+    }
+
+    /// Обрабатывает пакет, применяя внешнее состояние после recv.
+    ///
+    /// Callback вызывается между получением пакета и его классификацией.
+    /// Composition root применяет здесь новый policy snapshot: даже если
+    /// поток был заблокирован в recv, первый же захваченный пакет уже
+    /// обрабатывается по новой политике. Ошибка recv callback не вызывает.
+    pub fn run_next_with<F>(
+        &mut self,
+        mut after_recv: F,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>>
+    where
+        F: FnMut(&mut Self),
+    {
         if self.shutdown {
             return Ok(PipelineStep::Shutdown);
         }
@@ -858,6 +945,7 @@ where
             }
         };
         self.increment(METRIC_PACKETS, 1);
+        after_recv(self);
         self.process(packet)
     }
 
@@ -1073,11 +1161,22 @@ where
             }
             Decision::Apply(id) | Decision::Probe(id) => id,
         };
-        let Some(strategy) = self.config.strategy(&strategy_id) else {
-            self.increment(METRIC_UNKNOWN_STRATEGY, 1);
-            self.complete_flow(&key);
-            return self.forward(packet);
+        // An active pin keeps the exact strategy object it captured. A
+        // same-id config apply replaces the registry entry but must not change
+        // the profile used by this flow; new flows resolve from the new
+        // registry. The strategy is immutable and cloned, never mutated.
+        let strategy = match self.pinned_strategies.get(&key) {
+            Some(pinned) if pinned.id == strategy_id => pinned.clone(),
+            _ => match self.config.strategy(&strategy_id) {
+                Some(current) => current.clone(),
+                None => {
+                    self.increment(METRIC_UNKNOWN_STRATEGY, 1);
+                    self.complete_flow(&key);
+                    return self.forward(packet);
+                }
+            },
         };
+        self.pinned_strategies.insert(key, strategy.clone());
 
         let plan = if reassembled {
             // MVP-стратегии получают полный ClientHello в одном пакете. Для
@@ -1663,6 +1762,326 @@ mod tests {
         fn complete_flow(&mut self, _flow: &FlowKey) {
             self.completes += 1;
         }
+    }
+
+    #[path = "../../../../../tests/fixtures/generate.rs"]
+    #[allow(dead_code)]
+    mod generate;
+
+    fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
+        packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
+        fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+        packet
+    }
+
+    fn handshake(packet: PacketRecord) -> (PacketRecord, PacketRecord) {
+        let source_port = u16::from_be_bytes([packet.bytes[20], packet.bytes[21]]);
+        let destination_port = u16::from_be_bytes([packet.bytes[22], packet.bytes[23]]);
+        let seq = u32::from_be_bytes([
+            packet.bytes[24],
+            packet.bytes[25],
+            packet.bytes[26],
+            packet.bytes[27],
+        ]);
+        let mut syn = generate::tcp_packet(destination_port, seq.wrapping_sub(1), 0x02, b"");
+        syn.bytes[20..22].copy_from_slice(&source_port.to_be_bytes());
+        fix_ipv4_checksum(&mut syn.bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut syn.bytes).expect("TCP checksum");
+        (syn, packet)
+    }
+
+    fn tcp_payload_len(packet: &PacketRecord) -> usize {
+        PacketView::parse(&packet.bytes, &packet.addr)
+            .expect("output parses")
+            .tcp_payload()
+            .expect("output has a payload")
+            .len()
+    }
+
+    #[test]
+    fn a_same_id_swap_keeps_the_pinned_profile_and_new_flows_use_the_new_one() {
+        use std::collections::BTreeMap;
+
+        use crate::selection::{SelectionPolicy, SelectorController};
+
+        fn config(split_at: usize, id: &StrategyId) -> PipelineConfig {
+            PipelineConfig {
+                strategies: vec![Strategy::tcp_split(id.clone(), split_at).expect("split profile")],
+                ..PipelineConfig::default()
+            }
+        }
+
+        let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+        let id = StrategyId::new("split");
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain.clone(), vec![id.clone()]);
+
+        let first = generate::http_get(generate::ALLOWED_HOST, 1);
+        let (first_syn, first_input) = handshake(first);
+        let first_flow = PacketView::parse(&first_input.bytes, &first_input.addr)
+            .expect("parse")
+            .flow_key();
+
+        // The same 5-tuple is reused after the swap to reach the pinned flow,
+        // and a different source port represents a genuinely new flow.
+        let pinned_retry = with_source_port(generate::http_get(generate::ALLOWED_HOST, 2), 51_515);
+        let (pinned_syn, pinned_input) = handshake(pinned_retry);
+        let new_flow = with_source_port(generate::http_get(generate::ALLOWED_HOST, 10), 51_516);
+        let (new_syn, new_input) = handshake(new_flow);
+
+        let mut pipeline = Pipeline::new(
+            config(1, &id),
+            FakePacketSource::new([
+                first_syn,
+                first_input,
+                pinned_syn,
+                pinned_input,
+                new_syn,
+                new_input,
+            ]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(SelectorController::new(
+            SelectionPolicy::default(),
+            candidates,
+        ));
+
+        assert!(matches!(
+            pipeline.run_next().expect("first SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.run_next().expect("first ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+        let sent = pipeline.sink().sent();
+        assert_eq!(
+            tcp_payload_len(&sent[sent.len() - 2]),
+            1,
+            "the old profile split at offset 1"
+        );
+
+        // Reach the pinned decision again without releasing the selector pin.
+        // A same-id reconfiguration must not rewrite the captured strategy.
+        pipeline.pending_handshakes.clear();
+        pipeline.flows.remove(&first_flow);
+        pipeline.replace_config(config(10, &id));
+
+        assert!(matches!(
+            pipeline.run_next().expect("pinned SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.run_next().expect("pinned ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+        let sent = pipeline.sink().sent();
+        assert_eq!(
+            tcp_payload_len(&sent[sent.len() - 2]),
+            1,
+            "the pinned flow must keep the old split offset"
+        );
+        assert!(
+            pipeline.pinned_strategies.contains_key(&first_flow),
+            "the exact old strategy is retained while the pin is active"
+        );
+
+        assert!(matches!(
+            pipeline.run_next().expect("new SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.run_next().expect("new ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+        let sent = pipeline.sink().sent();
+        assert_eq!(
+            tcp_payload_len(&sent[sent.len() - 2]),
+            10,
+            "a new flow must use the new split offset"
+        );
+
+        pipeline.complete_handshake(&first_flow);
+        assert!(
+            !pipeline.pinned_strategies.contains_key(&first_flow),
+            "handshake completion releases the pinned strategy snapshot"
+        );
+    }
+
+    #[test]
+    fn a_removed_strategy_is_retained_only_while_a_pin_references_it() {
+        use std::collections::BTreeMap;
+
+        use crate::selection::{SelectionPolicy, SelectorController};
+
+        let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+        let split = StrategyId::new("split");
+        let other = StrategyId::new("other");
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain.clone(), vec![split.clone()]);
+
+        let first = generate::http_get(generate::ALLOWED_HOST, 1);
+        let (first_syn, first_input) = handshake(first);
+        let first_flow = PacketView::parse(&first_input.bytes, &first_input.addr)
+            .expect("parse")
+            .flow_key();
+        let pinned_retry = generate::http_get(generate::ALLOWED_HOST, 2);
+        let (pinned_syn, pinned_input) = handshake(pinned_retry);
+        let new_flow = with_source_port(generate::http_get(generate::ALLOWED_HOST, 10), 51_516);
+        let (new_syn, new_input) = handshake(new_flow);
+        let late_flow = with_source_port(generate::http_get(generate::ALLOWED_HOST, 20), 51_517);
+        let (late_syn, late_input) = handshake(late_flow);
+
+        let initial = PipelineConfig {
+            strategies: vec![Strategy::tcp_split(split.clone(), 1).expect("split profile")],
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            initial,
+            FakePacketSource::new([
+                first_syn,
+                first_input,
+                pinned_syn,
+                pinned_input,
+                new_syn,
+                new_input,
+                late_syn,
+                late_input,
+            ]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(SelectorController::new(
+            SelectionPolicy::default(),
+            candidates,
+        ));
+
+        assert!(matches!(
+            pipeline.run_next().expect("first SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.run_next().expect("first ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+
+        pipeline.pending_handshakes.clear();
+        pipeline.flows.remove(&first_flow);
+        let replacement = PipelineConfig {
+            strategies: vec![Strategy::tcp_split(other, 5).expect("other split profile")],
+            ..PipelineConfig::default()
+        };
+        pipeline.replace_config(replacement.clone());
+        assert!(
+            pipeline.config.strategy(&split).is_some(),
+            "the removed strategy is retained while a pin references it"
+        );
+        pipeline
+            .controller_mut()
+            .replace_policy(SelectionPolicy::default(), BTreeMap::new());
+
+        assert!(matches!(
+            pipeline.run_next().expect("pinned SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.run_next().expect("pinned ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+        let sent = pipeline.sink().sent();
+        assert_eq!(
+            tcp_payload_len(&sent[sent.len() - 2]),
+            1,
+            "the pinned flow keeps the old removed profile"
+        );
+
+        assert!(matches!(
+            pipeline.run_next().expect("new SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(
+            matches!(
+                pipeline.run_next().expect("new ClientHello"),
+                PipelineStep::Forwarded(_)
+            ),
+            "a new flow with no candidates goes direct"
+        );
+
+        pipeline.complete_handshake(&first_flow);
+        assert!(
+            !pipeline.retained_strategies.contains(&split),
+            "the retained-id bookkeeping is released with the last pin"
+        );
+        assert!(
+            pipeline.config.strategy(&split).is_none(),
+            "the registry entry is removed when the last pin completes"
+        );
+
+        // A selector that still returns the removed id now fails open direct:
+        // the registry no longer contains a profile for it.
+        let mut late_candidates = BTreeMap::new();
+        late_candidates.insert(domain, vec![split]);
+        pipeline
+            .controller_mut()
+            .replace_policy(SelectionPolicy::default(), late_candidates);
+        assert!(matches!(
+            pipeline.run_next().expect("late SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(
+            matches!(
+                pipeline.run_next().expect("late ClientHello"),
+                PipelineStep::Forwarded(_)
+            ),
+            "a new flow cannot use a removed strategy that has no pin"
+        );
+
+        pipeline.replace_config(replacement);
+        assert!(
+            pipeline
+                .config
+                .strategy(&StrategyId::new("split"))
+                .is_none(),
+            "without a pin the removed strategy is no longer retained after a swap"
+        );
+    }
+
+    #[test]
+    fn replace_config_preserves_startup_flow_capacity_and_ttl() {
+        let initial = PipelineConfig {
+            flow_capacity: 8,
+            flow_ttl: Duration::from_secs(30),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            initial,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+
+        pipeline.replace_config(PipelineConfig {
+            flow_capacity: 999,
+            flow_ttl: Duration::from_secs(999),
+            handshake_budget: Duration::from_millis(11),
+            ..PipelineConfig::default()
+        });
+
+        assert_eq!(pipeline.config.flow_capacity, 8);
+        assert_eq!(pipeline.config.flow_ttl, Duration::from_secs(30));
+        assert_eq!(
+            pipeline.config.handshake_budget,
+            Duration::from_millis(11),
+            "other runtime settings still update"
+        );
     }
 
     #[test]

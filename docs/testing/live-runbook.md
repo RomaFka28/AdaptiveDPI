@@ -139,14 +139,16 @@ cargo run -p adpi-cli -- --help
 ### 2.2 Что не работает и не должно выглядеть успешным
 
 - `config apply` — реальное применение control-plane-кандидата через
-  FileConfigStore: служба возвращает `scope=control_plane`, версии,
-  предупреждения и `applied=false`, пока активный policy snapshot не заменён
-  (Task 5). CLI проверяет TOML локально до IPC: неверный кандидат даёт exit 2
-  и `invalid_config`, не доходя до службы. Отказ службы (`invalid_config`,
-  `config_unreadable`) относится к кандидату, который дошёл до IPC, например
-  если файлы изменились между проверкой и применением.
-- `probe` отвечает `probe_unavailable`: при прикреплённом pipeline live
-  probe/apply ещё не подключён.
+  FileConfigStore: служба атомарно публикует policy, version и skipped_rules,
+  возвращает `scope=control_plane`, `pipeline_attached` и версии, а
+  `applied=true` — только после того, как packet thread установил новый
+  snapshot. Пока snapshot pending, `applied=false`; невалидный кандидат не
+  меняет активный snapshot. CLI проверяет TOML локально до IPC: неверный
+  кандидат даёт exit 2 и `invalid_config`, не доходя до службы. Отказ службы
+  (`invalid_config`, `config_unreadable`) относится к кандидату, который дошёл
+  до IPC, например если файлы изменились между проверкой и применением.
+- `probe` отвечает `probe_unavailable`: при прикреплённом pipeline не
+  подключён live per-domain probe; `config apply` уже подключён.
 - `install`, `start`, `stop`, `uninstall` — реальные локальные SCM-команды,
   а не заглушки. На этой машине они не выполнялись: это **NOT RUN**, а не
   доказанный успех. `uninstall` не требует соседних `adpi-service.exe`/TOML —
