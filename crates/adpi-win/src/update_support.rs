@@ -440,14 +440,16 @@ pub struct HttpsResponse {
 /// syntactic rules; a second redirect, a missing Location, an HTTP downgrade
 /// or a github.com/api.github.com/foreign target fails closed. Each hop uses a
 /// fresh session with fixed headers, so no authorization or cookie state can
-/// cross hosts. Every WinHTTP phase has a timeout and the whole call has
-/// [`HTTPS_TOTAL_DEADLINE`]. A final non-200 status is returned as data for the
-/// caller to reject.
+/// cross hosts. Every blocking WinHTTP phase is capped to the time left before
+/// one shared [`HTTPS_TOTAL_DEADLINE`] created here, so resolve, connect, send,
+/// response headers, body reads and both hops draw from the same budget. A
+/// final non-200 status is returned as data for the caller to reject.
 pub fn https_get(url: &str) -> Result<HttpsResponse, UpdateSupportError> {
+    let budget = RequestBudget::start(Instant::now());
     let mut target = parse_target(url)?;
     let mut hops_used = 0usize;
     loop {
-        let response = request_once(&target)?;
+        let response = request_once(&target, budget)?;
         let Some(next) = redirect_target(
             &target,
             hops_used,
@@ -465,6 +467,41 @@ pub fn https_get(url: &str) -> Result<HttpsResponse, UpdateSupportError> {
     }
 }
 
+/// One wall-clock budget shared by every phase and redirect hop of a request.
+#[derive(Clone, Copy, Debug)]
+struct RequestBudget {
+    deadline: Instant,
+}
+
+impl RequestBudget {
+    /// Starts the single request budget at now.
+    fn start(now: Instant) -> Self {
+        Self {
+            deadline: now + HTTPS_TOTAL_DEADLINE,
+        }
+    }
+
+    /// Returns the time left, or fails closed once the deadline is reached.
+    ///
+    /// A zero or negative remainder is an expiration, never an infinite
+    /// budget.
+    fn remaining(self, now: Instant) -> Result<Duration, UpdateSupportError> {
+        self.deadline
+            .checked_duration_since(now)
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(UpdateSupportError::DeadlineExceeded)
+    }
+
+    /// Caps one WinHTTP phase timeout to the remaining budget in milliseconds.
+    ///
+    /// The result is always positive so a sub-millisecond remainder becomes a
+    /// 1 ms timeout instead of WinHTTP's "no timeout" value.
+    fn phase_timeout_ms(self, configured_ms: i32, now: Instant) -> Result<i32, UpdateSupportError> {
+        let remaining_ms = i32::try_from(self.remaining(now)?.as_millis()).unwrap_or(i32::MAX);
+        Ok(configured_ms.min(remaining_ms.max(1)))
+    }
+}
+
 /// Result of one HTTPS exchange before any redirect decision.
 struct RawResponse {
     status: u16,
@@ -477,7 +514,12 @@ fn is_redirect_status(status: u16) -> bool {
 }
 
 /// Performs exactly one HTTPS GET for an already validated target.
-fn request_once(target: &Target) -> Result<RawResponse, UpdateSupportError> {
+///
+/// Every blocking phase first caps its WinHTTP timeout to the shared budget and
+/// the budget is checked again after the call, so a slow phase cannot overrun
+/// the request deadline.
+fn request_once(target: &Target, budget: RequestBudget) -> Result<RawResponse, UpdateSupportError> {
+    budget.remaining(Instant::now())?;
     let agent = wide(USER_AGENT);
     // SAFETY: the agent string is NUL-terminated and no proxy arguments are
     // passed; the returned session handle is null on failure and owned below.
@@ -493,19 +535,9 @@ fn request_once(target: &Target) -> Result<RawResponse, UpdateSupportError> {
     if session.0.is_null() {
         return Err(last_winhttp("WinHttpOpen"));
     }
-    // SAFETY: the session handle is live; all four timeouts are positive.
-    let timeouts = unsafe {
-        WinHttpSetTimeouts(
-            session.0,
-            RESOLVE_TIMEOUT_MS,
-            CONNECT_TIMEOUT_MS,
-            SEND_TIMEOUT_MS,
-            RECEIVE_TIMEOUT_MS,
-        )
-    };
-    if timeouts == 0 {
-        return Err(last_winhttp("WinHttpSetTimeouts"));
-    }
+    // Cap resolve and connect to the budget before the name resolution and
+    // the TCP/TLS connection start.
+    set_session_timeouts(&session, budget)?;
 
     let host = wide(&target.host);
     // SAFETY: the session handle is live, the host is NUL-terminated and the
@@ -516,6 +548,7 @@ fn request_once(target: &Target) -> Result<RawResponse, UpdateSupportError> {
     if connect.0.is_null() {
         return Err(last_winhttp("WinHttpConnect"));
     }
+    budget.remaining(Instant::now())?;
 
     let verb = wide("GET");
     let object = wide(&target.object);
@@ -585,16 +618,21 @@ fn request_once(target: &Target) -> Result<RawResponse, UpdateSupportError> {
         return Err(last_winhttp("WinHttpAddRequestHeaders"));
     }
 
+    // Tighten send and receive to the remaining budget before the request is
+    // written and the response headers are awaited.
+    set_session_timeouts(&session, budget)?;
     // SAFETY: the request handle is live; this is a body-less GET.
     let sent = unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) };
     if sent == 0 {
         return Err(last_winhttp("WinHttpSendRequest"));
     }
+    budget.remaining(Instant::now())?;
     // SAFETY: the request handle is live and no context is needed.
     let received = unsafe { WinHttpReceiveResponse(request.0, null_mut()) };
     if received == 0 {
         return Err(last_winhttp("WinHttpReceiveResponse"));
     }
+    budget.remaining(Instant::now())?;
 
     let status = query_status(&request)?;
     let status = u16::try_from(status).map_err(|_| UpdateSupportError::InvalidStatus { status })?;
@@ -603,12 +641,35 @@ fn request_once(target: &Target) -> Result<RawResponse, UpdateSupportError> {
     } else {
         None
     };
-    let body = read_body(&request)?;
+    let body = read_body(&request, &session, budget)?;
     Ok(RawResponse {
         status,
         location,
         body,
     })
+}
+
+/// Applies the shared budget to every WinHTTP phase timeout.
+///
+/// The configured per-phase values are ceilings: the actual timeout is the
+/// smaller of that ceiling and the time left before the request deadline, so a
+/// single budget bounds resolve, connect, send and receive across both hops.
+fn set_session_timeouts(
+    session: &Session,
+    budget: RequestBudget,
+) -> Result<(), UpdateSupportError> {
+    let now = Instant::now();
+    let resolve = budget.phase_timeout_ms(RESOLVE_TIMEOUT_MS, now)?;
+    let connect = budget.phase_timeout_ms(CONNECT_TIMEOUT_MS, now)?;
+    let send = budget.phase_timeout_ms(SEND_TIMEOUT_MS, now)?;
+    let receive = budget.phase_timeout_ms(RECEIVE_TIMEOUT_MS, now)?;
+    // SAFETY: the session handle is live and all four timeouts are positive
+    // and capped to the shared budget.
+    let applied = unsafe { WinHttpSetTimeouts(session.0, resolve, connect, send, receive) };
+    if applied == 0 {
+        return Err(last_winhttp("WinHttpSetTimeouts"));
+    }
+    Ok(())
 }
 
 /// Reads the Location header of a redirect response.
@@ -773,13 +834,17 @@ fn query_status(request: &Request) -> Result<u32, UpdateSupportError> {
     Ok(status)
 }
 
-fn read_body(request: &Request) -> Result<Vec<u8>, UpdateSupportError> {
-    let deadline = Instant::now() + HTTPS_TOTAL_DEADLINE;
+fn read_body(
+    request: &Request,
+    session: &Session,
+    budget: RequestBudget,
+) -> Result<Vec<u8>, UpdateSupportError> {
     let mut body = Vec::new();
     loop {
-        if Instant::now() >= deadline {
-            return Err(UpdateSupportError::DeadlineExceeded);
-        }
+        // Each data-available/read pair is its own blocking phase: cap the
+        // receive timeout to the remaining budget and check it again after.
+        set_session_timeouts(session, budget)?;
+        budget.remaining(Instant::now())?;
         let mut available: u32 = 0;
         // SAFETY: the request handle is live and the output size is written
         // only on success.
@@ -787,6 +852,7 @@ fn read_body(request: &Request) -> Result<Vec<u8>, UpdateSupportError> {
         if queried == 0 {
             return Err(last_winhttp("WinHttpQueryDataAvailable"));
         }
+        budget.remaining(Instant::now())?;
         if available == 0 {
             return Ok(body);
         }
@@ -800,6 +866,8 @@ fn read_body(request: &Request) -> Result<Vec<u8>, UpdateSupportError> {
             .unwrap_or(usize::MAX)
             .min(remaining);
         let mut chunk = vec![0u8; wanted];
+        set_session_timeouts(session, budget)?;
+        budget.remaining(Instant::now())?;
         let mut read: u32 = 0;
         // SAFETY: the request handle is live, the buffer is allocated for
         // exactly wanted bytes and the count is written only on success.
@@ -814,6 +882,7 @@ fn read_body(request: &Request) -> Result<Vec<u8>, UpdateSupportError> {
         if loaded == 0 {
             return Err(last_winhttp("WinHttpReadData"));
         }
+        budget.remaining(Instant::now())?;
         if read == 0 {
             return Ok(body);
         }
@@ -986,6 +1055,82 @@ mod tests {
             Err(UpdateSupportError::UrlRejected(reason)) => reason,
             other => panic!("expected UrlRejected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn one_budget_covers_all_phases_and_redirect_hops() {
+        let start = Instant::now();
+        let budget = RequestBudget::start(start);
+        assert_eq!(budget.remaining(start).unwrap(), HTTPS_TOTAL_DEADLINE);
+        assert_eq!(
+            budget.remaining(start + Duration::from_secs(100)),
+            Ok(Duration::from_secs(20))
+        );
+        // The redirect hop reuses the same budget instead of restarting it.
+        assert_eq!(
+            budget.remaining(start + Duration::from_secs(119)),
+            Ok(Duration::from_secs(1)),
+            "a hop must not reset the shared deadline"
+        );
+    }
+
+    #[test]
+    fn expired_budget_fails_closed() {
+        let start = Instant::now();
+        let budget = RequestBudget::start(start);
+        assert!(matches!(
+            budget.remaining(start + HTTPS_TOTAL_DEADLINE),
+            Err(UpdateSupportError::DeadlineExceeded)
+        ));
+        assert!(matches!(
+            budget.remaining(start + HTTPS_TOTAL_DEADLINE + Duration::from_millis(1)),
+            Err(UpdateSupportError::DeadlineExceeded)
+        ));
+        assert!(matches!(
+            budget.phase_timeout_ms(
+                SEND_TIMEOUT_MS,
+                start + HTTPS_TOTAL_DEADLINE + Duration::from_millis(1)
+            ),
+            Err(UpdateSupportError::DeadlineExceeded)
+        ));
+    }
+
+    #[test]
+    fn phase_timeout_is_capped_to_the_remaining_budget() {
+        let start = Instant::now();
+        let budget = RequestBudget::start(start);
+        assert_eq!(
+            budget.phase_timeout_ms(SEND_TIMEOUT_MS, start).unwrap(),
+            SEND_TIMEOUT_MS
+        );
+        assert_eq!(
+            budget
+                .phase_timeout_ms(
+                    SEND_TIMEOUT_MS,
+                    start + HTTPS_TOTAL_DEADLINE - Duration::from_secs(5)
+                )
+                .unwrap(),
+            5_000
+        );
+        assert_eq!(
+            budget
+                .phase_timeout_ms(
+                    RECEIVE_TIMEOUT_MS,
+                    start + HTTPS_TOTAL_DEADLINE - Duration::from_secs(1)
+                )
+                .unwrap(),
+            1_000
+        );
+        // A sub-millisecond budget still produces a positive timeout.
+        assert_eq!(
+            budget
+                .phase_timeout_ms(
+                    SEND_TIMEOUT_MS,
+                    start + HTTPS_TOTAL_DEADLINE - Duration::from_micros(500)
+                )
+                .unwrap(),
+            1
+        );
     }
 
     fn github_target() -> Target {
