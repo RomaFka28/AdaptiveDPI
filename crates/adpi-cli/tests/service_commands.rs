@@ -401,20 +401,31 @@ fn a_non_service_command_does_not_call_the_runner() {
 mod windivert_verifier_location {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use adpi_cli::resolve_windivert_verifier_script_for_test;
     use adpi_win::installer_windows::{set_dacl_sddl, INSTALL_ROOT_SDDL};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+    /// Test-only DACL that grants delete/write back to the test process.
+    const CLEANUP_SDDL: &str = "D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)";
+
     struct TempRoot(PathBuf);
 
     impl TempRoot {
         fn new(tag: &str) -> Self {
+            // The clock nonce keeps the name unique even when Windows recycles
+            // a pid and a protected directory leaked from an earlier run.
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "adpi-verifier-location-{tag}-{}-{}",
+                "adpi-verifier-location-{tag}-{}-{}-{}",
                 std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
+                NEXT.fetch_add(1, Ordering::Relaxed),
+                nonce
             ));
             std::fs::create_dir_all(&path).expect("temp root");
             Self(path)
@@ -423,7 +434,33 @@ mod windivert_verifier_location {
 
     impl Drop for TempRoot {
         fn drop(&mut self) {
+            // A protected DACL denies DELETE to a non-elevated test process,
+            // so plain remove_dir_all silently leaks the directory. Restore a
+            // writable DACL on every synthetic node before removing it.
+            relax_dacl(&self.0);
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn relax_dacl(path: &Path) {
+        let _ = set_dacl_sddl(path, CLEANUP_SDDL);
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            // Junctions are test fixtures: never follow or relax their target.
+            let Ok(metadata) = std::fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                relax_dacl(&child);
+            } else {
+                let _ = set_dacl_sddl(&child, CLEANUP_SDDL);
+            }
         }
     }
 
