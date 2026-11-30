@@ -17,6 +17,7 @@
 //! the product: the live gate checks the service name and the config version
 //! against the run inputs, while `filter_id` stays an evidence input only.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -60,9 +61,20 @@ pub struct StatusSnapshot {
     pub queue_drops: u64,
     /// Real strategy switches.
     pub strategy_switches: u64,
+    /// Full `metrics.snapshot.counters` map, including `pipeline.injected`
+    /// and `pipeline.direct`. Missing keys are read as zero so an older
+    /// producer that only reports `pipeline.direct` still parses.
+    #[serde(default)]
+    pub counters: BTreeMap<String, u64>,
 }
 
 impl StatusSnapshot {
+    /// Reads one named pipeline counter, defaulting to zero when absent.
+    #[must_use]
+    pub fn counter(&self, name: &str) -> u64 {
+        self.counters.get(name).copied().unwrap_or(0)
+    }
+
     /// True when the document reports an attached pipeline.
     #[must_use]
     pub fn is_attached(&self) -> bool {
@@ -280,6 +292,24 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
                 format!("status document has no usable count field 'metrics.snapshot.{name}'")
             })
     };
+    // The real service keeps every named counter in this map, including
+    // `pipeline.injected` and `pipeline.direct`. Preserve it: the live gate
+    // needs a nonzero combined delta between the before/after samples, and
+    // unknown additive counters must not break parsing.
+    let mut counters = BTreeMap::new();
+    if let Some(map) = snapshot.get("counters") {
+        let map = map.as_object().ok_or_else(|| {
+            "status document has no usable object field 'metrics.snapshot.counters'".to_owned()
+        })?;
+        for (name, value) in map {
+            let count = value.as_u64().ok_or_else(|| {
+                format!(
+                    "status document has no usable count field 'metrics.snapshot.counters.{name}'"
+                )
+            })?;
+            counters.insert(name.clone(), count);
+        }
+    }
     Ok(StatusSnapshot {
         service: text_field("service")?,
         state: text_field("state")?,
@@ -290,6 +320,7 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
         fail_open: count_field("fail_open")?,
         queue_drops: count_field("queue_drops")?,
         strategy_switches: count_field("strategy_switches")?,
+        counters,
     })
 }
 
@@ -339,7 +370,12 @@ mod tests {
                         "p95_micros": 200,
                         "max_micros": 300
                     },
-                    "counters": {"handshake.success": 10}
+                    "counters": {
+                        "handshake.success": 10,
+                        "pipeline.direct": 9,
+                        "pipeline.injected": 2,
+                        "pipeline.packets": 11
+                    }
                 }
             }
         })
@@ -361,6 +397,35 @@ mod tests {
         assert_eq!(snapshot.fail_open, 2);
         assert_eq!(snapshot.queue_drops, 3);
         assert_eq!(snapshot.strategy_switches, 0);
+        assert_eq!(snapshot.counter("pipeline.direct"), 9);
+        assert_eq!(snapshot.counter("pipeline.injected"), 2);
+        assert_eq!(snapshot.counter("pipeline.packets"), 11);
+        assert_eq!(snapshot.counter("missing"), 0);
+    }
+
+    /// Gated, read-only contract check against a real `adpi-cli status --json`
+    /// document captured in the gitignored live-evidence log. Nothing is
+    /// started, installed or written: set the variable to a log path to run.
+    /// Without the variable the test skips so the default suite stays hermetic.
+    #[test]
+    fn real_adpi_cli_status_document_parses_when_log_is_supplied() {
+        let Ok(path) = std::env::var("ADPI_WINDOW_REAL_STATUS_LOG") else {
+            eprintln!("skip: ADPI_WINDOW_REAL_STATUS_LOG is not set");
+            return;
+        };
+        let log = std::fs::read_to_string(&path).expect("read the supplied status log");
+        let line = log
+            .lines()
+            .find_map(|line| line.split_once("status: ").map(|(_, json)| json))
+            .expect("a `status:` line in the supplied log");
+        let snapshot = parse_status_document(line).expect("real status document");
+        assert_eq!(snapshot.service, STATUS_SERVICE_NAME);
+        assert_eq!(snapshot.state, "running");
+        assert!(snapshot.is_attached());
+        assert_eq!(snapshot.config_version, 1);
+        assert_eq!(snapshot.success, 0);
+        assert_eq!(snapshot.counter("pipeline.direct"), 9);
+        assert_eq!(snapshot.counter("pipeline.injected"), 0);
     }
 
     #[test]

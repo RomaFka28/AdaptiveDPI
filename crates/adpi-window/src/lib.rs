@@ -25,6 +25,12 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+// The live parse path is a test-only capability. Release packaging never
+// enables the feature; this makes `--features live-mode --release` fail at
+// compile time instead of shipping an elevated window entrypoint.
+#[cfg(all(feature = "live-mode", not(debug_assertions)))]
+compile_error!("live-mode is a test-only feature; release packaging must not enable it");
+
 pub mod cli;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -68,19 +74,21 @@ pub use orchestrator::ProductionInstallRecord;
 #[cfg(windows)]
 pub use orchestrator::ProductionVerifier;
 pub use orchestrator::{
-    run_live, run_preflight, validated_install_paths, ElevationCheck, InstallPaths,
-    InstallRecordCheck, LiveError, LiveOutcome, Ports, PreflightError, PreflightReport,
-    VerifierCheck,
+    preflight_document, run_live, run_preflight, validated_install_paths, ElevationCheck,
+    InstallPaths, InstallRecordCheck, LiveError, LiveOutcome, Ports, PreflightError,
+    PreflightReport, VerifierCheck,
 };
 pub use probe::{ProbeReport, ProbeRequest, ProbeRunner};
 pub use spec::{
-    check_use_path, discover_repository_root, parse, revalidate_use_path, validate_probe_args,
-    ArgError, Invocation, Mode, WindowSpec, COMMIT_HEX_LEN, ENV_PREFIX, HASH_HEX_LEN,
-    LIVE_DISABLED_MESSAGE, LIVE_OPT_IN_ENV, MAX_COMMAND_TIMEOUT_MS, MAX_PROBE_ARGS,
+    check_use_path, discover_repository_root, live_opt_in_available, parse, revalidate_use_path,
+    validate_probe_args, ArgError, Invocation, Mode, WindowSpec, COMMIT_HEX_LEN, ENV_PREFIX,
+    HASH_HEX_LEN, LIVE_DISABLED_MESSAGE, LIVE_OPT_IN_ENV, MAX_COMMAND_TIMEOUT_MS, MAX_PROBE_ARGS,
     MAX_PROBE_ARG_BYTES, MAX_WINDOW_ID_BYTES, MIN_COMMAND_TIMEOUT_MS, MIN_PROBE_TIMEOUT_MS,
     NONCE_HEX_LEN, PROBE_ARGS_ENV,
 };
-pub use state::{StateReader, WindivertState, WINDIVERT_SERVICE_NAME};
+pub use state::{
+    ServiceObservation, ServiceStartType, StateReader, WindivertState, WINDIVERT_SERVICE_NAME,
+};
 pub use status::{
     CliStatusSampler, StatusAttempt, StatusPoll, StatusSampler, StatusSnapshot, STATUS_SERVICE_NAME,
 };

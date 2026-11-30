@@ -12,6 +12,8 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_PREFLIGHT: u8 = 3;
 const EXIT_WINDOW: u8 = 4;
 const EXIT_ELEVATION: u8 = 5;
+/// Preflight ran successfully but the machine is not ready for a window.
+const EXIT_NOT_READY: u8 = 6;
 
 const USAGE: &str = "\
 adpi-window - one AdaptiveDPI live maintenance window
@@ -45,8 +47,14 @@ Optional:
   --help                          print this text
 
 Modes:
-  preflight (default)  read-only: hashes, paths, install record and WinDivert state
+  preflight (default)  read-only: hashes, paths, WinDivert/AdaptiveDPI service
+                       state, install record and output-dir freshness
   live                 disabled until phase 2; preflight only
+
+Preflight prints a JSON document with a `ready` flag and exits 6 when a
+readiness condition fails (existing output directory, install record or
+AdaptiveDPI service). Other diagnostics use exit 2 (arguments), 3 (preflight
+error), 5 (elevation) and 4 (failed window).
 
 All paths must be absolute, ASCII and outside the repository. The output
 directory must not exist; it is created exclusively with a protected DACL.
@@ -55,6 +63,15 @@ does not build anything and never runs Cargo. The probe runs in a Windows job
 object with kill-on-close; pending evidence is published as final only after
 successful cleanup.
 ";
+
+/// Exit code for a completed preflight document.
+fn preflight_exit_code(report: &adpi_window::PreflightReport) -> ExitCode {
+    if report.ready {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_NOT_READY)
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -121,38 +138,23 @@ fn window_environment() -> Result<BTreeMap<String, String>, CliFailure> {
 #[cfg(windows)]
 fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     use adpi_window::{
-        run_live, run_preflight, CliStatusSampler, CngHasher, JobProbeRunner, Ports,
-        ProcessCliRunner, ProductionInstallRecord, ProtectedStaging, ScmStateReader,
+        preflight_document, run_live, run_preflight, CliStatusSampler, CngHasher, JobProbeRunner,
+        Ports, ProcessCliRunner, ProductionInstallRecord, ProtectedStaging, ScmStateReader,
         TokenElevation,
     };
 
     let hasher = CngHasher;
     let state = ScmStateReader::windivert();
+    let adpi_state = ScmStateReader::new(adpi_window::STATUS_SERVICE_NAME);
     let verifier = adpi_window::ProductionVerifier;
     let record = ProductionInstallRecord;
 
     if spec.mode == Mode::Preflight {
-        let report = run_preflight(spec, &hasher, &state, &verifier, &record)
+        let report = run_preflight(spec, &hasher, &state, &adpi_state, &verifier, &record)
             .map_err(|error| CliFailure::new(EXIT_PREFLIGHT, error.to_string()))?;
-        let document = serde_json::json!({
-            "schema_version": 1,
-            "mode": "preflight",
-            "window_id": spec.window_id,
-            "commit": spec.commit,
-            "windivert": report.windivert.as_str(),
-            "observed_unix_ms": report.observed_unix_ms,
-            "binary_sha256": spec.binary_sha256,
-            "windivert_zip_sha256": spec.windivert_zip_sha256,
-            "probe_sha256": spec.probe_sha256,
-            "cli_sha256": spec.cli_sha256,
-            "transitions": [{
-                "step": "pre_window",
-                "windivert": report.windivert.as_str(),
-                "unix_ms": report.observed_unix_ms,
-            }],
-        });
+        let document = preflight_document(spec, &report);
         println!("{document}");
-        return Ok(ExitCode::SUCCESS);
+        return Ok(preflight_exit_code(&report));
     }
 
     let nonce = match &spec.nonce {
@@ -176,6 +178,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     let ports = Ports {
         hasher: &hasher,
         state: &state,
+        adpi_state: &adpi_state,
         elevation: &elevation,
         verifier: &verifier,
         cli: &cli,
@@ -216,12 +219,35 @@ fn map_live_error(error: LiveError) -> CliFailure {
         LiveError::Staging(_) | LiveError::Evidence(_) => {
             CliFailure::new(EXIT_WINDOW, error.to_string())
         }
+        LiveError::LiveDisabled(_) => CliFailure::new(EXIT_USAGE, error.to_string()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{run, EXIT_USAGE};
+    use std::process::ExitCode;
+
+    use super::{preflight_exit_code, run, EXIT_NOT_READY, EXIT_USAGE};
+    use adpi_window::{PreflightReport, ServiceObservation, WindivertState};
+
+    #[test]
+    fn not_ready_preflight_has_a_distinct_exit_code() {
+        let observation = ServiceObservation::new(WindivertState::Running);
+        let mut report = PreflightReport {
+            windivert: observation,
+            pre_existing_install: false,
+            output_dir_exists: false,
+            adpi_service: WindivertState::Absent,
+            ready: true,
+            not_ready_reason: None,
+            observed_unix_ms: 1,
+        };
+        assert_eq!(preflight_exit_code(&report), ExitCode::SUCCESS);
+        report.ready = false;
+        report.not_ready_reason = Some("output directory already exists".to_owned());
+        assert_eq!(preflight_exit_code(&report), ExitCode::from(EXIT_NOT_READY));
+        assert_ne!(EXIT_NOT_READY, EXIT_USAGE);
+    }
 
     /// `--mode live` fails closed at the CLI entry: parse rejects it before
     /// any hashing, staging, elevation check or child process, with the

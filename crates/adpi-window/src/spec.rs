@@ -85,12 +85,24 @@ const FLAG_ENV: &[(&str, &str)] = &[
 /// until phase 2, so the 07:00 window runs preflight only.
 pub const LIVE_DISABLED_MESSAGE: &str = "live mode is disabled until phase 2; preflight only";
 
-/// Debug-only test opt-in that lets unit tests exercise the live parse path.
+/// Test-build opt-in that lets unit tests exercise the live parse path.
 ///
-/// The value must be exactly `1`. Release builds never honor it: without
-/// `debug_assertions` live mode is unconditionally rejected before any side
-/// effect, so no install/start/status/probe/stop/uninstall call can occur.
+/// The value must be exactly `1`, and [`crate::live_opt_in_available`] must
+/// be true for this build. Release packaging enables neither the `live-mode`
+/// Cargo feature nor a test harness, so live mode is rejected before any side
+/// effect in every shipped binary.
 pub const LIVE_OPT_IN_ENV: &str = "ADPI_WINDOW_ALLOW_LIVE";
+
+/// True only in a test harness or when the explicit `live-mode` feature is on.
+///
+/// Release packaging builds without `cfg(test)` and without the feature, so
+/// this predicate is false there even if the opt-in variable is set. A release
+/// build that tries to enable the feature is rejected at compile time (see
+/// `compile_error!` in `lib.rs`).
+#[must_use]
+pub const fn live_opt_in_available() -> bool {
+    cfg!(any(test, feature = "live-mode"))
+}
 
 /// Requested window mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +112,8 @@ pub enum Mode {
     Preflight,
     /// Full maintenance window; requires elevation and performs the
     /// install/probe/cleanup sequence. Parse rejects it until phase 2
-    /// unless the debug-only [`LIVE_OPT_IN_ENV`] opt-in is set.
+    /// unless the [`LIVE_OPT_IN_ENV`] opt-in is set in a test build or with
+    /// the `live-mode` feature.
     Live,
 }
 
@@ -370,23 +383,17 @@ pub fn validate_probe_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Debug-only gate for `--mode live`.
+/// Test/feature gate for `--mode live`.
 ///
-/// Unit tests set `ADPI_WINDOW_ALLOW_LIVE=1` to exercise the live parse
-/// path. Release builds always return false, so `--mode live` fails closed
+/// Unit tests set `ADPI_WINDOW_ALLOW_LIVE=1` to exercise the live parse path.
+/// Release packaging has neither `cfg(test)` nor the `live-mode` feature, so
+/// this always returns false in a shipped binary: `--mode live` fails closed
 /// before hashing, staging, elevation or any CLI call.
 fn live_opt_in(environment: &BTreeMap<String, String>) -> bool {
-    #[cfg(debug_assertions)]
-    {
-        environment
+    live_opt_in_available()
+        && environment
             .get(LIVE_OPT_IN_ENV)
             .is_some_and(|value| value == "1")
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        let _ = environment;
-        false
-    }
 }
 
 fn missing_value(flag: &str) -> String {
@@ -924,9 +931,9 @@ mod tests {
         );
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    fn live_opt_in_is_debug_only() {
+    fn live_opt_in_is_test_build_only() {
+        assert!(super::live_opt_in_available());
         let mut args = base_args();
         args.push("--mode".to_owned());
         args.push("live".to_owned());
@@ -945,10 +952,13 @@ mod tests {
 
     #[test]
     fn live_opt_in_absent_env_is_always_disabled() {
-        // The predicate release builds evaluate: without the opt-in variable
-        // live is unreachable, so `--mode live` can never reach hashing,
-        // staging, elevation or any CLI call.
+        // Even where the build could honor the opt-in, an absent or wrong
+        // variable leaves `--mode live` unreachable: no hashing, staging,
+        // elevation or CLI call can follow.
         assert!(!super::live_opt_in(&BTreeMap::new()));
+        let mut environment = BTreeMap::new();
+        environment.insert(super::LIVE_OPT_IN_ENV.to_owned(), "yes".to_owned());
+        assert!(!super::live_opt_in(&environment));
     }
 
     #[test]

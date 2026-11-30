@@ -16,17 +16,19 @@ use crate::evidence::{
 };
 use crate::hash::FileHasher;
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
-use crate::spec::{revalidate_use_path, WindowSpec};
-use crate::state::{StateReader, WindivertState};
+use crate::spec::{revalidate_use_path, WindowSpec, LIVE_DISABLED_MESSAGE};
+use crate::state::{ServiceObservation, StateReader, WindivertState};
 use crate::status::{StatusAttempt, StatusSampler, StatusSnapshot, STATUS_SERVICE_NAME};
-use crate::text::{monotonic_next, parse_hex_exact, sanitize, unix_now_ms};
+use crate::text::{display_path, monotonic_next, parse_hex_exact, sanitize, unix_now_ms};
 
 /// Ports used by the orchestrator.
 pub struct Ports<'a> {
     /// File hashing.
     pub hasher: &'a dyn FileHasher,
-    /// Read-only WinDivert state.
+    /// Read-only WinDivert state, start type and image path.
     pub state: &'a dyn StateReader,
+    /// Read-only AdaptiveDPI service state for preflight readiness.
+    pub adpi_state: &'a dyn StateReader,
     /// Token elevation check.
     pub elevation: &'a dyn ElevationCheck,
     /// WinDivert verifier script and protected root check.
@@ -232,14 +234,24 @@ pub fn validated_install_paths(spec: &WindowSpec) -> Result<InstallPaths, Prefli
 }
 
 /// Successful preflight.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreflightReport {
-    /// Baseline WinDivert state.
-    pub windivert: WindivertState,
+    /// Baseline WinDivert state, start type and image path.
+    pub windivert: ServiceObservation,
     /// True when the CLI install record already exists, so an uncertain
     /// (timed-out) install must not uninstall: the service may be
     /// pre-existing and must never be removed by this window.
     pub pre_existing_install: bool,
+    /// True when `spec.output_dir` already exists; the window needs a fresh
+    /// exclusive staging tree and must never reuse residue.
+    pub output_dir_exists: bool,
+    /// Observed state of the AdaptiveDPI service; a pre-window service means
+    /// this window cannot own a clean install.
+    pub adpi_service: WindivertState,
+    /// True when every read-only readiness condition holds.
+    pub ready: bool,
+    /// Precise, semicolon-separated reasons when `ready` is false.
+    pub not_ready_reason: Option<String>,
     /// Observation time, Unix milliseconds.
     pub observed_unix_ms: u64,
 }
@@ -274,6 +286,8 @@ pub enum PreflightError {
     Record(String),
     /// The attested binary is not the source the CLI install copies.
     InstallSource(String),
+    /// Every read succeeded but the machine is not ready for a window.
+    NotReady(String),
 }
 
 impl fmt::Display for PreflightError {
@@ -293,6 +307,7 @@ impl fmt::Display for PreflightError {
             Self::State(message) => write!(formatter, "WinDivert state: {message}"),
             Self::Record(message) => write!(formatter, "install record: {message}"),
             Self::InstallSource(message) => write!(formatter, "{message}"),
+            Self::NotReady(message) => write!(formatter, "not ready: {message}"),
         }
     }
 }
@@ -313,6 +328,8 @@ pub enum LiveError {
     Staging(String),
     /// Evidence could not be written or published.
     Evidence(String),
+    /// Live mode is not available in this build.
+    LiveDisabled(String),
 }
 
 impl fmt::Display for LiveError {
@@ -323,6 +340,7 @@ impl fmt::Display for LiveError {
             Self::Preflight(error) => write!(formatter, "{error}"),
             Self::Staging(message) => write!(formatter, "staging: {message}"),
             Self::Evidence(message) => write!(formatter, "evidence: {message}"),
+            Self::LiveDisabled(message) => write!(formatter, "{message}"),
         }
     }
 }
@@ -344,14 +362,20 @@ pub struct LiveOutcome {
 
 /// Verifies hashes and reads the baseline state without changing anything.
 ///
+/// Readiness needs a fresh output directory, no pre-existing install record
+/// and no AdaptiveDPI service; a foreign WinDivert driver is allowed because
+/// its state is journaled and restored. Every condition is reported in the
+/// document rather than hidden behind a bare success exit.
+///
 /// # Errors
 ///
-/// Returns [PreflightError] for an unreadable or mismatched file, or an
-/// unreadable WinDivert state.
+/// Returns [PreflightError] for an unreadable or mismatched file, an
+/// unreadable service state or an output directory that cannot be inspected.
 pub fn run_preflight(
     spec: &WindowSpec,
     hasher: &dyn FileHasher,
     state: &dyn StateReader,
+    adpi_state: &dyn StateReader,
     verifier: &dyn VerifierCheck,
     record: &dyn InstallRecordCheck,
 ) -> Result<PreflightReport, PreflightError> {
@@ -382,13 +406,87 @@ pub fn run_preflight(
     let windivert = state
         .read()
         .map_err(|message| PreflightError::State(sanitize(&message)))?;
+    let adpi_service = adpi_state
+        .read()
+        .map_err(|message| PreflightError::State(sanitize(&message)))?
+        .state;
     let pre_existing_install = record
         .is_installed()
         .map_err(|message| PreflightError::Record(sanitize(&message)))?;
+    let output_dir_exists = match fs::symlink_metadata(&spec.output_dir) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(PreflightError::Path(format!(
+                "the window output directory '{}' cannot be inspected: {error}",
+                display_path(&spec.output_dir)
+            )))
+        }
+    };
+    let mut reasons = Vec::new();
+    if output_dir_exists {
+        reasons.push(format!(
+            "output directory '{}' already exists",
+            display_path(&spec.output_dir)
+        ));
+    }
+    if pre_existing_install {
+        reasons.push("AdaptiveDPI install record already exists".to_owned());
+    }
+    if adpi_service != WindivertState::Absent {
+        reasons.push(format!(
+            "AdaptiveDPI service is '{}'; expected absent",
+            adpi_service
+        ));
+    }
+    let ready = reasons.is_empty();
     Ok(PreflightReport {
         windivert,
         pre_existing_install,
+        output_dir_exists,
+        adpi_service,
+        ready,
+        not_ready_reason: if ready {
+            None
+        } else {
+            Some(reasons.join("; "))
+        },
         observed_unix_ms: unix_now_ms(),
+    })
+}
+
+/// Machine-readable preflight document printed by the CLI.
+///
+/// The document is the contract for the 07:00 window: it carries every
+/// readiness input, the `ready` flag and a precise reason when not ready, so
+/// an operator never has to infer readiness from exit status alone.
+#[must_use]
+pub fn preflight_document(spec: &WindowSpec, report: &PreflightReport) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "mode": "preflight",
+        "window_id": spec.window_id,
+        "commit": spec.commit,
+        "windivert": report.windivert.state.as_str(),
+        "windivert_start_type": report.windivert.start_type.as_str(),
+        "windivert_image_path": report.windivert.image_path.as_deref(),
+        "adpi_service": report.adpi_service.as_str(),
+        "pre_existing_install": report.pre_existing_install,
+        "output_dir_exists": report.output_dir_exists,
+        "ready": report.ready,
+        "not_ready_reason": report.not_ready_reason,
+        "observed_unix_ms": report.observed_unix_ms,
+        "binary_sha256": spec.binary_sha256,
+        "windivert_zip_sha256": spec.windivert_zip_sha256,
+        "probe_sha256": spec.probe_sha256,
+        "cli_sha256": spec.cli_sha256,
+        "transitions": [{
+            "step": "pre_window",
+            "windivert": report.windivert.state.as_str(),
+            "start_type": report.windivert.start_type.as_str(),
+            "image_path": report.windivert.image_path.as_deref(),
+            "unix_ms": report.observed_unix_ms,
+        }],
     })
 }
 
@@ -426,6 +524,31 @@ pub fn run_live(
     ports: &Ports<'_>,
     nonce: &str,
 ) -> Result<LiveOutcome, LiveError> {
+    run_live_impl(spec, ports, nonce, true)
+}
+
+/// Internal entry for failure-injection tests that deliberately simulate a
+/// pre-existing install or an already-used output directory. Readiness is a
+/// precondition of the public entrypoint; the transition machinery itself is
+/// still exercised here with fakes.
+#[cfg(test)]
+pub(crate) fn run_live_for_test(
+    spec: &WindowSpec,
+    ports: &Ports<'_>,
+    nonce: &str,
+) -> Result<LiveOutcome, LiveError> {
+    run_live_impl(spec, ports, nonce, false)
+}
+
+fn run_live_impl(
+    spec: &WindowSpec,
+    ports: &Ports<'_>,
+    nonce: &str,
+    require_ready: bool,
+) -> Result<LiveOutcome, LiveError> {
+    if !crate::spec::live_opt_in_available() {
+        return Err(LiveError::LiveDisabled(LIVE_DISABLED_MESSAGE.to_owned()));
+    }
     parse_hex_exact(nonce, 16, "nonce").map_err(LiveError::Evidence)?;
 
     let elevated = ports
@@ -440,10 +563,16 @@ pub fn run_live(
         spec,
         ports.hasher,
         ports.state,
+        ports.adpi_state,
         ports.verifier,
         ports.record,
     )
     .map_err(LiveError::Preflight)?;
+    if require_ready && !preflight.ready {
+        return Err(LiveError::Preflight(PreflightError::NotReady(
+            preflight.not_ready_reason.clone().unwrap_or_default(),
+        )));
+    }
     // Read-only install-record proxy: only a missing record means no
     // installation existed before the window, so an uncertain (timed-out)
     // install may roll back. A present record may be pre-existing and must
@@ -455,9 +584,9 @@ pub fn run_live(
         .map_err(|error| LiveError::Staging(error.to_string()))?;
 
     let started_unix_ms = unix_now_ms().max(preflight.observed_unix_ms);
-    let mut transitions = vec![Transition::new(
+    let mut transitions = vec![Transition::from_observation(
         JournalStep::PreWindow,
-        preflight.windivert,
+        &preflight.windivert,
         preflight.observed_unix_ms,
     )];
     let mut counters = Counters::default();
@@ -470,6 +599,28 @@ pub fn run_live(
     let mut start_timed_out = false;
     let mut status_before: Option<StatusSnapshot> = None;
     let mut status_after: Option<StatusSnapshot> = None;
+
+    // The first pending document is on disk before any hash re-check, CLI
+    // call or state transition; every later checkpoint rewrites it.
+    macro_rules! progress {
+        ($label:expr) => {
+            write_progress(
+                &store,
+                spec,
+                nonce,
+                started_unix_ms,
+                $label,
+                &failure,
+                &counters,
+                &install_report,
+                &status_before,
+                &status_after,
+                &commands,
+                &transitions,
+            )?
+        };
+    }
+    progress!("before the first side effect");
 
     // Re-hash every input immediately before its first use: preflight hashes
     // prove the pins, but a swap between preflight and use must fail closed
@@ -559,23 +710,28 @@ pub fn run_live(
             &mut transitions,
             &mut failure,
         );
-        if let Some(state) = observed {
-            // The install never creates or starts the WinDivert driver
-            // service, so after install the SCM state must be unchanged from
-            // the pre-window baseline (Absent, NotRunning or Running alike).
+        if let Some(observed) = observed {
+            // The install never changes the WinDivert service: state, start
+            // type and image path must all match the pre-window journal.
             // Running is required only at after_start, once the attached
             // status document proves this window's pipeline.
-            if state != preflight.windivert {
+            if observed.state != preflight.windivert.state
+                || !observed.config_matches(&preflight.windivert)
+            {
                 set_failure(
                     &mut failure,
                     format!(
-                        "after install WinDivert state is '{state}'; expected unchanged pre-window baseline ('{}')",
-                        preflight.windivert
+                        "after install WinDivert observation is '{}' ({} / '{}'); expected unchanged pre-window baseline ('{}')",
+                        observed.state,
+                        observed.start_type,
+                        observed.image_path.as_deref().unwrap_or("absent"),
+                        preflight.windivert.state
                     ),
                 );
             }
         }
     }
+    progress!("after install");
 
     if install_applied && failure.is_none() {
         match run_cli(
@@ -603,6 +759,7 @@ pub fn run_live(
             );
         }
     }
+    progress!("after start");
 
     if started_service && failure.is_none() {
         if let Err(error) = verify_hash(
@@ -640,6 +797,7 @@ pub fn run_live(
             }
         }
     }
+    progress!("after status before probe");
     if started_service && failure.is_none() {
         match ports.probe.run(&ProbeRequest {
             program: spec.probe.clone(),
@@ -660,6 +818,7 @@ pub fn run_live(
             }
         }
     }
+    progress!("after probe");
     if started_service && failure.is_none() {
         let mut status_attempts = Vec::new();
         match ports.status.sample_once(&mut status_attempts) {
@@ -679,6 +838,7 @@ pub fn run_live(
             }
         }
     }
+    progress!("after status after probe");
 
     if started_service || start_timed_out {
         if let Err(step) = run_cli(
@@ -700,6 +860,7 @@ pub fn run_live(
         &mut transitions,
         &mut failure,
     );
+    progress!("after stop");
 
     // Never uninstall a pre-existing installation. Rollback is limited to an
     // install this window applied (including exit-0 with an unparsable
@@ -724,46 +885,44 @@ pub fn run_live(
         &mut transitions,
         &mut failure,
     );
-    if let Some(restored) = restored {
-        if restored != preflight.windivert {
+    if let Some(observed) = restored {
+        if observed.state != preflight.windivert.state
+            || !observed.config_matches(&preflight.windivert)
+        {
             set_failure(
                 &mut failure,
                 format!(
-                    "WinDivert state was '{}' before the window and '{}' after restore; manual restore is required",
-                    preflight.windivert, restored
+                    "WinDivert was '{}' ({} / '{}') before the window and '{}' ({} / '{}') after restore; manual restore is required",
+                    preflight.windivert.state,
+                    preflight.windivert.start_type,
+                    preflight.windivert.image_path.as_deref().unwrap_or("absent"),
+                    observed.state,
+                    observed.start_type,
+                    observed.image_path.as_deref().unwrap_or("absent")
                 ),
             );
         }
     }
+    progress!("after restore");
 
     let outcome = if failure.is_none() {
         Outcome::Pass
     } else {
         Outcome::Fail
     };
-    let evidence = Evidence {
-        schema_version: EVIDENCE_SCHEMA_VERSION,
-        window_id: spec.window_id.clone(),
-        nonce: nonce.to_owned(),
-        commit: spec.commit.clone(),
-        binary_sha256: spec.binary_sha256.clone(),
-        cli_sha256: spec.cli_sha256.clone(),
-        probe_sha256: spec.probe_sha256.clone(),
-        windivert_zip_sha256: spec.windivert_zip_sha256.clone(),
-        config_version: spec.config_version,
-        filter_id: spec.filter_id.clone(),
-        probe_args: spec.probe_args.clone(),
-        outcome,
-        failure: failure.clone(),
+    let evidence = build_evidence(
+        spec,
+        nonce,
         started_unix_ms,
-        finished_unix_ms: monotonic_next(last_ms(&transitions)),
-        counters,
-        install: install_report,
-        status_before,
-        status_after,
-        commands,
-        transitions,
-    };
+        outcome,
+        failure.clone(),
+        &counters,
+        &install_report,
+        &status_before,
+        &status_after,
+        &commands,
+        &transitions,
+    );
     let binding = RunBinding {
         window_id: &spec.window_id,
         nonce,
@@ -781,7 +940,7 @@ pub fn run_live(
         .map_err(|error| LiveError::Evidence(error.to_string()))?;
 
     let pending_path = store
-        .write_pending(&evidence)
+        .overwrite_pending(&evidence)
         .map_err(|error| LiveError::Evidence(error.to_string()))?;
     let final_path = if outcome == Outcome::Pass {
         Some(
@@ -800,6 +959,86 @@ pub fn run_live(
         final_path,
     })
 }
+#[allow(clippy::too_many_arguments)]
+fn build_evidence(
+    spec: &WindowSpec,
+    nonce: &str,
+    started_unix_ms: u64,
+    outcome: Outcome,
+    failure: Option<String>,
+    counters: &Counters,
+    install: &Option<InstallReportSummary>,
+    status_before: &Option<StatusSnapshot>,
+    status_after: &Option<StatusSnapshot>,
+    commands: &[CliCommandRecord],
+    transitions: &[Transition],
+) -> Evidence {
+    Evidence {
+        schema_version: EVIDENCE_SCHEMA_VERSION,
+        window_id: spec.window_id.clone(),
+        nonce: nonce.to_owned(),
+        commit: spec.commit.clone(),
+        binary_sha256: spec.binary_sha256.clone(),
+        cli_sha256: spec.cli_sha256.clone(),
+        probe_sha256: spec.probe_sha256.clone(),
+        windivert_zip_sha256: spec.windivert_zip_sha256.clone(),
+        config_version: spec.config_version,
+        filter_id: spec.filter_id.clone(),
+        probe_args: spec.probe_args.clone(),
+        outcome,
+        failure,
+        started_unix_ms,
+        finished_unix_ms: monotonic_next(last_ms(transitions)),
+        counters: *counters,
+        install: install.clone(),
+        status_before: status_before.clone(),
+        status_after: status_after.clone(),
+        commands: commands.to_vec(),
+        transitions: transitions.to_vec(),
+    }
+}
+
+/// Keeps the pending document current before and after every transition.
+///
+/// An interrupted process therefore leaves the last observed state on disk.
+/// The pending file is never a pass signal: only the final rename publishes.
+#[allow(clippy::too_many_arguments)]
+fn write_progress(
+    store: &EvidenceStore,
+    spec: &WindowSpec,
+    nonce: &str,
+    started_unix_ms: u64,
+    label: &str,
+    failure: &Option<String>,
+    counters: &Counters,
+    install: &Option<InstallReportSummary>,
+    status_before: &Option<StatusSnapshot>,
+    status_after: &Option<StatusSnapshot>,
+    commands: &[CliCommandRecord],
+    transitions: &[Transition],
+) -> Result<(), LiveError> {
+    let text = failure
+        .clone()
+        .unwrap_or_else(|| format!("window in progress: {label}"));
+    let evidence = build_evidence(
+        spec,
+        nonce,
+        started_unix_ms,
+        Outcome::Fail,
+        Some(text),
+        counters,
+        install,
+        status_before,
+        status_after,
+        commands,
+        transitions,
+    );
+    store
+        .overwrite_pending(&evidence)
+        .map_err(|error| LiveError::Evidence(error.to_string()))?;
+    Ok(())
+}
+
 /// One failed CLI step with its observed output and timing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StepFailure {
@@ -1034,9 +1273,9 @@ fn read_state(
     previous_ms: u64,
     transitions: &mut Vec<Transition>,
     failure: &mut Option<String>,
-) -> Option<WindivertState> {
-    let state = match reader.read() {
-        Ok(state) => state,
+) -> Option<ServiceObservation> {
+    let observed = match reader.read() {
+        Ok(observed) => observed,
         Err(message) => {
             set_failure(
                 failure,
@@ -1049,17 +1288,21 @@ fn read_state(
         }
     };
     // A backward wall clock may never invalidate otherwise valid evidence.
-    transitions.push(Transition::new(step, state, monotonic_next(previous_ms)));
-    if require_running && state != WindivertState::Running {
+    transitions.push(Transition::from_observation(
+        step,
+        &observed,
+        monotonic_next(previous_ms),
+    ));
+    if require_running && observed.state != WindivertState::Running {
         set_failure(
             failure,
             format!(
                 "{label} WinDivert state is '{}'; it must be running after install and start",
-                state
+                observed.state
             ),
         );
     }
-    Some(state)
+    Some(observed)
 }
 fn set_failure(failure: &mut Option<String>, message: impl Into<String>) {
     if failure.is_none() {
@@ -1126,12 +1369,12 @@ mod tests {
     use crate::evidence::{Outcome, StagingFactory, EVIDENCE_FINAL_FILE};
     use crate::hash::FileHasher;
     use crate::orchestrator::{
-        run_live, run_preflight, validated_install_paths, ElevationCheck, InstallRecordCheck,
-        LiveError, Ports, PreflightError, VerifierCheck,
+        preflight_document, run_live, run_live_for_test, run_preflight, validated_install_paths,
+        ElevationCheck, InstallRecordCheck, LiveError, Ports, PreflightError, VerifierCheck,
     };
     use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
     use crate::spec::{Mode, WindowSpec};
-    use crate::state::{StateReader, WindivertState};
+    use crate::state::{ServiceObservation, StateReader, WindivertState};
     use crate::status::{StatusAttempt, StatusPoll, StatusSampler, StatusSnapshot};
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1179,18 +1422,30 @@ mod tests {
     }
 
     impl StateReader for SequenceState {
-        fn read(&self) -> Result<WindivertState, String> {
+        fn read(&self) -> Result<ServiceObservation, String> {
             self.states
                 .borrow_mut()
                 .pop_front()
                 .unwrap_or(Ok(WindivertState::Running))
+                .map(ServiceObservation::new)
         }
     }
+
+    /// A read-only fake that always reports an absent AdaptiveDPI service.
+    struct AbsentState;
+
+    impl StateReader for AbsentState {
+        fn read(&self) -> Result<ServiceObservation, String> {
+            Ok(ServiceObservation::new(WindivertState::Absent))
+        }
+    }
+
+    const ABSENT_STATE: AbsentState = AbsentState;
 
     struct PanicState;
 
     impl StateReader for PanicState {
-        fn read(&self) -> Result<WindivertState, String> {
+        fn read(&self) -> Result<ServiceObservation, String> {
             panic!("live must check elevation before reading state")
         }
     }
@@ -1388,10 +1643,15 @@ mod tests {
 
     impl FakeStatus {
         fn attached(spec: &WindowSpec) -> Self {
-            let document = matching_doc(spec);
+            let mut before = matching_doc(spec);
+            before.counters.insert("pipeline.injected".to_owned(), 2);
+            before.counters.insert("pipeline.direct".to_owned(), 9);
+            let mut after = before.clone();
+            after.counters.insert("pipeline.injected".to_owned(), 4);
+            after.counters.insert("pipeline.direct".to_owned(), 14);
             Self {
-                polls: RefCell::new(vec![Ok(document.clone())].into()),
-                singles: RefCell::new(vec![Ok(document)].into()),
+                polls: RefCell::new(vec![Ok(before)].into()),
+                singles: RefCell::new(vec![Ok(after)].into()),
                 poll_calls: RefCell::new(0),
                 single_calls: RefCell::new(0),
             }
@@ -1490,6 +1750,7 @@ mod tests {
             fail_open: 0,
             queue_drops: 1,
             strategy_switches: 0,
+            counters: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1659,11 +1920,12 @@ mod tests {
             &spec,
             &FixedHasher(HASH),
             &SequenceState::running(1),
+            &ABSENT_STATE,
             &AcceptVerifier,
             &NO_RECORD,
         )
         .expect("preflight");
-        assert_eq!(report.windivert, WindivertState::Running);
+        assert_eq!(report.windivert.state, WindivertState::Running);
         assert!(!report.pre_existing_install);
         let _ = PanicElevation;
         assert!(!spec.output_dir.exists());
@@ -1676,6 +1938,7 @@ mod tests {
             &spec,
             &FixedHasher(HASH),
             &SequenceState::running(1),
+            &ABSENT_STATE,
             &AcceptVerifier,
             &WITH_RECORD,
         )
@@ -1685,12 +1948,130 @@ mod tests {
     }
 
     #[test]
+    fn ready_preflight_reports_every_readiness_input() {
+        let spec = spec(output_dir());
+        let report = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &AcceptVerifier,
+            &NO_RECORD,
+        )
+        .expect("preflight");
+        assert!(report.ready);
+        assert_eq!(report.not_ready_reason, None);
+        assert!(!report.output_dir_exists);
+        assert_eq!(report.adpi_service, WindivertState::Absent);
+        // A foreign WinDivert driver is allowed: its config is journaled.
+        assert_eq!(report.windivert.state, WindivertState::Running);
+
+        let document = preflight_document(&spec, &report);
+        assert_eq!(document["ready"], true);
+        assert_eq!(document["pre_existing_install"], false);
+        assert_eq!(document["output_dir_exists"], false);
+        assert_eq!(document["windivert"], "running");
+        assert_eq!(document["adpi_service"], "absent");
+        assert!(document["not_ready_reason"].is_null());
+    }
+
+    #[test]
+    fn not_ready_when_output_dir_already_exists() {
+        let output = output_dir();
+        std::fs::create_dir_all(&output).expect("pre-existing output directory");
+        let spec = spec(output);
+        let report = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &AcceptVerifier,
+            &NO_RECORD,
+        )
+        .expect("preflight");
+        assert!(!report.ready);
+        assert!(report.output_dir_exists);
+        let reason = report.not_ready_reason.as_deref().expect("reason");
+        assert!(reason.contains("output directory"), "{reason}");
+        assert!(reason.contains("already exists"), "{reason}");
+        let _ = std::fs::remove_dir_all(&spec.output_dir);
+    }
+
+    #[test]
+    fn not_ready_when_install_record_already_exists() {
+        let spec = spec(output_dir());
+        let report = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &AcceptVerifier,
+            &WITH_RECORD,
+        )
+        .expect("preflight");
+        assert!(!report.ready);
+        assert!(report.pre_existing_install);
+        let reason = report.not_ready_reason.as_deref().expect("reason");
+        assert!(reason.contains("install record already exists"), "{reason}");
+        let document = preflight_document(&spec, &report);
+        assert_eq!(document["ready"], false);
+        assert_eq!(document["pre_existing_install"], true);
+    }
+
+    #[test]
+    fn not_ready_when_adpi_service_is_present() {
+        for state in [WindivertState::Running, WindivertState::NotRunning] {
+            let spec = spec(output_dir());
+            let adpi_state = SequenceState::from(vec![Ok(state)]);
+            let report = run_preflight(
+                &spec,
+                &FixedHasher(HASH),
+                &SequenceState::running(1),
+                &adpi_state,
+                &AcceptVerifier,
+                &NO_RECORD,
+            )
+            .expect("preflight");
+            assert!(!report.ready);
+            assert_eq!(report.adpi_service, state);
+            let reason = report.not_ready_reason.as_deref().expect("reason");
+            assert!(reason.contains("AdaptiveDPI service"), "{reason}");
+            assert!(reason.contains(state.as_str()), "{reason}");
+            assert!(reason.contains("expected absent"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn not_ready_reasons_are_accumulated() {
+        let output = output_dir();
+        std::fs::create_dir_all(&output).expect("pre-existing output directory");
+        let spec = spec(output);
+        let adpi_state = SequenceState::from(vec![Ok(WindivertState::Running)]);
+        let report = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &adpi_state,
+            &AcceptVerifier,
+            &WITH_RECORD,
+        )
+        .expect("preflight");
+        assert!(!report.ready);
+        let reason = report.not_ready_reason.as_deref().expect("reason");
+        assert!(reason.contains("output directory"), "{reason}");
+        assert!(reason.contains("install record"), "{reason}");
+        assert!(reason.contains("AdaptiveDPI service"), "{reason}");
+        let _ = std::fs::remove_dir_all(&spec.output_dir);
+    }
+
+    #[test]
     fn unreadable_install_record_blocks_preflight() {
         let spec = spec(output_dir());
         let error = run_preflight(
             &spec,
             &FixedHasher(HASH),
             &SequenceState::running(1),
+            &ABSENT_STATE,
             &AcceptVerifier,
             &FailingRecord,
         )
@@ -1706,6 +2087,7 @@ mod tests {
             &spec,
             &FixedHasher(OTHER_HASH),
             &SequenceState::running(1),
+            &ABSENT_STATE,
             &AcceptVerifier,
             &NO_RECORD,
         )
@@ -1731,6 +2113,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -1760,6 +2143,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -1819,6 +2203,132 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    /// A CLI runner that observes the pending document at each side effect.
+    struct PendingObservingCli {
+        inner: FakeCli,
+        pending: PathBuf,
+        labels: RefCell<Vec<String>>,
+    }
+
+    impl CliRunner for PendingObservingCli {
+        fn run(&self, step: CliStep, timeout: Duration) -> Result<CliOutcome, CliError> {
+            let text = std::fs::read_to_string(&self.pending).expect("pending before side effect");
+            let document: serde_json::Value = serde_json::from_str(&text).expect("pending JSON");
+            self.labels
+                .borrow_mut()
+                .push(document["failure"].as_str().unwrap_or_default().to_owned());
+            self.inner.run(step, timeout)
+        }
+    }
+
+    /// A status sampler that also observes the pending document at each call.
+    struct PendingObservingStatus {
+        inner: FakeStatus,
+        pending: PathBuf,
+        labels: RefCell<Vec<String>>,
+    }
+
+    impl PendingObservingStatus {
+        fn observe(&self) {
+            let text = std::fs::read_to_string(&self.pending).expect("pending before status");
+            let document: serde_json::Value = serde_json::from_str(&text).expect("pending JSON");
+            self.labels
+                .borrow_mut()
+                .push(document["failure"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+
+    impl StatusSampler for PendingObservingStatus {
+        fn poll_until_attached(
+            &self,
+            timeout: Duration,
+            attempts: &mut Vec<StatusAttempt>,
+        ) -> Result<StatusPoll, String> {
+            self.observe();
+            self.inner.poll_until_attached(timeout, attempts)
+        }
+
+        fn sample_once(&self, attempts: &mut Vec<StatusAttempt>) -> Result<StatusSnapshot, String> {
+            self.observe();
+            self.inner.sample_once(attempts)
+        }
+    }
+
+    #[test]
+    fn pending_evidence_precedes_every_transition_and_only_rename_publishes() {
+        let output = output_dir();
+        let spec = spec(output);
+        let pending = spec
+            .output_dir
+            .join(format!("{}-{}", spec.window_id, NONCE))
+            .join(crate::evidence::EVIDENCE_PENDING_FILE);
+        assert!(!spec.output_dir.exists());
+        let cli = PendingObservingCli {
+            inner: FakeCli::ok(),
+            pending: pending.clone(),
+            labels: RefCell::new(Vec::new()),
+        };
+        let state = SequenceState::running(5);
+        let hasher = FixedHasher(HASH);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let probe = clean_probe();
+        let status = PendingObservingStatus {
+            inner: FakeStatus::attached(&spec),
+            pending,
+            labels: RefCell::new(Vec::new()),
+        };
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            record: &NO_RECORD,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        let labels = cli.labels.borrow();
+        assert_eq!(labels.len(), 4, "{labels:?}");
+        for (index, expected) in [
+            "before the first side effect",
+            "after install",
+            "after status after probe",
+            "after stop",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                labels[index].contains(expected),
+                "label {index}: '{}' does not contain '{expected}'",
+                labels[index]
+            );
+        }
+        drop(labels);
+        let status_labels = status.labels.borrow();
+        assert_eq!(status_labels.len(), 2, "{status_labels:?}");
+        assert!(
+            status_labels[0].contains("after start"),
+            "{status_labels:?}"
+        );
+        assert!(
+            status_labels[1].contains("after probe"),
+            "{status_labels:?}"
+        );
+        drop(status_labels);
+        assert!(outcome.final_path.is_some());
+        assert!(!outcome.pending_path.exists());
+        assert!(outcome
+            .final_path
+            .as_ref()
+            .is_some_and(|path| path.exists()));
+    }
+
     #[test]
     fn clean_machine_passes_with_unchanged_absent_after_install() {
         // A clean machine has no WinDivert before the window; the install
@@ -1843,6 +2353,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -1907,12 +2418,13 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
             probe: &probe,
             status: &status,
-            record: &WITH_RECORD,
+            record: &NO_RECORD,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -1941,6 +2453,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -1982,6 +2495,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2018,6 +2532,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2062,6 +2577,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2104,6 +2620,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2143,6 +2660,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2178,6 +2696,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2186,7 +2705,7 @@ mod tests {
             record: &WITH_RECORD,
             staging: &staging,
         };
-        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
         assert_eq!(cli.calls(), vec![CliStep::Install]);
         let failure = outcome.evidence.failure.as_deref().expect("failure");
@@ -2218,6 +2737,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2275,13 +2795,16 @@ mod tests {
         let mut waiting = matching_doc(&spec);
         waiting.pipeline = "control_only".to_owned();
         let attached = matching_doc(&spec);
+        let mut after = matching_doc(&spec);
+        after.counters.insert("pipeline.direct".to_owned(), 25);
         let status = FakeStatus::scripted(
             vec![Ok(waiting.clone()), Ok(waiting), Ok(attached)],
-            vec![Ok(matching_doc(&spec))],
+            vec![Ok(after)],
         );
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2356,6 +2879,7 @@ mod tests {
             let ports = Ports {
                 hasher: &hasher,
                 state: &state,
+                adpi_state: &ABSENT_STATE,
                 elevation: &elevation,
                 verifier: &verifier,
                 cli: &cli,
@@ -2388,6 +2912,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2432,6 +2957,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2490,6 +3016,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2525,6 +3052,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2562,6 +3090,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2594,6 +3123,7 @@ mod tests {
             &spec,
             &FixedHasher(HASH),
             &SequenceState::running(1),
+            &ABSENT_STATE,
             &AcceptVerifier,
             &NO_RECORD,
         )
@@ -2613,6 +3143,7 @@ mod tests {
             &spec,
             &FixedHasher(HASH),
             &SequenceState::running(1),
+            &ABSENT_STATE,
             &AcceptVerifier,
             &NO_RECORD,
         )
@@ -2672,6 +3203,7 @@ mod tests {
             &spec,
             &FixedHasher(HASH),
             &SequenceState::running(1),
+            &ABSENT_STATE,
             &AcceptVerifier,
             &NO_RECORD,
         )
@@ -2745,6 +3277,7 @@ mod tests {
             let ports = Ports {
                 hasher: &hasher,
                 state: &state,
+                adpi_state: &ABSENT_STATE,
                 elevation: &elevation,
                 verifier: &verifier,
                 cli: &cli,
@@ -2788,6 +3321,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2814,6 +3348,7 @@ mod tests {
             &spec,
             &FixedHasher(HASH),
             &SequenceState::running(1),
+            &ABSENT_STATE,
             &RejectVerifier,
             &NO_RECORD,
         )
@@ -2844,6 +3379,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2889,6 +3425,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2927,6 +3464,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &states,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2962,6 +3500,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -2996,6 +3535,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,
@@ -3005,7 +3545,11 @@ mod tests {
             staging: &staging,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("existing output");
-        assert!(matches!(error, LiveError::Staging(_)));
+        assert!(matches!(
+            error,
+            LiveError::Preflight(PreflightError::NotReady(_))
+        ));
+        assert!(error.to_string().contains("output directory"));
         assert!(cli.calls().is_empty());
         let _ = fs::remove_dir_all(output);
     }
@@ -3025,6 +3569,7 @@ mod tests {
         let ports = Ports {
             hasher: &hasher,
             state: &state,
+            adpi_state: &ABSENT_STATE,
             elevation: &elevation,
             verifier: &verifier,
             cli: &cli,

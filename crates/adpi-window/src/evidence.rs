@@ -16,7 +16,7 @@ use crate::spec::{check_use_path, revalidate_use_path};
 use crate::spec::{
     validate_probe_args, COMMIT_HEX_LEN, HASH_HEX_LEN, MAX_FILTER_ID_BYTES, MAX_WINDOW_ID_BYTES,
 };
-use crate::state::WindivertState;
+use crate::state::{ServiceObservation, ServiceStartType, WindivertState};
 use crate::status::{StatusSnapshot, STATUS_SERVICE_NAME};
 use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 
@@ -84,7 +84,7 @@ impl JournalStep {
 }
 
 /// One journal entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transition {
     /// Journal step.
@@ -93,6 +93,12 @@ pub struct Transition {
     pub windivert: WindivertState,
     /// Observation time, Unix milliseconds.
     pub unix_ms: u64,
+    /// SCM start type observed with `QueryServiceConfigW`, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_type: Option<ServiceStartType>,
+    /// SCM image path observed with `QueryServiceConfigW`, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
 }
 
 impl Transition {
@@ -103,6 +109,24 @@ impl Transition {
             step,
             windivert,
             unix_ms,
+            start_type: None,
+            image_path: None,
+        }
+    }
+
+    /// Creates an entry carrying the full read-only service observation.
+    #[must_use]
+    pub fn from_observation(
+        step: JournalStep,
+        observed: &ServiceObservation,
+        unix_ms: u64,
+    ) -> Self {
+        Self {
+            step,
+            windivert: observed.state,
+            unix_ms,
+            start_type: Some(observed.start_type),
+            image_path: observed.image_path.clone(),
         }
     }
 }
@@ -582,6 +606,17 @@ impl Evidence {
                 )));
             }
         }
+        let injected_delta = after
+            .counter("pipeline.injected")
+            .saturating_sub(before.counter("pipeline.injected"));
+        let direct_delta = after
+            .counter("pipeline.direct")
+            .saturating_sub(before.counter("pipeline.direct"));
+        if injected_delta + direct_delta == 0 {
+            return Err(invalid(
+                "pipeline.injected + pipeline.direct did not advance between status_before and status_after",
+            ));
+        }
         let sequence = JournalStep::required_sequence();
         if self.transitions.len() != sequence.len() {
             return Err(invalid(format!(
@@ -599,12 +634,22 @@ impl Evidence {
                 )));
             }
         }
-        let baseline = self.transitions[0].windivert;
-        let restored = self.transitions[sequence.len() - 1].windivert;
-        if baseline != restored {
+        let baseline = &self.transitions[0];
+        let restored = &self.transitions[sequence.len() - 1];
+        if baseline.windivert != restored.windivert {
             return Err(invalid(format!(
                 "WinDivert state was '{}' before the window and '{}' after restore",
-                baseline, restored
+                baseline.windivert, restored.windivert
+            )));
+        }
+        if baseline.start_type != restored.start_type || baseline.image_path != restored.image_path
+        {
+            return Err(invalid(format!(
+                "WinDivert service config changed: start type '{}' -> '{}', image path '{}' -> '{}'",
+                baseline.start_type.map_or("unknown", ServiceStartType::as_str),
+                restored.start_type.map_or("unknown", ServiceStartType::as_str),
+                baseline.image_path.as_deref().unwrap_or("absent"),
+                restored.image_path.as_deref().unwrap_or("absent")
             )));
         }
         Ok(())
@@ -832,6 +877,40 @@ impl EvidenceStore {
         Ok(path)
     }
 
+    /// Rewrites the pending document after each transition.
+    ///
+    /// Unlike `write_pending` this replaces the existing pending file so an
+    /// interrupted window always leaves the most recent observed state on
+    /// disk. The file stays inside the exclusive staging directory and is
+    /// never published: only `publish_pass` renames it to final.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EvidenceError` when validation, serialization or the write
+    /// fails.
+    pub fn overwrite_pending(&self, evidence: &Evidence) -> Result<PathBuf, EvidenceError> {
+        evidence.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(evidence)
+            .map_err(|error| invalid(format!("cannot serialize evidence: {error}")))?;
+        bytes.push(b'\n');
+        if !bytes.is_ascii() {
+            return Err(invalid("serialized evidence is not ASCII"));
+        }
+        let path = self.pending_path();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|error| {
+                invalid(format!("cannot rewrite '{}': {error}", display_path(&path)))
+            })?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| invalid(format!("cannot write '{}': {error}", display_path(&path))))?;
+        Ok(path)
+    }
+
     /// Renames validated passing evidence from pending to final.
     ///
     /// The pending document must validate as a pass and belong to the window
@@ -877,6 +956,7 @@ impl EvidenceStore {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1001,7 +1081,7 @@ mod tests {
             counters: passing_counters(),
             install: Some(passing_install()),
             status_before: Some(passing_snapshot()),
-            status_after: Some(passing_snapshot()),
+            status_after: Some(passing_after_snapshot()),
             commands: commands(),
             transitions: transitions(),
         }
@@ -1030,7 +1110,19 @@ mod tests {
             fail_open: 0,
             queue_drops: 1,
             strategy_switches: 0,
+            counters: BTreeMap::from([
+                ("pipeline.injected".to_owned(), 2),
+                ("pipeline.direct".to_owned(), 9),
+                ("pipeline.packets".to_owned(), 11),
+            ]),
         }
+    }
+
+    fn passing_after_snapshot() -> super::StatusSnapshot {
+        let mut snapshot = passing_snapshot();
+        snapshot.counters.insert("pipeline.injected".to_owned(), 4);
+        snapshot.counters.insert("pipeline.direct".to_owned(), 14);
+        snapshot
     }
 
     fn binding<'a>(args: &'a [String]) -> super::RunBinding<'a> {
@@ -1393,6 +1485,69 @@ mod tests {
             .expect_err("detached status")
             .message()
             .contains("attached pipeline"));
+    }
+
+    #[test]
+    fn pass_requires_a_nonzero_pipeline_counter_delta() {
+        let mut evidence = passing();
+        evidence.status_after = Some(passing_snapshot());
+        assert!(evidence
+            .validate()
+            .expect_err("no counter movement")
+            .message()
+            .contains("did not advance"));
+
+        // Either named counter alone is enough; the gate uses their sum.
+        let mut injected_only = passing();
+        injected_only
+            .status_after
+            .as_mut()
+            .expect("after")
+            .counters
+            .insert("pipeline.direct".to_owned(), 9);
+        assert!(injected_only.validate().is_ok());
+
+        let mut direct_only = passing();
+        direct_only
+            .status_after
+            .as_mut()
+            .expect("after")
+            .counters
+            .insert("pipeline.injected".to_owned(), 2);
+        assert!(direct_only.validate().is_ok());
+
+        // A counter that moved backwards cannot fabricate a delta.
+        let mut backwards = passing();
+        let after = backwards.status_after.as_mut().expect("after");
+        after.counters.insert("pipeline.injected".to_owned(), 1);
+        after.counters.insert("pipeline.direct".to_owned(), 9);
+        assert!(backwards.validate().is_err());
+    }
+
+    #[test]
+    fn pass_compares_the_journaled_service_start_type_and_image_path() {
+        use crate::state::ServiceStartType;
+
+        let mut evidence = passing();
+        evidence.transitions[4].start_type = Some(ServiceStartType::Manual);
+        assert!(evidence
+            .validate()
+            .expect_err("start type changed")
+            .message()
+            .contains("service config changed"));
+
+        let mut evidence = passing();
+        evidence.transitions[0].start_type = Some(ServiceStartType::Manual);
+        evidence.transitions[4].start_type = Some(ServiceStartType::Manual);
+        evidence.transitions[4].image_path = Some("C:\\drivers\\foreign.sys".to_owned());
+        assert!(evidence
+            .validate()
+            .expect_err("image path changed")
+            .message()
+            .contains("service config changed"));
+
+        evidence.transitions[0].image_path = evidence.transitions[4].image_path.clone();
+        assert!(evidence.validate().is_ok());
     }
 
     #[test]

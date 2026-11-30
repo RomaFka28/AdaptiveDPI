@@ -1,9 +1,14 @@
 //! Process-level checks for the documented exit codes.
 //!
-//! Only usage paths run here: no hashing, no SCM query, no elevation, no
-//! staging directory and no child process.
+//! Only usage paths and pure document builders run here: no hashing, no SCM
+//! query, no elevation, no staging directory and no side effect.
 
+use std::collections::BTreeMap;
 use std::process::Command;
+
+use adpi_window::{
+    parse, preflight_document, Invocation, PreflightReport, ServiceObservation, WindivertState,
+};
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_adpi-window"))
@@ -120,5 +125,73 @@ fn live_mode_fails_closed_before_any_side_effect() {
         "{stderr}"
     );
     assert!(!dir.join("out").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_mode_cannot_be_enabled_by_the_environment_in_a_packaged_build() {
+    // The integration test links the binary built without cfg(test) and
+    // without the live-mode feature: this is the packaging predicate. Setting
+    // the old debug opt-in variable must still fail closed at parse.
+    let dir = std::env::temp_dir().join(format!("adpi-window-live-env-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let output = binary()
+        .args(live_args(&dir))
+        .env("ADPI_WINDOW_ALLOW_LIVE", "1")
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("utf-8");
+    assert!(
+        stderr.contains("live mode is disabled until phase 2; preflight only"),
+        "{stderr}"
+    );
+    assert!(!dir.join("out").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preflight_document_exposes_readiness_contract() {
+    let dir =
+        std::env::temp_dir().join(format!("adpi-window-preflight-doc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let mut args = live_args(&dir);
+    for value in args.iter_mut() {
+        if value == "live" {
+            *value = "preflight".to_owned();
+        }
+    }
+    let Invocation::Run(spec) = parse(&args, &BTreeMap::new(), None).expect("parse") else {
+        panic!("expected a window");
+    };
+    let mut observation = ServiceObservation::new(WindivertState::Running);
+    observation.image_path = Some("C:\\drivers\\WinDivert64.sys".to_owned());
+    let report = PreflightReport {
+        windivert: observation,
+        pre_existing_install: true,
+        output_dir_exists: false,
+        adpi_service: WindivertState::NotRunning,
+        ready: false,
+        not_ready_reason: Some(
+            "AdaptiveDPI install record already exists; AdaptiveDPI service is 'not_running'; expected absent"
+                .to_owned(),
+        ),
+        observed_unix_ms: 42,
+    };
+    let document = preflight_document(&spec, &report);
+    assert_eq!(document["ready"], false);
+    assert_eq!(document["pre_existing_install"], true);
+    assert_eq!(document["output_dir_exists"], false);
+    assert_eq!(document["adpi_service"], "not_running");
+    assert_eq!(document["windivert_start_type"], "unknown");
+    assert_eq!(
+        document["windivert_image_path"],
+        "C:\\drivers\\WinDivert64.sys"
+    );
+    assert_eq!(document["observed_unix_ms"], 42);
+    assert!(document["not_ready_reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("install record")));
+    assert_eq!(document["transitions"][0]["step"], "pre_window");
     let _ = std::fs::remove_dir_all(&dir);
 }
