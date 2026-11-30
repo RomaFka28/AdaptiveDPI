@@ -1,10 +1,12 @@
 # Installer policy
 
-Статус: **PARTIAL — control-plane installer реализован, WinDivert-часть
-BLOCKED**. `adpi-cli.exe` содержит настоящие локальные SCM-команды `install`,
-`start`, `stop` и `uninstall`: они копируют только собственные файлы, создают
-demand-start-службу AdaptiveDPI от LocalSystem и удаляют только записанную
-установку. Установщика WinDivert, подписи и публикации релиза нет.
+Статус: **PARTIAL**. `adpi-cli.exe` содержит настоящие локальные SCM-команды
+`install`, `start`, `stop` и `uninstall`: они копируют только собственные
+файлы, создают demand-start-службу AdaptiveDPI от LocalSystem и удаляют только
+записанную установку. WinDivert устанавливается опционально из локального ZIP
+при явно заданном `ADPI_WINDIVERT_PACKAGE`: Task 8 verifier, protected staging,
+loader self-test и запись `windivert.json` реализованы. Официального downloader,
+подписи релиза и публикации нет; реальная admin-установка не выполнялась.
 `scripts/package-portable.ps1` по-прежнему собирает unsigned development ZIP и
 сам службу не устанавливает. Реальные install/start/stop/uninstall на этой
 машине **NOT RUN**: они требуют отдельного подтверждения владельца.
@@ -20,8 +22,13 @@ demand-start-службу AdaptiveDPI от LocalSystem и удаляют тол�
   `adpi-service.exe` и три TOML. `start` и `stop` работают только через SCM и
   соседние файлы не читают; `uninstall` работает по `install.json` и записанным
   путям, поэтому siblings ему не нужны.
-- Удаление AdaptiveDPI не удаляет WinDivert, zapret/winws, чужие службы, не меняет
-  маршруты и DNS. Event Log source AdaptiveDPI снимается только свой.
+- Удаление AdaptiveDPI удаляет только записанные в windivert.json файлы
+  WinDivert.dll, WinDivert64.sys и LICENSE после сверки с pinned anchor, а
+  авторские NOTICE и SOURCE-OFFER — после сверки с их hash/size в самой записи
+  windivert.json (текущий embedded-текст для старой записи не используется).
+  Чужие или изменённые файлы сохраняются и попадают в preserved_files. WinDivert-компоненты, не записанные этой установкой,
+  zapret/winws, чужие службы, маршруты и DNS не трогаются. Event Log source
+  AdaptiveDPI снимается только свой.
 - Ручной `sc.exe create` вне процедуры не разрешён: установка выполняется только
   `adpi-cli.exe install` после подтверждения владельца.
 
@@ -58,23 +65,56 @@ demand-start-службу AdaptiveDPI от LocalSystem и удаляют тол�
 
 - Драйвер не коммитится, не переподписывается проектом и не обновляется
   auto-updater.
-- Control-plane installer WinDivert не устанавливает и не загружает.
-- Будущая WinDivert-часть установщика скачивает официальный пакет только с
-  официального сайта WinDivert и проверяет Authenticode publisher.
-- Trust anchor обязан быть pinned: thumbprint publisher-сертификата и SHA-256
-  официального пакета. Без этих значений установка BLOCKED.
-- Для WinDivert обязательны LGPL notice и source offer в составе поставки.
-  Сейчас они отсутствуют — gate BLOCKED.
+- Установка WinDivert — **opt-in**: без `ADPI_WINDIVERT_PACKAGE` control-plane
+  install работает как раньше и WinDivert не трогает. При заданном пути
+  принимается только локальный ZIP; каталог — diagnostic-only и отклоняется.
+- `ADPI_WINDIVERT_VERIFIER` задаёт абсолютный путь к Task 8 verifier-скрипту в
+  защищённом install root CLI. PowerShell берётся только из System32.
+- CLI и verifier должны лежать в отдельном admin-created protected directory,
+  например `%ProgramFiles%\AdaptiveDPI-cli`. Он не должен совпадать с install
+  root `%ProgramFiles%\AdaptiveDPI` и не должен лежать внутри него: install
+  root обязан отсутствовать до install, иначе установщик откажется его
+  перехватывать. Распакованный ZIP в профиле пользователя не подходит:
+  `current_exe().parent()` — это каталог CLI, а не создаваемый install root.
+  Write/delete ACE в CLI-каталоге разрешены только
+  SYSTEM/Administrators/TrustedInstaller; owner должен быть O:BA или O:SY,
+  interactive user owner отклоняется.
+- Verifier проверяет archive SHA-256/size до extraction, DLL/SYS/LICENSE/NOTICE/
+  SOURCE-OFFER, Authenticode SYS и publisher thumbprint. Extraction идёт в
+  protected staging; установленные destination-хеши проверяются до loader
+  self-test. Запись `windivert.json` хранит имена, размеры и SHA-256.
+- Uninstall сверяет DLL/SYS/LICENSE с pinned anchor, а авторские NOTICE/
+  SOURCE-OFFER — с hash/size установленной записи; чужие/изменённые файлы
+  сохраняются с отчётом `preserved_files`.
+- Официальный downloader отсутствует: пакет должен быть предоставлен локально.
+
+## Crash and manual recovery
+
+- Автоматически восстанавливаются только известные staging-каталоги и
+  **пустой** data root, принадлежащий установщику (restricted DACL + trusted
+  owner). Непустые install/data root без `install.json` не удаляются
+  автоматически: они сохраняются и блокируют install/uninstall до ручного
+  разбора. Не удаляйте их вслепую.
+- Ручной порядок при непустых финальных каталогах без `install.json`:
+  остановить службу, сохранить `install.json`/`windivert.json` (если есть),
+  сверить записанные файлы с `windivert.json`, удалить только совпавшие по
+  SHA-256/size, затем вручную удалить записи и пустые каталоги. Чужие и
+  изменённые файлы сохраняются.
+- Если `windivert.json` ссылается на anchor, которого нет в текущей сборке,
+  uninstall отказывается что-либо удалять и сохраняет запись. Используйте
+  сборку, которая создала запись, либо выполните ручную сверку/удаление по
+  списку файлов и хешей из `windivert.json`; `windivert.json` удаляйте
+  последним.
 
 ## Blocked gates
 
-1. Нет WinDivert-части установщика: драйвер не скачивается, не проверяется и не
-   устанавливается.
-2. Нет pinned publisher thumbprint и SHA-256 пакета WinDivert.
-3. Нет LGPL notice/source offer.
-4. Реальная установка и проверка DACL install root/прав службы на Windows не
-   выполнялись.
-5. Нет self-test/rollback на реальной установке.
+1. Нет официального downloader: WinDivert принимается только локальным ZIP.
+2. Реальная admin-установка/удаление, DACL install root и права службы на
+   Windows не выполнялись.
+3. Loopback self-test Task 6/9 не реализован; loader self-test реализован.
+4. Release-доставка verifier-скрипта и authored notice/source-offer в protected
+   install root не подтверждена.
+5. Нет подписи релиза и публикации.
 
 См. [release checklist](../docs/release-checklist.md) и
 [security review](../docs/security-review.md).

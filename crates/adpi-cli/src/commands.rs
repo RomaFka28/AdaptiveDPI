@@ -907,16 +907,25 @@ impl ServiceInstallPlan {
         true
     }
 
-    /// Установщик не трогает WinDivert.
+    /// Установщик поддерживает opt-in установку WinDivert из проверенного ZIP.
+    ///
+    /// Автоматически WinDivert не устанавливается: нужен явный
+    /// `ADPI_WINDIVERT_PACKAGE`.
     #[must_use]
     pub const fn installs_windivert(&self) -> bool {
+        true
+    }
+
+    /// По умолчанию WinDivert не трогается.
+    #[must_use]
+    pub const fn installs_windivert_by_default(&self) -> bool {
         false
     }
 
     /// Человекочитаемое описание безопасного плана.
     #[must_use]
     pub const fn render(&self) -> &'static str {
-        "install plan: AdaptiveDPI from the portable package; demand start; WinDivert unchanged"
+        "install plan: AdaptiveDPI from the portable package; demand start; WinDivert only from an opt-in verified ZIP"
     }
 
     /// Возвращает канонический локальный endpoint для SID владельца.
@@ -942,9 +951,16 @@ impl ServiceUninstallPlan {
         "AdaptiveDPI"
     }
 
-    /// Не удалять чужой WinDivert.
+    /// Удаляет только записанные этой установкой WinDivert-файлы; чужие
+    /// сохраняются.
     #[must_use]
     pub const fn removes_windivert(&self) -> bool {
+        true
+    }
+
+    /// Чужие WinDivert-компоненты не удаляются.
+    #[must_use]
+    pub const fn removes_foreign_windivert(&self) -> bool {
         false
     }
 
@@ -969,6 +985,6 @@ impl ServiceUninstallPlan {
     /// Человекочитаемое описание безопасного плана.
     #[must_use]
     pub const fn render(&self) -> &'static str {
-        "uninstall plan: recorded AdaptiveDPI installation only; WinDivert/zapret/routes/DNS unchanged"
+        "uninstall plan: recorded AdaptiveDPI installation and recorded WinDivert files only; zapret/routes/DNS unchanged"
     }
 }

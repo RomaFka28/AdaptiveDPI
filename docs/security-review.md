@@ -77,8 +77,25 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 | Driver soak/performance | BLOCKED | p50/p95, throughput, CPU, memory, queue drops, stop/kill/overflow |
 | Release signature | BLOCKED | pinned key и криптографический verifier |
 | HTTPS release transport | BLOCKED | production client с pinned policy |
-| Installer / WinDivert trust | BLOCKED | publisher thumbprint, версия и SHA-256 закреплены в installer/windivert-trust.json и проверены на реальном архиве; BLOCKED — подключение verifier к installer и отсутствующие файлы WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt |
+| Installer / WinDivert trust | PARTIAL / BLOCKED | Task 15 подключил Task 8 verifier к installer: принимается только локальный ZIP с package_sha256_verified=true, проверяются DLL/SYS, подпись и publisher thumbprint, копируются LICENSE и авторские WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt, пишется windivert.json, loader self-test и откат покрыты тестами. BLOCKED: официальный downloader, реальная admin-установка/удаление, loopback self-test и release-доставка verifier/assets |
 | Publication | DISABLED | release.ps1 -Publish всегда отклоняется |
+
+### WinDivert package pins
+
+- Архив: pinned SHA-256 и size; распаковка только из immutable-копии.
+- `WinDivert.dll`: pinned SHA-256/size и `authenticode = NotSigned` —
+  официальный user-mode DLL не подписан, поэтому доверие держится на
+  SHA-256/size и pinned архиве.
+- `WinDivert64.sys`: pinned SHA-256/size, `authenticode = Valid`,
+  publisher thumbprint и file version; publisher subject только
+  информационный.
+- `LICENSE`: pinned SHA-256/size и точное имя (как DLL/SYS, сверяется с
+  anchor).
+- `WinDivert-NOTICE.txt` и `WinDivert-SOURCE-OFFER.txt`: авторские документы.
+  При установке они проверяются по текущему embedded-тексту, но для уже
+  существующей записи uninstall использует только hash/size из
+  `windivert.json`; ревизия текста не делает старую запись несовместимой, а
+  подменённый установленный файл сохраняется.
 
 ## Остаточные риски
 

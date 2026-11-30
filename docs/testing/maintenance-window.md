@@ -12,10 +12,13 @@
 
 1. Реальная установка службы на этой машине не выполнялась. `adpi-cli install`
    теперь настоящий установщик: он копирует только свои файлы в
-   `%ProgramFiles%\AdaptiveDPI` и `%ProgramData%\AdaptiveDPI`, регистрирует
-   demand-start службу AdaptiveDPI и не трогает WinDivert, маршруты и DNS.
-   Live-установка требует отдельного подтверждения владельца; ручной
-   `sc.exe create` вне процедуры не разрешён. Поэтому
+   `%ProgramFiles%\AdaptiveDPI` и `%ProgramData%\AdaptiveDPI` и регистрирует
+   demand-start службу AdaptiveDPI. Без `ADPI_WINDIVERT_PACKAGE` WinDivert,
+   маршруты и DNS не трогаются; с заданным путём установщик принимает только
+   локальный ZIP, проверяет его Task 8 verifier-ом, копирует WinDivert в install
+   root и выполняет loader self-test. Live-установка требует отдельного
+   подтверждения владельца; ручной `sc.exe create` вне процедуры не разрешён.
+   Поэтому
    `sc.exe query AdaptiveDPI` вернёт «служба не установлена», и окно по
    предусловию не начинается.
 2. CLI подключён к настоящему pipe-транспорту: `status`, `pause`, `resume`,

@@ -580,7 +580,7 @@ Config apply, domains add/remove, pause/resume, shutdown; admin check на се�
 
 - [ ] **Step 5: Реализовать install/uninstall каркас**
 
-Только служба AdaptiveDPI; demand start; удаление не трогает WinDivert, zapret, маршруты и DNS.
+Только служба AdaptiveDPI; demand start; удаление удаляет записанные WinDivert-файлы после сверки с pinned anchor, а чужие/изменённые сохраняет; zapret, маршруты и DNS не трогает.
 
 - [ ] **Step 6: Добавить текстовый и JSON output**
 
