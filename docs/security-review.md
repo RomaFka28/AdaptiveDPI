@@ -32,7 +32,8 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 - MVP изменяет только IPv4 TCP 80/443; UDP, QUIC, IPv6 и игровой трафик не изменяются.
 - Ошибка парсинга, стратегии, controller или sink не должна ронять соединение; паника учитывается в fail-open metrics/audit.
 - `pipeline.direct` считает только успешно доставленные direct-пакеты; `pipeline.fail_open` считает попытки, `pipeline.fail_open.failed` — неудачный fallback.
-- Пересобранный handshake классифицируется, но не преобразуется: `transform_unavailable_reassembled`. Это явное ограничение MVP.
+- Непрерывный TLS ClientHello может быть преобразован только TCP split последнего фрагмента; `split_at` отсчитывается от начала ClientHello и должен попадать внутрь tail. Успех отмечается `strategy_applied_reassembled_tail`.
+- Небезопасные пересобранные формы с известным доменом уходят direct с packet-level `pipeline.fail_open.reassembled`; split point в отправленном префиксе — `transform_unavailable_reassembled_prefix`. Незавершённые пересборки без packet decision считаются отдельно flow-level `pipeline.reassembly.abandoned` и не увеличивают parent/adapter fail-open счётчики.
 - Мутации состояния службы доступны только администратору; повышение прав выполняет пользователь.
 
 ## IPC / ACL / service identity

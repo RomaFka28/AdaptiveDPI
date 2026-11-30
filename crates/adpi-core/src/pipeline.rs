@@ -7,8 +7,10 @@
 //! Классификация может собрать домен из нескольких TCP-сегментов. Для одного
 //! непрерывного TLS ClientHello безопасен только TCP split последнего фрагмента:
 //! предыдущие байты уже отправлены, поэтому стратегия не может переписать их или
-//! повторно отправить собранный handshake. Остальные формы пересборки уходят
-//! direct с причиной transform_unavailable_reassembled.
+//! повторно отправить собранный handshake. `split_at` остаётся относительным к
+//! началу ClientHello и должен попадать внутрь последнего фрагмента. Остальные
+//! формы уходят direct с packet-level `pipeline.fail_open.reassembled`; брошенные
+//! пересборки без packet decision считает flow-level `pipeline.reassembly.abandoned`.
 //!
 //! Новый SYN с другим ISN на переиспользованном пятикортеже считается новым
 //! соединением: запись flow, pin селектора и sticky-direct сбрасываются до
@@ -41,7 +43,7 @@ use adpi_packet::{
     fix_ipv4_checksum, fix_tcp_checksum, tls::client_hello_record_len, PacketView, TCP_FLAG_FIN,
     TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
-use adpi_strategies::{OutPacket, OutPacketKind, StrategyProfile, TcpSplitProfile, TransformPlan};
+use adpi_strategies::{OutPacket, OutPacketKind, StrategyProfile, TransformPlan};
 
 use crate::classify::{
     classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
@@ -148,12 +150,19 @@ enum DeliveryError<SinkError> {
 pub const REASON_TRANSFORM_FAIL_OPEN: &str = "transform_fail_open";
 /// Причина аудита: sink не принял результат преобразования.
 pub const REASON_TRANSFORM_SINK_ERROR: &str = "transform_sink_error";
-/// Причина аудита: домен получен пересборкой, преобразование недоступно.
+/// Причина аудита: домен получен пересборкой, преобразование пакета недоступно.
 pub const REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED: &str = "transform_unavailable_reassembled";
+/// Причина аудита: ClientHello-relative split point уже находится в отправленном префиксе.
+pub const REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX: &str =
+    "transform_unavailable_reassembled_prefix";
 /// Причина аудита: стратегия применена.
 pub const REASON_STRATEGY_APPLIED: &str = "strategy_applied";
+/// Причина аудита: безопасно разделён только последний фрагмент ClientHello.
+pub const REASON_STRATEGY_APPLIED_REASSEMBLED: &str = "strategy_applied_reassembled_tail";
 /// Причина аудита: стратегия применена как ограниченная проба.
 pub const REASON_STRATEGY_PROBE: &str = "strategy_probe";
+/// Причина аудита: проба разделила только последний фрагмент ClientHello.
+pub const REASON_STRATEGY_PROBE_REASSEMBLED: &str = "strategy_probe_reassembled_tail";
 /// Причина аудита: policy controller запаниковал.
 pub const REASON_POLICY_PANIC: &str = "policy_panic";
 /// Причина аудита: стратегия преобразования запаниковала.
@@ -202,8 +211,14 @@ pub const METRIC_FAIL_OPEN: &str = "pipeline.fail_open";
 pub const METRIC_FAIL_OPEN_TRANSFORM: &str = "pipeline.fail_open.transform";
 /// Fail-open из-за ошибки или паники sink.
 pub const METRIC_FAIL_OPEN_SINK: &str = "pipeline.fail_open.sink";
-/// Fail-open из-за недоступности преобразования после пересборки.
+/// Packet-level fail-open: домен получен пересборкой, но преобразование
+/// конкретного пакета недоступно. Не включает незавершённые потоки.
 pub const METRIC_FAIL_OPEN_REASSEMBLED: &str = "pipeline.fail_open.reassembled";
+/// Flow-level счётчик незавершённых/брошенных пересборок без packet decision.
+///
+/// Каждая abandoned reassembly считается ровно один раз при TTL, shutdown или
+/// reuse. Этот счётчик не входит в `pipeline.fail_open` и `adapter.fail_open`.
+pub const METRIC_REASSEMBLY_ABANDONED: &str = "pipeline.reassembly.abandoned";
 /// Fail-open из-за паники policy controller.
 pub const METRIC_FAIL_OPEN_POLICY_PANIC: &str = "pipeline.fail_open.policy_panic";
 /// Fail-open из-за паники стратегии преобразования.
@@ -425,6 +440,16 @@ where
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.complete_flow(flow)));
     }
 
+    /// Завершает abandoned reassembly без packet-level fail-open счётчиков.
+    ///
+    /// Удаление записи до increment даёт exactly-once семантику при повторных
+    /// prune/shutdown/reuse вызовах.
+    fn abandon_segmented_client_hello(&mut self, flow: &FlowKey) {
+        if self.segmented_client_hellos.remove(flow).is_some() {
+            self.increment(METRIC_REASSEMBLY_ABANDONED, 1);
+        }
+    }
+
     /// Считает незавершённые пересборки, у которых истёк flow TTL.
     fn prune_segmented_client_hellos(&mut self, now: Duration) {
         let expired: Vec<FlowKey> = self
@@ -434,8 +459,7 @@ where
             .map(|(flow, _)| *flow)
             .collect();
         for flow in expired {
-            self.segmented_client_hellos.remove(&flow);
-            self.count_fail_open(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED, true);
+            self.abandon_segmented_client_hello(&flow);
         }
     }
 
@@ -474,10 +498,9 @@ where
 
         // Незавершённый ClientHello уже ушёл direct по своим фрагментам, но
         // без явного события завершения TCP это видно только при shutdown.
-        let incomplete = self.segmented_client_hellos.len();
-        self.segmented_client_hellos.clear();
-        for _ in 0..incomplete {
-            self.count_fail_open(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED, true);
+        let incomplete: Vec<FlowKey> = self.segmented_client_hellos.keys().copied().collect();
+        for flow in incomplete {
+            self.abandon_segmented_client_hello(&flow);
         }
     }
 
@@ -770,7 +793,36 @@ where
                     packet,
                 );
             };
-            match split_final_tcp_fragment(&view, profile) {
+            // split_at остаётся относительным к началу ClientHello. Для tail
+            // он должен попасть внутрь последнего фрагмента; точка в уже
+            // отправленном префиксе не может быть исправлена задним числом.
+            let (local_split, unavailable_reason) = match self.segmented_client_hellos.get(&key) {
+                Some(state) => {
+                    let tail_offset = state.total_len.saturating_sub(payload.len());
+                    let split_at = profile.split_at();
+                    if split_at <= tail_offset {
+                        (None, Some(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX))
+                    } else if split_at >= state.total_len {
+                        (None, Some(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED))
+                    } else {
+                        (Some(split_at - tail_offset), None)
+                    }
+                }
+                None => (None, Some(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED)),
+            };
+            if let Some(reason) = unavailable_reason {
+                return self.fail_open_direct(&key, &domain, Some(&strategy_id), reason, packet);
+            }
+            let Some(local_split) = local_split else {
+                return self.fail_open_direct(
+                    &key,
+                    &domain,
+                    Some(&strategy_id),
+                    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
+                    packet,
+                );
+            };
+            match split_final_tcp_fragment(&view, local_split) {
                 Some(plan) => plan,
                 None => {
                     return self.fail_open_direct(
@@ -812,6 +864,13 @@ where
         self.pending_handshakes.insert(key, started);
         let result = self.inject(plan);
         let reason = match &result {
+            Ok(PipelineStep::Injected(_)) if reassembled => {
+                if is_probe {
+                    REASON_STRATEGY_PROBE_REASSEMBLED
+                } else {
+                    REASON_STRATEGY_APPLIED_REASSEMBLED
+                }
+            }
             Ok(PipelineStep::Injected(_)) => {
                 if is_probe {
                     REASON_STRATEGY_PROBE
@@ -866,8 +925,7 @@ where
             .get(key)
             .is_some_and(|state| state.origin != origin || state.flow_first_seen != flow_first_seen)
         {
-            self.segmented_client_hellos.remove(key);
-            self.count_fail_open(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED, true);
+            self.abandon_segmented_client_hello(key);
         }
         if let Some(state) = self.segmented_client_hellos.get_mut(key) {
             state.observe(seq, payload, flags, now);
@@ -922,6 +980,7 @@ where
             return;
         }
 
+        self.abandon_segmented_client_hello(key);
         self.complete_flow(key);
         self.pending_handshakes.remove(key);
         self.flows.remove(key);
@@ -956,7 +1015,8 @@ where
         let subtype = match reason {
             REASON_TRANSFORM_FAIL_OPEN => METRIC_FAIL_OPEN_TRANSFORM,
             REASON_TRANSFORM_SINK_ERROR => METRIC_FAIL_OPEN_SINK,
-            REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED => METRIC_FAIL_OPEN_REASSEMBLED,
+            REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED
+            | REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX => METRIC_FAIL_OPEN_REASSEMBLED,
             REASON_POLICY_PANIC => METRIC_FAIL_OPEN_POLICY_PANIC,
             REASON_TRANSFORM_PANIC => METRIC_FAIL_OPEN_TRANSFORM_PANIC,
             _ => return,
@@ -1140,16 +1200,12 @@ where
 /// Полная пересборка используется классификатором, но сюда не попадает: иначе
 /// strategy.apply повторно отправил бы уже прошедшие TCP-сегменты. TLS payload
 /// остаётся побайтово тем же, меняются только TCP-границы и sequence numbers.
-fn split_final_tcp_fragment(
-    packet: &PacketView<'_>,
-    profile: &TcpSplitProfile,
-) -> Option<TransformPlan> {
+fn split_final_tcp_fragment(packet: &PacketView<'_>, split_at: usize) -> Option<TransformPlan> {
     let tcp = packet.tcp()?;
     if tcp.header.flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST) != 0 {
         return None;
     }
     let payload = packet.tcp_payload()?;
-    let split_at = profile.split_at();
     if split_at == 0 || split_at >= payload.len() {
         return None;
     }

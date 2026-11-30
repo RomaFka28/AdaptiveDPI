@@ -173,7 +173,8 @@ WinDivert по умолчанию удаляет перехваченный па
 - `pipeline.fail_open` — попытки fail-open (преобразование не удалось, недоступно или внутренний этап запаниковал); входит в `pipeline.direct` только когда fallback реально доставлен;
 - `pipeline.fail_open.transform` — стратегия вернула неизменённый пакет;
 - `pipeline.fail_open.sink` — sink не принял результат;
-- `pipeline.fail_open.reassembled` — домен получен пересборкой, преобразование недоступно;
+- `pipeline.fail_open.reassembled` — packet-level fail-open для конкретного пакета с доменом, полученным пересборкой, когда преобразование недоступно;
+- `pipeline.reassembly.abandoned` — flow-level счётчик незавершённых/брошенных пересборок без packet decision; каждая пересборка учитывается один раз при TTL, shutdown или reuse и не входит в `pipeline.fail_open` или `adapter.fail_open`;
 - `pipeline.fail_open.policy_panic`, `pipeline.fail_open.transform_panic` — запаниковал policy controller или стратегия;
 - `pipeline.fail_open.failed` — попытка fail-open, в которой оригинал не удалось доставить;
 - `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open.
@@ -217,7 +218,9 @@ Browser-проверка подтверждает только доступно�
 - DoH и DNS-подмена осложняют классификацию.
 - QUIC требует отдельного UDP-контура.
 - Сигналы RST/retrans/timeout косвенные и могут давать ложные срабатывания.
-- Пересборка TCP-сегментов служит только классификации. Все MVP-стратегии требуют полного TLS ClientHello или HTTP request head в одном захваченном сегменте: поток, домен которого получен пересборкой, уходит direct с причиной `transform_unavailable_reassembled` и счётчиком `pipeline.fail_open.reassembled`. Преобразование пересобранного handshake не реализовано.
+- Для одного непрерывного TLS ClientHello разрешён TCP split только последнего фрагмента. `split_at` остаётся относительным к началу ClientHello и должен находиться внутри последнего фрагмента; уже отправленный префикс не переписывается и не отправляется повторно. Успешный tail split отмечается аудитом `strategy_applied_reassembled_tail`.
+- Перестановки, повторы, перекрытия, gaps, несколько TLS-записей, HTTP-пересборка, неподдерживаемые стратегии и split point вне последнего фрагмента уходят direct. Для пакета с известным доменом это packet-level `pipeline.fail_open.reassembled`; split point в уже отправленном префиксе имеет причину `transform_unavailable_reassembled_prefix`.
+- Незавершённая или брошенная пересборка без packet decision учитывается flow-level `pipeline.reassembly.abandoned`, но не увеличивает `pipeline.fail_open`, `pipeline.fail_open.reassembled` или `adapter.fail_open`. Production packet loop должен периодически вызывать `prune_pending_handshakes`; это интеграционное требование Task 7.
 - Драйвер требует Administrator, совместимости с AV, Secure Boot и корректной подписи.
 
 ## 11. Открытые решения перед публичным релизом
