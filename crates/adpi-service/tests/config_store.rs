@@ -408,6 +408,44 @@ fn explicit_snapshot_version_drives_applied_and_can_be_replaced() {
 }
 
 #[test]
+fn maintenance_mode_reports_applied_false() {
+    let directory = TestDir::new("maintenance");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    app.attach_owned_data_path(Box::new(OpenOwner))
+        .expect("data path attaches");
+    app.service_start().expect("service starts");
+    app.service_pause().expect("maintenance starts");
+
+    let status = dispatch(&app, &request(27, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["paused"], json!(true));
+    assert_eq!(
+        status["applied"],
+        json!(false),
+        "maintenance direct mode must not claim the policy is applied"
+    );
+
+    let listed = dispatch(&app, &request(28, Command::Domains(DomainCommand::List)))
+        .result
+        .expect("domains list succeeds");
+    assert_eq!(listed["applied"], json!(false));
+    assert!(
+        listed["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("maintenance"),
+        "the reason must name maintenance mode: {listed}"
+    );
+
+    app.service_resume().expect("maintenance ends");
+    let status = dispatch(&app, &request(29, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["applied"], json!(true));
+}
+
+#[test]
 fn config_apply_rejects_a_non_directory_path() {
     let directory = TestDir::new("non-directory");
     let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));

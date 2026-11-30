@@ -230,6 +230,16 @@ pub trait Lifecycle {
     fn shutdown_requested(&self) -> bool {
         false
     }
+
+    /// Возвращает ненулевой SCM exit code, если stop/shutdown завершился
+    /// терминальным data-path сбоем, а не recoverable ошибкой.
+    ///
+    /// `LifecycleDriver` публикует `Stopped(code)` вместо возврата к
+    /// предыдущему Running/Paused, но всё равно возвращает ошибку, чтобы
+    /// сервисный процесс завершился с ненулевым кодом.
+    fn terminal_stop_code(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Ошибка запуска или обслуживания службы.
@@ -337,6 +347,11 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             return Ok(());
         }
         if let Err(message) = self.lifecycle.stop() {
+            if let Some(code) = self.lifecycle.terminal_stop_code() {
+                self.state = RuntimeState::Stopped;
+                self.report(RuntimeStatus::stopped(code))?;
+                return Err(ServiceRunError::Lifecycle(message));
+            }
             let _ = self.report_current();
             return Err(ServiceRunError::Lifecycle(message));
         }
@@ -372,6 +387,11 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             self.lifecycle.stop()
         };
         if let Err(message) = result {
+            if let Some(code) = self.lifecycle.terminal_stop_code() {
+                self.state = RuntimeState::Stopped;
+                self.report(RuntimeStatus::stopped(code))?;
+                return Err(ServiceRunError::Lifecycle(message));
+            }
             self.state = previous;
             let _ = self.report_current();
             return Err(ServiceRunError::Lifecycle(message));

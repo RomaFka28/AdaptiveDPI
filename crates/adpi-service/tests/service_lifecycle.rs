@@ -30,8 +30,10 @@ impl StatusReporter for RecordingReporter {
 struct RecordingLifecycle {
     calls: Vec<&'static str>,
     fail_start: bool,
+    fail_stop: bool,
     shutdown_requested: bool,
     running_calls: usize,
+    terminal_stop_code: Option<u32>,
 }
 
 impl Lifecycle for RecordingLifecycle {
@@ -46,7 +48,11 @@ impl Lifecycle for RecordingLifecycle {
 
     fn stop(&mut self) -> Result<(), String> {
         self.calls.push("stop");
-        Ok(())
+        if self.fail_stop {
+            Err("simulated stop failure".to_owned())
+        } else {
+            Ok(())
+        }
     }
 
     fn shutdown(&mut self) -> Result<(), String> {
@@ -70,6 +76,10 @@ impl Lifecycle for RecordingLifecycle {
 
     fn shutdown_requested(&self) -> bool {
         self.shutdown_requested
+    }
+
+    fn terminal_stop_code(&self) -> Option<u32> {
+        self.terminal_stop_code
     }
 }
 
@@ -240,6 +250,52 @@ fn running_hook_fires_only_after_the_running_status_is_published() {
         driver.lifecycle().running_calls,
         0,
         "started must not be confirmed when SCM never received Running"
+    );
+}
+
+#[test]
+fn terminal_stop_failure_reports_stopped_nonzero() {
+    let lifecycle = RecordingLifecycle {
+        fail_stop: true,
+        terminal_stop_code: Some(1),
+        ..RecordingLifecycle::default()
+    };
+    let mut driver = LifecycleDriver::new(RecordingReporter::default(), lifecycle);
+    driver.begin().expect("start");
+
+    let error = driver
+        .handle(ControlEvent::Stop)
+        .expect_err("terminal stop failure is propagated");
+    assert!(matches!(error, ServiceRunError::Lifecycle(_)));
+    assert_eq!(driver.state(), RuntimeState::Stopped);
+    let last = driver
+        .reporter()
+        .statuses
+        .last()
+        .expect("stopped status is published");
+    assert_eq!(last.state, RuntimeState::Stopped);
+    assert_eq!(last.exit_code, 1);
+}
+
+#[test]
+fn recoverable_stop_failure_still_reverts_to_running() {
+    let lifecycle = RecordingLifecycle {
+        fail_stop: true,
+        ..RecordingLifecycle::default()
+    };
+    let mut driver = LifecycleDriver::new(RecordingReporter::default(), lifecycle);
+    driver.begin().expect("start");
+
+    let _ = driver.handle(ControlEvent::Stop).expect_err("stop fails");
+    assert_eq!(driver.state(), RuntimeState::Running);
+    assert_eq!(
+        driver
+            .reporter()
+            .statuses
+            .last()
+            .expect("current status")
+            .state,
+        RuntimeState::Running
     );
 }
 

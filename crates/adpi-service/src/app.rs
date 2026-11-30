@@ -615,6 +615,8 @@ struct AttachedDataPath {
     snapshot_version: Option<u64>,
     /// Sticky fatal state, including a watchdog close without an outcome.
     fatal: bool,
+    /// True after stop released the loader (a non-Failed close).
+    loader_released: bool,
 }
 
 /// Снимок состояния прикреплённого data path для status.
@@ -644,16 +646,9 @@ fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
     if outcome.is_some() || status.is_open() || status.is_closing() {
         return false;
     }
-    // Still no outcome after the handle is already closed and not closing:
-    // the watchdog won.
-    status.close_outcome().is_none()
-}
-
-fn data_path_fatal_with(status: &dyn DataPathStatus, outcome: Option<CloseOutcome>) -> bool {
-    status.is_failed()
-        || status.is_self_closed()
-        || outcome.is_some_and(CloseOutcome::is_failed)
-        || (outcome.is_none() && !status.is_open() && !status.is_closing())
+    // Re-read after `!is_open()`: a normal close may have recorded its outcome
+    // between reads. Only a stable no-outcome state is fatal.
+    status.close_outcome().is_none_or(CloseOutcome::is_failed)
 }
 
 /// Реализация `App` для сервисного процесса.
@@ -756,6 +751,7 @@ impl ServiceApp {
             owner: None,
             snapshot_version,
             fatal: false,
+            loader_released: false,
         });
         Ok(())
     }
@@ -813,6 +809,7 @@ impl ServiceApp {
             owner: Some(owner),
             snapshot_version,
             fatal: false,
+            loader_released: false,
         });
         Ok(())
     }
@@ -830,6 +827,11 @@ impl ServiceApp {
         };
         attached.snapshot_version = snapshot_version;
         true
+    }
+
+    /// Возвращает true в maintenance direct mode.
+    fn maintenance_active(&self) -> bool {
+        lock(&self.host).state() == ServiceState::Paused
     }
 
     /// Возвращает версию store, из которой построен активный snapshot.
@@ -996,10 +998,15 @@ impl ServiceApp {
         let snapshot_version = attached.snapshot_version;
         let status = attached.status.as_ref();
         let skipped_rules = status.skipped_rules();
+        let windivert = if attached.loader_released {
+            "released"
+        } else {
+            "loaded"
+        };
         if attached.fatal {
             return PipelineReport {
                 pipeline: "failed",
-                windivert: "loaded",
+                windivert,
                 applied: false,
                 fatal: true,
                 snapshot_version,
@@ -1007,11 +1014,11 @@ impl ServiceApp {
             };
         }
         let outcome = status.close_outcome();
-        let fatal = data_path_fatal_with(status, outcome);
+        let fatal = data_path_fatal(status);
         if status.is_failed() || status.is_self_closed() {
             return PipelineReport {
                 pipeline: "failed",
-                windivert: "loaded",
+                windivert,
                 applied: false,
                 fatal,
                 snapshot_version,
@@ -1032,7 +1039,7 @@ impl ServiceApp {
             return if outcome.is_failed() {
                 PipelineReport {
                     pipeline: "failed",
-                    windivert: "loaded",
+                    windivert,
                     applied: false,
                     fatal,
                     snapshot_version,
@@ -1063,9 +1070,31 @@ impl ServiceApp {
                 skipped_rules,
             }
         } else {
+            // A normal close may have recorded its outcome between the reads.
+            if let Some(outcome) = status.close_outcome() {
+                return if outcome.is_failed() {
+                    PipelineReport {
+                        pipeline: "failed",
+                        windivert,
+                        applied: false,
+                        fatal,
+                        snapshot_version,
+                        skipped_rules,
+                    }
+                } else {
+                    PipelineReport {
+                        pipeline: "stopped",
+                        windivert: "not_loaded",
+                        applied: false,
+                        fatal,
+                        snapshot_version,
+                        skipped_rules,
+                    }
+                };
+            }
             PipelineReport {
                 pipeline: "unknown",
-                windivert: "loaded",
+                windivert,
                 applied: false,
                 fatal,
                 snapshot_version,
@@ -1085,10 +1114,19 @@ impl ServiceApp {
         // without recording an outcome. DataPathState::close would then record
         // AlreadyClosed and hide the fatal no-outcome state.
         let fatal_before = data_path_fatal(attached.status.as_ref());
+        let had_owner = attached.owner.is_some();
         if let Some(mut owner) = attached.owner.take() {
             owner.stop();
         } else {
             attached.status.close();
+        }
+        if had_owner {
+            // DataPath::stop releases the loader only for a non-Failed
+            // outcome; a Failed close deliberately leaks it.
+            attached.loader_released = attached
+                .status
+                .close_outcome()
+                .is_some_and(|outcome| !outcome.is_failed());
         }
         let fatal_after = data_path_fatal(attached.status.as_ref());
         if fatal_before || fatal_after {
@@ -1160,7 +1198,7 @@ impl ServiceApp {
             "pipe": self.pipe,
             "windivert": report.windivert,
             "pipeline": report.pipeline,
-            "applied": report.applied,
+            "applied": report.applied && !paused,
             "fatal": report.fatal,
             "pipeline_version": report.snapshot_version,
             "skipped_rules": report.skipped_rules,
@@ -1185,10 +1223,16 @@ impl ServiceApp {
         // does not swap that snapshot at runtime, so a later config-store
         // version must not be reported as applied to traffic.
         let report = self.pipeline_report();
-        let applied = self.config_store.is_some() && report.applied;
+        let paused = self.maintenance_active();
+        let applied = self.config_store.is_some() && report.applied && !paused;
         let skipped_rules = report.skipped_rules;
         let (storage, reason) = if self.config_store.is_some() {
-            if !skipped_rules.is_empty() {
+            if paused {
+                (
+                    "config_store",
+                    "the service is in maintenance direct mode; domain rules are not applied to traffic until maintenance ends",
+                )
+            } else if !skipped_rules.is_empty() {
                 (
                     "config_store",
                     "some domain rules stay direct because the active policy snapshot cannot represent them: ",
@@ -1350,7 +1394,7 @@ impl App for ServiceApp {
                     "old_version": report.old_version.get(),
                     "new_version": report.new_version.get(),
                     "warnings": report.warnings,
-                    "applied": snapshot.applied,
+                    "applied": snapshot.applied && !self.maintenance_active(),
                 });
                 if let Some(version) = snapshot.snapshot_version {
                     response["snapshot_version"] = json!(version);

@@ -464,6 +464,13 @@ impl Lifecycle for WindowsLifecycle {
             .as_ref()
             .is_some_and(|app| app.shutdown_requested() || app.data_path_failed())
     }
+
+    fn terminal_stop_code(&self) -> Option<u32> {
+        self.app
+            .as_ref()
+            .filter(|app| app.data_path_failed())
+            .map(|_| 1)
+    }
 }
 
 #[cfg(test)]
@@ -984,6 +991,9 @@ mod tests {
             !app.data_path_failed(),
             "a Closed outcome recorded between reads must not look fatal"
         );
+        let snapshot = App::status(app.as_ref()).expect("status succeeds");
+        assert_eq!(snapshot["pipeline"], serde_json::json!("stopped"));
+        assert_eq!(snapshot["fatal"], serde_json::json!(false));
     }
 
     #[test]
@@ -1110,6 +1120,13 @@ mod tests {
         assert!(
             app.service_stop().is_err(),
             "AlreadyClosed without a prior normal close is fatal"
+        );
+        let snapshot = App::status(app.as_ref()).expect("status succeeds");
+        assert_eq!(snapshot["pipeline"], serde_json::json!("failed"));
+        assert_eq!(
+            snapshot["windivert"],
+            serde_json::json!("released"),
+            "the loader is released for a non-Failed self-close"
         );
     }
 
@@ -1316,6 +1333,10 @@ mod tests {
         fn shutdown_requested(&self) -> bool {
             self.inner.shutdown_requested()
         }
+
+        fn terminal_stop_code(&self) -> Option<u32> {
+            self.inner.terminal_stop_code()
+        }
     }
 
     /// One serve_with_control iteration: a shutdown request is handled as
@@ -1388,10 +1409,16 @@ mod tests {
         );
         assert_eq!(
             driver.state(),
-            RuntimeState::Running,
-            "the driver keeps its previous state until the process terminates"
+            RuntimeState::Stopped,
+            "a terminal data-path failure must publish Stopped"
         );
         let statuses = &driver.reporter().statuses;
+        assert!(
+            statuses
+                .iter()
+                .any(|status| { status.state == RuntimeState::Stopped && status.exit_code != 0 }),
+            "SCM must receive a non-zero Stopped status: {statuses:?}"
+        );
         assert!(
             !statuses
                 .iter()
