@@ -28,8 +28,16 @@
   tree, all before the first ACL mutation. The dangerous-target guards
   compare the resolved final path as well as the lexical one, so a link
   spelling cannot smuggle the package into a product root or the checkout.
-  ACLs are applied per object, never with a recursive icacls switch: a
-  junction created after the walk could not redirect the apply.
+  ACLs are applied per object, never with a recursive icacls switch, and
+  every object is re-checked immediately before each apply: it must still
+  exist, must not have become a reparse point, and must still carry the
+  container kind, timestamps and size recorded at walk time (Fail 2 on any
+  mismatch). The re-check narrows a post-walk swap to the microseconds
+  between the check and the apply; a privileged swap inside that window is
+  still not detectable by this script. Only the unprivileged same-user path
+  is closed, by the re-check plus the admin-protected ancestors. After the
+  DACL apply the tree is re-enumerated and any object-set change or any new
+  reparse point fails the script before the verification readback.
 
   Verification never compares raw SDDL strings or localized owner names:
   the owner is read as a SecurityIdentifier and compared with S-1-5-32-544,
@@ -120,36 +128,75 @@ function Test-ReparsePoint([string]$Path) {
     return [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
 }
 
+function Assert-PackageDirNotReparse([object]$Dir) {
+    # PackageDir refusal block, extracted so tests can execute it against a
+    # real junction: the object itself is inspected with Get-Item, never its
+    # target, and a link is refused with exit 2 before any ACL mutation.
+    if ($Dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        Fail ("protect-window-package: refusing PackageDir '" + $Dir.FullName +
+            "' because it is a reparse point (junction, symlink or mount point); " +
+            'an elevated recursive ACL change must not follow a link outside the package.') 2
+    }
+}
+
 function Get-ResolvedPath([string]$Path) {
     # Follow every component's reparse target (junction, symlink, volume
     # mount point) so the dangerous-target guards compare the real location,
-    # not the lexical spelling. Bounded per component: a link cycle stops at
-    # the hop cap and the residual lexical path is returned.
+    # not the lexical spelling. A link target is itself expanded
+    # segment-wise: its components are queued in front of the remaining path
+    # and each is resolved in turn, so a reparse component inside a target
+    # cannot hide. One global hop budget bounds the whole walk; a link cycle
+    # stops at the cap and the residual lexical path is returned.
+    $remaining = 64
     $full = [System.IO.Path]::GetFullPath($Path)
     $root = [System.IO.Path]::GetPathRoot($full)
     if ([string]::IsNullOrEmpty($root)) { return (Get-ComparablePath $full) }
-    $segments = $full.Substring($root.Length).Split(
-        [char[]]@([char]92, [char]47), [System.StringSplitOptions]::RemoveEmptyEntries)
     $separator = [System.IO.Path]::DirectorySeparatorChar
+    $queue = New-Object System.Collections.Queue
+    foreach ($segment in $full.Substring($root.Length).Split(
+        [char[]]@([char]92, [char]47), [System.StringSplitOptions]::RemoveEmptyEntries)) {
+        $queue.Enqueue($segment)
+    }
     $current = $root.TrimEnd([char]92, [char]47)
     if ([string]::IsNullOrEmpty($current)) { $current = $root }
-    foreach ($segment in $segments) {
+    while ($queue.Count -gt 0) {
+        $segment = $queue.Dequeue()
         if ($current.EndsWith([string]$separator)) { $candidate = $current + $segment }
         else { $candidate = $current + $separator + $segment }
-        for ($hop = 0; ($hop -lt 32) -and (Test-ReparsePoint $candidate); $hop++) {
-            $target = @((Get-Item -LiteralPath $candidate -Force).Target) |
-                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-                Select-Object -First 1
-            if ([string]::IsNullOrWhiteSpace($target)) { break }
-            if ($target.StartsWith('\??\')) { $target = $target.Substring(4) }
-            if (-not [System.IO.Path]::IsPathRooted($target)) {
-                $target = [System.IO.Path]::Combine(
-                    [System.IO.Path]::GetDirectoryName($candidate), $target)
-            }
-            $candidate = [System.IO.Path]::GetFullPath($target)
+        if (-not (Test-ReparsePoint $candidate)) {
+            $current = $candidate.TrimEnd([char]92, [char]47)
+            if ([string]::IsNullOrEmpty($current)) { $current = $candidate }
+            continue
         }
-        $current = $candidate.TrimEnd([char]92, [char]47)
-        if ([string]::IsNullOrEmpty($current)) { $current = $candidate }
+        if ($remaining -le 0) {
+            # Global hop budget exhausted (link cycle): keep the residual
+            # lexical spelling without further expansion.
+            $current = $candidate
+            continue
+        }
+        $target = @((Get-Item -LiteralPath $candidate -Force).Target) |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace($target)) {
+            $current = $candidate
+            continue
+        }
+        if ($target.StartsWith('\??\')) { $target = $target.Substring(4) }
+        if (-not [System.IO.Path]::IsPathRooted($target)) {
+            $target = [System.IO.Path]::Combine(
+                [System.IO.Path]::GetDirectoryName($candidate), $target)
+        }
+        $target = [System.IO.Path]::GetFullPath($target)
+        $remaining--
+        $targetRoot = [System.IO.Path]::GetPathRoot($target)
+        $front = @($target.Substring($targetRoot.Length).Split(
+            [char[]]@([char]92, [char]47), [System.StringSplitOptions]::RemoveEmptyEntries))
+        $rest = @()
+        while ($queue.Count -gt 0) { $rest += $queue.Dequeue() }
+        $queue = New-Object System.Collections.Queue
+        foreach ($piece in ($front + $rest)) { $queue.Enqueue($piece) }
+        $current = $targetRoot.TrimEnd([char]92, [char]47)
+        if ([string]::IsNullOrEmpty($current)) { $current = $targetRoot }
     }
     return (Get-ComparablePath $current)
 }
@@ -179,6 +226,55 @@ function Get-PackageItems([string]$Root) {
         }
     }
     return @{ Items = $items; Reparse = $reparse }
+}
+
+function Get-ObjectFingerprint([object]$Item) {
+    # Walk-time identity snapshot: container kind, creation/write ticks and
+    # file length. A swapped, replaced or re-typed object fails the
+    # comparison even when the name still resolves. Timestamps and size are
+    # untouched by icacls /setowner and Set-Acl, so the script's own apply
+    # never invalidates the snapshot.
+    $kind = 'file'
+    $length = 0
+    if ($Item.PSIsContainer) { $kind = 'directory' }
+    else { $length = $Item.Length }
+    return ($kind + '|' + $Item.CreationTimeUtc.Ticks + '|' + $Item.LastWriteTimeUtc.Ticks + '|' + $length)
+}
+
+function Assert-ObjectUnchanged([object]$Item, [hashtable]$Fingerprints) {
+    # Re-check immediately before each per-object apply: the object must
+    # still exist, must not have become a reparse point, and must still be
+    # the object the walk saw. icacls, Get-Acl and Set-Acl all follow links
+    # by default, so without this check a junction swapped in after the walk
+    # would redirect the apply outside the package. Fail 2 on any mismatch.
+    # A handle-based apply (FILE_FLAG_OPEN_REPARSE_POINT) is impractical
+    # from this script: neither icacls nor Set-Acl accepts a handle, so the
+    # residual risk is a privileged swap in the microseconds between this
+    # check and the apply, which this script cannot detect.
+    $path = $Item.FullName
+    $current = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $current) {
+        Fail ("protect-window-package: refusing to apply: object disappeared after the walk: " + $path) 2
+    }
+    if ($current.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        Fail ("protect-window-package: refusing to apply: object became a reparse point after the walk: " + $path) 2
+    }
+    $actual = Get-ObjectFingerprint $current
+    if ($actual -cne $Fingerprints[$path]) {
+        Fail ("protect-window-package: refusing to apply: object identity changed after the walk: " + $path) 2
+    }
+}
+
+function Test-SameObjectSet([object[]]$Before, [object[]]$After) {
+    # The post-apply re-enumeration comparison: the same object set, by full
+    # name, in any order. Windows paths compare case-insensitively.
+    $beforeNames = @($Before | ForEach-Object { $_.FullName } | Sort-Object)
+    $afterNames = @($After | ForEach-Object { $_.FullName } | Sort-Object)
+    if ($beforeNames.Count -ne $afterNames.Count) { return $false }
+    for ($i = 0; $i -lt $beforeNames.Count; $i++) {
+        if (-not [string]::Equals($beforeNames[$i], $afterNames[$i], [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    return $true
 }
 
 function Get-OwnerSid([object]$Acl) {
@@ -241,11 +337,7 @@ $dir = Get-Item -LiteralPath $PackageDir -Force -ErrorAction SilentlyContinue
 if (($null -eq $dir) -or -not ($dir -is [System.IO.DirectoryInfo])) {
     Fail "protect-window-package: package directory not found: $PackageDir" 2
 }
-if ($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-    Fail ("protect-window-package: refusing PackageDir '" + $dir.FullName +
-        "' because it is a reparse point (junction, symlink or mount point); " +
-        'an elevated recursive ACL change must not follow a link outside the package.') 2
-}
+Assert-PackageDirNotReparse $dir
 $full = Get-ComparablePath $dir.FullName
 # Resolved spelling for the dangerous-target guards: a lexical path can hide
 # a product root or the checkout behind a link component.
@@ -347,9 +439,13 @@ $expectedAccessDir = Get-ExpectedAccess $PackageSddl ([System.Security.AccessCon
 $expectedAccessFile = Get-ExpectedAccess $PackageSddl ([System.Security.AccessControl.FileSecurity])
 
 # Enumerate without following links, then refuse every reparse point in the
-# package before the first mutation. The residual race is a privileged swap
-# in the window between this walk and the per-object apply below; the apply
-# itself never recurses, so such a swap cannot redirect it.
+# package before the first mutation. Every walked object donates a
+# fingerprint (kind, timestamps, size) that Assert-ObjectUnchanged re-checks
+# immediately before each per-object apply below, together with a fresh
+# reparse-point check: a swapped-in junction can no longer silently redirect
+# icacls or Set-Acl, which both follow links by default. The residual race is
+# a privileged swap in the microseconds between one re-check and its apply,
+# which this script cannot detect (see Assert-ObjectUnchanged).
 $walk = Get-PackageItems $full
 if ($walk.Reparse.Count -gt 0) {
     $found = ($walk.Reparse | ForEach-Object { '  ' + $_.FullName }) -join [Environment]::NewLine
@@ -357,6 +453,10 @@ if ($walk.Reparse.Count -gt 0) {
         [Environment]::NewLine + $found) 2
 }
 $items = @($walk.Items)
+$fingerprints = @{}
+foreach ($item in $items) {
+    $fingerprints[$item.FullName] = Get-ObjectFingerprint $item
+}
 $verifierHash = (Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash.ToLowerInvariant()
 
 # Deepest-first: the parent DACL carries OI/CI, so applying it first would
@@ -370,6 +470,7 @@ $applyOrder = $items | Sort-Object { $_.FullName.Length } -Descending
 # its exit code covers a whole tree. No /C: a partial owner change must
 # fail the script, so every call's exit code is checked.
 foreach ($item in $items) {
+    Assert-ObjectUnchanged $item $fingerprints
     try {
         & icacls $item.FullName /setowner $IcaclsAdministratorsSid /Q 2>&1 | Out-Null
     }
@@ -396,6 +497,7 @@ foreach ($item in $items) {
 # 3. Locked DACL from the declared SDDL (owner part O:BA agrees with step 1),
 # deepest-first so the parent is applied last.
 foreach ($item in $applyOrder) {
+    Assert-ObjectUnchanged $item $fingerprints
     try {
         $acl = Get-Acl -LiteralPath $item.FullName
         $acl.SetSecurityDescriptorSddlForm($PackageSddl)
@@ -406,6 +508,20 @@ foreach ($item in $applyOrder) {
     }
 }
 
+# 3b. Re-enumerate after the DACL apply: objects created, removed or
+# replaced after the walk are neither protected nor reported, so any set
+# change or any new reparse point fails the script before the verification
+# readback. Fail 2: the package changed under the script.
+$afterWalk = Get-PackageItems $full
+if (@($afterWalk.Reparse).Count -gt 0) {
+    $foundAfter = (@($afterWalk.Reparse) | ForEach-Object { '  ' + $_.FullName }) -join [Environment]::NewLine
+    Fail ('protect-window-package: refusing: reparse points appeared after the walk: ' +
+        [Environment]::NewLine + $foundAfter) 2
+}
+if (-not (Test-SameObjectSet $items $afterWalk.Items)) {
+    Fail 'protect-window-package: refusing: the package object set changed after the walk; re-run the script.' 2
+}
+
 # 4. Verify every object: owner SID and the ordered ACE list against an
 # expectation built with the same .NET API and the same descriptor type.
 # The canonical Access strings are printed for the journal only, never
@@ -414,6 +530,7 @@ foreach ($item in $applyOrder) {
 $bad = @()
 $readback = @()
 foreach ($item in $items) {
+    Assert-ObjectUnchanged $item $fingerprints
     $acl = Get-Acl -LiteralPath $item.FullName
     $ownerSid = Get-OwnerSid $acl
     $access = $acl.GetSecurityDescriptorSddlForm(
@@ -439,6 +556,7 @@ if ($bad.Count -gt 0) {
 # 5. Per-object icacls readback for the journal. No recursive switch here
 # either: the journal must equal the objects that were actually checked.
 foreach ($item in $items) {
+    Assert-ObjectUnchanged $item $fingerprints
     try {
         $icaclsOutput = & icacls $item.FullName 2>&1
     }
