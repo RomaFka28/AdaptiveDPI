@@ -1,0 +1,545 @@
+#![cfg(windows)]
+
+//! Service data-path attachment tests.
+//!
+//! The tests use a fake owner that closes a fake handle and joins a real
+//! worker thread, so no vendor DLL, driver or WinDivert handle is involved.
+//! They drive the public ServiceApp lifecycle and assert that status fields
+//! match the real state.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use adpi_ipc::{Command, Request, PROTOCOL_VERSION};
+use adpi_service::app::dispatch;
+use adpi_service::{
+    App, DataPathAttachError, DataPathOwner, DataPathStatus, ServiceApp, ServiceError,
+};
+use adpi_win::metrics::SUCCESS_METRIC;
+use adpi_win::CloseOutcome;
+use adpi_win::Metrics;
+
+/// Ordered journal shared by the fake composition.
+#[derive(Clone, Debug, Default)]
+struct Log {
+    entries: Arc<Mutex<Vec<String>>>,
+}
+
+impl Log {
+    fn push(&self, entry: impl Into<String>) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry.into());
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn index(&self, entry: &str) -> Option<usize> {
+        self.snapshot().iter().position(|line| line == entry)
+    }
+}
+
+/// Fake control surface with a real close outcome and a real pause flag.
+#[derive(Debug)]
+struct FakeStatus {
+    log: Log,
+    open: AtomicBool,
+    paused: AtomicBool,
+    failed: AtomicBool,
+    outcome: Mutex<Option<CloseOutcome>>,
+    close_result: CloseOutcome,
+}
+
+impl FakeStatus {
+    fn new(log: Log, close_result: CloseOutcome) -> Self {
+        Self {
+            log,
+            open: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+            close_result,
+        }
+    }
+
+    fn open(&self) -> bool {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    fn outcome(&self) -> Option<CloseOutcome> {
+        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl DataPathStatus for FakeStatus {
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst) || self.outcome().is_some_and(CloseOutcome::is_failed)
+    }
+
+    fn is_open(&self) -> bool {
+        self.open()
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused()
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        self.outcome()
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        if self.is_failed() {
+            return Err("the data path is fatally degraded".to_owned());
+        }
+        if !self.open() {
+            return Err("the data path is stopped".to_owned());
+        }
+        self.paused.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        if self.is_failed() {
+            return Err("the data path is fatally degraded".to_owned());
+        }
+        if !self.open() {
+            return Err("the data path is stopped".to_owned());
+        }
+        self.paused.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn close(&self) -> CloseOutcome {
+        if !self.open.swap(false, Ordering::SeqCst) {
+            return CloseOutcome::AlreadyClosed;
+        }
+        self.log.push("adapter.close");
+        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(self.close_result);
+        if self.close_result.is_failed() {
+            self.failed.store(true, Ordering::SeqCst);
+        }
+        self.close_result
+    }
+}
+
+/// Fake owner: closes the handle and joins a real worker before it returns.
+#[derive(Debug)]
+struct FakeOwner {
+    log: Log,
+    status: Arc<FakeStatus>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeOwner {
+    fn new(log: Log, close_result: CloseOutcome) -> Self {
+        let status = Arc::new(FakeStatus::new(log.clone(), close_result));
+        log.push("spawn");
+        let thread_status = Arc::clone(&status);
+        let thread_log = log.clone();
+        let thread = std::thread::Builder::new()
+            .name("fake-packet-thread".to_owned())
+            .spawn(move || {
+                while thread_status.is_open() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                thread_log.push("thread.exit");
+            })
+            .expect("fake packet thread starts");
+        Self {
+            log,
+            status,
+            thread: Some(thread),
+        }
+    }
+
+    fn status(&self) -> Arc<FakeStatus> {
+        Arc::clone(&self.status)
+    }
+}
+
+impl DataPathOwner for FakeOwner {
+    fn status(&self) -> Arc<dyn DataPathStatus> {
+        self.status.clone()
+    }
+
+    fn stop(&mut self) {
+        self.status.close();
+        self.log.push("owner.stop");
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.log.push("owner.joined");
+    }
+}
+
+impl Drop for FakeOwner {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.stop();
+        }
+    }
+}
+
+fn attached_app(log: &Log, close_result: CloseOutcome) -> (Arc<ServiceApp>, Arc<FakeStatus>) {
+    let owner = FakeOwner::new(log.clone(), close_result);
+    let status = owner.status();
+    let app = Arc::new(ServiceApp::new(None));
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+    app.service_start().expect("service starts");
+    (app, status)
+}
+
+fn status(app: &ServiceApp) -> serde_json::Value {
+    App::status(app).expect("status succeeds")
+}
+
+fn request(id: u64, command: Command) -> Request {
+    Request {
+        version: PROTOCOL_VERSION,
+        request_id: id,
+        command,
+    }
+}
+
+#[test]
+fn attached_status_reports_every_pipeline_field_truthfully() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+    app.metrics().increment(SUCCESS_METRIC, 3);
+
+    let status = status(app.as_ref());
+    assert_eq!(status["windivert"], serde_json::json!("loaded"));
+    assert_eq!(status["pipeline"], serde_json::json!("attached"));
+    assert_eq!(
+        status["applied"],
+        serde_json::json!(false),
+        "without a FileConfigStore there is no store version to apply"
+    );
+    assert_eq!(status["fatal"], serde_json::json!(false));
+    assert_eq!(status["metrics"]["scope"], serde_json::json!("pipeline"));
+    assert_eq!(
+        status["metrics"]["driver_composition"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        status["metrics"]["snapshot"]["success"],
+        serde_json::json!(3)
+    );
+    assert!(control.open(), "the attached handle must still be open");
+
+    let listed = dispatch(
+        app.as_ref(),
+        &request(4, Command::Domains(adpi_ipc::DomainCommand::List)),
+    )
+    .result
+    .expect("domains list succeeds");
+    assert_eq!(
+        listed["applied"],
+        serde_json::json!(false),
+        "no store means there is nothing to apply"
+    );
+
+    app.service_stop().expect("service stops");
+}
+
+#[test]
+fn without_a_data_path_status_never_claims_attachment_or_application() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+
+    let status = status(&app);
+    assert_eq!(status["windivert"], serde_json::json!("not_loaded"));
+    assert_eq!(status["pipeline"], serde_json::json!("not_attached"));
+    assert_eq!(status["applied"], serde_json::json!(false));
+    assert_eq!(status["fatal"], serde_json::json!(false));
+    assert_eq!(
+        status["metrics"]["scope"],
+        serde_json::json!("local_counters")
+    );
+    assert_eq!(
+        status["metrics"]["driver_composition"],
+        serde_json::json!(false)
+    );
+}
+
+#[test]
+fn scm_pause_and_resume_drive_the_data_path_and_status() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+
+    app.service_pause().expect("SCM pause is applied");
+    assert!(control.paused(), "the packet pipeline must be paused");
+    let paused = status(app.as_ref());
+    assert_eq!(paused["state"], serde_json::json!("paused"));
+    assert_eq!(paused["paused"], serde_json::json!(true));
+    assert_eq!(paused["pipeline"], serde_json::json!("attached"));
+
+    app.service_resume().expect("SCM resume is applied");
+    assert!(!control.paused(), "the packet pipeline must be resumed");
+    let running = status(app.as_ref());
+    assert_eq!(running["state"], serde_json::json!("running"));
+    assert_eq!(running["paused"], serde_json::json!(false));
+
+    app.service_stop().expect("service stops");
+}
+
+#[test]
+fn ipc_pause_and_resume_also_reach_the_data_path() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+
+    let paused = dispatch(app.as_ref(), &request(1, Command::Pause));
+    assert!(paused.result.is_ok());
+    assert!(control.paused());
+    assert_eq!(
+        paused.result.expect("pause response")["maintenance_scope"],
+        serde_json::json!("local_state_only")
+    );
+
+    let resumed = dispatch(app.as_ref(), &request(2, Command::Resume));
+    assert!(resumed.result.is_ok());
+    assert!(!control.paused());
+
+    app.service_stop().expect("service stops");
+}
+
+#[test]
+fn stop_closes_the_handle_joins_the_packet_thread_and_reports_stopped() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+
+    app.service_stop().expect("service stops");
+
+    assert!(!control.open(), "stop must close the adapter handle");
+    assert_eq!(control.outcome(), Some(CloseOutcome::Closed));
+    let entries = log.snapshot();
+    let close = log
+        .index("adapter.close")
+        .unwrap_or_else(|| panic!("missing adapter.close: {entries:?}"));
+    let exit = log
+        .index("thread.exit")
+        .unwrap_or_else(|| panic!("missing thread.exit: {entries:?}"));
+    let joined = log
+        .index("owner.joined")
+        .unwrap_or_else(|| panic!("missing owner.joined: {entries:?}"));
+    assert!(
+        close < exit && exit < joined,
+        "expected adapter.close < thread.exit < owner.joined, got {entries:?}"
+    );
+
+    let status = status(app.as_ref());
+    assert_eq!(status["state"], serde_json::json!("stopped"));
+    assert_eq!(status["pipeline"], serde_json::json!("stopped"));
+    assert_eq!(
+        status["windivert"],
+        serde_json::json!("released"),
+        "stop released the loader after a normal close"
+    );
+    assert_eq!(status["applied"], serde_json::json!(false));
+    assert_eq!(status["fatal"], serde_json::json!(false));
+    assert_eq!(
+        status["metrics"]["scope"],
+        serde_json::json!("pipeline_stopped"),
+        "stopped composition is not a live pipeline"
+    );
+    assert_eq!(
+        status["metrics"]["driver_composition"],
+        serde_json::json!(false)
+    );
+}
+
+#[test]
+fn a_fatal_close_is_surfaced_and_never_reports_a_normal_stop() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Failed);
+
+    let error = app
+        .service_stop()
+        .expect_err("a failed close must not report a normal stop");
+    match error {
+        ServiceError::Control(message) => {
+            assert!(
+                message.contains("terminate"),
+                "the failure must say the process has to terminate: {message}"
+            );
+        }
+        other => panic!("unexpected service error: {other:?}"),
+    }
+    assert!(app.data_path_failed());
+    assert!(!control.open());
+
+    let status = status(app.as_ref());
+    assert_eq!(status["state"], serde_json::json!("stopped"));
+    assert_eq!(status["pipeline"], serde_json::json!("failed"));
+    assert_eq!(status["applied"], serde_json::json!(false));
+    assert_eq!(status["fatal"], serde_json::json!(true));
+    assert_eq!(
+        status["metrics"]["scope"],
+        serde_json::json!("pipeline_failed"),
+        "a failed composition must not look like a live pipeline"
+    );
+    assert_eq!(
+        status["metrics"]["driver_composition"],
+        serde_json::json!(false)
+    );
+}
+
+#[test]
+fn control_only_attachment_cannot_replace_an_owner_attached_data_path() {
+    let log = Log::default();
+    let owner = FakeOwner::new(log.clone(), CloseOutcome::Closed);
+    let control = owner.status();
+    let app = Arc::new(ServiceApp::new(None));
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+    let replacement = FakeStatus::new(Log::default(), CloseOutcome::Closed);
+
+    let error = app
+        .attach_control_only(Arc::new(replacement))
+        .expect_err("an owner-attached path cannot be replaced by a control-only one");
+    assert_eq!(error, DataPathAttachError::OwnerAttached);
+    assert!(control.open(), "the original owner must stay attached");
+    assert!(!control.paused());
+
+    app.service_start().expect("service starts");
+    app.service_stop()
+        .expect("service stops the original owner");
+    assert!(
+        log.index("owner.joined").is_some(),
+        "the original packet owner must still be joined"
+    );
+}
+
+#[test]
+fn control_only_attachment_is_rejected_while_the_host_is_running() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+    let replacement = FakeStatus::new(Log::default(), CloseOutcome::Closed);
+
+    let error = app
+        .attach_control_only(Arc::new(replacement))
+        .expect_err("a running host cannot accept a control-only path");
+    assert_eq!(error, DataPathAttachError::HostActive);
+
+    let status = status(&app);
+    assert_eq!(status["pipeline"], serde_json::json!("not_attached"));
+    assert_eq!(status["applied"], serde_json::json!(false));
+}
+
+#[test]
+fn owner_attachment_rejects_double_attach_and_an_active_host() {
+    let log = Log::default();
+    let app = Arc::new(ServiceApp::new(None));
+    app.attach_owned_data_path(Box::new(FakeOwner::new(log.clone(), CloseOutcome::Closed)))
+        .expect("first owner attaches");
+
+    let second = FakeOwner::new(Log::default(), CloseOutcome::Closed);
+    let error = app
+        .attach_owned_data_path(Box::new(second))
+        .expect_err("a second owner cannot replace the first");
+    assert_eq!(error, DataPathAttachError::OwnerAttached);
+
+    let running = ServiceApp::new(None);
+    running.service_start().expect("service starts");
+    let late = FakeOwner::new(Log::default(), CloseOutcome::Closed);
+    let error = running
+        .attach_owned_data_path(Box::new(late))
+        .expect_err("a running host cannot accept an owner");
+    assert_eq!(error, DataPathAttachError::HostActive);
+}
+
+#[test]
+fn control_only_stop_is_fatal_and_blocks_reattach() {
+    let app = ServiceApp::new(None);
+    app.attach_control_only(Arc::new(FakeStatus::new(
+        Log::default(),
+        CloseOutcome::Closed,
+    )))
+    .expect("diagnostic control attaches");
+    app.service_start().expect("service starts");
+
+    let error = app
+        .service_stop()
+        .expect_err("control-only cannot join a packet thread");
+    match error {
+        ServiceError::Control(message) => assert!(message.contains("control-only"), "{message}"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(app.data_path_failed());
+    assert!(app.service_start().is_err(), "fatal service cannot restart");
+
+    let owner = FakeOwner::new(Log::default(), CloseOutcome::Closed);
+    let error = app
+        .attach_owned_data_path(Box::new(owner))
+        .expect_err("a terminal failure must not be cleared by reattach");
+    assert_eq!(error, DataPathAttachError::Terminal);
+}
+
+#[test]
+fn control_only_is_non_live_and_replacement_closes_the_previous_one() {
+    let app = ServiceApp::new(None);
+    let first = Arc::new(FakeStatus::new(Log::default(), CloseOutcome::Closed));
+    let first_status = Arc::clone(&first);
+    app.attach_control_only(first_status)
+        .expect("first diagnostic control attaches");
+
+    let snapshot = status(&app);
+    assert_eq!(snapshot["pipeline"], serde_json::json!("control_only"));
+    assert_eq!(snapshot["windivert"], serde_json::json!("unknown"));
+    assert_eq!(snapshot["applied"], serde_json::json!(false));
+
+    let second = FakeStatus::new(Log::default(), CloseOutcome::Closed);
+    app.attach_control_only(Arc::new(second))
+        .expect("second diagnostic control replaces the first");
+    assert_eq!(
+        first.outcome(),
+        Some(CloseOutcome::Closed),
+        "the replaced diagnostic attachment must be closed"
+    );
+
+    app.service_start().expect("service starts");
+    let snapshot = status(&app);
+    assert_eq!(snapshot["pipeline"], serde_json::json!("control_only"));
+    assert_eq!(snapshot["applied"], serde_json::json!(false));
+}
+
+#[test]
+fn attached_probe_explains_that_live_probe_is_not_wired() {
+    let log = Log::default();
+    let (app, _control) = attached_app(&log, CloseOutcome::Closed);
+
+    let failure = dispatch(
+        app.as_ref(),
+        &request(3, Command::Probe("example.com".to_owned())),
+    )
+    .result
+    .expect_err("live probe is still unavailable");
+
+    assert_eq!(failure.code, "probe_unavailable");
+    assert!(
+        failure.message.contains("attached"),
+        "the message must say the pipeline can be attached: {}",
+        failure.message
+    );
+    assert!(
+        failure.message.contains("not wired"),
+        "the message must say probe/apply is not wired: {}",
+        failure.message
+    );
+
+    app.service_stop().expect("service stops");
+}

@@ -40,9 +40,12 @@
 - [ ] Ссылки из пакетного README открываются из распакованного ZIP (документы
       `docs/` в ZIP не входят); абсолютные URL указывают на aggregate-ветку
       `feature/control-plane-mvp`, а не на `main`.
-- [ ] Явно сохранены блокировки: WinDivert/packet pipeline не подключены,
-      `status` даёт `pipeline=not_attached`, `windivert=not_loaded`,
-      `applied=false`; updater, подпись и публикация релиза заблокированы.
+- [ ] Явно сохранены блокировки: production data path собирается и
+      запускается службой, но реальный WinDivert-прогон не выполнялся;
+      `status` даёт `pipeline=attached`/`windivert=loaded` только после
+      успешного старта, иначе `not_attached`/`not_loaded`. `applied` учитывает
+      версию snapshot и skipped rules; updater, подпись и публикация релиза
+      заблокированы.
 - [ ] Driver-level окно, browser baseline, реальный soak/performance и live
       SCM-действия помечены NOT RUN до подтверждения владельцем.
 

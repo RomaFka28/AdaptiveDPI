@@ -1,8 +1,9 @@
 //! Static guards for the service binary.
 //!
-//! The Windows service entrypoint must never load WinDivert, install or remove
-//! drivers/services, or open a network socket. These checks run on source text
-//! so they also fail on a developer machine without a driver.
+//! The Windows service entrypoint may reach WinDivert only through
+//! `adpi_win::production`; it must never call raw WinDivert symbols, install or
+//! remove drivers/services, or open a network socket. These checks run on source
+//! text so they also fail on a developer machine without a driver.
 
 const SERVICE_SOURCES: &[(&str, &str)] = &[
     ("main.rs", include_str!("../src/main.rs")),
@@ -20,7 +21,14 @@ fn service_sources_never_load_the_driver_or_install_services() {
         for forbidden in [
             "WinDivertBinding",
             "WinDivertOpen",
+            "WinDivertRecv",
+            "WinDivertSend",
+            "WinDivertClose",
+            "WinDivertShutdown",
+            "WinDivertHelper",
             "adpi_win::divert",
+            "adpi_win::windivert_loader",
+            "load_from_install_root",
             "CreateServiceW",
             "DeleteService",
             "StartServiceW",
@@ -36,6 +44,30 @@ fn service_sources_never_load_the_driver_or_install_services() {
                 "{name} must not contain {forbidden}"
             );
         }
+    }
+}
+
+#[test]
+fn service_sources_reach_the_data_path_only_through_production() {
+    let windows = include_str!("../src/windows.rs");
+    assert!(
+        windows.contains("adpi_win::production::start") || windows.contains("production::start"),
+        "windows.rs must start the data path through adpi_win::production"
+    );
+    for forbidden in [
+        "adpi_win::divert",
+        "adpi_win::windivert_loader",
+        "WinDivertOpen",
+        "WinDivertRecv",
+        "WinDivertSend",
+        "WinDivertClose",
+        "WinDivertShutdown",
+        "WinDivertBinding",
+    ] {
+        assert!(
+            !windows.contains(forbidden),
+            "windows.rs must not call the raw WinDivert surface: found {forbidden}"
+        );
     }
 }
 

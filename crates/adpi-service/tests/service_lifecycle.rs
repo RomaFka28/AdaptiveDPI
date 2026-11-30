@@ -6,17 +6,21 @@
 
 use adpi_service::{FakeControl, ServiceHost};
 use adpi_win::service::{
-    registration, ControlEvent, Lifecycle, LifecycleDriver, RuntimeState, RuntimeStatus, StartType,
-    StatusReporter,
+    registration, ControlEvent, Lifecycle, LifecycleDriver, RuntimeState, RuntimeStatus,
+    ServiceRunError, StartType, StatusReporter,
 };
 
 #[derive(Default)]
 struct RecordingReporter {
     statuses: Vec<RuntimeStatus>,
+    fail_running: bool,
 }
 
 impl StatusReporter for RecordingReporter {
     fn report(&mut self, status: RuntimeStatus) -> Result<(), String> {
+        if self.fail_running && status.state == RuntimeState::Running {
+            return Err("simulated Running status failure".to_owned());
+        }
         self.statuses.push(status);
         Ok(())
     }
@@ -26,7 +30,10 @@ impl StatusReporter for RecordingReporter {
 struct RecordingLifecycle {
     calls: Vec<&'static str>,
     fail_start: bool,
+    fail_stop: bool,
     shutdown_requested: bool,
+    running_calls: usize,
+    terminal_stop_code: Option<u32>,
 }
 
 impl Lifecycle for RecordingLifecycle {
@@ -41,7 +48,11 @@ impl Lifecycle for RecordingLifecycle {
 
     fn stop(&mut self) -> Result<(), String> {
         self.calls.push("stop");
-        Ok(())
+        if self.fail_stop {
+            Err("simulated stop failure".to_owned())
+        } else {
+            Ok(())
+        }
     }
 
     fn shutdown(&mut self) -> Result<(), String> {
@@ -59,8 +70,16 @@ impl Lifecycle for RecordingLifecycle {
         Ok(())
     }
 
+    fn running(&mut self) {
+        self.running_calls += 1;
+    }
+
     fn shutdown_requested(&self) -> bool {
         self.shutdown_requested
+    }
+
+    fn terminal_stop_code(&self) -> Option<u32> {
+        self.terminal_stop_code
     }
 }
 
@@ -211,6 +230,100 @@ fn shutdown_requested_is_exposed_to_the_service_loop() {
     let driver = LifecycleDriver::new(RecordingReporter::default(), lifecycle);
 
     assert!(driver.shutdown_requested());
+}
+
+#[test]
+fn running_hook_fires_only_after_the_running_status_is_published() {
+    let mut driver =
+        LifecycleDriver::new(RecordingReporter::default(), RecordingLifecycle::default());
+    driver.begin().expect("start succeeds");
+    assert_eq!(driver.lifecycle().running_calls, 1);
+
+    let reporter = RecordingReporter {
+        fail_running: true,
+        ..RecordingReporter::default()
+    };
+    let mut driver = LifecycleDriver::new(reporter, RecordingLifecycle::default());
+    let error = driver.begin().expect_err("Running publication fails");
+    assert!(matches!(error, ServiceRunError::Status(_)));
+    assert_eq!(
+        driver.lifecycle().running_calls,
+        0,
+        "started must not be confirmed when SCM never received Running"
+    );
+}
+
+#[test]
+fn terminal_stop_failure_reports_stopped_nonzero() {
+    let lifecycle = RecordingLifecycle {
+        fail_stop: true,
+        terminal_stop_code: Some(1),
+        ..RecordingLifecycle::default()
+    };
+    let mut driver = LifecycleDriver::new(RecordingReporter::default(), lifecycle);
+    driver.begin().expect("start");
+
+    let error = driver
+        .handle(ControlEvent::Stop)
+        .expect_err("terminal stop failure is propagated");
+    assert!(matches!(error, ServiceRunError::Lifecycle(_)));
+    assert_eq!(driver.state(), RuntimeState::Stopped);
+    let last = driver
+        .reporter()
+        .statuses
+        .last()
+        .expect("stopped status is published");
+    assert_eq!(last.state, RuntimeState::Stopped);
+    assert_eq!(last.exit_code, 1);
+}
+
+#[test]
+fn recoverable_stop_failure_still_reverts_to_running() {
+    let lifecycle = RecordingLifecycle {
+        fail_stop: true,
+        ..RecordingLifecycle::default()
+    };
+    let mut driver = LifecycleDriver::new(RecordingReporter::default(), lifecycle);
+    driver.begin().expect("start");
+
+    let _ = driver.handle(ControlEvent::Stop).expect_err("stop fails");
+    assert_eq!(driver.state(), RuntimeState::Running);
+    assert_eq!(
+        driver
+            .reporter()
+            .statuses
+            .last()
+            .expect("current status")
+            .state,
+        RuntimeState::Running
+    );
+}
+
+#[test]
+fn running_publication_failure_cleans_up_and_preserves_the_error() {
+    let reporter = RecordingReporter {
+        fail_running: true,
+        ..RecordingReporter::default()
+    };
+    let mut driver = LifecycleDriver::new(reporter, RecordingLifecycle::default());
+
+    let error = driver
+        .begin()
+        .expect_err("Running publication failure must propagate");
+    assert!(matches!(error, ServiceRunError::Status(_)));
+    assert_eq!(
+        driver.lifecycle().calls,
+        vec!["start", "stop"],
+        "started resources must be cleaned up after a Running publish failure"
+    );
+    assert_eq!(driver.state(), RuntimeState::Stopped);
+    let last = driver
+        .reporter()
+        .statuses
+        .last()
+        .expect("best-effort Stopped status");
+    assert_eq!(last.state, RuntimeState::Stopped);
+    assert_ne!(last.exit_code, 0);
 }
 
 #[test]

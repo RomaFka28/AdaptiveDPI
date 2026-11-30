@@ -24,10 +24,12 @@
    службе не проверялся; без работающей службы те же команды ожидаемо дают
    `transport_closed` (`IPC transport is closed`). Поэтому шаг проверки IPC в
    окне выполнить нельзя.
-3. WinDivert не загружается и не работает в production-пути: `crates/adpi-win`
-   принимает таблицу функций снаружи, загрузчика драйвера
-   (`LoadLibrary`/`WinDivertOpen`/`WinDivertRecv`) в дереве нет, а pipeline,
-   который гоняет реальные пакеты через драйвер, не подключён.
+3. Production data path реализован и служба запускает его до SCM Running из
+   install root (`%ProgramFiles%\AdaptiveDPI`). Текущий installer не копирует
+   `WinDivert.dll`/`WinDivert64.sys`: они попадают туда только из отдельного
+   opt-in ZIP (Task 15). На этой машине файлов нет, поэтому `start` завершится
+   ошибкой старта, а `status` не покажет `pipeline=attached`/`windivert=loaded`.
+   Реальный драйверный прогон не выполнялся.
 4. Runtime gates не выполнялись вживую: SCM install/start/stop/uninstall и
    регистрация Event Log source реализованы и покрыты детерминированными
    тестами, но на этой машине не запускались; ACL named pipe на реальной службе,

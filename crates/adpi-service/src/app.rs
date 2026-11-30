@@ -7,9 +7,10 @@
 //! service, a driver or administrator rights.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,9 @@ use adpi_win::doctor::{
     ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, ServiceCheck,
 };
 use adpi_win::metrics::LocalMetrics;
+#[cfg(windows)]
+use adpi_win::production::{DataPath, DataPathControl};
+use adpi_win::{CloseOutcome, PolicySnapshot};
 use serde_json::{json, Value};
 
 use crate::service::{ServiceControl, ServiceError, ServiceHost, ServiceState};
@@ -96,6 +100,137 @@ pub trait MaintenanceControl: Send + Sync {
     fn resume(&self) -> Result<(), String>;
 }
 
+/// Текущее состояние прикреплённого data path.
+///
+/// Слой сервиса не использует WinDivert напрямую: он видит только этот
+/// контрольный порт. Реальная реализация — `DataPathControl`; тесты
+/// подставляют fake, который не открывает ни модуля, ни handle.
+pub trait DataPathStatus: Send + Sync {
+    /// Возвращает true, когда data path необратимо деградировал.
+    fn is_failed(&self) -> bool;
+    /// Возвращает true, пока handle принимает пакеты.
+    fn is_open(&self) -> bool;
+    /// Возвращает true в maintenance direct mode.
+    fn is_paused(&self) -> bool;
+    /// Возвращает первый результат закрытия, пока handle ещё открыт — None.
+    fn close_outcome(&self) -> Option<CloseOutcome>;
+    /// Включает maintenance direct mode.
+    fn pause(&self) -> Result<(), String>;
+    /// Выключает maintenance direct mode.
+    fn resume(&self) -> Result<(), String>;
+    /// Закрывает handle без ожидания packet thread.
+    fn close(&self) -> CloseOutcome;
+
+    /// Возвращает true, пока выполняется нормальное закрытие handle.
+    ///
+    /// `is_open` становится false в начале close, а outcome записывается
+    /// только после его завершения; этот флаг убирает ложный fatal в окне.
+    fn is_closing(&self) -> bool {
+        false
+    }
+
+    /// Возвращает true, когда adapter закрыл handle вне DataPathState.
+    fn is_self_closed(&self) -> bool {
+        false
+    }
+
+    /// Возвращает правила, которые активный RuntimePolicy оставил direct.
+    ///
+    /// Непустой список означает, что snapshot применён не полностью: такие
+    /// правила не представлены в selector и трафик по ним идёт direct.
+    fn skipped_rules(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Читает версию и skipped rules одной блокировкой control state.
+    ///
+    /// Fakes without a version return `None`; production `DataPathControl`
+    /// returns both fields atomically.
+    fn policy_snapshot(&self) -> PolicySnapshot {
+        PolicySnapshot {
+            version: None,
+            skipped_rules: self.skipped_rules(),
+        }
+    }
+
+    /// Version-only bookkeeping hook. This is not the Task 5 policy writer.
+    fn set_policy_snapshot_version(&self, _version: Option<u64>) {}
+}
+
+#[cfg(windows)]
+impl DataPathStatus for DataPathControl {
+    fn is_failed(&self) -> bool {
+        DataPathControl::is_failed(self)
+    }
+
+    fn is_open(&self) -> bool {
+        DataPathControl::is_open(self)
+    }
+
+    fn is_paused(&self) -> bool {
+        DataPathControl::is_paused(self)
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        DataPathControl::close_outcome(self)
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        DataPathControl::pause(self).map_err(|error| error.to_string())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        DataPathControl::resume(self).map_err(|error| error.to_string())
+    }
+
+    fn close(&self) -> CloseOutcome {
+        DataPathControl::close(self)
+    }
+
+    fn is_closing(&self) -> bool {
+        DataPathControl::is_closing(self)
+    }
+
+    fn is_self_closed(&self) -> bool {
+        DataPathControl::is_self_closed(self)
+    }
+
+    fn skipped_rules(&self) -> Vec<String> {
+        self.policy().skipped_rules.clone()
+    }
+
+    fn policy_snapshot(&self) -> PolicySnapshot {
+        DataPathControl::policy_snapshot(self)
+    }
+
+    fn set_policy_snapshot_version(&self, version: Option<u64>) {
+        DataPathControl::set_policy_snapshot_version(self, version);
+    }
+}
+
+/// Владелец packet thread, который сервис обязан остановить до Stopped.
+///
+/// `DataPath::stop` закрывает handle, дожидается packet thread и только потом
+/// освобождает загруженный модуль. Сервис хранит владельца рядом с control,
+/// поэтому stop не может сообщить Stopped, пока поток не joined.
+pub trait DataPathOwner: Send {
+    /// Возвращает разделяемый контрольный порт того же data path.
+    fn status(&self) -> Arc<dyn DataPathStatus>;
+    /// Закрывает handle и присоединяет packet thread.
+    fn stop(&mut self);
+}
+
+#[cfg(windows)]
+impl<L: Send + 'static> DataPathOwner for DataPath<L> {
+    fn status(&self) -> Arc<dyn DataPathStatus> {
+        Arc::new(DataPath::control(self))
+    }
+
+    fn stop(&mut self) {
+        DataPath::stop(self);
+    }
+}
+
 /// Порт команд сервиса.
 ///
 /// Реализация не должна блокироваться на сетевых операциях и не должна
@@ -142,7 +277,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn config_version(store: &impl ConfigStore) -> u64 {
+/// Возвращает монотонную версию активного снимка store.
+#[must_use]
+pub fn config_version(store: &impl ConfigStore) -> u64 {
     store.current_version().get()
 }
 
@@ -468,9 +605,91 @@ impl ServiceControl for LocalControl {
     }
 }
 
+/// Ошибка прикрепления control-only data path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataPathAttachError {
+    /// Уже прикреплён owner с packet thread; заменять его control-only нельзя.
+    OwnerAttached,
+    /// Сервис уже Running/Paused/Stopping; control-only attach запрещён.
+    HostActive,
+    /// Сервис уже завершился терминальным data-path сбоем.
+    Terminal,
+}
+
+impl fmt::Display for DataPathAttachError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OwnerAttached => f.write_str(
+                "a data path owner is already attached; a control-only replacement cannot join its thread",
+            ),
+            Self::HostActive => f.write_str(
+                "the service host is not stopped; attach the owned data path before service_start",
+            ),
+            Self::Terminal => f.write_str(
+                "the data path is terminally failed; the process must terminate",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DataPathAttachError {}
+
+/// Прикреплённый data path: control для status и владелец packet thread.
+struct AttachedDataPath {
+    status: Arc<dyn DataPathStatus>,
+    owner: Option<Box<dyn DataPathOwner>>,
+    /// Версия config store, из которой построен активный policy snapshot.
+    snapshot_version: Option<u64>,
+    /// Sticky fatal state, including a watchdog close without an outcome.
+    fatal: bool,
+    /// True after stop released the loader (a non-Failed close).
+    loader_released: bool,
+    /// Diagnostic attachment without a packet-thread owner (tests only).
+    control_only: bool,
+}
+
+/// Снимок состояния прикреплённого data path для status.
+struct PipelineReport {
+    pipeline: &'static str,
+    windivert: &'static str,
+    applied: bool,
+    fatal: bool,
+    snapshot_version: Option<u64>,
+    skipped_rules: Vec<String>,
+}
+
+/// Единый fatal predicate для status, startup и stop.
+///
+/// Adapter может закрыть handle из watchdog до записи close outcome, поэтому
+/// закрытый handle без outcome тоже fatal. Outcome перечитывается после
+/// `!is_open()`: нормальный close, записанный между чтениями, не должен
+/// выглядеть fatal.
+fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
+    if status.is_failed() || status.is_self_closed() {
+        return true;
+    }
+    let outcome = status.close_outcome();
+    if outcome.is_some_and(CloseOutcome::is_failed) {
+        return true;
+    }
+    if outcome.is_some() || status.is_open() || status.is_closing() {
+        return false;
+    }
+    // Re-read after `!is_open()`: a normal close may have recorded its outcome
+    // or entered the closing state between reads.
+    let outcome = status.close_outcome();
+    if let Some(outcome) = outcome {
+        return outcome.is_failed();
+    }
+    !status.is_closing()
+}
+
 /// Реализация `App` для сервисного процесса.
 pub struct ServiceApp {
     host: Mutex<ServiceHost<LocalControl>>,
+    data_path: Mutex<Option<AttachedDataPath>>,
+    /// Sticky terminal failure; reattach/start must never clear it.
+    terminal_fatal: AtomicBool,
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
     domains: Mutex<BTreeSet<String>>,
     config_store: Option<Arc<FileConfigStore>>,
@@ -489,6 +708,8 @@ impl ServiceApp {
     pub fn new(pipe: Option<String>) -> Self {
         Self {
             host: Mutex::new(ServiceHost::new(LocalControl::default())),
+            data_path: Mutex::new(None),
+            terminal_fatal: AtomicBool::new(false),
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
             config_store: None,
@@ -509,6 +730,185 @@ impl ServiceApp {
     /// режим), что честно отражено в статусе.
     pub fn attach_maintenance(&self, control: Arc<dyn MaintenanceControl>) {
         *lock(&self.maintenance) = Some(control);
+    }
+
+    /// Прикрепляет data path вместе с владельцем packet thread.
+    ///
+    /// Это owner-required production alias: control без owner не может
+    /// гарантировать join packet thread и поэтому не принимается публичным
+    /// API. Control-only доступен только как doc-hidden seam для тестов.
+    ///
+    /// # Errors
+    ///
+    /// Те же, что у [`ServiceApp::attach_owned_data_path`].
+    pub fn attach_data_path(
+        &self,
+        owner: Box<dyn DataPathOwner>,
+    ) -> Result<(), DataPathAttachError> {
+        self.attach_owned_data_path(owner)
+    }
+
+    /// Прикрепляет control-only data path для диагностики и тестов.
+    ///
+    /// Это seam для проверки правила замены без настоящего owner. Такой path
+    /// не может join packet thread: stop помечает его fatal и не публикует
+    /// нормальный Stopped. Owner-attached path заменить нельзя.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`DataPathAttachError::OwnerAttached`], когда прикреплён
+    /// owner с packet thread, и [`DataPathAttachError::HostActive`], когда
+    /// сервис уже не Stopped.
+    #[doc(hidden)]
+    pub fn attach_control_only(
+        &self,
+        status: Arc<dyn DataPathStatus>,
+    ) -> Result<(), DataPathAttachError> {
+        if self.terminal_fatal.load(Ordering::SeqCst) {
+            return Err(DataPathAttachError::Terminal);
+        }
+        if lock(&self.host).state() != ServiceState::Stopped {
+            return Err(DataPathAttachError::HostActive);
+        }
+        let snapshot_version = self.current_store_version();
+        status.set_policy_snapshot_version(snapshot_version);
+        let old = {
+            let mut guard = lock(&self.data_path);
+            if guard
+                .as_ref()
+                .is_some_and(|attached| attached.owner.is_some())
+            {
+                return Err(DataPathAttachError::OwnerAttached);
+            }
+            guard.replace(AttachedDataPath {
+                status,
+                owner: None,
+                snapshot_version,
+                fatal: false,
+                loader_released: false,
+                control_only: true,
+            })
+        };
+        if let Some(old) = old {
+            old.status.close();
+        }
+        Ok(())
+    }
+
+    /// Прикрепляет data path вместе с владельцем packet thread.
+    ///
+    /// Владелец остаётся внутри `ServiceApp` до stop: сервис закрывает
+    /// handle и joins поток до того, как `ServiceHost` станет Stopped.
+    /// Версия снимка берётся из текущего store для тестов и диагностики;
+    /// production передаёт версию бандла через
+    /// [`ServiceApp::attach_owned_data_path_with_version`].
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`DataPathAttachError::HostActive`], когда сервис уже не
+    /// Stopped, и [`DataPathAttachError::OwnerAttached`], когда owner уже
+    /// прикреплён.
+    pub fn attach_owned_data_path(
+        &self,
+        owner: Box<dyn DataPathOwner>,
+    ) -> Result<(), DataPathAttachError> {
+        let snapshot_version = self.current_store_version();
+        self.attach_owned_data_path_with_version(owner, snapshot_version)
+    }
+
+    /// Прикрепляет owner с явной версией policy snapshot.
+    ///
+    /// Production использует этот метод: версия берётся из bundle, по
+    /// которому был запущен data path, а не перечитывается из store после
+    /// `production::start`.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`DataPathAttachError::HostActive`], когда сервис уже не
+    /// Stopped, и [`DataPathAttachError::OwnerAttached`], когда owner уже
+    /// прикреплён.
+    pub fn attach_owned_data_path_with_version(
+        &self,
+        owner: Box<dyn DataPathOwner>,
+        snapshot_version: Option<u64>,
+    ) -> Result<(), DataPathAttachError> {
+        if self.terminal_fatal.load(Ordering::SeqCst) {
+            return Err(DataPathAttachError::Terminal);
+        }
+        if lock(&self.host).state() != ServiceState::Stopped {
+            return Err(DataPathAttachError::HostActive);
+        }
+        let status = owner.status();
+        status.set_policy_snapshot_version(snapshot_version);
+        let old = {
+            let mut guard = lock(&self.data_path);
+            if guard
+                .as_ref()
+                .is_some_and(|attached| attached.owner.is_some())
+            {
+                return Err(DataPathAttachError::OwnerAttached);
+            }
+            guard.replace(AttachedDataPath {
+                status,
+                owner: Some(owner),
+                snapshot_version,
+                fatal: false,
+                loader_released: false,
+                control_only: false,
+            })
+        };
+        if let Some(old) = old {
+            old.status.close();
+        }
+        Ok(())
+    }
+
+    /// Task 4 version bookkeeping; not the live policy swap.
+    ///
+    /// This only records the version the control plane believes is attached.
+    /// Task 5 must implement `replace_policy(RuntimePolicy, Option<u64>)` that
+    /// replaces policy, version and skipped_rules atomically in DataPathControl
+    /// and then swaps the pipeline. `status` reads those values through
+    /// [`DataPathStatus::policy_snapshot`]. Returns false when no data path is
+    /// attached; the version is never guessed from the store.
+    pub fn record_policy_snapshot_version(&self, snapshot_version: Option<u64>) -> bool {
+        let status = {
+            let guard = lock(&self.data_path);
+            let Some(attached) = guard.as_ref() else {
+                return false;
+            };
+            Arc::clone(&attached.status)
+        };
+        // Lock order: data_path snapshot -> release -> control policy lock.
+        // Never hold data_path while taking the control policy lock.
+        status.set_policy_snapshot_version(snapshot_version);
+        let mut guard = lock(&self.data_path);
+        let Some(attached) = guard.as_mut() else {
+            return false;
+        };
+        attached.snapshot_version = snapshot_version;
+        true
+    }
+
+    /// Возвращает true в maintenance direct mode.
+    fn maintenance_active(&self) -> bool {
+        lock(&self.host).state() == ServiceState::Paused
+    }
+
+    /// Возвращает версию store, из которой построен активный snapshot.
+    fn current_store_version(&self) -> Option<u64> {
+        self.config_store
+            .as_ref()
+            .map(|store| config_version(store.as_ref()))
+    }
+
+    /// Возвращает true, когда прикреплённый data path необратимо деградировал.
+    #[must_use]
+    pub fn data_path_failed(&self) -> bool {
+        self.terminal_fatal.load(Ordering::SeqCst)
+            || lock(&self.data_path)
+                .as_ref()
+                .is_some_and(|attached| attached.fatal || data_path_fatal(attached.status.as_ref()))
     }
 
     /// Подключает каталог rolling-лога аудита.
@@ -558,49 +958,329 @@ impl ServiceApp {
 
     /// Возвращает handle локальных метрик процесса.
     ///
-    /// Клоны разделяют состояние, поэтому будущая production-композиция
-    /// сможет писать в тот же снимок, который отдаёт `status`. Сам сервис
-    /// Pipeline, Selector и WinDivert не создаёт: до появления композиции
-    /// счётчики остаются нулевыми и не выдаются за данные драйвера.
+    /// Клоны разделяют состояние с тем снимком, который отдаёт `status`.
+    /// `metrics.scope` и `driver_composition` отражают реальный прикреплённый
+    /// data path: `driver_composition=true` только пока pipeline attached;
+    /// после stop/fatal counters остаются process-local снимком.
     #[must_use]
     pub fn metrics(&self) -> LocalMetrics {
         self.metrics.clone()
     }
 
     /// Переводит сервис в Running по запросу SCM.
+    ///
+    /// Fatal data path не даёт опубликовать Running: сервис обязан завершиться.
     pub fn service_start(&self) -> Result<(), ServiceError> {
+        if self.data_path_failed() {
+            return Err(ServiceError::Control(
+                "the data path is fatally degraded; the process must terminate".to_owned(),
+            ));
+        }
         lock(&self.host).start()?;
         self.record("service started");
         Ok(())
     }
 
     /// Останавливает сервис по запросу SCM.
+    ///
+    /// Сначала закрывается handle и присоединяется packet thread, затем
+    /// ServiceHost становится Stopped. Если close outcome — Failed, host всё
+    /// равно переходит в Stopped, но метод возвращает ошибку: нормальный
+    /// Stopped с неизвестным handle не публикуется.
     pub fn service_stop(&self) -> Result<(), ServiceError> {
-        lock(&self.host).stop()?;
+        let fatal = self.stop_data_path();
+        let stopped = lock(&self.host).stop();
+        if let Some(message) = fatal {
+            self.record(format!("data path fatal: {message}"));
+            return Err(ServiceError::Control(message));
+        }
+        stopped?;
         self.record("service stopped");
         Ok(())
     }
 
     /// Выполняет терминальную остановку по запросу SCM.
     pub fn service_shutdown(&self) -> Result<(), ServiceError> {
-        lock(&self.host).shutdown()?;
+        let fatal = self.stop_data_path();
+        let stopped = lock(&self.host).shutdown();
         self.shutdown.request();
+        if let Some(message) = fatal {
+            self.record(format!("data path fatal: {message}"));
+            return Err(ServiceError::Control(message));
+        }
+        stopped?;
         self.record("service shutdown");
         Ok(())
     }
 
     /// Включает maintenance direct mode по запросу SCM.
     pub fn service_pause(&self) -> Result<(), ServiceError> {
-        lock(&self.host).pause()?;
+        let paused = self.pause_data_path()?;
+        if let Err(error) = lock(&self.host).pause() {
+            if paused {
+                let _ = self.resume_data_path();
+            }
+            return Err(error);
+        }
         self.record("maintenance mode enabled");
         Ok(())
     }
 
     /// Выключает maintenance direct mode по запросу SCM.
     pub fn service_resume(&self) -> Result<(), ServiceError> {
-        lock(&self.host).resume()?;
+        let resumed = self.resume_data_path()?;
+        if let Err(error) = lock(&self.host).resume() {
+            if resumed {
+                let _ = self.pause_data_path();
+            }
+            return Err(error);
+        }
         self.record("maintenance mode disabled");
         Ok(())
+    }
+
+    /// Возвращает снимок состояния data path для status.
+    ///
+    /// `applied` true только когда открытый data path использует ту же
+    /// версию config store, из которой построен его policy snapshot.
+    /// Неизвестное состояние handle никогда не выдаётся за attached/Stopped:
+    /// fatal=true требует завершения процесса.
+    fn pipeline_report(&self) -> PipelineReport {
+        self.pipeline_report_with_version(self.current_store_version())
+    }
+
+    fn pipeline_report_with_version(&self, store_version: Option<u64>) -> PipelineReport {
+        // Lock order: data_path snapshot -> release -> control policy lock.
+        // The control lock is never acquired while data_path is held.
+        let (status, fallback_version, fatal_latched, loader_released, control_only) = {
+            let guard = lock(&self.data_path);
+            let Some(attached) = guard.as_ref() else {
+                return PipelineReport {
+                    pipeline: "not_attached",
+                    windivert: "not_loaded",
+                    applied: false,
+                    fatal: false,
+                    snapshot_version: None,
+                    skipped_rules: Vec::new(),
+                };
+            };
+            (
+                Arc::clone(&attached.status),
+                attached.snapshot_version,
+                attached.fatal,
+                attached.loader_released,
+                attached.control_only,
+            )
+        };
+        let status = status.as_ref();
+        let policy = status.policy_snapshot();
+        let snapshot_version = policy.version.or(fallback_version);
+        let skipped_rules = policy.skipped_rules;
+        let windivert = if loader_released {
+            "released"
+        } else {
+            "loaded"
+        };
+        if fatal_latched {
+            return PipelineReport {
+                pipeline: "failed",
+                windivert,
+                applied: false,
+                fatal: true,
+                snapshot_version,
+                skipped_rules,
+            };
+        }
+        if control_only {
+            return PipelineReport {
+                pipeline: "control_only",
+                windivert: "unknown",
+                applied: false,
+                fatal: false,
+                snapshot_version,
+                skipped_rules,
+            };
+        }
+        let outcome = status.close_outcome();
+        let fatal = data_path_fatal(status);
+        if status.is_failed() || status.is_self_closed() {
+            return PipelineReport {
+                pipeline: "failed",
+                windivert,
+                applied: false,
+                fatal,
+                snapshot_version,
+                skipped_rules,
+            };
+        }
+        if status.is_closing() && outcome.is_none() && !status.is_open() {
+            return PipelineReport {
+                pipeline: "closing",
+                windivert: "loaded",
+                applied: false,
+                fatal: false,
+                snapshot_version,
+                skipped_rules,
+            };
+        }
+        if let Some(outcome) = outcome {
+            return if outcome.is_failed() {
+                PipelineReport {
+                    pipeline: "failed",
+                    windivert,
+                    applied: false,
+                    fatal,
+                    snapshot_version,
+                    skipped_rules,
+                }
+            } else {
+                PipelineReport {
+                    pipeline: "stopped",
+                    windivert,
+                    applied: false,
+                    fatal,
+                    snapshot_version,
+                    skipped_rules,
+                }
+            };
+        }
+        if status.is_open() {
+            let applied = match (store_version, snapshot_version) {
+                (Some(store), Some(snapshot)) => {
+                    store == snapshot && skipped_rules.is_empty() && !status.is_paused()
+                }
+                _ => false,
+            };
+            PipelineReport {
+                pipeline: "attached",
+                windivert: "loaded",
+                applied,
+                fatal,
+                snapshot_version,
+                skipped_rules,
+            }
+        } else {
+            // A normal close may have recorded its outcome between the reads.
+            if let Some(outcome) = status.close_outcome() {
+                return if outcome.is_failed() {
+                    PipelineReport {
+                        pipeline: "failed",
+                        windivert,
+                        applied: false,
+                        fatal,
+                        snapshot_version,
+                        skipped_rules,
+                    }
+                } else {
+                    PipelineReport {
+                        pipeline: "stopped",
+                        windivert,
+                        applied: false,
+                        fatal,
+                        snapshot_version,
+                        skipped_rules,
+                    }
+                };
+            }
+            if status.is_closing() {
+                return PipelineReport {
+                    pipeline: "closing",
+                    windivert,
+                    applied: false,
+                    fatal: false,
+                    snapshot_version,
+                    skipped_rules,
+                };
+            }
+            PipelineReport {
+                pipeline: "unknown",
+                windivert,
+                applied: false,
+                // Re-read close_outcome is None and the handle is closed
+                // without a closing flag: this is a stable fatal state.
+                fatal: true,
+                snapshot_version,
+                skipped_rules,
+            }
+        }
+    }
+
+    /// Закрывает data path и присоединяет packet thread.
+    ///
+    /// Lifecycle вызывает это до остановки IPC, чтобы длинный close не
+    /// удерживал сервисный цикл на join IPC-потока.
+    #[doc(hidden)]
+    pub fn close_data_path(&self) -> Option<String> {
+        self.stop_data_path()
+    }
+
+    /// Закрывает data path и присоединяет packet thread.
+    ///
+    /// Возвращает сообщение о fatal close: вызывающий обязан завершить
+    /// процесс и не публиковать нормальный Stopped.
+    fn stop_data_path(&self) -> Option<String> {
+        let mut guard = lock(&self.data_path);
+        let attached = guard.as_mut()?;
+        // Latch before close: a watchdog may already have closed the handle
+        // without recording an outcome. DataPathState::close would then record
+        // AlreadyClosed and hide the fatal no-outcome state.
+        let fatal_before = data_path_fatal(attached.status.as_ref());
+        let control_only = attached.control_only;
+        let had_owner = attached.owner.is_some();
+        if let Some(mut owner) = attached.owner.take() {
+            owner.stop();
+        } else {
+            attached.status.close();
+        }
+        self.record("data path stopped");
+        if control_only {
+            attached.fatal = true;
+            self.terminal_fatal.store(true, Ordering::SeqCst);
+            return Some(
+                "control-only data path has no packet-thread owner; the process must terminate"
+                    .to_owned(),
+            );
+        }
+        if had_owner {
+            // DataPath::stop releases the loader only for a non-Failed
+            // outcome; a Failed close deliberately leaks it.
+            attached.loader_released = attached
+                .status
+                .close_outcome()
+                .is_some_and(|outcome| !outcome.is_failed());
+        }
+        let fatal_after = data_path_fatal(attached.status.as_ref());
+        if fatal_before || fatal_after {
+            attached.fatal = true;
+            self.terminal_fatal.store(true, Ordering::SeqCst);
+            Some("the data path close failed; the process must terminate".to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn pause_data_path(&self) -> Result<bool, ServiceError> {
+        let guard = lock(&self.data_path);
+        let Some(attached) = guard.as_ref() else {
+            return Ok(false);
+        };
+        attached
+            .status
+            .pause()
+            .map_err(|message| ServiceError::Control(format!("data path: {message}")))?;
+        Ok(true)
+    }
+
+    fn resume_data_path(&self) -> Result<bool, ServiceError> {
+        let guard = lock(&self.data_path);
+        let Some(attached) = guard.as_ref() else {
+            return Ok(false);
+        };
+        attached
+            .status
+            .resume()
+            .map_err(|message| ServiceError::Control(format!("data path: {message}")))?;
+        Ok(true)
     }
 
     /// Учитывает один обработанный IPC-запрос.
@@ -624,10 +1304,12 @@ impl ServiceApp {
             paused = host.state() == ServiceState::Paused;
             state_name(host.state())
         };
-        // metrics — локальные счётчики процесса, а не свидетельство живого
-        // драйвера. driver_composition=false прямо говорит, что production
-        // Pipeline/Selector/WinDivert в этом билде не собраны, поэтому нули
-        // честны и не должны читаться как «потерь не было».
+        let store_version = self.current_store_version();
+        let report = self.pipeline_report_with_version(store_version);
+        let (scope, driver_composition) = metrics_scope(report.pipeline);
+        // metrics — счётчики именно этого процесса. scope описывает реальное
+        // состояние data path, а не факт былой привязки: после остановки или
+        // fatal close composition больше не является живой.
         let mut status = json!({
             "service": "AdaptiveDPI",
             "version": env!("CARGO_PKG_VERSION"),
@@ -637,22 +1319,22 @@ impl ServiceApp {
             "domains": lock(&self.domains).len(),
             "ipc_requests": self.ipc_requests.load(Ordering::Relaxed),
             "pipe": self.pipe,
-            "windivert": "not_loaded",
-            // Traffic is not shaped by this build: the packet pipeline and the
-            // WinDivert composition are not attached. Status must not imply
-            // that domain rules are enforced on the wire.
-            "pipeline": "not_attached",
-            "applied": false,
+            "windivert": report.windivert,
+            "pipeline": report.pipeline,
+            "applied": report.applied && !paused,
+            "fatal": report.fatal,
+            "pipeline_version": report.snapshot_version,
+            "skipped_rules": report.skipped_rules,
             "metrics": {
-                "scope": "local_counters",
-                "driver_composition": false,
+                "scope": scope,
+                "driver_composition": driver_composition,
                 "snapshot": self.metrics.snapshot(),
             },
         });
-        if let Some(store) = &self.config_store {
+        if self.config_store.is_some() {
             status["config"] = json!({
                 "storage": "file",
-                "version": config_version(store.as_ref()),
+                "version": store_version,
             });
         }
         status
@@ -660,22 +1342,57 @@ impl ServiceApp {
 
     fn domains_json(&self) -> Value {
         let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
+        // The attached pipeline starts from one policy snapshot. This task
+        // does not swap that snapshot at runtime, so a later config-store
+        // version must not be reported as applied to traffic.
+        let report = self.pipeline_report();
+        let paused = self.maintenance_active();
+        let applied = self.config_store.is_some() && report.applied && !paused;
+        let skipped_rules = report.skipped_rules;
         let (storage, reason) = if self.config_store.is_some() {
-            (
-                "config_store",
-                "domain rules are not applied to traffic; the packet pipeline is not attached in this build",
-            )
+            if paused {
+                (
+                    "config_store",
+                    "the service is in maintenance direct mode; domain rules are not applied to traffic until maintenance ends",
+                )
+            } else if !skipped_rules.is_empty() {
+                (
+                    "config_store",
+                    "some domain rules stay direct because the active policy snapshot cannot represent them",
+                )
+            } else if applied {
+                (
+                    "config_store",
+                    "domain rules match the active policy snapshot used by the attached packet pipeline",
+                )
+            } else if report.pipeline == "attached" {
+                (
+                    "config_store",
+                    "domain rules are stored in the configuration store; changes after the active policy snapshot are not applied until that snapshot is replaced",
+                )
+            } else {
+                (
+                    "config_store",
+                    "domain rules are stored in the configuration store; no live packet pipeline is using them",
+                )
+            }
         } else {
             (
                 "memory_only",
-                "domain rules are stored in memory; the packet pipeline is not attached in this build",
+                "domain rules are stored in memory; they are not part of the active packet pipeline policy snapshot and are not applied to traffic",
             )
+        };
+        let reason = if skipped_rules.is_empty() {
+            reason.to_owned()
+        } else {
+            format!("{reason}. Skipped rules: {}", skipped_rules.join("; "))
         };
         json!({
             "domains": domains,
             "count": domains.len(),
             "storage": storage,
-            "applied": false,
+            "applied": applied,
+            "skipped_rules": skipped_rules,
             "reason": reason
         })
     }
@@ -715,6 +1432,21 @@ fn state_name(state: ServiceState) -> &'static str {
         ServiceState::Running => "running",
         ServiceState::Paused => "paused",
         ServiceState::Stopping => "stopping",
+    }
+}
+
+/// Возвращает scope и признак живой driver-композиции для metrics.
+///
+/// Scope следует реальному состоянию data path, а не факту былой привязки.
+fn metrics_scope(pipeline: &str) -> (&'static str, bool) {
+    match pipeline {
+        "attached" => ("pipeline", true),
+        "failed" => ("pipeline_failed", false),
+        "closing" => ("pipeline_closing", false),
+        "control_only" => ("control_only", false),
+        "stopped" => ("pipeline_stopped", false),
+        "unknown" => ("pipeline_unknown", false),
+        _ => ("local_counters", false),
     }
 }
 
@@ -758,7 +1490,7 @@ impl App for ServiceApp {
                 let store = self.config_store.as_ref().ok_or_else(|| {
                     error(
                         "config_apply_unavailable",
-                        "configuration reload is not wired to the pipeline in this build",
+                        "config apply requires a FileConfigStore; the live policy swap is Task 5",
                     )
                 })?;
                 let directory = canonical_config_directory(path)?;
@@ -780,13 +1512,22 @@ impl App for ServiceApp {
                     ),
                 })?;
                 self.replace_domains_from_bundle(&store.current());
-                Ok(json!({
+                let snapshot = self.pipeline_report();
+                let mut response = json!({
                     "scope": "control_plane",
                     "old_version": report.old_version.get(),
                     "new_version": report.new_version.get(),
                     "warnings": report.warnings,
-                    "applied": false,
-                }))
+                    "applied": snapshot.applied && !self.maintenance_active(),
+                });
+                if let Some(version) = snapshot.snapshot_version {
+                    response["snapshot_version"] = json!(version);
+                    response["store_version"] = json!(report.new_version.get());
+                }
+                if !snapshot.skipped_rules.is_empty() {
+                    response["skipped_rules"] = json!(snapshot.skipped_rules);
+                }
+                Ok(response)
             }
         }
     }
@@ -847,13 +1588,18 @@ impl App for ServiceApp {
     fn probe(&self, domain: &str) -> AppResult {
         let domain = DomainName::parse(domain)
             .map_err(|error| self::error("invalid_domain", error.to_string()))?;
-        Err(error(
-            "probe_unavailable",
+        let message = if self.pipeline_report().pipeline == "attached" {
             format!(
-                "live strategy probe for {} requires the packet pipeline, which is not attached in this build",
+                "live strategy probe for {} is not wired in this build; the packet pipeline is attached but live probe/apply requires the policy swap step",
                 domain.as_str()
-            ),
-        ))
+            )
+        } else {
+            format!(
+                "live strategy probe for {} requires the packet pipeline, which is not attached",
+                domain.as_str()
+            )
+        };
+        Err(error("probe_unavailable", message))
     }
 
     fn log_tail(&self, lines: u32) -> AppResult {

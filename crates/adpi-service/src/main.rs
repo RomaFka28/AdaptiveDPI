@@ -1,9 +1,10 @@
 //! Точка входа Windows-службы AdaptiveDPI.
 //!
-//! Бинарник только обслуживает SCM, named pipe и Event Log. Он не загружает
-//! WinDivert, не устанавливает и не удаляет службы и не открывает сетевых
-//! сокетов. Запуск из консоли ожидаемо завершается ошибкой: служба создаётся
-//! demand start установщиком. Вся Windows-обвязка живёт в
+//! Бинарник обслуживает SCM, named pipe и Event Log и запускает production data
+//! path из WinDivert.dll/WinDivert64.sys рядом с собой. Он не устанавливает и не
+//! удаляет службы и не открывает сетевых сокетов. Если файлов WinDivert нет, старт
+//! службы завершается ошибкой. Запуск из консоли ожидаемо завершается ошибкой:
+//! служба создаётся demand start установщиком. Вся Windows-обвязка живёт в
 //! `adpi_service::windows`, поэтому порядок старта проверяется тестами
 //! библиотеки.
 
@@ -28,6 +29,7 @@ mod windows {
 
     pub(super) fn main() -> ExitCode {
         match service::start_dispatcher(SERVICE_NAME, adpi_service::windows::service_body) {
+            Ok(()) if adpi_service::windows::service_failed() => ExitCode::from(1),
             Ok(()) => ExitCode::SUCCESS,
             Err(ServiceRunError::NotStartedByScm) => {
                 eprintln!(

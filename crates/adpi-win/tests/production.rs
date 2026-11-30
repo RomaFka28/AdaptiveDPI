@@ -263,6 +263,7 @@ struct FakeHandle {
     stats: AdapterStats,
     sticky_failed: Arc<AtomicBool>,
     panic_on_close: bool,
+    close_gate: Option<Arc<CloseGate>>,
 }
 
 impl adpi_win::production::AdapterHandle for FakeHandle {
@@ -276,6 +277,9 @@ impl adpi_win::production::AdapterHandle for FakeHandle {
         self.log.push("adapter.close");
         self.shared_closed.store(true, Ordering::SeqCst);
         self.source.close();
+        if let Some(gate) = &self.close_gate {
+            gate.enter();
+        }
         self.outcome
     }
 
@@ -312,6 +316,56 @@ impl Drop for FakeLoader {
 impl DataPathLoader for FakeLoader {
     unsafe fn binding(&self) -> WinDivertBinding {
         unreachable!("fake factory never resolves a real WinDivert binding")
+    }
+}
+
+/// Gate that holds a normal adapter close inside `close()`.
+#[derive(Debug, Default)]
+struct CloseGate {
+    entered: Mutex<bool>,
+    entered_ready: Condvar,
+    release: Mutex<bool>,
+    release_ready: Condvar,
+}
+
+impl CloseGate {
+    fn enter(&self) {
+        *self
+            .entered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.entered_ready.notify_all();
+        let mut release = self
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*release {
+            release = self
+                .release_ready
+                .wait(release)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn wait_entered(&self) {
+        let mut entered = self
+            .entered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*entered {
+            entered = self
+                .entered_ready
+                .wait(entered)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn release(&self) {
+        *self
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.release_ready.notify_all();
     }
 }
 
@@ -377,6 +431,7 @@ struct FakeFactory {
     panic_in_job: bool,
     sink_failure_sets_sticky: bool,
     close_outcome: CloseOutcome,
+    close_gate: Option<Arc<CloseGate>>,
     stats: AdapterStats,
 }
 
@@ -399,6 +454,7 @@ impl FakeFactory {
             panic_in_job: false,
             sink_failure_sets_sticky: true,
             close_outcome: CloseOutcome::Closed,
+            close_gate: None,
             stats: AdapterStats::default(),
         }
     }
@@ -489,6 +545,7 @@ impl DataPathFactory for FakeFactory {
                 stats: self.stats,
                 sticky_failed: Arc::clone(&self.sticky_failed),
                 panic_on_close: self.panic_on_close,
+                close_gate: self.close_gate.clone(),
             }),
         })
     }
@@ -1023,14 +1080,25 @@ strategy_candidates = ["tls_split"]
     let data_path =
         start_with_factory(&factory, data_path_config, LocalMetrics::new()).expect("start");
 
-    let skipped = &data_path.policy().skipped_rules;
+    let policy = data_path.policy();
     assert!(
-        skipped
+        policy
+            .skipped_rules
             .iter()
             .any(|rule| rule.contains("*.doubleclick.net")),
-        "the wildcard allow must be visible in the policy snapshot: {skipped:?}"
+        "the wildcard allow must be visible in the policy snapshot: {:?}",
+        policy.skipped_rules
     );
-    assert!(data_path.policy().candidates.is_empty());
+    assert!(policy.candidates.is_empty());
+
+    let control = data_path.control();
+    let snapshot = control.policy_snapshot();
+    assert_eq!(snapshot.skipped_rules, policy.skipped_rules);
+    assert_eq!(snapshot.version, None);
+    control.set_policy_snapshot_version(Some(5));
+    let snapshot = control.policy_snapshot();
+    assert_eq!(snapshot.version, Some(5));
+    assert_eq!(snapshot.skipped_rules, policy.skipped_rules);
     drop(data_path);
 }
 
@@ -1412,6 +1480,83 @@ fn a_panic_inside_the_job_body_is_fatal_and_closes_the_handle() {
 
     data_path.stop();
     assert_eq!(factory.log.count("loader.drop"), 1);
+}
+
+#[test]
+fn a_normal_close_in_progress_is_visible_and_not_fatal() {
+    let mut factory = FakeFactory::new();
+    let gate = Arc::new(CloseGate::default());
+    factory.close_gate = Some(Arc::clone(&gate));
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    let control = data_path.control();
+    let closer_control = control.clone();
+    let closer = std::thread::spawn(move || closer_control.close());
+
+    gate.wait_entered();
+    assert!(
+        control.is_closing(),
+        "close must expose the in-progress state"
+    );
+    assert!(!control.is_open());
+    assert_eq!(control.close_outcome(), None);
+    assert!(
+        !control.is_failed(),
+        "a normal close in progress must not be fatal"
+    );
+
+    let poll_control = control.clone();
+    let poll_stop = Arc::new(AtomicBool::new(false));
+    let poll_stop_flag = Arc::clone(&poll_stop);
+    let fatal_window = Arc::new(AtomicBool::new(false));
+    let fatal_window_flag = Arc::clone(&fatal_window);
+    let poller = std::thread::spawn(move || {
+        while !poll_stop_flag.load(Ordering::SeqCst) {
+            if !poll_control.is_open()
+                && !poll_control.is_closing()
+                && poll_control.close_outcome().is_none()
+            {
+                fatal_window_flag.store(true, Ordering::SeqCst);
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    gate.release();
+    let outcome = closer.join().expect("closer joins");
+    assert_eq!(outcome, CloseOutcome::Closed);
+    assert!(!control.is_closing());
+    assert!(!control.is_failed());
+    poll_stop.store(true, Ordering::SeqCst);
+    poller.join().expect("poller joins");
+    assert!(
+        !fatal_window.load(Ordering::SeqCst),
+        "status must never see closed+not-closing+no-outcome during a normal close"
+    );
+
+    data_path.stop();
+}
+
+#[test]
+fn an_already_closed_first_outcome_is_a_fatal_self_close() {
+    let mut factory = FakeFactory::new();
+    factory.close_outcome = CloseOutcome::AlreadyClosed;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    let control = data_path.control();
+
+    assert!(!control.is_failed());
+    let outcome = control.close();
+    assert_eq!(outcome, CloseOutcome::AlreadyClosed);
+    assert!(
+        control.is_self_closed(),
+        "AlreadyClosed without a prior outcome means the adapter closed itself"
+    );
+    assert!(
+        control.is_failed(),
+        "a self-close must be a sticky fatal state"
+    );
+    assert_eq!(control.close_outcome(), Some(CloseOutcome::AlreadyClosed));
+
+    data_path.stop();
 }
 
 #[test]

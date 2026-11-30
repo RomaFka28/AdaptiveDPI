@@ -8,8 +8,9 @@ use std::sync::Arc;
 use adpi_config::{FileConfigStore, SystemClock};
 use adpi_ipc::{Command, ConfigCommand, DomainCommand, Request, PROTOCOL_VERSION};
 use adpi_service::app::dispatch;
-use adpi_service::ServiceApp;
+use adpi_service::{DataPathOwner, DataPathStatus, ServiceApp};
 use adpi_win::doctor::{ConfigCheck, DoctorReport};
+use adpi_win::CloseOutcome;
 use serde_json::{json, Value};
 
 const SERVICE: &str = "version = 1\n";
@@ -98,6 +99,103 @@ fn request(id: u64, command: Command) -> Request {
         request_id: id,
         command,
     }
+}
+
+/// Always-open control surface for snapshot/version tests.
+struct OpenStatus;
+
+impl DataPathStatus for OpenStatus {
+    fn is_failed(&self) -> bool {
+        false
+    }
+
+    fn is_open(&self) -> bool {
+        true
+    }
+
+    fn is_paused(&self) -> bool {
+        false
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        None
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&self) -> CloseOutcome {
+        CloseOutcome::Closed
+    }
+}
+
+/// Owner with no packet thread; version tests only need an attached snapshot.
+struct OpenOwner;
+
+impl DataPathOwner for OpenOwner {
+    fn status(&self) -> Arc<dyn DataPathStatus> {
+        Arc::new(OpenStatus)
+    }
+
+    fn stop(&mut self) {}
+}
+
+/// Control surface that reports rules the active policy left direct.
+struct SkippedStatus {
+    skipped_rules: Vec<String>,
+}
+
+impl DataPathStatus for SkippedStatus {
+    fn is_failed(&self) -> bool {
+        false
+    }
+
+    fn is_open(&self) -> bool {
+        true
+    }
+
+    fn is_paused(&self) -> bool {
+        false
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        None
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&self) -> CloseOutcome {
+        CloseOutcome::Closed
+    }
+
+    fn skipped_rules(&self) -> Vec<String> {
+        self.skipped_rules.clone()
+    }
+}
+
+struct SkippedOwner {
+    skipped_rules: Vec<String>,
+}
+
+impl DataPathOwner for SkippedOwner {
+    fn status(&self) -> Arc<dyn DataPathStatus> {
+        Arc::new(SkippedStatus {
+            skipped_rules: self.skipped_rules.clone(),
+        })
+    }
+
+    fn stop(&mut self) {}
 }
 
 fn apply(app: &ServiceApp, directory: &Path) -> Result<Value, adpi_ipc::ErrorPayload> {
@@ -191,6 +289,168 @@ fn file_backed_status_does_not_claim_traffic_is_applied() {
     assert_eq!(status["windivert"], json!("not_loaded"));
     assert_eq!(status["applied"], json!(false));
     assert_eq!(status["config"], json!({ "storage": "file", "version": 2 }));
+}
+
+#[test]
+fn attached_pipeline_reports_its_snapshot_version_not_a_new_store_version() {
+    let directory = TestDir::new("snapshot-version");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    app.attach_owned_data_path(Box::new(OpenOwner))
+        .expect("data path attaches");
+
+    let initial = dispatch(&app, &request(20, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(
+        initial["applied"],
+        json!(true),
+        "the snapshot and the store are the same version"
+    );
+    assert_eq!(initial["pipeline_version"], json!(1));
+    assert_eq!(initial["config"]["version"], json!(1));
+
+    let candidate = directory.sources("candidate", APPLIED_DOMAINS);
+    let applied = apply(&app, &candidate).expect("valid candidate applies to the store");
+    assert_eq!(applied["applied"], json!(false));
+    assert_eq!(applied["snapshot_version"], json!(1));
+    assert_eq!(applied["store_version"], json!(2));
+
+    let status = dispatch(&app, &request(21, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(
+        status["applied"],
+        json!(false),
+        "the live snapshot still has the old config version"
+    );
+    assert_eq!(status["pipeline_version"], json!(1));
+    assert_eq!(status["config"]["version"], json!(2));
+
+    let listed = dispatch(&app, &request(22, Command::Domains(DomainCommand::List)))
+        .result
+        .expect("domains list succeeds");
+    assert_eq!(listed["domains"], json!(["youtube.com"]));
+    assert_eq!(listed["applied"], json!(false));
+    assert!(
+        listed["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("snapshot"),
+        "the reason must name the active policy snapshot: {listed}"
+    );
+}
+
+#[test]
+fn skipped_wildcard_rules_are_visible_and_mark_the_snapshot_partial() {
+    let directory = TestDir::new("skipped-rules");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let skipped = "*.example.com: wildcard allow rules are not represented by the exact-domain selector; the affected traffic stays direct";
+    app.attach_owned_data_path(Box::new(SkippedOwner {
+        skipped_rules: vec![skipped.to_owned()],
+    }))
+    .expect("data path attaches");
+
+    let status = dispatch(&app, &request(23, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(
+        status["applied"],
+        json!(false),
+        "a snapshot with skipped rules is not fully applied"
+    );
+    assert_eq!(status["pipeline_version"], json!(1));
+    assert_eq!(status["skipped_rules"], json!([skipped]));
+
+    let listed = dispatch(&app, &request(24, Command::Domains(DomainCommand::List)))
+        .result
+        .expect("domains list succeeds");
+    assert_eq!(listed["applied"], json!(false));
+    assert_eq!(listed["skipped_rules"], json!([skipped]));
+    assert!(
+        listed["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("stay direct"),
+        "the reason must say some rules stay direct: {listed}"
+    );
+    assert!(
+        listed["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("wildcard"),
+        "the reason must name the skipped rule: {listed}"
+    );
+}
+
+#[test]
+fn explicit_snapshot_version_drives_applied_and_can_be_replaced() {
+    let directory = TestDir::new("explicit-version");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    app.attach_owned_data_path_with_version(Box::new(OpenOwner), Some(7))
+        .expect("data path attaches with the bundle version");
+
+    let status = dispatch(&app, &request(25, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["pipeline_version"], json!(7));
+    assert_eq!(
+        status["applied"],
+        json!(false),
+        "snapshot version 7 does not match store version 1"
+    );
+
+    assert!(app.record_policy_snapshot_version(Some(1)));
+    let status = dispatch(&app, &request(26, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["pipeline_version"], json!(1));
+    assert_eq!(status["applied"], json!(true));
+}
+
+#[test]
+fn maintenance_mode_reports_applied_false() {
+    let directory = TestDir::new("maintenance");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    app.attach_owned_data_path(Box::new(SkippedOwner {
+        skipped_rules: vec!["*.example.com".to_owned()],
+    }))
+    .expect("data path attaches");
+    app.service_start().expect("service starts");
+    app.service_pause().expect("maintenance starts");
+
+    let status = dispatch(&app, &request(27, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["paused"], json!(true));
+    assert_eq!(
+        status["applied"],
+        json!(false),
+        "maintenance direct mode must not claim the policy is applied"
+    );
+
+    let listed = dispatch(&app, &request(28, Command::Domains(DomainCommand::List)))
+        .result
+        .expect("domains list succeeds");
+    assert_eq!(listed["applied"], json!(false));
+    let reason = listed["reason"].as_str().expect("reason");
+    assert!(
+        reason.contains("maintenance"),
+        "the reason must name maintenance mode: {listed}"
+    );
+    assert!(
+        reason.contains(". Skipped rules: *.example.com"),
+        "the skipped-rule suffix must be separated from the paused reason: {listed}"
+    );
+
+    app.service_resume().expect("maintenance ends");
+    let status = dispatch(&app, &request(29, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(
+        status["applied"],
+        json!(false),
+        "the skipped rule still keeps the snapshot partial after resume"
+    );
 }
 
 #[test]
