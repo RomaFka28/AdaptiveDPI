@@ -872,6 +872,61 @@ fn overflow_direct_is_not_a_queue_drop_with_opt_in_metrics() {
 }
 
 #[test]
+fn a_failed_overflow_direct_send_counts_one_queue_drop() {
+    let _serial = reset();
+    let first = tcp_packet(443, b"first");
+    let second = tcp_packet(443, b"second");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((first.clone(), capture_address(1, 0)));
+        state
+            .plan
+            .recv_queue
+            .push_back((second.clone(), capture_address(2, 0)));
+        // The overflow packet is reinjected direct, but the driver rejects it.
+        // The packet is already removed from the ordinary path, so this is a
+        // real loss and must not disappear silently.
+        state.plan.send_failures = 1;
+    }
+
+    let mut config = ServiceConfig::default();
+    config.queue.capacity = 1;
+    let counter = Arc::new(CountingMetrics::default());
+    let mut source =
+        WindowsPacketSource::open_with_metrics(mock_binding(), &config, counter.clone())
+            .expect("open");
+
+    let held = source.recv().expect("recv").expect("first packet");
+    assert_eq!(held.bytes, first);
+    assert_eq!(
+        source.recv(),
+        Err(DivertError::Recv {
+            code: DEFAULT_FAIL_CODE
+        })
+    );
+
+    let stats = source.stats();
+    assert_eq!(stats.captured, 2);
+    assert_eq!(
+        stats.direct, 0,
+        "a rejected direct send is not a delivered direct packet"
+    );
+    assert_eq!(stats.sent, 0, "the direct send was rejected");
+    assert_eq!(
+        stats.lost_after_close, 1,
+        "the failed direct send is a loss"
+    );
+    assert_eq!(
+        counter.queue_drops(),
+        1,
+        "a failed direct overflow send must be counted as a queue drop"
+    );
+}
+
+#[test]
 fn a_panicking_metrics_sink_does_not_break_close_with_a_lost_packet() {
     let _serial = reset();
     let packet = tcp_packet(443, b"lost-on-close");

@@ -23,7 +23,9 @@ use adpi_core::traits::{Clock, Controller, DomainResolver, PacketSink};
 use adpi_core::{
     ADAPTER_FAIL_OPEN_METRIC, MAX_FLOW_CAPACITY, MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL,
 };
-use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, PacketRecord, Protocol, StrategyId};
+use adpi_model::{
+    AuditEvent, Decision, DomainName, FlowKey, PacketAddr, PacketRecord, Protocol, StrategyId,
+};
 use adpi_packet::{ipv4_header_checksum, tcp_checksum, PacketView, TCP_FLAG_PSH};
 use adpi_strategies::{OutPacketKind, Strategy};
 use proptest::prelude::*;
@@ -2636,6 +2638,293 @@ fn abandoned_reassembly_ttl_is_counted_once_without_packet_fail_open() {
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
     assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 0);
+}
+
+#[test]
+fn periodic_prune_runs_on_bounded_cadence_and_counts_abandonment_once() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let first = generate::tcp_packet(generate::HTTPS_PORT, 2, 0x18, &hello[..25]);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![split_strategy()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, first]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().unwrap();
+    pipeline.run_next().unwrap();
+
+    // The periodic pass has its own cadence instant, independent of the
+    // per-packet reap gate: the first call is due, then the gate holds until
+    // the interval elapses.
+    assert!(pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 0);
+    assert!(!pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    clock.advance(Duration::from_millis(999));
+    assert!(!pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    clock.advance(Duration::from_millis(1));
+    assert!(pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 0);
+
+    // The first pass that reaches the flow TTL abandons the reassembly once.
+    clock.advance(Duration::from_secs(119));
+    assert!(pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 1);
+
+    // A repeated pass at the same instant, and later passes, must not count
+    // the same abandoned reassembly again.
+    assert!(!pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 1);
+    clock.advance(Duration::from_secs(1));
+    assert!(pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 1);
+
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 0);
+}
+
+#[test]
+fn cadence_prune_keeps_stale_http_pin_for_flow_reuse() {
+    let syn = generate::tcp_packet(generate::HTTP_PORT, 1_000, 0x02, b"");
+    let first = generate::http_get(generate::ALLOWED_HOST, 1_001);
+    let second_syn = generate::tcp_packet(generate::HTTP_PORT, 5_000, 0x02, b"");
+    let second = generate::http_get(generate::ALLOWED_HOST, 5_001);
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, first, second_syn, second]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+
+    // The HTTP pin is older than flow_ttl, but a periodic pass must not steal
+    // it from reset_reused_flow: losing it would lose pipeline.flow_reuse.
+    clock.advance(Duration::from_secs(200));
+    assert!(pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(metrics.counter(METRIC_FLOW_REUSE), 1);
+}
+
+#[test]
+fn periodic_prune_after_idle_applies_on_next_call_with_fresh_clock() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let first = generate::tcp_packet(generate::HTTPS_PORT, 2, 0x18, &hello[..25]);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![split_strategy()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, first]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().unwrap();
+    pipeline.run_next().unwrap();
+
+    // Simulate a packet thread blocked in recv: the clock moves on but no
+    // maintenance call happens while idle, so nothing is reaped retroactively.
+    clock.advance(Duration::from_secs(120));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 0);
+
+    // The next loop iteration calls the pass with the fresh clock instant.
+    assert!(pipeline.prune_pending_handshakes_if_due(Duration::from_secs(1)));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 1);
+
+    // Shutdown must account every remaining reassembly exactly once.
+    pipeline.shutdown();
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 1);
+}
+
+#[test]
+fn periodic_segmented_prune_is_not_starved_by_the_per_packet_reap_gate() {
+    // Reproduces the production loop order: maintenance runs at the start of
+    // an iteration, immediately after the packet that just returned, and only
+    // recv advances the clock between iterations. Packets arrive at least one
+    // cadence apart, so every packet refreshes the per-packet reap instant.
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let first = generate::tcp_packet(generate::HTTPS_PORT, 2, 0x18, &hello[..25]);
+    let mut inbound = generate::tcp_packet(generate::HTTPS_PORT, 9, 0x18, b"server reply");
+    inbound.addr = PacketAddr::inbound();
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut packets = vec![syn, first];
+    packets.extend(std::iter::repeat_n(inbound, 8));
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![split_strategy()],
+            flow_ttl: Duration::from_secs(10),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().expect("syn");
+    pipeline.run_next().expect("first ClientHello fragment");
+
+    let cadence = Duration::from_secs(1);
+    let mut ran = false;
+    for _ in 0..8 {
+        // Start of the next loop iteration, at the same instant as the packet
+        // that just returned; recv blocks until the next packet arrives.
+        ran |= pipeline.prune_pending_handshakes_if_due(cadence);
+        clock.advance(Duration::from_secs(2));
+        assert!(matches!(
+            pipeline.run_next().expect("inbound packet"),
+            PipelineStep::Forwarded(_)
+        ));
+    }
+
+    assert!(
+        ran,
+        "the periodic pass must run even though every packet refreshed the per-packet reap gate"
+    );
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_ABANDONED),
+        1,
+        "the abandoned segmented ClientHello is accounted once the flow TTL elapses"
+    );
+
+    // A later cadence pass must not count the same abandonment again.
+    clock.advance(Duration::from_secs(2));
+    assert!(pipeline.prune_pending_handshakes_if_due(cadence));
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 1);
+}
+
+#[test]
+fn capacity_pressure_keeps_a_stale_http_pin_for_flow_reuse() {
+    let http_syn = generate::tcp_packet(generate::HTTP_PORT, 1_000, 0x02, b"");
+    let http_pinned = generate::http_get(generate::ALLOWED_HOST, 1_001);
+    let tls_syn = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 2_000, 0x02, b""),
+        51_516,
+    );
+    let tls_hello = with_source_port(
+        generate::tls_client_hello(generate::ALLOWED_HOST, 2_001),
+        51_516,
+    );
+    let mut inbound = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 3_000, 0x18, b"reply"),
+        51_700,
+    );
+    inbound.addr = PacketAddr::inbound();
+    let new_tls_syn = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 4_000, 0x02, b""),
+        51_517,
+    );
+    let new_tls_hello = with_source_port(
+        generate::tls_client_hello(generate::ALLOWED_HOST, 4_001),
+        51_517,
+    );
+    let http_reuse_syn = generate::tcp_packet(generate::HTTP_PORT, 5_000, 0x02, b"");
+    let http_reuse = generate::http_get(generate::ALLOWED_HOST, 5_001);
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            handshake_capacity: 2,
+            flow_ttl: Duration::from_secs(30),
+            ..config()
+        },
+        FakePacketSource::new([
+            http_syn,
+            http_pinned,
+            tls_syn,
+            tls_hello,
+            inbound,
+            new_tls_syn,
+            new_tls_hello,
+            http_reuse_syn,
+            http_reuse,
+        ]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    for _ in 0..4 {
+        pipeline.run_next().expect("fill both pins");
+    }
+
+    // A packet just inside the cadence keeps the per-packet reap gate fresh
+    // while both pins become stale.
+    clock.advance(Duration::from_millis(29_500));
+    assert!(matches!(
+        pipeline.run_next().expect("inbound packet"),
+        PipelineStep::Forwarded(_)
+    ));
+    clock.advance(Duration::from_millis(700));
+
+    // The new TLS flow finds the pin map full. Capacity pressure may free the
+    // stale observed pin, but it must not steal the stale HTTP pin: only a
+    // full sweep after the observed-only sweep would do that.
+    assert!(matches!(
+        pipeline.run_next().expect("new TLS syn"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().expect("new TLS ClientHello"),
+        PipelineStep::Injected(_)
+    ));
+
+    assert!(matches!(
+        pipeline.run_next().expect("reused HTTP syn"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().expect("reused HTTP request"),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(
+        metrics.counter(METRIC_FLOW_REUSE),
+        1,
+        "the stale HTTP pin must survive capacity pressure for reset_reused_flow"
+    );
 }
 
 #[test]

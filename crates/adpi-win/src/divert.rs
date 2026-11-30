@@ -24,9 +24,12 @@
 //!
 //! `open` не публикует метрики. `open_with_metrics` — opt-in путь для
 //! production-композиции: в общий sink уходит только `adapter.queue_drops`, и
-//! только для настоящих потерь (пакет, возвращённый драйвером после close, и
-//! неудачная переинжекция очереди при close). Пакет, вытесненный из очереди и
-//! отправленный direct, не считается потерей.
+//! только для настоящих потерь. Потеря — пакет, возвращённый драйвером после
+//! close, неудачная переинжекция очереди при close и неудачная direct-отправка
+//! вытесненного, impostor- или loopback-пакета: он уже изъят у драйвера и
+//! вернуть его нечем. Очередь, потерянная из-за close-timeout, тоже считается:
+//! каждая запись, которую уже нельзя переинжектировать, — настоящая потеря.
+//! Успешная direct-отправка вытесненного пакета потерей не считается.
 //!
 //! Мьютекс состояния **не** удерживается во время блокирующего
 //! `WinDivertRecv`: `close` из другого потока сначала вызывает
@@ -293,9 +296,11 @@ pub struct AdapterStats {
     pub reinjected_on_close: u64,
     /// Пакеты, которые не удалось вернуть в сеть.
     ///
-    /// Сюда попадают пакеты, пришедшие после закрытия handle, и очередь,
+    /// Сюда попадают пакеты, пришедшие после закрытия handle, очередь,
     /// которая осталась не переинжектированной, когда закрытие сдалось по
-    /// [`CLOSE_WAIT_TIMEOUT`]. Потеря учитывается здесь, а не исчезает молча.
+    /// [`CLOSE_WAIT_TIMEOUT`], и overflow-direct пакет, который драйвер
+    /// отклонил при немедленной отправке. Потеря учитывается здесь, а не
+    /// исчезает молча.
     pub lost_after_close: u64,
     /// `WinDivertShutdown` вернул FALSE: recv мог не проснуться.
     pub shutdown_failures: u64,
@@ -594,6 +599,7 @@ impl Shared {
                 // и не удерживается в памяти.
                 let lost = u64::try_from(channel.pending.len()).unwrap_or(u64::MAX);
                 channel.stats.lost_after_close += lost;
+                count_lost_packets(&channel, lost);
                 channel.pending.clear();
                 channel.stats.close_timeouts += 1;
                 channel.closing = false;
@@ -660,7 +666,9 @@ impl WindowsPacketSource {
     ///
     /// Opt-in путь: обычный `open` остаётся без приёмника, поэтому
     /// существующие вызовы и тесты не меняются. В metrics уходит только
-    /// `adapter.queue_drops`; overflow-direct потерей не считается.
+    /// `adapter.queue_drops`: неудачная direct-отправка вытесненного,
+    /// impostor- или loopback-пакета — настоящая потеря, а успешная
+    /// overflow-direct — нет.
     ///
     /// # Errors
     ///
@@ -1031,16 +1039,28 @@ enum Absorbed {
 /// Публикует одну настоящую потерю пакета в opt-in metrics.
 ///
 /// Вызывается только там, где пакет уже изъят у драйвера и не может быть
-/// доставлен. Overflow-direct сюда не относится: он пытается вернуть пакет в
-/// сеть и не является потерей очереди.
+/// доставлен: возврат после close, неудачная переинжекция при close и
+/// неудачная direct-отправка вытесненного/impostor/loopback пакета. Успешная
+/// overflow-direct пытается вернуть пакет в сеть и потерей не является.
 fn count_lost_packet(channel: &Channel) {
+    count_lost_packets(channel, 1);
+}
+
+/// Публикует несколько настоящих потерь одним обращением к sink.
+///
+/// Нужен для close-timeout: вся очередь, которая уже не может быть
+/// переинжектирована, учитывается одним вызовом, а не молча очищается.
+fn count_lost_packets(channel: &Channel, count: u64) {
+    if count == 0 {
+        return;
+    }
     let Some(metrics) = &channel.metrics else {
         return;
     };
     // Метрики — внешний порт: паника sinks не должна разворачивать recv/close
     // и оставлять мьютекс состояния отравленным на середине учёта пакета.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        metrics.increment(ADAPTER_QUEUE_DROP_METRIC, 1);
+        metrics.increment(ADAPTER_QUEUE_DROP_METRIC, count);
     }));
 }
 
@@ -1108,10 +1128,17 @@ fn absorb_recv(
         return Absorbed::Done(Ok(Some(packet)));
     }
 
-    channel.stats.direct += 1;
-    // Пакет уже изъят из обычного пути, поэтому вернуть его нужно даже ценой
-    // игнорирования ошибки: потерю пакета здесь не исправить.
-    let _ = send_one(channel, &packet);
+    // Пакет уже изъят из обычного пути, поэтому вернуть его нужно немедленно.
+    // Только успешная отправка считается direct-доставкой. Если драйвер
+    // отклонил direct-отправку, исправить это нечем, но потеря не должна
+    // остаться незамеченной: она попадает в stats и в opt-in
+    // adapter.queue_drops. Успешный overflow-direct потерей не считается.
+    if send_one(channel, &packet).is_ok() {
+        channel.stats.direct += 1;
+    } else {
+        channel.stats.lost_after_close += 1;
+        count_lost_packet(channel);
+    }
     if std::mem::take(&mut channel.close_requested) {
         // Сторож сработал на direct-отправке в потоке recv: FFI уже вернулся,
         // поэтому закрытие идёт на месте, без общего барьера (он бы ждал сам
@@ -1541,9 +1568,48 @@ mod tests {
     }
 
     #[test]
-    fn an_overflow_direct_reinject_is_not_a_queue_drop() {
+    fn a_close_timeout_counts_every_pending_packet_as_a_queue_drop() {
         let counter = Arc::new(CountingMetrics::default());
         let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
+        let mut channel = channel_with(Some(metrics), false, false);
+        // A recv that never leaves the driver: close gives up after the
+        // fail-open budget while the pending queue is still unreturned.
+        channel.recv_in_flight = true;
+        for _ in 0..3 {
+            channel
+                .pending
+                .push(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
+        }
+        let shared = Shared {
+            inner: Mutex::new(channel),
+            settled: Condvar::new(),
+            sticky_close_failure: AtomicBool::new(false),
+        };
+
+        let started = Instant::now();
+        assert_eq!(shared.close_shared(), CloseOutcome::Failed);
+        assert!(
+            started.elapsed() >= CLOSE_WAIT_TIMEOUT,
+            "close must exhaust the fail-open budget before giving up"
+        );
+
+        let channel = shared.lock();
+        assert_eq!(channel.stats.lost_after_close, 3);
+        assert_eq!(channel.stats.close_timeouts, 1);
+        assert_eq!(
+            counter.queue_drops(),
+            3,
+            "every pending packet lost to the close timeout is a real loss"
+        );
+        assert!(channel.pending.is_empty(), "the lost queue is not retained");
+    }
+
+    #[test]
+    fn an_overflow_direct_without_a_live_handle_is_counted_as_a_loss() {
+        let counter = Arc::new(CountingMetrics::default());
+        let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
+        // handle 0 makes the direct send fail: the packet is already out of the
+        // driver path, so the failure is a real loss, not a silent drop.
         let mut channel = channel_with(Some(metrics), false, false);
         channel.capacity = 1;
         channel
@@ -1560,11 +1626,12 @@ mod tests {
         );
 
         assert!(matches!(absorbed, Absorbed::Again));
-        assert_eq!(channel.stats.direct, 1);
+        assert_eq!(channel.stats.direct, 0);
+        assert_eq!(channel.stats.lost_after_close, 1);
         assert_eq!(
             counter.queue_drops(),
-            0,
-            "overflow direct is a reinjection attempt, not a lost queue entry"
+            1,
+            "a failed overflow-direct send is not a successful reinjection"
         );
     }
 

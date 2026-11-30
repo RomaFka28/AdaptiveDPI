@@ -75,6 +75,17 @@
 //! observation is TTL-bounded; an unresolved or IP-literal flow never becomes
 //! transformed traffic.
 //!
+//! # Periodic maintenance
+//!
+//! The packet loop runs a bounded maintenance pass before each blocking recv.
+//! It scans expired handshake pins and abandoned ClientHello reassemblies at
+//! most once per [`HANDSHAKE_PRUNE_INTERVAL`], so a busy loop cannot turn the
+//! scan into per-packet work. The pass is inside the loop's panic guard: a
+//! panic there is a fatal data-path state, exactly like a panic in run_next.
+//! A thread blocked in recv cannot tick; the first packet after idleness or
+//! shutdown applies the accounting, and every abandoned reassembly is counted
+//! exactly once by removing it before the increment.
+//!
 //! # Packet-loop panic
 //!
 //! The packet loop catches a panic from pause/resume or run_next. A panic is a
@@ -130,6 +141,18 @@ pub const PACKET_THREAD_NAME: &str = "adpi-datapath";
 /// published and pending instead and status keeps reporting the last installed
 /// snapshot until the next captured packet.
 const POLICY_ACK_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Bounded cadence of the packet-loop maintenance pass.
+///
+/// The pass scans pending handshakes and abandoned ClientHello reassemblies at
+/// most once per second. It keeps its own cadence instant, independent of the
+/// pipeline's per-packet reap gate: packets arriving at or above the cadence
+/// refresh that gate on every packet and must not starve this pass. A fully
+/// idle loop still cannot tick while it is blocked in a driver recv: the pass
+/// runs on the next loop iteration after the first packet returns, or at
+/// shutdown, which accounts every remaining abandoned reassembly exactly once.
+/// Nothing is reaped retroactively on the returning packet.
+pub const HANDSHAKE_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Caller-supplied production data path inputs.
 ///
@@ -419,6 +442,15 @@ pub trait DataPathFactory {
     /// is covered by stop's join-error path.
     fn packet_thread_hook(&self) -> Box<dyn FnOnce() + Send + 'static> {
         Box::new(|| ())
+    }
+
+    /// Test-only seam: makes the next strategy transform panic.
+    ///
+    /// Production returns false and never reads it. Tests override it to drive
+    /// the real transform-panic fail-open path through the composition. The
+    /// pipeline side of this seam exists only in debug builds.
+    fn transform_panic_for_test(&self) -> bool {
+        false
     }
 
     /// Runs the pipeline job on a new thread.
@@ -1298,6 +1330,8 @@ where
     } = opened;
     let shutdown = Arc::clone(&state);
     let hook = factory.packet_thread_hook();
+    #[cfg(debug_assertions)]
+    let transform_panic_for_test = factory.transform_panic_for_test();
     let job_live = Arc::clone(&live);
     let resolver = control.resolver.clone();
     let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
@@ -1336,6 +1370,10 @@ where
                 resolver,
             )
             .with_controller(controller);
+            #[cfg(debug_assertions)]
+            if transform_panic_for_test {
+                pipeline = pipeline.with_test_transform_panic();
+            }
             job_live.mark_applied(generation, version, skipped_rules);
             run_packet_loop(&mut pipeline, &state, &job_live);
         }));
@@ -1412,6 +1450,10 @@ fn run_packet_loop<Source, Sink>(
         // A panic must not leave the handle open without a reader. The loop
         // catches it here, marks the data path fatal and closes in cleanup.
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Periodic maintenance on a bounded cadence: expired handshakes
+            // and abandoned reassemblies are accounted independently of the
+            // per-packet work, and a panic here is a fatal loop panic.
+            pipeline.prune_pending_handshakes_if_due(HANDSHAKE_PRUNE_INTERVAL);
             if state.is_paused() {
                 pipeline.pause();
             } else {

@@ -476,6 +476,18 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     segmented_client_hellos: HashMap<FlowKey, SegmentedClientHello>,
     /// Последний фоновый проход timeout-проверки.
     last_handshake_reap: Option<Duration>,
+    /// Последний периодический maintenance-проход packet loop.
+    ///
+    /// Отдельный от `last_handshake_reap`: пакеты с интервалом не меньше
+    /// cadence освежали бы пер-packet instant на каждом пакете, и
+    /// периодический проход никогда не был бы due.
+    last_maintenance_prune: Option<Duration>,
+    /// Test-only: the next strategy transform panics before `apply`.
+    ///
+    /// Debug builds only; production release binaries have no field and no
+    /// method to set it.
+    #[cfg(debug_assertions)]
+    test_transform_panic: bool,
     paused: bool,
     shutdown: bool,
 }
@@ -524,6 +536,9 @@ where
             retained_strategies: HashSet::new(),
             segmented_client_hellos: HashMap::new(),
             last_handshake_reap: None,
+            last_maintenance_prune: None,
+            #[cfg(debug_assertions)]
+            test_transform_panic: false,
             paused: false,
             shutdown: false,
         }
@@ -540,6 +555,20 @@ where
     Resolver: DomainResolver,
     Policy: Controller,
 {
+    /// Test-only seam: the next strategy transform panics.
+    ///
+    /// Debug builds only. The process-level fail-open test uses it to drive
+    /// the real transform-panic handler through the production composition
+    /// without adding a configurable panicking strategy profile. Release
+    /// binaries do not contain the field or this method.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_transform_panic(mut self) -> Self {
+        self.test_transform_panic = true;
+        self
+    }
+
     /// Заменяет controller политики выбора стратегии.
     pub fn with_controller<NewPolicy: Controller>(
         self,
@@ -560,6 +589,9 @@ where
             retained_strategies: self.retained_strategies,
             segmented_client_hellos: self.segmented_client_hellos,
             last_handshake_reap: self.last_handshake_reap,
+            last_maintenance_prune: self.last_maintenance_prune,
+            #[cfg(debug_assertions)]
+            test_transform_panic: self.test_transform_panic,
             paused: self.paused,
             shutdown: self.shutdown,
         }
@@ -636,22 +668,76 @@ where
     ///
     /// Для наблюдаемых TLS-handshake истечение pin — это bounded evidence
     /// Timeout: исход записывается ровно один раз, а flow становится direct.
-    /// HTTP pins освобождаются молча, как и раньше.
+    /// HTTP pins освобождаются молча, как и раньше. Явный вызов, shutdown и
+    /// полный sweep при исчерпании handshake capacity снимают HTTP pin по TTL;
+    /// периодический фоновый проход оставляет его для reset_reused_flow и
+    /// pipeline.flow_reuse.
     pub fn prune_pending_handshakes(&mut self) {
         let Some(now) = self.clock_now() else {
             return;
         };
+        self.prune_at(now, false);
+    }
+
+    /// Runs the periodic maintenance pass only when its cadence has elapsed.
+    ///
+    /// The production packet loop calls this before blocking in recv, so a
+    /// busy loop scans pending handshakes and abandoned reassemblies at most
+    /// once per cadence instead of on every packet. Returns true when the pass
+    /// ran. A clock panic leaves the schedule untouched and returns false: the
+    /// packet itself stays direct and no timeout is invented.
+    ///
+    /// The pass has its own cadence instant, separate from the per-packet reap
+    /// gate in [`Self::maybe_reap_handshakes`]. Sharing that gate would starve
+    /// this pass whenever packets arrive at or above the cadence: every such
+    /// packet refreshes the per-packet instant, so the periodic call that
+    /// follows it in the loop would never be due.
+    ///
+    /// The pass is TLS-pinned: it abandons expired ClientHello reassemblies and
+    /// times out observed TLS handshakes, but leaves stale HTTP pins alone so
+    /// reset_reused_flow can still report pipeline.flow_reuse. A full pin sweep
+    /// stays reserved for prune_pending_handshakes and shutdown. While the
+    /// packet thread is blocked in recv, the pass applies on the next loop
+    /// iteration (or at shutdown), not retroactively on the returning packet.
+    pub fn prune_pending_handshakes_if_due(&mut self, cadence: Duration) -> bool {
+        let Some(now) = self.clock_now() else {
+            return false;
+        };
+        if self
+            .last_maintenance_prune
+            .is_some_and(|last| now.saturating_sub(last) < cadence)
+        {
+            return false;
+        }
+        self.prune_at(now, true);
+        true
+    }
+
+    /// Applies one prune pass at an already sampled clock instant.
+    ///
+    /// The caller samples the clock once so the TTL comparison and the
+    /// recorded reap instants cannot disagree after a slow scan. Both cadence
+    /// gates advance here: a maintenance pass already did the per-packet work
+    /// for this instant, so the packet path must not scan again immediately.
+    /// `observed_only` keeps stale HTTP pins for reset_reused_flow in periodic
+    /// passes; explicit prune and shutdown sweep every pin.
+    fn prune_at(&mut self, now: Duration, observed_only: bool) {
         self.last_handshake_reap = Some(now);
+        self.last_maintenance_prune = Some(now);
         self.prune_segmented_client_hellos(now);
-        self.reap_expired_handshakes(now, false);
+        self.reap_expired_handshakes(now, observed_only);
     }
 
     /// Проводит timeout-проверку не чаще `min(flow_ttl, 1 s)`.
     ///
-    /// Production packet loop не обязан вызывать prune: проверка выполняется
-    /// на ближайшем пакете, но ограничена по частоте, чтобы скан pending-карты
-    /// не выполнялся на каждом пакете. Полностью простаивающий поток получает
-    /// Timeout только через внешний prune (периодический вызов — Task 7).
+    /// Проверка выполняется на пакете, но ограничена по частоте, чтобы скан
+    /// pending-карты не шёл на каждом пакете. Gate `last_handshake_reap`
+    /// относится только к этой проверке: периодический проход
+    /// [`Self::prune_pending_handshakes_if_due`] ведёт собственный instant и
+    /// применяется, даже если каждый пакет освежает пер-packet gate. Пока recv
+    /// заблокирован, прохода нет: истёкший timeout применится на следующей
+    /// итерации цикла после возврата первого пакета или при shutdown, который
+    /// освобождает все pins.
     fn maybe_reap_handshakes(&mut self, now: Duration) {
         let interval = self.config.flow_ttl.min(HANDSHAKE_REAP_INTERVAL);
         if self
@@ -666,10 +752,10 @@ where
 
     /// Завершает истёкшие pins; наблюдаемые handshake получают Timeout.
     ///
-    /// Фоновый проход ограничен наблюдаемыми TLS-pin'ами: HTTP pin, как и
-    /// раньше, освобождается явным prune или новым SYN. Иначе фоновая проверка
-    /// забирала бы stale HTTP-pin раньше reset_reused_flow и теряла бы
-    /// `pipeline.flow_reuse`.
+    /// Фоновый проход ограничен наблюдаемыми TLS-pin'ами: HTTP pin
+    /// освобождается явным prune, полным sweep при исчерпании handshake
+    /// capacity или новым SYN. Иначе фоновая проверка забирала бы stale
+    /// HTTP-pin раньше reset_reused_flow и теряла бы `pipeline.flow_reuse`.
     fn reap_expired_handshakes(&mut self, now: Duration, observed_only: bool) {
         let ttl = self.config.flow_ttl;
         let expired: Vec<FlowKey> = self
@@ -1152,7 +1238,14 @@ where
             .handshake_capacity
             .min(self.config.flow_capacity);
         if self.pending_handshakes.len() >= handshake_capacity {
-            self.prune_pending_handshakes();
+            // Capacity pressure frees expired observed TLS pins first. A full
+            // sweep here would steal a stale HTTP pin before reset_reused_flow
+            // can report pipeline.flow_reuse, so it stays the second step and
+            // runs only when the map is still full.
+            self.prune_at(started, true);
+        }
+        if self.pending_handshakes.len() >= handshake_capacity {
+            self.prune_at(started, false);
         }
         if self.pending_handshakes.len() >= handshake_capacity {
             self.increment(METRIC_HANDSHAKE_OVERFLOW, 1);
@@ -1192,6 +1285,9 @@ where
             },
         };
         self.pinned_strategies.insert(key, strategy.clone());
+
+        #[cfg(debug_assertions)]
+        let test_transform_panic = std::mem::take(&mut self.test_transform_panic);
 
         let plan = if reassembled {
             // MVP-стратегии получают полный ClientHello в одном пакете. Для
@@ -1248,7 +1344,13 @@ where
                 }
             }
         } else {
-            match catch_unwind(AssertUnwindSafe(|| strategy.apply(&view))) {
+            match catch_unwind(AssertUnwindSafe(|| {
+                // Test-only injection: a panicking transform must reach the
+                // same fail-open arm as a real strategy panic.
+                #[cfg(debug_assertions)]
+                assert!(!test_transform_panic, "test-only transform panic");
+                strategy.apply(&view)
+            })) {
                 Ok(plan) => plan,
                 Err(_) => {
                     return self.fail_open_direct(

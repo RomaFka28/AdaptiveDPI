@@ -45,7 +45,9 @@ pub const STRATEGY_SWITCH_METRIC: &str = "strategy.switches";
 
 /// Packets that were truly lost by the adapter queue.
 ///
-/// A packet returned by the driver after the handle closed and a pending packet
-/// whose reinjection on close failed are losses. Queue overflow that is
-/// reinjected direct is not a drop.
+/// A packet returned by the driver after the handle closed, a pending packet
+/// whose reinjection on close failed, and an unsuccessful direct send of an
+/// overflow/impostor/loopback packet are losses: it was already removed from
+/// the driver and cannot be returned. A successful overflow-direct send is not
+/// a drop.
 pub const ADAPTER_QUEUE_DROP_METRIC: &str = "adapter.queue_drops";
