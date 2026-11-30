@@ -2217,10 +2217,7 @@ mod tests {
                         last = Some(if !document.is_attached() {
                             "pipeline is not attached".to_owned()
                         } else if document.state != STATUS_STATE_RUNNING {
-                            format!(
-                                "service state is '{}'; expected 'running'",
-                                document.state
-                            )
+                            format!("service state is '{}'; expected 'running'", document.state)
                         } else if !document.applied {
                             "pipeline reports applied=false; the pipeline is not ready".to_owned()
                         } else {
