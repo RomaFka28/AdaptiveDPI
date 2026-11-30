@@ -11,12 +11,17 @@ fail-closed verifier локального пакета и 34 fixture-теста 
 архив 2.2.2-A проверен локально с подготовленным install root (exit 0, JSON
 в evidence); установка и загрузка драйвера не выполнялись.
 
-Task 16: **PARTIAL / BLOCKED**. Подготовка unsigned-манифеста реализована и
-проверяется; control-plane install/start/stop/uninstall существуют, но
-production-installer с WinDivert, подпись релиза, HTTPS transport, production
-trust, LGPL-поставка и реальные runtime gates не реализованы. WinDivert
-trust anchor и локальный verifier добавлены в Task 8, но в installer ещё
-не подключены.
+Task 16: **PARTIAL / BLOCKED**. P-256 verifier (ECDSA P-256/SHA-256) и
+ограниченный WinHTTP transport с одним проверенным redirect на
+objects.githubusercontent.com подготовлены и покрыты тестами; подготовка
+unsigned-манифеста реализована и проверяется; control-plane
+install/start/stop/uninstall существуют. Update dispatch намеренно не подключён,
+`PINNED_RELEASE_PUBLIC_KEY` равен `None`, поэтому production-обновления и
+публикация остаются заблокированными до реального release public key, custody
+приватного ключа и процедуры подписи, а также owner approval. Production-installer
+с WinDivert, подпись релиза, production trust, LGPL-поставка и реальные runtime
+gates по-прежнему не закрыты. WinDivert trust anchor и локальный verifier
+добавлены в Task 8, но в installer ещё не подключены.
 
 ## Code / CI
 
@@ -86,11 +91,12 @@ trust anchor и локальный verifier добавлены в Task 8, но �
 protected main и сборка релиза в CI по тегу.
 
 - [ ] release.json подписан и проверен криптографическим verifier.
-      BLOCKED: ключа, pinned release key и verifier нет. -RequireSigned — это
-      fail-closed gate, а не проверка подписи: он намеренно отклоняет любой
-      манифест, включая placeholder, и не может быть пройден до появления
-      verifier. Shape-валидация (пункт «release.json собран и проверен
-      валидатором» выше) подпись не заменяет и не должна её изображать.
+      BLOCKED: pinned release key отсутствует, а P-256 verifier ещё не подключён к
+      release.ps1. -RequireSigned — это fail-closed gate, а не проверка подписи:
+      он намеренно отклоняет любой манифест, включая placeholder, и не может быть
+      пройден до появления pinned key и signing procedure. Shape-валидация
+      (пункт «release.json собран и проверен валидатором» выше) подпись не
+      заменяет и не должна её изображать.
 
 ## Updater contract
 
@@ -152,8 +158,10 @@ protected main и сборка релиза в CI по тегу.
 ## Updates
 
 - [ ] Checksum/attestation verification проходит в реальном клиенте.
-      BLOCKED: production AttestationTrust — FailClosedTrust, HTTPS transport не
-      подключён, поэтому ни один релиз не принимается.
+      BLOCKED: P-256 verifier и WinHTTP transport подготовлены, но update dispatch
+      не подключён и `PINNED_RELEASE_PUBLIC_KEY` равен `None`, поэтому ни один
+      релиз не принимается; нужен реальный public key, custody/signing и owner
+      approval.
 - [ ] Отзыв опубликованного релиза выполнен по одной политике.
       В GitHub нет состояния withdrawn: отзыв — это ручное удаление релиза или
       перевод в draft/pre-release, после чего отдельно проверяется, что релиз не

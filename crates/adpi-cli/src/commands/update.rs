@@ -1,9 +1,15 @@
 //! Local adpi update workflow: check, verify and apply a GitHub release.
 //!
 //! The CLI drives the updater because the running service cannot replace its
-//! own executable. Network access and signature verification are injected:
-//! this crate ships no HTTPS client and no pinned release key, so the binary
-//! reports the missing release transport instead of guessing.
+//! own executable. Network access and signature verification are injected by
+//! [`WinHttpReleaseTransport`] and [`P256AttestationTrust`].
+//!
+//! The production release public key is a source constant that is deliberately
+//! empty until the owner supplies it: [`P256AttestationTrust::production`]
+//! fails closed while [`PINNED_RELEASE_PUBLIC_KEY`] is None, so no update can be
+//! activated with a test key or a key supplied through the environment, the
+//! command line or a configuration file. The command still reports that the
+//! update path is unavailable instead of reaching the network.
 //!
 //! The install root comes from ADPI_INSTALL_ROOT and drives both the installer
 //! and the staging directory. Staging defaults to a subdirectory of that
@@ -20,8 +26,9 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use adpi_service::update::{
-    apply_update, AttestationTrust, InstallRoot, ReleaseClient, ReleaseTransport, ReleaseVersion,
-    SelfTestProbe, ServiceUpdateHost, UpdateError, UpdatePlan, UpdateReport, UpdateStatus,
+    apply_update, AttestationStatement, AttestationTrust, HttpRequest, HttpResponse, InstallRoot,
+    ReleaseClient, ReleaseTransport, ReleaseVersion, SelfTestProbe, ServiceUpdateHost, UpdateError,
+    UpdatePlan, UpdateReport, UpdateStatus,
 };
 use adpi_service::ServiceControl;
 
@@ -33,6 +40,106 @@ pub const INSTALL_ROOT_ENV: &str = "ADPI_INSTALL_ROOT";
 pub const STAGING_DIR_ENV: &str = "ADPI_STAGING_DIR";
 /// Default staging directory inside the install root.
 pub const DEFAULT_STAGING_DIR_NAME: &str = ".update-staging";
+/// Release public key pinned into the production binary.
+///
+/// This is a source constant, never a command-line, environment or config
+/// value. It stays None until the owner supplies the real release key: while
+/// it is None the production trust anchor refuses every release, so updates
+/// cannot be activated with a test key.
+pub const PINNED_RELEASE_PUBLIC_KEY: Option<&str> = None;
+/// Exact length of an uncompressed SEC1 P-256 point in hexadecimal.
+const P256_PUBLIC_KEY_HEX_LEN: usize = 130;
+
+/// Attestation trust backed by the pinned ECDSA P-256 release key.
+///
+/// The wrapper validates the key shape once at construction and delegates the
+/// signature check to the Windows CNG verifier in adpi-win. It never falls back
+/// to an accepting verifier: a failed check becomes
+/// [`UpdateError::AttestationSignatureRejected`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct P256AttestationTrust {
+    public_key_hex: String,
+}
+
+impl P256AttestationTrust {
+    /// Builds the production trust anchor from [`PINNED_RELEASE_PUBLIC_KEY`].
+    ///
+    /// Fails closed while no release key is pinned: this is the build-time
+    /// gate that keeps the update path inactive.
+    pub fn production() -> Result<Self, UpdateError> {
+        match PINNED_RELEASE_PUBLIC_KEY {
+            Some(key) => Self::from_public_key(key),
+            None => Err(UpdateError::AttestationSignatureRejected {
+                reason: "no release public key is pinned in this build".to_owned(),
+            }),
+        }
+    }
+
+    fn from_public_key(public_key_hex: &str) -> Result<Self, UpdateError> {
+        let valid = public_key_hex.len() == P256_PUBLIC_KEY_HEX_LEN
+            && public_key_hex.starts_with("04")
+            && public_key_hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !valid {
+            return Err(UpdateError::AttestationSignatureRejected {
+                reason: "pinned release public key is not an uncompressed P-256 point".to_owned(),
+            });
+        }
+        Ok(Self {
+            public_key_hex: public_key_hex.to_ascii_lowercase(),
+        })
+    }
+
+    /// Test-only constructor for a known-answer key.
+    ///
+    /// Compiled out of production builds so no caller can substitute a key.
+    #[cfg(test)]
+    fn with_public_key(public_key_hex: &str) -> Self {
+        Self::from_public_key(public_key_hex).expect("test public key")
+    }
+}
+
+impl AttestationTrust for P256AttestationTrust {
+    fn verify(&self, statement: &AttestationStatement, signature: &str) -> Result<(), UpdateError> {
+        adpi_win::update_support::verify_p256_sha256_hex(
+            &statement.canonical_bytes(),
+            signature,
+            &self.public_key_hex,
+        )
+        .map_err(|error| UpdateError::AttestationSignatureRejected {
+            reason: error.to_string(),
+        })
+    }
+}
+
+/// Release transport backed by bounded, redirect-free WinHTTP.
+///
+/// Every request URL is validated by the portable release-transport validator
+/// before the Windows transport is entered, so a foreign or malformed URL is
+/// refused without creating a socket.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WinHttpReleaseTransport;
+
+impl WinHttpReleaseTransport {
+    /// Creates the production transport.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl ReleaseTransport for WinHttpReleaseTransport {
+    fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse, UpdateError> {
+        adpi_service::update::validate_release_transport_url(&request.url).map_err(|reason| {
+            UpdateError::Transport(format!("release URL was refused: {reason}"))
+        })?;
+        let response = adpi_win::update_support::https_get(&request.url)
+            .map_err(|error| UpdateError::Transport(error.to_string()))?;
+        Ok(HttpResponse {
+            status: response.status,
+            body: response.body,
+        })
+    }
+}
 
 /// Parameters of one local update run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +287,11 @@ where
 
     let mut client = ReleaseClient::new(transport);
     let metadata = client.latest_stable()?;
+    // The attestation is checked before any branch reports a version: a
+    // check-only run or an up-to-date result never reaches stage(), so an
+    // unsigned or wrongly signed manifest must fail here instead of being
+    // reported as trusted.
+    metadata.verify_attestation(trust)?;
 
     if metadata.version == installed {
         let plan = UpdatePlan::new(installed, metadata.version, options.staging_dir.clone())?;
@@ -237,8 +349,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use adpi_service::update::{
-        sha256, AttestationStatement, AttestationTrust, HttpRequest, HttpResponse, SelfTestProbe,
-        UpdateError, LATEST_STABLE_RELEASE_URL, UPDATE_LOCK_FILE,
+        sha256, AttestationStatement, AttestationSubject, AttestationTrust, FailClosedTrust,
+        HttpRequest, HttpResponse, ReleaseChannel, SelfTestProbe, Sha256Digest, UpdateError,
+        LATEST_STABLE_RELEASE_URL, UPDATE_LOCK_FILE,
     };
     use adpi_service::FakeControl;
     use serde_json::json;
@@ -651,6 +764,156 @@ mod tests {
         assert!(outcome.to_json().contains("\"available\":\"0.2.0\""));
         assert!(!root.join("install.json").exists());
         assert!(!root.join("adpi-service.exe").exists());
+        assert!(!root.join(UPDATE_LOCK_FILE).exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Public point of the CLI attestation vector key. The matching private
+    /// key was only ever an ephemeral CNG key and is not part of the tree.
+    const CLI_VECTOR_PUBLIC_KEY: &str = "0408f4aebf6b4b403cc1f1d4e898cd09ce85733b9186456ce36970868baf7b91f01fb05d058e509cb22de362e161a4519a1e89716745a391465043381bda80a0b9";
+    /// Signature over the canonical bytes of cli_vector_statement().
+    const CLI_VECTOR_SIGNATURE: &str = "fa6ec8c870c17a5ffbad59761f0bd5831b1ec8d1000752525f31d206dd326cb5b0c1b748964d9efff124c9128eb18677131bdc010616caa1f546f1d6c7923147";
+    /// Digest covered by the CLI vector statement (sha256 of "test").
+    const CLI_VECTOR_DIGEST: &str =
+        "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+    fn cli_vector_statement() -> AttestationStatement {
+        AttestationStatement {
+            version: ReleaseVersion::new(0, 2, 0),
+            channel: ReleaseChannel::parse("stable").unwrap(),
+            subjects: vec![AttestationSubject {
+                name: "adpi-service.exe".to_owned(),
+                sha256: Sha256Digest::parse_hex(CLI_VECTOR_DIGEST).unwrap(),
+            }],
+        }
+    }
+
+    #[test]
+    fn production_trust_is_fail_closed_while_no_release_key_is_pinned() {
+        assert!(
+            PINNED_RELEASE_PUBLIC_KEY.is_none(),
+            "the production pin must stay empty until the owner supplies a key"
+        );
+        let error = P256AttestationTrust::production().unwrap_err();
+        assert!(
+            matches!(&error, UpdateError::AttestationSignatureRejected { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(error.to_string().contains("public key"), "{error}");
+    }
+
+    #[test]
+    fn pinned_trust_accepts_the_signed_statement() {
+        let trust = P256AttestationTrust::with_public_key(CLI_VECTOR_PUBLIC_KEY);
+        trust
+            .verify(&cli_vector_statement(), CLI_VECTOR_SIGNATURE)
+            .unwrap();
+    }
+
+    #[test]
+    fn pinned_trust_rejects_a_tampered_statement() {
+        let trust = P256AttestationTrust::with_public_key(CLI_VECTOR_PUBLIC_KEY);
+        let mut statement = cli_vector_statement();
+        statement.version = ReleaseVersion::new(0, 3, 0);
+
+        let error = trust.verify(&statement, CLI_VECTOR_SIGNATURE).unwrap_err();
+        assert!(
+            matches!(&error, UpdateError::AttestationSignatureRejected { .. }),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn pinned_trust_rejects_malformed_signatures() {
+        let trust = P256AttestationTrust::with_public_key(CLI_VECTOR_PUBLIC_KEY);
+        for signature in ["", "not-hex", &CLI_VECTOR_SIGNATURE[..126]] {
+            let error = trust
+                .verify(&cli_vector_statement(), signature)
+                .unwrap_err();
+            assert!(
+                matches!(&error, UpdateError::AttestationSignatureRejected { .. }),
+                "unexpected error for {signature:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_pinned_key_is_refused_at_construction() {
+        for key in ["", "04", &CLI_VECTOR_PUBLIC_KEY[2..], "zz"] {
+            assert!(
+                P256AttestationTrust::from_public_key(key).is_err(),
+                "key {key:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn winhttp_transport_refuses_a_foreign_url_before_any_socket() {
+        let mut transport = WinHttpReleaseTransport::new();
+        for url in [
+            "https://evil.example/adpi-service.exe",
+            "http://github.com/RomaFka28/AdaptiveDPI/releases/download/v0.2.0/x",
+            "https://api.github.com/repos/evil/AdaptiveDPI/releases/latest",
+            "https://github.com:8443/RomaFka28/AdaptiveDPI/releases/download/v0.2.0/x",
+        ] {
+            let error = transport.get(&HttpRequest::get(url)).unwrap_err();
+            assert!(
+                matches!(&error, UpdateError::Transport(_)),
+                "unexpected error for {url}: {error}"
+            );
+            assert!(error.to_string().contains("release URL"), "{error}");
+        }
+    }
+
+    #[test]
+    fn check_only_never_reports_an_unverified_release_as_available() {
+        let root = temp_dir("check-unsigned");
+        let options = options(&root, true);
+
+        let error = run_update(
+            &options,
+            FakeTransport {
+                routes: routes(false),
+                requests: Vec::new(),
+            },
+            &FailClosedTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, UpdateError::AttestationSignatureRejected { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(!root.join(UPDATE_LOCK_FILE).exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn up_to_date_is_never_reported_for_an_unverified_release() {
+        let root = temp_dir("up-to-date-unsigned");
+        seed_installed(&root, VERSION);
+        let options = options(&root, false);
+
+        let error = run_update(
+            &options,
+            FakeTransport {
+                routes: routes(false),
+                requests: Vec::new(),
+            },
+            &FailClosedTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, UpdateError::AttestationSignatureRejected { .. }),
+            "unexpected error: {error}"
+        );
         assert!(!root.join(UPDATE_LOCK_FILE).exists());
 
         let _ = fs::remove_dir_all(root);

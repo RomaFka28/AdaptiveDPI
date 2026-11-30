@@ -22,9 +22,11 @@
 //!   held from maintenance through self-test and rollback.
 //!
 //! Release gate: the signature check is injected through AttestationTrust.
-//! This build ships FailClosedTrust only, because a real Ed25519/RSA verifier
-//! would require a new dependency and a pinned release key. Until the
-//! production verifier is wired, every update is refused before download.
+//! The Windows P-256/SHA-256 verifier and the bounded WinHTTP transport are
+//! prepared in adpi-win and wrapped by adpi-cli, but this module keeps the
+//! fail-closed FailClosedTrust default: the CLI update dispatch is intentionally
+//! unwired and no production release public key is pinned yet, so every update
+//! is refused before download.
 //!
 //! Asset contract: the manifest lists flat asset names only —
 //! `adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`,
@@ -73,9 +75,12 @@ pub const UPDATE_BACKUP_DIR: &str = ".update-backup";
 pub const UPDATE_LOCK_FILE: &str = ".update.lock";
 /// GitHub repository that publishes AdaptiveDPI releases.
 pub const RELEASE_REPOSITORY: &str = "RomaFka28/AdaptiveDPI";
-/// Prefix every GitHub-hosted release asset of that repository must use.
-const GITHUB_RELEASE_DOWNLOAD_PREFIX: &str =
-    "https://github.com/RomaFka28/AdaptiveDPI/releases/download/";
+/// Path prefix every GitHub-hosted release asset of that repository must use.
+///
+/// Together with the https://github.com authority this is the pinned release
+/// download URL space: no other repository, tag path or object host outside
+/// the deliberate GitHub object host may be fetched.
+const GITHUB_RELEASE_DOWNLOAD_PATH: &str = "/RomaFka28/AdaptiveDPI/releases/download/";
 
 /// Maximum number of staging attempts kept next to the install root.
 pub const MAX_STAGED_DIRECTORIES: usize = 4;
@@ -88,6 +93,10 @@ const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_ASSET_BYTES: usize = 32 * 1024 * 1024;
 /// Hosts allowed for release manifests and assets.
 const ALLOWED_ASSET_HOSTS: [&str; 2] = ["github.com", "objects.githubusercontent.com"];
+/// Host of the pinned release index endpoint.
+const RELEASE_INDEX_HOST: &str = "api.github.com";
+/// Maximum accepted length of a URL handed to a release transport.
+const MAX_TRANSPORT_URL_BYTES: usize = 4096;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -733,6 +742,16 @@ impl ReleaseMetadata {
         Ok(())
     }
 
+    /// Verifies the detached attestation over this manifest.
+    ///
+    /// Check-only and up-to-date paths never download an asset, so this is the
+    /// only signature check they perform: an unsigned or wrongly signed
+    /// manifest must fail before its version is reported as available or
+    /// already installed.
+    pub fn verify_attestation(&self, trust: &dyn AttestationTrust) -> Result<(), UpdateError> {
+        trust.verify(&self.attestation_statement(), &self.attestation.signature)
+    }
+
     /// Builds the statement the release signature must cover.
     #[must_use]
     pub fn attestation_statement(&self) -> AttestationStatement {
@@ -963,10 +982,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         trust: &dyn AttestationTrust,
     ) -> Result<StagedRelease, UpdateError> {
         metadata.validate()?;
-        trust.verify(
-            &metadata.attestation_statement(),
-            &metadata.attestation.signature,
-        )?;
+        metadata.verify_attestation(trust)?;
 
         let mut downloads = Vec::with_capacity(metadata.assets.len());
         for asset in &metadata.assets {
@@ -1073,28 +1089,102 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
     }
 }
 
+/// Validates a URL the updater may request over HTTPS.
+///
+/// The check is portable and pure, so release-asset validation and the real
+/// HTTPS transport use the same rules and a request is refused before any
+/// socket or WinHTTP handle exists. Accepted URLs are exactly:
+///
+/// * LATEST_STABLE_RELEASE_URL, the pinned release index endpoint;
+/// * an asset below the pinned github.com release-download path of
+///   RELEASE_REPOSITORY;
+/// * an HTTPS URL on the deliberate GitHub object host.
+///
+/// Everything else is refused, including userinfo, fragments, any explicit
+/// port (the transport only speaks implicit port 443), control characters,
+/// backslashes and unknown hosts.
+pub fn validate_release_transport_url(url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Err("url is empty".to_owned());
+    }
+    if url.len() > MAX_TRANSPORT_URL_BYTES {
+        return Err(format!(
+            "url is longer than {MAX_TRANSPORT_URL_BYTES} bytes"
+        ));
+    }
+    if url
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b'\\')
+    {
+        return Err("url contains a control character or backslash".to_owned());
+    }
+    if url.contains('#') {
+        return Err("url fragment is not allowed".to_owned());
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "only https is allowed".to_owned())?;
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let path = &rest[authority_end..];
+    if authority.is_empty() {
+        return Err("url has no host".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("url userinfo is not allowed".to_owned());
+    }
+    if authority.contains(':') || authority.starts_with('[') || authority.ends_with(']') {
+        return Err("url must not carry an explicit port or an IP literal".to_owned());
+    }
+    if path.is_empty() || !path.starts_with('/') {
+        return Err("url has no absolute path".to_owned());
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    if path_only
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err("url path must not contain dot segments".to_owned());
+    }
+    let lowered_path = path_only.to_ascii_lowercase();
+    if ["%2e", "%2f", "%5c"]
+        .iter()
+        .any(|encoded| lowered_path.contains(encoded))
+    {
+        return Err("url path must not contain percent-encoded dots or separators".to_owned());
+    }
+
+    if authority.eq_ignore_ascii_case(RELEASE_INDEX_HOST) {
+        return if url == LATEST_STABLE_RELEASE_URL {
+            Ok(())
+        } else {
+            Err(format!(
+                "{RELEASE_INDEX_HOST} is only allowed for the pinned latest-release endpoint"
+            ))
+        };
+    }
+    if !ALLOWED_ASSET_HOSTS
+        .iter()
+        .any(|allowed| authority.eq_ignore_ascii_case(allowed))
+    {
+        return Err(format!("host {authority} is not a GitHub release host"));
+    }
+    if authority.eq_ignore_ascii_case("github.com")
+        && !path.starts_with(GITHUB_RELEASE_DOWNLOAD_PATH)
+    {
+        return Err("path is not the pinned AdaptiveDPI release download path".to_owned());
+    }
+    Ok(())
+}
+
 fn check_release_asset_url(name: &str, url: &str) -> Result<(), UpdateError> {
     let rejected = |reason: &str| UpdateError::AssetUrlRejected {
         name: name.to_owned(),
         url: format!("{url} ({reason})"),
     };
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| rejected("only https is allowed"))?;
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .ok_or_else(|| rejected("missing host"))?;
-    if host.contains('@') {
-        return Err(rejected("userinfo is not allowed"));
-    }
-    if !ALLOWED_ASSET_HOSTS.contains(&host) {
-        return Err(rejected("host is not a GitHub release host"));
-    }
-    if host == "github.com" && !url.starts_with(GITHUB_RELEASE_DOWNLOAD_PREFIX) {
-        return Err(rejected(
-            "path is not the pinned AdaptiveDPI release download path",
-        ));
+    validate_release_transport_url(url).map_err(|reason| rejected(&reason))?;
+    if url == LATEST_STABLE_RELEASE_URL {
+        return Err(rejected("the release index endpoint is not an asset URL"));
     }
     Ok(())
 }
