@@ -1,8 +1,9 @@
 //! Static guards for the service binary.
 //!
-//! The Windows service entrypoint must never load WinDivert, install or remove
-//! drivers/services, or open a network socket. These checks run on source text
-//! so they also fail on a developer machine without a driver.
+//! The Windows service entrypoint may reach WinDivert only through
+//! `adpi_win::production`; it must never call raw WinDivert symbols, install or
+//! remove drivers/services, or open a network socket. These checks run on source
+//! text so they also fail on a developer machine without a driver.
 
 const SERVICE_SOURCES: &[(&str, &str)] = &[
     ("main.rs", include_str!("../src/main.rs")),

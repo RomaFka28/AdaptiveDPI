@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -590,6 +590,8 @@ pub enum DataPathAttachError {
     OwnerAttached,
     /// Сервис уже Running/Paused/Stopping; control-only attach запрещён.
     HostActive,
+    /// Сервис уже завершился терминальным data-path сбоем.
+    Terminal,
 }
 
 impl fmt::Display for DataPathAttachError {
@@ -600,6 +602,9 @@ impl fmt::Display for DataPathAttachError {
             ),
             Self::HostActive => f.write_str(
                 "the service host is not stopped; attach the owned data path before service_start",
+            ),
+            Self::Terminal => f.write_str(
+                "the data path is terminally failed; the process must terminate",
             ),
         }
     }
@@ -617,6 +622,8 @@ struct AttachedDataPath {
     fatal: bool,
     /// True after stop released the loader (a non-Failed close).
     loader_released: bool,
+    /// Diagnostic attachment without a packet-thread owner (tests only).
+    control_only: bool,
 }
 
 /// Снимок состояния прикреплённого data path для status.
@@ -655,6 +662,8 @@ fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
 pub struct ServiceApp {
     host: Mutex<ServiceHost<LocalControl>>,
     data_path: Mutex<Option<AttachedDataPath>>,
+    /// Sticky terminal failure; reattach/start must never clear it.
+    terminal_fatal: AtomicBool,
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
     domains: Mutex<BTreeSet<String>>,
     config_store: Option<Arc<FileConfigStore>>,
@@ -674,6 +683,7 @@ impl ServiceApp {
         Self {
             host: Mutex::new(ServiceHost::new(LocalControl::default())),
             data_path: Mutex::new(None),
+            terminal_fatal: AtomicBool::new(false),
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
             config_store: None,
@@ -696,34 +706,27 @@ impl ServiceApp {
         *lock(&self.maintenance) = Some(control);
     }
 
-    /// Прикрепляет control уже запущенного data path без владельца потока.
+    /// Прикрепляет data path вместе с владельцем packet thread.
     ///
-    /// Такой вызов полезен диагностике и тестам: status видит реальные
-    /// `is_failed`/`close_outcome`, но stop закроет только handle и не сможет
-    /// присоединить packet thread. Production-композиция использует
-    /// [`ServiceApp::attach_owned_data_path`]. Если owner уже прикреплён,
-    /// вызов отклоняется: control-only не может заменить и корректно
-    /// присоединить чужой packet thread. Прикреплять control-only можно
-    /// только пока `ServiceHost` Stopped, до `service_start`.
+    /// Это owner-required production alias: control без owner не может
+    /// гарантировать join packet thread и поэтому не принимается публичным
+    /// API. Control-only доступен только как doc-hidden seam для тестов.
     ///
     /// # Errors
     ///
-    /// Возвращает [`DataPathAttachError::OwnerAttached`], когда текущий data
-    /// path владеет packet thread, и [`DataPathAttachError::HostActive`],
-    /// когда сервис уже не Stopped.
-    #[cfg(windows)]
+    /// Те же, что у [`ServiceApp::attach_owned_data_path`].
     pub fn attach_data_path(
         &self,
-        control: Arc<DataPathControl>,
+        owner: Box<dyn DataPathOwner>,
     ) -> Result<(), DataPathAttachError> {
-        let status: Arc<dyn DataPathStatus> = control;
-        self.attach_control_only(status)
+        self.attach_owned_data_path(owner)
     }
 
     /// Прикрепляет control-only data path для диагностики и тестов.
     ///
-    /// Это seam для проверки правила замены без создания настоящего
-    /// `DataPathControl`. Owner-attached path заменить нельзя.
+    /// Это seam для проверки правила замены без настоящего owner. Такой path
+    /// не может join packet thread: stop помечает его fatal и не публикует
+    /// нормальный Stopped. Owner-attached path заменить нельзя.
     ///
     /// # Errors
     ///
@@ -735,6 +738,9 @@ impl ServiceApp {
         &self,
         status: Arc<dyn DataPathStatus>,
     ) -> Result<(), DataPathAttachError> {
+        if self.terminal_fatal.load(Ordering::SeqCst) {
+            return Err(DataPathAttachError::Terminal);
+        }
         if lock(&self.host).state() != ServiceState::Stopped {
             return Err(DataPathAttachError::HostActive);
         }
@@ -752,6 +758,7 @@ impl ServiceApp {
             snapshot_version,
             fatal: false,
             loader_released: false,
+            control_only: true,
         });
         Ok(())
     }
@@ -793,6 +800,9 @@ impl ServiceApp {
         owner: Box<dyn DataPathOwner>,
         snapshot_version: Option<u64>,
     ) -> Result<(), DataPathAttachError> {
+        if self.terminal_fatal.load(Ordering::SeqCst) {
+            return Err(DataPathAttachError::Terminal);
+        }
         if lock(&self.host).state() != ServiceState::Stopped {
             return Err(DataPathAttachError::HostActive);
         }
@@ -810,16 +820,17 @@ impl ServiceApp {
             snapshot_version,
             fatal: false,
             loader_released: false,
+            control_only: false,
         });
         Ok(())
     }
 
-    /// Task 5 seam: обновляет версию активного policy snapshot после swap.
+    /// Task 5 interface: обновляет версию активного policy snapshot после swap.
     ///
-    /// Возвращает false, если data path ещё не прикреплён. Версия не
-    /// выдумывается из store: вызывающий передаёт версию установленного
-    /// снимка.
-    #[doc(hidden)]
+    /// Task 5 `replace_policy` обязан вызвать этот метод в той же критической
+    /// секции, где меняются policy и skipped_rules, чтобы status не видел
+    /// новую версию со старым набором правил. Возвращает false, если data path
+    /// ещё не прикреплён. Версия не выдумывается из store.
     pub fn record_policy_snapshot_version(&self, snapshot_version: Option<u64>) -> bool {
         let mut guard = lock(&self.data_path);
         let Some(attached) = guard.as_mut() else {
@@ -844,9 +855,10 @@ impl ServiceApp {
     /// Возвращает true, когда прикреплённый data path необратимо деградировал.
     #[must_use]
     pub fn data_path_failed(&self) -> bool {
-        lock(&self.data_path)
-            .as_ref()
-            .is_some_and(|attached| attached.fatal || data_path_fatal(attached.status.as_ref()))
+        self.terminal_fatal.load(Ordering::SeqCst)
+            || lock(&self.data_path)
+                .as_ref()
+                .is_some_and(|attached| attached.fatal || data_path_fatal(attached.status.as_ref()))
     }
 
     /// Подключает каталог rolling-лога аудита.
@@ -984,6 +996,10 @@ impl ServiceApp {
     /// Неизвестное состояние handle никогда не выдаётся за attached/Stopped:
     /// fatal=true требует завершения процесса.
     fn pipeline_report(&self) -> PipelineReport {
+        self.pipeline_report_with_version(self.current_store_version())
+    }
+
+    fn pipeline_report_with_version(&self, store_version: Option<u64>) -> PipelineReport {
         let guard = lock(&self.data_path);
         let Some(attached) = guard.as_ref() else {
             return PipelineReport {
@@ -1048,7 +1064,7 @@ impl ServiceApp {
             } else {
                 PipelineReport {
                     pipeline: "stopped",
-                    windivert: "not_loaded",
+                    windivert,
                     applied: false,
                     fatal,
                     snapshot_version,
@@ -1057,8 +1073,10 @@ impl ServiceApp {
             };
         }
         if status.is_open() {
-            let applied = match (self.current_store_version(), snapshot_version) {
-                (Some(store), Some(snapshot)) => store == snapshot && skipped_rules.is_empty(),
+            let applied = match (store_version, snapshot_version) {
+                (Some(store), Some(snapshot)) => {
+                    store == snapshot && skipped_rules.is_empty() && !status.is_paused()
+                }
                 _ => false,
             };
             PipelineReport {
@@ -1084,7 +1102,7 @@ impl ServiceApp {
                 } else {
                     PipelineReport {
                         pipeline: "stopped",
-                        windivert: "not_loaded",
+                        windivert,
                         applied: false,
                         fatal,
                         snapshot_version,
@@ -1096,7 +1114,9 @@ impl ServiceApp {
                 pipeline: "unknown",
                 windivert,
                 applied: false,
-                fatal,
+                // Re-read close_outcome is None and the handle is closed
+                // without a closing flag: this is a stable fatal state.
+                fatal: true,
                 snapshot_version,
                 skipped_rules,
             }
@@ -1114,11 +1134,20 @@ impl ServiceApp {
         // without recording an outcome. DataPathState::close would then record
         // AlreadyClosed and hide the fatal no-outcome state.
         let fatal_before = data_path_fatal(attached.status.as_ref());
+        let control_only = attached.control_only;
         let had_owner = attached.owner.is_some();
         if let Some(mut owner) = attached.owner.take() {
             owner.stop();
         } else {
             attached.status.close();
+        }
+        if control_only {
+            attached.fatal = true;
+            self.terminal_fatal.store(true, Ordering::SeqCst);
+            return Some(
+                "control-only data path has no packet-thread owner; the process must terminate"
+                    .to_owned(),
+            );
         }
         if had_owner {
             // DataPath::stop releases the loader only for a non-Failed
@@ -1131,6 +1160,7 @@ impl ServiceApp {
         let fatal_after = data_path_fatal(attached.status.as_ref());
         if fatal_before || fatal_after {
             attached.fatal = true;
+            self.terminal_fatal.store(true, Ordering::SeqCst);
             Some("the data path close failed; the process must terminate".to_owned())
         } else {
             None
@@ -1182,7 +1212,8 @@ impl ServiceApp {
             paused = host.state() == ServiceState::Paused;
             state_name(host.state())
         };
-        let report = self.pipeline_report();
+        let store_version = self.current_store_version();
+        let report = self.pipeline_report_with_version(store_version);
         let (scope, driver_composition) = metrics_scope(report.pipeline);
         // metrics — счётчики именно этого процесса. scope описывает реальное
         // состояние data path, а не факт былой привязки: после остановки или
@@ -1208,10 +1239,10 @@ impl ServiceApp {
                 "snapshot": self.metrics.snapshot(),
             },
         });
-        if let Some(store) = &self.config_store {
+        if self.config_store.is_some() {
             status["config"] = json!({
                 "storage": "file",
-                "version": config_version(store.as_ref()),
+                "version": store_version,
             });
         }
         status

@@ -1273,6 +1273,13 @@ mod tests {
         status.closing.store(false, Ordering::SeqCst);
         assert!(app.data_path_failed());
         assert!(lifecycle.shutdown_requested());
+        let snapshot = App::status(app.as_ref()).expect("status succeeds");
+        assert_eq!(snapshot["pipeline"], serde_json::json!("unknown"));
+        assert_eq!(
+            snapshot["fatal"],
+            serde_json::json!(true),
+            "stable closed+no-outcome+not-closing must be fatal"
+        );
     }
 
     fn lifecycle_with_fatal_flag(

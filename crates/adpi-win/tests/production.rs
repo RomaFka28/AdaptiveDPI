@@ -1493,11 +1493,34 @@ fn a_normal_close_in_progress_is_visible_and_not_fatal() {
         "a normal close in progress must not be fatal"
     );
 
+    let poll_control = control.clone();
+    let poll_stop = Arc::new(AtomicBool::new(false));
+    let poll_stop_flag = Arc::clone(&poll_stop);
+    let fatal_window = Arc::new(AtomicBool::new(false));
+    let fatal_window_flag = Arc::clone(&fatal_window);
+    let poller = std::thread::spawn(move || {
+        while !poll_stop_flag.load(Ordering::SeqCst) {
+            if !poll_control.is_open()
+                && !poll_control.is_closing()
+                && poll_control.close_outcome().is_none()
+            {
+                fatal_window_flag.store(true, Ordering::SeqCst);
+            }
+            std::thread::yield_now();
+        }
+    });
+
     gate.release();
     let outcome = closer.join().expect("closer joins");
     assert_eq!(outcome, CloseOutcome::Closed);
     assert!(!control.is_closing());
     assert!(!control.is_failed());
+    poll_stop.store(true, Ordering::SeqCst);
+    poller.join().expect("poller joins");
+    assert!(
+        !fatal_window.load(Ordering::SeqCst),
+        "status must never see closed+not-closing+no-outcome during a normal close"
+    );
 
     data_path.stop();
 }

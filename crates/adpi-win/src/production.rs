@@ -526,7 +526,6 @@ impl DataPathState {
                 Ok(outcome) => outcome,
                 Err(_) => CloseOutcome::Failed,
             };
-        self.closing.store(false, Ordering::SeqCst);
         // First AlreadyClosed under close_gate means the adapter closed the
         // handle outside DataPathState (watchdog), so no outcome was recorded
         // by a normal close. That is a sticky self-close, not a normal stop.
@@ -549,6 +548,8 @@ impl DataPathState {
             .outcome
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorded);
+        // Keep closing set until the outcome is visible to status readers.
+        self.closing.store(false, Ordering::SeqCst);
         if let Some(stats) = self.handle.stats() {
             for (name, value) in stats.adapter_metrics() {
                 if value != 0 {

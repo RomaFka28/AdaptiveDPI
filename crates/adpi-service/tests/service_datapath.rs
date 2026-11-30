@@ -344,7 +344,11 @@ fn stop_closes_the_handle_joins_the_packet_thread_and_reports_stopped() {
     let status = status(app.as_ref());
     assert_eq!(status["state"], serde_json::json!("stopped"));
     assert_eq!(status["pipeline"], serde_json::json!("stopped"));
-    assert_eq!(status["windivert"], serde_json::json!("not_loaded"));
+    assert_eq!(
+        status["windivert"],
+        serde_json::json!("released"),
+        "stop released the loader after a normal close"
+    );
     assert_eq!(status["applied"], serde_json::json!(false));
     assert_eq!(status["fatal"], serde_json::json!(false));
     assert_eq!(
@@ -456,6 +460,33 @@ fn owner_attachment_rejects_double_attach_and_an_active_host() {
         .attach_owned_data_path(Box::new(late))
         .expect_err("a running host cannot accept an owner");
     assert_eq!(error, DataPathAttachError::HostActive);
+}
+
+#[test]
+fn control_only_stop_is_fatal_and_blocks_reattach() {
+    let app = ServiceApp::new(None);
+    app.attach_control_only(Arc::new(FakeStatus::new(
+        Log::default(),
+        CloseOutcome::Closed,
+    )))
+    .expect("diagnostic control attaches");
+    app.service_start().expect("service starts");
+
+    let error = app
+        .service_stop()
+        .expect_err("control-only cannot join a packet thread");
+    match error {
+        ServiceError::Control(message) => assert!(message.contains("control-only"), "{message}"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(app.data_path_failed());
+    assert!(app.service_start().is_err(), "fatal service cannot restart");
+
+    let owner = FakeOwner::new(Log::default(), CloseOutcome::Closed);
+    let error = app
+        .attach_owned_data_path(Box::new(owner))
+        .expect_err("a terminal failure must not be cleared by reattach");
+    assert_eq!(error, DataPathAttachError::Terminal);
 }
 
 #[test]
