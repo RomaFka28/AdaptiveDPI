@@ -53,6 +53,6 @@ pub use selection::{
     DEFAULT_HYSTERESIS, DEFAULT_MIN_DWELL,
 };
 pub use traits::{
-    Clock, ConfigStore, Controller, DomainResolver, HandshakeOutcome, Metrics, MetricsDebug,
-    PacketSink, PacketSource,
+    Clock, ConfigStore, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics,
+    MetricsDebug, PacketSink, PacketSource,
 };

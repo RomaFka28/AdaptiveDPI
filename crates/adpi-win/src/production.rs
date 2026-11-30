@@ -1806,6 +1806,7 @@ mod tests {
             by_domain,
             Arc::new(metrics.clone()),
         );
+        controller.set_auto_switch(true);
         let flow = FlowKey::new(
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
@@ -2103,7 +2104,7 @@ mod tests {
         use adpi_core::selection::SelectionPolicy;
         use adpi_core::PipelineConfig;
 
-        use super::RuntimePolicy;
+        use super::{DataPathError, RuntimePolicy};
         use crate::divert::CloseOutcome;
         use crate::metrics::LocalMetrics;
 
@@ -2122,21 +2123,28 @@ mod tests {
             }
         }
 
+        fn build_control(
+            policy: RuntimePolicy,
+        ) -> (super::DataPathControl, Arc<super::LivePolicyState>) {
+            let state = Arc::new(super::DataPathState::new(
+                Arc::new(TestHandle),
+                LocalMetrics::new(),
+            ));
+            let live = Arc::new(super::LivePolicyState::new(policy));
+            let control = super::DataPathControl {
+                state,
+                policy: Arc::clone(&live),
+            };
+            (control, live)
+        }
+
         let policy = RuntimePolicy {
             pipeline: PipelineConfig::default(),
             selection: SelectionPolicy::default(),
             candidates: BTreeMap::new(),
             skipped_rules: Vec::new(),
         };
-        let state = Arc::new(super::DataPathState::new(
-            Arc::new(TestHandle),
-            LocalMetrics::new(),
-        ));
-        let live = Arc::new(super::LivePolicyState::new(policy));
-        let control = super::DataPathControl {
-            state,
-            policy: Arc::clone(&live),
-        };
+        let (control, live) = build_control(policy.clone());
 
         assert!(!control.selection_status().auto_switch);
         control
@@ -2151,5 +2159,21 @@ mod tests {
             .set_auto_switch(false)
             .expect("the gate can be disabled explicitly");
         assert!(!control.selection_status().auto_switch);
+
+        control.state.mark_fatal();
+        assert!(
+            matches!(
+                control.set_auto_switch(true),
+                Err(DataPathError::CloseFailed)
+            ),
+            "a fatal data path must reject the admin gate"
+        );
+
+        let (stopping, _) = build_control(policy);
+        stopping.state.mark_stopping();
+        assert!(
+            matches!(stopping.set_auto_switch(true), Err(DataPathError::Stopped)),
+            "a stopped data path must reject the admin gate"
+        );
     }
 }

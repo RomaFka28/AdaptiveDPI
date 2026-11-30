@@ -52,7 +52,7 @@ use std::time::Duration;
 use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 
 use crate::metric_names::STRATEGY_SWITCH_METRIC;
-use crate::traits::{Controller, HandshakeOutcome, MetricsDebug};
+use crate::traits::{Controller, FlowProbeOwnership, HandshakeOutcome, MetricsDebug};
 
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
@@ -430,6 +430,19 @@ impl Selector {
             .map(|pin| &pin.strategy)
     }
 
+    /// Возвращает владение пробами для привязанного потока.
+    ///
+    /// Пара (domain_probe, global_probe) фиксируется pipeline-ом при создании
+    /// handshake: исход может прийти после истечения pin, и тогда потеря
+    /// владения не должна превращать доменную пробу в глобальную деградацию.
+    #[must_use]
+    pub fn pin_probe_ownership(&self, flow: &FlowKey) -> Option<FlowProbeOwnership> {
+        self.pins.get(flow).map(|pin| FlowProbeOwnership {
+            domain_probe: pin.domain_probe.is_some(),
+            global_probe: pin.global_probe.is_some(),
+        })
+    }
+
     /// Удаляет состояние доменов, истёкших по TTL, и освобождает место под cap.
     ///
     /// Вызывается только при создании нового домена: горячий путь решения не
@@ -477,6 +490,43 @@ impl Selector {
             self.release_pin(&flow);
         }
         self.domains.remove(domain);
+    }
+
+    /// Приводит состояния доменов в соответствие с новым набором кандидатов.
+    ///
+    /// Домен без кандидатов удаляется вместе с pins и историей: держать его
+    /// active стратегию, которую config apply больше не разрешает, нельзя.
+    /// Оставшиеся домены проходят обычный ensure_candidates, который чинит
+    /// исчезнувшую активную стратегию и сбрасывает устаревшую причину смены.
+    /// Вызывается только на config apply, не на горячем пути решения.
+    pub fn reconcile_candidates(
+        &mut self,
+        candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
+        now: Duration,
+    ) {
+        let removed: Vec<DomainName> = self
+            .domains
+            .keys()
+            .filter(|domain| {
+                candidates
+                    .get(*domain)
+                    .is_none_or(|strategies| strategies.is_empty())
+            })
+            .cloned()
+            .collect();
+        for domain in removed {
+            self.evict_domain(&domain);
+        }
+
+        let repaired: Vec<(DomainName, Vec<StrategyId>)> = candidates
+            .iter()
+            .filter(|(_, strategies)| !strategies.is_empty())
+            .map(|(domain, strategies)| (domain.clone(), strategies.clone()))
+            .collect();
+        for (domain, strategies) in repaired {
+            self.ensure_domain(&domain, &strategies, now);
+        }
+        self.bump_status_generation();
     }
 
     /// Возвращает состояние домена, создавая его при необходимости.
@@ -545,10 +595,30 @@ impl Selector {
         candidates: &[StrategyId],
         now: Duration,
     ) -> Decision {
+        self.decide_adaptive(flow, domain, candidates, now, true)
+    }
+
+    /// Принимает решение с явным режимом адаптации.
+    ///
+    /// adaptive=false keeps the explicitly selected current strategy and never
+    /// promotes a candidate from historical scores. A blocked or half-open
+    /// breaker still yields Direct: the safety cutoff is not an adaptive switch.
+    /// [Self::decide] keeps the adaptive behaviour for direct users and tests;
+    /// SelectorController passes the live admin gate here.
+    pub fn decide_adaptive(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        candidates: &[StrategyId],
+        now: Duration,
+        adaptive: bool,
+    ) -> Decision {
         let before = self.switch_count(domain);
-        let had_domain = self.domains.contains_key(domain);
-        let decision = self.decide_flow(flow, domain, candidates, now);
-        if !had_domain || self.switch_count(domain) != before {
+        let decision = self.decide_flow(flow, domain, candidates, now, adaptive);
+        // A new domain is bumped by ensure_domain. A decision for an unknown
+        // domain without candidates returns Direct before any state exists, so
+        // it must not publish a snapshot on every handshake.
+        if self.switch_count(domain) != before {
             self.bump_status_generation();
         }
         self.publish_switches(domain, before);
@@ -562,6 +632,7 @@ impl Selector {
         domain: &DomainName,
         candidates: &[StrategyId],
         now: Duration,
+        adaptive: bool,
     ) -> Decision {
         self.last_now = now;
 
@@ -615,7 +686,11 @@ impl Selector {
         let policy = self.policy;
         let (decision, domain_probe) = {
             let state = self.ensure_domain(domain, candidates, now);
-            let decision = state.choose_decision(candidates, &policy, now);
+            let decision = if adaptive {
+                state.choose_decision(candidates, &policy, now)
+            } else {
+                state.stable_decision(now)
+            };
             let ownership = match &decision {
                 Decision::Probe(strategy) => state.probe_ownership(strategy),
                 Decision::Apply(_) | Decision::Direct | Decision::Quarantine(_) => None,
@@ -972,10 +1047,19 @@ impl SelectorController {
         policy: SelectionPolicy,
         candidates: BTreeMap<DomainName, Vec<StrategyId>>,
     ) {
-        self.selector
+        let now = self
+            .last_now
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_policy(policy);
+            .unwrap_or(Duration::ZERO);
+        {
+            let mut selector = self
+                .selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            selector.set_policy(policy);
+            selector.reconcile_candidates(&candidates, now);
+        }
         *self
             .candidates
             .lock()
@@ -1046,6 +1130,25 @@ impl SelectorController {
             .cloned()
     }
 
+    /// Возвращает снимок глобального breaker'а.
+    #[must_use]
+    pub fn global_breaker(&self) -> Breaker {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .global_breaker()
+            .clone()
+    }
+
+    /// Возвращает версию наблюдаемого снимка выбора.
+    #[must_use]
+    pub fn status_generation(&self) -> u64 {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status_generation()
+    }
+
     /// Снимает pin после завершения handshake.
     pub fn complete_handshake(&mut self, flow: &FlowKey) -> bool {
         self.selector
@@ -1069,11 +1172,12 @@ impl SelectorController {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let empty = Vec::new();
         let candidates = candidates.get(domain).unwrap_or(&empty);
+        let adaptive = self.runtime.auto_switch();
         let decision = self
             .selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .decide(flow, domain, candidates, now);
+            .decide_adaptive(flow, domain, candidates, now, adaptive);
         self.publish_selection_status(false);
         decision
     }
@@ -1161,13 +1265,46 @@ impl Controller for SelectorController {
         latency: Duration,
         now: Duration,
     ) {
+        let ownership = self.flow_probe_ownership(flow);
+        self.record_outcome_with_probe(flow, domain, strategy, outcome, latency, now, ownership);
+    }
+
+    fn flow_probe_ownership(&self, flow: &FlowKey) -> FlowProbeOwnership {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pin_probe_ownership(flow)
+            .unwrap_or_default()
+    }
+
+    /// Передаёт исход с заранее захваченным владением пробой.
+    ///
+    /// Pipeline фиксирует владение при создании pending handshake, поэтому
+    /// Timeout после истечения pin не теряет признак доменной пробы и не
+    /// увеличивает глобальный breaker.
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_with_probe(
+        &mut self,
+        _flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        ownership: FlowProbeOwnership,
+    ) {
         if !self.auto_switch() {
             return;
         }
+        let mut selector = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if outcome.is_success() {
-            self.record_success(flow, domain, strategy, latency, now);
+            selector.record_success(domain, strategy, latency, now);
         } else {
-            self.record_failure(flow, domain, strategy, latency, now);
+            let count_global = ownership.global_probe || !ownership.domain_probe;
+            selector.record_failure_internal(domain, strategy, latency, now, count_global);
         }
     }
 }

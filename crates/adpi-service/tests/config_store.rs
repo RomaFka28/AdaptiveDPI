@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use adpi_config::{FileConfigStore, SystemClock};
 use adpi_ipc::{Command, ConfigCommand, DomainCommand, Request, PROTOCOL_VERSION};
-use adpi_service::app::dispatch;
+use adpi_service::app::{dispatch, SelectionView};
 use adpi_service::{App, DataPathOwner, DataPathStatus, ServiceApp};
 use adpi_win::doctor::{ConfigCheck, DoctorReport};
 use adpi_win::{CloseOutcome, PolicySnapshot};
@@ -116,6 +116,7 @@ fn request(id: u64, command: Command) -> Request {
 /// Always-open control surface with a real, stateful policy snapshot.
 struct OpenStatus {
     snapshot: Mutex<PolicySnapshot>,
+    selection: Mutex<SelectionView>,
     apply_policy: bool,
     pause_on_replace: bool,
     paused: AtomicBool,
@@ -156,6 +157,10 @@ impl OpenStatus {
                 version: None,
                 skipped_rules: Vec::new(),
             }),
+            selection: Mutex::new(SelectionView {
+                auto_switch: false,
+                domains: Vec::new(),
+            }),
             apply_policy,
             pause_on_replace: false,
             paused: AtomicBool::new(false),
@@ -180,6 +185,23 @@ impl OpenStatus {
 }
 
 impl DataPathStatus for OpenStatus {
+    fn selection_status(&self) -> Option<SelectionView> {
+        Some(
+            self.selection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+    }
+
+    fn set_auto_switch(&self, enabled: bool) -> Result<(), String> {
+        self.selection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .auto_switch = enabled;
+        Ok(())
+    }
+
     fn is_failed(&self) -> bool {
         false
     }
@@ -678,6 +700,37 @@ fn valid_apply_increments_version_and_replaces_the_domain_view() {
         .result
         .expect("status succeeds");
     assert_eq!(status["config"]["version"], json!(2));
+}
+
+#[cfg(windows)]
+#[test]
+fn config_apply_preserves_the_auto_switch_gate() {
+    let directory = TestDir::new("auto-switch-apply");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let enabled = dispatch(&app, &request(10, Command::AutoSwitch { enabled: true }))
+        .result
+        .expect("an attached data path accepts the gate");
+    assert_eq!(enabled["auto_switch"], json!(true));
+
+    let candidate = directory.sources("candidate", APPLIED_DOMAINS);
+    apply(&app, &candidate).expect("config apply succeeds");
+
+    assert!(
+        status
+            .selection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .auto_switch,
+        "config apply must not reset the explicit admin gate"
+    );
+    let snapshot = dispatch(&app, &request(11, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(snapshot["selection"]["auto_switch"], json!(true));
 }
 
 #[cfg(windows)]

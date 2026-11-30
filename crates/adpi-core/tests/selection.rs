@@ -2417,6 +2417,7 @@ fn selector_controller_emits_switch_metric_through_decide_with_now() {
         BTreeMap::from([(example.clone(), candidates.clone())]),
         metrics_handle(&metrics),
     );
+    controller.set_auto_switch(true);
 
     assert_eq!(
         controller.decide_at(&flow(341), Some(&example), Duration::ZERO),

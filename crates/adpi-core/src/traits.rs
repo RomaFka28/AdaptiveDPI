@@ -118,6 +118,15 @@ impl HandshakeOutcome {
     }
 }
 
+/// Probe ownership captured while a handshake pin is still alive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowProbeOwnership {
+    /// The flow was executing a planned domain probe.
+    pub domain_probe: bool,
+    /// The flow was executing the global half-open probe.
+    pub global_probe: bool,
+}
+
 /// Политика превращает поток и его домен в решение.
 pub trait Controller {
     /// Совместимый вход без явного времени.
@@ -185,5 +194,33 @@ pub trait Controller {
         _latency: Duration,
         _now: Duration,
     ) {
+    }
+
+    /// Returns (domain_probe, global_probe) ownership for a pinned flow.
+    ///
+    /// The pipeline captures this when it creates the pending handshake. A pin
+    /// can expire before a Timeout outcome is published, and losing that
+    /// ownership would make a planned domain probe look like global
+    /// degradation.
+    fn flow_probe_ownership(&self, _flow: &FlowKey) -> FlowProbeOwnership {
+        FlowProbeOwnership::default()
+    }
+
+    /// Records a handshake outcome with the probe ownership captured earlier.
+    ///
+    /// Default implementation preserves compatibility with controllers that do
+    /// not distinguish domain and global probes.
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_with_probe(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &adpi_model::StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        _ownership: FlowProbeOwnership,
+    ) {
+        self.record_outcome(flow, domain, strategy, outcome, latency, now);
     }
 }

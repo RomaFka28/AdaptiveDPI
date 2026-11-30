@@ -208,6 +208,10 @@ impl DomainState {
         if !current_is_valid {
             self.current = candidates.first().cloned();
             self.last_switch = now;
+            // Repair after config apply is explicit policy, not a measured
+            // adaptive switch: a reason from the previous generation would be
+            // stale and must not be reported for the new strategy.
+            self.last_switch_reason = None;
         }
     }
 
@@ -258,6 +262,28 @@ impl DomainState {
             Decision::Direct => None,
             Decision::Apply(strategy) | Decision::Probe(strategy) => Some(strategy),
             Decision::Quarantine(_) => None,
+        }
+    }
+
+    /// Возвращает решение без адаптивного выбора.
+    ///
+    /// Используется, когда администратор выключил auto_switch: активная
+    /// стратегия остаётся той, что выбрана явной политикой, а исторические
+    /// оценки не могут её повысить. Breaker остаётся предохранителем: Open,
+    /// HalfOpen или истёкшая проба дают Direct, а не Apply. Это не переключение,
+    /// а отказ от применения заблокированной стратегии.
+    pub(crate) fn stable_decision(&mut self, now: Duration) -> Decision {
+        let Some(current) = self.current.clone() else {
+            return Decision::Direct;
+        };
+        let Some(breaker) = self.breakers.get_mut(&current) else {
+            return Decision::Apply(current);
+        };
+        breaker.refresh(now);
+        if breaker.state() == CircuitBreaker::Closed {
+            Decision::Apply(current)
+        } else {
+            Decision::Direct
         }
     }
 

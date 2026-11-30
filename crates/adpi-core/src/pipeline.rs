@@ -63,7 +63,8 @@ use crate::metric_names::{
     HANDSHAKE_SUCCESS_METRIC,
 };
 use crate::traits::{
-    Clock, Controller, DomainResolver, HandshakeOutcome, Metrics, PacketSink, PacketSource,
+    Clock, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics, PacketSink,
+    PacketSource,
 };
 
 /// Число байтов, достаточных для проверки framing одной TLS-записи.
@@ -231,6 +232,8 @@ struct PendingHandshake {
     client_hello: Option<ClientHelloId>,
     /// Сколько раз exact-сегмент ClientHello был отправлен повторно.
     retransmits: u8,
+    /// Владение пробами, зафиксированное при создании handshake.
+    probe_ownership: FlowProbeOwnership,
 }
 
 impl PendingHandshake {
@@ -240,6 +243,7 @@ impl PendingHandshake {
         strategy: StrategyId,
         observes: bool,
         client_hello: Option<ClientHelloId>,
+        probe_ownership: FlowProbeOwnership,
     ) -> Self {
         Self {
             first_seen: now,
@@ -249,6 +253,7 @@ impl PendingHandshake {
             observes,
             client_hello,
             retransmits: 0,
+            probe_ownership,
         }
     }
 
@@ -706,13 +711,14 @@ where
         }
         self.observe(HANDSHAKE_LATENCY_METRIC, latency);
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.controller.record_outcome(
+            self.controller.record_outcome_with_probe(
                 &flow,
                 &pending.domain,
                 &pending.strategy,
                 outcome,
                 latency,
                 now,
+                pending.probe_ownership,
             );
         }));
         if outcome.is_failure() {
@@ -1266,6 +1272,12 @@ where
         } else {
             ClientHelloId::from_segment(seq, payload, packet.addr.timestamp)
         };
+        // Capture probe ownership while the pin is still alive: a Timeout may
+        // be published after the selector's pin TTL released it.
+        let probe_ownership = catch_unwind(AssertUnwindSafe(|| {
+            self.controller.flow_probe_ownership(&key)
+        }))
+        .unwrap_or_default();
         self.pending_handshakes.insert(
             key,
             PendingHandshake::new(
@@ -1274,6 +1286,7 @@ where
                 strategy_id.clone(),
                 key.dst_port == TLS_PORT,
                 client_hello,
+                probe_ownership,
             ),
         );
         let result = self.inject(plan);
@@ -1990,15 +2003,12 @@ mod tests {
             pipeline.run_next().expect("pinned SYN"),
             PipelineStep::Forwarded(_)
         ));
-        assert!(matches!(
-            pipeline.run_next().expect("pinned ClientHello"),
-            PipelineStep::Injected(_)
-        ));
-        let sent = pipeline.sink().sent();
-        assert_eq!(
-            tcp_payload_len(&sent[sent.len() - 2]),
-            1,
-            "the pinned flow keeps the old removed profile"
+        assert!(
+            matches!(
+                pipeline.run_next().expect("former pinned ClientHello"),
+                PipelineStep::Forwarded(_)
+            ),
+            "removing every candidate evicts the domain and releases its pin"
         );
 
         assert!(matches!(
