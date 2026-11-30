@@ -19,7 +19,7 @@ use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
 use crate::spec::{revalidate_use_path, WindowSpec, LIVE_DISABLED_MESSAGE};
 use crate::state::{ServiceObservation, StateReader, WindivertState};
 use crate::status::{StatusAttempt, StatusSampler, StatusSnapshot, STATUS_SERVICE_NAME};
-use crate::text::{display_path, monotonic_next, parse_hex_exact, sanitize, unix_now_ms};
+use crate::text::{display_path, parse_hex_exact, sanitize, unix_now_ms};
 
 /// Ports used by the orchestrator.
 pub struct Ports<'a> {
@@ -39,10 +39,28 @@ pub struct Ports<'a> {
     pub probe: &'a dyn ProbeRunner,
     /// Pipeline status sampler (`adpi-cli status --json`).
     pub status: &'a dyn StatusSampler,
-    /// Read-only pre-existing install record check.
+    /// Read-only pre-existing install record and product-root check.
     pub record: &'a dyn InstallRecordCheck,
+    /// Clock used for journal timestamps; injected so a clock step is testable.
+    pub clock: &'a dyn TimeSource,
     /// Exclusive staging directory.
     pub staging: &'a dyn StagingFactory,
+}
+
+/// Clock used for every live-window journal timestamp.
+pub trait TimeSource {
+    /// Current UTC time in milliseconds since the Unix epoch.
+    fn unix_ms(&self) -> u64;
+}
+
+/// Production wall clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WallClock;
+
+impl TimeSource for WallClock {
+    fn unix_ms(&self) -> u64 {
+        unix_now_ms()
+    }
 }
 
 /// WinDivert verifier check port.
@@ -89,6 +107,25 @@ pub trait InstallRecordCheck {
     ///
     /// Returns an ASCII message when the record cannot be inspected.
     fn is_installed(&self) -> Result<bool, String>;
+
+    /// Reads both product roots without creating or changing anything.
+    ///
+    /// A root left behind without `install.json` still makes install fail,
+    /// so absence of the record alone is not sufficient readiness.
+    ///
+    /// # Errors
+    ///
+    /// Returns an ASCII message when a root cannot be inspected.
+    fn inspect_roots(&self) -> Result<InstallRoots, String>;
+}
+
+/// Read-only view of the two product roots the CLI install uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstallRoots {
+    /// `%ProgramFiles%\AdaptiveDPI` exists.
+    pub install_root_exists: bool,
+    /// `%ProgramData%\AdaptiveDPI` exists.
+    pub data_root_exists: bool,
 }
 
 /// Production install-record check backed by the Task 15 record format.
@@ -115,6 +152,30 @@ impl InstallRecordCheck for ProductionInstallRecord {
                 .map(|_| true)
                 .map_err(|error| sanitize(&error.to_string())),
         }
+    }
+
+    fn inspect_roots(&self) -> Result<InstallRoots, String> {
+        let base = |name: &str| -> Result<PathBuf, String> {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("{name} is not set; the product root cannot be located"))
+        };
+        let program_files = base("ProgramFiles")?.join(adpi_win::installer::PRODUCT_NAME);
+        let program_data = base("ProgramData")?.join(adpi_win::installer::PRODUCT_NAME);
+        let exists = |path: &std::path::Path| -> Result<bool, String> {
+            match fs::symlink_metadata(path) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(sanitize(&format!(
+                    "the product root {} cannot be inspected: {error}",
+                    path.display()
+                ))),
+            }
+        };
+        Ok(InstallRoots {
+            install_root_exists: exists(&program_files)?,
+            data_root_exists: exists(&program_data)?,
+        })
     }
 }
 
@@ -245,6 +306,10 @@ pub struct PreflightReport {
     /// True when `spec.output_dir` already exists; the window needs a fresh
     /// exclusive staging tree and must never reuse residue.
     pub output_dir_exists: bool,
+    /// `%ProgramFiles%\AdaptiveDPI` exists, even without an install record.
+    pub install_root_exists: bool,
+    /// `%ProgramData%\AdaptiveDPI` exists, even without an install record.
+    pub data_root_exists: bool,
     /// Observed state of the AdaptiveDPI service; a pre-window service means
     /// this window cannot own a clean install.
     pub adpi_service: WindivertState,
@@ -371,9 +436,10 @@ pub struct LiveOutcome {
 
 /// Verifies hashes and reads the baseline state without changing anything.
 ///
-/// Readiness needs a fresh output directory, no pre-existing install record
-/// and no AdaptiveDPI service; a foreign WinDivert driver is allowed because
-/// its state is journaled and restored. The process token elevation is read
+/// Readiness needs a fresh output directory, no pre-existing install record,
+/// neither product root left behind (with or without `install.json`) and no
+/// AdaptiveDPI service; a foreign WinDivert driver is allowed because its
+/// state is journaled and restored. The process token elevation is read
 /// through the elevation port and reported in the document, but it is never
 /// folded into `ready`: preflight must stay usable from a non-elevated shell
 /// (the 07:00 window runs preflight only), while `run_live` refuses a
@@ -428,6 +494,12 @@ pub fn run_preflight(
     let pre_existing_install = record
         .is_installed()
         .map_err(|message| PreflightError::Record(sanitize(&message)))?;
+    let InstallRoots {
+        install_root_exists,
+        data_root_exists,
+    } = record
+        .inspect_roots()
+        .map_err(|message| PreflightError::Record(sanitize(&message)))?;
     let output_dir_exists = match fs::symlink_metadata(&spec.output_dir) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -454,6 +526,15 @@ pub fn run_preflight(
     if pre_existing_install {
         reasons.push("AdaptiveDPI install record already exists".to_owned());
     }
+    if install_root_exists {
+        reasons.push(
+            "AdaptiveDPI install root '%ProgramFiles%\\AdaptiveDPI' already exists".to_owned(),
+        );
+    }
+    if data_root_exists {
+        reasons
+            .push("AdaptiveDPI data root '%ProgramData%\\AdaptiveDPI' already exists".to_owned());
+    }
     if adpi_service != WindivertState::Absent {
         reasons.push(format!(
             "AdaptiveDPI service is '{}'; expected absent",
@@ -465,6 +546,8 @@ pub fn run_preflight(
         windivert,
         pre_existing_install,
         output_dir_exists,
+        install_root_exists,
+        data_root_exists,
         adpi_service,
         elevated,
         ready,
@@ -497,6 +580,8 @@ pub fn preflight_document(spec: &WindowSpec, report: &PreflightReport) -> serde_
         "adpi_service": report.adpi_service.as_str(),
         "pre_existing_install": report.pre_existing_install,
         "output_dir_exists": report.output_dir_exists,
+        "install_root_exists": report.install_root_exists,
+        "data_root_exists": report.data_root_exists,
         "elevated": report.elevated,
         "ready": report.ready,
         "not_ready_reason": report.not_ready_reason,
@@ -610,7 +695,7 @@ fn run_live_impl(
     let store = EvidenceStore::open(&spec.output_dir, &spec.window_id, nonce, ports.staging)
         .map_err(|error| LiveError::Staging(error.to_string()))?;
 
-    let started_unix_ms = unix_now_ms().max(preflight.observed_unix_ms);
+    let started_unix_ms = ports.clock.unix_ms().max(preflight.observed_unix_ms);
     let mut transitions = vec![Transition::from_observation(
         JournalStep::PreWindow,
         &preflight.windivert,
@@ -626,18 +711,23 @@ fn run_live_impl(
     let mut start_timed_out = false;
     let mut status_before: Option<StatusSnapshot> = None;
     let mut status_after: Option<StatusSnapshot> = None;
+    // A checkpoint write is diagnostics, not a lifecycle step: it must never
+    // stop stop/uninstall/restore. Errors are collected and folded into the
+    // failure text so a checkpoint problem cannot publish a pass.
+    let mut checkpoint_errors: Vec<String> = Vec::new();
 
     // The first pending document is on disk before any hash re-check, CLI
     // call or state transition, created exclusively with `create_new` so a
     // reused staging tree fails instead of silently overwriting evidence;
     // every later checkpoint rewrites it.
     macro_rules! progress {
-        ($label:expr) => {
-            write_progress(
+        ($label:expr) => {{
+            if let Err(error) = write_progress(
                 &store,
                 spec,
                 nonce,
                 started_unix_ms,
+                ports.clock,
                 $label,
                 &failure,
                 &counters,
@@ -647,14 +737,17 @@ fn run_live_impl(
                 &commands,
                 &transitions,
                 false,
-            )?
-        };
+            ) {
+                checkpoint_errors.push(format!("checkpoint '{}': {error}", $label));
+            }
+        }};
     }
-    write_progress(
+    if let Err(error) = write_progress(
         &store,
         spec,
         nonce,
         started_unix_ms,
+        ports.clock,
         "before the first side effect",
         &failure,
         &counters,
@@ -664,7 +757,9 @@ fn run_live_impl(
         &commands,
         &transitions,
         true,
-    )?;
+    ) {
+        checkpoint_errors.push(format!("initial checkpoint: {error}"));
+    }
 
     // Re-hash every input immediately before its first use: preflight hashes
     // prove the pins, but a swap between preflight and use must fail closed
@@ -751,6 +846,7 @@ fn run_live_impl(
             "after install",
             false,
             last_ms(&transitions),
+            ports.clock,
             &mut transitions,
             &mut failure,
         );
@@ -798,6 +894,7 @@ fn run_live_impl(
                 "after start",
                 true,
                 last_ms(&transitions),
+                ports.clock,
                 &mut transitions,
                 &mut failure,
             );
@@ -901,6 +998,7 @@ fn run_live_impl(
         "after stop",
         false,
         last_ms(&transitions),
+        ports.clock,
         &mut transitions,
         &mut failure,
     );
@@ -926,6 +1024,7 @@ fn run_live_impl(
         "restore",
         false,
         last_ms(&transitions),
+        ports.clock,
         &mut transitions,
         &mut failure,
     );
@@ -949,6 +1048,16 @@ fn run_live_impl(
     }
     progress!("after restore");
 
+    if !checkpoint_errors.is_empty() {
+        let message = format!("checkpoint writes failed: {}", checkpoint_errors.join("; "));
+        match failure.as_mut() {
+            Some(existing) => {
+                existing.push_str("; ");
+                existing.push_str(&message);
+            }
+            None => failure = Some(sanitize(&message)),
+        }
+    }
     let outcome = if failure.is_none() {
         Outcome::Pass
     } else {
@@ -958,6 +1067,7 @@ fn run_live_impl(
         spec,
         nonce,
         started_unix_ms,
+        ports.clock,
         outcome,
         failure.clone(),
         &counters,
@@ -983,9 +1093,15 @@ fn run_live_impl(
         .validate_bound(&binding)
         .map_err(|error| LiveError::Evidence(error.to_string()))?;
 
-    let pending_path = store
-        .overwrite_pending(&evidence)
-        .map_err(|error| LiveError::Evidence(error.to_string()))?;
+    // Cleanup is already complete here. A failed final checkpoint is
+    // recorded in the outcome, not allowed to hide the cleanup that ran.
+    let pending_path = match store.overwrite_pending(&evidence) {
+        Ok(path) => path,
+        Err(error) => {
+            checkpoint_errors.push(format!("final checkpoint: {error}"));
+            store.pending_path()
+        }
+    };
     let final_path = if outcome == Outcome::Pass {
         Some(
             store
@@ -1008,6 +1124,7 @@ fn build_evidence(
     spec: &WindowSpec,
     nonce: &str,
     started_unix_ms: u64,
+    clock: &dyn TimeSource,
     outcome: Outcome,
     failure: Option<String>,
     counters: &Counters,
@@ -1032,7 +1149,10 @@ fn build_evidence(
         outcome,
         failure,
         started_unix_ms,
-        finished_unix_ms: monotonic_next(last_ms(transitions)),
+        // The finish time is clamped to both the last journal entry and the
+        // start time: a backward clock step after start must not make a
+        // completed window look shorter than zero.
+        finished_unix_ms: monotonic_next_at(clock, last_ms(transitions).max(started_unix_ms)),
         counters: *counters,
         install: install.clone(),
         status_before: status_before.clone(),
@@ -1055,6 +1175,7 @@ fn write_progress(
     spec: &WindowSpec,
     nonce: &str,
     started_unix_ms: u64,
+    clock: &dyn TimeSource,
     label: &str,
     failure: &Option<String>,
     counters: &Counters,
@@ -1072,6 +1193,7 @@ fn write_progress(
         spec,
         nonce,
         started_unix_ms,
+        clock,
         Outcome::Fail,
         Some(text),
         counters,
@@ -1319,12 +1441,20 @@ fn last_ms(transitions: &[Transition]) -> u64 {
     transitions.last().map_or(0, |entry| entry.unix_ms)
 }
 
+/// Current clock reading, never earlier than the previous journal time.
+/// A backward wall-clock step cannot make evidence timestamps regress.
+fn monotonic_next_at(clock: &dyn TimeSource, previous: u64) -> u64 {
+    clock.unix_ms().max(previous)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_state(
     reader: &dyn StateReader,
     step: JournalStep,
     label: &str,
     require_running: bool,
     previous_ms: u64,
+    clock: &dyn TimeSource,
     transitions: &mut Vec<Transition>,
     failure: &mut Option<String>,
 ) -> Option<ServiceObservation> {
@@ -1345,7 +1475,7 @@ fn read_state(
     transitions.push(Transition::from_observation(
         step,
         &observed,
-        monotonic_next(previous_ms),
+        monotonic_next_at(clock, previous_ms),
     ));
     if require_running && observed.state != WindivertState::Running {
         set_failure(
@@ -1422,14 +1552,16 @@ mod tests {
     #[cfg(feature = "live-mode")]
     use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
     #[cfg(feature = "live-mode")]
-    use crate::evidence::{Outcome, StagingFactory, EVIDENCE_FINAL_FILE};
+    use crate::evidence::{Outcome, StagingFactory, EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE};
     use crate::hash::FileHasher;
     use crate::orchestrator::{
         preflight_document, run_preflight, validated_install_paths, ElevationCheck,
-        InstallRecordCheck, PreflightError, VerifierCheck,
+        InstallRecordCheck, InstallRoots, PreflightError, VerifierCheck,
     };
     #[cfg(feature = "live-mode")]
     use crate::orchestrator::{run_live, run_live_for_test, LiveError, Ports};
+    #[cfg(feature = "live-mode")]
+    use crate::orchestrator::{TimeSource, WallClock};
     #[cfg(feature = "live-mode")]
     use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
     use crate::spec::{Mode, WindowSpec};
@@ -1528,6 +1660,10 @@ mod tests {
         fn is_installed(&self) -> Result<bool, String> {
             Ok(self.0)
         }
+
+        fn inspect_roots(&self) -> Result<InstallRoots, String> {
+            Ok(InstallRoots::default())
+        }
     }
 
     struct FailingRecord;
@@ -1536,10 +1672,42 @@ mod tests {
         fn is_installed(&self) -> Result<bool, String> {
             Err("the install record cannot be inspected".to_owned())
         }
+
+        fn inspect_roots(&self) -> Result<InstallRoots, String> {
+            Err("the product root cannot be inspected".to_owned())
+        }
+    }
+
+    /// Residue left without `install.json`; a fake record alone cannot
+    /// express this readiness input.
+    struct FakeRoots(InstallRoots);
+
+    impl InstallRecordCheck for FakeRoots {
+        fn is_installed(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn inspect_roots(&self) -> Result<InstallRoots, String> {
+            Ok(self.0)
+        }
+    }
+
+    struct FailingRoots;
+
+    impl InstallRecordCheck for FailingRoots {
+        fn is_installed(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn inspect_roots(&self) -> Result<InstallRoots, String> {
+            Err("the product root cannot be inspected".to_owned())
+        }
     }
 
     const NO_RECORD: FakeRecord = FakeRecord(false);
     const WITH_RECORD: FakeRecord = FakeRecord(true);
+    #[cfg(feature = "live-mode")]
+    const WALL_CLOCK: WallClock = WallClock;
 
     #[cfg(feature = "live-mode")]
     struct FakeCli {
@@ -1898,6 +2066,37 @@ mod tests {
     }
 
     #[cfg(feature = "live-mode")]
+    struct SteppingClock {
+        values: RefCell<VecDeque<u64>>,
+    }
+
+    #[cfg(feature = "live-mode")]
+    impl TimeSource for SteppingClock {
+        fn unix_ms(&self) -> u64 {
+            self.values.borrow_mut().pop_front().unwrap_or(1)
+        }
+    }
+
+    // A staging factory whose pending path is a directory: every checkpoint
+    // write fails, but the lifecycle still has to run to completion.
+    #[cfg(feature = "live-mode")]
+    struct BlockedCheckpointStaging;
+
+    #[cfg(feature = "live-mode")]
+    impl StagingFactory for BlockedCheckpointStaging {
+        fn open(
+            &self,
+            output: &Path,
+            name: &str,
+        ) -> Result<PathBuf, crate::evidence::EvidenceError> {
+            let staging = PlainStaging.open(output, name)?;
+            fs::create_dir(staging.join(EVIDENCE_PENDING_FILE))
+                .map_err(|error| crate::evidence::EvidenceError::from(format!("{error}")))?;
+            Ok(staging)
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
     struct PlainStaging;
 
     #[cfg(feature = "live-mode")]
@@ -2077,6 +2276,8 @@ mod tests {
         assert!(report.elevated);
         assert_eq!(report.not_ready_reason, None);
         assert!(!report.output_dir_exists);
+        assert!(!report.install_root_exists);
+        assert!(!report.data_root_exists);
         assert_eq!(report.adpi_service, WindivertState::Absent);
         // A foreign WinDivert driver is allowed: its config is journaled.
         assert_eq!(report.windivert.state, WindivertState::Running);
@@ -2086,6 +2287,8 @@ mod tests {
         assert_eq!(document["elevated"], true);
         assert_eq!(document["pre_existing_install"], false);
         assert_eq!(document["output_dir_exists"], false);
+        assert_eq!(document["install_root_exists"], false);
+        assert_eq!(document["data_root_exists"], false);
         assert_eq!(document["windivert"], "running");
         assert_eq!(document["adpi_service"], "absent");
         assert!(document["not_ready_reason"].is_null());
@@ -2142,6 +2345,78 @@ mod tests {
     }
 
     #[test]
+    fn not_ready_when_install_root_exists_without_install_record() {
+        let spec = spec(output_dir());
+        let roots = FakeRoots(InstallRoots {
+            install_root_exists: true,
+            ..InstallRoots::default()
+        });
+        let report = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &FakeElevation(true),
+            &AcceptVerifier,
+            &roots,
+        )
+        .expect("preflight");
+        assert!(!report.ready);
+        assert!(!report.pre_existing_install);
+        assert!(report.install_root_exists);
+        assert!(!report.data_root_exists);
+        let reason = report.not_ready_reason.as_deref().expect("reason");
+        assert!(reason.contains("install root"), "{reason}");
+        let document = preflight_document(&spec, &report);
+        assert_eq!(document["ready"], false);
+        assert_eq!(document["pre_existing_install"], false);
+        assert_eq!(document["install_root_exists"], true);
+    }
+
+    #[test]
+    fn not_ready_when_data_root_exists_without_install_record() {
+        let spec = spec(output_dir());
+        let roots = FakeRoots(InstallRoots {
+            data_root_exists: true,
+            ..InstallRoots::default()
+        });
+        let report = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &FakeElevation(true),
+            &AcceptVerifier,
+            &roots,
+        )
+        .expect("preflight");
+        assert!(!report.ready);
+        assert!(!report.pre_existing_install);
+        assert!(report.data_root_exists);
+        let reason = report.not_ready_reason.as_deref().expect("reason");
+        assert!(reason.contains("data root"), "{reason}");
+        let document = preflight_document(&spec, &report);
+        assert_eq!(document["data_root_exists"], true);
+    }
+
+    #[test]
+    fn unreadable_product_root_blocks_preflight() {
+        let spec = spec(output_dir());
+        let error = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &FakeElevation(true),
+            &AcceptVerifier,
+            &FailingRoots,
+        )
+        .expect_err("root");
+        assert!(matches!(error, PreflightError::Record(_)));
+        assert!(error.to_string().contains("product root"));
+    }
+
+    #[test]
     fn not_ready_when_adpi_service_is_present() {
         for state in [WindivertState::Running, WindivertState::NotRunning] {
             let spec = spec(output_dir());
@@ -2186,6 +2461,7 @@ mod tests {
         assert!(reason.contains("output directory"), "{reason}");
         assert!(reason.contains("install record"), "{reason}");
         assert!(reason.contains("AdaptiveDPI service"), "{reason}");
+        assert!(reason.contains("; "), "reasons must be separated: {reason}");
         let _ = std::fs::remove_dir_all(&spec.output_dir);
     }
 
@@ -2248,6 +2524,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("elevation");
@@ -2279,6 +2556,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2329,6 +2607,97 @@ mod tests {
         assert_eq!(after.success, 10);
         assert_eq!(after.queue_drops, 1);
         assert!(outcome.staging_dir.exists());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn clock_step_backwards_keeps_evidence_timestamps_monotonic() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let clock = SteppingClock {
+            // The clock steps backwards on every later read. Each timestamp
+            // must clamp to the previous journal time, never regress.
+            values: RefCell::new(
+                vec![u64::MAX, u64::MAX - 5, u64::MAX - 10]
+                    .into_iter()
+                    .collect(),
+            ),
+        };
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            record: &NO_RECORD,
+            clock: &clock,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        assert_eq!(outcome.evidence.started_unix_ms, u64::MAX);
+        assert!(outcome
+            .evidence
+            .transitions
+            .windows(2)
+            .all(|pair| pair[0].unix_ms <= pair[1].unix_ms));
+        assert_eq!(outcome.evidence.finished_unix_ms, u64::MAX);
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn checkpoint_write_failure_does_not_skip_cleanup() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = BlockedCheckpointStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live must finish cleanup");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        assert!(outcome.final_path.is_none());
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("checkpoint"), "{failure}");
+        assert_eq!(
+            cli.calls(),
+            vec![
+                CliStep::Install,
+                CliStep::Start,
+                CliStep::Stop,
+                CliStep::Uninstall
+            ]
+        );
+        assert_eq!(outcome.evidence.transitions.len(), 5);
         let _ = fs::remove_dir_all(output);
     }
 
@@ -2424,6 +2793,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2496,6 +2866,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2562,6 +2933,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2598,6 +2970,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2641,6 +3014,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2679,6 +3053,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2725,6 +3100,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2769,6 +3145,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2810,6 +3187,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2847,6 +3225,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &WITH_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
@@ -2889,6 +3268,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -2957,6 +3337,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3033,6 +3414,7 @@ mod tests {
                 probe: &probe,
                 status: &status,
                 record: &NO_RECORD,
+                clock: &WALL_CLOCK,
                 staging: &staging,
             };
             let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3067,6 +3449,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3113,6 +3496,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3173,6 +3557,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3210,6 +3595,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3249,6 +3635,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3440,6 +3827,7 @@ mod tests {
                 probe: &probe,
                 status: &status,
                 record: &NO_RECORD,
+                clock: &WALL_CLOCK,
                 staging: &staging,
             };
             let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3485,6 +3873,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3545,6 +3934,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3592,6 +3982,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3632,6 +4023,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3669,6 +4061,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
@@ -3705,6 +4098,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("existing output");
@@ -3740,6 +4134,7 @@ mod tests {
             probe: &probe,
             status: &status,
             record: &NO_RECORD,
+            clock: &WALL_CLOCK,
             staging: &staging,
         };
         let error = run_live(&spec, &ports, "xyz").expect_err("nonce");

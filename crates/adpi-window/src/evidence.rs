@@ -615,6 +615,11 @@ impl Evidence {
         // The real status document only carries touched counters
         // (`pipeline.direct`, `pipeline.packets`); absent keys read as zero,
         // so the pass gate sums exactly those two.
+        // Phase-2 residual: an advancing sum is necessary but not causal proof
+        // that the probe caused the traffic. Ambient traffic between the two
+        // samples can satisfy it. Phase 2 must bind the probe to a dedicated
+        // counter/filter or isolate the loopback path; this scope only proves
+        // the evidence arithmetic, never that a live probe ran.
         let packets_delta = after
             .counter("pipeline.packets")
             .saturating_sub(before.counter("pipeline.packets"));

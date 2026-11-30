@@ -79,6 +79,43 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --all-targets --locked --target x86_64-pc-windows-gnu
 
+  # The demoted live path is never executed here: these tests parse and
+  # exercise the orchestrator against fakes and harmless child processes,
+  # with no driver, SCM mutation, admin token or network access.
+  live-mode-tests:
+    name: live-mode (test-only feature)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install MinGW linker
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+      - name: Put MinGW on PATH
+        shell: pwsh
+        run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+      - name: Run live-mode library tests
+        run: cargo test -p adpi-window --features live-mode --lib --locked
+      - name: Reject live-mode in a release build
+        shell: pwsh
+        run: |
+          cargo check -p adpi-window --release --features live-mode --locked 2>&1 | Tee-Object -FilePath live-mode-release.log
+          $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            throw 'release --features live-mode unexpectedly succeeded'
+          }
+          if ($code -ne 101) {
+            throw "release --features live-mode failed with exit $code; expected the compile_error! rejection (101)"
+          }
+          if (-not (Select-String -Path live-mode-release.log -Pattern 'live-mode is a test-only feature' -Quiet)) {
+            throw 'release --features live-mode must fail with the packaging compile_error! message'
+          }
+          Write-Output 'release --features live-mode rejected as expected (exit 101)'
+
   build-gnu:
     name: build (x86_64-pc-windows-gnu)
     runs-on: windows-latest

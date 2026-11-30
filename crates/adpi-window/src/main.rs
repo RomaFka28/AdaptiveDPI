@@ -144,7 +144,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     use adpi_window::{
         preflight_document, run_live, run_preflight, CliStatusSampler, CngHasher, JobProbeRunner,
         Ports, ProcessCliRunner, ProductionInstallRecord, ProtectedStaging, ScmStateReader,
-        TokenElevation,
+        TokenElevation, WallClock,
     };
 
     let hasher = CngHasher;
@@ -153,6 +153,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     let elevation = TokenElevation;
     let verifier = adpi_window::ProductionVerifier;
     let record = ProductionInstallRecord;
+    let clock = WallClock;
 
     if spec.mode == Mode::Preflight {
         let report = run_preflight(
@@ -198,6 +199,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
         probe: &probe,
         status: &status_sampler,
         record: &record,
+        clock: &clock,
         staging: &staging,
     };
     let outcome = run_live(spec, &ports, &nonce).map_err(map_live_error)?;
@@ -250,6 +252,8 @@ mod tests {
             windivert: observation,
             pre_existing_install: false,
             output_dir_exists: false,
+            install_root_exists: false,
+            data_root_exists: false,
             adpi_service: WindivertState::Absent,
             elevated: true,
             ready: true,

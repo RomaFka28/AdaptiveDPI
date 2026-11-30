@@ -93,17 +93,19 @@ pub const LIVE_DISABLED_MESSAGE: &str = "live mode is disabled until phase 2; pr
 /// shipped binary even when the variable is set.
 pub const LIVE_OPT_IN_ENV: &str = "ADPI_WINDOW_ALLOW_LIVE";
 
-/// True only when the explicit, non-default `live-mode` Cargo feature is on.
+/// True only in a debug build with the explicit, non-default `live-mode`
+/// Cargo feature enabled.
 ///
 /// The default suite never enables the feature, so `--mode live` fails closed
 /// at parse time there; live-transition tests run under
-/// `cargo test --features live-mode`. Release packaging builds without the
-/// feature, so this predicate is false in every shipped binary even if the
-/// opt-in variable is set. A release build that tries to enable the feature
-/// is rejected at compile time (see `compile_error!` in `lib.rs`).
+/// `cargo test --features live-mode`. The `debug_assertions` requirement is a
+/// second, independent packaging gate: even if someone enables the feature in
+/// a profile that strips assertions, this predicate stays false. Release
+/// packaging builds without the feature and rejects an explicit release
+/// `live-mode` build at compile time (see `compile_error!` in `lib.rs`).
 #[must_use]
 pub const fn live_opt_in_available() -> bool {
-    cfg!(feature = "live-mode")
+    cfg!(all(debug_assertions, feature = "live-mode"))
 }
 
 /// Requested window mode.

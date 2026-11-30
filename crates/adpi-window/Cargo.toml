@@ -12,6 +12,20 @@ publish.workspace = true
 # enables this feature; see spec::live_opt_in_available.
 live-mode = []
 
+# Native helper for the job-object containment regression. It is a test
+# artifact only: neither the default build nor the release packaging build
+# produces it. The integration test that spawns it is gated by the same feature.
+[[bin]]
+name = "adpi-window-grandchild"
+path = "src/bin/adpi-window-grandchild.rs"
+required-features = ["live-mode"]
+doc = false
+test = false
+
+[[test]]
+name = "grandchild_containment"
+required-features = ["live-mode"]
+
 [dependencies]
 adpi-win = { path = "../adpi-win" }
 serde.workspace = true

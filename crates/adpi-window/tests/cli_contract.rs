@@ -199,11 +199,13 @@ fn preflight_document_exposes_readiness_contract() {
         windivert: observation,
         pre_existing_install: true,
         output_dir_exists: false,
+        install_root_exists: true,
+        data_root_exists: true,
         adpi_service: WindivertState::NotRunning,
         elevated: true,
         ready: false,
         not_ready_reason: Some(
-            "AdaptiveDPI install record already exists; AdaptiveDPI service is 'not_running'; expected absent"
+            "AdaptiveDPI install record already exists; AdaptiveDPI install root '%ProgramFiles%\\AdaptiveDPI' already exists; AdaptiveDPI data root '%ProgramData%\\AdaptiveDPI' already exists; AdaptiveDPI service is 'not_running'; expected absent"
                 .to_owned(),
         ),
         observed_unix_ms: 42,
@@ -213,6 +215,8 @@ fn preflight_document_exposes_readiness_contract() {
     assert_eq!(document["elevated"], true);
     assert_eq!(document["pre_existing_install"], true);
     assert_eq!(document["output_dir_exists"], false);
+    assert_eq!(document["install_root_exists"], true);
+    assert_eq!(document["data_root_exists"], true);
     assert_eq!(document["adpi_service"], "not_running");
     assert_eq!(document["windivert_start_type"], "unknown");
     assert_eq!(

@@ -194,8 +194,11 @@ if (Test-Path -LiteralPath $dist) {
 $buildStdout = Join-Path ([System.IO.Path]::GetTempPath()) "adpi-release-build-$PID.out"
 $buildStderr = Join-Path ([System.IO.Path]::GetTempPath()) "adpi-release-build-$PID.err"
 $cargo = (Get-Command cargo -ErrorAction Stop).Source
+# Build only the two packaged crates by name. A later workspace member
+# (for example the adpi-window test orchestrator) must not silently join the
+# release artifact set just because it was added to the workspace manifest.
 $cargoArguments = @(
-    'build', '--release', '--workspace', '--locked',
+    'build', '--release', '-p', 'adpi-cli', '-p', 'adpi-service', '--locked',
     '--target', $target, '--message-format=json'
 )
 try {
@@ -355,7 +358,7 @@ try {
         'UNSIGNED: release.json carries the placeholder attestation signature; no release key exists and no signature is verified anywhere.',
         'BLOCKED: official WinDivert package downloader is not implemented; installation accepts only a local ZIP supplied through ADPI_WINDIVERT_PACKAGE.',
         'BLOCKED: release signing and publication are not enabled: no pinned release public key exists and publication stays disabled.',
-        'Assets: executable names are limited to adpi-cli.exe (required) and adpi-service.exe; the set is whatever the current cargo build reports, plus service.toml, domains.toml and strategies.toml.',
+        'Assets: the release build is limited to -p adpi-cli -p adpi-service; executable names are limited to adpi-cli.exe (required) and adpi-service.exe, and the set is whatever the current cargo build reports, plus service.toml, domains.toml and strategies.toml.',
         'BLOCKED: real admin install/uninstall and live driver gates have not run on a real service.',
         'BLOCKED: loopback self-test, queue overflow and runtime/soak gates have not run.',
         'BLOCKED: HTTPS release transport and production attestation trust are FailClosedTrust stubs.',

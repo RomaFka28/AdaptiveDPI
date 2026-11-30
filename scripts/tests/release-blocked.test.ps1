@@ -132,6 +132,15 @@ Assert-Case 'config assets are the three flat names' {
     Assert-True ($configNames.Count -eq $expected.Count) "expected 3 config assets, found: $($configNames -join ', ')"
 }
 
+Assert-Case 'release build names only the two packaged crates' {
+    $cargoArguments = (Get-Assignment 'cargoArguments').Extent.Text
+    Assert-True ($cargoArguments -match "'-p',\s*'adpi-cli'") 'the release build must explicitly select adpi-cli'
+    Assert-True ($cargoArguments -match "'-p',\s*'adpi-service'") 'the release build must explicitly select adpi-service'
+    Assert-True ($cargoArguments -notmatch '--workspace') 'a new workspace member must not silently enter the release build'
+    Assert-True (-not ($allowedBinaries -ccontains 'adpi-window.exe')) 'adpi-window is a test orchestrator, not a release artifact'
+    Assert-True (-not ($allowedBinaries -ccontains 'adpi-window-grandchild.exe')) 'the grandchild helper is a test-only artifact'
+}
+
 Assert-Case 'asset set comes from cargo compiler-artifact messages' {
     Assert-True ($sourceText -match '--message-format=json') 'release.ps1 must build with --message-format=json'
     Assert-True ($sourceText -match "reason -cne 'compiler-artifact'") 'release.ps1 must filter compiler-artifact messages'

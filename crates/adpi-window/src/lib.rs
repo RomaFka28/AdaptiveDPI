@@ -78,8 +78,8 @@ pub use orchestrator::ProductionInstallRecord;
 pub use orchestrator::ProductionVerifier;
 pub use orchestrator::{
     preflight_document, run_live, run_preflight, validated_install_paths, ElevationCheck,
-    InstallPaths, InstallRecordCheck, LiveError, LiveOutcome, Ports, PreflightError,
-    PreflightReport, VerifierCheck,
+    InstallPaths, InstallRecordCheck, InstallRoots, LiveError, LiveOutcome, Ports, PreflightError,
+    PreflightReport, TimeSource, VerifierCheck, WallClock,
 };
 pub use probe::{ProbeReport, ProbeRequest, ProbeRunner};
 pub use spec::{
