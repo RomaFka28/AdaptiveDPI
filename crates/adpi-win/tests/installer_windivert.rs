@@ -19,7 +19,8 @@ use std::sync::Mutex;
 use adpi_win::installer::SERVICE_BINARY_FILE;
 use adpi_win::installer_windows::{
     copy_archive_capped, create_secured_directory, decode_code_page_strict, inspect_zip_limits,
-    reap_stale_staging_directories, set_dacl_sddl, ScriptWindivertVerifier, INSTALL_ROOT_SDDL,
+    reap_stale_staging_directories, set_dacl_sddl, stage_ownership_for_test,
+    ScriptWindivertVerifier, INSTALL_ROOT_SDDL, STAGING_ROOT_SDDL,
 };
 use adpi_win::installer_windows::{
     create_protected_staging_directory, pinned_windivert_trust_anchor, read_path_security,
@@ -1801,23 +1802,111 @@ fn an_empty_stage_without_the_ownership_marker_is_preserved() {
 }
 
 #[test]
-fn an_owned_stage_with_an_unknown_nested_file_is_preserved() {
+fn an_owned_stage_with_an_unknown_nested_file_is_preserved_without_aborting() {
     let root = temp_dir("stale-unknown-nested");
     std::fs::create_dir_all(&root).expect("data root");
     let stage = owned_test_stage(&root, "unknown");
     std::fs::write(stage.join("install-root").join("Foreign.dll"), b"not ours")
         .expect("unknown nested file");
+    let healthy = owned_test_stage(&root, "healthy");
 
-    let error =
-        reap_stale_staging_directories(&root).expect_err("unknown nested content must fail closed");
+    reap_stale_staging_directories(&root).expect("an unknown candidate is skipped, not fatal");
 
-    assert!(error.to_string().contains("unknown entry"), "{error}");
+    assert!(
+        stage.join("install-root").join("Foreign.dll").is_file(),
+        "unknown nested content is never deleted"
+    );
+    assert!(!healthy.exists(), "other owned stages are still reaped");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_owned_stage_with_an_empty_or_notice_only_install_root_is_reaped() {
+    let root = temp_dir("stale-partial-install-root");
+    std::fs::create_dir_all(&root).expect("data root");
+    let empty = owned_test_stage(&root, "empty-root");
+    std::fs::remove_dir_all(empty.join("install-root")).expect("remove install root");
+    std::fs::create_dir(empty.join("install-root")).expect("empty install root");
+    let notice = owned_test_stage(&root, "notice-root");
+    std::fs::remove_file(
+        notice
+            .join("install-root")
+            .join(WINDIVERT_SOURCE_OFFER_FILE),
+    )
+    .expect("remove source offer");
+
+    reap_stale_staging_directories(&root).expect("known partial stages are reaped");
+
+    assert!(!empty.exists());
+    assert!(!notice.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_foreign_stage_prefixed_file_is_preserved_and_reaping_continues() {
+    let root = temp_dir("stale-prefix-file");
+    std::fs::create_dir_all(&root).expect("data root");
+    let foreign = root.join("adpi-windivert-stage-file");
+    std::fs::write(&foreign, b"not a stage").expect("foreign prefix file");
+    let healthy = owned_test_stage(&root, "healthy");
+
+    reap_stale_staging_directories(&root).expect("a foreign prefix file is skipped");
+
     assert_eq!(
-        std::fs::read(stage.join("install-root").join("Foreign.dll"))
-            .expect("foreign nested file survives"),
+        std::fs::read(&foreign).expect("foreign file survives"),
+        b"not a stage"
+    );
+    assert!(!healthy.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_junction_stage_entry_is_preserved_and_reaping_continues() {
+    let root = temp_dir("stale-junction-entry");
+    std::fs::create_dir_all(&root).expect("data root");
+    let target = root.join("target");
+    std::fs::create_dir(&target).expect("junction target");
+    std::fs::write(target.join("Foreign.txt"), b"not ours").expect("foreign file");
+    let link = root.join("adpi-windivert-stage-link");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .status()
+        .expect("junction command");
+    if !status.success() {
+        eprintln!("SKIP: junction creation is unavailable");
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    let healthy = owned_test_stage(&root, "healthy");
+
+    reap_stale_staging_directories(&root).expect("a junction stage entry is skipped");
+
+    assert_eq!(
+        std::fs::read(target.join("Foreign.txt")).expect("foreign file survives"),
         b"not ours"
     );
+    assert!(!healthy.exists());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_live_protected_stage_is_not_reaped_until_its_guard_drops() {
+    let parent = temp_dir("live-protected-stage");
+    std::fs::create_dir_all(&parent).expect("staging parent");
+    let stage = create_protected_staging_directory(&parent).expect("protected stage");
+    let path = stage.path().to_path_buf();
+    assert!(path.join(".adpi-windivert-stage.json").is_file());
+    assert!(path.join(".adpi-windivert-stage.lock").is_file());
+
+    reap_stale_staging_directories(&parent).expect("a live guard keeps the stage");
+    assert!(path.is_dir());
+
+    drop(stage);
+    reap_stale_staging_directories(&parent).expect("a released stage is stale and reaped");
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&parent);
 }
 
 #[test]
@@ -2050,4 +2139,114 @@ fn a_readback_failure_reports_the_published_record_for_rollback() {
     let residue = failure.ownership.cleanup_created();
     assert!(residue.is_empty(), "{residue:?}");
     assert!(!fixture.record_path().exists());
+}
+
+#[test]
+fn a_junction_ancestor_is_rejected_before_canonicalization() {
+    let base = temp_dir("stale-junction-ancestor");
+    let target = base.join("target");
+    let child = target.join("child");
+    std::fs::create_dir_all(&child).expect("junction target child");
+    let victim = owned_test_stage(&child, "victim");
+    let link = base.join("link");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .status()
+        .expect("junction command");
+    if !status.success() {
+        eprintln!("SKIP: junction creation is unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+
+    let error = reap_stale_staging_directories(&link.join("child"))
+        .expect_err("a reparse ancestor must be rejected before enumeration");
+
+    assert!(error.to_string().contains("reparse"), "{error}");
+    assert!(
+        victim.is_dir(),
+        "the target tree is never entered or deleted"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn forged_marker_on_a_user_owned_stage_is_not_owned_in_production() {
+    let root = temp_dir("forged-marker");
+    std::fs::create_dir_all(&root).expect("data root");
+    let stage = owned_test_stage(&root, "forged");
+    set_dacl_sddl(&stage, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)").expect("restricted DACL");
+
+    assert!(
+        !stage_ownership_for_test(&stage, true),
+        "a user-owned marker must not pass the production owner policy"
+    );
+    assert!(stage_ownership_for_test(&stage, false));
+
+    set_dacl_sddl(&stage, "D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)")
+        .expect("relax for cleanup");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_missing_package_removes_the_provided_staging_directory() {
+    let fixture = ScriptFixture::new("missing-package-stage");
+    let parent = fixture.root.join("stage-parent");
+    std::fs::create_dir(&parent).expect("staging parent");
+    let stage = create_protected_staging_directory(&parent).expect("protected stage");
+    let path = stage.path().to_path_buf();
+    let verifier = ScriptWindivertVerifier::for_test_prepared_staging(
+        fixture.script.clone(),
+        fixture.protected.clone(),
+    )
+    .expect("prepared verifier");
+
+    let error = verifier
+        .verify_in_staging(&fixture.root.join("missing.zip"), &fixture.anchor, stage)
+        .expect_err("a missing package fails before verification");
+
+    assert!(!error.to_string().is_empty());
+    assert!(
+        !path.exists(),
+        "the provided stage is removed when verification never takes ownership"
+    );
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn an_extracted_directory_package_removes_the_provided_staging_directory() {
+    let fixture = ScriptFixture::new("directory-package-stage");
+    let parent = fixture.root.join("stage-parent");
+    std::fs::create_dir(&parent).expect("staging parent");
+    let stage = create_protected_staging_directory(&parent).expect("protected stage");
+    let path = stage.path().to_path_buf();
+    let package = fixture.root.join("extracted.zip");
+    std::fs::create_dir(&package).expect("extracted directory package");
+    let verifier = ScriptWindivertVerifier::for_test_prepared_staging(
+        fixture.script.clone(),
+        fixture.protected.clone(),
+    )
+    .expect("prepared verifier");
+
+    verifier
+        .verify_in_staging(&package, &fixture.anchor, stage)
+        .expect_err("an extracted directory is diagnostic-only");
+
+    assert!(
+        !path.exists(),
+        "the provided stage is removed when the package is rejected"
+    );
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn the_production_staging_sddl_is_valid_and_applies_a_protected_dacl() {
+    let root = temp_dir("staging-sddl");
+    std::fs::create_dir_all(&root).expect("temp root");
+    set_dacl_sddl(&root, STAGING_ROOT_SDDL).expect("production staging SDDL parses");
+    let security = read_path_security(&root).expect("staging security");
+    assert!(security.protected, "the staging DACL must be protected");
+    let _ = std::fs::remove_dir_all(&root);
 }

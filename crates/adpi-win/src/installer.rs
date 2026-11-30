@@ -421,15 +421,10 @@ impl<'a> Installer<'a> {
             self.host.install_root_extra_entries(),
             &windivert.preserved,
         )?;
-        let mut preserved_files = windivert_plan.preserved.clone();
-        for name in &windivert.preserved {
-            if !preserved_files
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(name))
-            {
-                preserved_files.push(name.clone());
-            }
-        }
+        // The apply step is authoritative: a file may appear or disappear
+        // between preflight and apply, and only the actual report decides
+        // whether the ownership records must survive.
+        let preserved_files = windivert.preserved.clone();
 
         remove_owned_file(&install_root.join(SERVICE_BINARY_FILE))?;
         for name in data_root_files_without_record() {

@@ -77,6 +77,18 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 | Installer / WinDivert trust | PARTIAL / BLOCKED | Task 15 подключил Task 8 verifier к installer: принимается только локальный ZIP с package_sha256_verified=true, проверяются DLL/SYS, подпись и publisher thumbprint, копируются LICENSE и авторские WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt, пишется windivert.json, loader self-test и откат покрыты тестами. BLOCKED: официальный downloader, реальная admin-установка/удаление, loopback self-test и release-доставка verifier/assets |
 | Publication | DISABLED | release.ps1 -Publish всегда отклоняется |
 
+### WinDivert package pins
+
+- Архив: pinned SHA-256 и size; распаковка только из immutable-копии.
+- `WinDivert.dll`: pinned SHA-256/size и `authenticode = NotSigned` —
+  официальный user-mode DLL не подписан, поэтому доверие держится на
+  SHA-256/size и pinned архиве.
+- `WinDivert64.sys`: pinned SHA-256/size, `authenticode = Valid`,
+  publisher thumbprint и file version; publisher subject только
+  информационный.
+- `LICENSE`, `WinDivert-NOTICE.txt` и `WinDivert-SOURCE-OFFER.txt`:
+  pinned SHA-256/size и точные имена.
+
 ## Остаточные риски
 
 - Локальный provenance ref `origin/main` можно подделать или оставить устаревшим; финальная гарантия — protected main и CI по тегу.

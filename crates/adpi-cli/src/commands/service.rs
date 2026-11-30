@@ -245,7 +245,11 @@ pub struct WindowsServiceRunner;
 #[cfg(windows)]
 impl ServiceCommandRunner for WindowsServiceRunner {
     fn install(&self, options: InstallOptions) -> Result<InstallReport, ServiceControlError> {
-        let host = windows_install_host()?;
+        let elevated = {
+            use adpi_win::Scm;
+            adpi_win::service_manager_windows::WindowsScm::new()?.is_elevated()?
+        };
+        let host = windows_install_host_with(std::env::var_os(WINDIVERT_PACKAGE_ENV), elevated)?;
         adpi_win::Installer::new(&host).install(&options)
     }
 
@@ -270,9 +274,17 @@ impl ServiceCommandRunner for WindowsServiceRunner {
 /// Builds the production host, enabling WinDivert only when the caller
 /// supplied a package path.
 #[cfg(windows)]
-fn windows_install_host() -> Result<adpi_win::WindowsInstallerHost, ServiceControlError> {
+fn windows_install_host_with(
+    package: Option<OsString>,
+    elevated: bool,
+) -> Result<adpi_win::WindowsInstallerHost, ServiceControlError> {
+    if !elevated {
+        // Check elevation before resolving the package or verifier so a
+        // non-admin caller always receives admin_required, never a path error.
+        return Err(ServiceControlError::AdminRequired);
+    }
     let host = adpi_win::WindowsInstallerHost::new()?;
-    let Some(package) = std::env::var_os(WINDIVERT_PACKAGE_ENV) else {
+    let Some(package) = package else {
         return Ok(host);
     };
     let package = resolve_windivert_package_path(&PathBuf::from(package))?;
@@ -373,6 +385,15 @@ mod tests {
     use adpi_win::ServiceControlError;
 
     use super::required_env_dir;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_non_admin_install_fails_before_package_resolution() {
+        match super::windows_install_host_with(Some(OsString::from("relative.zip")), false) {
+            Err(error) => assert_eq!(error, ServiceControlError::AdminRequired),
+            Ok(_) => panic!("a non-admin install must fail before touching the package"),
+        }
+    }
 
     #[test]
     fn required_program_directories_reject_missing_and_empty_values() {

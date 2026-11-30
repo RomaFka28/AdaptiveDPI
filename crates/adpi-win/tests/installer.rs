@@ -196,6 +196,7 @@ struct FakeHost {
     register_mode: RegisterMode,
     record_conflict: RecordConflict,
     preserved: Arc<Mutex<Vec<String>>>,
+    apply_preserved: Arc<Mutex<Option<Vec<String>>>>,
     preflight_failure: Arc<Mutex<Option<ServiceControlError>>>,
     prepare_failure: Arc<Mutex<Option<ServiceControlError>>>,
 }
@@ -214,6 +215,7 @@ impl FakeHost {
             register_mode: RegisterMode::Complete,
             record_conflict: RecordConflict::None,
             preserved: Arc::new(Mutex::new(Vec::new())),
+            apply_preserved: Arc::new(Mutex::new(None)),
             preflight_failure: Arc::new(Mutex::new(None)),
             prepare_failure: Arc::new(Mutex::new(None)),
         }
@@ -222,6 +224,11 @@ impl FakeHost {
     fn set_preserved(&self, names: &[&str]) {
         *self.preserved.lock().expect("preserved lock") =
             names.iter().map(|name| (*name).to_owned()).collect();
+    }
+
+    fn set_apply_preserved(&self, names: &[&str]) {
+        *self.apply_preserved.lock().expect("apply preserved lock") =
+            Some(names.iter().map(|name| (*name).to_owned()).collect());
     }
 
     fn fail_prepare(&self, message: &str) {
@@ -431,9 +438,15 @@ impl InstallerHost for FakeHost {
         _install_root: &Path,
         _data_root: &Path,
     ) -> Result<WindivertRemoval, ServiceControlError> {
+        let preserved = self
+            .apply_preserved
+            .lock()
+            .expect("apply preserved lock")
+            .clone()
+            .unwrap_or_else(|| self.preserved.lock().expect("preserved lock").clone());
         Ok(WindivertRemoval {
             removed: Vec::new(),
-            preserved: self.preserved.lock().expect("preserved lock").clone(),
+            preserved,
         })
     }
 
@@ -1623,13 +1636,77 @@ fn install_refuses_unknown_stale_stage_content_without_deleting_it() {
 
     let error = Installer::new(&host)
         .install(&fixture.options())
-        .expect_err("unknown stale content must fail closed");
+        .expect_err("the existing data root still blocks a fresh install");
 
-    assert!(error.to_string().contains("unknown entry"), "{error}");
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
     assert_eq!(
         std::fs::read(stage.join("Foreign.txt")).expect("foreign file survives"),
         b"not ours"
     );
     assert!(!fixture.install_root().exists());
     assert!(!fixture.data_root().join(INSTALL_RECORD_FILE).exists());
+}
+
+#[test]
+fn install_continues_when_the_staging_parent_has_a_foreign_stage() {
+    let fixture = Fixture::new("install-foreign-parent-stage");
+    let foreign = fixture
+        .options()
+        .program_data_dir
+        .join("adpi-windivert-stage-foreign");
+    std::fs::create_dir_all(&foreign).expect("foreign stage");
+    std::fs::write(foreign.join("Foreign.txt"), b"not ours").expect("foreign file");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    Installer::new(&host)
+        .install(&fixture.options())
+        .expect("a foreign stage in the staging parent is skipped");
+
+    assert_eq!(
+        std::fs::read(foreign.join("Foreign.txt")).expect("foreign file survives"),
+        b"not ours"
+    );
+    assert!(fixture.install_root().join(SERVICE_BINARY_FILE).is_file());
+    assert!(fixture.data_root().join(INSTALL_RECORD_FILE).is_file());
+}
+
+#[test]
+fn a_file_that_becomes_foreign_after_preflight_is_reported_and_retained() {
+    let fixture = Fixture::new("preserved-diverges-up");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    host.set_preserved(&[]);
+    host.set_apply_preserved(&["Foreign.dll"]);
+    host.clear_calls();
+
+    let report = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("uninstall reports the file preserved during apply");
+
+    assert_eq!(report.preserved_files, vec!["Foreign.dll".to_owned()]);
+    assert!(
+        fixture.data_root().join(INSTALL_RECORD_FILE).is_file(),
+        "a preserved payload keeps the record for a retry"
+    );
+}
+
+#[test]
+fn a_file_that_disappears_after_preflight_is_not_reported_as_preserved() {
+    let fixture = Fixture::new("preserved-diverges-down");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    host.set_preserved(&["Foreign.dll"]);
+    host.set_apply_preserved(&[]);
+    host.clear_calls();
+
+    let report = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("uninstall reports the actual apply result");
+
+    assert!(
+        report.preserved_files.is_empty(),
+        "preflight must not resurrect a vanished preserved file: {:?}",
+        report.preserved_files
+    );
+    assert!(!fixture.data_root().exists());
 }

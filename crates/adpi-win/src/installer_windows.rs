@@ -1918,6 +1918,7 @@ fn allowed_ancestor_owners() -> Vec<String> {
 }
 
 fn require_protected_ancestry(script: &Path) -> Result<(), ServiceControlError> {
+    reject_reparse_components(script)?;
     let mut current = script.parent();
     while let Some(directory) = current {
         // The drive root is the trusted boundary; checking it would reject
@@ -2048,14 +2049,45 @@ impl ScriptWindivertVerifier {
         anchor: &WindivertTrustAnchor,
         staging: ProtectedStaging,
     ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
-        if !is_plain_directory(&staging)? {
-            return Err(io_error(format!(
-                "the staging root {} must be a plain directory",
-                staging.display()
-            )));
+        let path = staging.path().to_path_buf();
+        let checked = (|| -> Result<(), ServiceControlError> {
+            if !is_plain_directory(&staging)? {
+                return Err(io_error(format!(
+                    "the staging root {} must be a plain directory",
+                    staging.display()
+                )));
+            }
+            require_staging_root_acl(&staging)
+        })();
+        if let Err(error) = checked {
+            drop(staging);
+            let _ = std::fs::remove_dir_all(&path);
+            return Err(error);
         }
-        require_staging_root_acl(&staging)?;
         self.verify_with_mode(package, anchor, false, Some(staging))
+    }
+
+    /// Test seam: builds a production-shaped verifier for an externally
+    /// created staging directory without the elevated ancestor policy.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn for_test_prepared_staging(
+        script: PathBuf,
+        protected_root: PathBuf,
+    ) -> Result<Self, ServiceControlError> {
+        let script = validate_verifier_script_for_test(&script, &protected_root)?;
+        Ok(Self {
+            script,
+            protected_root,
+            system: system_powershell()?,
+            staging_root: PathBuf::new(),
+            #[cfg(debug_assertions)]
+            test_existing_staging: false,
+            #[cfg(debug_assertions)]
+            test_skip_ancestors: true,
+            #[cfg(debug_assertions)]
+            test_plain_staging: false,
+        })
     }
 
     /// Test seam: builds a verifier around a synthetic protected script and an
@@ -2141,6 +2173,28 @@ impl ScriptWindivertVerifier {
     }
 
     fn verify_with_mode(
+        &self,
+        package: &Path,
+        anchor: &WindivertTrustAnchor,
+        allow_directory: bool,
+        provided_staging: Option<ProtectedStaging>,
+    ) -> Result<VerifiedWindivertPackage, ServiceControlError> {
+        let provided_path = provided_staging
+            .as_ref()
+            .map(|staging| staging.path().to_path_buf());
+        let result =
+            self.verify_with_mode_inner(package, anchor, allow_directory, provided_staging);
+        if result.is_err() {
+            if let Some(path) = provided_path {
+                // Early errors before the package takes ownership must not
+                // leave the caller-provided stage behind.
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+        result
+    }
+
+    fn verify_with_mode_inner(
         &self,
         package: &Path,
         anchor: &WindivertTrustAnchor,
@@ -3126,9 +3180,15 @@ fn finish_staging(path: PathBuf, protected: bool) -> Result<ProtectedStaging, Se
             let _ = set_dacl_sddl(&path, &temporary);
         }
     }
+    // Acquire and hold the lock before publishing the marker. A reaper can
+    // then never observe an owned marker without a live lock holder.
     let created = (|| -> Result<StdFile, ServiceControlError> {
-        write_new_file(&path.join(STAGE_MARKER_FILE), &stage_marker_bytes())?;
-        open_stage_lock(&path)
+        let lock = open_stage_lock(&path)?;
+        if let Err(error) = write_new_file(&path.join(STAGE_MARKER_FILE), &stage_marker_bytes()) {
+            drop(lock);
+            return Err(error);
+        }
+        Ok(lock)
     })();
     #[cfg(debug_assertions)]
     if protected {
@@ -3173,8 +3233,22 @@ pub fn create_protected_staging_directory(
         if std::fs::symlink_metadata(&path).is_ok() {
             continue;
         }
-        match create_secured_directory(&path, INSTALL_ROOT_SDDL) {
-            Ok(()) => return finish_staging(path, true),
+        #[cfg(debug_assertions)]
+        let staging_sddl = INSTALL_ROOT_SDDL;
+        #[cfg(not(debug_assertions))]
+        let staging_sddl = STAGING_ROOT_SDDL;
+        match create_secured_directory(&path, staging_sddl) {
+            Ok(()) => {
+                #[cfg(not(debug_assertions))]
+                if !stage_owner_is_trusted(&path) {
+                    let _ = std::fs::remove_dir_all(&path);
+                    return Err(io_error(format!(
+                        "the staging root {} was created with an untrusted owner",
+                        path.display()
+                    )));
+                }
+                return finish_staging(path, true);
+            }
             Err(_) if std::fs::symlink_metadata(&path).is_ok() => continue,
             Err(error) => return Err(error),
         }
@@ -3183,6 +3257,9 @@ pub fn create_protected_staging_directory(
         "a unique protected WinDivert staging directory cannot be created",
     ))
 }
+
+/// Protected staging DACL with an explicit Administrators owner.
+pub const STAGING_ROOT_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)";
 
 #[cfg(debug_assertions)]
 fn create_test_staging_directory(parent: &Path) -> Result<ProtectedStaging, ServiceControlError> {
@@ -4751,7 +4828,39 @@ pub fn reap_stale_staging_roots(
 /// A missing root is not an error. Canonicalization plus the ancestor reparse
 /// check happens before any enumeration, so a junction cannot redirect the
 /// reaper into a foreign tree.
+fn reject_reparse_components(path: &Path) -> Result<(), ServiceControlError> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io_error(format!(
+                        "{} is a reparse point; refusing to follow it",
+                        current.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(io_error(format!(
+                    "{} cannot be inspected: {error}",
+                    current.display()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn canonical_plain_root(root: &Path) -> Result<Option<PathBuf>, ServiceControlError> {
+    // Walk the original components first: canonicalize resolves a junction
+    // ancestor to its target, after which the reparse check would no longer
+    // see it.
+    reject_reparse_components(root)?;
     let metadata = match std::fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -4774,25 +4883,6 @@ fn canonical_plain_root(root: &Path) -> Result<Option<PathBuf>, ServiceControlEr
             root.display()
         ))
     })?;
-    let mut parent = canonical.parent();
-    while let Some(directory) = parent {
-        if directory.parent().is_none() {
-            break;
-        }
-        let metadata = std::fs::symlink_metadata(directory).map_err(|error| {
-            io_error(format!(
-                "{} cannot be inspected: {error}",
-                directory.display()
-            ))
-        })?;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io_error(format!(
-                "{} is a reparse point; refusing to enumerate staging entries",
-                directory.display()
-            )));
-        }
-        parent = directory.parent();
-    }
     Ok(Some(canonical))
 }
 
@@ -4833,18 +4923,29 @@ fn stage_owner_is_trusted(stage: &Path) -> bool {
 }
 
 fn stage_is_owned(stage: &Path) -> bool {
+    stage_is_owned_with_policy(stage, !cfg!(debug_assertions))
+}
+
+fn stage_is_owned_with_policy(stage: &Path, production: bool) -> bool {
     let marker = stage_marker_is_valid(stage);
     let acl = stage_write_acl_is_restricted(stage);
-    if marker && acl {
-        return true;
-    }
-    // Test trees are created without an elevated protected DACL. Production
-    // builds never take this branch.
-    #[cfg(debug_assertions)]
+    let trusted_owner = stage_owner_is_trusted(stage);
     if marker {
-        return true;
+        if acl && trusted_owner {
+            return true;
+        }
+        // Non-elevated test trees have a current-user owner and an inherited
+        // DACL. Production never takes this branch: a forged marker on a
+        // user-owned directory is not ours.
+        return !production;
     }
-    acl && stage_owner_is_trusted(stage)
+    acl && trusted_owner
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn stage_ownership_for_test(stage: &Path, production: bool) -> bool {
+    stage_is_owned_with_policy(stage, production)
 }
 
 fn stage_is_active(stage: &Path) -> bool {
@@ -5017,15 +5118,10 @@ fn validate_stage_layout(stage: &Path) -> Result<(), ServiceControlError> {
             require_plain_entry(&entry.path(), false)?;
             names.push(name);
         }
-        names.sort();
-        let mut expected = vec![
-            WINDIVERT_NOTICE_FILE.to_owned(),
-            WINDIVERT_SOURCE_OFFER_FILE.to_owned(),
-        ];
-        expected.sort();
-        if names != expected {
+        let allowed = [WINDIVERT_NOTICE_FILE, WINDIVERT_SOURCE_OFFER_FILE];
+        if names.iter().any(|name| !allowed.contains(&name.as_str())) {
             return Err(io_error(format!(
-                "stale WinDivert install root {} contains an unknown entry or a missing document; refusing to delete it",
+                "stale WinDivert install root {} contains an unknown entry; refusing to delete it",
                 install_root.display()
             )));
         }
@@ -5068,28 +5164,26 @@ pub fn reap_stale_staging_directories(root: &Path) -> Result<(), ServiceControlE
             // A top-level verifier temp may belong to a running verification.
             continue;
         }
-        let metadata = std::fs::symlink_metadata(entry.path()).map_err(|error| {
-            io_error(format!(
-                "{} cannot be inspected: {error}",
-                entry.path().display()
-            ))
-        })?;
+        let metadata = match std::fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
         if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io_error(format!(
-                "stale WinDivert staging {} is not a plain directory",
-                entry.path().display()
-            )));
+            // A foreign file or junction that merely shares the prefix is
+            // preserved; it must never abort the remaining candidates.
+            continue;
         }
         if !stage_is_owned(&entry.path()) || stage_is_active(&entry.path()) {
             continue;
         }
-        validate_stage_layout(&entry.path())?;
-        std::fs::remove_dir_all(entry.path()).map_err(|error| {
-            io_error(format!(
-                "stale WinDivert staging {} cannot be removed: {error}",
-                entry.path().display()
-            ))
-        })?;
+        if validate_stage_layout(&entry.path()).is_err() {
+            // Unknown or partially written content stays in place for manual
+            // cleanup; it is never deleted.
+            continue;
+        }
+        if std::fs::remove_dir_all(entry.path()).is_err() {
+            continue;
+        }
     }
     Ok(())
 }
