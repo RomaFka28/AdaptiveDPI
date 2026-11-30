@@ -87,7 +87,9 @@ pub use divert::{
     AdapterStats, CloseOutcome, DivertError, WinDivertBinding, WindowsPacketSink,
     WindowsPacketSource, CLOSE_WAIT_TIMEOUT,
 };
-pub use dns_cache::{DnsCache, DEFAULT_TTL_MS};
+pub use dns_cache::{
+    DnsCache, SharedDnsCache, DEFAULT_CAPACITY, DEFAULT_TTL_MS, MAX_OBSERVATION_TTL_MS,
+};
 pub use doctor::{
     run as run_doctor, CheckStatus, ConfigCheck, ConfigObservation, ConfigProblem, ConflictReport,
     DoctorProbes, DoctorReport, DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck,

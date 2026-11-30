@@ -45,5 +45,12 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 serde_json.workspace = true
 
+# Task 10 live harness. The source lives at the repository root so the pure
+# matrix types stay shared with adpi-core's live_site_matrix target. The live
+# tests inside are #[ignore] and env-gated; a default run opens no socket.
+[[test]]
+name = "site_matrix"
+path = "../../tests/live/site_matrix.rs"
+
 [lints]
 workspace = true

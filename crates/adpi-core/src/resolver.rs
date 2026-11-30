@@ -5,9 +5,11 @@
 //! жизни, признака свежести и обратного TTL, поэтому домен из этой таблицы
 //! нельзя считать актуальным для реального IP.
 //!
-//! Production-реализация Windows DNS cache (Task 11) обязана переопределять
-//! DomainResolver::by_ip_at и учитывать TTL: запись пригодна только пока не
-//! истёк её DNS TTL. InMemoryResolver намеренно не знает freshness.
+//! Production-реализация TTL-кэша наблюдений DNS живёт в адаптере
+//! `adpi_win::dns_cache` (Task 10): она переопределяет
+//! DomainResolver::by_ip_at и учитывает TTL, поэтому запись пригодна только
+//! пока не истёк её DNS TTL. InMemoryResolver намеренно не знает freshness и
+//! остаётся тестовым fake.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -19,7 +21,7 @@ use crate::traits::DomainResolver;
 /// Resolver, который отвечает только по заранее заполненной таблице.
 ///
 /// Это тестовый fake: он не знает TTL и freshness и не должен использоваться
-/// как production-кэш. См. модульную документацию про требование к Task 11.
+/// как production-кэш. Production-путь использует `adpi_win::dns_cache`.
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryResolver {
     entries: HashMap<IpAddr, DomainName>,

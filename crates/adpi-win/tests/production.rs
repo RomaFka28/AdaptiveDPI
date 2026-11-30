@@ -13,6 +13,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use adpi_config::ConfigBundle;
 use adpi_core::{PacketSink, PacketSource};
-use adpi_model::PacketRecord;
+use adpi_model::{DomainName, PacketRecord};
 use adpi_win::divert::{AdapterStats, CloseOutcome, DivertError, WinDivertBinding};
 use adpi_win::metrics::{
     LocalMetrics, CLOSE_TIMEOUT_METRIC, LOST_PACKET_METRIC, SHUTDOWN_FAILURE_METRIC,
@@ -573,6 +574,33 @@ strategy_candidates = ["tls_split"]
 
 fn bundle(strategies: &str, domains: &str) -> ConfigBundle {
     ConfigBundle::from_toml_strs("version = 1\n", domains, strategies).expect("bundle parses")
+}
+
+const HTTP_STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "http_host_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+"#;
+
+const HTTP_DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["http_host_split"]
+"#;
+
+fn ip_only_config() -> DataPathConfig {
+    DataPathConfig {
+        config: bundle(HTTP_STRATEGIES, HTTP_DOMAINS),
+        install_root: PathBuf::from(r"C:\fake\windivert"),
+    }
 }
 
 fn config() -> DataPathConfig {
@@ -2078,5 +2106,79 @@ strategy_candidates = ["tls_split"]
     ));
     reader.join().expect("snapshot reader joins");
 
+    drop(data_path);
+}
+
+/// SYN + one HTTP request head without a Host header on the documentation
+/// server address.
+///
+/// The request is splittable but carries no domain, so classification can only
+/// come from a DNS observation: exactly the IP-only flow Task 10 wires.
+fn ip_only_flow(port: u16, seq: u32) -> (PacketRecord, PacketRecord) {
+    let syn = with_source_port(generate::tcp_packet(80, seq, 0x02, b""), port);
+    let data = with_source_port(
+        generate::tcp_packet(80, seq.wrapping_add(1), 0x18, b"GET / HTTP/1.1\r\n\r\n"),
+        port,
+    );
+    (syn, data)
+}
+
+#[test]
+fn a_dns_observation_classifies_an_ip_only_flow() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(&factory, ip_only_config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+
+    assert!(
+        control.observe_dns(
+            IpAddr::V4(generate::SERVER_IP.into()),
+            DomainName::parse("discord.com").expect("valid domain"),
+            Duration::from_secs(60),
+        ),
+        "a fresh observation must be accepted"
+    );
+    assert_eq!(control.dns_observation_count(), 1);
+
+    let (syn, data) = ip_only_flow(51_700, 1);
+    factory.source.push(syn);
+    factory.source.push(data);
+
+    wait_for_counter(&metrics, "pipeline.injected", 1);
+    drop(data_path);
+}
+
+#[test]
+fn a_dns_observation_never_overrides_an_ip_literal_host() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+
+    assert!(control.observe_dns(
+        IpAddr::V4(generate::SERVER_IP.into()),
+        DomainName::parse("discord.com").expect("valid domain"),
+        Duration::from_secs(60),
+    ));
+
+    let payload = generate::http_request_payload("198.51.100.20");
+    let syn = with_source_port(generate::tcp_packet(80, 1_000, 0x02, b""), 51_701);
+    let data = with_source_port(generate::tcp_packet(80, 1_001, 0x18, &payload), 51_701);
+    factory.source.push(syn);
+    factory.source.push(data.clone());
+
+    wait_for_sent(&factory, &data);
+    assert_eq!(
+        counter(&metrics, "pipeline.injected"),
+        0,
+        "the IP-literal Host rule must win over the DNS observation"
+    );
+    let sent = factory.sent();
+    assert!(
+        sent.iter().any(|packet| packet.bytes == data.bytes),
+        "the IP-literal flow must stay byte-identical direct"
+    );
     drop(data_path);
 }
