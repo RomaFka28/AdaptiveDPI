@@ -832,11 +832,11 @@ impl DataPathControl {
             if live.applied_generation >= target {
                 return Ok(());
             }
-            if live.thread_ended || self.state.is_stopping() {
-                return Err(DataPathError::Stopped);
-            }
             if self.state.is_failed() {
                 return Err(DataPathError::CloseFailed);
+            }
+            if live.thread_ended || self.state.is_stopping() {
+                return Err(DataPathError::Stopped);
             }
             let now = Instant::now();
             if now >= deadline {
