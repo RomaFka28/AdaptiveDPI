@@ -65,6 +65,9 @@ pub mod service_manager;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod service_manager_windows;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod update_support;
 pub mod watchdog;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -128,6 +131,11 @@ pub use production::{
 pub use service_manager::{
     Scm, ServiceControl, ServiceControlError, ServiceState, SERVICE_POLL_INTERVAL,
     SERVICE_WAIT_TIMEOUT,
+};
+#[cfg(windows)]
+pub use update_support::{
+    https_get, verify_p256_sha256_hex, HttpsResponse, UpdateSupportError, HTTPS_TOTAL_DEADLINE,
+    MAX_HTTPS_BODY_BYTES, P256_PUBLIC_KEY_BYTES, P256_SIGNATURE_BYTES,
 };
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};
 #[cfg(windows)]
