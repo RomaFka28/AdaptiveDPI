@@ -16,7 +16,7 @@ AdaptiveDPI — локальный Windows-сервис для выборочн�
 
 В репозитории реализованы и покрыты тестами packet parser, классификатор и flow table, стратегии, adaptive selector, fail-open pipeline, replay/mock soak, конфигурация с FileConfigStore, IPC protocol v2, named pipe/ACL, SCM lifecycle, CLI, doctor/privacy/audit, metrics producers и portable packaging. Основная локальная сборка — x86_64-pc-windows-gnu; MSVC остаётся best-effort. Локальные проверки включают Rust MSRV 1.83, clippy -D warnings и workspace test suite.
 
-Portable control-plane MVP добавляет реальные install/start/stop/uninstall через локальный SCM, загрузку файловой конфигурации из %ProgramData%\AdaptiveDPI и config apply через работающую службу. Установщик копирует только собственные файлы и создаёт demand-start-службу AdaptiveDPI от LocalSystem; он не трогает WinDivert, zapret, маршруты, DNS и чужие пути. Пакет остаётся unsigned development build.
+Portable control-plane MVP добавляет реальные install/start/stop/uninstall через локальный SCM, загрузку файловой конфигурации из %ProgramData%\AdaptiveDPI и config apply через работающую службу. Установщик копирует только собственные файлы и создаёт demand-start-службу AdaptiveDPI от LocalSystem; WinDivert ставится только opt-in из локального ZIP через ADPI_WINDIVERT_PACKAGE, после pinned-anchor проверки и loader self-test (драйвер не запускается). Zapret, маршруты, DNS и чужие пути не затрагиваются. Пакет остаётся unsigned development build.
 
 Production-связка WinDivert loader → packet pipeline → служба не собрана. `status` честно сообщает `pipeline=not_attached`, `windivert=not_loaded`, `applied=false`; config apply меняет только control-plane-состояние и не влияет на трафик, `probe` возвращает `probe_unavailable`. Updater и публикация релиза заблокированы до pinned verifier, HTTPS transport и подписи.
 
@@ -101,4 +101,4 @@ doctor --local выполняет read-only диагностику и может
 
 ## Лицензия
 
-Лицензия проекта — MIT. WinDivert не входит в репозиторий и не распространяется проектом. Реализованный установщик создаёт только службу AdaptiveDPI и копирует собственные файлы; он не устанавливает WinDivert. Политика будущего WinDivert-пакета: официальный источник, pinned Authenticode publisher и SHA-256, LGPL notice/source offer. Драйвер сейчас не скачивается, не загружается и не устанавливается.
+Лицензия проекта — MIT. WinDivert не входит в репозиторий и не распространяется проектом. Установщик создаёт службу AdaptiveDPI и копирует собственные файлы; WinDivert ставится только opt-in из локального ZIP через ADPI_WINDIVERT_PACKAGE, после проверки Task 8 verifier-ом (pinned SHA-256, Authenticode publisher, LGPL LICENSE/NOTICE/SOURCE-OFFER) и loader self-test. Драйвер не скачивается, не запускается и не устанавливается этим процессом. Официальный downloader остаётся заблокированным.

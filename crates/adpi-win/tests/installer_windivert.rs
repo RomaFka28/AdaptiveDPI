@@ -1163,6 +1163,9 @@ impl ScriptFixture {
             "empty",
             "unverified-false",
             "wrong-thumbprint",
+            "wrong-dll-authenticode",
+            "sys-not-valid",
+            "raw-invalid",
         ] {
             let script = protected.join(format!("verify-{mode}.ps1"));
             std::fs::write(&script, SCRIPT_BODY.replace("__MODE__", mode))
@@ -1198,6 +1201,7 @@ impl ScriptFixture {
 const SCRIPT_BODY: &str = r#"param($PackagePath, $TrustAnchorPath, $InstallRoot, [switch]$AllowUnverifiedDirectory)
 $mode = '__MODE__'
 if ($mode -eq 'exit') { throw 'synthetic verifier failure' }
+if ($mode -eq 'raw-invalid') { [Console]::OpenStandardOutput().WriteByte(0xFF); return }
 if ($mode -eq 'bad-json') { Write-Output 'not json'; return }
 $anchor = Get-Content -Raw -LiteralPath $TrustAnchorPath | ConvertFrom-Json
 if (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'WinDivert-NOTICE.txt'))) { throw 'notice missing' }
@@ -1208,7 +1212,17 @@ $payload = [ordered]@{
     package_sha256 = $anchor.package_sha256
     package_size = [uint64]$anchor.package_size
     package_sha256_verified = $true
-    warnings = @($PackagePath)
+    warnings = @(
+        (Get-Location).Path
+        $PackagePath
+        $InstallRoot
+        $env:SystemRoot
+        $env:windir
+        $env:TEMP
+        $env:TMP
+        $env:PSModulePath
+        $env:PATH
+    )
     files = @(
         [ordered]@{ name = $anchor.x64.dll_name; relative_path = $anchor.x64.dll_name; sha256 = $anchor.x64.dll_sha256; size = [uint64]$anchor.x64.dll_size; authenticode = $anchor.x64.dll_authenticode },
         [ordered]@{ name = $anchor.x64.sys_name; relative_path = $anchor.x64.sys_name; sha256 = $anchor.x64.sys_sha256; size = [uint64]$anchor.x64.sys_size; authenticode = $anchor.x64.sys_authenticode; publisher_thumbprint = $anchor.x64.publisher_thumbprint }
@@ -1219,6 +1233,8 @@ if ($mode -eq 'unverified-directory') { $payload.package_type = 'unverified-dire
 if ($mode -eq 'empty') { $payload.files = @() }
 if ($mode -eq 'unverified-false') { $payload.package_sha256_verified = $false }
 if ($mode -eq 'wrong-thumbprint') { $payload.files[1].publisher_thumbprint = '0' * 40 }
+if ($mode -eq 'wrong-dll-authenticode') { $payload.files[0].authenticode = 'Valid' }
+if ($mode -eq 'sys-not-valid') { $payload.files[1].authenticode = 'NotSigned' }
 $payload | ConvertTo-Json -Depth 6
 "#;
 
@@ -1258,6 +1274,9 @@ fn the_production_script_verifier_fails_closed_on_bad_script_results() {
         "empty",
         "unverified-false",
         "wrong-thumbprint",
+        "wrong-dll-authenticode",
+        "sys-not-valid",
+        "raw-invalid",
     ] {
         let mut fixture = ScriptFixture::new("script-negative");
         fixture.set_mode(mode);
@@ -1343,10 +1362,13 @@ fn the_script_verifier_decodes_oem_stdout_for_a_non_ascii_package_path() {
         .expect("CP_OEMCP-decoded stdout must parse a non-ASCII package path");
 
     assert_eq!(verified.kind, WindivertPackageKind::Zip);
-    assert_eq!(
-        verified.warnings(),
-        &[package.to_string_lossy().into_owned()],
-        "non-ASCII stdout fields must survive CP_OEMCP decoding"
+    assert!(
+        verified
+            .warnings()
+            .iter()
+            .any(|warning| warning == &package.to_string_lossy()),
+        "non-ASCII stdout fields must survive CP_OEMCP decoding: {:?}",
+        verified.warnings()
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
@@ -1408,4 +1430,78 @@ fn the_production_verifier_object_accepts_the_installing_user_with_a_restricted_
 fn strict_console_decode_rejects_invalid_byte_sequences() {
     let error = decode_code_page_strict(&[0xFF], CP_UTF8).expect_err("0xFF is not valid UTF-8");
     assert!(error.to_string().contains("not valid"), "{error}");
+}
+
+#[test]
+fn acl_policy_rejects_a_user_profile_style_owner_write_ace() {
+    let user = adpi_win::ipc_server::current_user_sid().expect("current user SID");
+    let error = verifier_acl_policy(
+        &user,
+        &[
+            PathAce {
+                sid: "S-1-5-18".to_owned(),
+                mask: 0x001F_01FF,
+                flags: 0,
+            },
+            PathAce {
+                sid: "S-1-5-32-544".to_owned(),
+                mask: 0x001F_01FF,
+                flags: 0,
+            },
+            PathAce {
+                sid: user.clone(),
+                mask: 0x001F_01FF,
+                flags: 0,
+            },
+        ],
+        &["S-1-5-18", "S-1-5-32-544", user.as_str()],
+    )
+    .expect_err("an owner write ACE must not make a user profile directory protected");
+    assert!(error.to_string().contains("write"), "{error}");
+}
+
+#[test]
+fn the_script_verifier_uses_system32_cwd_and_sanitized_environment() {
+    let fixture = ScriptFixture::new("script-env");
+    let verifier = fixture.verifier();
+    let verified = verifier
+        .verify(&fixture.zip, &fixture.anchor)
+        .expect("the synthetic verifier succeeds");
+    let system = system_powershell().expect("fixed PowerShell");
+    let warnings = verified.warnings();
+    assert!(warnings.len() >= 9, "{warnings:?}");
+    assert!(
+        warnings[0].eq_ignore_ascii_case(&system.system_directory.to_string_lossy()),
+        "cwd must be System32: {warnings:?}"
+    );
+    assert_eq!(Path::new(&warnings[1]), fixture.zip);
+    assert!(
+        Path::new(&warnings[2]).ends_with("install-root"),
+        "InstallRoot must be the staged document root: {warnings:?}"
+    );
+    assert!(
+        warnings[3].eq_ignore_ascii_case(&system.windows_directory.to_string_lossy()),
+        "SystemRoot must be the resolved Windows directory: {warnings:?}"
+    );
+    assert!(
+        warnings[4].eq_ignore_ascii_case(&system.windows_directory.to_string_lossy()),
+        "windir must be the resolved Windows directory: {warnings:?}"
+    );
+    assert_eq!(Path::new(&warnings[5]), fixture.staging);
+    assert_eq!(Path::new(&warnings[6]), fixture.staging);
+    let module_path = warnings[7].to_ascii_lowercase();
+    assert!(
+        !module_path.contains("\\users\\"),
+        "PSModulePath must not expose the user profile: {warnings:?}"
+    );
+    assert!(
+        module_path.is_empty()
+            || module_path.contains("\\windows\\system32\\windowspowershell\\v1.0\\modules"),
+        "PSModulePath must stay on the system module path: {warnings:?}"
+    );
+    assert_eq!(
+        Path::new(&warnings[8]),
+        system.system_directory,
+        "PATH must be sanitized to System32"
+    );
 }

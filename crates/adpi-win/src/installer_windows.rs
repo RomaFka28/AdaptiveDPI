@@ -1619,9 +1619,11 @@ pub fn validate_verifier_script(
     script: &Path,
     protected_root: &Path,
 ) -> Result<PathBuf, ServiceControlError> {
-    // The protected root is created by this installer without an explicit
-    // owner, so its owner is the installing administrator's TokenUser SID.
-    // Accept that SID only together with the restricted SY/BA write DACL.
+    // current_exe().parent() is the CLI package directory, not the install
+    // root this installer creates. The release layout must place the CLI and
+    // verifier in an admin-created protected directory (for example below
+    // Program Files). Its owner may be the installing administrator, but every
+    // write ACE must still be SYSTEM/Administrators only.
     let canonical = validate_verifier_script_object(script, protected_root)?;
     require_protected_ancestry(&canonical)?;
     Ok(canonical)
@@ -1781,7 +1783,8 @@ pub fn validate_ancestor_path(path: &Path) -> Result<(), ServiceControlError> {
 ///
 /// The owner must be one of allowed_owner_sids. Every effective (not
 /// INHERIT_ONLY) ACE with write, delete or delete-child rights must belong to
-/// SYSTEM, Administrators, TrustedInstaller, CREATOR OWNER or the object owner.
+/// SYSTEM, Administrators, TrustedInstaller or CREATOR OWNER. The object owner
+/// is checked separately and is not trusted to grant itself write access.
 /// Inherited ACEs are welcome when they satisfy that rule; SE_DACL_PROTECTED is
 /// not required because a normal Program Files child inherits its DACL.
 ///
@@ -1822,8 +1825,7 @@ pub fn verifier_acl_policy(
         let trusted = ace.sid == "S-1-5-18"
             || ace.sid == "S-1-5-32-544"
             || ace.sid == TRUSTED_INSTALLER_SID
-            || ace.sid == CREATOR_OWNER_SID
-            || ace.sid.eq_ignore_ascii_case(owner_sid);
+            || ace.sid == CREATOR_OWNER_SID;
         if !trusted {
             return Err(io_error(format!(
                 "the ACL grants write access to {}, not only trusted Windows subjects",
@@ -2148,7 +2150,7 @@ impl ScriptWindivertVerifier {
             )));
         }
 
-        let stdout = decode_console_output(&output.stdout);
+        let stdout = decode_console_output_strict(&output.stdout)?;
         let json = stdout.trim().trim_start_matches('\u{feff}').trim();
         let result: ScriptOutput = serde_json::from_str(json).map_err(|error| {
             io_error(format!(

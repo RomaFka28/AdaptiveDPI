@@ -285,9 +285,7 @@ fn windows_install_host() -> Result<adpi_win::WindowsInstallerHost, ServiceContr
             )
         })?;
     let configured = std::env::var_os(WINDIVERT_VERIFIER_ENV).map(PathBuf::from);
-    let cwd = std::env::current_dir().ok();
-    let verifier =
-        resolve_windivert_verifier_script(configured.as_deref(), &protected_root, cwd.as_deref())?;
+    let verifier = resolve_windivert_verifier_script(configured.as_deref(), &protected_root)?;
     Ok(host.with_windivert(package, verifier, protected_root))
 }
 
@@ -305,12 +303,10 @@ fn windows_install_host() -> Result<adpi_win::WindowsInstallerHost, ServiceContr
 pub fn resolve_windivert_verifier_script(
     configured: Option<&Path>,
     protected_root: &Path,
-    cwd: Option<&Path>,
 ) -> Result<PathBuf, ServiceControlError> {
     resolve_windivert_verifier_script_inner(
         configured,
         protected_root,
-        cwd,
         adpi_win::installer_windows::validate_verifier_script,
     )
 }
@@ -321,12 +317,10 @@ pub fn resolve_windivert_verifier_script(
 pub fn resolve_windivert_verifier_script_for_test(
     configured: Option<&Path>,
     protected_root: &Path,
-    cwd: Option<&Path>,
 ) -> Result<PathBuf, ServiceControlError> {
     resolve_windivert_verifier_script_inner(
         configured,
         protected_root,
-        cwd,
         adpi_win::installer_windows::validate_verifier_script_for_test,
     )
 }
@@ -335,7 +329,6 @@ pub fn resolve_windivert_verifier_script_for_test(
 fn resolve_windivert_verifier_script_inner<Validate>(
     configured: Option<&Path>,
     protected_root: &Path,
-    _cwd: Option<&Path>,
     validate: Validate,
 ) -> Result<PathBuf, ServiceControlError>
 where

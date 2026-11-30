@@ -215,6 +215,40 @@ fn uninstall_uses_package_paths_and_renders_the_report() {
     assert_eq!(*json_runner.calls.borrow(), ["uninstall"]);
 }
 
+#[test]
+fn uninstall_renders_preserved_foreign_files() {
+    let report = || UninstallReport {
+        install_root: PathBuf::from("C:/Program Files/AdaptiveDPI"),
+        data_root: PathBuf::from("C:/ProgramData/AdaptiveDPI"),
+        preserved_files: vec!["Foreign.dll".to_owned()],
+    };
+
+    let text_runner = FakeRunner::default();
+    text_runner.uninstall.borrow_mut().replace(Ok(report()));
+    let text = run_service_command(&parse(["adpi", "uninstall"]).unwrap(), &text_runner);
+    assert_ok(
+        text,
+        "service uninstalled\ninstall_root: C:/Program Files/AdaptiveDPI\ndata_root: C:/ProgramData/AdaptiveDPI\npreserved (foreign or unreadable): Foreign.dll\n",
+    );
+
+    let json_runner = FakeRunner::default();
+    json_runner.uninstall.borrow_mut().replace(Ok(report()));
+    let json = run_service_command(
+        &parse(["adpi", "uninstall", "--json"]).unwrap(),
+        &json_runner,
+    );
+    assert_ok(
+        json,
+        &serde_json::json!({
+            "status": "uninstalled",
+            "install_root": "C:/Program Files/AdaptiveDPI",
+            "data_root": "C:/ProgramData/AdaptiveDPI",
+            "preserved_files": ["Foreign.dll"],
+        })
+        .to_string(),
+    );
+}
+
 fn runner_with_error(command: &CliCommand, error: ServiceControlError) -> FakeRunner {
     let runner = FakeRunner::default();
     match command {
@@ -418,7 +452,6 @@ mod windivert_verifier_location {
         let error = resolve_windivert_verifier_script_for_test(
             Some(Path::new("scripts/verify-windivert-package.ps1")),
             &protected,
-            None,
         )
         .expect_err("a relative path must be rejected");
         assert!(error.to_string().contains("absolute"), "{error}");
@@ -430,11 +463,10 @@ mod windivert_verifier_location {
         let protected = protected_root(&root.0);
         let cwd = root.0.join("writable-cwd");
         let script = script_in(&cwd);
-        let error =
-            resolve_windivert_verifier_script_for_test(Some(&script), &protected, Some(&cwd))
-                .expect_err("a script under the working directory must be rejected");
+        let error = resolve_windivert_verifier_script_for_test(Some(&script), &protected)
+            .expect_err("a script outside the protected root must be rejected");
         assert!(
-            error.to_string().contains("working directory")
+            error.to_string().contains("outside the protected root")
                 || error.to_string().contains("protected"),
             "{error}"
         );
@@ -446,7 +478,7 @@ mod windivert_verifier_location {
         let protected = protected_root(&root.0);
         let package = root.0.join("package");
         script_in(&package);
-        let error = resolve_windivert_verifier_script_for_test(None, &protected, None)
+        let error = resolve_windivert_verifier_script_for_test(None, &protected)
             .expect_err("the package parent must never supply the verifier");
         assert!(error.to_string().contains("not found"), "{error}");
     }
@@ -457,7 +489,7 @@ mod windivert_verifier_location {
         let protected = protected_root(&root.0);
         let outside = root.0.join("outside");
         let script = script_in(&outside);
-        let error = resolve_windivert_verifier_script_for_test(Some(&script), &protected, None)
+        let error = resolve_windivert_verifier_script_for_test(Some(&script), &protected)
             .expect_err("a script outside the protected root must be rejected");
         assert!(error.to_string().contains("protected root"), "{error}");
     }
@@ -470,7 +502,7 @@ mod windivert_verifier_location {
         std::fs::write(&script, b"# unprotected verifier").expect("synthetic verifier");
         set_dacl_sddl(&script, "D:(A;;FA;;;BU)").expect("unprotected script DACL");
         protect_root(&protected);
-        let error = resolve_windivert_verifier_script_for_test(Some(&script), &protected, None)
+        let error = resolve_windivert_verifier_script_for_test(Some(&script), &protected)
             .expect_err("a script without a protected DACL must be rejected");
         assert!(
             error.to_string().contains("ACL") || error.to_string().contains("protected"),
@@ -484,7 +516,7 @@ mod windivert_verifier_location {
         let protected = protected_root(&root.0);
         let script = script_in(&protected);
         protect_root(&protected);
-        let resolved = resolve_windivert_verifier_script_for_test(Some(&script), &protected, None)
+        let resolved = resolve_windivert_verifier_script_for_test(Some(&script), &protected)
             .expect("a protected absolute script is accepted");
         assert_eq!(resolved, std::fs::canonicalize(&script).expect("canonical"));
     }
@@ -492,41 +524,9 @@ mod windivert_verifier_location {
 
 #[cfg(windows)]
 mod windivert_package_path {
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::Path;
 
-    use adpi_cli::{resolve_windivert_package_path, resolve_windivert_verifier_script_for_test};
-    use adpi_win::installer_windows::{set_dacl_sddl, INSTALL_ROOT_SDDL};
-
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-    struct TempRoot(PathBuf);
-
-    impl TempRoot {
-        fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "adpi-package-path-{tag}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).expect("temp root");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn protected_script(directory: &Path) -> PathBuf {
-        std::fs::create_dir_all(directory).expect("script directory");
-        let script = directory.join("verify-windivert-package.ps1");
-        std::fs::write(&script, b"# synthetic verifier").expect("synthetic verifier");
-        set_dacl_sddl(&script, INSTALL_ROOT_SDDL).expect("script DACL");
-        script
-    }
+    use adpi_cli::resolve_windivert_package_path;
 
     #[test]
     fn a_relative_package_path_is_rejected() {
@@ -538,18 +538,5 @@ mod windivert_package_path {
             resolve_windivert_package_path(absolute).expect("absolute package"),
             absolute
         );
-    }
-
-    #[test]
-    fn a_cwd_ancestor_of_the_protected_root_is_accepted() {
-        let root = TempRoot::new("cwd-ancestor");
-        let protected = root.0.join("protected");
-        std::fs::create_dir_all(&protected).expect("protected root");
-        let script = protected_script(&protected);
-        set_dacl_sddl(&protected, INSTALL_ROOT_SDDL).expect("root DACL");
-        let resolved =
-            resolve_windivert_verifier_script_for_test(Some(&script), &protected, Some(&root.0))
-                .expect("a protected script below the cwd ancestor is accepted");
-        assert_eq!(resolved, std::fs::canonicalize(&script).expect("canonical"));
     }
 }

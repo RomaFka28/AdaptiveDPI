@@ -987,8 +987,13 @@ fn verify_install_root_removable(
     verify_root_entries(install_root, &install_allowed, None, preserved)
 }
 
-/// Refuses to continue when a root contains an entry this install did not
-/// create; nothing is deleted in that case.
+/// Rejects unknown entries unless the optional payload already reported them
+/// as preserved.
+///
+/// The data root is strict: an unrecognized entry aborts uninstall before
+/// anything is deleted. The install root passes the payload's preserved list:
+/// those foreign entries are known, skipped and reported, while an unknown
+/// entry that no payload claimed still aborts.
 fn verify_root_entries(
     root: &Path,
     allowed: &[&str],
