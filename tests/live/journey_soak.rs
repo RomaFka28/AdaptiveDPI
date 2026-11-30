@@ -14,7 +14,7 @@ mod site_matrix;
 
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,40 @@ pub const SOAK_DEFAULT_SECONDS: u64 = 600;
 
 /// Hard upper bound for an approved soak window.
 pub const SOAK_MAX_SECONDS: u64 = 900;
+
+/// Minimum iterations per measured step: the runbook loop runs ten probes or
+/// actions per step, and a pass row must account for all of them.
+pub const MIN_STEP_ITERATIONS: u64 = 10;
+
+/// Iterations of the operator's control loop in runbook step 3.
+pub const CONTROL_PROBE_ITERATIONS: u64 = MIN_STEP_ITERATIONS;
+
+/// Upper bound of one HTTPS control probe, in seconds. Matches the
+/// `--max-time 10` used by `control_https_probe` and the runbook step-3 loop:
+/// every probe may consume its full `--max-time` before the operator records
+/// `network_loss`.
+pub const CONTROL_PROBE_MAX_SECONDS: u64 = 10;
+
+/// Full control observations per run: step 3 feeds the evidence statistics and
+/// step 7 repeats the same ten-probe loop as a provenance-only post-run check.
+/// Either observation can cost the full loop in the worst case.
+pub const CONTROL_OBSERVATIONS: u64 = 2;
+
+/// Upper bound of one service journey step, in seconds.
+pub const JOURNEY_STEP_CAP_SECONDS: u64 = 30;
+
+/// Service start/stop, status calls, evidence write and the gate itself.
+pub const SOAK_OVERHEAD_SECONDS: u64 = 120;
+
+/// Worst-case approved-window cost in seconds: five capped journey steps, two
+/// full control observations and overhead.
+/// `= 5*30 + 2*10*10 + 120 = 470`, covered by the 600 s default budget.
+#[must_use]
+pub fn worst_case_soak_seconds() -> u64 {
+    Journey::SERVICES.len() as u64 * JOURNEY_STEP_CAP_SECONDS
+        + CONTROL_OBSERVATIONS * CONTROL_PROBE_ITERATIONS * CONTROL_PROBE_MAX_SECONDS
+        + SOAK_OVERHEAD_SECONDS
+}
 
 /// Control site: outside the AdaptiveDPI allowlist matrix, measured with
 /// AdaptiveDPI disabled before any target journey.
@@ -443,9 +477,24 @@ impl ServiceResult {
         if latency.p95_us > elapsed_ms.saturating_mul(1_000) {
             return Err(EvidenceError::InvalidValue { field: "p95_us" });
         }
-        // Conservative bound: the sum of median samples cannot exceed twice
-        // the step duration. u128 avoids overflow on hostile JSON numbers.
-        if u128::from(latency.samples) * u128::from(latency.p50_us) > u128::from(elapsed_ms) * 2_000
+        // A pass row records one latency sample per completed iteration, and a
+        // real step runs the full ten-iteration loop. Fewer samples than
+        // iterations, or a shorter loop, is not the procedure the runbook
+        // measures, so it cannot close the gate as a pass. Failed or blocked
+        // rows may record a partial loop; the gate rejects them for their
+        // stop reason, not for the counts.
+        if status == SoakStatus::Pass && latency.samples != iterations {
+            return Err(EvidenceError::InvalidValue { field: "samples" });
+        }
+        if status == SoakStatus::Pass && iterations < MIN_STEP_ITERATIONS {
+            return Err(EvidenceError::InvalidValue {
+                field: "iterations",
+            });
+        }
+        // Physical bound: the median samples recorded inside one step cannot
+        // add up to more wall-clock time than the step itself lasted. u128
+        // avoids overflow on hostile JSON numbers. The bound is inclusive.
+        if u128::from(latency.samples) * u128::from(latency.p50_us) > u128::from(elapsed_ms) * 1_000
         {
             return Err(EvidenceError::InvalidValue { field: "p50_us" });
         }
@@ -972,6 +1021,15 @@ impl SoakEvidence {
                 ));
             }
         }
+        // The runbook measures the services in a fixed order; a reordered
+        // array is not the recorded procedure.
+        for (result, journey) in self.services.iter().zip(Journey::SERVICES) {
+            if result.journey != journey {
+                return Err(EvidenceError::Incomplete(
+                    "service results must follow the fixed runbook order",
+                ));
+            }
+        }
         let mut total_elapsed_ms = 0u64;
         for result in self.services.iter().chain(std::iter::once(&self.control)) {
             if result.phase != result.journey.required_phase() {
@@ -1031,6 +1089,40 @@ impl SoakEvidence {
                     field: "throughput_ops_per_minute",
                 });
             }
+            // The constructor enforces the same rules; re-check them here so a
+            // hand-built struct literal cannot bypass the gate as a pass.
+            if result.status == SoakStatus::Pass && result.latency.samples != result.iterations {
+                return Err(EvidenceError::InvalidValue { field: "samples" });
+            }
+            if result.status == SoakStatus::Pass && result.iterations < MIN_STEP_ITERATIONS {
+                return Err(EvidenceError::InvalidValue {
+                    field: "iterations",
+                });
+            }
+            // The control runs with AdaptiveDPI off, so 0/0 is its only honest
+            // value: any nonzero control CPU or memory is fabricated, not
+            // measured.
+            if result.journey.is_control()
+                && (result.resources.cpu_peak_percent != 0 || result.resources.memory_peak_mb != 0)
+            {
+                return Err(EvidenceError::Incomplete(
+                    "control resources must be 0/0: AdaptiveDPI is off, nonzero control resources are fabricated",
+                ));
+            }
+        }
+        // The background counter collects during every service step. An
+        // all-zero CPU column across the five service rows means the
+        // collection was dead; a single zero next to a measured memory value
+        // stays allowed. The control row is exempt: 0/0 is its only honest
+        // value and is checked above, not here.
+        if self
+            .services
+            .iter()
+            .all(|result| result.resources.cpu_peak_percent == 0)
+        {
+            return Err(EvidenceError::Incomplete(
+                "every service row reports zero CPU: the background counter column is dead",
+            ));
         }
         let budget_ms = self.metadata.duration_budget_seconds.saturating_mul(1_000);
         if total_elapsed_ms > budget_ms {
@@ -1183,13 +1275,75 @@ fn soak_evidence_path() -> Result<PathBuf, EvidenceError> {
     }
 }
 
+/// Parses evidence bytes, mapping undecodable input to `BadJson`: an
+/// encoding failure is a malformed document, not an unreadable file.
+fn parse_evidence_bytes(bytes: &[u8]) -> Result<SoakEvidence, EvidenceError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| EvidenceError::BadJson)?;
+    SoakEvidence::parse_json(text)
+}
+
+/// Lexical containment on already-canonicalized paths. Canonicalization itself
+/// happens in `reject_evidence_inside_repo`; this predicate stays pure so
+/// default tests can pin it without touching the filesystem.
+fn path_inside_dir(path: &Path, dir: &Path) -> bool {
+    path.starts_with(dir)
+}
+
+/// Repository root for the in-repo evidence rejection, if the harness runs
+/// inside a checkout. A read-only local command, used only by the live gate.
+fn repo_root() -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let root = text.trim();
+    (!root.is_empty()).then(|| PathBuf::from(root))
+}
+
+/// Rejects an evidence path inside the repository. `git status --porcelain`
+/// cannot see ignored paths, so an in-repo artifact would otherwise pass the
+/// cleanliness check while still polluting the worktree; the canonicalized
+/// prefix comparison holds independent of git status and ignore rules.
+fn reject_evidence_inside_repo(path: &Path) -> Result<(), EvidenceError> {
+    let root = match repo_root() {
+        Some(root) => root,
+        // Outside a checkout there is no worktree to protect.
+        None => return Ok(()),
+    };
+    let canonical_root = fs::canonicalize(&root).unwrap_or(root);
+    // The file must exist to be read; if it does not, the read below reports
+    // Unreadable. Resolve what can be resolved so a missing file inside the
+    // repo is still rejected before the read.
+    let canonical_path = fs::canonicalize(path).ok().or_else(|| {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())?;
+        let file = path.file_name()?;
+        fs::canonicalize(parent).ok().map(|dir| dir.join(file))
+    });
+    let inside = canonical_path
+        .map(|candidate| path_inside_dir(&candidate, &canonical_root))
+        .unwrap_or(false);
+    if inside {
+        return Err(EvidenceError::Incomplete(
+            "soak evidence must be written outside the repository: an in-repo path is rejected even when git ignores it",
+        ));
+    }
+    Ok(())
+}
+
 fn load_soak_evidence() -> Result<SoakEvidence, EvidenceError> {
     let path = soak_evidence_path()?;
-    let text = fs::read_to_string(&path).map_err(|error| EvidenceError::Unreadable {
+    reject_evidence_inside_repo(&path)?;
+    let bytes = fs::read(&path).map_err(|error| EvidenceError::Unreadable {
         kind: error.kind(),
         path,
     })?;
-    SoakEvidence::parse_json(&text)
+    parse_evidence_bytes(&bytes)
 }
 
 /// Parses the status code from the first line of an HTTP response head.
@@ -1347,6 +1501,16 @@ mod task14_tests {
         LatencySummary::from_us(&[1_000; 10]).expect("ten samples")
     }
 
+    /// The control runs with AdaptiveDPI off, so 0/0 is its only honest value
+    /// (not applicable, not zero load); every service step measures 12/512.
+    fn resources_for(journey: Journey) -> ResourceSummary {
+        if journey.is_control() {
+            ResourceSummary::new(0, 0, 0).expect("control records 0/0")
+        } else {
+            ResourceSummary::new(12, 512, 0).expect("valid resources")
+        }
+    }
+
     fn result(journey: Journey) -> ServiceResult {
         // Ten iterations in six seconds = 100 operations per minute.
         ServiceResult::new(
@@ -1358,7 +1522,7 @@ mod task14_tests {
             6_000,
             latency(),
             100,
-            ResourceSummary::new(12, 512, 0).expect("valid resources"),
+            resources_for(journey),
         )
         .expect("valid result")
     }
@@ -1374,7 +1538,7 @@ mod task14_tests {
             elapsed_ms,
             latency(),
             throughput_ops_per_minute(iterations, Duration::from_millis(elapsed_ms)),
-            ResourceSummary::new(12, 512, 0).expect("valid resources"),
+            resources_for(journey),
         )
         .expect("valid result")
     }
@@ -2040,7 +2204,7 @@ mod task14_tests {
     "elapsed_ms": 6000,
     "latency": { "samples": 10, "p50_us": 1000, "p95_us": 1000 },
     "throughput_ops_per_minute": 100,
-    "resources": { "cpu_peak_percent": 12, "memory_peak_mb": 512, "queue_drops": 0 }
+    "resources": { "cpu_peak_percent": 0, "memory_peak_mb": 0, "queue_drops": 0 }
   },
   "services": [
     {
@@ -2123,17 +2287,30 @@ mod task14_tests {
     }
 
     #[test]
-    fn default_soak_budget_fits_the_measured_steps_and_overhead() {
-        // Runbook 10.3: five journeys capped at 30 s each, two control probes
-        // at 10 s each, plus service start/status and evidence/gate overhead.
-        const MINIMUM_PLAUSIBLE_SECONDS: u64 = 5 * 30 + 2 * 10 + 60 + 60;
-        const {
-            assert!(
-                SOAK_DEFAULT_SECONDS >= MINIMUM_PLAUSIBLE_SECONDS,
-                "the default budget must fit plan plus overhead"
-            );
-            assert!(SOAK_DEFAULT_SECONDS <= SOAK_MAX_SECONDS);
-        }
+    fn soak_budget_covers_the_real_two_observation_worst_case() {
+        // Runbook 10.3: five journey steps capped at 30 s each, two full
+        // control observations of ten probes at up to 10 s (`--max-time`)
+        // each, plus service start/stop, status calls, evidence write and gate
+        // overhead. The worst case is computed from the same constants the
+        // procedure and the validator use, then pinned to its literal value
+        // so a silent constant change breaks this test instead of the budget.
+        assert_eq!(JOURNEY_STEP_CAP_SECONDS, 30);
+        assert_eq!(CONTROL_PROBE_ITERATIONS, MIN_STEP_ITERATIONS);
+        assert_eq!(CONTROL_PROBE_MAX_SECONDS, 10);
+        assert_eq!(CONTROL_OBSERVATIONS, 2);
+        assert_eq!(SOAK_OVERHEAD_SECONDS, 120);
+        assert_eq!(
+            worst_case_soak_seconds(),
+            Journey::SERVICES.len() as u64 * JOURNEY_STEP_CAP_SECONDS
+                + CONTROL_OBSERVATIONS * CONTROL_PROBE_ITERATIONS * CONTROL_PROBE_MAX_SECONDS
+                + SOAK_OVERHEAD_SECONDS,
+        );
+        assert_eq!(worst_case_soak_seconds(), 470);
+        assert!(
+            SOAK_DEFAULT_SECONDS >= worst_case_soak_seconds(),
+            "the default budget must cover the real worst case"
+        );
+        assert!(worst_case_soak_seconds() <= SOAK_MAX_SECONDS);
     }
 
     #[test]
@@ -2194,10 +2371,12 @@ mod task14_tests {
                 ResourceSummary::new(12, 512, 0).expect("resources"),
             )
         };
-        // 10 * 200_000 us == 1_000 ms * 2000: the bound is inclusive.
-        assert!(build(10, 200_000, 1_000).is_ok(), "equality is allowed");
+        // 10 * 100_000 us == 1_000 ms * 1000: the bound is inclusive. The
+        // median samples recorded in one step cannot add up to more
+        // wall-clock time than the step lasted.
+        assert!(build(10, 100_000, 1_000).is_ok(), "equality is allowed");
         assert_eq!(
-            build(10, 200_001, 1_000).expect_err("sum above the bound"),
+            build(10, 100_001, 1_000).expect_err("sum above the bound"),
             EvidenceError::InvalidValue { field: "p50_us" }
         );
     }
@@ -2222,5 +2401,165 @@ mod task14_tests {
             verify_clean_checkout(true),
             Err(EvidenceError::Incomplete(_))
         ));
+    }
+
+    #[test]
+    fn pass_rows_need_one_sample_per_iteration_and_a_full_loop() {
+        // Constructor: a pass row records one latency sample per iteration.
+        let mismatch = ServiceResult::new(
+            Journey::DiscordConnect,
+            Phase::Adaptive,
+            SoakStatus::Pass,
+            ErrorCategory::None,
+            10,
+            6_000,
+            LatencySummary {
+                samples: 9,
+                p50_us: 1_000,
+                p95_us: 1_000,
+            },
+            throughput_ops_per_minute(10, Duration::from_millis(6_000)),
+            ResourceSummary::new(12, 512, 0).expect("resources"),
+        );
+        assert_eq!(
+            mismatch,
+            Err(EvidenceError::InvalidValue { field: "samples" })
+        );
+        // A short loop is not the ten-iteration procedure the runbook runs.
+        let short = ServiceResult::new(
+            Journey::DiscordConnect,
+            Phase::Adaptive,
+            SoakStatus::Pass,
+            ErrorCategory::None,
+            5,
+            3_000,
+            LatencySummary {
+                samples: 5,
+                p50_us: 1_000,
+                p95_us: 1_000,
+            },
+            throughput_ops_per_minute(5, Duration::from_millis(3_000)),
+            ResourceSummary::new(12, 512, 0).expect("resources"),
+        );
+        assert_eq!(
+            short,
+            Err(EvidenceError::InvalidValue {
+                field: "iterations"
+            })
+        );
+        // A failed row may record a partial loop; the gate rejects it for its
+        // stop reason, not for the counts, so the parser stays permissive.
+        let partial_fail = ServiceResult::new(
+            Journey::DiscordConnect,
+            Phase::Adaptive,
+            SoakStatus::Fail,
+            ErrorCategory::Timeout,
+            5,
+            3_000,
+            LatencySummary {
+                samples: 5,
+                p50_us: 1_000,
+                p95_us: 1_000,
+            },
+            throughput_ops_per_minute(5, Duration::from_millis(3_000)),
+            ResourceSummary::new(12, 512, 0).expect("resources"),
+        );
+        assert!(partial_fail.is_ok());
+        // The gate re-checks the same rules so a struct literal bypassing the
+        // constructor (all fields are public) still cannot close it as a pass.
+        let mut services: Vec<ServiceResult> = Journey::SERVICES
+            .iter()
+            .map(|journey| result(*journey))
+            .collect();
+        services[0].latency.samples = 9;
+        let bypassed = SoakEvidence::new(
+            metadata(),
+            StopReason::Completed,
+            result(Journey::ControlBaseline),
+            services,
+        );
+        assert_eq!(
+            bypassed.ensure_complete(),
+            Err(EvidenceError::InvalidValue { field: "samples" })
+        );
+    }
+
+    #[test]
+    fn service_results_follow_the_fixed_runbook_order() {
+        let mut shuffled = evidence();
+        shuffled.services.swap(0, 1);
+        assert!(matches!(
+            shuffled.ensure_complete(),
+            Err(EvidenceError::Incomplete(_))
+        ));
+        assert!(evidence().ensure_complete().is_ok());
+    }
+
+    #[test]
+    fn dead_cpu_column_cannot_close_the_gate() {
+        // Every service row at zero CPU means the background collection never
+        // delivered a sample, even though memory and latency look measured.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&evidence().to_json()).expect("fixture JSON");
+        for service in value["services"].as_array_mut().expect("services") {
+            service["resources"]["cpu_peak_percent"] = serde_json::json!(0);
+        }
+        let dead = SoakEvidence::parse_json(&value.to_string()).expect("parses");
+        assert!(matches!(
+            dead.ensure_complete(),
+            Err(EvidenceError::Incomplete(_))
+        ));
+        // One measured service CPU proves the column is alive; the control
+        // row stays 0/0 throughout and is exempt from the column rule.
+        value["services"][0]["resources"]["cpu_peak_percent"] = serde_json::json!(12);
+        assert_eq!(
+            value["control"]["resources"]["cpu_peak_percent"],
+            serde_json::json!(0)
+        );
+        let alive = SoakEvidence::parse_json(&value.to_string()).expect("parses");
+        assert!(alive.ensure_complete().is_ok());
+    }
+
+    #[test]
+    fn control_resources_must_stay_zero() {
+        // AdaptiveDPI is off for the control: any nonzero control resources
+        // are fabricated, not measured, and cannot close the gate.
+        let mut fabricated = evidence();
+        fabricated.control.resources = ResourceSummary::new(12, 512, 0).expect("resources");
+        assert!(matches!(
+            fabricated.ensure_complete(),
+            Err(EvidenceError::Incomplete(_))
+        ));
+        assert!(evidence().ensure_complete().is_ok());
+    }
+
+    #[test]
+    fn invalid_encoding_is_bad_json_not_unreadable() {
+        assert_eq!(
+            parse_evidence_bytes(b"\xff\xfe{\"schema_version\": 1}")
+                .expect_err("invalid UTF-8 is a malformed document"),
+            EvidenceError::BadJson
+        );
+        assert!(parse_evidence_bytes(evidence().to_json().as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn evidence_inside_the_repo_is_rejected_even_when_ignored() {
+        assert!(path_inside_dir(
+            Path::new("/repo/adpi-task14-soak.json"),
+            Path::new("/repo")
+        ));
+        assert!(!path_inside_dir(
+            Path::new("/tmp/adpi-task14-soak.json"),
+            Path::new("/repo")
+        ));
+        // Behavioural: the live gate resolves the real checkout root, so an
+        // in-repo path is rejected even if git status cannot see it.
+        let root = repo_root().expect("default tests run inside a checkout");
+        assert!(reject_evidence_inside_repo(&root.join("tests/live/journey_soak.rs")).is_err());
+        assert!(reject_evidence_inside_repo(
+            &std::env::temp_dir().join("adpi-task14-outside.json")
+        )
+        .is_ok());
     }
 }

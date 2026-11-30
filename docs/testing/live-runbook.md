@@ -551,8 +551,12 @@ budget_seconds=<1..900>
 adapter=<реальный адаптер> owner_of_session=<роль оператора>
 ```
 
-Бюджет по умолчанию, когда `ADPI_SOAK_SECONDS` не задан, — 600 с. Бюджет
-120 с не покрывает пять journey, две control-пробы и накладные расходы.
+Бюджет по умолчанию, когда `ADPI_SOAK_SECONDS` не задан, — 600 с. Он покрывает
+худший случай ~470 с: пять journey по 30 с, два полных control-наблюдения
+(шаги 3 и 7) по десять проб с `--max-time` 10 с каждое и 120 с накладных
+расходов (запуск/останов службы, `status --json`, запись JSON, гейт).
+Бюджет 120 с не покрывает ни один полный control-цикл (до ~100 с на десять
+проб), ни пять journey с накладными расходами.
 
 window_id, operator, config_version, filter_id — только токены из
 [A-Za-z0-9._-], не длиннее 128 символов; слова bearer, token, secret, cookie,
@@ -574,7 +578,8 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
    подтвердить чистый `git status --short`. Зафиксировать полный SHA:
    `$candidate = (git rev-parse HEAD).Trim()` и записать его в отчёт.
 2. Исходное состояние. AdaptiveDPI остановлен (`sc.exe query AdaptiveDPI` даёт
-   STOPPED либо служба не установлена); zapret работает как обычно.
+   STOPPED либо служба не установлена); zapret работает как обычно (записать
+   `zapret_before=working` в provenance 10.6).
 3. Control baseline (фаза `baseline`, AdaptiveDPI выключен). Выполнить HTTPS-
    проверку вне allowlist Task 10 **тем же запросом, что и ignored-гейт**
    (`control_https_probe` в `tests/live/journey_soak.rs`): HEAD,
@@ -625,30 +630,53 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
    $throughput = [int][math]::Floor($iterations * 60000 / $elapsedMs)
    ```
 
-   `iterations` — число завершённых HEAD-проб; `latency.samples =
-   $iterations` (число sample-ов); p50/p95 — nearest-rank (ранг `ceil(n*p/100)`, минимум 1), в
+   `iterations` — число завершённых HEAD-проб (`$iterations = 10`, минимум 10);
+   `latency.samples = $iterations` (число sample-ов; для pass-строки равенство
+   обязательно); p50/p95 — nearest-rank (ранг `ceil(n*p/100)`, минимум 1), в
    JSON в микросекундах; `throughput_ops_per_minute` — целочисленное деление.
    Процесс control-строки — `curl.exe`, но CPU и memory для неё **не
    измеряются**: AdaptiveDPI выключен, строка описывает только доступность
    сети. В JSON пишется `cpu_peak_percent = 0`, `memory_peak_mb = 0`
    (неприменимо, а не «нулевая нагрузка») и `queue_drops = 0`: источника
-   счётчика при выключенном AdaptiveDPI нет. Завершённый pass-шаг с любым
-   положительным delta всё равно даёт `metrics_unavailable`/BLOCKED, и гейт
-   такой JSON не примет.
+   счётчика при выключенном AdaptiveDPI нет. Любые ненулевые
+   `cpu_peak_percent`/`memory_peak_mb` в control-строке сфабрикованы
+   (измерить их нечем: служба остановлена) — гейт такой JSON отклоняет как
+   incomplete/BLOCKED. Завершённый pass-шаг с любым положительным delta всё
+   равно даёт `metrics_unavailable`/BLOCKED, и гейт такой JSON не примет.
 4. Вход в согласованное окно Task 9. Применить `config_version` и `filter_id`
    из approval, запустить службу AdaptiveDPI; `sc.exe query AdaptiveDPI`
    должен дать RUNNING. Если окно не открыто владельцем — шаг `not_run` и
    прогон не продолжается.
-5. Status pipeline attached. До первого journey выполнить
-   `adpi-cli status --json` и убедиться, что в выводе есть pipeline и
-   `metrics.snapshot` (latency, queue_drops). Зафиксировать
-   `queue_drops_before` для шага. Нет источника метрик — 
-   `stop_reason=metrics_unavailable`, BLOCKED; нули не подставляются.
-6. Journeys в фиксированном порядке. Один цикл = один sample latency (мс) и
-   одна пара cpu/memory/queue-drops. Для каждого шага:
+5. Status pipeline attached и захват provenance. До первого journey выполнить
+   `adpi-cli status --json`, убедиться, что в выводе есть pipeline и
+   `metrics.snapshot` (latency, queue_drops), и сохранить вывод в файл —
+   этот файл войдёт в provenance 10.6:
 
-   `t_before` — UTC и `queue_drops_before` из `metrics.snapshot.queue_drops`;
-   выполнить действие из таблицы; `t_after` и `queue_drops_after`;
+   ```powershell
+   $statusBeforePath = Join-Path $env:TEMP "adpi-status-before.json"
+   adpi-cli status --json > $statusBeforePath
+   (Get-FileHash -Algorithm SHA256 -Path $statusBeforePath).Hash
+   ```
+
+   Нет источника метрик — `stop_reason=metrics_unavailable`, BLOCKED; нули не
+   подставляются. Журнал Browser MCP за окно оператор сохраняет вручную в
+   `%TEMP%\adpi-mcp.log` (транскрипт сессии за шаги 3–9) и фиксирует SHA-256:
+
+   ```powershell
+   $mcpLog = Join-Path $env:TEMP "adpi-mcp.log"
+   (Get-FileHash -Algorithm SHA256 -Path $mcpLog).Hash
+   ```
+
+   Оба файла — вне репозитория, рядом с evidence JSON шага 8.
+6. Journeys в фиксированном порядке. Для каждого шага CPU собирается **одним
+   фоновым сбором на весь шаг**: один `Start-Job` с `-MaxSamples $iterations`
+   запускается до старта часов и идёт параллельно действиям, по окончании
+   забирается максимум. Ожидание счётчика в измеренное время не входит.
+   Memory — максимум `WorkingSet64 / 1MB` по итерациям. Для каждого шага:
+
+   `t_before` — UTC и `queue_drops_before` из свежего `adpi-cli status --json`;
+   выполнить действие из таблицы; `t_after` и `queue_drops_after` из нового
+   вызова `status --json` после остановки часов;
    `delta = after - before` (счётчик кумулятивный, в JSON пишется delta, не
    абсолютное значение). Если `after < before` — счётчик сброшен, это
    `metrics_unavailable`. Если `delta > 0` — рост дропов за шаг, это
@@ -687,29 +715,39 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
      if (-not (Get-Counter -ListSet $procSetName -ErrorAction SilentlyContinue)) { throw 'metrics_unavailable: Process counter set missing' }
      $counter = "\$procSetName(adpi-service)\$cpuName"
    }
-   # По одному sample на итерацию, только внутри цикла: -MaxSamples 1 не
-   # продолжает выборку после шага. Фоновый -MaxSamples 30 занял бы 30 с на
-   # каждый шаг и вместе с пятью journey не уложился бы в бюджет.
-   $cpuValues = [System.Collections.Generic.List[double]]::new()
-   $maxSamples = $iterations
-
-   $run = [System.Diagnostics.Stopwatch]::StartNew()
-   for ($i = 1; $i -le $iterations; $i++) {
-     $probe = [System.Diagnostics.Stopwatch]::StartNew()
-     # <действие строки из таблицы: Discord / YouTube / X / GitHub>
-     $probe.Stop()
-     $latencies.Add($probe.Elapsed.TotalMilliseconds)
-     if ($cpuValues.Count -lt $maxSamples) {
-       $sample = Get-Counter -Counter $counter -MaxSamples 1 -SampleInterval 1 -ErrorAction Stop
-       $cpuValues.Add([double]$sample.CounterSamples[0].CookedValue)
+   # Один фоновый сбор на весь шаг: выборка идёт параллельно действиям и не
+   # удлиняет шаг. -MaxSamples $iterations при интервале 1 с покрывает весь
+   # цикл; после остановки часов сбор останавливается и забирается максимум.
+   $job = Start-Job -ScriptBlock {
+     param($c, $n)
+     Get-Counter -Counter $c -SampleInterval 1 -MaxSamples $n -ErrorAction Stop |
+       ForEach-Object { $_.CounterSamples[0].CookedValue }
+   } -ArgumentList $counter, $iterations
+   try {
+     $queueBefore = (adpi-cli status --json | ConvertFrom-Json).metrics.snapshot.queue_drops
+     $tBefore = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+     $run = [System.Diagnostics.Stopwatch]::StartNew()
+     for ($i = 1; $i -le $iterations; $i++) {
+       $probe = [System.Diagnostics.Stopwatch]::StartNew()
+       # <действие строки из таблицы: Discord / YouTube / X / GitHub>
+       $probe.Stop()
+       $latencies.Add($probe.Elapsed.TotalMilliseconds)
+       $proc.Refresh()
+       $memPeakMb = [math]::Max($memPeakMb, [int64][math]::Ceiling($proc.WorkingSet64 / 1MB))
      }
-     $proc.Refresh()
-     $memPeakMb = [math]::Max($memPeakMb, [int64][math]::Ceiling($proc.WorkingSet64 / 1MB))
+     $run.Stop()  # часы останавливаются здесь: остановка и разбор фонового
+                   # сбора в измеренное время не входят
+     $elapsedMs = [int64]$run.Elapsed.TotalMilliseconds
+     $queueAfter = (adpi-cli status --json | ConvertFrom-Json).metrics.snapshot.queue_drops
+     $tAfter = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
    }
-   $run.Stop()
+   finally {
+     Stop-Job $job | Out-Null
+     $cpuValues = @(Receive-Job $job -ErrorAction SilentlyContinue)
+     Remove-Job $job -Force | Out-Null
+   }
    $cpuRawPeak = ($cpuValues | Measure-Object -Maximum).Maximum
    $cpuPeak = [int][math]::Min(100, [math]::Round($cpuRawPeak / [Environment]::ProcessorCount))
-   $elapsedMs = [int64]$run.Elapsed.TotalMilliseconds
    $sorted = @($latencies | Sort-Object)
    $rank50 = [int][math]::Max(1, [math]::Ceiling($sorted.Count * 50 / 100))
    $rank95 = [int][math]::Max(1, [math]::Ceiling($sorted.Count * 95 / 100))
@@ -718,25 +756,46 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
    $throughput = [int][math]::Floor($iterations * 60000 / $elapsedMs)
    ```
 
-   `cpu_peak_percent` — пик сырого `% Processor Time`, делённый на
+   `cpu_peak_percent` — максимум фоновой выборки за шаг, делённый на
    `[Environment]::ProcessorCount` и округлённый; `memory_peak_mb` — максимум
-   `WorkingSet64 / 1MB` по итерациям; `elapsed_ms` — полное время шага;
-   `latency.samples` — число sample-ов (равно `iterations`: по одному CPU-
-   sample и latency-sample на итерацию). Сумма `elapsed_ms` всех шести строк не
-   должна превышать ни `duration_budget_seconds*1000`, ни `span*1000`, где
-   span = `ended_at_utc - started_at_utc`; span обязан быть больше нуля.
+   `WorkingSet64 / 1MB` по итерациям; `elapsed_ms` — только время цикла
+   действий (остановка и разбор фонового сбора после остановки часов в него
+   не входят, поэтому throughput считается из чистого времени действий);
+   `latency.samples` — число sample-ов: для pass-строки равно `iterations`
+   (по одному latency-sample на итерацию), при этом `iterations >= 10`.
+   Сумма `elapsed_ms` всех шести строк не должна превышать ни
+   `duration_budget_seconds*1000`, ни `span*1000`, где span — measurement span
+   (`ended_at_utc - started_at_utc`, шаги 3–8); span обязан быть больше нуля.
    Сумма длительностей всех шести шагов плюс накладные расходы (запуск службы,
    `status --json`, повторный control, запись JSON и сам гейт) обязана
    укладываться в `duration_budget_seconds`, иначе гейт возвращает BLOCKED.
-   Бюджет по умолчанию — 600 с: пять journey не более 30 с каждая, две
-   control-пробы не более 10 с каждая и накладные расходы помещаются с запасом.
+   Худший случай: пять journey не более 30 с каждая (150 с), два полных
+   control-наблюдения по десять проб с `--max-time` 10 с каждое
+   (2 × 10 × 10 = 200 с) и 120 с накладных расходов — итого ~470 с. Бюджет по
+   умолчанию 600 с покрывает его с запасом; функция `worst_case_soak_seconds`
+   в `tests/live/journey_soak.rs` считает ту же арифметику из тех же констант
+   (`JOURNEY_STEP_CAP_SECONDS`, `CONTROL_OBSERVATIONS`,
+   `CONTROL_PROBE_ITERATIONS`, `CONTROL_PROBE_MAX_SECONDS`,
+   `SOAK_OVERHEAD_SECONDS`), и гейт-тест сверяет её с литералом 470.
+   Мёртвая CPU-колонка — все пять service-строк с `cpu_peak_percent = 0` —
+   даёт incomplete/BLOCKED: завершённый прогон обязан показывать живую
+   фоновую выборку (ноль в отдельной строке при измеренной памяти допустим).
+   Control-строка при этом всегда 0/0: AdaptiveDPI выключен, измерять нечего.
+   После последнего journey сохранить финальный вывод статуса для provenance:
+
+   ```powershell
+   $statusAfterPath = Join-Path $env:TEMP "adpi-status-after.json"
+   adpi-cli status --json > $statusAfterPath
+   (Get-FileHash -Algorithm SHA256 -Path $statusAfterPath).Hash
+   ```
 7. Stop и повтор control. Остановить службу AdaptiveDPI: этим закрывается окно
    Task 9 (адаптивных измерений и доступа к драйверу больше нет), но
    согласованное окно Task 14 остаётся открытым. Оно покрывает повторный
    control здесь и гейт шага 9 и закрывается только после шага 9.
-   Повторить HTTPS-control из шага 3 тем же HEAD-запросом, тем же правилом
-   2xx/3xx, тем же запретом редиректов и записать UTC и
-   `post_run_control=<pass|fail>` в provenance раздела 10.6. Этот повтор —
+   Повторить то же десятипробное HTTPS-наблюдение из шага 3 (тот же цикл на
+   `$iterations = 10`, тот же HEAD-запрос, то же правило 2xx/3xx, тот же запрет
+   редиректов; в худшем случае — вторые ~100 с из расчёта ~470 с) и записать
+   UTC и `post_run_control=<pass|fail>` в provenance раздела 10.6. Этот повтор —
    **только provenance**: он не добавляет вторую control-строку в evidence
    JSON, не участвует в расчёте `iterations`, latency, p50/p95 и throughput
    control-строки и не заменяет наблюдение шага 3. При не-2xx/3xx после
@@ -757,15 +816,23 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
    ```
 
    Гейт читает файл как UTF-8; BOM или некорректная кодировка дают
-   `soak evidence is not valid UTF-8 JSON`. Все артефакты прогона — evidence
-   JSON, вывод `status --json`, журнал Browser MCP и временный каталог клона —
-   создаются вне рабочего дерева. Файл внутри репозитория делает
-   `git status --porcelain` непустым, и гейт шага 9 вернёт incomplete/BLOCKED.
+   `soak evidence is not valid UTF-8 JSON`. Ошибка кодировки — это тоже
+   `BadJson`, а не ошибка чтения: нечитаемый файл даёт `Unreadable`, а
+   байты, не являющиеся валидным UTF-8, — `BadJson`. Все артефакты прогона —
+   evidence JSON, оба вывода `status --json` (шаги 5–6), журнал Browser MCP и
+   временный каталог клона — создаются вне рабочего дерева. Файл внутри
+   репозитория делает `git status --porcelain` непустым, и гейт шага 9 вернёт
+   incomplete/BLOCKED — даже если путь покрыт ignore-правилами: каноническая
+   проверка местоположения не зависит от git-статуса.
    В git попадает только агрегат без данных.
 9. Гейт (в пределах согласованного окна Task 14, после измерений; служба уже
    остановлена, драйвер не активен). Перед гейтом `git status --porcelain`
    обязан быть пустым: любой изменённый или неотслеженный файл, включая
-   артефакты прогона внутри репозитория, даёт incomplete/BLOCKED. Тесты
+   артефакты прогона внутри репозитория, даёт incomplete/BLOCKED.
+   Дополнительно сам гейт отклоняет evidence-путь внутри репозитория по
+   канонизированному префиксу (`reject_evidence_inside_repo`):
+   `git status --porcelain` не видит ignored-пути, поэтому проверка
+   местоположения не зависит от git-статуса и ignore-правил. Тесты
    запускаются по одному, в указанном порядке, с `--test-threads=1` и
    `--exact`; иначе фильтр может захватить чужие тесты, а параллельный запуск
    смешает шаги:
@@ -784,23 +851,31 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
 ```
 
    `ADPI_SOAK_SECONDS` должен совпадать с `metadata.duration_budget_seconds`:
-   гейт сравнивает их и при расхождении даёт incomplete. Первый тест — только
-   валидация значения env (принято, не ноль, ровно то значение, которое видит
-   гейт), без сети; агрегатную проверку суммы elapsed и span делает третий
-   тест. Второй делает один HTTPS-запрос к control тем же HEAD-методом и
-   правилом 2xx/3xx, что и шаг 3, и при не-2xx/3xx падает с BLOCKED. Третий
-   связывает evidence с `ADPI_SOAK_SECONDS`, `ADPI_CANDIDATE_COMMIT`,
-   текущим HEAD и чистым `git status --porcelain` (грязный checkout —
-   incomplete), затем проверяет полноту, фазы, сумму elapsed, span окна
-   (`span > 0` и `sum(elapsed_ms) <= span*1000`), нулевые `queue_drops` в
-   завершённых pass-строках, отсутствие пары 0/0 в service-строках,
-   границу `samples*p50_us <= elapsed_ms*2000` и здоровье control.
+   гейт сравнивает их и при расхождении даёт incomplete. Первый тест проверяет
+   значение env и его арифметику против худшего случая: значение принято,
+   ненулевое, равно тому, что видит гейт, и покрывает `worst_case_soak_seconds`
+   (пять шагов по 30 с, два полных control-наблюдения 10×10 с и 120 с
+   накладных расходов — 470 с при дефолте 600 с), без сети; агрегатную
+   проверку суммы elapsed и span делает третий тест. Второй делает один
+   HTTPS-запрос к control тем же HEAD-методом и правилом 2xx/3xx, что и шаг 3,
+   и при не-2xx/3xx падает с BLOCKED. Третий связывает evidence с
+   `ADPI_SOAK_SECONDS`, `ADPI_CANDIDATE_COMMIT`, текущим HEAD и чистым
+   `git status --porcelain` (грязный checkout — incomplete), отклоняет
+   evidence-путь внутри репозитория по канонизированному префиксу даже при
+   игнорировании git, затем проверяет полноту, фазы, фиксированный порядок
+   services, сумму elapsed, span окна (`span > 0` и `sum(elapsed_ms) <=
+   span*1000`), нулевые `queue_drops` в завершённых pass-строках, равенство
+   `samples == iterations` и `iterations >= 10` в pass-строках, control 0/0
+   (ненулевые control-ресурсы сфабрикованы), живую CPU-колонку (не все нули),
+   отсутствие пары 0/0 в service-строках, границу
+   `samples*p50_us <= elapsed_ms*1000` и здоровье control.
    Без гейтов тесты остаются ignored; отсутствие evidence — ошибка, а не
    проход.
 10. Rollback. Согласованное окно Task 14 закрывается в конце шага 9; этот шаг
     выполняется после закрытия и не даёт измерений. Если драйвер был активен,
     вернуть исходное состояние по maintenance-window.md: служба остановлена,
-    zapret работает, control повторён, UTC записан. Проверить
+    zapret работает (записать `zapret_after=<working|restored>` в provenance
+    10.6), control повторён, UTC записан. Проверить
     `git status --short`: `config/` не изменён.
 
 | Journey | slug | Действие в окне | Подтверждение |
@@ -813,6 +888,15 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
 
 ### 10.4 Схема evidence JSON
 
+`started_at_utc..ended_at_utc` — это measurement span: начало шага 3 (первое
+control-измерение) и конец шага 8 (запись JSON). Согласованное окно Task 14
+шире: оно открывается в начале шага 3 и закрывается только после гейта шага 9;
+шаг 10 выполняется после закрытия и измерений не даёт. Гейт шага 9
+выполняется внутри согласованного окна, но вне measurement span — его время в
+`elapsed_ms` строк не входит, а границы окна фиксируются в provenance
+(`window_utc` в 10.6). Состояние zapret в evidence не пишется: оно фиксируется
+только в provenance (`zapret_before` из шага 2, `zapret_after` из шага 10).
+
 Верхний уровень (ровно эти 12 ключей, лишние отклоняются):
 
 | Поле | Тип | Правило |
@@ -823,12 +907,12 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
 | candidate_commit | string | ровно 40 hex (полный HEAD), равен ADPI_CANDIDATE_COMMIT и текущему HEAD; короткие формы — только fixtures |
 | config_version | string | токен |
 | filter_id | string | токен |
-| started_at_utc | string | YYYY-MM-DDTHH:MM:SSZ, начало шага 3 |
-| ended_at_utc | string | тот же формат, конец шага 8; строго позже начала (span > 0), span <= бюджета и span*1000 >= суммы elapsed_ms |
+| started_at_utc | string | measurement span, начало шага 3 |
+| ended_at_utc | string | measurement span, конец шага 8; строго позже начала (span > 0), span <= бюджета и span*1000 >= суммы elapsed_ms |
 | duration_budget_seconds | number | 1..=900, равен ADPI_SOAK_SECONDS |
 | stop_reason | string | completed, network_loss, duration_exceeded, metrics_unavailable, owner_abort |
-| control | object | результат control baseline, 9 ключей ниже, phase=baseline |
-| services | array | ровно пять объектов, по одному на journey slug, phase=adaptive |
+| control | object | результат control baseline, 9 ключей ниже, phase=baseline, resources всегда 0/0 |
+| services | array | ровно пять объектов, по одному на journey slug, в фиксированном порядке таблицы, phase=adaptive |
 
 Объект результата (ровно 9 ключей; control и каждый элемент services):
 
@@ -838,14 +922,14 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
 | phase | string | baseline только для control_baseline, adaptive только для пяти services |
 | status | string | pass, fail, not_run, blocked |
 | error_category | string | none, dns, tls, timeout, http_status, navigation, unknown; fail требует не-none, остальные — none |
-| iterations | number | завершённые циклы, > 0 для pass |
-| elapsed_ms | number | длительность шага, > 0 для pass; сумма по шести объектам <= budget*1000 и <= span*1000 |
-| latency.samples | number | число sample-ов, > 0 и не больше iterations |
-| latency.p50_us | number | nearest-rank p50 в микросекундах, > 0 для pass, <= p95; `samples*p50_us <= elapsed_ms*2000`, граница включительна |
+| iterations | number | завершённые циклы; для pass-строк `>= 10` (полный цикл шагов 3 и 6) |
+| elapsed_ms | number | длительность шага, > 0 для pass; сумма по шести объектам <= budget*1000 и <= span*1000 (span — measurement span) |
+| latency.samples | number | для pass-строк равен `iterations` (по одному sample на итерацию) |
+| latency.p50_us | number | nearest-rank p50 в микросекундах, > 0 для pass, <= p95; `samples*p50_us <= elapsed_ms*1000`, граница включительна |
 | latency.p95_us | number | nearest-rank p95 в микросекундах, > 0 для pass, <= elapsed_ms*1000 |
-| throughput_ops_per_minute | number | ровно iterations * 60000 / elapsed_ms, целочисленное деление |
-| resources.cpu_peak_percent | number | 0..=100, нормализовано на число логических ядер; для service-строк процесс adpi-service; 0 допустимо только при измеренном memory > 0, для control 0 = not applicable |
-| resources.memory_peak_mb | number | MiB, 0..=1048576; для service-строк WorkingSet64 adpi-service и строго > 0; пара 0/0, скопированная из control-строки, даёт incomplete; для control 0 = not applicable |
+| throughput_ops_per_minute | number | ровно iterations * 60000 / elapsed_ms, целочисленное деление; время фонового CPU-сбора в `elapsed_ms` не входит |
+| resources.cpu_peak_percent | number | 0..=100, нормализовано на число логических ядер; для service-строк максимум фоновой выборки процесса adpi-service за шаг; 0 допустим в отдельной строке только при измеренном memory > 0, но не во всех пяти строках сразу (мёртвая колонка — incomplete); для control всегда 0 = not applicable, ненулевое значение сфабриковано |
+| resources.memory_peak_mb | number | MiB, 0..=1048576; для service-строк WorkingSet64 adpi-service и строго > 0; пара 0/0, скопированная из control-строки, даёт incomplete; для control всегда 0 = not applicable, ненулевое значение сфабриковано |
 | resources.queue_drops | number | прирост счётчика за шаг (after - before), не абсолютное значение; для `stop_reason=completed` и status=pass ровно 0, любое положительное значение — incomplete/BLOCKED |
 
 Пример формы (не результат; значения вымышлены):
@@ -871,14 +955,20 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
     "elapsed_ms": 6000,
     "latency": { "samples": 10, "p50_us": 1000, "p95_us": 1000 },
     "throughput_ops_per_minute": 100,
-    "resources": { "cpu_peak_percent": 12, "memory_peak_mb": 512, "queue_drops": 0 }
+    "resources": { "cpu_peak_percent": 0, "memory_peak_mb": 0, "queue_drops": 0 }
   },
   "services": []
 }
 ```
 
 В реальном файле services содержит пять таких же объектов, по одному на
-каждый slug. Запрещены дополнительные ключи, комментарии, произвольный текст,
+каждый slug в фиксированном порядке таблицы. Control в примере — 0/0: любые
+ненулевые control-ресурсы были бы сфабрикованы (AdaptiveDPI выключен,
+измерить нечем), гейт их отклоняет. Measurement span примера
+(10:00:00Z..10:08:00Z, 480 с) покрывает измерения шагов 3–8; гейт шага 9
+выполняется следом внутри согласованного окна, границы которого фиксируются в
+provenance (`window_utc` в 10.6) и закрываются в пределах бюджета 600 с.
+Запрещены дополнительные ключи, комментарии, произвольный текст,
 URL с параметрами, HAR, скриншоты, содержимое страниц и заголовки. Ошибки
 парсера называют известное поле или позицию, но не значение.
 
@@ -899,14 +989,18 @@ URL с параметрами, HAR, скриншоты, содержимое с�
 После остановки новые journey не выполняются. При активном драйвере — rollback
 по maintenance-window.md, повторный control (только provenance) и запись UTC.
 Гейт принимает только `stop_reason=completed`, healthy control pass/none с
-phase=baseline, пять сервисов pass/none с phase=adaptive, сумму elapsed и span
-окна в пределах бюджета, `span > 0` с `sum(elapsed_ms) <= span*1000` и
+phase=baseline и control 0/0, пять сервисов pass/none с phase=adaptive в
+фиксированном порядке таблицы, сумму elapsed и measurement span в пределах
+бюджета, `span > 0` с `sum(elapsed_ms) <= span*1000`, `samples == iterations` и
+`iterations >= 10` в pass-строках, живую CPU-колонку (не все нули) и
 `resources.queue_drops == 0` в каждой pass-строке.
 Control-строка считается по шагу 3 (iterations, latency, nearest-rank p50/p95,
-throughput); повторный control из шага 7 в неё не входит. not_run, fail,
-blocked, неполный набор, неверная фаза и положительные дропы не закрывают
-покрытие. Результат из replay, synthetic loopback или mock-soak не подходит ни
-для одной строки JSON.
+throughput); повторный control из шага 7 — второе полное десятипробное
+наблюдение только для provenance, в статистику control-строки он не входит.
+not_run, fail, blocked, неполный набор, неверный порядок, неверная фаза,
+сфабрикованные control-ресурсы, мёртвая CPU-колонка и положительные дропы не
+закрывают покрытие. Результат из replay, synthetic loopback или mock-soak не
+подходит ни для одной строки JSON.
 
 ### 10.6 Provenance отчёта
 
@@ -916,20 +1010,29 @@ blocked, неполный набор, неверная фаза и положи�
 window_id=<id из approval> window_utc=<начало>..<конец>
 candidate_commit=<полный SHA> env_candidate_commit=<ADPI_CANDIDATE_COMMIT>
 evidence_path=%TEMP%\adpi-task14-soak.json evidence_sha256=<sha256>
-adpi_status_json=%TEMP%\adpi-status.json sha256=<sha256 вывода status --json>
+adpi_status_before=%TEMP%\adpi-status-before.json sha256=<sha256 из шага 5>
+adpi_status_after=%TEMP%\adpi-status-after.json sha256=<sha256 из шага 6>
 mcp_log=%TEMP%\adpi-mcp.log sha256=<sha256 журнала>
+zapret_before=<working> zapret_after=<working|restored>
 operator=<роль> recorded_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
 post_run_control=<pass|fail> git_status=<чистый|изменения>
 ```
 
-Все перечисленные артефакты — evidence JSON, вывод `status --json` и
-журнал Browser MCP — пишутся вне репозитория, например в `%TEMP%`. В рабочем
-дереве не должно появляться файлов прогона: `git status --porcelain` в шаге 9
-обязан быть пустым, иначе гейт возвращает incomplete/BLOCKED.
+`window_utc` — границы согласованного окна: открывается в начале шага 3,
+закрывается после гейта шага 9. Все перечисленные артефакты — evidence JSON,
+оба вывода `status --json` (до первого journey из шага 5 и после последнего из
+шага 6) и журнал Browser MCP — пишутся вне репозитория, например в `%TEMP%`.
+Точные команды захвата — в шагах 5–6: `adpi-cli status --json >` файл и
+`Get-FileHash -Algorithm SHA256`. В рабочем дереве не должно появляться файлов
+прогона: `git status --porcelain` в шаге 9 обязан быть пустым, иначе гейт
+возвращает incomplete/BLOCKED; evidence-путь внутри репозитория отклоняется
+дополнительно по канонизированному префиксу.
 
-`post_run_control` — итог повторного HEAD-запроса шага 7: provenance о
-доступности сети после останова, а не вторая control-строка и не источник её
-статистики. `git_status` фиксируется вручную в шаге 1; третий гейт
+`zapret_before` фиксируется в шаге 2 (zapret работает), `zapret_after` — в
+шаге 10 после rollback; расхождение требует отдельного разбора до закрытия
+отчёта. `post_run_control` — итог повторного десятипробного наблюдения шага 7:
+provenance о доступности сети после останова, а не вторая control-строка и не
+источник её статистики. `git_status` фиксируется вручную в шаге 1; третий гейт
 дополнительно отклоняет грязный checkout через `git status --porcelain`.
 
 Эти вложения проверяет человек: зелёный гейт подтверждает форму, бюджет,
