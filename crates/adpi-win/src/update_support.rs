@@ -417,6 +417,227 @@ impl Drop for Key {
     }
 }
 
+/// Dev-only ECDSA P-256 signing helper for the Task 16 dry run.
+///
+/// The module is compiled only with the `test-signer` feature. No production
+/// build enables it: the feature is requested only by adpi-cli's
+/// dev-dependencies, so a release build never contains this code. It generates
+/// an ephemeral key inside the Windows CNG provider, exports the uncompressed
+/// SEC1 public point and signs the canonical attestation bytes with the same
+/// SHA-256 and ECDSA primitives the verifier uses. Private key material never
+/// leaves the CNG provider, is never written to disk and is destroyed when the
+/// key is dropped.
+#[cfg(feature = "test-signer")]
+#[allow(unsafe_code)]
+pub mod test_signer {
+    use std::fmt::Write as _;
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::STATUS_SUCCESS;
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptExportKey, BCryptFinalizeKeyPair, BCryptGenerateKeyPair, BCryptSignHash,
+        BCRYPT_ECCKEY_BLOB, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM,
+        BCRYPT_SHA256_ALGORITHM,
+    };
+
+    use super::{
+        sha256, Algorithm, Key, UpdateSupportError, P256_PUBLIC_KEY_BYTES, P256_SIGNATURE_BYTES,
+    };
+
+    /// Audit marker that must appear in a dev/test artifact and never in a
+    /// release binary. Release evidence scans the shipped executable for it.
+    pub const TEST_ONLY_MARKER: &str = "ADPI-TEST-ONLY-P256-SIGNER-NEVER-SHIP";
+
+    /// Failure of the test-only signing helper.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum TestSignerError {
+        /// A CNG call failed.
+        Cng {
+            /// CNG function that failed.
+            operation: &'static str,
+            /// NTSTATUS returned by the call.
+            status: i32,
+        },
+        /// An exported point or produced signature had an unexpected size.
+        UnexpectedLength {
+            /// Value that was measured.
+            value: &'static str,
+            /// Measured length in bytes or hex characters.
+            length: usize,
+            /// Required length.
+            expected: usize,
+        },
+        /// The message is too long to hash in one CNG call.
+        MessageTooLong {
+            /// Message length in bytes.
+            length: usize,
+        },
+        /// A shared verifier helper refused the input.
+        Support(UpdateSupportError),
+    }
+
+    impl std::fmt::Display for TestSignerError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Cng { operation, status } => {
+                    write!(f, "{operation} failed ({status:#010x})")
+                }
+                Self::UnexpectedLength {
+                    value,
+                    length,
+                    expected,
+                } => write!(f, "{value} has {length} bytes instead of {expected}"),
+                Self::MessageTooLong { length } => {
+                    write!(f, "test statement of {length} bytes is too large to hash")
+                }
+                Self::Support(error) => write!(f, "{error}"),
+            }
+        }
+    }
+
+    impl std::error::Error for TestSignerError {}
+
+    impl From<UpdateSupportError> for TestSignerError {
+        fn from(error: UpdateSupportError) -> Self {
+            Self::Support(error)
+        }
+    }
+
+    /// Ephemeral ECDSA P-256 key generated inside CNG for one dry run.
+    pub struct TestP256Key {
+        key: Key,
+        public_key_hex: String,
+    }
+
+    impl TestP256Key {
+        /// Generates a fresh P-256 key pair and exports its public point.
+        pub fn generate() -> Result<Self, TestSignerError> {
+            // Keep the audit marker materialized in every artifact that links
+            // this module, so the release scan can tell a dev build from a
+            // shipped binary by the marker alone.
+            debug_assert_eq!(
+                TEST_ONLY_MARKER, "ADPI-TEST-ONLY-P256-SIGNER-NEVER-SHIP",
+                "dev-only signer marker"
+            );
+            let algorithm = Algorithm::open(BCRYPT_ECDSA_P256_ALGORITHM)?;
+            let mut handle = null_mut();
+            // SAFETY: the provider handle is live and the output handle is
+            // written only on success. 256 is a documented P-256 key size.
+            let status = unsafe { BCryptGenerateKeyPair(algorithm.0, &mut handle, 256, 0) };
+            if status != STATUS_SUCCESS || handle.is_null() {
+                return Err(TestSignerError::Cng {
+                    operation: "BCryptGenerateKeyPair",
+                    status,
+                });
+            }
+            let key = Key(handle);
+            // SAFETY: the key handle is live and belongs to the provider.
+            let status = unsafe { BCryptFinalizeKeyPair(key.0, 0) };
+            if status != STATUS_SUCCESS {
+                return Err(TestSignerError::Cng {
+                    operation: "BCryptFinalizeKeyPair",
+                    status,
+                });
+            }
+
+            let blob_len = size_of::<BCRYPT_ECCKEY_BLOB>() + P256_PUBLIC_KEY_BYTES - 1;
+            let mut blob = vec![0u8; blob_len];
+            let mut written = 0u32;
+            // SAFETY: the key handle is live, the blob type is the documented
+            // ECC public key type and the output buffer is allocated for
+            // blob_len bytes.
+            let status = unsafe {
+                BCryptExportKey(
+                    key.0,
+                    null_mut(),
+                    BCRYPT_ECCPUBLIC_BLOB,
+                    blob.as_mut_ptr(),
+                    blob.len() as u32,
+                    &mut written,
+                    0,
+                )
+            };
+            if status != STATUS_SUCCESS {
+                return Err(TestSignerError::Cng {
+                    operation: "BCryptExportKey",
+                    status,
+                });
+            }
+            let written = usize::try_from(written).unwrap_or(usize::MAX);
+            if written != blob_len {
+                return Err(TestSignerError::UnexpectedLength {
+                    value: "exported ECC public blob",
+                    length: written,
+                    expected: blob_len,
+                });
+            }
+            let point = &blob[size_of::<BCRYPT_ECCKEY_BLOB>()..];
+            let mut public_key_hex = String::with_capacity(2 + point.len() * 2);
+            public_key_hex.push_str("04");
+            for byte in point {
+                let _ = write!(public_key_hex, "{byte:02x}");
+            }
+            Ok(Self {
+                key,
+                public_key_hex,
+            })
+        }
+
+        /// Returns the uncompressed SEC1 public point as 130 hex characters.
+        #[must_use]
+        pub fn public_key_hex(&self) -> &str {
+            &self.public_key_hex
+        }
+
+        /// Signs message with ECDSA P-256 / SHA-256 and returns raw R || S hex.
+        pub fn sign_hex(&self, message: &[u8]) -> Result<String, TestSignerError> {
+            let message_len =
+                u32::try_from(message.len()).map_err(|_| TestSignerError::MessageTooLong {
+                    length: message.len(),
+                })?;
+            let algorithm = Algorithm::open(BCRYPT_SHA256_ALGORITHM)?;
+            let digest = sha256(&algorithm, message, message_len)?;
+            let mut signature = [0u8; P256_SIGNATURE_BYTES];
+            let mut written = 0u32;
+            // SAFETY: the key handle is live, the digest is exactly the 32-byte
+            // SHA-256 output, ECDSA takes no padding info and the output buffer
+            // is sized for one raw P-256 signature.
+            let status = unsafe {
+                BCryptSignHash(
+                    self.key.0,
+                    null(),
+                    digest.as_ptr(),
+                    digest.len() as u32,
+                    signature.as_mut_ptr(),
+                    signature.len() as u32,
+                    &mut written,
+                    0,
+                )
+            };
+            if status != STATUS_SUCCESS {
+                return Err(TestSignerError::Cng {
+                    operation: "BCryptSignHash",
+                    status,
+                });
+            }
+            let written = usize::try_from(written).unwrap_or(usize::MAX);
+            if written != P256_SIGNATURE_BYTES {
+                return Err(TestSignerError::UnexpectedLength {
+                    value: "P-256 signature",
+                    length: written,
+                    expected: P256_SIGNATURE_BYTES,
+                });
+            }
+            let mut signature_hex = String::with_capacity(P256_SIGNATURE_BYTES * 2);
+            for byte in &signature {
+                let _ = write!(signature_hex, "{byte:02x}");
+            }
+            Ok(signature_hex)
+        }
+    }
+}
+
 /// One bounded HTTPS response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpsResponse {
