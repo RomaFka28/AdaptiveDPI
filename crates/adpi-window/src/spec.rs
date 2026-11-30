@@ -85,23 +85,25 @@ const FLAG_ENV: &[(&str, &str)] = &[
 /// until phase 2, so the 07:00 window runs preflight only.
 pub const LIVE_DISABLED_MESSAGE: &str = "live mode is disabled until phase 2; preflight only";
 
-/// Test-build opt-in that lets unit tests exercise the live parse path.
+/// Build opt-in that lets a `live-mode` feature build exercise the live parse path.
 ///
 /// The value must be exactly `1`, and [`crate::live_opt_in_available`] must
-/// be true for this build. Release packaging enables neither the `live-mode`
-/// Cargo feature nor a test harness, so live mode is rejected before any side
-/// effect in every shipped binary.
+/// be true for this build. Release packaging never enables the `live-mode`
+/// Cargo feature, so live mode is rejected before any side effect in every
+/// shipped binary even when the variable is set.
 pub const LIVE_OPT_IN_ENV: &str = "ADPI_WINDOW_ALLOW_LIVE";
 
-/// True only in a test harness or when the explicit `live-mode` feature is on.
+/// True only when the explicit, non-default `live-mode` Cargo feature is on.
 ///
-/// Release packaging builds without `cfg(test)` and without the feature, so
-/// this predicate is false there even if the opt-in variable is set. A release
-/// build that tries to enable the feature is rejected at compile time (see
-/// `compile_error!` in `lib.rs`).
+/// The default suite never enables the feature, so `--mode live` fails closed
+/// at parse time there; live-transition tests run under
+/// `cargo test --features live-mode`. Release packaging builds without the
+/// feature, so this predicate is false in every shipped binary even if the
+/// opt-in variable is set. A release build that tries to enable the feature
+/// is rejected at compile time (see `compile_error!` in `lib.rs`).
 #[must_use]
 pub const fn live_opt_in_available() -> bool {
-    cfg!(any(test, feature = "live-mode"))
+    cfg!(feature = "live-mode")
 }
 
 /// Requested window mode.
@@ -112,8 +114,8 @@ pub enum Mode {
     Preflight,
     /// Full maintenance window; requires elevation and performs the
     /// install/probe/cleanup sequence. Parse rejects it until phase 2
-    /// unless the [`LIVE_OPT_IN_ENV`] opt-in is set in a test build or with
-    /// the `live-mode` feature.
+    /// unless the [`LIVE_OPT_IN_ENV`] opt-in is set in a `live-mode`
+    /// feature build.
     Live,
 }
 
@@ -216,14 +218,17 @@ impl std::error::Error for ArgError {}
 
 /// Parses flags and environment into an invocation.
 ///
-/// `repository_root` is the discovered repository directory, or `None` when
-/// the binary runs outside a checkout; paths inside it are rejected because a
-/// live window must not stage into its own repository.
+/// `repository_root` is the discovered repository directory; `None` (no
+/// checkout discoverable from the working directory or executable) is refused,
+/// because window paths cannot be verified outside a checkout. Paths inside
+/// the repository are rejected because a live window must not stage into its
+/// own repository.
 ///
 /// # Errors
 ///
 /// Returns [ArgError] with a precise, ASCII message for an unknown, duplicate,
-/// missing or out-of-range value, and for a path inside the repository.
+/// missing or out-of-range value, for an undiscoverable repository root, and
+/// for a path inside the repository.
 pub fn parse(
     args: &[String],
     environment: &BTreeMap<String, String>,
@@ -232,6 +237,15 @@ pub fn parse(
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         return Ok(Invocation::Help);
     }
+    // No trust anchor, no window: without a discoverable checkout the
+    // repository-containment check below could not verify any path, so
+    // parsing refuses before any other validation or side effect.
+    let repository_root = repository_root.ok_or_else(|| {
+        ArgError::new(
+            "no repository checkout was discovered from the working directory or executable; \
+             refusing to run because window paths cannot be verified outside a checkout",
+        )
+    })?;
 
     let mut values: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut probe_args: Vec<String> = Vec::new();
@@ -383,12 +397,12 @@ pub fn validate_probe_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Test/feature gate for `--mode live`.
+/// Feature gate for `--mode live`.
 ///
-/// Unit tests set `ADPI_WINDOW_ALLOW_LIVE=1` to exercise the live parse path.
-/// Release packaging has neither `cfg(test)` nor the `live-mode` feature, so
-/// this always returns false in a shipped binary: `--mode live` fails closed
-/// before hashing, staging, elevation or any CLI call.
+/// A `live-mode` feature build sets `ADPI_WINDOW_ALLOW_LIVE=1` to exercise
+/// the live parse path. Default and packaged builds lack the feature, so this
+/// always returns false there: `--mode live` fails closed before hashing,
+/// staging, elevation or any CLI call.
 fn live_opt_in(environment: &BTreeMap<String, String>) -> bool {
     live_opt_in_available()
         && environment
@@ -421,7 +435,7 @@ fn required<'a>(
 
 fn build(
     values: &BTreeMap<&'static str, String>,
-    repository_root: Option<&Path>,
+    repository_root: &Path,
     probe_args: Vec<String>,
     environment: &BTreeMap<String, String>,
 ) -> Result<WindowSpec, ArgError> {
@@ -440,8 +454,8 @@ fn build(
         }
     };
     // Live mode is demoted until phase 2: reject before any side effect with
-    // a precise message. Only debug unit tests may opt in; release builds
-    // never honor the variable.
+    // a precise message. Only `live-mode` feature builds may opt in; default
+    // and release builds never honor the variable.
     if mode == Mode::Live && !live_opt_in(environment) {
         return Err(ArgError::new(LIVE_DISABLED_MESSAGE));
     }
@@ -590,7 +604,7 @@ fn validate_token(flag: &str, value: &str, maximum: usize, extra: &[u8]) -> Resu
 fn path_flag(
     values: &BTreeMap<&'static str, String>,
     flag: &str,
-    repository_root: Option<&Path>,
+    repository_root: &Path,
 ) -> Result<PathBuf, ArgError> {
     let value = required(values, flag)?;
     if value.contains('\0') {
@@ -618,15 +632,12 @@ fn path_flag(
 fn ensure_outside_repository(
     path: &Path,
     flag: &str,
-    repository_root: Option<&Path>,
+    repository_root: &Path,
 ) -> Result<(), ArgError> {
-    let Some(root) = repository_root else {
-        return Ok(());
-    };
-    let root = fs::canonicalize(root).map_err(|error| {
+    let root = fs::canonicalize(repository_root).map_err(|error| {
         ArgError::new(format!(
             "repository root '{}' cannot be resolved: {error}",
-            display_path(root)
+            display_path(repository_root)
         ))
     })?;
     let normalized = normalize_path(path, flag)?;
@@ -931,8 +942,9 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
-    fn live_opt_in_is_test_build_only() {
+    fn live_opt_in_requires_the_live_mode_feature() {
         assert!(super::live_opt_in_available());
         let mut args = base_args();
         args.push("--mode".to_owned());
@@ -948,6 +960,35 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert(super::LIVE_OPT_IN_ENV.to_owned(), "yes".to_owned());
         expect_error(&args, &env, super::LIVE_DISABLED_MESSAGE);
+    }
+
+    #[cfg(not(feature = "live-mode"))]
+    #[test]
+    fn live_is_rejected_without_the_feature() {
+        // The default build carries no live entrypoint: even the explicit
+        // opt-in variable leaves `--mode live` unreachable, so no hashing,
+        // staging, elevation or CLI call can follow.
+        assert!(!super::live_opt_in_available());
+        let mut args = base_args();
+        args.push("--mode".to_owned());
+        args.push("live".to_owned());
+        let mut env = BTreeMap::new();
+        env.insert(super::LIVE_OPT_IN_ENV.to_owned(), "1".to_owned());
+        expect_error(&args, &env, super::LIVE_DISABLED_MESSAGE);
+    }
+
+    #[test]
+    fn missing_repository_root_is_refused() {
+        // Without a discoverable checkout no path can be verified outside
+        // the repository, so parsing refuses before any other validation.
+        let error = parse(&base_args(), &BTreeMap::new(), None).expect_err("no checkout");
+        assert!(
+            error
+                .message()
+                .contains("no repository checkout was discovered"),
+            "unexpected: {:?}",
+            error.message()
+        );
     }
 
     #[test]

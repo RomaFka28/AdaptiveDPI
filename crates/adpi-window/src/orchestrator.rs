@@ -248,6 +248,12 @@ pub struct PreflightReport {
     /// Observed state of the AdaptiveDPI service; a pre-window service means
     /// this window cannot own a clean install.
     pub adpi_service: WindivertState,
+    /// True when the process token is elevated (read-only
+    /// `CheckTokenMembership`). Reported explicitly and never folded into
+    /// `ready`, so preflight stays usable from a non-elevated shell: the 07:00
+    /// window runs preflight only, and `live` refuses a non-elevated token
+    /// separately before any side effect.
+    pub elevated: bool,
     /// True when every read-only readiness condition holds.
     pub ready: bool,
     /// Precise, semicolon-separated reasons when `ready` is false.
@@ -284,6 +290,8 @@ pub enum PreflightError {
     State(String),
     /// The install record could not be inspected.
     Record(String),
+    /// The process token elevation could not be inspected.
+    Elevation(String),
     /// The attested binary is not the source the CLI install copies.
     InstallSource(String),
     /// Every read succeeded but the machine is not ready for a window.
@@ -306,6 +314,7 @@ impl fmt::Display for PreflightError {
             Self::Verifier(message) => write!(formatter, "{message}"),
             Self::State(message) => write!(formatter, "WinDivert state: {message}"),
             Self::Record(message) => write!(formatter, "install record: {message}"),
+            Self::Elevation(message) => write!(formatter, "elevation: {message}"),
             Self::InstallSource(message) => write!(formatter, "{message}"),
             Self::NotReady(message) => write!(formatter, "not ready: {message}"),
         }
@@ -364,18 +373,24 @@ pub struct LiveOutcome {
 ///
 /// Readiness needs a fresh output directory, no pre-existing install record
 /// and no AdaptiveDPI service; a foreign WinDivert driver is allowed because
-/// its state is journaled and restored. Every condition is reported in the
-/// document rather than hidden behind a bare success exit.
+/// its state is journaled and restored. The process token elevation is read
+/// through the elevation port and reported in the document, but it is never
+/// folded into `ready`: preflight must stay usable from a non-elevated shell
+/// (the 07:00 window runs preflight only), while `run_live` refuses a
+/// non-elevated token separately before any side effect. Every condition is
+/// reported in the document rather than hidden behind a bare success exit.
 ///
 /// # Errors
 ///
 /// Returns [PreflightError] for an unreadable or mismatched file, an
-/// unreadable service state or an output directory that cannot be inspected.
+/// unreadable service state, an unreadable elevation probe or an output
+/// directory that cannot be inspected.
 pub fn run_preflight(
     spec: &WindowSpec,
     hasher: &dyn FileHasher,
     state: &dyn StateReader,
     adpi_state: &dyn StateReader,
+    elevation: &dyn ElevationCheck,
     verifier: &dyn VerifierCheck,
     record: &dyn InstallRecordCheck,
 ) -> Result<PreflightReport, PreflightError> {
@@ -423,6 +438,12 @@ pub fn run_preflight(
             )))
         }
     };
+    // Read-only elevation probe: reported, never required. A failing probe
+    // (not a non-elevated token) blocks preflight, because the document
+    // could not observe a readiness input.
+    let elevated = elevation
+        .is_elevated()
+        .map_err(|message| PreflightError::Elevation(sanitize(&message)))?;
     let mut reasons = Vec::new();
     if output_dir_exists {
         reasons.push(format!(
@@ -445,6 +466,7 @@ pub fn run_preflight(
         pre_existing_install,
         output_dir_exists,
         adpi_service,
+        elevated,
         ready,
         not_ready_reason: if ready {
             None
@@ -458,8 +480,10 @@ pub fn run_preflight(
 /// Machine-readable preflight document printed by the CLI.
 ///
 /// The document is the contract for the 07:00 window: it carries every
-/// readiness input, the `ready` flag and a precise reason when not ready, so
-/// an operator never has to infer readiness from exit status alone.
+/// readiness input, the `ready` flag, a precise reason when not ready, and
+/// the read-only `elevated` flag, so an operator never has to infer readiness
+/// from exit status alone. `elevated` is informational for preflight (live
+/// enforces elevation separately); only `ready` drives the exit code.
 #[must_use]
 pub fn preflight_document(spec: &WindowSpec, report: &PreflightReport) -> serde_json::Value {
     serde_json::json!({
@@ -473,6 +497,7 @@ pub fn preflight_document(spec: &WindowSpec, report: &PreflightReport) -> serde_
         "adpi_service": report.adpi_service.as_str(),
         "pre_existing_install": report.pre_existing_install,
         "output_dir_exists": report.output_dir_exists,
+        "elevated": report.elevated,
         "ready": report.ready,
         "not_ready_reason": report.not_ready_reason,
         "observed_unix_ms": report.observed_unix_ms,
@@ -532,6 +557,7 @@ pub fn run_live(
 /// precondition of the public entrypoint; the transition machinery itself is
 /// still exercised here with fakes.
 #[cfg(test)]
+#[cfg(feature = "live-mode")]
 pub(crate) fn run_live_for_test(
     spec: &WindowSpec,
     ports: &Ports<'_>,
@@ -564,6 +590,7 @@ fn run_live_impl(
         ports.hasher,
         ports.state,
         ports.adpi_state,
+        ports.elevation,
         ports.verifier,
         ports.record,
     )
@@ -601,7 +628,9 @@ fn run_live_impl(
     let mut status_after: Option<StatusSnapshot> = None;
 
     // The first pending document is on disk before any hash re-check, CLI
-    // call or state transition; every later checkpoint rewrites it.
+    // call or state transition, created exclusively with `create_new` so a
+    // reused staging tree fails instead of silently overwriting evidence;
+    // every later checkpoint rewrites it.
     macro_rules! progress {
         ($label:expr) => {
             write_progress(
@@ -617,10 +646,25 @@ fn run_live_impl(
                 &status_after,
                 &commands,
                 &transitions,
+                false,
             )?
         };
     }
-    progress!("before the first side effect");
+    write_progress(
+        &store,
+        spec,
+        nonce,
+        started_unix_ms,
+        "before the first side effect",
+        &failure,
+        &counters,
+        &install_report,
+        &status_before,
+        &status_after,
+        &commands,
+        &transitions,
+        true,
+    )?;
 
     // Re-hash every input immediately before its first use: preflight hashes
     // prove the pins, but a swap between preflight and use must fail closed
@@ -1001,7 +1045,10 @@ fn build_evidence(
 /// Keeps the pending document current before and after every transition.
 ///
 /// An interrupted process therefore leaves the last observed state on disk.
-/// The pending file is never a pass signal: only the final rename publishes.
+/// The first checkpoint uses `create_new` so a reused staging tree fails
+/// closed instead of overwriting prior evidence; later checkpoints rewrite
+/// the same file. The pending file is never a pass signal: only the final
+/// rename publishes.
 #[allow(clippy::too_many_arguments)]
 fn write_progress(
     store: &EvidenceStore,
@@ -1016,6 +1063,7 @@ fn write_progress(
     status_after: &Option<StatusSnapshot>,
     commands: &[CliCommandRecord],
     transitions: &[Transition],
+    first: bool,
 ) -> Result<(), LiveError> {
     let text = failure
         .clone()
@@ -1033,9 +1081,15 @@ fn write_progress(
         commands,
         transitions,
     );
-    store
-        .overwrite_pending(&evidence)
-        .map_err(|error| LiveError::Evidence(error.to_string()))?;
+    if first {
+        store
+            .write_pending(&evidence)
+            .map_err(|error| LiveError::Evidence(error.to_string()))?;
+    } else {
+        store
+            .overwrite_pending(&evidence)
+            .map_err(|error| LiveError::Evidence(error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -1365,16 +1419,22 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
+    #[cfg(feature = "live-mode")]
     use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
+    #[cfg(feature = "live-mode")]
     use crate::evidence::{Outcome, StagingFactory, EVIDENCE_FINAL_FILE};
     use crate::hash::FileHasher;
     use crate::orchestrator::{
-        preflight_document, run_live, run_live_for_test, run_preflight, validated_install_paths,
-        ElevationCheck, InstallRecordCheck, LiveError, Ports, PreflightError, VerifierCheck,
+        preflight_document, run_preflight, validated_install_paths, ElevationCheck,
+        InstallRecordCheck, PreflightError, VerifierCheck,
     };
+    #[cfg(feature = "live-mode")]
+    use crate::orchestrator::{run_live, run_live_for_test, LiveError, Ports};
+    #[cfg(feature = "live-mode")]
     use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
     use crate::spec::{Mode, WindowSpec};
     use crate::state::{ServiceObservation, StateReader, WindivertState};
+    #[cfg(feature = "live-mode")]
     use crate::status::{StatusAttempt, StatusPoll, StatusSampler, StatusSnapshot};
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1391,8 +1451,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     struct PanicHasher;
 
+    #[cfg(feature = "live-mode")]
     impl FileHasher for PanicHasher {
         fn sha256_file(&self, _path: &Path) -> Result<String, String> {
             panic!("preflight must not hash in this test")
@@ -1442,8 +1504,10 @@ mod tests {
 
     const ABSENT_STATE: AbsentState = AbsentState;
 
+    #[cfg(feature = "live-mode")]
     struct PanicState;
 
+    #[cfg(feature = "live-mode")]
     impl StateReader for PanicState {
         fn read(&self) -> Result<ServiceObservation, String> {
             panic!("live must check elevation before reading state")
@@ -1455,14 +1519,6 @@ mod tests {
     impl ElevationCheck for FakeElevation {
         fn is_elevated(&self) -> Result<bool, String> {
             Ok(self.0)
-        }
-    }
-
-    struct PanicElevation;
-
-    impl ElevationCheck for PanicElevation {
-        fn is_elevated(&self) -> Result<bool, String> {
-            panic!("preflight must not check elevation")
         }
     }
 
@@ -1485,6 +1541,7 @@ mod tests {
     const NO_RECORD: FakeRecord = FakeRecord(false);
     const WITH_RECORD: FakeRecord = FakeRecord(true);
 
+    #[cfg(feature = "live-mode")]
     struct FakeCli {
         calls: RefCell<Vec<CliStep>>,
         fail_at: Option<CliStep>,
@@ -1494,12 +1551,14 @@ mod tests {
         ok_but_already_installed: bool,
     }
 
+    #[cfg(feature = "live-mode")]
     const ALREADY_INSTALLED_JSON: &str =
         "{\"status\":\"error\",\"code\":\"already_installed\",\"message\":\"service already installed\"}";
 
     const INSTALL_JSON: &str =
         "{\"status\":\"installed\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"state\":\"running\"}";
 
+    #[cfg(feature = "live-mode")]
     impl FakeCli {
         fn ok() -> Self {
             Self {
@@ -1572,6 +1631,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     impl CliRunner for FakeCli {
         fn run(&self, step: CliStep, _timeout: Duration) -> Result<CliOutcome, CliError> {
             self.calls.borrow_mut().push(step);
@@ -1634,6 +1694,7 @@ mod tests {
     /// Tests queue poll/sample responses; an unattached poll response is
     /// skipped like the production sampler skips it, so a script of several
     /// unattached documents proves the bounded poll waits for attachment.
+    #[cfg(feature = "live-mode")]
     struct FakeStatus {
         polls: RefCell<VecDeque<Result<StatusSnapshot, String>>>,
         singles: RefCell<VecDeque<Result<StatusSnapshot, String>>>,
@@ -1641,14 +1702,18 @@ mod tests {
         single_calls: RefCell<u32>,
     }
 
+    #[cfg(feature = "live-mode")]
     impl FakeStatus {
         fn attached(spec: &WindowSpec) -> Self {
+            // The real document only carries touched counters
+            // (`pipeline.direct`, `pipeline.packets`); absent keys read as
+            // zero, so `injected` is deliberately left out here.
             let mut before = matching_doc(spec);
-            before.counters.insert("pipeline.injected".to_owned(), 2);
             before.counters.insert("pipeline.direct".to_owned(), 9);
+            before.counters.insert("pipeline.packets".to_owned(), 11);
             let mut after = before.clone();
-            after.counters.insert("pipeline.injected".to_owned(), 4);
             after.counters.insert("pipeline.direct".to_owned(), 14);
+            after.counters.insert("pipeline.packets".to_owned(), 12);
             Self {
                 polls: RefCell::new(vec![Ok(before)].into()),
                 singles: RefCell::new(vec![Ok(after)].into()),
@@ -1670,6 +1735,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     impl FakeStatus {
         fn attempt(document: &StatusSnapshot) -> StatusAttempt {
             StatusAttempt {
@@ -1690,6 +1756,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     impl StatusSampler for FakeStatus {
         fn poll_until_attached(
             &self,
@@ -1739,6 +1806,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     fn matching_doc(spec: &WindowSpec) -> StatusSnapshot {
         StatusSnapshot {
             service: "AdaptiveDPI".to_owned(),
@@ -1758,10 +1826,12 @@ mod tests {
     /// a mismatch on any re-read, proving every input is re-hashed before its
     /// first use: the second read of the same path must fail before any CLI
     /// call runs.
+    #[cfg(feature = "live-mode")]
     struct CountingHasher {
         reads: RefCell<Vec<PathBuf>>,
     }
 
+    #[cfg(feature = "live-mode")]
     impl FileHasher for CountingHasher {
         fn sha256_file(&self, path: &Path) -> Result<String, String> {
             let mut reads = self.reads.borrow_mut();
@@ -1779,10 +1849,12 @@ mod tests {
     /// the package is re-hashed immediately before the install that consumes
     /// it: preflight passes, the pre-use ZIP re-hash fails, and no CLI call
     /// may run.
+    #[cfg(feature = "live-mode")]
     struct ZipFlipHasher {
         reads: RefCell<Vec<PathBuf>>,
     }
 
+    #[cfg(feature = "live-mode")]
     impl FileHasher for ZipFlipHasher {
         fn sha256_file(&self, path: &Path) -> Result<String, String> {
             let mut reads = self.reads.borrow_mut();
@@ -1815,16 +1887,20 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     struct FakeProbe(ProbeReport);
 
+    #[cfg(feature = "live-mode")]
     impl ProbeRunner for FakeProbe {
         fn run(&self, _request: &ProbeRequest) -> Result<ProbeReport, String> {
             Ok(self.0.clone())
         }
     }
 
+    #[cfg(feature = "live-mode")]
     struct PlainStaging;
 
+    #[cfg(feature = "live-mode")]
     impl StagingFactory for PlainStaging {
         fn open(
             &self,
@@ -1901,6 +1977,7 @@ mod tests {
         std::env::temp_dir().join(format!("adpi-window-orch-{}-{unique}", std::process::id()))
     }
 
+    #[cfg(feature = "live-mode")]
     fn clean_probe() -> FakeProbe {
         FakeProbe(ProbeReport {
             exit_code: Some(0),
@@ -1914,20 +1991,55 @@ mod tests {
     }
 
     #[test]
-    fn preflight_is_read_only_and_does_not_check_elevation() {
+    fn preflight_reports_elevation_without_requiring_it() {
+        // Elevation is a reported input, not a readiness condition: the same
+        // machine is ready with or without an elevated token, and the
+        // document carries the observed value either way.
+        for elevated in [false, true] {
+            let spec = spec(output_dir());
+            let elevation = FakeElevation(elevated);
+            let report = run_preflight(
+                &spec,
+                &FixedHasher(HASH),
+                &SequenceState::running(1),
+                &ABSENT_STATE,
+                &elevation,
+                &AcceptVerifier,
+                &NO_RECORD,
+            )
+            .expect("preflight");
+            assert_eq!(report.elevated, elevated);
+            assert!(report.ready, "{:?}", report.not_ready_reason);
+            assert_eq!(report.windivert.state, WindivertState::Running);
+            assert!(!report.pre_existing_install);
+            let document = preflight_document(&spec, &report);
+            assert_eq!(document["elevated"], elevated);
+            assert_eq!(document["ready"], true);
+            assert!(!spec.output_dir.exists());
+        }
+    }
+
+    /// The preflight elevation input goes through the real read-only
+    /// `CheckTokenMembership` port: the probe succeeds without admin rights
+    /// and the document carries a real boolean. The value itself depends on
+    /// the developer shell, so only the round-trip is asserted.
+    #[cfg(windows)]
+    #[test]
+    fn preflight_uses_the_real_elevation_port() {
         let spec = spec(output_dir());
         let report = run_preflight(
             &spec,
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &crate::elevation::TokenElevation,
             &AcceptVerifier,
             &NO_RECORD,
         )
         .expect("preflight");
-        assert_eq!(report.windivert.state, WindivertState::Running);
-        assert!(!report.pre_existing_install);
-        let _ = PanicElevation;
+        let document = preflight_document(&spec, &report);
+        assert!(document["elevated"].is_boolean());
+        assert_eq!(document["elevated"], report.elevated);
         assert!(!spec.output_dir.exists());
     }
 
@@ -1939,6 +2051,7 @@ mod tests {
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &FakeElevation(true),
             &AcceptVerifier,
             &WITH_RECORD,
         )
@@ -1955,11 +2068,13 @@ mod tests {
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &FakeElevation(true),
             &AcceptVerifier,
             &NO_RECORD,
         )
         .expect("preflight");
         assert!(report.ready);
+        assert!(report.elevated);
         assert_eq!(report.not_ready_reason, None);
         assert!(!report.output_dir_exists);
         assert_eq!(report.adpi_service, WindivertState::Absent);
@@ -1968,6 +2083,7 @@ mod tests {
 
         let document = preflight_document(&spec, &report);
         assert_eq!(document["ready"], true);
+        assert_eq!(document["elevated"], true);
         assert_eq!(document["pre_existing_install"], false);
         assert_eq!(document["output_dir_exists"], false);
         assert_eq!(document["windivert"], "running");
@@ -1980,20 +2096,26 @@ mod tests {
         let output = output_dir();
         std::fs::create_dir_all(&output).expect("pre-existing output directory");
         let spec = spec(output);
+        // A missing token is not a readiness reason: the report stays
+        // not-ready only for the output directory.
+        let elevation = FakeElevation(false);
         let report = run_preflight(
             &spec,
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &elevation,
             &AcceptVerifier,
             &NO_RECORD,
         )
         .expect("preflight");
         assert!(!report.ready);
+        assert!(!report.elevated);
         assert!(report.output_dir_exists);
         let reason = report.not_ready_reason.as_deref().expect("reason");
         assert!(reason.contains("output directory"), "{reason}");
         assert!(reason.contains("already exists"), "{reason}");
+        assert!(!reason.contains("elevat"), "{reason}");
         let _ = std::fs::remove_dir_all(&spec.output_dir);
     }
 
@@ -2005,6 +2127,7 @@ mod tests {
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &FakeElevation(true),
             &AcceptVerifier,
             &WITH_RECORD,
         )
@@ -2028,6 +2151,7 @@ mod tests {
                 &FixedHasher(HASH),
                 &SequenceState::running(1),
                 &adpi_state,
+                &FakeElevation(true),
                 &AcceptVerifier,
                 &NO_RECORD,
             )
@@ -2052,6 +2176,7 @@ mod tests {
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &adpi_state,
+            &FakeElevation(true),
             &AcceptVerifier,
             &WITH_RECORD,
         )
@@ -2072,6 +2197,7 @@ mod tests {
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &FakeElevation(true),
             &AcceptVerifier,
             &FailingRecord,
         )
@@ -2088,6 +2214,7 @@ mod tests {
             &FixedHasher(OTHER_HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &FakeElevation(true),
             &AcceptVerifier,
             &NO_RECORD,
         )
@@ -2098,6 +2225,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn live_requires_elevation_before_any_side_effect() {
         let output = output_dir();
@@ -2128,6 +2256,7 @@ mod tests {
         assert!(cli.calls().is_empty());
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn pass_publishes_final_evidence_after_cleanup() {
         let output = output_dir();
@@ -2204,12 +2333,14 @@ mod tests {
     }
 
     /// A CLI runner that observes the pending document at each side effect.
+    #[cfg(feature = "live-mode")]
     struct PendingObservingCli {
         inner: FakeCli,
         pending: PathBuf,
         labels: RefCell<Vec<String>>,
     }
 
+    #[cfg(feature = "live-mode")]
     impl CliRunner for PendingObservingCli {
         fn run(&self, step: CliStep, timeout: Duration) -> Result<CliOutcome, CliError> {
             let text = std::fs::read_to_string(&self.pending).expect("pending before side effect");
@@ -2222,12 +2353,14 @@ mod tests {
     }
 
     /// A status sampler that also observes the pending document at each call.
+    #[cfg(feature = "live-mode")]
     struct PendingObservingStatus {
         inner: FakeStatus,
         pending: PathBuf,
         labels: RefCell<Vec<String>>,
     }
 
+    #[cfg(feature = "live-mode")]
     impl PendingObservingStatus {
         fn observe(&self) {
             let text = std::fs::read_to_string(&self.pending).expect("pending before status");
@@ -2238,6 +2371,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     impl StatusSampler for PendingObservingStatus {
         fn poll_until_attached(
             &self,
@@ -2254,6 +2388,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn pending_evidence_precedes_every_transition_and_only_rename_publishes() {
         let output = output_dir();
@@ -2329,6 +2464,7 @@ mod tests {
             .is_some_and(|path| path.exists()));
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn clean_machine_passes_with_unchanged_absent_after_install() {
         // A clean machine has no WinDivert before the window; the install
@@ -2395,6 +2531,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn foreign_running_baseline_passes_when_unchanged() {
         // A foreign Running baseline must be returned to Running: install
@@ -2438,6 +2575,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn start_failure_keeps_pending_and_still_uninstalls() {
         let output = output_dir();
@@ -2480,6 +2618,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn install_error_without_applied_change_does_not_uninstall() {
         let output = output_dir();
@@ -2517,6 +2656,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn start_timeout_still_stops_and_uninstalls() {
         let output = output_dir();
@@ -2562,6 +2702,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn already_installed_is_a_pre_window_blocker_without_uninstall() {
         let output = output_dir();
@@ -2605,6 +2746,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn ok_already_installed_report_also_blocks_uninstall() {
         let output = output_dir();
@@ -2641,6 +2783,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn install_timeout_without_an_install_record_rolls_back() {
         let output = output_dir();
@@ -2681,6 +2824,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn install_timeout_with_an_install_record_skips_uninstall() {
         let output = output_dir();
@@ -2715,6 +2859,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn status_never_attached_fails_the_window() {
         let output = output_dir();
@@ -2775,6 +2920,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn status_poll_waits_for_attachment() {
         let output = output_dir();
@@ -2836,6 +2982,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn status_mismatch_with_run_inputs_fails_closed() {
         #[allow(clippy::type_complexity)]
@@ -2897,6 +3044,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn stop_failure_still_uninstalls() {
         let output = output_dir();
@@ -2942,6 +3090,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn uninstall_failure_fails_the_window() {
         let output = output_dir();
@@ -2987,6 +3136,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn probe_nonzero_exit_fails_and_skips_after_status() {
         let output = output_dir();
@@ -3035,6 +3185,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn inputs_are_rehashed_before_first_use() {
         let output = output_dir();
@@ -3071,6 +3222,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn windivert_zip_is_rehashed_before_install() {
         // The ZIP passes preflight but is swapped before the install that
@@ -3124,6 +3276,7 @@ mod tests {
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &FakeElevation(true),
             &AcceptVerifier,
             &NO_RECORD,
         )
@@ -3144,6 +3297,7 @@ mod tests {
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &FakeElevation(true),
             &AcceptVerifier,
             &NO_RECORD,
         )
@@ -3204,6 +3358,7 @@ mod tests {
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &FakeElevation(true),
             &AcceptVerifier,
             &NO_RECORD,
         )
@@ -3247,6 +3402,7 @@ mod tests {
         assert!(error.to_string().contains("regular file"));
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn after_install_is_compared_with_the_pre_window_baseline() {
         // The install never creates or starts the driver service, so after
@@ -3300,6 +3456,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn after_start_requires_running_windivert() {
         let output = output_dir();
@@ -3349,6 +3506,7 @@ mod tests {
             &FixedHasher(HASH),
             &SequenceState::running(1),
             &ABSENT_STATE,
+            &FakeElevation(true),
             &RejectVerifier,
             &NO_RECORD,
         )
@@ -3364,6 +3522,7 @@ mod tests {
         assert!(super::parse_install_report(INSTALL_JSON).is_ok());
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn corrupt_install_report_fails_closed() {
         let output = output_dir();
@@ -3402,6 +3561,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn probe_timeout_fails_and_never_publishes() {
         let output = output_dir();
@@ -3443,6 +3603,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn changed_windivert_state_blocks_pass() {
         let output = output_dir();
@@ -3485,6 +3646,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn evidence_is_ascii_and_binds_the_nonce() {
         let output = output_dir();
@@ -3519,6 +3681,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn existing_output_directory_fails_before_any_cli_call() {
         let output = output_dir();
@@ -3554,6 +3717,7 @@ mod tests {
         let _ = fs::remove_dir_all(output);
     }
 
+    #[cfg(feature = "live-mode")]
     #[test]
     fn invalid_nonce_fails_before_staging() {
         let output = output_dir();
@@ -3562,7 +3726,7 @@ mod tests {
         let probe = clean_probe();
         let hasher = PanicHasher;
         let state = SequenceState::running(1);
-        let elevation = PanicElevation;
+        let elevation = FakeElevation(true);
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
         let status = FakeStatus::attached(&spec);

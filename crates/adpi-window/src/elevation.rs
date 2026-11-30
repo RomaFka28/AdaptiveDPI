@@ -1,7 +1,10 @@
 //! Token elevation check.
 //!
-//! Elevation is required only by `--mode live`; preflight never asks for it.
-//! The check is read-only and uses the effective process token.
+//! Elevation is enforced only by `--mode live`, which refuses a non-elevated
+//! token before any side effect. Preflight reports the read-only probe result
+//! in its document without requiring it, so readiness can be checked from a
+//! non-elevated shell. The check is read-only and uses the effective process
+//! token.
 
 use std::ptr::null_mut;
 

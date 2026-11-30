@@ -47,14 +47,18 @@ Optional:
   --help                          print this text
 
 Modes:
-  preflight (default)  read-only: hashes, paths, WinDivert/AdaptiveDPI service
-                       state, install record and output-dir freshness
+  preflight (default)  read-only: hashes, repository containment, elevation
+                       report, WinDivert/AdaptiveDPI service state, install
+                       record and output-dir freshness
   live                 disabled until phase 2; preflight only
 
-Preflight prints a JSON document with a `ready` flag and exits 6 when a
-readiness condition fails (existing output directory, install record or
-AdaptiveDPI service). Other diagnostics use exit 2 (arguments), 3 (preflight
-error), 5 (elevation) and 4 (failed window).
+Preflight prints a JSON document with `ready` and `elevated` flags and exits
+6 when a readiness condition fails (existing output directory, install record
+or AdaptiveDPI service). Elevation is reported, never required: a
+non-elevated shell still prints ready=true and exits 0, while live refuses a
+non-elevated token separately. Other diagnostics use exit 2 (arguments, live
+disabled, or no discoverable repository checkout), 3 (preflight read/hash/path
+error), 5 (live elevation) and 4 (failed window).
 
 All paths must be absolute, ASCII and outside the repository. The output
 directory must not exist; it is created exclusively with a protected DACL.
@@ -146,12 +150,21 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     let hasher = CngHasher;
     let state = ScmStateReader::windivert();
     let adpi_state = ScmStateReader::new(adpi_window::STATUS_SERVICE_NAME);
+    let elevation = TokenElevation;
     let verifier = adpi_window::ProductionVerifier;
     let record = ProductionInstallRecord;
 
     if spec.mode == Mode::Preflight {
-        let report = run_preflight(spec, &hasher, &state, &adpi_state, &verifier, &record)
-            .map_err(|error| CliFailure::new(EXIT_PREFLIGHT, error.to_string()))?;
+        let report = run_preflight(
+            spec,
+            &hasher,
+            &state,
+            &adpi_state,
+            &elevation,
+            &verifier,
+            &record,
+        )
+        .map_err(|error| CliFailure::new(EXIT_PREFLIGHT, error.to_string()))?;
         let document = preflight_document(spec, &report);
         println!("{document}");
         return Ok(preflight_exit_code(&report));
@@ -238,6 +251,7 @@ mod tests {
             pre_existing_install: false,
             output_dir_exists: false,
             adpi_service: WindivertState::Absent,
+            elevated: true,
             ready: true,
             not_ready_reason: None,
             observed_unix_ms: 1,

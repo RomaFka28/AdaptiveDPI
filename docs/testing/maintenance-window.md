@@ -119,6 +119,70 @@ git diff --exit-code -- config/
 каталога пакета и только после подтверждения владельца, иначе окно не
 начинается. Внутри окна `cargo build` и `cargo test` не запускаются.
 
+## 2.2 Проверка adpi-window preflight (скоуп 07:00 — только preflight)
+
+Окно 07:00 запускает только стадию preflight бинаря `adpi-window`
+(режим по умолчанию; `--mode live` отклоняется разбором аргументов с exit 2
+до хеширования, staging, проверки elevation и любых вызовов — live закрыт до
+фазы 2, двух чистых ревью и окна с присутствующим владельцем). Ручная
+SCM-последовательность раздела 2 (`sc.exe query AdaptiveDPI` с ожиданием
+`STOPPED`) для стадии preflight ЗАМЕНЕНА вызовом ниже и больше не
+применяется: preflight требует ОТСУТСТВИЯ службы `AdaptiveDPI`
+(существующая служба даёт `ready=false` и exit 6), а не её остановленного
+состояния.
+
+Точный вызов (флаг или переменная `ADPI_WINDOW_*`; конфликтующая пара —
+ошибка; неизвестная переменная с префиксом `ADPI_WINDOW_` — ошибка;
+`--probe-arg` повторяется, либо задаётся через `ADPI_WINDOW_PROBE_ARGS`
+по одному аргументу на строку):
+
+```powershell
+adpi-window --mode preflight `
+  --window-id <token> --commit <40 hex> `
+  --binary <abs adpi-service.exe> --binary-sha256 <64 hex> `
+  --windivert-zip <abs WinDivert.zip> --windivert-zip-sha256 <64 hex> `
+  --output-dir <abs fresh dir> `
+  --probe <abs probe> --probe-sha256 <64 hex> `
+  --probe-arg <text> [--probe-arg <text> ...] `
+  --probe-timeout-ms <100..600000> `
+  --windivert-verifier <script> --windivert-verifier-root <cli dir> `
+  --cli <abs adpi-cli.exe> --cli-sha256 <64 hex> `
+  --command-timeout-ms <1000..600000> `
+  --config-version <N> --filter-id <token> [--nonce <32 hex>]
+```
+
+Коды выхода preflight: `0` — ready; `6` — проверка прошла, но машина не
+готова (`ready=false`, точная причина в поле `not_ready_reason` документа,
+части разделены `; `); `3` — ошибка чтения/хеша/пути preflight;
+`2` — неверные аргументы, `--mode live`, неизвестная переменная `ADPI_WINDOW_*`
+или ненайденный корень репозитория. Коды `5` (elevation) и `4` (провал
+live-окна) в preflight-скопе недостижимы: live отдельно требует elevation
+до любых побочных эффектов.
+
+Значение готовности (`ready=true`) требует одновременно: каталог
+`--output-dir` НЕ существует (preflight ничего не создаёт), запись
+`%ProgramData%\AdaptiveDPI\install.json` отсутствует, служба `AdaptiveDPI`
+отсутствует. Чужой драйвер WinDivert в состоянии `RUNNING` разрешён: его
+состояние, тип запуска и путь образа журналируются в `transitions`
+(`pre_window`) и сверяются при restore. Флаг `elevated` в документе — только
+отчёт read-only пробы `CheckTokenMembership`: не-elevated шелл всё равно
+получает `ready=true` и exit 0; в готовность флаг не входит осознанно, чтобы
+проверку можно было гонять без прав (выбор зафиксирован: live отдельно
+отказывает не-elevated токену до любых побочных эффектов).
+
+Предусловие пакета (проверяется валидатором Task 15, при нарушении — exit 3):
+каталог CLI (`--cli`; `--windivert-verifier-root` обязан им же быть) и скрипт
+верификатора обязаны лежать в admin-protected расположении (например,
+`%ProgramFiles%\...`: владелец SYSTEM/Administrators/TrustedInstaller,
+запись только у них; проверяются и все предки). Пакет под `%LOCALAPPDATA%`
+(владелец — пользователь, запись — у пользователя) отклоняется: preflight
+с хеш-корректным временным пакетом завершается exit 3 именно на проверке
+защищённого каталога — это ожидаемо до размещения настоящего пакета окна.
+
+Действие владельца до 07:00: прогнать один настоящий preflight собранным
+бинарём против размещённого пакета окна, записать exit-код и документ в
+журнал. Без этого шага окно не начинается.
+
 ## 3. Порядок окна
 
 Все времена — UTC. Каждый шаг записывается в журнал: время, команда, результат.

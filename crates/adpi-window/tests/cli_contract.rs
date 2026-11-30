@@ -128,6 +128,7 @@ fn live_mode_fails_closed_before_any_side_effect() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(feature = "live-mode"))]
 #[test]
 fn live_mode_cannot_be_enabled_by_the_environment_in_a_packaged_build() {
     // The integration test links the binary built without cfg(test) and
@@ -150,6 +151,30 @@ fn live_mode_cannot_be_enabled_by_the_environment_in_a_packaged_build() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With the dedicated non-default feature the opt-in opens the parse path,
+/// but the window still fails closed before any side effect: the fixture
+/// files do not exist, so point-of-use validation rejects the run with exit 3
+/// and the output directory is never created.
+#[cfg(feature = "live-mode")]
+#[test]
+fn live_opt_in_opens_only_the_parse_path_without_side_effects() {
+    let dir = std::env::temp_dir().join(format!("adpi-window-live-open-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let output = binary()
+        .args(live_args(&dir))
+        .env("ADPI_WINDOW_ALLOW_LIVE", "1")
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8(output.stderr).expect("utf-8");
+    assert!(
+        !stderr.contains("live mode is disabled"),
+        "the feature must open the live path: {stderr}"
+    );
+    assert!(!dir.join("out").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn preflight_document_exposes_readiness_contract() {
     let dir =
@@ -161,7 +186,11 @@ fn preflight_document_exposes_readiness_contract() {
             *value = "preflight".to_owned();
         }
     }
-    let Invocation::Run(spec) = parse(&args, &BTreeMap::new(), None).expect("parse") else {
+    // The fixture paths live directly in `dir`, so the fake checkout root is
+    // a sibling directory: containment passes without hiding any input.
+    let root = dir.join("repo-root");
+    std::fs::create_dir_all(&root).expect("fake checkout root");
+    let Invocation::Run(spec) = parse(&args, &BTreeMap::new(), Some(&root)).expect("parse") else {
         panic!("expected a window");
     };
     let mut observation = ServiceObservation::new(WindivertState::Running);
@@ -171,6 +200,7 @@ fn preflight_document_exposes_readiness_contract() {
         pre_existing_install: true,
         output_dir_exists: false,
         adpi_service: WindivertState::NotRunning,
+        elevated: true,
         ready: false,
         not_ready_reason: Some(
             "AdaptiveDPI install record already exists; AdaptiveDPI service is 'not_running'; expected absent"
@@ -180,6 +210,7 @@ fn preflight_document_exposes_readiness_contract() {
     };
     let document = preflight_document(&spec, &report);
     assert_eq!(document["ready"], false);
+    assert_eq!(document["elevated"], true);
     assert_eq!(document["pre_existing_install"], true);
     assert_eq!(document["output_dir_exists"], false);
     assert_eq!(document["adpi_service"], "not_running");

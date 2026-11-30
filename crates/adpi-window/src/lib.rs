@@ -3,10 +3,13 @@
 //! The crate prepares and, in `live` mode, runs one controlled maintenance
 //! window around the prebuilt `adpi-cli` binary:
 //!
-//! 1. strict argument and environment validation;
-//! 2. read-only preflight (hashes, absolute paths outside the repository,
-//!    elevation only for `live`, current WinDivert state);
-//! 3. exclusive protected staging with CreateNew evidence writes;
+//! 1. strict argument and environment validation (including repository
+//!    containment; no discoverable checkout refuses to run);
+//! 2. read-only preflight (hashes, containment, a reported-but-not-required
+//!    elevation, install-record/service/output-dir readiness, current
+//!    WinDivert state);
+//! 3. exclusive protected staging with a first CreateNew pending checkpoint;
+//!    later checkpoints rewrite the pending file;
 //! 4. install/start/stop/uninstall through a narrow command seam;
 //! 5. one probe process inside a Windows job object with
 //!    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, a bounded wait and job-accounting

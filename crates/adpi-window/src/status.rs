@@ -61,9 +61,10 @@ pub struct StatusSnapshot {
     pub queue_drops: u64,
     /// Real strategy switches.
     pub strategy_switches: u64,
-    /// Full `metrics.snapshot.counters` map, including `pipeline.injected`
-    /// and `pipeline.direct`. Missing keys are read as zero so an older
-    /// producer that only reports `pipeline.direct` still parses.
+    /// Full `metrics.snapshot.counters` map, including `pipeline.direct`
+    /// and `pipeline.packets`. The real document only carries touched
+    /// counters, so missing keys are read as zero and an untouched counter
+    /// (for example `pipeline.injected`) parses as absent, not as an error.
     #[serde(default)]
     pub counters: BTreeMap<String, u64>,
 }
@@ -292,10 +293,11 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
                 format!("status document has no usable count field 'metrics.snapshot.{name}'")
             })
     };
-    // The real service keeps every named counter in this map, including
-    // `pipeline.injected` and `pipeline.direct`. Preserve it: the live gate
-    // needs a nonzero combined delta between the before/after samples, and
-    // unknown additive counters must not break parsing.
+    // The real service keeps every touched counter in this map
+    // (`pipeline.direct`, `pipeline.packets`, and whichever others fired).
+    // Preserve it: the live gate needs a nonzero combined delta of the two
+    // always-touched counters between the before/after samples, and unknown
+    // additive counters must not break parsing.
     let mut counters = BTreeMap::new();
     if let Some(map) = snapshot.get("counters") {
         let map = map.as_object().ok_or_else(|| {
@@ -370,10 +372,12 @@ mod tests {
                         "p95_micros": 200,
                         "max_micros": 300
                     },
+                    // The real document only carries touched counters, so
+                    // `pipeline.injected` is deliberately absent: it must
+                    // read as zero, not as a parse error.
                     "counters": {
                         "handshake.success": 10,
                         "pipeline.direct": 9,
-                        "pipeline.injected": 2,
                         "pipeline.packets": 11
                     }
                 }
@@ -398,7 +402,9 @@ mod tests {
         assert_eq!(snapshot.queue_drops, 3);
         assert_eq!(snapshot.strategy_switches, 0);
         assert_eq!(snapshot.counter("pipeline.direct"), 9);
-        assert_eq!(snapshot.counter("pipeline.injected"), 2);
+        // Untouched counters are absent from the real document and read as
+        // zero instead of failing the parse.
+        assert_eq!(snapshot.counter("pipeline.injected"), 0);
         assert_eq!(snapshot.counter("pipeline.packets"), 11);
         assert_eq!(snapshot.counter("missing"), 0);
     }

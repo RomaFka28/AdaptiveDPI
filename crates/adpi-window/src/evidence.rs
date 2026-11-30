@@ -231,7 +231,11 @@ pub struct Evidence {
     pub windivert_zip_sha256: String,
     /// Configuration version supplied to the window.
     pub config_version: u64,
-    /// Filter id supplied to the window.
+    /// Filter id recorded from the operator-supplied `--filter-id` input.
+    /// Provenance: the real `adpi-cli status --json` document carries no
+    /// filter id, so evidence cannot observe it from the pipeline; the value
+    /// is bound from the run inputs and validated for shape only. A live gate
+    /// on the observed filter is a known gap for phase 2.
     pub filter_id: String,
     /// Arguments handed to the probe; a bare probe binary cannot run.
     pub probe_args: Vec<String>,
@@ -267,7 +271,9 @@ pub struct RunBinding<'a> {
     pub nonce: &'a str,
     /// Configuration version supplied to the window.
     pub config_version: u64,
-    /// Filter id supplied to the window.
+    /// Operator-supplied filter id bound from the run inputs (never observed
+    /// from the status document, which carries no filter id; see the
+    /// evidence field for the phase-2 gap).
     pub filter_id: &'a str,
     /// Arguments handed to the probe.
     pub probe_args: &'a [String],
@@ -606,15 +612,18 @@ impl Evidence {
                 )));
             }
         }
-        let injected_delta = after
-            .counter("pipeline.injected")
-            .saturating_sub(before.counter("pipeline.injected"));
+        // The real status document only carries touched counters
+        // (`pipeline.direct`, `pipeline.packets`); absent keys read as zero,
+        // so the pass gate sums exactly those two.
+        let packets_delta = after
+            .counter("pipeline.packets")
+            .saturating_sub(before.counter("pipeline.packets"));
         let direct_delta = after
             .counter("pipeline.direct")
             .saturating_sub(before.counter("pipeline.direct"));
-        if injected_delta + direct_delta == 0 {
+        if packets_delta + direct_delta == 0 {
             return Err(invalid(
-                "pipeline.injected + pipeline.direct did not advance between status_before and status_after",
+                "pipeline.packets + pipeline.direct did not advance between status_before and status_after",
             ));
         }
         let sequence = JournalStep::required_sequence();
@@ -1110,8 +1119,10 @@ mod tests {
             fail_open: 0,
             queue_drops: 1,
             strategy_switches: 0,
+            // The real document only carries touched counters
+            // (`pipeline.direct`, `pipeline.packets`); `injected` is
+            // deliberately absent here and reads as zero.
             counters: BTreeMap::from([
-                ("pipeline.injected".to_owned(), 2),
                 ("pipeline.direct".to_owned(), 9),
                 ("pipeline.packets".to_owned(), 11),
             ]),
@@ -1120,8 +1131,8 @@ mod tests {
 
     fn passing_after_snapshot() -> super::StatusSnapshot {
         let mut snapshot = passing_snapshot();
-        snapshot.counters.insert("pipeline.injected".to_owned(), 4);
         snapshot.counters.insert("pipeline.direct".to_owned(), 14);
+        snapshot.counters.insert("pipeline.packets".to_owned(), 12);
         snapshot
     }
 
@@ -1498,28 +1509,32 @@ mod tests {
             .contains("did not advance"));
 
         // Either named counter alone is enough; the gate uses their sum.
-        let mut injected_only = passing();
-        injected_only
+        // Both cases start from the before-probe sample so only one counter
+        // advances.
+        let mut packets_only = passing();
+        packets_only.status_after = Some(passing_snapshot());
+        packets_only
             .status_after
             .as_mut()
             .expect("after")
             .counters
-            .insert("pipeline.direct".to_owned(), 9);
-        assert!(injected_only.validate().is_ok());
+            .insert("pipeline.packets".to_owned(), 12);
+        assert!(packets_only.validate().is_ok());
 
         let mut direct_only = passing();
+        direct_only.status_after = Some(passing_snapshot());
         direct_only
             .status_after
             .as_mut()
             .expect("after")
             .counters
-            .insert("pipeline.injected".to_owned(), 2);
+            .insert("pipeline.direct".to_owned(), 10);
         assert!(direct_only.validate().is_ok());
 
         // A counter that moved backwards cannot fabricate a delta.
         let mut backwards = passing();
         let after = backwards.status_after.as_mut().expect("after");
-        after.counters.insert("pipeline.injected".to_owned(), 1);
+        after.counters.insert("pipeline.packets".to_owned(), 10);
         after.counters.insert("pipeline.direct".to_owned(), 9);
         assert!(backwards.validate().is_err());
     }
