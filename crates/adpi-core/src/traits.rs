@@ -118,6 +118,28 @@ impl HandshakeOutcome {
     }
 }
 
+/// Identifies one concrete domain-probe reservation.
+///
+/// The generation makes an outcome idempotent: expiry already records one
+/// breaker failure, and a late outcome carrying an older token must not record
+/// a second one or remove a newer probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeToken {
+    /// Monotonic probe generation within the domain state.
+    pub generation: u64,
+    /// Absolute probe deadline.
+    pub deadline: Duration,
+}
+
+/// Probe ownership captured while a handshake pin is still alive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowProbeOwnership {
+    /// The concrete domain-probe token, when the flow owned one.
+    pub domain_probe: Option<ProbeToken>,
+    /// The flow was executing the global half-open probe.
+    pub global_probe: bool,
+}
+
 /// Политика превращает поток и его домен в решение.
 pub trait Controller {
     /// Совместимый вход без явного времени.
@@ -185,5 +207,33 @@ pub trait Controller {
         _latency: Duration,
         _now: Duration,
     ) {
+    }
+
+    /// Returns probe ownership for a pinned flow.
+    ///
+    /// The pipeline captures this when it creates the pending handshake. A pin
+    /// can expire before a Timeout outcome is published, and losing that
+    /// ownership would make a planned domain probe look like global
+    /// degradation.
+    fn flow_probe_ownership(&self, _flow: &FlowKey) -> FlowProbeOwnership {
+        FlowProbeOwnership::default()
+    }
+
+    /// Records a handshake outcome with the probe ownership captured earlier.
+    ///
+    /// Default implementation preserves compatibility with controllers that do
+    /// not distinguish domain and global probes.
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_with_probe(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &adpi_model::StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        _ownership: FlowProbeOwnership,
+    ) {
+        self.record_outcome(flow, domain, strategy, outcome, latency, now);
     }
 }

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use adpi_core::selection::{SelectionPolicy, SelectorController};
 use adpi_core::traits::Controller;
-use adpi_core::HandshakeOutcome;
+use adpi_core::{FlowProbeOwnership, HandshakeOutcome, ProbeToken};
 use adpi_model::{AuditCategory, AuditEvent, Decision, DomainName, FlowKey, Protocol, StrategyId};
 use adpi_win::audit::{
     audit_event_id, bound_tail, read_tail, AuditController, AuditLogger, LogSink, PrivacyPolicy,
@@ -234,6 +234,8 @@ struct Counters {
     failures: AtomicUsize,
     successes: AtomicUsize,
     outcomes: AtomicUsize,
+    probe_queries: AtomicUsize,
+    outcome_ownership: Mutex<Vec<FlowProbeOwnership>>,
     decided_at: Mutex<Vec<Duration>>,
     last_success: Mutex<Option<(String, String, Duration)>>,
 }
@@ -308,6 +310,34 @@ impl Controller for RecordingController {
     ) {
         self.counters.outcomes.fetch_add(1, Ordering::Relaxed);
     }
+
+    fn flow_probe_ownership(&self, _flow: &FlowKey) -> FlowProbeOwnership {
+        self.counters.probe_queries.fetch_add(1, Ordering::Relaxed);
+        FlowProbeOwnership {
+            domain_probe: Some(ProbeToken {
+                generation: 7,
+                deadline: Duration::from_secs(1),
+            }),
+            global_probe: false,
+        }
+    }
+
+    fn record_outcome_with_probe(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: &DomainName,
+        _strategy: &StrategyId,
+        _outcome: HandshakeOutcome,
+        _latency: Duration,
+        _now: Duration,
+        ownership: FlowProbeOwnership,
+    ) {
+        self.counters
+            .outcome_ownership
+            .lock()
+            .expect("ownership lock")
+            .push(ownership);
+    }
 }
 
 #[test]
@@ -342,6 +372,44 @@ fn audit_controller_forwards_every_controller_call() {
     assert_eq!(counters.observed.load(Ordering::Relaxed), 1);
     assert_eq!(counters.completed.load(Ordering::Relaxed), 1);
     assert_eq!(counters.failures.load(Ordering::Relaxed), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_controller_forwards_probe_ownership_and_the_timed_out_outcome() {
+    let dir = temp_dir("outcome-ownership");
+    let counters = Arc::new(Counters::default());
+    let inner = RecordingController {
+        counters: Arc::clone(&counters),
+    };
+    let mut adapter = AuditController::new(
+        inner,
+        RollingFileLog::new(&dir, DEFAULT_MAX_LOG_BYTES),
+        MemoryEventLog::default(),
+    );
+    let flow = sample_flow();
+    let domain = DomainName::parse("blocked.example").unwrap();
+    let strategy = StrategyId::new("tls_split");
+
+    let ownership = adapter.flow_probe_ownership(&flow);
+    assert_eq!(ownership.domain_probe.unwrap().generation, 7);
+    adapter.record_outcome_with_probe(
+        &flow,
+        &domain,
+        &strategy,
+        HandshakeOutcome::Timeout,
+        Duration::from_millis(100),
+        Duration::from_secs(2),
+        ownership,
+    );
+
+    assert_eq!(counters.probe_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        *counters.outcome_ownership.lock().expect("ownership lock"),
+        vec![ownership],
+        "the audit decorator must forward captured probe ownership unchanged"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1266,7 +1266,11 @@ handshake_budget_micros = 900
     let policy = build_runtime_policy(&bundle).expect("policy builds");
 
     assert_eq!(policy.selection.max_switches_per_domain_per_hour, 2);
-    assert_eq!(policy.selection.min_dwell, Duration::from_secs(7));
+    assert_eq!(
+        policy.selection.min_dwell,
+        Duration::from_secs(60),
+        "selection_policy clamps the unsafe 7 s dwell to the 60 s safety floor"
+    );
     assert_eq!(policy.pipeline.handshake_budget, Duration::from_micros(900));
 }
 

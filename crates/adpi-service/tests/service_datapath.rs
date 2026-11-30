@@ -15,8 +15,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use adpi_config::{FileConfigStore, SystemClock};
-use adpi_ipc::{Command, ConfigCommand, Request, PROTOCOL_VERSION};
+use adpi_ipc::{Command, ConfigCommand, Request, MAX_FRAME_SIZE, PROTOCOL_VERSION};
 use adpi_service::app::dispatch;
+use adpi_service::app::{DomainSelectionView, SelectionView};
 use adpi_service::{
     App, DataPathAttachError, DataPathOwner, DataPathStatus, ServiceApp, ServiceError,
 };
@@ -59,6 +60,7 @@ struct FakeStatus {
     outcome: Mutex<Option<CloseOutcome>>,
     close_result: CloseOutcome,
     snapshot: Mutex<PolicySnapshot>,
+    selection: Mutex<SelectionView>,
 }
 
 impl FakeStatus {
@@ -74,6 +76,7 @@ impl FakeStatus {
                 version: None,
                 skipped_rules: Vec::new(),
             }),
+            selection: Mutex::new(SelectionView::new(false, Vec::new())),
         }
     }
 
@@ -167,6 +170,29 @@ impl DataPathStatus for FakeStatus {
         let mut snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
         snapshot.version = version;
         snapshot.skipped_rules = policy.skipped_rules;
+        Ok(())
+    }
+
+    fn selection_status(&self) -> Option<SelectionView> {
+        Some(
+            self.selection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+    }
+
+    fn set_auto_switch(&self, enabled: bool) -> Result<(), String> {
+        if self.is_failed() {
+            return Err("the data path is fatally degraded".to_owned());
+        }
+        if !self.open() {
+            return Err("the data path is stopped".to_owned());
+        }
+        self.selection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .auto_switch = enabled;
         Ok(())
     }
 }
@@ -290,6 +316,91 @@ fn attached_status_reports_every_pipeline_field_truthfully() {
     );
 
     app.service_stop().expect("service stops");
+}
+
+#[test]
+fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_doctor() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+    *control
+        .selection
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = SelectionView::new(
+        false,
+        vec![DomainSelectionView {
+            domain: "example.com".to_owned(),
+            active_strategy: Some("tls_split".to_owned()),
+            last_switch_reason: Some("sustained_advantage".to_owned()),
+            switches: 2,
+        }],
+    );
+
+    let enabled = dispatch(
+        app.as_ref(),
+        &request(7, Command::AutoSwitch { enabled: true }),
+    )
+    .result
+    .expect("auto-switch enable succeeds on an attached data path");
+    assert_eq!(enabled["auto_switch"], serde_json::json!(true));
+
+    let snapshot = status(app.as_ref());
+    assert_eq!(
+        snapshot["selection"]["auto_switch"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        snapshot["selection"]["domains"][0]["active_strategy"],
+        serde_json::json!("tls_split")
+    );
+    assert_eq!(
+        snapshot["selection"]["domains"][0]["last_switch_reason"],
+        serde_json::json!("sustained_advantage")
+    );
+    assert_eq!(
+        snapshot["selection"]["domains"][0]["switches"],
+        serde_json::json!(2)
+    );
+
+    let doctor = dispatch(app.as_ref(), &request(8, Command::Doctor))
+        .result
+        .expect("doctor succeeds");
+    let report: adpi_win::doctor::DoctorReport =
+        serde_json::from_value(doctor).expect("doctor shape");
+    let selection = report.selection.expect("attached selector is reported");
+    assert!(selection.auto_switch);
+    assert_eq!(selection.domains[0].domain, "example.com");
+    assert_eq!(
+        selection.domains[0].active_strategy.as_deref(),
+        Some("tls_split")
+    );
+    assert_eq!(
+        selection.domains[0].last_switch_reason.as_deref(),
+        Some("sustained_advantage")
+    );
+
+    let disabled = dispatch(
+        app.as_ref(),
+        &request(9, Command::AutoSwitch { enabled: false }),
+    )
+    .result
+    .expect("auto-switch disable succeeds");
+    assert_eq!(disabled["auto_switch"], serde_json::json!(false));
+    assert_eq!(
+        status(app.as_ref())["selection"]["auto_switch"],
+        serde_json::json!(false)
+    );
+
+    app.service_stop().expect("service stops");
+}
+
+#[test]
+fn auto_switch_is_rejected_without_an_attached_data_path() {
+    let app = ServiceApp::new(None);
+    app.service_start().expect("service starts");
+    let error = dispatch(&app, &request(10, Command::AutoSwitch { enabled: true }))
+        .result
+        .expect_err("there is no selector to enable");
+    assert_eq!(error.code, "auto_switch_unavailable");
 }
 
 #[test]
@@ -685,6 +796,87 @@ fn config_apply_through_an_owner_attachment_reports_the_new_snapshot() {
     assert_eq!(snapshot["applied"], serde_json::json!(true));
     assert_eq!(snapshot["pipeline_version"], serde_json::json!(2));
     assert_eq!(snapshot["config"]["version"], serde_json::json!(2));
+
+    app.service_stop().expect("service stops");
+}
+
+#[test]
+fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+    let long_suffix = "a".repeat(220);
+
+    for (count, near_or_over) in [(250_usize, "near"), (900_usize, "over")] {
+        let domains = (0..count)
+            .map(|index| DomainSelectionView {
+                domain: format!("{index:04}-{long_suffix}.example.com"),
+                active_strategy: Some("tls_split".to_owned()),
+                last_switch_reason: Some("sustained_advantage".to_owned()),
+                switches: 1,
+            })
+            .collect::<Vec<_>>();
+        *control
+            .selection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = SelectionView::new(true, domains);
+
+        let status_value = dispatch(app.as_ref(), &request(20, Command::Status))
+            .result
+            .expect("status succeeds");
+        let status_bytes = serde_json::to_vec(&status_value).expect("status serializes");
+        assert!(
+            status_bytes.len() < MAX_FRAME_SIZE,
+            "{near_or_over} status is {} bytes",
+            status_bytes.len()
+        );
+        assert_eq!(
+            status_value["selection"]["total_domains"],
+            serde_json::json!(count)
+        );
+        assert_eq!(
+            status_value["selection"]["truncated"],
+            serde_json::json!(true)
+        );
+        assert!(
+            status_value["selection"]["domains"]
+                .as_array()
+                .expect("domains array")
+                .len()
+                < count
+        );
+
+        let doctor_value = dispatch(app.as_ref(), &request(21, Command::Doctor))
+            .result
+            .expect("doctor succeeds");
+        let doctor_bytes = serde_json::to_vec(&doctor_value).expect("doctor serializes");
+        assert!(
+            doctor_bytes.len() < MAX_FRAME_SIZE,
+            "{near_or_over} doctor is {} bytes",
+            doctor_bytes.len()
+        );
+        let report: adpi_win::doctor::DoctorReport =
+            serde_json::from_value(doctor_value).expect("doctor shape");
+        let selection = report.selection.expect("selection is reported");
+        assert_eq!(selection.total_domains, count);
+        assert!(selection.truncated);
+        assert!(selection.domains.len() < count);
+
+        let confirmation = dispatch(
+            app.as_ref(),
+            &request(22, Command::AutoSwitch { enabled: true }),
+        )
+        .result
+        .expect("auto-switch succeeds");
+        assert_eq!(
+            confirmation["selection"]["total_domains"],
+            serde_json::json!(count)
+        );
+        assert_eq!(
+            confirmation["selection"]["domains"],
+            serde_json::json!([]),
+            "the mutation confirmation must not echo the domain list"
+        );
+    }
 
     app.service_stop().expect("service stops");
 }

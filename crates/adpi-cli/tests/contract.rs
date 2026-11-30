@@ -668,6 +668,83 @@ fn non_doctor_commands_render_operator_text_unless_json_is_requested() {
 }
 
 #[test]
+fn auto_switch_is_an_explicit_enable_or_disable_command() {
+    let enable = parse(["adpi", "auto-switch", "enable"]).unwrap();
+    assert_eq!(enable.command, CliCommand::AutoSwitch { enabled: true });
+    assert_eq!(
+        enable.to_request().unwrap().command,
+        Command::AutoSwitch { enabled: true }
+    );
+
+    let disable = parse(["adpi", "auto-switch", "disable"]).unwrap();
+    assert_eq!(
+        disable.to_request().unwrap().command,
+        Command::AutoSwitch { enabled: false }
+    );
+
+    assert!(parse(["adpi", "auto-switch"]).is_err());
+    assert!(parse(["adpi", "auto-switch", "on"]).is_err());
+    assert!(parse(["adpi", "auto-switch", "enable", "extra"]).is_err());
+}
+
+#[test]
+fn status_renders_active_strategy_and_last_switch_reason() {
+    let cli = parse(["adpi", "status"]).unwrap();
+    let mut transport = FixedReplyTransport::success(serde_json::json!({
+        "service": "AdaptiveDPI",
+        "state": "running",
+        "selection": {
+            "auto_switch": true,
+            "domains": [{
+                "domain": "example.com",
+                "active_strategy": "tls_split",
+                "last_switch_reason": "sustained_advantage",
+                "switches": 2
+            }]
+        }
+    }));
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(
+        result.stdout.contains("selection: auto_switch=true"),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result.stdout.contains(
+            "example.com: strategy=tls_split last_switch_reason=sustained_advantage switches=2"
+        ),
+        "{}",
+        result.stdout
+    );
+}
+
+#[test]
+fn auto_switch_text_output_reports_the_gate() {
+    let cli = parse(["adpi", "auto-switch", "enable"]).unwrap();
+    let mut transport = FixedReplyTransport::success(serde_json::json!({
+        "auto_switch": true,
+        "selection": { "auto_switch": true, "domains": [] }
+    }));
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(
+        result.stdout.contains("auto_switch: true"),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result.stdout.contains("selection: auto_switch=true"),
+        "{}",
+        result.stdout
+    );
+}
+
+#[test]
 fn domains_list_renders_a_domain_table() {
     let cli = parse(["adpi", "domains", "add", "*.wild.example"]).unwrap();
     let mut transport = FixedReplyTransport::success(serde_json::json!({
@@ -944,10 +1021,15 @@ fn process_exit_codes_follow_the_documented_contract() {
 
     let help = run(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("exit codes"), "{help_text}");
     assert!(
-        String::from_utf8_lossy(&help.stdout).contains("exit codes"),
-        "{}",
-        String::from_utf8_lossy(&help.stdout)
+        help_text.contains("production data path attaches the packet pipeline"),
+        "composition help must describe the attached production pipeline: {help_text}"
+    );
+    assert!(
+        help_text.contains("control_only") && help_text.contains("not_attached"),
+        "composition help must name the control-only and standalone exceptions: {help_text}"
     );
     assert!(help.stderr.is_empty());
 

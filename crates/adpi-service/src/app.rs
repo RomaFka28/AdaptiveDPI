@@ -24,7 +24,8 @@ use adpi_ipc::{
 use adpi_model::DomainName;
 use adpi_win::audit::{bound_tail, read_tail, LOG_TAIL_MAX_BYTES};
 use adpi_win::doctor::{
-    ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, ServiceCheck,
+    ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, SelectionCheck,
+    SelectionDomainCheck, ServiceCheck,
 };
 use adpi_win::metrics::LocalMetrics;
 #[cfg(windows)]
@@ -84,6 +85,7 @@ pub fn command_requires_admin(command: &Command) -> bool {
             | Command::Domains(DomainCommand::Add(_) | DomainCommand::Remove(_))
             | Command::Pause
             | Command::Resume
+            | Command::AutoSwitch { .. }
             | Command::Shutdown
     )
 }
@@ -178,6 +180,22 @@ pub trait DataPathStatus: Send + Sync {
     ) -> Result<(), String> {
         Err("this data path has no live policy writer".to_owned())
     }
+
+    /// Returns the last adaptive-selection snapshot, when the data path has one.
+    ///
+    /// Fake or control-only data paths return None: status must not invent an
+    /// active strategy for traffic they never carried.
+    fn selection_status(&self) -> Option<SelectionView> {
+        None
+    }
+
+    /// Enables or disables adaptive outcome recording.
+    ///
+    /// The default refuses, so a double cannot silently claim to have enabled
+    /// adaptation it does not implement.
+    fn set_auto_switch(&self, _enabled: bool) -> Result<(), String> {
+        Err("this data path has no adaptive selector".to_owned())
+    }
 }
 
 #[cfg(windows)]
@@ -237,6 +255,31 @@ impl DataPathStatus for DataPathControl {
     ) -> Result<(), String> {
         DataPathControl::replace_policy(self, policy, version).map_err(|error| error.to_string())
     }
+
+    fn selection_status(&self) -> Option<SelectionView> {
+        let selection = DataPathControl::selection_status(self);
+        Some(SelectionView::new(
+            selection.auto_switch,
+            selection
+                .domains
+                .into_iter()
+                .map(|domain| DomainSelectionView {
+                    domain: domain.domain.as_str().to_owned(),
+                    active_strategy: domain
+                        .active_strategy
+                        .map(|strategy| strategy.as_str().to_owned()),
+                    last_switch_reason: domain
+                        .last_switch_reason
+                        .map(|reason| reason.label().to_owned()),
+                    switches: domain.switches,
+                })
+                .collect(),
+        ))
+    }
+
+    fn set_auto_switch(&self, enabled: bool) -> Result<(), String> {
+        DataPathControl::set_auto_switch(self, enabled).map_err(|error| error.to_string())
+    }
 }
 
 /// Владелец packet thread, который сервис обязан остановить до Stopped.
@@ -279,6 +322,8 @@ pub trait App: Send + Sync {
     fn pause(&self) -> AppResult;
     /// Выключает maintenance direct mode.
     fn resume(&self) -> AppResult;
+    /// Включает или выключает автоматическую запись handshake-исходов.
+    fn auto_switch(&self, enabled: bool) -> AppResult;
     /// Проверяет стратегию домена.
     fn probe(&self, domain: &str) -> AppResult;
     /// Возвращает последние строки локального лога.
@@ -441,6 +486,7 @@ pub fn dispatch_for(app: &dyn App, request: &Request, authority: Authority) -> R
         Command::Domains(command) => app.domains(command),
         Command::Pause => app.pause(),
         Command::Resume => app.resume(),
+        Command::AutoSwitch { enabled } => app.auto_switch(*enabled),
         Command::Probe(domain) => app.probe(domain),
         Command::LogTail { lines } => app.log_tail(*lines),
         Command::Shutdown => app.shutdown(),
@@ -586,6 +632,14 @@ impl App for FakeApp {
         Ok(json!({ "paused": false }))
     }
 
+    fn auto_switch(&self, enabled: bool) -> AppResult {
+        self.record(format!("auto_switch:{enabled}"));
+        Ok(json!({
+            "auto_switch": enabled,
+            "selection": { "auto_switch": enabled, "domains": [] },
+        }))
+    }
+
     fn probe(&self, domain: &str) -> AppResult {
         self.record(format!("probe:{domain}"));
         if domain == "denied.example" {
@@ -687,6 +741,109 @@ struct PipelineReport {
     fatal: bool,
     snapshot_version: Option<u64>,
     skipped_rules: Vec<String>,
+    selection: Option<SelectionView>,
+}
+
+/// Maximum domain rows returned in a status/doctor selection snapshot.
+pub const SELECTION_STATUS_MAX_DOMAINS: usize = 64;
+/// Soft byte budget for the serialized selection domain rows.
+pub const SELECTION_STATUS_MAX_BYTES: usize = 16 * 1024;
+
+/// Serialisable selection state for status and doctor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionView {
+    /// True, only after an explicit admin auto-switch enable command.
+    pub auto_switch: bool,
+    /// Active strategy and last switch reason per known domain.
+    pub domains: Vec<DomainSelectionView>,
+    /// Number of domains before bounding.
+    pub total_domains: usize,
+    /// True when domain rows were omitted to fit the IPC frame.
+    pub truncated: bool,
+}
+
+/// One domain's active strategy and last switch reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainSelectionView {
+    /// Canonical domain name.
+    pub domain: String,
+    /// Active strategy; None means direct or not selected yet.
+    pub active_strategy: Option<String>,
+    /// Machine label of the last adaptive switch reason.
+    pub last_switch_reason: Option<String>,
+    /// Number of real adaptive switches for this domain state.
+    pub switches: u64,
+}
+
+impl SelectionView {
+    /// Builds a view that knows the unbounded total.
+    pub fn new(auto_switch: bool, domains: Vec<DomainSelectionView>) -> Self {
+        let total_domains = domains.len();
+        Self {
+            auto_switch,
+            domains,
+            total_domains,
+            truncated: false,
+        }
+    }
+
+    /// Bounds domain rows by count and approximate serialized bytes.
+    ///
+    /// The 64 KiB IPC frame must never be filled by selection diagnostics. The
+    /// caller keeps the total and a truncated flag, so operators can tell that
+    /// the list is partial instead of seeing a schema error.
+    fn bounded(mut self) -> Self {
+        let total = self.domains.len();
+        self.total_domains = total;
+        self.truncated = false;
+        let mut kept = Vec::new();
+        let mut used = 0_usize;
+        for domain in self.domains.drain(..) {
+            let cost = domain.domain.len()
+                + domain.active_strategy.as_deref().map_or(0, str::len)
+                + domain.last_switch_reason.as_deref().map_or(0, str::len)
+                + 96;
+            if kept.len() >= SELECTION_STATUS_MAX_DOMAINS
+                || used.saturating_add(cost) > SELECTION_STATUS_MAX_BYTES
+            {
+                self.truncated = true;
+                break;
+            }
+            used += cost;
+            kept.push(domain);
+        }
+        self.domains = kept;
+        self
+    }
+
+    /// Renders the selection snapshot as the stable status/doctor JSON shape.
+    fn to_json(&self) -> Value {
+        json!({
+            "auto_switch": self.auto_switch,
+            "domains": self
+                .domains
+                .iter()
+                .map(|domain| json!({
+                    "domain": domain.domain,
+                    "active_strategy": domain.active_strategy,
+                    "last_switch_reason": domain.last_switch_reason,
+                    "switches": domain.switches,
+                }))
+                .collect::<Vec<_>>(),
+            "total_domains": self.total_domains,
+            "truncated": self.truncated,
+        })
+    }
+
+    /// Renders only the admin confirmation summary, never the domain list.
+    fn summary_json(&self) -> Value {
+        json!({
+            "auto_switch": self.auto_switch,
+            "domains": [],
+            "total_domains": self.total_domains,
+            "truncated": self.total_domains > 0,
+        })
+    }
 }
 
 /// Единый fatal predicate для status, startup и stop.
@@ -1131,6 +1288,7 @@ impl ServiceApp {
                     fatal: false,
                     snapshot_version: None,
                     skipped_rules: Vec::new(),
+                    selection: None,
                 };
             };
             (
@@ -1142,6 +1300,7 @@ impl ServiceApp {
             )
         };
         let status = status.as_ref();
+        let selection = status.selection_status().map(SelectionView::bounded);
         let policy = status.policy_snapshot();
         let snapshot_version = policy.version.or(fallback_version);
         let skipped_rules = policy.skipped_rules;
@@ -1158,6 +1317,7 @@ impl ServiceApp {
                 fatal: true,
                 snapshot_version,
                 skipped_rules,
+                selection: selection.clone(),
             };
         }
         if control_only {
@@ -1168,6 +1328,7 @@ impl ServiceApp {
                 fatal: false,
                 snapshot_version,
                 skipped_rules,
+                selection: selection.clone(),
             };
         }
         let outcome = status.close_outcome();
@@ -1180,6 +1341,7 @@ impl ServiceApp {
                 fatal,
                 snapshot_version,
                 skipped_rules,
+                selection: selection.clone(),
             };
         }
         if status.is_closing() && outcome.is_none() && !status.is_open() {
@@ -1190,6 +1352,7 @@ impl ServiceApp {
                 fatal: false,
                 snapshot_version,
                 skipped_rules,
+                selection: selection.clone(),
             };
         }
         if let Some(outcome) = outcome {
@@ -1201,6 +1364,7 @@ impl ServiceApp {
                     fatal,
                     snapshot_version,
                     skipped_rules,
+                    selection: selection.clone(),
                 }
             } else {
                 PipelineReport {
@@ -1210,6 +1374,7 @@ impl ServiceApp {
                     fatal,
                     snapshot_version,
                     skipped_rules,
+                    selection: selection.clone(),
                 }
             };
         }
@@ -1227,6 +1392,7 @@ impl ServiceApp {
                 fatal,
                 snapshot_version,
                 skipped_rules,
+                selection: selection.clone(),
             }
         } else {
             // A normal close may have recorded its outcome between the reads.
@@ -1239,6 +1405,7 @@ impl ServiceApp {
                         fatal,
                         snapshot_version,
                         skipped_rules,
+                        selection: selection.clone(),
                     }
                 } else {
                     PipelineReport {
@@ -1248,6 +1415,7 @@ impl ServiceApp {
                         fatal,
                         snapshot_version,
                         skipped_rules,
+                        selection: selection.clone(),
                     }
                 };
             }
@@ -1259,6 +1427,7 @@ impl ServiceApp {
                     fatal: false,
                     snapshot_version,
                     skipped_rules,
+                    selection: selection.clone(),
                 };
             }
             PipelineReport {
@@ -1270,6 +1439,7 @@ impl ServiceApp {
                 fatal: true,
                 snapshot_version,
                 skipped_rules,
+                selection: selection.clone(),
             }
         }
     }
@@ -1394,6 +1564,7 @@ impl ServiceApp {
             "fatal": report.fatal,
             "pipeline_version": report.snapshot_version,
             "skipped_rules": report.skipped_rules,
+            "selection": report.selection.as_ref().map(SelectionView::to_json),
             "metrics": {
                 "scope": scope,
                 "driver_composition": driver_composition,
@@ -1538,12 +1709,28 @@ impl App for ServiceApp {
         } else {
             ConfigCheck::Unknown
         };
+        let selection = self.pipeline_report().selection.map(|view| SelectionCheck {
+            auto_switch: view.auto_switch,
+            total_domains: view.total_domains,
+            truncated: view.truncated,
+            domains: view
+                .domains
+                .into_iter()
+                .map(|domain| SelectionDomainCheck {
+                    domain: domain.domain,
+                    active_strategy: domain.active_strategy,
+                    last_switch_reason: domain.last_switch_reason,
+                    switches: domain.switches,
+                })
+                .collect(),
+        });
         let report = DoctorReport {
             service,
             driver: DriverCheck::Unknown,
             config,
             conflicts: ConflictReport::default(),
             fail_open: FailOpenCheck::Unknown,
+            selection,
         };
         serde_json::to_value(report)
             .map_err(|_| error("internal", "doctor report serialization failed"))
@@ -1751,6 +1938,39 @@ impl App for ServiceApp {
             None => self.service_resume().map_err(Self::lifecycle_error)?,
         }
         Ok(self.status_with_maintenance(scope))
+    }
+
+    /// Explicit admin gate for adaptive switching.
+    ///
+    /// Enabling requires an attached, non-fatal data path whose selector can
+    /// actually consume outcomes. The value never comes from config: a config
+    /// apply replaces the policy snapshot but must not turn adaptation on.
+    fn auto_switch(&self, enabled: bool) -> AppResult {
+        let report = self.pipeline_report();
+        if report.pipeline != "attached" || report.fatal {
+            return Err(error(
+                "auto_switch_unavailable",
+                "automatic switching can be enabled only while a healthy data path is attached",
+            ));
+        }
+        let status = self.attached_status().ok_or_else(|| {
+            error(
+                "auto_switch_unavailable",
+                "the attached data path has no adaptive selector",
+            )
+        })?;
+        status
+            .set_auto_switch(enabled)
+            .map_err(|message| error("auto_switch_failed", message))?;
+        self.record(format!(
+            "auto-switch {}",
+            if enabled { "enabled" } else { "disabled" }
+        ));
+        let selection = status.selection_status();
+        Ok(json!({
+            "auto_switch": enabled,
+            "selection": selection.as_ref().map(SelectionView::summary_json),
+        }))
     }
 
     fn probe(&self, domain: &str) -> AppResult {

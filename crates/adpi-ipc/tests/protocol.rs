@@ -20,6 +20,8 @@ fn request_round_trips_every_command() {
         )),
         Command::Pause,
         Command::Resume,
+        Command::AutoSwitch { enabled: true },
+        Command::AutoSwitch { enabled: false },
         Command::Probe("example.com".to_owned()),
         Command::LogTail { lines: 100 },
         Command::Shutdown,
@@ -68,6 +70,20 @@ fn config_apply_v2_wire_shape_is_stable() {
         Command::Config(adpi_ipc::proto::ConfigCommand::Apply("config".to_owned()))
     );
     assert_eq!(request.to_json().unwrap(), json);
+}
+
+#[test]
+fn auto_switch_wire_shape_is_stable_and_explicit() {
+    let json = r#"{"version":2,"request_id":1,"command":{"auto-switch":{"enabled":true}}}"#;
+    let request = Request::from_json(json).unwrap();
+    assert_eq!(request.command, Command::AutoSwitch { enabled: true });
+    assert_eq!(request.to_json().unwrap(), json);
+
+    let disabled = r#"{"version":2,"request_id":2,"command":{"auto-switch":{"enabled":false}}}"#;
+    assert_eq!(
+        Request::from_json(disabled).unwrap().command,
+        Command::AutoSwitch { enabled: false }
+    );
 }
 
 #[test]

@@ -30,6 +30,11 @@
 //! дедлайн которой записан в самом pin: позднее завершение старого потока не
 //! должно снимать токен новой пробы, выданной после cooldown.
 //!
+//! Наблюдённый pipeline-ом HandshakeOutcome приходит в record_outcome и только
+//! там превращается в success/failure для EWMA, Wilson bound, серии отказов и
+//! breaker'ов. Пока администратор явно не включил auto_switch, исходы
+//! игнорируются: конфигурация не может включить адаптацию молча.
+//!
 //! # Историческая справка: снятые review-находки
 //!
 //! Третий независимый review (отчёт вокруг 1e3f2c3) перечислял три concern'а,
@@ -40,13 +45,14 @@
 //! M10 (quarantine).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 
 use crate::metric_names::STRATEGY_SWITCH_METRIC;
-use crate::traits::{Controller, MetricsDebug};
+use crate::traits::{Controller, FlowProbeOwnership, HandshakeOutcome, MetricsDebug};
 
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
@@ -80,6 +86,138 @@ pub const DEFAULT_DOMAIN_CAPACITY: usize = 4_096;
 /// Домен, по которому не было решений или исходов дольше этого срока,
 /// удаляется: история нужна для адаптации, а не для вечного хранения.
 pub const DEFAULT_DOMAIN_TTL: Duration = Duration::from_secs(3_600);
+
+/// Причина последней настоящей смены стратегии домена.
+///
+/// Начальный выбор кандидата и починка списка после смены конфигурации
+/// сменой не считаются и причины не получают.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchReason {
+    /// Текущая стратегия была заблокирована breaker'ом, и выбран лучший
+    /// доступный кандидат (recovering-переход).
+    BreakerRecovery,
+    /// Кандидат доказал устойчивое преимущество над текущей стратегией
+    /// сверх hysteresis при истёкшем dwell time.
+    SustainedAdvantage,
+}
+
+impl SwitchReason {
+    /// Возвращает машинное имя причины для status/doctor.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BreakerRecovery => "breaker_recovery",
+            Self::SustainedAdvantage => "sustained_advantage",
+        }
+    }
+}
+
+/// Наблюдаемое состояние выбора одного домена.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainSelection {
+    /// Домен, к которому относится состояние.
+    pub domain: DomainName,
+    /// Активная стратегия домена; None, пока домен не выбрал кандидата.
+    pub active_strategy: Option<StrategyId>,
+    /// Причина последней настоящей смены стратегии.
+    pub last_switch_reason: Option<SwitchReason>,
+    /// Число настоящих смен стратегии за всё время жизни состояния.
+    pub switches: u64,
+}
+
+/// Снимок адаптивного выбора для status/doctor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectionStatus {
+    /// True, только когда администратор явно включил автоматические смены.
+    pub auto_switch: bool,
+    /// Состояния доменов в детерминированном порядке.
+    pub domains: Vec<DomainSelection>,
+}
+
+#[derive(Debug, Default)]
+struct PublishedSelection {
+    generation: u64,
+    status: SelectionStatus,
+}
+
+/// Потокобезопасный снимок выбора, разделяемый data path и control plane.
+///
+/// Селектор живёт в packet thread и не является Send; контроллер публикует
+/// сюда последний снимок активных стратегий и причин смен, а сервис читает
+/// его для status/doctor. Переключатель auto_switch — обычный atomic: его
+/// меняет только явная административная команда, не RuntimePolicy.
+#[derive(Debug)]
+pub struct SelectionRuntime {
+    auto_switch: AtomicBool,
+    published: Mutex<PublishedSelection>,
+}
+
+impl SelectionRuntime {
+    /// Создаёт runtime с выключенным автоматическим переключением.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            auto_switch: AtomicBool::new(false),
+            published: Mutex::new(PublishedSelection::default()),
+        }
+    }
+
+    /// Возвращает текущее состояние административного переключателя.
+    #[must_use]
+    pub fn auto_switch(&self) -> bool {
+        self.auto_switch.load(Ordering::SeqCst)
+    }
+
+    /// Включает или выключает запись handshake-исходов в селектор.
+    ///
+    /// Вызывается только из явной административной команды. Значение не
+    /// приходит из конфигурации и не выводится из RuntimePolicy.
+    pub fn set_auto_switch(&self, enabled: bool) {
+        self.auto_switch.store(enabled, Ordering::SeqCst);
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        published.status.auto_switch = enabled;
+    }
+
+    /// Возвращает последний опубликованный снимок выбора.
+    #[must_use]
+    pub fn status(&self) -> SelectionStatus {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status
+            .clone()
+    }
+
+    fn needs_publish(&self, generation: u64) -> bool {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+            != generation
+    }
+
+    fn publish(&self, generation: u64, status: SelectionStatus) {
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        published.generation = generation;
+        published.status = status;
+        // The admin gate can change between snapshot construction and this
+        // lock. The atomic is authoritative, so status never reports a stale
+        // flag that disagrees with the controller's record_outcome gate.
+        published.status.auto_switch = self.auto_switch.load(Ordering::SeqCst);
+    }
+}
+
+impl Default for SelectionRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Настройки адаптивного выбора стратегии.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -175,6 +313,13 @@ pub struct Selector {
     /// Порт без Send/Sync (R3): production LocalMetrics потокобезопасен, а
     /// существующие Rc-based FakeMetrics и конструкторы остаются рабочими.
     metrics: Option<Arc<dyn MetricsDebug>>,
+    /// Версия наблюдаемого снимка выбора.
+    ///
+    /// Растёт только при изменении активной стратегии или состава доменов.
+    /// Контроллер публикует снимок в [SelectionRuntime] лишь тогда, когда
+    /// generation разошлась с опубликованной, поэтому горячий путь не копирует
+    /// все домены на каждом пакете.
+    status_generation: u64,
 }
 
 impl Selector {
@@ -202,6 +347,7 @@ impl Selector {
             pins: HashMap::new(),
             last_now: Duration::ZERO,
             metrics,
+            status_generation: 1,
         }
     }
 
@@ -223,6 +369,38 @@ impl Selector {
         self.global.set_config(policy.global_breaker);
         for state in self.domains.values_mut() {
             state.set_policy(policy);
+        }
+        self.bump_status_generation();
+    }
+
+    /// Возвращает версию наблюдаемого снимка выбора.
+    #[must_use]
+    pub const fn status_generation(&self) -> u64 {
+        self.status_generation
+    }
+
+    fn bump_status_generation(&mut self) {
+        self.status_generation = self.status_generation.wrapping_add(1);
+    }
+
+    /// Возвращает снимок активных стратегий и причин смен.
+    ///
+    /// Значение строится только по запросу (status/doctor или смена активной
+    /// стратегии), а не на каждом пакете. Домены отсортированы BTreeMap.
+    #[must_use]
+    pub fn selection_status(&self, auto_switch: bool) -> SelectionStatus {
+        SelectionStatus {
+            auto_switch,
+            domains: self
+                .domains
+                .iter()
+                .map(|(domain, state)| DomainSelection {
+                    domain: domain.clone(),
+                    active_strategy: state.current().cloned(),
+                    last_switch_reason: state.last_switch_reason(),
+                    switches: state.switches(),
+                })
+                .collect(),
         }
     }
 
@@ -250,6 +428,20 @@ impl Selector {
             .get(flow)
             .filter(|pin| self.last_now.saturating_sub(pin.last_seen) < self.policy.pin_ttl)
             .map(|pin| &pin.strategy)
+    }
+
+    /// Возвращает владение пробами для привязанного потока.
+    ///
+    /// Конкретный токен доменной пробы и признак глобальной пробы фиксируются
+    /// pipeline-ом при создании handshake: исход может прийти после истечения
+    /// pin, и тогда потеря владения не должна превращать доменную пробу в
+    /// глобальную деградацию или снимать более новую пробу.
+    #[must_use]
+    pub fn pin_probe_ownership(&self, flow: &FlowKey) -> Option<FlowProbeOwnership> {
+        self.pins.get(flow).map(|pin| FlowProbeOwnership {
+            domain_probe: pin.domain_probe.map(ProbeOwnership::token),
+            global_probe: pin.global_probe.is_some(),
+        })
     }
 
     /// Удаляет состояние доменов, истёкших по TTL, и освобождает место под cap.
@@ -301,6 +493,62 @@ impl Selector {
         self.domains.remove(domain);
     }
 
+    /// Приводит состояния доменов в соответствие с новым набором кандидатов.
+    ///
+    /// Домен без кандидатов удаляется вместе с pins и историей: держать его
+    /// active стратегию, которую config apply больше не разрешает, нельзя.
+    /// Оставшиеся домены проходят обычный ensure_candidates, который чинит
+    /// исчезнувшую активную стратегию и сбрасывает устаревшую причину смены.
+    /// Вызывается только на config apply, не на горячем пути решения.
+    pub fn reconcile_candidates(
+        &mut self,
+        candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
+        now: Duration,
+    ) {
+        let removed: Vec<DomainName> = self
+            .domains
+            .keys()
+            .filter(|domain| {
+                candidates
+                    .get(*domain)
+                    .is_none_or(|strategies| strategies.is_empty())
+            })
+            .cloned()
+            .collect();
+        let removed_any = !removed.is_empty();
+        for domain in removed {
+            self.evict_domain(&domain);
+        }
+
+        // Repair only domains that already exist. A configured domain with no
+        // traffic yet is created lazily by its first decision, so a large config
+        // apply cannot evict active domains through domain_capacity.
+        let existing: Vec<(DomainName, Vec<StrategyId>)> = self
+            .domains
+            .keys()
+            .filter_map(|domain| {
+                candidates
+                    .get(domain)
+                    .filter(|strategies| !strategies.is_empty())
+                    .map(|strategies| (domain.clone(), strategies.clone()))
+            })
+            .collect();
+        let mut repaired_any = false;
+        for (domain, strategies) in existing {
+            let Some(state) = self.domains.get_mut(&domain) else {
+                continue;
+            };
+            state.touch(now);
+            let before = state.current().cloned();
+            state.ensure_candidates(&strategies, now);
+            repaired_any |= before != state.current().cloned();
+        }
+
+        if removed_any || repaired_any {
+            self.bump_status_generation();
+        }
+    }
+
     /// Возвращает состояние домена, создавая его при необходимости.
     ///
     /// Создание не расходует бюджет: первый кандидат становится исходной
@@ -312,16 +560,31 @@ impl Selector {
         now: Duration,
     ) -> &mut DomainState {
         let policy = self.policy;
-        if !self.domains.contains_key(domain) {
+        let created = !self.domains.contains_key(domain);
+        if created {
             self.prune_domains(now);
+            self.bump_status_generation();
         }
-        let state = self
-            .domains
-            .entry(domain.clone())
-            .or_insert_with(|| DomainState::new(domain.clone(), &[], policy, now));
-        state.touch(now);
-        state.ensure_candidates(candidates, now);
-        state
+        let repaired = {
+            let state = self
+                .domains
+                .entry(domain.clone())
+                .or_insert_with(|| DomainState::new(domain.clone(), &[], policy, now));
+            state.touch(now);
+            let before = state.current().cloned();
+            state.ensure_candidates(candidates, now);
+            before != state.current().cloned()
+        };
+        if repaired {
+            // Config apply may remove the active strategy from the candidate
+            // list. The repair in ensure_candidates is not a switch, but the
+            // published active strategy would otherwise stay stale until the
+            // next adaptive switch.
+            self.bump_status_generation();
+        }
+        self.domains
+            .get_mut(domain)
+            .expect("domain state exists after ensure_domain")
     }
 
     /// Принимает решение по пакету потока.
@@ -352,8 +615,32 @@ impl Selector {
         candidates: &[StrategyId],
         now: Duration,
     ) -> Decision {
+        self.decide_adaptive(flow, domain, candidates, now, true)
+    }
+
+    /// Принимает решение с явным режимом адаптации.
+    ///
+    /// adaptive=false keeps the explicitly selected current strategy and never
+    /// promotes a candidate from historical scores. A blocked or half-open
+    /// breaker still yields Direct: the safety cutoff is not an adaptive switch.
+    /// [Self::decide] keeps the adaptive behaviour for direct users and tests;
+    /// SelectorController passes the live admin gate here.
+    pub fn decide_adaptive(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        candidates: &[StrategyId],
+        now: Duration,
+        adaptive: bool,
+    ) -> Decision {
         let before = self.switch_count(domain);
-        let decision = self.decide_flow(flow, domain, candidates, now);
+        let decision = self.decide_flow(flow, domain, candidates, now, adaptive);
+        // A new domain is bumped by ensure_domain. A decision for an unknown
+        // domain without candidates returns Direct before any state exists, so
+        // it must not publish a snapshot on every handshake.
+        if self.switch_count(domain) != before {
+            self.bump_status_generation();
+        }
         self.publish_switches(domain, before);
         decision
     }
@@ -365,6 +652,7 @@ impl Selector {
         domain: &DomainName,
         candidates: &[StrategyId],
         now: Duration,
+        adaptive: bool,
     ) -> Decision {
         self.last_now = now;
 
@@ -418,7 +706,11 @@ impl Selector {
         let policy = self.policy;
         let (decision, domain_probe) = {
             let state = self.ensure_domain(domain, candidates, now);
-            let decision = state.choose_decision(candidates, &policy, now);
+            let decision = if adaptive {
+                state.choose_decision(candidates, &policy, now)
+            } else {
+                state.stable_decision(now)
+            };
             let ownership = match &decision {
                 Decision::Probe(strategy) => state.probe_ownership(strategy),
                 Decision::Apply(_) | Decision::Direct | Decision::Quarantine(_) => None,
@@ -624,6 +916,38 @@ impl Selector {
         self.record_failure_internal(domain, strategy, latency, now, count_global);
     }
 
+    /// Учитывает исход вместе с токеном пробы, зафиксированным pipeline-ом.
+    ///
+    /// Доменный probe-исход проходит через observe_owned: истёкшая или более
+    /// новая проба не меняет breaker и не снимается поздним исходом.
+    fn record_outcome_owned(
+        &mut self,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        ownership: FlowProbeOwnership,
+    ) {
+        if let Some(state) = self.domains.get_mut(domain) {
+            if state.score(strategy).is_some() {
+                let attempt = if outcome.is_success() {
+                    AttemptOutcome::Success
+                } else {
+                    AttemptOutcome::Failure
+                };
+                state.observe_owned(strategy, attempt, latency, now, ownership.domain_probe);
+            }
+            state.touch(now);
+        }
+
+        if outcome.is_success() {
+            self.global.record_success(now);
+        } else if ownership.global_probe || ownership.domain_probe.is_none() {
+            self.global.record_failure(now);
+        }
+    }
+
     fn record_failure_internal(
         &mut self,
         domain: &DomainName,
@@ -674,32 +998,68 @@ pub struct SelectorController {
     selector: Mutex<Selector>,
     candidates: Mutex<BTreeMap<DomainName, Vec<StrategyId>>>,
     last_now: Mutex<Option<Duration>>,
+    runtime: Arc<SelectionRuntime>,
 }
 
 impl SelectorController {
     /// Создаёт adapter с точным сопоставлением домен и кандидатов.
+    ///
+    /// Автоматическая запись исходов выключена до явного
+    /// [SelectorController::set_auto_switch]; конструктор сохраняет прежнее
+    /// безопасное поведение для тестов и старых композиций.
     #[must_use]
     pub fn new(policy: SelectionPolicy, candidates: BTreeMap<DomainName, Vec<StrategyId>>) -> Self {
-        Self::build(policy, candidates, None)
+        Self::build(policy, candidates, None, Arc::new(SelectionRuntime::new()))
     }
 
     /// Создаёт adapter, который публикует strategy.switches из селектора.
     ///
-    /// Opt-in путь нужен будущей production-композиции: конструктор по
-    /// умолчанию остаётся без приёмника метрик.
+    /// Opt-in путь нужен production-композиции: конструктор по умолчанию
+    /// остаётся без приёмника метрик.
     #[must_use]
     pub fn with_metrics(
         policy: SelectionPolicy,
         candidates: BTreeMap<DomainName, Vec<StrategyId>>,
         metrics: Arc<dyn MetricsDebug>,
     ) -> Self {
-        Self::build(policy, candidates, Some(metrics))
+        Self::build(
+            policy,
+            candidates,
+            Some(metrics),
+            Arc::new(SelectionRuntime::new()),
+        )
+    }
+
+    /// Создаёт adapter с общим runtime для status/doctor и admin-переключателя.
+    ///
+    /// Runtime — единственная точка, через которую control plane видит
+    /// активные стратегии и включает auto_switch. Сам селектор остаётся в
+    /// packet thread и по-прежнему не является Send.
+    #[must_use]
+    pub fn with_runtime(
+        policy: SelectionPolicy,
+        candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+        runtime: Arc<SelectionRuntime>,
+    ) -> Self {
+        Self::build(policy, candidates, None, runtime)
+    }
+
+    /// Создаёт adapter с метриками и общим runtime.
+    #[must_use]
+    pub fn with_metrics_and_runtime(
+        policy: SelectionPolicy,
+        candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+        metrics: Arc<dyn MetricsDebug>,
+        runtime: Arc<SelectionRuntime>,
+    ) -> Self {
+        Self::build(policy, candidates, Some(metrics), runtime)
     }
 
     fn build(
         policy: SelectionPolicy,
         candidates: BTreeMap<DomainName, Vec<StrategyId>>,
         metrics: Option<Arc<dyn MetricsDebug>>,
+        runtime: Arc<SelectionRuntime>,
     ) -> Self {
         let selector = match metrics {
             Some(metrics) => Selector::with_metrics(policy, metrics),
@@ -709,6 +1069,7 @@ impl SelectorController {
             selector: Mutex::new(selector),
             candidates: Mutex::new(candidates),
             last_now: Mutex::new(None),
+            runtime,
         }
     }
 
@@ -738,14 +1099,67 @@ impl SelectorController {
         policy: SelectionPolicy,
         candidates: BTreeMap<DomainName, Vec<StrategyId>>,
     ) {
-        self.selector
+        let now = self
+            .last_now
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_policy(policy);
+            .unwrap_or(Duration::ZERO);
+        {
+            let mut selector = self
+                .selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            selector.set_policy(policy);
+            selector.reconcile_candidates(&candidates, now);
+        }
         *self
             .candidates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = candidates;
+        self.publish_selection_status(true);
+    }
+
+    /// Включает или выключает автоматическую запись handshake-исходов.
+    ///
+    /// Это явный административный переключатель: без него record_outcome
+    /// ничего не меняет, а решение о стратегии остаётся прежним. RuntimePolicy
+    /// его не несёт, поэтому config apply не может включить адаптацию молча.
+    pub fn set_auto_switch(&mut self, enabled: bool) {
+        self.runtime.set_auto_switch(enabled);
+        self.publish_selection_status(true);
+    }
+
+    /// Возвращает состояние административного переключателя.
+    #[must_use]
+    pub fn auto_switch(&self) -> bool {
+        self.runtime.auto_switch()
+    }
+
+    /// Возвращает снимок активных стратегий и причин смен.
+    #[must_use]
+    pub fn selection_status(&self) -> SelectionStatus {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selection_status(self.runtime.auto_switch())
+    }
+
+    /// Публикует снимок выбора, если generation изменилась или force=true.
+    ///
+    /// Runtime-мьютекс никогда не удерживается при захвате selector: порядок
+    /// всегда selector -> runtime, обратного пути нет.
+    fn publish_selection_status(&self, force: bool) {
+        let selector = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = selector.status_generation();
+        if !force && !self.runtime.needs_publish(generation) {
+            return;
+        }
+        let status = selector.selection_status(self.runtime.auto_switch());
+        drop(selector);
+        self.runtime.publish(generation, status);
     }
 
     /// Возвращает привязанную стратегию потока.
@@ -766,6 +1180,25 @@ impl SelectorController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .domain_state(domain)
             .cloned()
+    }
+
+    /// Возвращает снимок глобального breaker'а.
+    #[must_use]
+    pub fn global_breaker(&self) -> Breaker {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .global_breaker()
+            .clone()
+    }
+
+    /// Возвращает версию наблюдаемого снимка выбора.
+    #[must_use]
+    pub fn status_generation(&self) -> u64 {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status_generation()
     }
 
     /// Снимает pin после завершения handshake.
@@ -791,10 +1224,14 @@ impl SelectorController {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let empty = Vec::new();
         let candidates = candidates.get(domain).unwrap_or(&empty);
-        self.selector
+        let adaptive = self.runtime.auto_switch();
+        let decision = self
+            .selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .decide(flow, domain, candidates, now)
+            .decide_adaptive(flow, domain, candidates, now, adaptive);
+        self.publish_selection_status(false);
+        decision
     }
 }
 
@@ -858,6 +1295,63 @@ impl Controller for SelectorController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_failure_for_flow(flow, domain, strategy, latency, now);
+    }
+
+    /// Передаёт наблюдённый handshake-исход в селектор.
+    ///
+    /// Исход — сигнал качества, а не замена модели выбора: Success идёт в
+    /// record_success и обновляет EWMA/Wilson/серию, Reset, Timeout и
+    /// Retransmit — в record_failure. Retransmit уже ограничен бюджетом
+    /// pipeline: обычная потеря TCP не доходит сюда.
+    ///
+    /// Пока auto_switch выключен, метод ничего не делает. Это единственная
+    /// точка, через которую production pipeline влияет на оценки, поэтому
+    /// выключенный переключатель сохраняет прежнее поведение без скрытой
+    /// адаптации.
+    fn record_outcome(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+    ) {
+        let ownership = self.flow_probe_ownership(flow);
+        self.record_outcome_with_probe(flow, domain, strategy, outcome, latency, now, ownership);
+    }
+
+    fn flow_probe_ownership(&self, flow: &FlowKey) -> FlowProbeOwnership {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pin_probe_ownership(flow)
+            .unwrap_or_default()
+    }
+
+    /// Передаёт исход с заранее захваченным владением пробой.
+    ///
+    /// Pipeline фиксирует владение при создании pending handshake, поэтому
+    /// Timeout после истечения pin не теряет признак доменной пробы и не
+    /// увеличивает глобальный breaker.
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_with_probe(
+        &mut self,
+        _flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        ownership: FlowProbeOwnership,
+    ) {
+        if !self.auto_switch() {
+            return;
+        }
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_outcome_owned(domain, strategy, outcome, latency, now, ownership);
     }
 }
 

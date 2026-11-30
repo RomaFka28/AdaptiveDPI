@@ -15,7 +15,8 @@ use adpi_model::{Decision, DomainName, StrategyId};
 
 use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, SwitchBudget};
 use crate::scoring::{AttemptOutcome, StrategyScore};
-use crate::selection::SelectionPolicy;
+use crate::selection::{SelectionPolicy, SwitchReason};
+use crate::traits::ProbeToken;
 
 /// Проба, которой владеет конкретный поток.
 ///
@@ -24,10 +25,17 @@ use crate::selection::SelectionPolicy;
 /// пробы, выданной после cooldown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProbeOwnership {
-    /// Дедлайн доменной пробы в DomainState.
-    pub(crate) deadline: Duration,
+    /// Конкретный токен доменной пробы (generation + deadline).
+    pub(crate) token: ProbeToken,
     /// Токен half-open пробы breaker'а, если он был выдан.
     pub(crate) breaker: Option<Duration>,
+}
+
+impl ProbeOwnership {
+    /// Возвращает публичный токен для FlowProbeOwnership.
+    pub(crate) const fn token(self) -> ProbeToken {
+        self.token
+    }
 }
 
 /// Состояние выбора стратегии для одного домена.
@@ -41,11 +49,16 @@ pub struct DomainState {
     current: Option<StrategyId>,
     scores: BTreeMap<StrategyId, StrategyScore>,
     last_switch: Duration,
+    last_switch_reason: Option<SwitchReason>,
     last_probe: Duration,
     budget: SwitchBudget,
     breaker_config: BreakerConfig,
     breakers: BTreeMap<StrategyId, Breaker>,
-    probe_deadlines: BTreeMap<StrategyId, Duration>,
+    probe_deadlines: BTreeMap<StrategyId, ProbeToken>,
+    /// Наибольшая генерация пробы, по которой уже вынесен вердикт (expiry или
+    /// явный исход). Поздний исход со старой генерацией не учитывается breaker'ом.
+    settled_probes: BTreeMap<StrategyId, u64>,
+    next_probe_generation: u64,
     last_seen: Duration,
     switches: u64,
 }
@@ -75,6 +88,7 @@ impl DomainState {
             current,
             scores,
             last_switch: now,
+            last_switch_reason: None,
             last_probe: now,
             budget: SwitchBudget::new(
                 policy.max_switches_per_domain_per_hour,
@@ -83,6 +97,8 @@ impl DomainState {
             breaker_config: policy.breaker,
             breakers,
             probe_deadlines: BTreeMap::new(),
+            settled_probes: BTreeMap::new(),
+            next_probe_generation: 0,
             last_seen: now,
             switches: 0,
         }
@@ -164,6 +180,15 @@ impl DomainState {
         self.last_switch
     }
 
+    /// Возвращает причину последней настоящей смены стратегии.
+    ///
+    /// None означает, что адаптивных смен ещё не было: начальный кандидат и
+    /// починка списка после config apply сменой не считаются.
+    #[must_use]
+    pub const fn last_switch_reason(&self) -> Option<SwitchReason> {
+        self.last_switch_reason
+    }
+
     /// Возвращает true, когда breaker запрещает указанную стратегию.
     #[must_use]
     pub fn strategy_blocked(&self, strategy: &StrategyId, now: Duration) -> bool {
@@ -197,6 +222,10 @@ impl DomainState {
         if !current_is_valid {
             self.current = candidates.first().cloned();
             self.last_switch = now;
+            // Repair after config apply is explicit policy, not a measured
+            // adaptive switch: a reason from the previous generation would be
+            // stale and must not be reported for the new strategy.
+            self.last_switch_reason = None;
         }
     }
 
@@ -215,8 +244,73 @@ impl DomainState {
             .entry(strategy.clone())
             .or_default()
             .record(outcome, latency, now);
-        self.probe_deadlines.remove(strategy);
+        if let Some(token) = self.probe_deadlines.remove(strategy) {
+            self.settled_probes
+                .insert(strategy.clone(), token.generation);
+        }
+        self.update_breaker(strategy, outcome, now)
+    }
 
+    /// Учитывает исход, связанный с конкретным токеном доменной пробы.
+    ///
+    /// Идемпотентность: если проба уже истекла (expire_probe записал отказ) или
+    /// текущая проба новее, поздний исход обновляет только score и не трогает
+    /// breaker и чужой дедлайн. Так Timeout после pin release не даёт второго
+    /// breaker-failure и не удаляет новую пробу.
+    pub(crate) fn observe_owned(
+        &mut self,
+        strategy: &StrategyId,
+        outcome: AttemptOutcome,
+        latency: Duration,
+        now: Duration,
+        probe: Option<ProbeToken>,
+    ) -> bool {
+        self.scores
+            .entry(strategy.clone())
+            .or_default()
+            .record(outcome, latency, now);
+
+        let mut record_breaker = true;
+        if let Some(token) = probe {
+            let settled = self.settled_probes.get(strategy).copied().unwrap_or(0);
+            match self.probe_deadlines.get(strategy).copied() {
+                Some(current) if current == token => {
+                    self.probe_deadlines.remove(strategy);
+                    self.settled_probes
+                        .insert(strategy.clone(), token.generation);
+                }
+                Some(current) if current.generation > token.generation => {
+                    // A newer probe owns the strategy; the late outcome is stale.
+                    record_breaker = false;
+                }
+                Some(_) => {
+                    record_breaker = false;
+                }
+                None if token.generation <= settled => {
+                    // Expiry already produced the single verdict.
+                    record_breaker = false;
+                }
+                None => {
+                    // Cancelled probe with an explicit outcome still settles.
+                    self.settled_probes
+                        .insert(strategy.clone(), token.generation);
+                }
+            }
+        }
+
+        if record_breaker {
+            self.update_breaker(strategy, outcome, now)
+        } else {
+            false
+        }
+    }
+
+    fn update_breaker(
+        &mut self,
+        strategy: &StrategyId,
+        outcome: AttemptOutcome,
+        now: Duration,
+    ) -> bool {
         let breaker = self
             .breakers
             .entry(strategy.clone())
@@ -247,6 +341,28 @@ impl DomainState {
             Decision::Direct => None,
             Decision::Apply(strategy) | Decision::Probe(strategy) => Some(strategy),
             Decision::Quarantine(_) => None,
+        }
+    }
+
+    /// Возвращает решение без адаптивного выбора.
+    ///
+    /// Используется, когда администратор выключил auto_switch: активная
+    /// стратегия остаётся той, что выбрана явной политикой, а исторические
+    /// оценки не могут её повысить. Breaker остаётся предохранителем: Open,
+    /// HalfOpen или истёкшая проба дают Direct, а не Apply. Это не переключение,
+    /// а отказ от применения заблокированной стратегии.
+    pub(crate) fn stable_decision(&mut self, now: Duration) -> Decision {
+        let Some(current) = self.current.clone() else {
+            return Decision::Direct;
+        };
+        let Some(breaker) = self.breakers.get_mut(&current) else {
+            return Decision::Apply(current);
+        };
+        breaker.refresh(now);
+        if breaker.state() == CircuitBreaker::Closed {
+            Decision::Apply(current)
+        } else {
+            Decision::Direct
         }
     }
 
@@ -351,9 +467,13 @@ impl DomainState {
         if !breaker.permits(now) {
             return false;
         }
+        self.next_probe_generation = self.next_probe_generation.wrapping_add(1);
         self.probe_deadlines.insert(
             strategy.clone(),
-            now.saturating_add(policy.breaker.probe_timeout),
+            ProbeToken {
+                generation: self.next_probe_generation,
+                deadline: now.saturating_add(policy.breaker.probe_timeout),
+            },
         );
         self.last_probe = now;
         true
@@ -393,9 +513,9 @@ impl DomainState {
     /// deadline — доменный дедлайн, breaker — токен HalfOpen, если он был
     /// выдан. Selector кладёт оба в pin, чтобы освобождать только свою пробу.
     pub(crate) fn probe_ownership(&self, strategy: &StrategyId) -> Option<ProbeOwnership> {
-        let deadline = *self.probe_deadlines.get(strategy)?;
+        let token = *self.probe_deadlines.get(strategy)?;
         Some(ProbeOwnership {
-            deadline,
+            token,
             breaker: self
                 .breakers
                 .get(strategy)
@@ -420,7 +540,7 @@ impl DomainState {
     /// `ownership`: если дедлайн уже переиздан другому потоку, вызов ничего
     /// не меняет.
     pub(crate) fn cancel_probe(&mut self, strategy: &StrategyId, ownership: ProbeOwnership) {
-        if self.probe_deadlines.get(strategy) == Some(&ownership.deadline) {
+        if self.probe_deadlines.get(strategy) == Some(&ownership.token) {
             self.probe_deadlines.remove(strategy);
         }
         if let Some(deadline) = ownership.breaker {
@@ -434,11 +554,15 @@ impl DomainState {
         let expired = self
             .probe_deadlines
             .get(strategy)
-            .is_some_and(|deadline| now >= *deadline);
+            .is_some_and(|token| now >= token.deadline);
         if !expired {
             return;
         }
-        self.probe_deadlines.remove(strategy);
+        let Some(token) = self.probe_deadlines.remove(strategy) else {
+            return;
+        };
+        self.settled_probes
+            .insert(strategy.clone(), token.generation);
         if let Some(breaker) = self.breakers.get_mut(strategy) {
             breaker.record_failure(now);
         }
@@ -557,10 +681,19 @@ impl DomainState {
         self.current = Some(best.clone());
         self.switches = self.switches.saturating_add(1);
         self.last_switch = now;
+        self.last_switch_reason = Some(if recovering {
+            SwitchReason::BreakerRecovery
+        } else {
+            SwitchReason::SustainedAdvantage
+        });
         if half_open {
+            self.next_probe_generation = self.next_probe_generation.wrapping_add(1);
             self.probe_deadlines.insert(
                 best.clone(),
-                now.saturating_add(policy.breaker.probe_timeout),
+                ProbeToken {
+                    generation: self.next_probe_generation,
+                    deadline: now.saturating_add(policy.breaker.probe_timeout),
+                },
             );
         }
         Some(if half_open {

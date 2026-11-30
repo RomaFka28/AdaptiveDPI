@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use adpi_core::pipeline::{
@@ -12,9 +13,15 @@ use adpi_core::pipeline::{
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::selection::{SelectionPolicy, SelectorController};
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
-use adpi_core::{Clock, Controller};
-use adpi_model::{Decision, DomainName, StrategyId};
-use adpi_packet::PacketView;
+use adpi_core::{
+    BreakerConfig, Clock, Controller, FlowProbeOwnership, HandshakeOutcome, SelectionRuntime,
+    SwitchReason,
+};
+use adpi_model::{Decision, DomainName, PacketAddr, PacketRecord, StrategyId};
+use adpi_packet::{
+    fix_ipv4_checksum, fix_tcp_checksum, PacketView, TCP_FLAG_ACK, TCP_FLAG_PSH, TCP_FLAG_RST,
+    TCP_FLAG_SYN,
+};
 use adpi_strategies::Strategy;
 
 #[path = "../../../tests/fixtures/generate.rs"]
@@ -846,4 +853,891 @@ fn noop_strategy_releases_the_pin_and_counts_fail_open() {
     assert_eq!(pipeline.sink().len(), 2);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_TRANSFORM), 1);
+}
+
+fn tls_split_strategy() -> Strategy {
+    Strategy::tls_record_split(StrategyId::new("split"), 5).expect("valid TLS split profile")
+}
+
+fn inbound_on(client_port: u16, seq: u32, flags: u8, payload: &[u8]) -> PacketRecord {
+    let mut packet = generate::tcp_packet(generate::HTTPS_PORT, seq, flags, payload);
+    packet.bytes[12..16].copy_from_slice(&generate::SERVER_IP);
+    packet.bytes[16..20].copy_from_slice(&generate::CLIENT_IP);
+    packet.bytes[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
+    packet.bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
+    fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
+    fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.addr = PacketAddr::inbound();
+    packet
+}
+
+fn server_hello_payload() -> Vec<u8> {
+    vec![0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00]
+}
+
+fn inbound_server_hello(client_port: u16) -> PacketRecord {
+    inbound_on(
+        client_port,
+        1_000,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        &server_hello_payload(),
+    )
+}
+
+fn inbound_rst(client_port: u16) -> PacketRecord {
+    inbound_on(client_port, 1_000, TCP_FLAG_RST, &[])
+}
+
+#[test]
+fn auto_switch_is_off_until_explicitly_enabled() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let flow = flow_of(&generate::http_get(generate::ALLOWED_HOST, 1));
+    let mut controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["split"]));
+
+    assert!(!controller.auto_switch());
+    assert!(!controller.selection_status().auto_switch);
+    controller.decide_at(&flow, Some(&domain), Duration::ZERO);
+    controller.record_outcome(
+        &flow,
+        &domain,
+        &StrategyId::new("split"),
+        HandshakeOutcome::Success,
+        Duration::from_millis(1),
+        Duration::from_secs(1),
+    );
+
+    let state = controller.domain_state(&domain).expect("domain state");
+    assert_eq!(
+        state.score(&StrategyId::new("split")).unwrap().attempts(),
+        0,
+        "a disabled auto_switch must not record handshake outcomes"
+    );
+}
+
+#[test]
+fn outcome_success_updates_ewma_wilson_and_series() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let strategy = StrategyId::new("split");
+    let flow = flow_of(&generate::http_get(generate::ALLOWED_HOST, 1));
+    let mut controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["split"]));
+    controller.set_auto_switch(true);
+    assert!(controller.auto_switch());
+    controller.decide_at(&flow, Some(&domain), Duration::ZERO);
+
+    controller.record_outcome(
+        &flow,
+        &domain,
+        &strategy,
+        HandshakeOutcome::Success,
+        Duration::from_millis(2),
+        Duration::from_secs(1),
+    );
+
+    let state = controller.domain_state(&domain).expect("domain state");
+    let score = state.score(&strategy).unwrap();
+    assert_eq!(score.attempts(), 1);
+    assert_eq!(score.successes(), 1);
+    assert_eq!(score.consecutive_failures(), 0);
+    assert!(
+        score.wilson_lower_bound() > 0.0,
+        "success must feed the Wilson lower bound, not bypass it"
+    );
+    assert_eq!(
+        score.ewma_latency(),
+        Duration::from_millis(2),
+        "outcome latency must feed the EWMA latency"
+    );
+
+    let status = controller.selection_status();
+    let selection = status
+        .domains
+        .iter()
+        .find(|entry| entry.domain == domain)
+        .expect("domain in selection status");
+    assert_eq!(selection.active_strategy, Some(strategy));
+    assert_eq!(selection.switches, 0);
+    assert_eq!(selection.last_switch_reason, None);
+}
+
+#[test]
+fn reset_timeout_and_bounded_retransmit_lower_the_score_and_open_the_breaker() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let strategy = StrategyId::new("split");
+    let flow = flow_of(&generate::http_get(generate::ALLOWED_HOST, 1));
+    let mut controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["split"]));
+    controller.set_auto_switch(true);
+    controller.decide_at(&flow, Some(&domain), Duration::ZERO);
+
+    for (offset, outcome) in [
+        HandshakeOutcome::Reset,
+        HandshakeOutcome::Timeout,
+        HandshakeOutcome::Retransmit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        controller.record_outcome(
+            &flow,
+            &domain,
+            &strategy,
+            outcome,
+            Duration::from_millis(100),
+            Duration::from_secs(offset as u64 + 1),
+        );
+    }
+
+    let state = controller.domain_state(&domain).expect("domain state");
+    let score = state.score(&strategy).unwrap();
+    assert_eq!(score.attempts(), 3);
+    assert_eq!(score.successes(), 0);
+    assert_eq!(score.consecutive_failures(), 3);
+    assert!(
+        state
+            .breaker(&strategy)
+            .is_some_and(|breaker| breaker.state().blocks(Duration::from_secs(10))),
+        "a series of real failures must open the strategy breaker"
+    );
+
+    let next = flow_of(&generate::http_get(generate::ALLOWED_HOST, 2));
+    assert_eq!(
+        controller.decide_at(&next, Some(&domain), Duration::from_secs(10)),
+        Decision::Direct,
+        "an open breaker leaves no eligible candidate and forces direct"
+    );
+}
+
+#[test]
+fn outcome_driven_switch_respects_dwell_and_never_flaps() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let current = StrategyId::new("a");
+    let candidate = StrategyId::new("b");
+    let mut controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["a", "b"]));
+    controller.set_auto_switch(true);
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_501,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(current.clone())
+    );
+
+    // Candidate B wins eight samples and a clear score advantage.
+    let probe_flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_502,
+    ));
+    for second in 1..=8_u64 {
+        controller.record_outcome(
+            &probe_flow,
+            &domain,
+            &candidate,
+            HandshakeOutcome::Success,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+
+    let state = controller.domain_state(&domain).unwrap();
+    assert_eq!(state.score(&candidate).unwrap().attempts(), 8);
+    assert!(
+        state.score(&candidate).unwrap().score() > 0.05,
+        "candidate score {}",
+        state.score(&candidate).unwrap().score()
+    );
+
+    // Inside minimum dwell the advantage must not switch.
+    let early = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_503,
+    ));
+    assert_eq!(
+        controller.decide_at(&early, Some(&domain), Duration::from_secs(30)),
+        Decision::Apply(current.clone()),
+        "hysteresis and dwell must suppress an early switch"
+    );
+
+    // Once dwell elapsed, the proven candidate takes over.
+    let switch = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 4),
+        51_504,
+    ));
+    assert_eq!(
+        controller.decide_at(&switch, Some(&domain), Duration::from_secs(61)),
+        Decision::Apply(candidate.clone())
+    );
+    let status = controller.selection_status();
+    let selection = status
+        .domains
+        .iter()
+        .find(|entry| entry.domain == domain)
+        .expect("domain in selection status");
+    assert_eq!(selection.active_strategy, Some(candidate.clone()));
+    assert_eq!(selection.switches, 1);
+    assert_eq!(
+        selection.last_switch_reason,
+        Some(SwitchReason::SustainedAdvantage)
+    );
+
+    // Immediate evidence favouring the old strategy cannot flap back inside
+    // the new dwell window.
+    for second in 62..=70_u64 {
+        controller.record_outcome(
+            &probe_flow,
+            &domain,
+            &current,
+            HandshakeOutcome::Success,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    let no_flap = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 5),
+        51_505,
+    ));
+    assert_eq!(
+        controller.decide_at(&no_flap, Some(&domain), Duration::from_secs(70)),
+        Decision::Apply(candidate.clone()),
+        "dwell must prevent a switch on every fresh sample"
+    );
+    let state = controller.domain_state(&domain).unwrap();
+    assert_eq!(state.switches(), 1, "no flap means no extra switch");
+    assert_eq!(
+        state.switch_budget().max(),
+        6,
+        "the hourly per-domain budget stays at the spec limit"
+    );
+    assert_eq!(state.switch_budget().count(Duration::from_secs(70)), 1);
+}
+
+#[test]
+fn pipeline_success_outcome_reaches_the_selector() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let clock = FakeClock::new();
+    let mut controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["split"]));
+    controller.set_auto_switch(true);
+
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b"");
+    let hello = generate::tls_client_hello(generate::ALLOWED_HOST, 1);
+    let server = inbound_server_hello(generate::CLIENT_PORT);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![tls_split_strategy()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, hello, server.clone()]),
+        FakePacketSink::new(),
+        clock,
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(server)
+    );
+
+    let state = pipeline.controller().domain_state(&domain).unwrap();
+    let score = state.score(&StrategyId::new("split")).unwrap();
+    assert_eq!(score.attempts(), 1);
+    assert_eq!(score.successes(), 1);
+    let status = pipeline.controller().selection_status();
+    assert!(status.auto_switch);
+    assert_eq!(
+        status
+            .domains
+            .iter()
+            .find(|entry| entry.domain == domain)
+            .and_then(|entry| entry.active_strategy.clone()),
+        Some(StrategyId::new("split"))
+    );
+}
+
+#[test]
+fn pipeline_reset_outcomes_open_the_breaker_and_force_direct() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let clock = FakeClock::new();
+    let mut controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["split"]));
+    controller.set_auto_switch(true);
+
+    let mut packets = Vec::new();
+    for flow_index in 0..3_u16 {
+        let port = generate::CLIENT_PORT + flow_index;
+        let syn = with_source_port(
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            port,
+        );
+        let hello = with_source_port(generate::tls_client_hello(generate::ALLOWED_HOST, 1), port);
+        packets.push(syn);
+        packets.push(hello);
+        packets.push(inbound_rst(port));
+    }
+    let next_syn = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+        generate::CLIENT_PORT + 9,
+    );
+    let next_hello = with_source_port(
+        generate::tls_client_hello(generate::ALLOWED_HOST, 1),
+        generate::CLIENT_PORT + 9,
+    );
+    packets.push(next_syn.clone());
+    packets.push(next_hello.clone());
+
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![tls_split_strategy()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        clock.clone(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+
+    for index in 0..9 {
+        assert!(matches!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(_) | PipelineStep::Injected(_)
+        ));
+        if index == 2 || index == 5 || index == 8 {
+            clock.advance_ms(1);
+        }
+    }
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(next_syn),
+        "the new SYN is direct"
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(next_hello),
+        "an open strategy breaker must leave the new handshake direct"
+    );
+    let state = pipeline.controller().domain_state(&domain).unwrap();
+    assert!(
+        state
+            .breaker(&StrategyId::new("split"))
+            .is_some_and(|breaker| breaker.state().blocks(Duration::from_secs(10))),
+        "three bounded Reset outcomes must open the strategy breaker"
+    );
+}
+
+#[test]
+fn shared_runtime_publishes_the_active_strategy_for_status() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let runtime = Arc::new(SelectionRuntime::new());
+    let mut controller = SelectorController::with_runtime(
+        SelectionPolicy::default(),
+        candidates(&domain, &["split"]),
+        Arc::clone(&runtime),
+    );
+    assert!(!runtime.status().auto_switch);
+
+    controller.set_auto_switch(true);
+    let flow = flow_of(&generate::http_get(generate::ALLOWED_HOST, 1));
+    assert_eq!(
+        controller.decide_at(&flow, Some(&domain), Duration::ZERO),
+        Decision::Apply(StrategyId::new("split"))
+    );
+
+    let status = runtime.status();
+    assert!(status.auto_switch);
+    let selection = status
+        .domains
+        .iter()
+        .find(|entry| entry.domain == domain)
+        .expect("the packet-thread snapshot is visible to status");
+    assert_eq!(selection.active_strategy, Some(StrategyId::new("split")));
+
+    controller.set_auto_switch(false);
+    assert!(!runtime.status().auto_switch);
+}
+
+#[test]
+fn unknown_domain_decisions_do_not_bump_or_publish_status() {
+    let runtime = Arc::new(SelectionRuntime::new());
+    let mut controller = SelectorController::with_runtime(
+        SelectionPolicy::default(),
+        BTreeMap::new(),
+        Arc::clone(&runtime),
+    );
+    let generation = controller.status_generation();
+    let first = flow_of(&generate::http_get(generate::ALLOWED_HOST, 1));
+    let second = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_601,
+    ));
+
+    assert_eq!(
+        controller.decide_at(
+            &first,
+            Some(&DomainName::parse(generate::ALLOWED_HOST).unwrap()),
+            Duration::ZERO
+        ),
+        Decision::Direct
+    );
+    assert_eq!(
+        controller.decide_at(
+            &second,
+            Some(&DomainName::parse(generate::ALLOWED_HOST).unwrap()),
+            Duration::from_secs(1)
+        ),
+        Decision::Direct
+    );
+
+    assert_eq!(
+        controller.status_generation(),
+        generation,
+        "a domain without candidates never becomes observable state"
+    );
+    assert!(
+        runtime.status().domains.is_empty(),
+        "unknown-domain direct decisions must not publish a selection snapshot"
+    );
+}
+
+#[test]
+fn disabling_auto_switch_stops_adaptive_decisions() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let current = StrategyId::new("a");
+    let candidate = StrategyId::new("b");
+    let mut controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["a", "b"]));
+    controller.set_auto_switch(true);
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_611,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(current.clone())
+    );
+
+    let evidence = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_612,
+    ));
+    for second in 1..=8_u64 {
+        controller.record_outcome(
+            &evidence,
+            &domain,
+            &candidate,
+            HandshakeOutcome::Success,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+
+    controller.set_auto_switch(false);
+    assert!(!controller.auto_switch());
+
+    let next = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_613,
+    ));
+    assert_eq!(
+        controller.decide_at(&next, Some(&domain), Duration::from_secs(61)),
+        Decision::Apply(current.clone()),
+        "disabled auto_switch must not promote a candidate from historical scores"
+    );
+    let status = controller.selection_status();
+    assert!(!status.auto_switch);
+    assert_eq!(
+        status.domains[0].active_strategy,
+        Some(current),
+        "the active strategy stays explicit until adaptation is re-enabled"
+    );
+    assert_eq!(status.domains[0].switches, 0);
+}
+
+#[test]
+fn replacing_policy_repairs_or_removes_domains_without_candidates() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let runtime = Arc::new(SelectionRuntime::new());
+    let current = StrategyId::new("a");
+    let candidate = StrategyId::new("b");
+    let mut controller = SelectorController::with_runtime(
+        SelectionPolicy::default(),
+        candidates(&domain, &["a", "b"]),
+        Arc::clone(&runtime),
+    );
+    controller.set_auto_switch(true);
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_621,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(current)
+    );
+    let evidence = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_622,
+    ));
+    for second in 1..=8_u64 {
+        controller.record_outcome(
+            &evidence,
+            &domain,
+            &candidate,
+            HandshakeOutcome::Success,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    let switch = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_623,
+    ));
+    assert_eq!(
+        controller.decide_at(&switch, Some(&domain), Duration::from_secs(61)),
+        Decision::Apply(candidate.clone())
+    );
+
+    let replacement = StrategyId::new("c");
+    controller.replace_policy(SelectionPolicy::default(), candidates(&domain, &["c"]));
+    let state = controller.domain_state(&domain).expect("repaired domain");
+    assert_eq!(state.current(), Some(&replacement));
+    assert_eq!(
+        state.last_switch_reason(),
+        None,
+        "candidate repair is explicit policy, not an adaptive switch"
+    );
+    let status = runtime.status();
+    assert_eq!(
+        status.domains[0].active_strategy,
+        Some(replacement),
+        "replace_policy publishes the repaired active strategy"
+    );
+    assert_eq!(status.domains[0].last_switch_reason, None);
+
+    controller.replace_policy(SelectionPolicy::default(), BTreeMap::new());
+    assert!(
+        controller.domain_state(&domain).is_none(),
+        "a domain with no candidates is removed with its stale scores"
+    );
+    assert!(runtime.status().domains.is_empty());
+}
+
+#[test]
+fn replacing_policy_preserves_the_auto_switch_gate() {
+    let policy = SelectionPolicy::default();
+    let mut controller = SelectorController::new(policy, BTreeMap::new());
+    controller.set_auto_switch(true);
+    controller.replace_policy(policy, BTreeMap::new());
+    assert!(
+        controller.auto_switch(),
+        "a live policy swap must not disable the admin gate"
+    );
+    assert!(controller.selection_status().auto_switch);
+    assert!(controller.status_generation() > 0);
+}
+
+#[test]
+fn domain_probe_timeout_after_pin_release_does_not_count_globally() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let strategy = StrategyId::new("b");
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        pin_ttl: Duration::from_millis(1),
+        breaker: BreakerConfig {
+            failures: 1,
+            ..BreakerConfig::default()
+        },
+        global_breaker: BreakerConfig {
+            failures: 1,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a", "b"]));
+    controller.set_auto_switch(true);
+
+    let probe_flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_631,
+    ));
+    assert_eq!(
+        controller.decide_at(&probe_flow, Some(&domain), Duration::ZERO),
+        Decision::Probe(strategy.clone())
+    );
+    let ownership = controller.flow_probe_ownership(&probe_flow);
+    assert!(ownership.domain_probe.is_some());
+
+    // Another decision after pin TTL releases the probe pin before the
+    // pipeline publishes the Timeout outcome.
+    let other = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_632,
+    ));
+    let _ = controller.decide_at(&other, Some(&domain), Duration::from_millis(2));
+
+    controller.record_outcome_with_probe(
+        &probe_flow,
+        &domain,
+        &strategy,
+        HandshakeOutcome::Timeout,
+        Duration::from_millis(100),
+        Duration::from_millis(2),
+        ownership,
+    );
+
+    let state = controller.domain_state(&domain).expect("domain state");
+    assert!(
+        state
+            .breaker(&strategy)
+            .is_some_and(|breaker| breaker.state().blocks(Duration::from_millis(3))),
+        "the failed domain probe still opens its strategy breaker"
+    );
+    assert_eq!(
+        controller
+            .global_breaker()
+            .failures_in_window(Duration::from_millis(3)),
+        0,
+        "a domain probe must not count as global degradation after pin release"
+    );
+    assert!(controller.global_breaker().state().is_closed());
+}
+
+#[test]
+fn pipeline_domain_probe_timeout_after_pin_expiry_stays_local() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let clock = SharedClock::new();
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        pin_ttl: Duration::from_millis(1),
+        breaker: BreakerConfig {
+            failures: 1,
+            ..BreakerConfig::default()
+        },
+        global_breaker: BreakerConfig {
+            failures: 1,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a", "b"]));
+    controller.set_auto_switch(true);
+
+    let first_port = 51_641;
+    let syn = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+        first_port,
+    );
+    let hello = with_source_port(
+        generate::tls_client_hello(generate::ALLOWED_HOST, 1),
+        first_port,
+    );
+    let other_syn = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+        51_642,
+    );
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            flow_ttl: Duration::from_millis(10),
+            strategies: vec![
+                Strategy::tls_record_split(StrategyId::new("a"), 5).unwrap(),
+                Strategy::tls_record_split(StrategyId::new("b"), 5).unwrap(),
+            ],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, hello, other_syn]),
+        FakePacketSink::new(),
+        clock.clone(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+
+    // The second flow's decision releases the first probe pin (pin TTL 1 ms)
+    // long before the pipeline publishes its Timeout outcome (flow TTL 10 ms).
+    clock.advance_ms(2);
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    clock.advance_ms(9);
+    pipeline.prune_pending_handshakes();
+
+    assert_eq!(
+        pipeline
+            .controller()
+            .global_breaker()
+            .failures_in_window(Duration::from_millis(11)),
+        0,
+        "a planned domain probe must not become global degradation"
+    );
+    assert!(pipeline.controller().global_breaker().state().is_closed());
+    assert!(
+        pipeline
+            .controller()
+            .domain_state(&domain)
+            .expect("domain state")
+            .breaker(&StrategyId::new("b"))
+            .is_some_and(|breaker| breaker.state().blocks(Duration::from_millis(12))),
+        "the timed-out domain probe still trips its own strategy breaker"
+    );
+}
+
+#[test]
+fn stale_probe_outcome_is_idempotent_and_preserves_a_newer_probe() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let strategy = StrategyId::new("b");
+    let policy = SelectionPolicy {
+        min_dwell: Duration::ZERO,
+        breaker: BreakerConfig {
+            failures: 3,
+            probe_timeout: Duration::from_millis(1),
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a", "b"]));
+    controller.set_auto_switch(true);
+
+    let old_flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_651,
+    ));
+    assert!(matches!(
+        controller.decide_at(&old_flow, Some(&domain), Duration::ZERO),
+        Decision::Probe(_)
+    ));
+    let old = controller
+        .flow_probe_ownership(&old_flow)
+        .domain_probe
+        .expect("the first domain probe has a token");
+
+    // The next decision expires the old probe and issues a newer one.
+    let new_flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_652,
+    ));
+    assert!(matches!(
+        controller.decide_at(&new_flow, Some(&domain), Duration::from_millis(2)),
+        Decision::Probe(_)
+    ));
+    let newer = controller
+        .flow_probe_ownership(&new_flow)
+        .domain_probe
+        .expect("the second domain probe has a token");
+    assert!(newer.generation > old.generation);
+
+    // The late Timeout for the exhausted probe must not add a second breaker
+    // failure or remove the newer probe token.
+    controller.record_outcome_with_probe(
+        &old_flow,
+        &domain,
+        &strategy,
+        HandshakeOutcome::Timeout,
+        Duration::from_millis(100),
+        Duration::from_millis(2),
+        FlowProbeOwnership {
+            domain_probe: Some(old),
+            global_probe: false,
+        },
+    );
+
+    let state = controller.domain_state(&domain).expect("domain state");
+    let breaker = state.breaker(&strategy).expect("strategy breaker");
+    assert_eq!(
+        breaker.failures_in_window(Duration::from_millis(3)),
+        1,
+        "the expiry already recorded one failure; the late outcome must not record a second"
+    );
+    assert_eq!(
+        controller
+            .flow_probe_ownership(&new_flow)
+            .domain_probe
+            .map(|token| token.generation),
+        Some(newer.generation),
+        "a late old outcome must not delete or change the newer probe"
+    );
+}
+
+#[test]
+fn config_apply_does_not_create_domains_or_evict_an_active_pin() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let active = StrategyId::new("a");
+    let policy = SelectionPolicy {
+        domain_capacity: 1,
+        ..SelectionPolicy::default()
+    };
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a"]));
+    controller.set_auto_switch(true);
+
+    let flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_661,
+    ));
+    assert_eq!(
+        controller.decide_at(&flow, Some(&domain), Duration::ZERO),
+        Decision::Apply(active.clone())
+    );
+
+    let mut replacement = candidates(&domain, &["a"]);
+    for index in 0..200_u16 {
+        let other = DomainName::parse(&format!("domain-{index}.example")).unwrap();
+        replacement.insert(other, vec![StrategyId::new("a")]);
+    }
+    controller.replace_policy(policy, replacement);
+
+    assert_eq!(
+        controller.pinned_strategy(&flow),
+        Some(active.clone()),
+        "an over-capacity config apply must not evict the active domain/pin"
+    );
+    let status = controller.selection_status();
+    assert_eq!(status.domains.len(), 1, "new domains are created lazily");
+    assert_eq!(status.domains[0].domain, domain);
+}
+
+#[test]
+fn a_configured_domain_is_created_on_its_first_decision() {
+    let first = DomainName::parse("first.example").unwrap();
+    let second = DomainName::parse("second.example").unwrap();
+    let policy = SelectionPolicy::default();
+    let mut configured = BTreeMap::new();
+    configured.insert(first.clone(), vec![StrategyId::new("a")]);
+    configured.insert(second.clone(), vec![StrategyId::new("a")]);
+    let mut controller = SelectorController::new(policy, BTreeMap::new());
+
+    controller.replace_policy(policy, configured);
+    assert!(controller.domain_state(&first).is_none());
+    assert!(controller.domain_state(&second).is_none());
+
+    let flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_671,
+    ));
+    let _ = controller.decide_at(&flow, Some(&second), Duration::ZERO);
+    assert!(controller.domain_state(&second).is_some());
 }
