@@ -187,7 +187,7 @@ cargo test --workspace --all-targets --locked
 | Out-of-order сохраняет порядок захвата | `out_of_order_packets_keep_capture_order` | `cargo test -p adpi-core --test replay -- out_of_order_packets_keep_capture_order` |
 | UDP только распознаётся, не мутируется | `udp_is_parsed_for_exclusion_only` | `cargo test -p adpi-packet --test parse -- udp_is_parsed_for_exclusion_only` |
 | UDP проходит pipeline байт в байт | `udp_packet_is_forwarded_byte_for_byte` | `cargo test -p adpi-core --test pipeline -- udp_packet_is_forwarded_byte_for_byte` |
-| Production-фильтр ловит только outbound и исключает UDP/loopback/impostor | `default_filter_excludes_loopback_impostor_and_udp` и `filter_narrows_capture_to_outbound_packets` | `cargo test -p adpi-win --test filter` |
+| Production-фильтр ловит outbound DstPort и inbound SrcPort 80/443, входящие сразу direct, UDP/loopback/impostor исключены | `default_filter_excludes_loopback_impostor_and_udp` и `filter_is_a_direction_union_without_a_global_direction_predicate` | `cargo test -p adpi-win --test filter` |
 | Loopback/impostor уходят direct | `impostor_and_loopback_packets_are_reinjected_direct` | `cargo test -p adpi-win --test mock_ffi -- impostor_and_loopback_packets_are_reinjected_direct` |
 | Queue overflow уходит direct | `queue_limit_reinjects_the_overflow_packet_direct` | `cargo test -p adpi-win --test mock_ffi -- queue_limit_reinjects_the_overflow_packet_direct` |
 | Fake/impostor не теряет ожидающий оригинал | `impostor_fake_does_not_forget_the_pending_original` | `cargo test -p adpi-win --test mock_ffi -- impostor_fake_does_not_forget_the_pending_original` |

@@ -717,6 +717,44 @@ fn inbound_packets_reach_the_pipeline_without_adapter_direct_send() {
 }
 
 #[test]
+fn close_reinjects_an_in_flight_inbound_packet_instead_of_dropping_it() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"\x16\x03\x03\x00\x00");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((packet.clone(), inbound_address(31)));
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let captured = source.recv().expect("recv").expect("inbound packet");
+    assert_eq!(captured.bytes, packet);
+    assert_eq!(captured.addr.direction, PacketDirection::Inbound);
+
+    // The packet is still in flight: the pipeline has not sent it yet. Close
+    // must reinject the loss-tracking copy instead of dropping it.
+    source.close();
+
+    let stats = source.stats();
+    assert_eq!(stats.captured, 1);
+    assert_eq!(stats.sent, 0);
+    assert_eq!(
+        stats.reinjected_on_close, 1,
+        "an in-flight inbound packet must be reinjected on close"
+    );
+    assert_eq!(stats.lost_after_close, 0);
+
+    let state = mock();
+    let sent = sends(&state.events);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].bytes, packet);
+    assert!(!sent[0].outbound);
+}
+
+#[test]
 fn queue_limit_reinjects_the_overflow_packet_direct() {
     let _serial = reset();
     let first = tcp_packet(443, b"first");

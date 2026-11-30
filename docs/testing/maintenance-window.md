@@ -63,7 +63,9 @@ release gate остаётся открытым.
       источника.
 - [ ] Согласовано: тестовый фильтр только loopback + один тестовый порт.
 - [ ] Согласовано: production-фильтр не меняется и по-прежнему содержит
-      `outbound`, `!loopback` и `!impostor`.
+      исходящий `outbound and tcp.DstPort`, входящий `inbound and tcp.SrcPort`
+      для 80/443, `!loopback` и `!impostor`; входящие 80/443 сразу
+      возвращаются direct.
 - [ ] Согласовано: при потере сети rollback выполняется сразу, без дополнительных
       вопросов.
 - [ ] Назначен ответственный за rollback и момент решения — 5 минут после начала.
@@ -184,8 +186,11 @@ loopback and tcp and tcp.DstPort == 50443
 Production-фильтр не меняется. Для текущего `config/service.toml` он равен:
 
 ```text
-ip and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443) and outbound and !loopback and !impostor
+ip and tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443))) and !loopback and !impostor
 ```
+
+Входящая ветвь нужна только для наблюдения handshake: входящие 80/443 не
+трансформируются, не привязываются к flow и сразу возвращаются в сеть direct.
 
 Строка фиксируется в журнале и проверяется до окна тестом
 `cargo test -p adpi-win --test filter`; внутри окна тесты и сборка не

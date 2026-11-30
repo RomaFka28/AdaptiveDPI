@@ -15,7 +15,8 @@
 //! Исходящий ClientHello привязывает handshake, а входящий ServerHello или RST
 //! коррелируется по обратному FlowKey и pin TTL. Исход уходит в controller
 //! ровно один раз. Входящий пакет всегда возвращается direct байт-в-байт:
-//! разбор не может изменить, задержать или потерять его. Одна ретрансмиссия —
+//! разбор не может изменить, задержать или потерять его; pipeline не ставит
+//! его в observation-очередь и не создаёт pin. Одна ретрансмиссия —
 //! обычная потеря TCP; Timeout и Retransmit фиксируются только после
 //! исчерпания pin TTL или ограниченного бюджета ретрансмиссий.
 //!
@@ -687,7 +688,10 @@ where
     /// Публикует исход только для наблюдаемого pinned-handshake.
     ///
     /// Запись удаляется до публикации: повторный inbound-пакет или повторный
-    /// retransmit уже не найдут pin и не создадут второй исход.
+    /// retransmit уже не найдут pin и не создадут второй исход. TTL проверяется
+    /// здесь, в момент корреляции, а не только фоновым sweep: поздний
+    /// ServerHello/RST не должен стать Success/Reset из-за того, что очередной
+    /// проход ещё не успел снять pin.
     fn record_pending_outcome(&mut self, flow: FlowKey, outcome: HandshakeOutcome, now: Duration) {
         if !self
             .pending_handshakes
@@ -698,6 +702,11 @@ where
         }
         let Some(pending) = self.pending_handshakes.remove(&flow) else {
             return;
+        };
+        let outcome = if pending.is_stale(now, self.config.flow_ttl) {
+            HandshakeOutcome::Timeout
+        } else {
+            outcome
         };
         self.finish_pending_handshake(flow, pending, outcome, now);
     }

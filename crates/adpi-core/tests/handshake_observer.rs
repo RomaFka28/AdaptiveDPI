@@ -4,7 +4,7 @@
 //! ServerHello or RST by FlowKey and the pin TTL. All packets are synthetic:
 //! no driver, socket or real traffic is involved.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use adpi_core::pipeline::{
 };
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
-use adpi_core::traits::Controller;
+use adpi_core::traits::{Controller, Metrics};
 use adpi_core::{
     HandshakeOutcome, HANDSHAKE_FAILURE_METRIC, HANDSHAKE_LATENCY_METRIC, HANDSHAKE_SUCCESS_METRIC,
 };
@@ -97,6 +97,14 @@ fn tcp_tail_split(split_at: usize) -> Strategy {
     Strategy::tcp_split(StrategyId::new("tcp-split"), split_at).expect("valid split profile")
 }
 
+fn config(strategies: Vec<Strategy>, ttl: Duration) -> PipelineConfig {
+    PipelineConfig {
+        flow_ttl: ttl,
+        strategies,
+        ..PipelineConfig::default()
+    }
+}
+
 fn build(
     clock: &FakeClock,
     packets: impl IntoIterator<Item = PacketRecord>,
@@ -107,11 +115,7 @@ fn build(
     let log = Rc::new(RefCell::new(ObservationLog::default()));
     let metrics = FakeMetrics::new();
     let pipeline = Pipeline::new(
-        PipelineConfig {
-            flow_ttl: ttl,
-            strategies,
-            ..PipelineConfig::default()
-        },
+        config(strategies, ttl),
         FakePacketSource::new(packets),
         FakePacketSink::new(),
         clock.clone(),
@@ -120,6 +124,65 @@ fn build(
     )
     .with_controller(ObserverController::new(Rc::clone(&log), &strategy));
     (pipeline, metrics, log)
+}
+
+/// Controller that records the outcome and then panics: the pipeline must
+/// contain the panic and still report the already-delivered packet.
+struct PanickingOutcomeController {
+    log: Rc<RefCell<ObservationLog>>,
+    domain: DomainName,
+    strategy: StrategyId,
+}
+
+impl Controller for PanickingOutcomeController {
+    fn decide(&self, _flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
+        if domain == Some(&self.domain) {
+            Decision::Apply(self.strategy.clone())
+        } else {
+            Decision::Direct
+        }
+    }
+
+    fn observe(&self, _event: &AuditEvent) {}
+
+    fn complete_flow(&mut self, _flow: &FlowKey) {
+        self.log.borrow_mut().completes += 1;
+    }
+
+    fn record_outcome(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: &DomainName,
+        _strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        _now: Duration,
+    ) {
+        self.log.borrow_mut().outcomes.push((outcome, latency));
+        panic!("controller outcome handler must not unwind the pipeline");
+    }
+}
+
+/// Metrics sink that panics on handshake counters and observations.
+#[derive(Clone, Default)]
+struct PanicMetrics {
+    handshake_calls: Rc<Cell<usize>>,
+}
+
+impl Metrics for PanicMetrics {
+    fn increment(&self, metric: &str, _delta: u64) {
+        if metric.starts_with("handshake.") {
+            self.handshake_calls.set(self.handshake_calls.get() + 1);
+            panic!("metrics must not unwind the pipeline");
+        }
+    }
+
+    fn observe(&self, metric: &str, _value: Duration) {
+        if metric.starts_with("handshake.") {
+            self.handshake_calls.set(self.handshake_calls.get() + 1);
+            panic!("metrics must not unwind the pipeline");
+        }
+    }
 }
 
 fn client_hello(seq: u32) -> PacketRecord {
@@ -146,6 +209,13 @@ fn inbound_packet_on(client_port: u16, seq: u32, flags: u8, payload: &[u8]) -> P
 
 fn inbound_packet(seq: u32, flags: u8, payload: &[u8]) -> PacketRecord {
     inbound_packet_on(generate::CLIENT_PORT, seq, flags, payload)
+}
+
+fn with_client_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
+    packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
+    fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
+    fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet
 }
 
 fn inbound_server_hello() -> PacketRecord {
@@ -243,6 +313,107 @@ fn inbound_server_hello_records_success_once_after_direct_reinjection() {
             Duration::from_millis(2)
         )]
     );
+    assert_eq!(log.borrow().completes, 1);
+}
+
+#[test]
+fn panicking_outcome_controller_delivers_once_without_unwinding() {
+    let clock = FakeClock::new();
+    let log = Rc::new(RefCell::new(ObservationLog::default()));
+    let metrics = FakeMetrics::new();
+    let strategy = tls_split();
+    let controller = PanickingOutcomeController {
+        log: Rc::clone(&log),
+        domain: DomainName::parse(generate::ALLOWED_HOST).expect("valid fixture domain"),
+        strategy: strategy.id.clone(),
+    };
+    let mut pipeline = Pipeline::new(
+        config(vec![strategy], Duration::from_secs(120)),
+        FakePacketSource::new([
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+            inbound_server_hello(),
+        ]),
+        FakePacketSink::new(),
+        clock,
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    let server = inbound_server_hello();
+    assert_eq!(
+        pipeline.run_next().expect("ServerHello"),
+        PipelineStep::Forwarded(server.clone())
+    );
+
+    assert_eq!(
+        pipeline
+            .sink()
+            .sent()
+            .iter()
+            .filter(|packet| *packet == &server)
+            .count(),
+        1,
+        "the inbound packet is forwarded exactly once before the outcome"
+    );
+    assert_eq!(log.borrow().outcomes.len(), 1, "one outcome was attempted");
+    assert_eq!(log.borrow().completes, 1);
+    assert_eq!(metrics.counter(HANDSHAKE_SUCCESS_METRIC), 1);
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 0);
+    assert_eq!(
+        metrics.observations(),
+        vec![(HANDSHAKE_LATENCY_METRIC.to_owned(), Duration::ZERO)]
+    );
+}
+
+#[test]
+fn panicking_handshake_metrics_do_not_unwind_or_lose_the_inbound_packet() {
+    let clock = FakeClock::new();
+    let metrics = PanicMetrics::default();
+    let log = Rc::new(RefCell::new(ObservationLog::default()));
+    let strategy = tls_split();
+    let controller = ObserverController::new(Rc::clone(&log), &strategy.id);
+    let mut pipeline = Pipeline::new(
+        config(vec![strategy], Duration::from_secs(120)),
+        FakePacketSource::new([
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+            inbound_server_hello(),
+        ]),
+        FakePacketSink::new(),
+        clock,
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    let server = inbound_server_hello();
+    assert_eq!(
+        pipeline.run_next().expect("ServerHello"),
+        PipelineStep::Forwarded(server.clone())
+    );
+
+    assert_eq!(
+        pipeline
+            .sink()
+            .sent()
+            .iter()
+            .filter(|packet| *packet == &server)
+            .count(),
+        1,
+        "a panicking metrics sink cannot lose the forwarded packet"
+    );
+    assert_eq!(
+        metrics.handshake_calls.get(),
+        2,
+        "success counter and latency observation were both attempted"
+    );
+    assert_eq!(log.borrow().outcomes.len(), 1);
     assert_eq!(log.borrow().completes, 1);
 }
 
@@ -483,6 +654,54 @@ fn a_recaptured_output_with_the_same_capture_time_is_not_a_retransmission() {
     pipeline.run_next().expect("ServerHello");
     assert_eq!(outcomes(&log), vec![HandshakeOutcome::Success]);
     assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 0);
+}
+
+#[test]
+fn late_server_hello_after_a_partial_sweep_is_timeout_not_success() {
+    let clock = FakeClock::new();
+    let ttl = Duration::from_secs(2);
+    // A different TLS flow triggers a timeout sweep shortly before the first
+    // pin expires. The sweep refreshes last_handshake_reap, so the ServerHello
+    // that arrives just after the deadline must still be rejected by the pin
+    // TTL itself, not by sweep timing.
+    let unrelated = with_client_port(
+        generate::tls_client_hello(generate::UNKNOWN_HOST, 1),
+        generate::CLIENT_PORT + 1,
+    );
+    let (mut pipeline, metrics, log) = build(
+        &clock,
+        [
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+            unrelated,
+            inbound_server_hello(),
+        ],
+        vec![tls_split()],
+        ttl,
+    );
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    clock.advance(Duration::from_millis(1_500));
+    assert!(matches!(
+        pipeline.run_next().expect("unrelated TLS flow"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(outcomes(&log).is_empty(), "the target pin is still live");
+
+    clock.advance(Duration::from_millis(600));
+    assert_eq!(
+        pipeline.run_next().expect("late ServerHello"),
+        PipelineStep::Forwarded(inbound_server_hello())
+    );
+
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Timeout],
+        "a ServerHello after the pin TTL is a timeout, not success"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_SUCCESS_METRIC), 0);
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
 }
 
 #[test]

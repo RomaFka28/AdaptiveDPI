@@ -11,15 +11,22 @@
 
 /// Successful handshake completions.
 ///
-/// Counted once per reported outcome by `Pipeline::record_success`.
+/// Counted once per reported outcome by the bounded observer
+/// (`Pipeline::finish_pending_handshake` -> `HandshakeOutcome::Success`) and
+/// by the manual `Pipeline::record_success` compatibility path.
 pub const HANDSHAKE_SUCCESS_METRIC: &str = "handshake.success";
 
 /// Failed handshake completions.
 ///
-/// Counted once per reported outcome by `Pipeline::record_failure`.
+/// Counted once per reported outcome by the bounded observer
+/// (`Pipeline::finish_pending_handshake` for Reset, Timeout and Retransmit)
+/// and by the manual `Pipeline::record_failure` compatibility path.
 pub const HANDSHAKE_FAILURE_METRIC: &str = "handshake.failure";
 
 /// Handshake latency observations, one per reported outcome.
+///
+/// Written by `Pipeline::finish_pending_handshake` after the outcome counter,
+/// and by the manual record_success/record_failure compatibility path.
 pub const HANDSHAKE_LATENCY_METRIC: &str = "handshake.latency";
 
 /// Fail-open events in which the original packet was actually delivered.
