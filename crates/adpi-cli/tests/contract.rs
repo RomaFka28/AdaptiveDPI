@@ -858,22 +858,35 @@ fn update_check_wording_distinguishes_a_check_from_an_install() {
     assert_eq!(check.code, ExitCode::Runtime);
     assert!(check.stderr.contains("--check"), "{}", check.stderr);
     assert!(
-        check.stderr.contains("pinned release transport"),
-        "{}",
+        check.stderr.contains("P-256 verifier"),
+        "the prepared verifier is named: {}",
         check.stderr
     );
-
     assert!(
-        !check.stderr.contains("verifier"),
-        "a check needs no verifier: {}",
+        check
+            .stderr
+            .contains("no production release public key is pinned"),
+        "the real blocking condition is named: {}",
         check.stderr
     );
 
+    // Check-only also verifies the attestation, so it now depends on the
+    // verifier; the blocking condition is the missing production pin.
     let install = run_with_streams(&parse(["adpi", "update"]).unwrap(), &mut closed_transport());
     assert_eq!(install.code, ExitCode::Runtime);
     assert!(!install.stderr.contains("--check"), "{}", install.stderr);
-    assert!(install.stderr.contains("pinned release transport"));
-    assert!(install.stderr.contains("verifier"), "{}", install.stderr);
+    assert!(
+        install.stderr.contains("P-256 verifier"),
+        "{}",
+        install.stderr
+    );
+    assert!(
+        install
+            .stderr
+            .contains("no production release public key is pinned"),
+        "{}",
+        install.stderr
+    );
 }
 
 struct MissingArtifactRunner;
@@ -960,7 +973,8 @@ fn process_exit_codes_follow_the_documented_contract() {
     assert_eq!(update.status.code(), Some(1));
     assert!(update.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&update.stderr).contains("pinned release transport"),
+        String::from_utf8_lossy(&update.stderr)
+            .contains("no production release public key is pinned"),
         "{}",
         String::from_utf8_lossy(&update.stderr)
     );

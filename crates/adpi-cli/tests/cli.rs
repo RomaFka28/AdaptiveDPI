@@ -74,13 +74,14 @@ fn help_states_output_channels_and_unavailable_commands() {
     assert!(help.contains("probe_unavailable"), "{help}");
     assert!(help.contains("update --check"), "{help}");
     assert!(
-        help.contains("update --check             needs a pinned release transport"),
+        help.contains("update --check             blocked:"),
         "{help}"
     );
     assert!(
-        help.contains("needs a pinned release transport and verifier"),
+        help.contains("update                     blocked:"),
         "{help}"
     );
+    assert!(help.contains("no release key is pinned"), "{help}");
 }
 
 #[test]

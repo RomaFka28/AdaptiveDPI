@@ -159,10 +159,24 @@ fn https_get_refuses_foreign_urls_before_any_socket() {
 }
 
 #[test]
-#[ignore = "performs a real network request; never run in automated checks"]
-fn real_release_index_is_reachable_manually() {
-    let response =
+#[ignore = "performs real network requests; run only in an approved window"]
+fn real_release_index_and_manifest_are_reachable_manually() {
+    let index =
         https_get("https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/latest").unwrap();
-    assert_eq!(response.status, 200);
-    assert!(!response.body.is_empty());
+    assert_eq!(index.status, 200);
+    assert!(!index.body.is_empty());
+    let parsed: serde_json::Value = serde_json::from_slice(&index.body).unwrap();
+    let tag = parsed["tag_name"].as_str().expect("published tag");
+
+    // This exercises the single explicit redirect: github.com answers 302 with
+    // a Location on objects.githubusercontent.com, which the transport follows
+    // once and only after validating the target.
+    let manifest_url =
+        format!("https://github.com/RomaFka28/AdaptiveDPI/releases/download/{tag}/release.json");
+    let manifest = https_get(&manifest_url).unwrap();
+    assert_eq!(manifest.status, 200);
+    assert!(
+        manifest.body.len() < 1024 * 1024,
+        "release manifest is a small asset"
+    );
 }

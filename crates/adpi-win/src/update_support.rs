@@ -7,9 +7,10 @@
 //! * [`verify_p256_sha256_hex`] checks an ECDSA P-256 / SHA-256 signature with
 //!   CNG. The wire format is fixed: a raw 64-byte R || S signature and an
 //!   uncompressed 65-byte SEC1 public point, both as hexadecimal text.
-//! * [`https_get`] performs one bounded GET request with WinHTTP. Redirects,
-//!   authentication and cookies are disabled, only the pinned GitHub hosts are
-//!   accepted and the body is capped at [`MAX_HTTPS_BODY_BYTES`].
+//! * [`https_get`] performs bounded GET requests with WinHTTP. Automatic
+//!   redirects, authentication and cookies are disabled; a single explicit
+//!   301/302/303/307/308 hop to the pinned GitHub object host may follow, and
+//!   the body is capped at [`MAX_HTTPS_BODY_BYTES`].
 //!
 //! No key material, credential or network request is created by this module
 //! unless its caller explicitly asks for a verification or a GET. Everything
@@ -21,15 +22,18 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{STATUS_INVALID_SIGNATURE, STATUS_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_INSUFFICIENT_BUFFER, STATUS_INVALID_SIGNATURE, STATUS_SUCCESS,
+};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, ERROR_WINHTTP_HEADER_NOT_FOUND,
+    INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptDestroyKey,
@@ -60,15 +64,21 @@ const RECEIVE_TIMEOUT_MS: i32 = 30_000;
 const USER_AGENT: &str = "AdaptiveDPI-Updater/0.1";
 /// Fixed Accept header of the updater transport.
 const ACCEPT_HEADER: &str = "Accept: application/vnd.github+json\r\n";
-/// Hosts a release request may reach; the exact path rules live in
-/// adpi-service::update::validate_release_transport_url.
-const ALLOWED_HOSTS: [&str; 3] = [
-    "api.github.com",
-    "github.com",
-    "objects.githubusercontent.com",
-];
-/// Maximum accepted URL length.
+/// Pinned release index endpoint; the only api.github.com URL allowed.
+const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/latest";
+/// Host of the pinned release index endpoint.
+const RELEASE_INDEX_HOST: &str = "api.github.com";
+/// Host of the pinned github.com release download space.
+const GITHUB_HOST: &str = "github.com";
+/// Path prefix of the pinned AdaptiveDPI release download space.
+const GITHUB_RELEASE_DOWNLOAD_PATH: &str = "/RomaFka28/AdaptiveDPI/releases/download/";
+/// Deliberate GitHub object host that serves release download redirects.
+const OBJECT_HOST: &str = "objects.githubusercontent.com";
+/// Maximum accepted URL length, shared by request URLs and Location values.
 const MAX_URL_BYTES: usize = 4096;
+/// Maximum number of explicit redirect hops (one object-host download hop).
+const MAX_REDIRECT_HOPS: usize = 1;
 
 /// Failure of a Windows update-support operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +131,10 @@ pub enum UpdateSupportError {
     },
     /// The URL is not a request the updater may perform.
     UrlRejected(String),
+    /// A redirect Location is missing or violates the pinned release policy.
+    RedirectRejected(String),
+    /// A response redirected more than the single allowed hop.
+    RedirectLimitExceeded,
     /// WinHTTP refused or failed an operation.
     WinHttp {
         /// WinHTTP function that failed.
@@ -188,6 +202,12 @@ impl std::fmt::Display for UpdateSupportError {
                 write!(f, "CNG provider could not be opened ({status:#010x})")
             }
             Self::UrlRejected(reason) => write!(f, "release URL was refused: {reason}"),
+            Self::RedirectRejected(reason) => {
+                write!(f, "release redirect was refused: {reason}")
+            }
+            Self::RedirectLimitExceeded => {
+                f.write_str("release redirect exceeded the single allowed hop")
+            }
             Self::WinHttp { operation, code } => {
                 write!(f, "{operation} failed with WinHTTP error {code}")
             }
@@ -406,16 +426,58 @@ pub struct HttpsResponse {
     pub body: Vec<u8>,
 }
 
-/// Performs one HTTPS GET with WinHTTP.
+/// Performs one HTTPS GET with WinHTTP and follows at most one redirect.
 ///
-/// The URL must be HTTPS on a pinned GitHub host; any explicit port, userinfo,
-/// fragment, backslash or control character is refused before a WinHTTP handle
-/// is created. Redirects, authentication and cookies are disabled, the request
-/// has a fixed User-Agent and Accept header, every WinHTTP phase has a timeout
-/// and the whole call has [`HTTPS_TOTAL_DEADLINE`]. A non-200 status is
-/// returned as data for the caller to reject, never followed.
+/// The URL must be the pinned release index endpoint, a pinned github.com
+/// release-download URL or a URL on the deliberate GitHub object host. Any
+/// explicit port, userinfo, fragment, backslash, control character, dot
+/// segment or encoded separator is refused before a WinHTTP handle is created,
+/// so the public transport cannot be pointed at another repository or host.
+///
+/// WinHTTP automatic redirects, authentication and cookies stay disabled. A
+/// 301/302/303/307/308 response is followed exactly once, and only when its
+/// Location resolves to the pinned GitHub object host over HTTPS with the same
+/// syntactic rules; a second redirect, a missing Location, an HTTP downgrade
+/// or a github.com/api.github.com/foreign target fails closed. Each hop uses a
+/// fresh session with fixed headers, so no authorization or cookie state can
+/// cross hosts. Every WinHTTP phase has a timeout and the whole call has
+/// [`HTTPS_TOTAL_DEADLINE`]. A final non-200 status is returned as data for the
+/// caller to reject.
 pub fn https_get(url: &str) -> Result<HttpsResponse, UpdateSupportError> {
-    let target = parse_target(url)?;
+    let mut target = parse_target(url)?;
+    let mut hops_used = 0usize;
+    loop {
+        let response = request_once(&target)?;
+        let Some(next) = redirect_target(
+            &target,
+            hops_used,
+            response.status,
+            response.location.as_deref(),
+        )?
+        else {
+            return Ok(HttpsResponse {
+                status: response.status,
+                body: response.body,
+            });
+        };
+        hops_used += 1;
+        target = next;
+    }
+}
+
+/// Result of one HTTPS exchange before any redirect decision.
+struct RawResponse {
+    status: u16,
+    location: Option<String>,
+    body: Vec<u8>,
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Performs exactly one HTTPS GET for an already validated target.
+fn request_once(target: &Target) -> Result<RawResponse, UpdateSupportError> {
     let agent = wide(USER_AGENT);
     // SAFETY: the agent string is NUL-terminated and no proxy arguments are
     // passed; the returned session handle is null on failure and owned below.
@@ -535,9 +597,157 @@ pub fn https_get(url: &str) -> Result<HttpsResponse, UpdateSupportError> {
     }
 
     let status = query_status(&request)?;
-    let body = read_body(&request)?;
     let status = u16::try_from(status).map_err(|_| UpdateSupportError::InvalidStatus { status })?;
-    Ok(HttpsResponse { status, body })
+    let location = if is_redirect_status(status) {
+        query_location(&request)?
+    } else {
+        None
+    };
+    let body = read_body(&request)?;
+    Ok(RawResponse {
+        status,
+        location,
+        body,
+    })
+}
+
+/// Reads the Location header of a redirect response.
+///
+/// A missing header is None; an unreadable or oversized header is a fail-closed
+/// redirect rejection, never an empty follow-up request.
+fn query_location(request: &Request) -> Result<Option<String>, UpdateSupportError> {
+    let mut buffer = vec![0u16; MAX_URL_BYTES + 1];
+    let mut length = u32::try_from(buffer.len() * size_of::<u16>()).unwrap_or(u32::MAX);
+    // SAFETY: the request handle is live and the buffer is a live UTF-16 array
+    // whose byte length is passed. The header name is null because
+    // WINHTTP_QUERY_LOCATION names the header itself.
+    let queried = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_LOCATION,
+            null(),
+            buffer.as_mut_ptr().cast(),
+            &mut length,
+            null_mut(),
+        )
+    };
+    if queried == 0 {
+        // SAFETY: GetLastError has no preconditions.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_WINHTTP_HEADER_NOT_FOUND {
+            return Ok(None);
+        }
+        if code == ERROR_INSUFFICIENT_BUFFER {
+            return Err(UpdateSupportError::RedirectRejected(
+                "redirect Location header is too long".to_owned(),
+            ));
+        }
+        return Err(UpdateSupportError::WinHttp {
+            operation: "WinHttpQueryHeaders(WINHTTP_QUERY_LOCATION)",
+            code,
+        });
+    }
+    let mut chars = usize::try_from(length).unwrap_or(0) / 2;
+    if chars > buffer.len() {
+        chars = buffer.len();
+    }
+    while chars > 0 && buffer[chars - 1] == 0 {
+        chars -= 1;
+    }
+    let text = String::from_utf16(&buffer[..chars]).map_err(|_| {
+        UpdateSupportError::RedirectRejected("redirect Location is not valid UTF-16".to_owned())
+    })?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+/// Decides whether a response is followed by one explicit redirect.
+///
+/// Pure and bounded: only 301/302/303/307/308 are redirects, at most
+/// [`MAX_REDIRECT_HOPS`] (one) hop is allowed, and the Location must resolve to
+/// the pinned GitHub object host over HTTPS under the same strict syntactic
+/// rules as a request URL. A hop back to github.com or api.github.com is
+/// refused because only the object host may serve the redirect target.
+fn redirect_target(
+    current: &Target,
+    hops_used: usize,
+    status: u16,
+    location: Option<&str>,
+) -> Result<Option<Target>, UpdateSupportError> {
+    if !is_redirect_status(status) {
+        return Ok(None);
+    }
+    if hops_used >= MAX_REDIRECT_HOPS {
+        return Err(UpdateSupportError::RedirectLimitExceeded);
+    }
+    let location = location.ok_or_else(|| {
+        UpdateSupportError::RedirectRejected("redirect response has no Location header".to_owned())
+    })?;
+    let resolved =
+        resolve_location(current, location).map_err(UpdateSupportError::RedirectRejected)?;
+    let parts = split_https_url(&resolved).map_err(UpdateSupportError::RedirectRejected)?;
+    if !parts.host.eq_ignore_ascii_case(OBJECT_HOST) {
+        return Err(UpdateSupportError::RedirectRejected(format!(
+            "redirect target host {} is not the pinned GitHub object host",
+            parts.host
+        )));
+    }
+    Ok(Some(Target {
+        host: OBJECT_HOST.to_owned(),
+        object: parts.object.to_owned(),
+    }))
+}
+
+/// Resolves a Location value against the current request URL.
+///
+/// Absolute HTTPS, protocol-relative, root-relative, query-only and
+/// path-relative forms are supported. Relative forms are joined without
+/// normalisation: a dot segment therefore survives into the validated URL and
+/// is rejected instead of being collapsed into a request outside the pinned
+/// path. Any other scheme, including an https downgrade, is refused.
+fn resolve_location(current: &Target, location: &str) -> Result<String, String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err("redirect Location is empty".to_owned());
+    }
+    if location.len() > MAX_URL_BYTES {
+        return Err(format!(
+            "redirect Location is longer than {MAX_URL_BYTES} bytes"
+        ));
+    }
+    if location
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b'\\')
+    {
+        return Err("redirect Location contains a control character or backslash".to_owned());
+    }
+    if location.starts_with("https://") {
+        return Ok(location.to_owned());
+    }
+    if location.starts_with("https:") || location.contains("://") {
+        return Err("redirect Location uses a scheme other than https".to_owned());
+    }
+    if location.starts_with("//") {
+        return Ok(format!("https:{location}"));
+    }
+    let origin = format!("https://{}", current.host);
+    if location.starts_with('/') {
+        return Ok(format!("{origin}{location}"));
+    }
+    let path = current
+        .object
+        .split('?')
+        .next()
+        .unwrap_or(current.object.as_str());
+    if location.starts_with('?') {
+        return Ok(format!("{origin}{path}{location}"));
+    }
+    let slash = path.rfind('/').ok_or_else(|| {
+        "redirect Location cannot be resolved against the current path".to_owned()
+    })?;
+    Ok(format!("{origin}{}{location}", &path[..=slash]))
 }
 
 fn query_status(request: &Request) -> Result<u32, UpdateSupportError> {
@@ -613,60 +823,106 @@ fn read_body(request: &Request) -> Result<Vec<u8>, UpdateSupportError> {
 }
 
 /// Parsed HTTPS target: pinned host and request object.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
     host: String,
     object: String,
 }
 
-fn parse_target(url: &str) -> Result<Target, UpdateSupportError> {
-    let rejected = |reason: &str| UpdateSupportError::UrlRejected(reason.to_owned());
+/// Parsed absolute HTTPS URL: bare host and request object.
+struct UrlParts<'a> {
+    host: &'a str,
+    object: &'a str,
+}
+
+/// Splits an HTTPS URL and applies the strict syntactic rules.
+///
+/// Only HTTPS is accepted, the authority must be a bare DNS name (no userinfo,
+/// port or IP literal), a fragment, backslash or control character is refused,
+/// the path must be absolute and neither dot segments nor percent-encoded dots
+/// or separators are allowed. Host and repository policy is applied by the
+/// caller so request URLs and redirect targets can use different host rules.
+fn split_https_url(url: &str) -> Result<UrlParts<'_>, String> {
     if url.is_empty() {
-        return Err(rejected("url is empty"));
+        return Err("url is empty".to_owned());
     }
     if url.len() > MAX_URL_BYTES {
-        return Err(rejected("url is too long"));
+        return Err(format!("url is longer than {MAX_URL_BYTES} bytes"));
     }
     if url
         .bytes()
         .any(|byte| byte.is_ascii_control() || byte == b'\\')
     {
-        return Err(rejected("url contains a control character or backslash"));
+        return Err("url contains a control character or backslash".to_owned());
     }
     if url.contains('#') {
-        return Err(rejected("url fragment is not allowed"));
+        return Err("url fragment is not allowed".to_owned());
     }
     let rest = url
         .strip_prefix("https://")
-        .ok_or_else(|| rejected("only https is allowed"))?;
+        .ok_or_else(|| "only https is allowed".to_owned())?;
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() || authority.contains('@') || authority.contains(':') {
-        return Err(rejected(
-            "url authority must be a bare host name without userinfo or port",
-        ));
+        return Err("url authority must be a bare host name without userinfo or port".to_owned());
+    }
+    if authority.starts_with('[') || authority.ends_with(']') {
+        return Err("url authority must be a DNS name, not an IP literal".to_owned());
     }
     let object = &rest[authority_end..];
     if !object.starts_with('/') || object.len() == 1 {
-        return Err(rejected("url has no request path"));
+        return Err("url has no request path".to_owned());
     }
-    if !ALLOWED_HOSTS
-        .iter()
-        .any(|host| authority.eq_ignore_ascii_case(host))
-    {
-        return Err(rejected("host is not a pinned GitHub release host"));
-    }
-    if object
-        .split('?')
-        .next()
-        .unwrap_or(object)
+    let path_only = object.split('?').next().unwrap_or(object);
+    if path_only
         .split('/')
         .any(|segment| segment == "." || segment == "..")
     {
-        return Err(rejected("url path must not contain dot segments"));
+        return Err("url path must not contain dot segments".to_owned());
+    }
+    let lowered = path_only.to_ascii_lowercase();
+    if ["%2e", "%2f", "%5c"]
+        .iter()
+        .any(|encoded| lowered.contains(encoded))
+    {
+        return Err("url path must not contain percent-encoded dots or separators".to_owned());
+    }
+    Ok(UrlParts {
+        host: authority,
+        object,
+    })
+}
+
+/// Parses and validates a release request URL.
+///
+/// The accepted set is exactly the pinned release index endpoint, an asset
+/// below the pinned github.com release-download path and the deliberate GitHub
+/// object host. This mirrors
+/// adpi-service::update::validate_release_transport_url so a request cannot
+/// reach the Windows transport without passing the same policy.
+fn parse_target(url: &str) -> Result<Target, UpdateSupportError> {
+    let parts = split_https_url(url).map_err(UpdateSupportError::UrlRejected)?;
+    let host = parts.host.to_ascii_lowercase();
+    if host == RELEASE_INDEX_HOST {
+        if url != LATEST_RELEASE_URL {
+            return Err(UpdateSupportError::UrlRejected(format!(
+                "{RELEASE_INDEX_HOST} is only allowed for the pinned latest-release endpoint"
+            )));
+        }
+    } else if host == GITHUB_HOST {
+        if !parts.object.starts_with(GITHUB_RELEASE_DOWNLOAD_PATH) {
+            return Err(UpdateSupportError::UrlRejected(
+                "path is not the pinned AdaptiveDPI release download path".to_owned(),
+            ));
+        }
+    } else if host != OBJECT_HOST {
+        return Err(UpdateSupportError::UrlRejected(format!(
+            "host {host} is not a pinned GitHub release host"
+        )));
     }
     Ok(Target {
-        host: authority.to_ascii_lowercase(),
-        object: object.to_owned(),
+        host,
+        object: parts.object.to_owned(),
     })
 }
 
@@ -712,6 +968,212 @@ impl Drop for Request {
         // SAFETY: the handle came from WinHttpOpenRequest and is closed once.
         unsafe {
             WinHttpCloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const API_URL: &str = "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/latest";
+    const GITHUB_URL: &str =
+        "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v0.2.0/release.json";
+    const OBJECT_URL: &str = "https://objects.githubusercontent.com/github-production-release-asset/1/a?X-Amz-Signature=abc";
+
+    fn rejected(result: Result<Target, UpdateSupportError>) -> String {
+        match result {
+            Err(UpdateSupportError::UrlRejected(reason)) => reason,
+            other => panic!("expected UrlRejected, got {other:?}"),
+        }
+    }
+
+    fn github_target() -> Target {
+        parse_target(GITHUB_URL).unwrap()
+    }
+
+    fn object_target() -> Target {
+        Target {
+            host: OBJECT_HOST.to_owned(),
+            object: "/github-production-release-asset/1/a?X-Amz-Signature=abc".to_owned(),
+        }
+    }
+
+    #[test]
+    fn redirect_statuses_to_the_object_host_are_followed_once() {
+        for status in [301u16, 302, 303, 307, 308] {
+            let next = redirect_target(&github_target(), 0, status, Some(OBJECT_URL))
+                .unwrap()
+                .expect("redirect must be followed");
+            assert_eq!(next.host, OBJECT_HOST);
+            assert_eq!(
+                next.object,
+                "/github-production-release-asset/1/a?X-Amz-Signature=abc"
+            );
+        }
+    }
+
+    #[test]
+    fn relative_location_resolves_against_the_current_origin() {
+        let current = object_target();
+        let next = redirect_target(&current, 0, 302, Some("/other/asset?x=1"))
+            .unwrap()
+            .expect("root-relative redirect");
+        assert_eq!(next.host, OBJECT_HOST);
+        assert_eq!(next.object, "/other/asset?x=1");
+
+        let next = redirect_target(&current, 0, 302, Some("59f8d1"))
+            .unwrap()
+            .expect("relative redirect");
+        assert_eq!(next.host, OBJECT_HOST);
+        assert_eq!(next.object, "/github-production-release-asset/1/59f8d1");
+    }
+
+    #[test]
+    fn non_redirect_statuses_have_no_follow_up() {
+        for status in [200u16, 204, 304, 400, 404, 500] {
+            assert!(
+                redirect_target(&github_target(), 0, status, Some(OBJECT_URL))
+                    .unwrap()
+                    .is_none(),
+                "status {status} must not be followed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_redirect_is_refused() {
+        assert!(matches!(
+            redirect_target(&github_target(), 1, 302, Some(OBJECT_URL)),
+            Err(UpdateSupportError::RedirectLimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn redirects_to_api_github_or_foreign_hosts_are_refused() {
+        for location in [
+            API_URL,
+            GITHUB_URL,
+            "https://evil.example/x",
+            "https://raw.githubusercontent.com/RomaFka28/AdaptiveDPI/main/x",
+            "https://objects.githubusercontent.com.evil.example/x",
+        ] {
+            match redirect_target(&github_target(), 0, 302, Some(location)) {
+                Err(UpdateSupportError::RedirectRejected(_)) => {}
+                other => panic!("expected RedirectRejected for {location}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn redirect_downgrade_and_authority_tricks_are_refused() {
+        for location in [
+            "http://objects.githubusercontent.com/x",
+            "https://objects.githubusercontent.com:443/x",
+            "https://user@objects.githubusercontent.com/x",
+            "//evil.example/x",
+            "https://objects.githubusercontent.com/a/../b",
+            "https://objects.githubusercontent.com/a/%2e%2e/b",
+            "https://objects.githubusercontent.com/a/%2fb",
+            "https://objects.githubusercontent.com/a%5cb",
+            "https://objects.githubusercontent.com/x#fragment",
+            "https://objects.githubusercontent.com/a\\b",
+            "ftp://objects.githubusercontent.com/x",
+        ] {
+            match redirect_target(&github_target(), 0, 302, Some(location)) {
+                Err(UpdateSupportError::RedirectRejected(_)) => {}
+                other => panic!("expected RedirectRejected for {location}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_empty_location_is_refused() {
+        for location in [None, Some(""), Some("   ")] {
+            assert!(
+                matches!(
+                    redirect_target(&github_target(), 0, 302, location),
+                    Err(UpdateSupportError::RedirectRejected(_))
+                ),
+                "location {location:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_location_is_refused() {
+        let long = format!(
+            "https://objects.githubusercontent.com/{}",
+            "a".repeat(MAX_URL_BYTES)
+        );
+        assert!(matches!(
+            redirect_target(&github_target(), 0, 302, Some(&long)),
+            Err(UpdateSupportError::RedirectRejected(_))
+        ));
+    }
+
+    #[test]
+    fn parser_accepts_pinned_release_urls() {
+        let api = parse_target(API_URL).unwrap();
+        assert_eq!(api.host, "api.github.com");
+        let github = parse_target(GITHUB_URL).unwrap();
+        assert_eq!(github.host, "github.com");
+        let object = parse_target(OBJECT_URL).unwrap();
+        assert_eq!(object.host, "objects.githubusercontent.com");
+        assert_eq!(
+            object.object,
+            "/github-production-release-asset/1/a?X-Amz-Signature=abc"
+        );
+    }
+
+    #[test]
+    fn parser_rejects_paths_outside_the_pinned_repository() {
+        for url in [
+            "https://api.github.com/repos/evil/AdaptiveDPI/releases/latest",
+            "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/1",
+            "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/latest?x=1",
+            "https://github.com/evil/AdaptiveDPI/releases/download/v0.2.0/x",
+            "https://github.com/RomaFka28/AdaptiveDPI/releases/latest",
+            "https://github.com/RomaFka28/AdaptiveDPI/archive/v0.2.0.zip",
+            "https://raw.githubusercontent.com/RomaFka28/AdaptiveDPI/main/x",
+            "https://objects.githubusercontent.com.evil.example/x",
+        ] {
+            assert!(
+                !rejected(parse_target(url)).is_empty(),
+                "expected {url} to be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn parser_rejects_traversal_and_encoded_separators() {
+        for url in [
+            "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v0.2.0/../x",
+            "https://github.com/RomaFka28/AdaptiveDPI/releases/download/./v0.2.0/x",
+            "https://objects.githubusercontent.com/a/%2e%2e/b",
+            "https://objects.githubusercontent.com/a/%2E/b",
+            "https://objects.githubusercontent.com/a%2fb",
+            "https://objects.githubusercontent.com/a%5cb",
+        ] {
+            let reason = rejected(parse_target(url));
+            assert!(!reason.is_empty(), "expected {url} to be refused");
+        }
+    }
+
+    #[test]
+    fn parser_rejects_non_https_and_authority_tricks() {
+        for url in [
+            "http://github.com/RomaFka28/AdaptiveDPI/releases/download/v0.2.0/x",
+            "https://github.com:443/RomaFka28/AdaptiveDPI/releases/download/v0.2.0/x",
+            "https://user@github.com/RomaFka28/AdaptiveDPI/releases/download/v0.2.0/x",
+            "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v0.2.0/x#f",
+            "https://github.com/RomaFka28/AdaptiveDPI/releases/download/v0.2.0/a\\b",
+            "",
+        ] {
+            assert!(
+                !rejected(parse_target(url)).is_empty(),
+                "expected {url} to be refused"
+            );
         }
     }
 }

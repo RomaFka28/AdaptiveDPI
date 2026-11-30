@@ -458,8 +458,8 @@ Service composition:
   Edit the TOML configs and run config apply; probe returns probe_unavailable.
 
 Not implemented in this build:
-  update --check             needs a pinned release transport
-  update                     needs a pinned release transport and verifier
+  update --check             blocked: update dispatch is unwired and no release key is pinned
+  update                     blocked: update dispatch is unwired and no release key is pinned
 
 Output: results go to stdout and errors or config warnings go to stderr.
 Doctor reports stay on stdout for every verdict. JSON errors keep their code:
@@ -561,9 +561,9 @@ pub fn run_with_streams_timeout(
     }
     if let CliCommand::Update { check } = &cli.command {
         let message = if *check {
-            "update --check needs a pinned release transport; this build ships no pinned transport"
+            "update --check is blocked: the P-256 verifier and WinHTTP transport are prepared, but the update dispatch is intentionally unwired and no production release public key is pinned"
         } else {
-            "update needs a pinned release transport and verifier; this build ships neither"
+            "update is blocked: the P-256 verifier and WinHTTP transport are prepared, but the update dispatch is intentionally unwired and no production release public key is pinned"
         };
         return RunResult::failed(
             ExitCode::Runtime,

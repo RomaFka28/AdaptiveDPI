@@ -22,9 +22,11 @@
 //!   held from maintenance through self-test and rollback.
 //!
 //! Release gate: the signature check is injected through AttestationTrust.
-//! This build ships FailClosedTrust only, because a real Ed25519/RSA verifier
-//! would require a new dependency and a pinned release key. Until the
-//! production verifier is wired, every update is refused before download.
+//! The Windows P-256/SHA-256 verifier and the bounded WinHTTP transport are
+//! prepared in adpi-win and wrapped by adpi-cli, but this module keeps the
+//! fail-closed FailClosedTrust default: the CLI update dispatch is intentionally
+//! unwired and no production release public key is pinned yet, so every update
+//! is refused before download.
 //!
 //! Asset contract: the manifest lists flat asset names only —
 //! `adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`,
