@@ -35,8 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INVALID_OWNER,
-    ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    WIN32_ERROR,
+    ERROR_INVALID_PARAMETER, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GENERIC_WRITE, HANDLE,
+    HLOCAL, INVALID_HANDLE_VALUE, WIN32_ERROR,
 };
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
 use windows_sys::Win32::Security::Authorization::{
@@ -54,8 +54,10 @@ use windows_sys::Win32::Security::{
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, FlushFileBuffers, MoveFileExW, WriteFile, CREATE_NEW,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_WRITE_THROUGH,
+    CreateDirectoryW, CreateFileW, FlushFileBuffers, GetDriveTypeW, GetFileInformationByHandle,
+    MoveFileExW, WriteFile, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -64,6 +66,10 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::WindowsProgramming::{
+    DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN,
+};
 
 use crate::installer::{
     valid_install_id, validated_owner_sid, CONFIG_FILES, INSTALL_RECORD_FILE, OWNER_SID_FILE,
@@ -559,6 +565,12 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
         let Some(config) = &self.windivert else {
             return Ok(());
         };
+        validate_local_filesystem_path(&config.package, "the WinDivert package")?;
+        validate_local_filesystem_path(&config.verifier_script, "the WinDivert verifier script")?;
+        validate_local_filesystem_path(
+            &config.verifier_root,
+            "the WinDivert verifier protected root",
+        )?;
         let anchor = pinned_windivert_trust_anchor()?;
         let staging = create_protected_staging_directory(staging_parent)?;
         let verifier = match ScriptWindivertVerifier::new_prepared_staging(
@@ -1734,6 +1746,8 @@ fn validate_verifier_script_inner(
             protected_root.display()
         )));
     }
+    validate_local_filesystem_path(script, "the WinDivert verifier script")?;
+    validate_local_filesystem_path(protected_root, "the WinDivert verifier protected root")?;
     require_regular_file_path(script, "the WinDivert verifier script")?;
     if !is_plain_directory(protected_root)? {
         return Err(io_error(format!(
@@ -3217,6 +3231,29 @@ fn finish_staging(path: PathBuf, protected: bool) -> Result<ProtectedStaging, Se
 pub fn create_protected_staging_directory(
     parent: &Path,
 ) -> Result<ProtectedStaging, ServiceControlError> {
+    create_protected_staging_directory_with_hook(parent, |_| Ok(()))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn create_protected_staging_directory_for_test<F>(
+    parent: &Path,
+    hook: F,
+) -> Result<ProtectedStaging, ServiceControlError>
+where
+    F: FnMut(&Path) -> Result<(), ServiceControlError>,
+{
+    create_protected_staging_directory_with_hook(parent, hook)
+}
+
+fn create_protected_staging_directory_with_hook<F>(
+    parent: &Path,
+    mut hook: F,
+) -> Result<ProtectedStaging, ServiceControlError>
+where
+    F: FnMut(&Path) -> Result<(), ServiceControlError>,
+{
+    validate_local_filesystem_path(parent, "the staging parent")?;
     if !is_plain_directory(parent)? {
         return Err(io_error(format!(
             "the staging parent {} must be a plain directory",
@@ -3247,6 +3284,10 @@ pub fn create_protected_staging_directory(
                         path.display()
                     )));
                 }
+                if let Err(error) = hook(&path) {
+                    let _ = std::fs::remove_dir_all(&path);
+                    return Err(error);
+                }
                 return finish_staging(path, true);
             }
             Err(_) if std::fs::symlink_metadata(&path).is_ok() => continue,
@@ -3263,6 +3304,7 @@ pub const STAGING_ROOT_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;O
 
 #[cfg(debug_assertions)]
 fn create_test_staging_directory(parent: &Path) -> Result<ProtectedStaging, ServiceControlError> {
+    validate_local_filesystem_path(parent, "the test staging parent")?;
     if !is_plain_directory(parent)? {
         return Err(io_error(format!(
             "the test staging parent {} must be a plain directory",
@@ -3805,6 +3847,7 @@ impl<'a> WindivertInstaller<'a> {
         F: FnOnce(&Path) -> Result<(), ServiceControlError>,
     {
         validate_windivert_anchor(&self.anchor)?;
+        validate_local_filesystem_path(&options.package, "the WinDivert package")?;
         let verified = self.verifier.verify(&options.package, &self.anchor)?;
         self.install_verified_with_hook(options, verified, after_copy)
     }
@@ -4828,6 +4871,118 @@ pub fn reap_stale_staging_roots(
 /// A missing root is not an error. Canonicalization plus the ancestor reparse
 /// check happens before any enumeration, so a junction cannot redirect the
 /// reaper into a foreign tree.
+/// Rejects UNC, device, verbatim and network-mapped paths before any access.
+///
+/// Only a drive-letter absolute path on a local drive is accepted. UNC,
+/// device and verbatim namespaces are rejected by their original spelling;
+/// a drive letter is checked with GetDriveTypeW and a remote drive fails.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for a relative, namespaced, non-local or
+/// unresolvable drive path.
+pub fn validate_local_filesystem_path(
+    path: &Path,
+    context: &str,
+) -> Result<(), ServiceControlError> {
+    reject_non_local_namespace(path, context, None)?;
+    reject_reparse_components(path)
+        .map_err(|error| io_error(format!("{context} {}: {error}", path.display())))
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn validate_local_path_with_drive_type_for_test(
+    path: &Path,
+    drive_type: u32,
+) -> Result<(), ServiceControlError> {
+    reject_non_local_namespace(path, "the test path", Some(drive_type))?;
+    reject_reparse_components(path)
+        .map_err(|error| io_error(format!("the test path {}: {error}", path.display())))
+}
+
+fn reject_non_local_namespace(
+    path: &Path,
+    context: &str,
+    forced_drive_type: Option<u32>,
+) -> Result<(), ServiceControlError> {
+    if !path.is_absolute() {
+        return Err(io_error(format!(
+            "{context} {} must be an absolute path",
+            path.display()
+        )));
+    }
+    let text = path.as_os_str().to_string_lossy();
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("\\\\?\\unc\\") || lower.starts_with("//?/unc/") {
+        return Err(io_error(format!(
+            "{context} {} is a verbatim UNC path; only local drive paths are accepted",
+            path.display()
+        )));
+    }
+    if lower.starts_with("\\\\.\\") || lower.starts_with("//./") || lower.starts_with("\\??\\") {
+        return Err(io_error(format!(
+            "{context} {} uses a device namespace; only local drive paths are accepted",
+            path.display()
+        )));
+    }
+    if lower.starts_with("\\\\?\\") || lower.starts_with("//?/") {
+        let rest = &lower[4..];
+        let drive_letter = rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && rest.as_bytes().get(1) == Some(&b':');
+        if !drive_letter {
+            return Err(io_error(format!(
+                "{context} {} uses a verbatim device path; only local drive paths are accepted",
+                path.display()
+            )));
+        }
+    } else if text.starts_with("\\\\") || text.starts_with("//") {
+        return Err(io_error(format!(
+            "{context} {} is a UNC path; only local drive paths are accepted",
+            path.display()
+        )));
+    }
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(io_error(format!(
+            "{context} {} must start with a local drive letter",
+            path.display()
+        )));
+    };
+    let letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => {
+            return Err(io_error(format!(
+                "{context} {} is a UNC path; only local drive paths are accepted",
+                path.display()
+            )))
+        }
+        Prefix::Verbatim(..) | Prefix::DeviceNS(..) => {
+            return Err(io_error(format!(
+                "{context} {} uses a device namespace; only local drive paths are accepted",
+                path.display()
+            )))
+        }
+    };
+    let drive_type = forced_drive_type.unwrap_or_else(|| {
+        let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        // SAFETY: the buffer is NUL-terminated and GetDriveTypeW only reads it.
+        unsafe { GetDriveTypeW(root.as_ptr()) }
+    });
+    if drive_type == DRIVE_REMOTE {
+        return Err(io_error(format!(
+            "{context} {} is on a network mapped drive; only local drives are accepted",
+            path.display()
+        )));
+    }
+    if drive_type == DRIVE_UNKNOWN || drive_type == DRIVE_NO_ROOT_DIR {
+        return Err(io_error(format!(
+            "{context} {} is not on an available local drive",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn reject_reparse_components(path: &Path) -> Result<(), ServiceControlError> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -4857,6 +5012,7 @@ fn reject_reparse_components(path: &Path) -> Result<(), ServiceControlError> {
 }
 
 fn canonical_plain_root(root: &Path) -> Result<Option<PathBuf>, ServiceControlError> {
+    reject_non_local_namespace(root, "the staging root", None)?;
     // Walk the original components first: canonicalize resolves a junction
     // ancestor to its target, after which the reparse check would no longer
     // see it.
@@ -4920,6 +5076,131 @@ fn stage_owner_is_trusted(stage: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+fn stage_creator_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("adpi-windivert-stage-")?;
+    let (pid, counter) = rest.split_once('-')?;
+    if pid.is_empty()
+        || counter.is_empty()
+        || !pid.bytes().all(|byte| byte.is_ascii_digit())
+        || !counter.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+fn stage_creator_is_alive(name: &str) -> bool {
+    let Some(pid) = stage_creator_pid(name) else {
+        // A name without a parseable creator pid is uncertain, so preserve.
+        return true;
+    };
+    if pid == 0 {
+        return true;
+    }
+    // SAFETY: OpenProcess is called with a documented access mask and pid.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if !handle.is_null() {
+        // SAFETY: the handle was just opened and is owned by this call.
+        let _ = unsafe { CloseHandle(handle) };
+        return true;
+    }
+    // SAFETY: GetLastError takes no arguments.
+    let code = unsafe { GetLastError() };
+    // An invalid parameter means the pid does not exist. Access denied or any
+    // other uncertainty keeps the stage.
+    code != ERROR_INVALID_PARAMETER
+}
+
+type StageIdentity = (u32, u64);
+
+fn stage_identity(path: &Path) -> Option<StageIdentity> {
+    let wide = wide_path(path);
+    // SAFETY: the path is NUL-terminated; the handle is closed below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: the zeroed structure is valid for the API to fill.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open and the pointer is valid for one structure.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    // SAFETY: the handle was opened by this call.
+    let _ = unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+/// Deletes a stage only when its owner, DACL, lock state, layout and object
+/// identity are all still the ones validated by the caller.
+fn remove_stage_if_unchanged(stage: &Path, expected: Option<StageIdentity>, name: &str) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    let metadata = match std::fs::symlink_metadata(stage) {
+        Ok(metadata) => metadata,
+        Err(_) => return false,
+    };
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return false;
+    }
+    if !stage_is_owned(stage) || stage_is_active(stage) {
+        return false;
+    }
+    if !stage_marker_is_valid(stage) && stage_creator_is_alive(name) {
+        return false;
+    }
+    if validate_stage_layout(stage).is_err() {
+        return false;
+    }
+    // Revalidate the object identity immediately before deletion so a
+    // replacement created at the same path is never removed.
+    let Some(final_metadata) = std::fs::symlink_metadata(stage).ok() else {
+        return false;
+    };
+    if !final_metadata.is_dir()
+        || final_metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return false;
+    }
+    if stage_identity(stage) != Some(expected) {
+        return false;
+    }
+    std::fs::remove_dir_all(stage).is_ok()
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn stage_creator_is_alive_for_test(name: &str) -> bool {
+    stage_creator_is_alive(name)
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn stage_identity_for_test(path: &Path) -> Option<(u32, u64)> {
+    stage_identity(path)
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn remove_stage_if_identity_for_test(path: &Path, identity: (u32, u64), name: &str) -> bool {
+    remove_stage_if_unchanged(path, Some(identity), name)
 }
 
 fn stage_is_owned(stage: &Path) -> bool {
@@ -5173,15 +5454,10 @@ pub fn reap_stale_staging_directories(root: &Path) -> Result<(), ServiceControlE
             // preserved; it must never abort the remaining candidates.
             continue;
         }
-        if !stage_is_owned(&entry.path()) || stage_is_active(&entry.path()) {
-            continue;
-        }
-        if validate_stage_layout(&entry.path()).is_err() {
-            // Unknown or partially written content stays in place for manual
-            // cleanup; it is never deleted.
-            continue;
-        }
-        if std::fs::remove_dir_all(entry.path()).is_err() {
+        let identity = stage_identity(&entry.path());
+        if !remove_stage_if_unchanged(&entry.path(), identity, &name) {
+            // Unknown, partially written or replaced content stays in place
+            // for manual cleanup; it is never deleted.
             continue;
         }
     }

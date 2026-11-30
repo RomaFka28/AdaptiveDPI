@@ -446,6 +446,19 @@ mod windivert_verifier_location {
     }
 
     #[test]
+    fn a_unc_verifier_path_is_rejected_before_access() {
+        let root = TempRoot::new("unc");
+        let protected = protected_root(&root.0);
+        protect_root(&protected);
+        let error = resolve_windivert_verifier_script_for_test(
+            Some(Path::new(r"\\server\share\verify-windivert-package.ps1")),
+            &protected,
+        )
+        .expect_err("a UNC verifier path must be rejected");
+        assert!(error.to_string().contains("UNC"), "{error}");
+    }
+
+    #[test]
     fn a_relative_verifier_path_is_rejected() {
         let root = TempRoot::new("relative");
         let protected = protected_root(&root.0);
@@ -527,6 +540,58 @@ mod windivert_package_path {
     use std::path::Path;
 
     use adpi_cli::resolve_windivert_package_path;
+
+    #[test]
+    fn unc_device_and_verbatim_package_paths_are_rejected_before_access() {
+        for configured in [
+            Path::new(r"\\server\share\WinDivert.zip"),
+            Path::new(r"\\.\PhysicalDrive0"),
+            Path::new(r"\\?\UNC\server\share\WinDivert.zip"),
+        ] {
+            let error = resolve_windivert_package_path(configured)
+                .expect_err("non-local namespace paths must be rejected");
+            let text = error.to_string();
+            assert!(
+                text.contains("UNC")
+                    || text.contains("device")
+                    || text.contains("verbatim")
+                    || text.contains("local"),
+                "{configured:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_junction_ancestor_package_path_is_rejected_before_resolution() {
+        let base = std::env::temp_dir().join(format!(
+            "adpi-package-junction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).expect("junction target");
+        let link = base.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("junction command");
+        if !status.success() {
+            eprintln!("SKIP: junction creation is unavailable");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+
+        let error = resolve_windivert_package_path(&link.join("WinDivert.zip"))
+            .expect_err("a reparse ancestor must be rejected");
+
+        assert!(error.to_string().contains("reparse"), "{error}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_relative_package_path_is_rejected() {

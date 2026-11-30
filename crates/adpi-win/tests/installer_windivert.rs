@@ -18,9 +18,12 @@ use std::sync::Mutex;
 
 use adpi_win::installer::SERVICE_BINARY_FILE;
 use adpi_win::installer_windows::{
-    copy_archive_capped, create_secured_directory, decode_code_page_strict, inspect_zip_limits,
-    reap_stale_staging_directories, set_dacl_sddl, stage_ownership_for_test,
-    ScriptWindivertVerifier, INSTALL_ROOT_SDDL, STAGING_ROOT_SDDL,
+    copy_archive_capped, create_protected_staging_directory_for_test, create_secured_directory,
+    decode_code_page_strict, inspect_zip_limits, reap_stale_staging_directories,
+    remove_stage_if_identity_for_test, set_dacl_sddl, stage_creator_is_alive_for_test,
+    stage_identity_for_test, stage_ownership_for_test,
+    validate_local_path_with_drive_type_for_test, ScriptWindivertVerifier, INSTALL_ROOT_SDDL,
+    STAGING_ROOT_SDDL,
 };
 use adpi_win::installer_windows::{
     create_protected_staging_directory, pinned_windivert_trust_anchor, read_path_security,
@@ -2248,5 +2251,111 @@ fn the_production_staging_sddl_is_valid_and_applies_a_protected_dacl() {
     set_dacl_sddl(&root, STAGING_ROOT_SDDL).expect("production staging SDDL parses");
     let security = read_path_security(&root).expect("staging security");
     assert!(security.protected, "the staging DACL must be protected");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_network_mapped_drive_is_rejected_before_access() {
+    let sample = std::env::temp_dir().join("WinDivert.zip");
+    let error = validate_local_path_with_drive_type_for_test(&sample, 4)
+        .expect_err("a remote drive must be rejected");
+    assert!(
+        error.to_string().contains("network mapped drive"),
+        "{error}"
+    );
+    validate_local_path_with_drive_type_for_test(&sample, 3)
+        .expect("a fixed local drive is accepted");
+}
+
+#[test]
+fn a_junction_ancestor_verifier_path_is_rejected_before_file_access() {
+    let base = temp_dir("verifier-junction-ancestor");
+    let target = base.join("target");
+    std::fs::create_dir_all(&target).expect("junction target");
+    let script = target.join("verify.ps1");
+    std::fs::write(&script, b"# synthetic").expect("synthetic script");
+    let link = base.join("link");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .status()
+        .expect("junction command");
+    if !status.success() {
+        eprintln!("SKIP: junction creation is unavailable");
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+
+    let error = validate_verifier_script_object(&link.join("verify.ps1"), &link)
+        .expect_err("a reparse ancestor must be rejected before opening the script");
+
+    assert!(error.to_string().contains("reparse"), "{error}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_markerless_stage_in_the_create_lock_window_is_preserved() {
+    let parent = temp_dir("create-lock-window");
+    std::fs::create_dir_all(&parent).expect("staging parent");
+    let parent_for_hook = parent.clone();
+    let mut observed = false;
+    let stage = create_protected_staging_directory_for_test(&parent, |path| {
+        assert!(
+            !path.join(".adpi-windivert-stage.lock").exists(),
+            "the hook runs before the lock file exists"
+        );
+        reap_stale_staging_directories(&parent_for_hook)
+            .expect("the reaper must skip the in-creation stage");
+        assert!(path.is_dir(), "a live creator keeps the markerless stage");
+        observed = true;
+        Ok(())
+    })
+    .expect("protected stage");
+    assert!(observed);
+
+    let path = stage.path().to_path_buf();
+    drop(stage);
+    reap_stale_staging_directories(&parent).expect("the completed stage is reaped");
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn markerless_stage_liveness_uses_the_creator_pid() {
+    let live = format!("adpi-windivert-stage-{}-0", std::process::id());
+    assert!(stage_creator_is_alive_for_test(&live));
+    assert!(
+        !stage_creator_is_alive_for_test("adpi-windivert-stage-4294967295-0"),
+        "a pid that cannot exist is not alive"
+    );
+    assert!(
+        stage_creator_is_alive_for_test("adpi-windivert-stage-empty"),
+        "an unparseable name is uncertain and preserved"
+    );
+}
+
+#[test]
+fn a_replacement_at_the_same_stage_path_is_not_deleted() {
+    let root = temp_dir("stage-replacement");
+    std::fs::create_dir_all(&root).expect("data root");
+    let original = owned_test_stage(&root, "replacement");
+    let identity = stage_identity_for_test(&original).expect("stage identity");
+    let moved = root.join("adpi-windivert-stage-moved");
+    std::fs::rename(&original, &moved).expect("move the validated stage");
+    let replacement = owned_test_stage(&root, "replacement");
+    assert!(replacement.is_dir());
+
+    let removed = remove_stage_if_identity_for_test(
+        &replacement,
+        identity,
+        "adpi-windivert-stage-replacement",
+    );
+
+    assert!(
+        !removed,
+        "a replacement object must survive identity mismatch"
+    );
+    assert!(replacement.is_dir());
     let _ = std::fs::remove_dir_all(&root);
 }

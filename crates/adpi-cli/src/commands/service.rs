@@ -28,15 +28,14 @@ pub const WINDIVERT_PACKAGE_ENV: &str = "ADPI_WINDIVERT_PACKAGE";
 ///
 /// # Errors
 ///
-/// Returns [ServiceControlError::Io] for a relative or empty path.
+/// Returns [ServiceControlError::Io] for a relative, UNC, device, verbatim
+/// UNC, network-mapped or reparse-ancestor path.
 #[cfg(windows)]
 pub fn resolve_windivert_package_path(configured: &Path) -> Result<PathBuf, ServiceControlError> {
-    if !configured.is_absolute() {
-        return Err(ServiceControlError::Io(format!(
-            "{WINDIVERT_PACKAGE_ENV} must be an absolute path, found {}",
-            configured.display()
-        )));
-    }
+    adpi_win::installer_windows::validate_local_filesystem_path(
+        configured,
+        "the WinDivert package",
+    )?;
     Ok(configured.to_path_buf())
 }
 
@@ -346,14 +345,16 @@ fn resolve_windivert_verifier_script_inner<Validate>(
 where
     Validate: Fn(&Path, &Path) -> Result<PathBuf, ServiceControlError>,
 {
+    adpi_win::installer_windows::validate_local_filesystem_path(
+        protected_root,
+        "the verifier protected root",
+    )?;
     let script = match configured {
         Some(configured) => {
-            if !configured.is_absolute() {
-                return Err(ServiceControlError::Io(format!(
-                    "{WINDIVERT_VERIFIER_ENV} must be an absolute path, found {}",
-                    configured.display()
-                )));
-            }
+            adpi_win::installer_windows::validate_local_filesystem_path(
+                configured,
+                "the verifier script",
+            )?;
             configured.to_path_buf()
         }
         None => {
