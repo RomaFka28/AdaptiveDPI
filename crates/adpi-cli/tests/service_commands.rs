@@ -404,7 +404,7 @@ mod windivert_verifier_location {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use adpi_cli::resolve_windivert_verifier_script_for_test;
-    use adpi_win::installer_windows::{set_dacl_sddl, INSTALL_ROOT_SDDL};
+    use adpi_win::installer_windows::{set_dacl_sddl, set_dacl_sddl_no_follow, INSTALL_ROOT_SDDL};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -441,28 +441,45 @@ mod windivert_verifier_location {
             // so plain remove_dir_all silently leaks the directory. Restore a
             // writable DACL on every synthetic node before removing it.
             relax_dacl(&self.0);
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("test cleanup failed for {}: {error}", self.0.display());
+            }
         }
     }
 
     fn relax_dacl(path: &Path) {
-        let _ = set_dacl_sddl(path, CLEANUP_SDDL);
+        if let Err(error) = set_dacl_sddl(path, CLEANUP_SDDL) {
+            eprintln!(
+                "test cleanup: relax DACL failed for {}: {error}",
+                path.display()
+            );
+        }
         let Ok(entries) = std::fs::read_dir(path) else {
             return;
         };
         for entry in entries.flatten() {
             let child = entry.path();
-            // Junctions are test fixtures: never follow or relax their target.
+            // Junctions are test fixtures: relax the link itself through a
+            // no-follow handle so the target keeps its own DACL.
             let Ok(metadata) = std::fs::symlink_metadata(&child) else {
                 continue;
             };
             if metadata.file_type().is_symlink() {
+                if let Err(error) = set_dacl_sddl_no_follow(&child, CLEANUP_SDDL) {
+                    eprintln!(
+                        "test cleanup: relax junction DACL failed for {}: {error}",
+                        child.display()
+                    );
+                }
                 continue;
             }
             if metadata.is_dir() {
                 relax_dacl(&child);
-            } else {
-                let _ = set_dacl_sddl(&child, CLEANUP_SDDL);
+            } else if let Err(error) = set_dacl_sddl(&child, CLEANUP_SDDL) {
+                eprintln!(
+                    "test cleanup: relax DACL failed for {}: {error}",
+                    child.display()
+                );
             }
         }
     }
@@ -506,6 +523,7 @@ mod windivert_verifier_location {
         std::fs::create_dir_all(&target).expect("junction target");
         std::fs::create_dir(target.join("verify-windivert-package.ps1"))
             .expect("directory with the candidate name");
+        std::fs::write(target.join("sentinel.txt"), b"not accessed").expect("sentinel");
         let scripts = protected.join("scripts");
         let status = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
@@ -522,6 +540,52 @@ mod windivert_verifier_location {
             .expect_err("the scripts junction must be rejected before is_file");
 
         assert!(error.to_string().contains("reparse"), "{error}");
+        // The resolver rejects the reparse point without following it, so
+        // the target content is untouched.
+        assert_eq!(
+            std::fs::read(target.join("sentinel.txt")).expect("sentinel survives"),
+            b"not accessed"
+        );
+    }
+
+    #[test]
+    fn a_junction_inside_a_protected_parent_is_removed_on_drop() {
+        // The junction target lives outside the temp root: drop must remove
+        // the link itself without following it into the target.
+        let outer = TempRoot::new("protected-junction-outer");
+        let target = outer.0.join("target");
+        std::fs::create_dir_all(&target).expect("junction target");
+        std::fs::write(target.join("sentinel.txt"), b"not accessed").expect("sentinel");
+
+        let root_path = {
+            let root = TempRoot::new("protected-junction");
+            let protected = protected_root(&root.0);
+            let scripts = protected.join("scripts");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&scripts)
+                .arg(&target)
+                .status()
+                .expect("junction command");
+            if !status.success() {
+                eprintln!("SKIP: junction creation is unavailable");
+                return;
+            }
+            protect_root(&protected);
+            // Simulate the DACL a junction inherits when it is created inside
+            // an already protected install root. The DACL lands on the link
+            // itself so the outside target keeps its own DACL.
+            set_dacl_sddl_no_follow(&scripts, INSTALL_ROOT_SDDL).expect("junction DACL");
+            root.0.clone()
+        };
+        assert!(
+            !root_path.exists(),
+            "a protected temp root with a junction must be gone after drop"
+        );
+        assert_eq!(
+            std::fs::read(target.join("sentinel.txt")).expect("sentinel survives"),
+            b"not accessed"
+        );
     }
 
     #[test]

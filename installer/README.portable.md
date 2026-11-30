@@ -36,8 +36,7 @@ ZIP содержит ту же папку `AdaptiveDPI`. `README.md` внутр�
 `<sha256>  <имя файла>` на каждый файл каталога, кроме самого
 `checksums.txt`. Драйверных файлов, DLL и WinDivert в пакете нет: копируются
 только перечисленные выше имена. `scripts/verify-windivert-package.ps1` в
-portable ZIP тоже не входит; opt-in WinDivert install из этого артефакта
-BLOCKED до packaging Task 17.
+portable ZIP тоже не входит: portable ZIP сознательно не содержит WinDivert и verifier script; install требует отдельный проверенный локальный ZIP (ADPI_WINDIVERT_PACKAGE).
 
 ## Сборка
 
