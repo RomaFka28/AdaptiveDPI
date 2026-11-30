@@ -208,6 +208,13 @@ Assert-Case 'blocked notice keeps every open gate' {
     Assert-True ($blockedCount -ge 5) "expected at least 5 BLOCKED lines, found $blockedCount"
 }
 
+Assert-Case 'the WinDivert verifier script is a packaged manifest asset' {
+    Assert-True ($sourceText -match 'verify-windivert-package\.ps1') 'release.ps1 must name the verifier script'
+    Assert-True ($sourceText -match '\$verifierName') 'the verifier name must be used in the asset set'
+    Assert-True ($sourceText -match 'Copy-Item -LiteralPath \$verifierSource') 'release.ps1 must copy the verifier into the package'
+    Assert-True ($blockedText -match 'verify-windivert-package\.ps1') 'the blocked notice must describe the verifier asset'
+}
+
 Assert-Case 'non-packaged executables warn instead of failing the build' {
     Assert-True ($sourceText -notmatch 'Unexpected release binaries') 'non-packaged executables (for example adpi-window.exe from a prior workspace build) must not fail packaging'
     Assert-True ($sourceText -match 'Write-Warning') 'non-packaged executables left in the release dir must warn'

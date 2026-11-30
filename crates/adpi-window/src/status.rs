@@ -31,6 +31,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Service name the real status document reports.
 pub const STATUS_SERVICE_NAME: &str = "AdaptiveDPI";
 
+/// Service state the real status document reports when the pipeline can run.
+pub const STATUS_STATE_RUNNING: &str = "running";
+
 /// Pipeline value that proves the data path is attached.
 const ATTACHED_PIPELINE: &str = "attached";
 
@@ -49,6 +52,10 @@ pub struct StatusSnapshot {
     pub state: String,
     /// Pipeline text (`attached`, `control_only`, `closing`, ...).
     pub pipeline: String,
+    /// Top-level `applied` flag from the real status document. An attached
+    /// pipeline with `applied=false` is still a degraded service and must
+    /// never satisfy the live gate.
+    pub applied: bool,
     /// Configuration version the running service reports.
     pub config_version: u64,
     /// Successful handshake completions.
@@ -80,6 +87,15 @@ impl StatusSnapshot {
     #[must_use]
     pub fn is_attached(&self) -> bool {
         self.pipeline == ATTACHED_PIPELINE
+    }
+
+    /// True when the service is running and reports an applied pipeline.
+    ///
+    /// A paused or not-yet-applied service can still report an attached
+    /// pipeline, so attachment alone is not a live gate.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.is_attached() && self.state == STATUS_STATE_RUNNING && self.applied
     }
 }
 
@@ -279,6 +295,10 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
         .and_then(|config| config.get("version"))
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| "status document has no usable count field 'config.version'".to_owned())?;
+    let applied = value
+        .get("applied")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| "status document has no usable boolean field 'applied'".to_owned())?;
     let snapshot = value
         .get("metrics")
         .and_then(|metrics| metrics.get("snapshot"))
@@ -316,6 +336,7 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
         service: text_field("service")?,
         state: text_field("state")?,
         pipeline: text_field("pipeline")?,
+        applied,
         config_version,
         success: count_field("success")?,
         failure: count_field("failure")?,
@@ -394,7 +415,9 @@ mod tests {
         assert_eq!(snapshot.service, "AdaptiveDPI");
         assert_eq!(snapshot.state, "running");
         assert_eq!(snapshot.pipeline, "attached");
+        assert!(snapshot.applied);
         assert!(snapshot.is_attached());
+        assert!(snapshot.is_ready());
         assert_eq!(snapshot.config_version, 7);
         assert_eq!(snapshot.success, 10);
         assert_eq!(snapshot.failure, 1);
@@ -427,7 +450,9 @@ mod tests {
         let snapshot = parse_status_document(line).expect("real status document");
         assert_eq!(snapshot.service, STATUS_SERVICE_NAME);
         assert_eq!(snapshot.state, "running");
+        assert!(snapshot.applied);
         assert!(snapshot.is_attached());
+        assert!(snapshot.is_ready());
         assert_eq!(snapshot.config_version, 1);
         assert_eq!(snapshot.success, 0);
         assert_eq!(snapshot.counter("pipeline.direct"), 9);
@@ -439,6 +464,24 @@ mod tests {
         let snapshot =
             parse_status_document(&real_status_stdout("control_only", 7)).expect("parse");
         assert!(!snapshot.is_attached());
+        assert!(!snapshot.is_ready());
+    }
+
+    #[test]
+    fn paused_or_unapplied_documents_are_not_ready() {
+        let mut paused: serde_json::Value =
+            serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
+        paused["state"] = serde_json::json!("paused");
+        let paused = parse_status_document(&paused.to_string()).expect("parse paused");
+        assert!(paused.is_attached());
+        assert!(!paused.is_ready());
+
+        let mut unapplied: serde_json::Value =
+            serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
+        unapplied["applied"] = serde_json::json!(false);
+        let unapplied = parse_status_document(&unapplied.to_string()).expect("parse unapplied");
+        assert!(unapplied.is_attached());
+        assert!(!unapplied.is_ready());
     }
 
     #[test]
@@ -464,6 +507,7 @@ mod tests {
             "service": "AdaptiveDPI",
             "state": "running",
             "pipeline": "attached",
+            "applied": true,
             "config": {"storage": "file", "version": 7},
             "metrics": {"scope": "pipeline"}
         })
@@ -475,6 +519,7 @@ mod tests {
             "service": "AdaptiveDPI",
             "state": "running",
             "pipeline": "attached",
+            "applied": true,
             "config": {"storage": "file", "version": 7},
             "metrics": {"snapshot": {
                 "success": 10, "failure": 1, "fail_open": 2, "strategy_switches": 0
@@ -487,6 +532,7 @@ mod tests {
         let without_state = serde_json::json!({
             "service": "AdaptiveDPI",
             "pipeline": "attached",
+            "applied": true,
             "config": {"storage": "file", "version": 7},
             "metrics": {"snapshot": {
                 "success": 0, "failure": 0, "fail_open": 0,

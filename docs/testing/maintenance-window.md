@@ -112,9 +112,17 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 
 ```powershell
 cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu
+cargo build -p adpi-window --locked
 cargo test -p adpi-win --test filter
 git diff --exit-code -- config/
 ```
+
+`adpi-window` собирается **без** `--features live-mode`: live закрыт до
+фазы 2, а release-сборка с этим feature отклоняется на этапе компиляции.
+Бинарь запускается из discoverable checkout: корень репозитория ищется по
+рабочему каталогу и по пути исполняемого файла; вне чекаута разбор
+аргументов отказывает с exit 2. В журнал записываются путь к
+`target\debug\adpi-window.exe` и его SHA-256.
 
 В журнал записываются: путь к `target\x86_64-pc-windows-gnu\debug\adpi-cli.exe`,
 вывод фильтр-теста и точная строка production-фильтра. Сборка бинаря не
@@ -159,8 +167,27 @@ adpi-window --mode preflight `
 скрипт `--windivert-verifier` — обычным файлом под каталогом CLI;
 `--windivert-verifier-root` обязан быть тем же каталогом CLI. Раскладка
 пакета, собранная `scripts/release.ps1`, содержит `adpi-cli.exe`,
-`adpi-service.exe` и три TOML-файла; `adpi-window.exe` и тестовый helper
-`adpi-window-grandchild.exe` в пакет не входят.
+`adpi-service.exe`, три TOML-файла и `verify-windivert-package.ps1`
+(скрипт включён в `release.json`, `checksums.txt` и attestation).
+`adpi-window.exe` и тестовый helper `adpi-window-grandchild.exe` в пакет
+не входят.
+
+Если пакет собран не `release.ps1`, а командой из §2.1, обязательна
+защищённая копия верификатора до запуска preflight:
+
+```powershell
+$src = '<checkout>\scripts\verify-windivert-package.ps1'
+$dst = '<protected cli dir>\verify-windivert-package.ps1'
+Copy-Item -LiteralPath $src -Destination $dst -ErrorAction Stop
+$acl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)'
+# Назначение: владелец Administrators, запись только у SYSTEM и
+# Administrators, Users — чтение/исполнение, наследование отключено (P).
+```
+
+Источник — только скрипт из чекаута, назначение — каталог `--cli`:
+`--windivert-verifier-root` обязан быть тем же каталогом. Владелец и DACL
+проверяются Task 15 валидатором; копия в пользовательском каталоге даёт
+exit 3. В журнал записываются путь, SHA-256 и применённый SDDL.
 
 Предусловие чекаута: бинарь запускается из discoverable checkout репозитория
 (каталог находится по рабочему каталогу или по пути исполняемого файла).

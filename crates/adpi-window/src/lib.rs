@@ -65,7 +65,8 @@ pub use evidence::ProtectedStaging;
 pub use evidence::{
     CliCommandRecord, Counters, Evidence, EvidenceError, EvidenceStore, InstallReportSummary,
     JournalStep, Outcome, RunBinding, StagingFactory, Transition, CLI_COMMAND_SEQUENCE,
-    EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE, EVIDENCE_SCHEMA_VERSION, STATUS_COMMAND_STEP,
+    EVIDENCE_FINAL_DIGEST_FILE, EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE,
+    EVIDENCE_SCHEMA_VERSION, STATUS_COMMAND_STEP,
 };
 pub use hash::FileHasher;
 #[cfg(windows)]
@@ -93,7 +94,8 @@ pub use state::{
     ServiceObservation, ServiceStartType, StateReader, WindivertState, WINDIVERT_SERVICE_NAME,
 };
 pub use status::{
-    CliStatusSampler, StatusAttempt, StatusPoll, StatusSampler, StatusSnapshot, STATUS_SERVICE_NAME,
+    CliStatusSampler, StatusAttempt, StatusPoll, StatusSampler, StatusSnapshot,
+    STATUS_SERVICE_NAME, STATUS_STATE_RUNNING,
 };
 pub use text::sanitize;
 #[cfg(windows)]

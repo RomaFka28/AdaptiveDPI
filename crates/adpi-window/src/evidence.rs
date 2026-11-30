@@ -11,13 +11,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hash::FileHasher;
 #[cfg(windows)]
 use crate::spec::{check_use_path, revalidate_use_path};
 use crate::spec::{
     validate_probe_args, COMMIT_HEX_LEN, HASH_HEX_LEN, MAX_FILTER_ID_BYTES, MAX_WINDOW_ID_BYTES,
 };
 use crate::state::{ServiceObservation, ServiceStartType, WindivertState};
-use crate::status::{StatusSnapshot, STATUS_SERVICE_NAME};
+use crate::status::{StatusSnapshot, STATUS_SERVICE_NAME, STATUS_STATE_RUNNING};
 use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 
 /// Evidence schema version understood by this binary.
@@ -28,6 +29,9 @@ pub const EVIDENCE_PENDING_FILE: &str = "evidence.pending.json";
 
 /// Final evidence file name.
 pub const EVIDENCE_FINAL_FILE: &str = "evidence.final.json";
+
+/// SHA-256 sidecar written only after the final rename succeeds.
+pub const EVIDENCE_FINAL_DIGEST_FILE: &str = "evidence.final.json.sha256";
 
 /// The only lifecycle CLI command steps, in the order a window may invoke them.
 pub const CLI_COMMAND_SEQUENCE: [&str; 4] = ["install", "start", "stop", "uninstall"];
@@ -612,6 +616,30 @@ impl Evidence {
                     entry.windivert
                 )));
             }
+            // A foreign driver's identity is only useful when the read-only
+            // SCM query actually returned it. Absent start type or image path
+            // cannot prove that restore returned the original service.
+            if matches!(
+                entry.step,
+                JournalStep::PreWindow | JournalStep::AfterInstall | JournalStep::Restore
+            ) {
+                if entry.start_type.is_none() {
+                    return Err(invalid(format!(
+                        "{} must record the WinDivert start type",
+                        entry.step.as_str()
+                    )));
+                }
+                if entry
+                    .image_path
+                    .as_deref()
+                    .is_none_or(|path| path.is_empty() || !is_ascii_text(path))
+                {
+                    return Err(invalid(format!(
+                        "{} must record the WinDivert image path",
+                        entry.step.as_str()
+                    )));
+                }
+            }
         }
         let (Some(before), Some(after)) = (&self.status_before, &self.status_after) else {
             return Err(invalid(
@@ -621,6 +649,15 @@ impl Evidence {
         for (label, sample) in [("status_before", before), ("status_after", after)] {
             if !sample.is_attached() {
                 return Err(invalid(format!("{label} must report an attached pipeline")));
+            }
+            if sample.state != STATUS_STATE_RUNNING {
+                return Err(invalid(format!(
+                    "{label} state '{}' is not running",
+                    sanitize(&sample.state)
+                )));
+            }
+            if !sample.applied {
+                return Err(invalid(format!("{label} must report applied=true")));
             }
             if sample.config_version != self.config_version {
                 return Err(invalid(format!(
@@ -791,10 +828,12 @@ impl StagingFactory for ProtectedStaging {
         validate_staging_name(name)?;
         check_use_path(output_dir, "the window output directory").map_err(invalid)?;
         check_use_path(&output_dir.join(name), "the window staging directory").map_err(invalid)?;
-        let sid = adpi_win::ipc_server::current_user_sid()
-            .map_err(|error| invalid(format!("cannot resolve the current user SID: {error}")))?;
-        let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})");
-        adpi_win::installer_windows::create_secured_directory(output_dir, &sddl).map_err(
+        // Task 15 staging policy: Administrators own both directories, SYSTEM
+        // and Administrators keep full control, and Users get read/execute
+        // only. The operator's own account has no write ACE, so a swap after
+        // staging cannot come from the same unprivileged shell.
+        let sddl = adpi_win::installer_windows::STAGING_ROOT_SDDL;
+        adpi_win::installer_windows::create_secured_directory(output_dir, sddl).map_err(
             |error| {
                 invalid(format!(
                     "cannot create protected output directory '{}': {error}",
@@ -803,14 +842,12 @@ impl StagingFactory for ProtectedStaging {
             },
         )?;
         let staging = output_dir.join(name);
-        adpi_win::installer_windows::create_secured_directory(&staging, &sddl).map_err(
-            |error| {
-                invalid(format!(
-                    "cannot create protected staging directory '{}': {error}",
-                    display_path(&staging)
-                ))
-            },
-        )?;
+        adpi_win::installer_windows::create_secured_directory(&staging, sddl).map_err(|error| {
+            invalid(format!(
+                "cannot create protected staging directory '{}': {error}",
+                display_path(&staging)
+            ))
+        })?;
         revalidate_use_path(&staging, "the window staging directory").map_err(invalid)?;
         Ok(staging)
     }
@@ -948,24 +985,37 @@ impl EvidenceStore {
         Ok(path)
     }
 
-    /// Renames validated passing evidence from pending to final.
+    /// Renames validated passing evidence from pending to final and writes
+    /// its SHA-256 digest sidecar.
     ///
     /// The pending document must validate as a pass and belong to the window
-    /// id and nonce this store was opened for; an existing final file is
-    /// never overwritten.
+    /// id and nonce this store was opened for; an existing final file or
+    /// digest sidecar is never overwritten. The digest is read back from the
+    /// renamed file, so the sidecar describes the published bytes.
     ///
     /// # Errors
     ///
     /// Returns [EvidenceError] when pending is missing or torn (reported as
     /// stale or unreadable, distinct from a genuine failed-evidence refusal),
-    /// does not validate as a pass, belongs to another run, or final already
-    /// exists.
-    pub fn publish_pass(&self, binding: &RunBinding<'_>) -> Result<PathBuf, EvidenceError> {
+    /// does not validate as a pass, belongs to another run, final already
+    /// exists, or the digest cannot be hashed or written.
+    pub fn publish_pass(
+        &self,
+        binding: &RunBinding<'_>,
+        hasher: &dyn FileHasher,
+    ) -> Result<PathBuf, EvidenceError> {
         let final_path = self.final_path();
         if fs::symlink_metadata(&final_path).is_ok() {
             return Err(invalid(format!(
                 "refusing to overwrite existing final evidence '{}'",
                 display_path(&final_path)
+            )));
+        }
+        let digest_path = self.staging.join(EVIDENCE_FINAL_DIGEST_FILE);
+        if fs::symlink_metadata(&digest_path).is_ok() {
+            return Err(invalid(format!(
+                "refusing to overwrite existing evidence digest '{}'",
+                display_path(&digest_path)
             )));
         }
         let pending = self.pending_path();
@@ -995,6 +1045,32 @@ impl EvidenceStore {
                 display_path(&final_path)
             ))
         })?;
+        let digest = hasher
+            .sha256_file(&final_path)
+            .map_err(|error| invalid(format!("cannot hash published evidence: {error}")))?;
+        if digest.len() != HASH_HEX_LEN || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid("published evidence digest is not SHA-256 hex"));
+        }
+        let mut sidecar = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&digest_path)
+            .map_err(|error| {
+                invalid(format!(
+                    "cannot create evidence digest '{}': {error}",
+                    display_path(&digest_path)
+                ))
+            })?;
+        let line = format!("{}  {}\n", digest.to_ascii_lowercase(), EVIDENCE_FINAL_FILE);
+        sidecar
+            .write_all(line.as_bytes())
+            .and_then(|()| sidecar.sync_all())
+            .map_err(|error| {
+                invalid(format!(
+                    "cannot write evidence digest '{}': {error}",
+                    display_path(&digest_path)
+                ))
+            })?;
         Ok(final_path)
     }
 }
@@ -1008,14 +1084,25 @@ mod tests {
 
     use super::{
         CliCommandRecord, Counters, Evidence, EvidenceStore, JournalStep, Outcome, StagingFactory,
-        Transition, CLI_COMMAND_SEQUENCE,
+        Transition, CLI_COMMAND_SEQUENCE, EVIDENCE_FINAL_DIGEST_FILE,
     };
-    use crate::state::WindivertState;
+    use crate::hash::FileHasher;
+    use crate::state::{ServiceObservation, ServiceStartType, WindivertState};
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// Test hasher: the sidecar is checked for exact agreement with whatever
+    /// the injected hasher reports, never with a hard-coded digest.
+    struct FixedHasher(&'static str);
+
+    impl FileHasher for FixedHasher {
+        fn sha256_file(&self, _path: &Path) -> Result<String, String> {
+            Ok(self.0.to_owned())
+        }
+    }
 
     struct PlainStaging;
 
@@ -1057,7 +1144,17 @@ mod tests {
         ]
         .into_iter()
         .enumerate()
-        .map(|(index, (step, state))| Transition::new(step, state, 10 + index as u64))
+        .map(|(index, (step, state))| {
+            let observed = ServiceObservation {
+                state,
+                start_type: ServiceStartType::System,
+                image_path: Some(
+                    "C:\\\\Windows\\\\System32\\\\drivers\\\\WinDivert64.sys".to_owned(),
+                ),
+                raw_start_types: std::collections::BTreeMap::new(),
+            };
+            Transition::from_observation(step, &observed, 10 + index as u64)
+        })
         .collect()
     }
 
@@ -1149,6 +1246,7 @@ mod tests {
             service: "AdaptiveDPI".to_owned(),
             state: "running".to_owned(),
             pipeline: "attached".to_owned(),
+            applied: true,
             config_version: 3,
             success: 10,
             failure: 1,
@@ -1374,6 +1472,54 @@ mod tests {
     }
 
     #[test]
+    fn pass_requires_running_applied_status_samples() {
+        let mut evidence = passing();
+        evidence.status_before.as_mut().expect("before").state = "paused".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("paused service must block a pass")
+            .message()
+            .contains("is not running"));
+
+        let mut evidence = passing();
+        evidence.status_after.as_mut().expect("after").applied = false;
+        assert!(evidence
+            .validate()
+            .expect_err("unapplied pipeline must block a pass")
+            .message()
+            .contains("applied=true"));
+    }
+
+    #[test]
+    fn pass_requires_start_type_and_image_path_in_the_identity_journal() {
+        for index in [0, 1, 4] {
+            let mut evidence = passing();
+            evidence.transitions[index].start_type = None;
+            let message = evidence
+                .validate()
+                .expect_err("missing start type")
+                .message()
+                .to_owned();
+            assert!(
+                message.contains("must record the WinDivert start type"),
+                "{message}"
+            );
+
+            let mut evidence = passing();
+            evidence.transitions[index].image_path = None;
+            let message = evidence
+                .validate()
+                .expect_err("missing image path")
+                .message()
+                .to_owned();
+            assert!(
+                message.contains("must record the WinDivert image path"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn pass_requires_running_windivert_after_start() {
         for state in [WindivertState::NotRunning, WindivertState::Absent] {
             let mut evidence = passing();
@@ -1446,9 +1592,14 @@ mod tests {
         assert!(!store.final_path().exists());
         let args = probe_args();
         let binding = binding(&args);
-        let path = store.publish_pass(&binding).expect("publish");
+        let path = store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect("publish");
         assert!(path.exists());
         assert!(!pending.exists());
+        let digest = fs::read_to_string(store.staging.join(EVIDENCE_FINAL_DIGEST_FILE))
+            .expect("digest sidecar");
+        assert_eq!(digest, format!("{HASH}  evidence.final.json\n"));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1488,7 +1639,7 @@ mod tests {
         let args = probe_args();
         let binding = binding(&args);
         let error = store
-            .publish_pass(&binding)
+            .publish_pass(&binding, &FixedHasher(HASH))
             .expect_err("torn pending must fail");
         assert!(
             error.message().contains("stale or unreadable"),
@@ -1507,7 +1658,7 @@ mod tests {
         let args = probe_args();
         let binding = binding(&args);
         let error = store
-            .publish_pass(&binding)
+            .publish_pass(&binding, &FixedHasher(HASH))
             .expect_err("failed evidence must fail");
         assert!(
             error
@@ -1530,11 +1681,24 @@ mod tests {
         store.write_pending(&passing()).expect("pending");
         let args = probe_args();
         let binding = binding(&args);
-        store.publish_pass(&binding).expect("publish");
+        store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect("publish");
         let error = store
-            .publish_pass(&binding)
+            .publish_pass(&binding, &FixedHasher(HASH))
             .expect_err("second publish must fail");
         assert!(error.message().contains("refusing to overwrite"));
+        let _ = fs::remove_dir_all(&root);
+
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&passing()).expect("pending");
+        fs::write(store.staging.join(EVIDENCE_FINAL_DIGEST_FILE), b"stale").expect("stale digest");
+        let error = store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect_err("a stale digest must block publication before the rename");
+        assert!(error.message().contains("existing evidence digest"));
+        assert!(!store.final_path().exists());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1546,7 +1710,7 @@ mod tests {
         let args = probe_args();
         let binding = binding(&args);
         let error = store
-            .publish_pass(&binding)
+            .publish_pass(&binding, &FixedHasher(HASH))
             .expect_err("foreign pending must fail");
         assert!(error.message().contains("does not belong"));
         assert!(store.pending_path().exists());
@@ -1563,7 +1727,7 @@ mod tests {
         let mut binding = binding(&args);
         binding.commit = "ffffffffffffffffffffffffffffffffffffffff";
         let error = store
-            .publish_pass(&binding)
+            .publish_pass(&binding, &FixedHasher(HASH))
             .expect_err("commit mismatch must fail");
         assert!(error.message().contains("commit"));
         assert!(store.pending_path().exists());
@@ -1686,13 +1850,38 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn protected_staging_is_exclusive_and_plain() {
+    fn protected_staging_uses_the_task15_policy_and_requires_an_elevated_owner() {
         use super::ProtectedStaging;
+        use crate::orchestrator::ElevationCheck;
+        // O:BA with BU:FR only: the operator account has no write ACE.
+        assert_eq!(
+            adpi_win::installer_windows::STAGING_ROOT_SDDL,
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)"
+        );
         let root = temp_root();
-        let store = EvidenceStore::open(&root, "window-4", NONCE, &ProtectedStaging)
-            .expect("protected store");
-        assert!(store.staging_dir().is_dir());
-        EvidenceStore::open(&root, "window-4", NONCE, &ProtectedStaging).expect_err("duplicate");
+        let elevated = crate::elevation::TokenElevation
+            .is_elevated()
+            .expect("elevation probe");
+        if elevated {
+            let store = EvidenceStore::open(&root, "window-4", NONCE, &ProtectedStaging)
+                .expect("protected store");
+            assert!(store.staging_dir().is_dir());
+            EvidenceStore::open(&root, "window-4", NONCE, &ProtectedStaging)
+                .expect_err("duplicate");
+        } else {
+            // A non-elevated shell cannot set the Administrators owner; the
+            // protected factory must fail closed instead of falling back to
+            // an operator-owned directory.
+            let error = EvidenceStore::open(&root, "window-4", NONCE, &ProtectedStaging)
+                .expect_err("non-elevated protected staging");
+            assert!(
+                error
+                    .message()
+                    .contains("cannot create protected output directory"),
+                "{}",
+                error.message()
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

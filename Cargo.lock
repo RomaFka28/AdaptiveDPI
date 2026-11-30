@@ -101,6 +101,7 @@ dependencies = [
 name = "adpi-window"
 version = "0.1.0"
 dependencies = [
+ "adpi-config",
  "adpi-win",
  "serde",
  "serde_json",

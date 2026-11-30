@@ -479,6 +479,8 @@ pub enum AssetKind {
     ServiceConfig,
     /// Domain rules document.
     Domains,
+    /// Task 8 WinDivert package verifier script shipped beside the CLI.
+    VerifierScript,
 }
 
 /// Maps an asset name to the only artifact kinds the updater may install.
@@ -493,6 +495,11 @@ pub fn classify_asset(name: &str) -> Result<AssetKind, UpdateError> {
         return Err(forbidden_asset(name, "asset name contains a path"));
     }
     let lowercase = name.to_ascii_lowercase();
+    // The verifier is a script, not a driver: the installer needs it next to
+    // the CLI, and the generic WinDivert-driver rejection must not block it.
+    if name == "verify-windivert-package.ps1" {
+        return Ok(AssetKind::VerifierScript);
+    }
     if lowercase.contains("windivert") {
         return Err(forbidden_asset(
             name,
@@ -1213,7 +1220,8 @@ fn validate_config_assets(downloads: &[Download]) -> Result<(), UpdateError> {
             AssetKind::ServiceConfig => service = Some(download),
             AssetKind::Domains => domains = Some(download),
             AssetKind::Strategies => strategies = Some(download),
-            AssetKind::ServiceExecutable | AssetKind::CliExecutable => {}
+            AssetKind::ServiceExecutable | AssetKind::CliExecutable | AssetKind::VerifierScript => {
+            }
         }
     }
 

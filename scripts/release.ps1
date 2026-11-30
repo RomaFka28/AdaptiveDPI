@@ -279,6 +279,16 @@ foreach ($name in $configNames) {
     }
 }
 
+# The prebuilt CLI install and adpi-window preflight both require the Task 8
+# verifier script beside the CLI. Ship it as a manifest asset so a packaged
+# directory is self-contained: an operator must not have to hand-copy it into
+# a protected location.
+$verifierSource = Join-Path $root 'scripts/verify-windivert-package.ps1'
+if (-not (Test-Path -LiteralPath $verifierSource -PathType Leaf)) {
+    throw "Missing WinDivert verifier script: $verifierSource"
+}
+$verifierName = 'verify-windivert-package.ps1'
+
 # Validate the configs with the release binary before anything is packaged.
 $configCheck = Invoke-Cli @('config', 'validate', $configSource)
 if ($configCheck.ExitCode -ne 0) {
@@ -306,9 +316,10 @@ try {
     foreach ($name in $configNames) {
         Copy-Item -LiteralPath (Join-Path $configSource $name) -Destination (Join-Path $dist $name)
     }
+    Copy-Item -LiteralPath $verifierSource -Destination (Join-Path $dist $verifierName)
 
     $binaryNames = @($binaries | ForEach-Object { $_.Name })
-    $assetNames = @((@($binaryNames) + @($configNames)) | Sort-Object -Unique)
+    $assetNames = @((@($binaryNames) + @($configNames) + @($verifierName)) | Sort-Object -Unique)
 
     $records = @()
     $checksums = [ordered]@{}
@@ -337,6 +348,8 @@ try {
     # assets, checksums, attestation } with deny_unknown_fields. Asset names are
     # flat, so configs travel as service.toml/domains.toml/strategies.toml.
     # release.json does not list itself; the updater downloads it by name.
+    # verify-windivert-package.ps1 is an installable support script, not a
+    # driver: the updater classifies that exact name as a verifier asset.
     $manifest = [ordered]@{
         version = $Version
         channel = $channel
@@ -362,7 +375,7 @@ try {
         'UNSIGNED: release.json carries the placeholder attestation signature; no release key exists and no signature is verified anywhere.',
         'BLOCKED: official WinDivert package downloader is not implemented; installation accepts only a local ZIP supplied through ADPI_WINDIVERT_PACKAGE.',
         'BLOCKED: release signing and publication are not enabled: no pinned release public key exists and publication stays disabled.',
-        'Assets: the release build is limited to -p adpi-cli -p adpi-service; executable names are limited to adpi-cli.exe (required) and adpi-service.exe, and the set is whatever the current cargo build reports, plus service.toml, domains.toml and strategies.toml.',
+        'Assets: the release build is limited to -p adpi-cli -p adpi-service; executable names are limited to adpi-cli.exe (required) and adpi-service.exe, and the set is whatever the current cargo build reports, plus service.toml, domains.toml, strategies.toml and verify-windivert-package.ps1.',
         'BLOCKED: real admin install/uninstall and live driver gates have not run on a real service.',
         'BLOCKED: loopback self-test, queue overflow and runtime/soak gates have not run.',
         'BLOCKED: HTTPS release transport and production attestation trust are FailClosedTrust stubs.',

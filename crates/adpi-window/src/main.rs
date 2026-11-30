@@ -29,7 +29,7 @@ Required values (flag or ADPI_WINDOW_* environment variable):
   --windivert-zip <absolute path> official WinDivert ZIP
   --windivert-zip-sha256 <64 hex> pinned SHA-256 of the ZIP
   --output-dir <absolute path>    fresh directory for the protected staging tree
-  --probe <absolute path>         prebuilt probe binary
+  --probe <absolute path>         prebuilt probe in an admin-protected directory
   --probe-sha256 <64 hex>         pinned SHA-256 of the probe
   --probe-arg <text>              repeatable; at least one required; printable
                                   ASCII, up to 16 args of 256 bytes each
@@ -47,8 +47,9 @@ Optional:
   --help                          print this text
 
 Modes:
-  preflight (default)  read-only: hashes, repository containment, elevation
-                       report, WinDivert/AdaptiveDPI service state, install
+  preflight (default)  read-only: hashes, official ZIP anchor, protected CLI
+                       and probe locations, install config validity, repository
+                       containment, elevation report, service state, install
                        record and output-dir freshness
   live                 disabled until phase 2; preflight only
 
@@ -243,7 +244,16 @@ mod tests {
     use std::process::ExitCode;
 
     use super::{preflight_exit_code, run, EXIT_NOT_READY, EXIT_USAGE};
-    use adpi_window::{PreflightReport, ServiceObservation, WindivertState};
+    use adpi_window::{
+        preflight_document, run_preflight, ElevationCheck, FileHasher, InstallRecordCheck,
+        InstallRoots, Mode, PreflightReport, ServiceObservation, StateReader, VerifierCheck,
+        WindivertState, WindowSpec,
+    };
+    use std::path::{Path, PathBuf};
+
+    const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     #[test]
     fn not_ready_preflight_has_a_distinct_exit_code() {
@@ -265,6 +275,137 @@ mod tests {
         report.not_ready_reason = Some("output directory already exists".to_owned());
         assert_eq!(preflight_exit_code(&report), ExitCode::from(EXIT_NOT_READY));
         assert_ne!(EXIT_NOT_READY, EXIT_USAGE);
+    }
+
+    struct FixedHasher;
+
+    impl FileHasher for FixedHasher {
+        fn sha256_file(&self, _path: &Path) -> Result<String, String> {
+            Ok(HASH.to_owned())
+        }
+    }
+
+    struct FixedState(WindivertState);
+
+    impl StateReader for FixedState {
+        fn read(&self) -> Result<ServiceObservation, String> {
+            Ok(ServiceObservation::new(self.0))
+        }
+    }
+
+    struct NotElevated;
+
+    impl ElevationCheck for NotElevated {
+        fn is_elevated(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    struct AcceptInputs;
+
+    impl VerifierCheck for AcceptInputs {
+        fn check(&self, script: &Path, _root: &Path) -> Result<PathBuf, String> {
+            Ok(script.to_path_buf())
+        }
+    }
+
+    struct Record(bool);
+
+    impl InstallRecordCheck for Record {
+        fn is_installed(&self) -> Result<bool, String> {
+            Ok(self.0)
+        }
+
+        fn inspect_roots(&self) -> Result<InstallRoots, String> {
+            Ok(InstallRoots::default())
+        }
+    }
+
+    /// The full preflight chain with injected ports: document, readiness and
+    /// the CLI exit code the operator sees. No SCM, elevation, driver or
+    /// network access; only temporary files are hashed.
+    fn preflight_with_ports(installed: bool) -> (serde_json::Value, ExitCode) {
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-window-cli-preflight-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("input dir");
+        for name in [
+            "adpi-service.exe",
+            "WinDivert.zip",
+            "probe.exe",
+            "adpi-cli.exe",
+            "verify-windivert-package.ps1",
+        ] {
+            std::fs::write(dir.join(name), b"fake input").expect("fake input");
+        }
+        std::fs::write(
+            dir.join("service.toml"),
+            include_str!("../../../config/service.toml"),
+        )
+        .expect("service config");
+        std::fs::write(
+            dir.join("domains.toml"),
+            include_str!("../../../config/domains.toml"),
+        )
+        .expect("domains config");
+        std::fs::write(
+            dir.join("strategies.toml"),
+            include_str!("../../../config/strategies.toml"),
+        )
+        .expect("strategies config");
+        let spec = WindowSpec {
+            mode: Mode::Preflight,
+            window_id: "window-cli".to_owned(),
+            commit: "01".repeat(20),
+            binary: dir.join("adpi-service.exe"),
+            binary_sha256: HASH.to_owned(),
+            windivert_zip: dir.join("WinDivert.zip"),
+            windivert_zip_sha256: HASH.to_owned(),
+            output_dir: dir.join("out"),
+            probe: dir.join("probe.exe"),
+            probe_sha256: HASH.to_owned(),
+            probe_args: vec!["--proto".to_owned(), "=https".to_owned()],
+            windivert_verifier: dir.join("verify-windivert-package.ps1"),
+            windivert_verifier_root: dir.clone(),
+            probe_timeout: std::time::Duration::from_secs(5),
+            cli: dir.join("adpi-cli.exe"),
+            cli_sha256: HASH.to_owned(),
+            command_timeout: std::time::Duration::from_secs(30),
+            config_version: 4,
+            filter_id: "filter-4".to_owned(),
+            nonce: None,
+        };
+        let report = run_preflight(
+            &spec,
+            &FixedHasher,
+            &FixedState(WindivertState::Running),
+            &FixedState(WindivertState::Absent),
+            &NotElevated,
+            &AcceptInputs,
+            &Record(installed),
+        )
+        .expect("preflight");
+        let document = preflight_document(&spec, &report);
+        let code = preflight_exit_code(&report);
+        let _ = std::fs::remove_dir_all(&dir);
+        (document, code)
+    }
+
+    #[test]
+    fn end_to_end_preflight_maps_ready_to_zero_and_not_ready_to_six() {
+        let (document, code) = preflight_with_ports(false);
+        assert_eq!(document["ready"], true);
+        assert_eq!(document["mode"], "preflight");
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let (document, code) = preflight_with_ports(true);
+        assert_eq!(document["ready"], false);
+        assert!(document["not_ready_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("install record")));
+        assert_eq!(code, ExitCode::from(EXIT_NOT_READY));
     }
 
     /// `--mode live` fails closed at the CLI entry: parse rejects it before

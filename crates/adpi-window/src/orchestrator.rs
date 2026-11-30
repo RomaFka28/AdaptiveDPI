@@ -18,8 +18,11 @@ use crate::hash::FileHasher;
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
 use crate::spec::{check_use_path, revalidate_use_path, WindowSpec, LIVE_DISABLED_MESSAGE};
 use crate::state::{ServiceObservation, StateReader, WindivertState};
-use crate::status::{StatusAttempt, StatusSampler, StatusSnapshot, STATUS_SERVICE_NAME};
+use crate::status::{
+    StatusAttempt, StatusSampler, StatusSnapshot, STATUS_SERVICE_NAME, STATUS_STATE_RUNNING,
+};
 use crate::text::{display_path, parse_hex_exact, sanitize, unix_now_ms};
+use adpi_config::{validate_bundle, ConfigBundle};
 
 /// Ports used by the orchestrator.
 pub struct Ports<'a> {
@@ -63,11 +66,13 @@ impl TimeSource for WallClock {
     }
 }
 
-/// WinDivert verifier check port.
+/// Protected-input trust checks for operator-supplied files.
 ///
-/// Production validates the script and its protected root with the Task 15
-/// validator; tests inject an accepting or rejecting fake so no protected
-/// files are needed.
+/// Production validates the verifier, probe and package with the Task 15
+/// ownership/ACL and trust-anchor validators; tests inject accepting or
+/// rejecting fakes so no protected files are needed. The extra checks default
+/// to accepting so existing test doubles stay narrow, but production always
+/// overrides them.
 pub trait VerifierCheck {
     /// Validates the verifier script under its protected root.
     ///
@@ -76,6 +81,32 @@ pub trait VerifierCheck {
     /// Returns an ASCII message when the pair is missing, untrusted or
     /// otherwise unusable for a real install.
     fn check(&self, script: &std::path::Path, root: &std::path::Path) -> Result<PathBuf, String>;
+
+    /// Validates that the probe lives in an admin-protected location.
+    ///
+    /// The same ownership/ACL policy as the CLI directory is used: the probe
+    /// itself and every ancestor are admin-owned with no operator write ACE.
+    ///
+    /// # Errors
+    ///
+    /// Returns an ASCII message when the probe can be replaced by an
+    /// unprivileged process.
+    fn check_probe_location(&self, _probe: &std::path::Path) -> Result<PathBuf, String> {
+        Ok(_probe.to_path_buf())
+    }
+
+    /// Validates the ZIP against the official pinned trust anchor.
+    ///
+    /// The operator-supplied hash pin is necessary but not sufficient: the
+    /// embedded official anchor is the trust root. Both must agree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an ASCII message when the archive differs from the official
+    /// anchor.
+    fn check_archive_pin(&self, _zip: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Production verifier backed by the Task 15 validator.
@@ -87,6 +118,24 @@ pub struct ProductionVerifier;
 impl VerifierCheck for ProductionVerifier {
     fn check(&self, script: &std::path::Path, root: &std::path::Path) -> Result<PathBuf, String> {
         adpi_win::installer_windows::validate_verifier_script(script, root)
+            .map_err(|error| sanitize(&error.to_string()))
+    }
+
+    fn check_probe_location(&self, probe: &std::path::Path) -> Result<PathBuf, String> {
+        // The probe is an executable launched by the elevated window. Treat
+        // its own directory as the protected root so the object and all
+        // ancestors are checked with the same policy as the CLI directory.
+        let parent = probe.parent().ok_or_else(|| {
+            "the probe binary has no parent directory; its location cannot be protected".to_owned()
+        })?;
+        adpi_win::installer_windows::validate_verifier_script(probe, parent)
+            .map_err(|error| sanitize(&error.to_string()))
+    }
+
+    fn check_archive_pin(&self, zip: &std::path::Path) -> Result<(), String> {
+        let anchor = adpi_win::installer_windows::pinned_windivert_trust_anchor()
+            .map_err(|error| sanitize(&error.to_string()))?;
+        adpi_win::installer_windows::verify_archive_pin(zip, &anchor)
             .map_err(|error| sanitize(&error.to_string()))
     }
 }
@@ -395,6 +444,10 @@ pub enum PreflightError {
     Elevation(String),
     /// The attested binary is not the source the CLI install copies.
     InstallSource(String),
+    /// The probe can be swapped by an unprivileged process.
+    ProbeLocation(String),
+    /// The ZIP does not match the official pinned trust anchor.
+    TrustAnchor(String),
     /// Every read succeeded but the machine is not ready for a window.
     NotReady(String),
 }
@@ -417,6 +470,8 @@ impl fmt::Display for PreflightError {
             Self::Record(message) => write!(formatter, "install record: {message}"),
             Self::Elevation(message) => write!(formatter, "elevation: {message}"),
             Self::InstallSource(message) => write!(formatter, "{message}"),
+            Self::ProbeLocation(message) => write!(formatter, "probe location: {message}"),
+            Self::TrustAnchor(message) => write!(formatter, "official trust anchor: {message}"),
             Self::NotReady(message) => write!(formatter, "not ready: {message}"),
         }
     }
@@ -497,6 +552,23 @@ pub fn run_preflight(
     record: &dyn InstallRecordCheck,
 ) -> Result<PreflightReport, PreflightError> {
     let install_paths = validated_install_paths(spec)?;
+    // Existence is not validity: the same three documents the CLI install
+    // copies are parsed and validated here, so a broken config cannot pass
+    // preflight and fail only after elevation and a service install.
+    let bundle = ConfigBundle::load(&install_paths.cli_dir).map_err(|error| {
+        PreflightError::InstallSource(format!(
+            "the install configs under '{}' cannot be loaded: {}",
+            display_path(&install_paths.cli_dir),
+            sanitize(&error.to_string())
+        ))
+    })?;
+    validate_bundle(&bundle).map_err(|error| {
+        PreflightError::InstallSource(format!(
+            "the install configs under '{}' are invalid: {}",
+            display_path(&install_paths.cli_dir),
+            sanitize(&error.to_string())
+        ))
+    })?;
     // Point-of-use output checks mirror what the live staging creation
     // enforces: a UNC/device/junction spelling or a missing parent must fail
     // here, before any hash or state read, instead of deep in the window.
@@ -549,6 +621,16 @@ pub fn run_preflight(
     verifier
         .check(&install_paths.verifier, &install_paths.cli_dir)
         .map_err(PreflightError::Verifier)?;
+    // The operator hash pin alone cannot establish that this is the official
+    // package: compare the ZIP with the embedded trust anchor as well.
+    verifier
+        .check_archive_pin(&spec.windivert_zip)
+        .map_err(PreflightError::TrustAnchor)?;
+    // The probe is spawned by the elevated window. A same-user unprivileged
+    // process must not be able to replace it between preflight and use.
+    verifier
+        .check_probe_location(&spec.probe)
+        .map_err(PreflightError::ProbeLocation)?;
     let windivert = state
         .read()
         .map_err(|message| PreflightError::State(sanitize(&message)))?;
@@ -830,13 +912,18 @@ fn run_live_impl(
         return Err(LiveError::Evidence(format!("initial checkpoint: {error}")));
     }
 
-    // Re-hash every input immediately before its first use: preflight hashes
-    // prove the pins, but a swap between preflight and use must fail closed
-    // before any side effect. Residual TOCTOU: the hash binds the file bytes
-    // at hash time, and a privileged swap in the instant between this
-    // re-hash and the subsequent open/spawn is not re-detected. The window
-    // narrows it to milliseconds and never uses an input it has not just
-    // re-hashed, but it cannot close it on a mutable filesystem.
+    // Re-hash every static input immediately before its first use: preflight
+    // hashes prove the pins, but a swap between preflight and use must fail
+    // closed before any side effect. The probe is different: it is used only
+    // after start and the status poll, so its pin is re-checked immediately
+    // before the spawn below, not here.
+    //
+    // Residual TOCTOU: these hashes bind bytes at hash time. The CLI, ZIP,
+    // binary and probe must all live in admin-protected locations checked in
+    // preflight, so an unprivileged same-user swap is blocked. A privileged
+    // swap in the milliseconds between a re-hash and the subsequent
+    // open/spawn is still not re-detected; no filesystem check can close that
+    // window, so it stays a documented residual risk.
     if let Err(error) = verify_hash(ports.hasher, &spec.cli, &spec.cli_sha256, "CLI binary") {
         set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
     }
@@ -972,16 +1059,6 @@ fn run_live_impl(
     progress!("after start");
 
     if started_service && failure.is_none() {
-        if let Err(error) = verify_hash(
-            ports.hasher,
-            &spec.probe,
-            &spec.probe_sha256,
-            "probe binary",
-        ) {
-            set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
-        }
-    }
-    if started_service && failure.is_none() {
         // Every status invocation is journaled as a repeatable `status`
         // command with its attempts, exit code, wall time and captured
         // streams; polling stays visible in evidence instead of bypassing
@@ -1008,6 +1085,19 @@ fn run_live_impl(
         }
     }
     progress!("after status before probe");
+    // The status poll can take the whole command timeout. Hashing the probe
+    // at the top of the window would leave that long gap for a swap, so the
+    // pin is checked again here, immediately before the spawn consumes it.
+    if started_service && failure.is_none() {
+        if let Err(error) = verify_hash(
+            ports.hasher,
+            &spec.probe,
+            &spec.probe_sha256,
+            "probe binary",
+        ) {
+            set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
+        }
+    }
     if started_service && failure.is_none() {
         match ports.probe.run(&ProbeRequest {
             program: spec.probe.clone(),
@@ -1202,7 +1292,7 @@ fn run_live_impl(
     let final_path = if outcome == Outcome::Pass {
         Some(
             store
-                .publish_pass(&binding)
+                .publish_pass(&binding, ports.hasher)
                 .map_err(|error| LiveError::Evidence(error.to_string()))?,
         )
     } else {
@@ -1475,6 +1565,17 @@ fn verify_status_sample(sample: &StatusSnapshot, spec: &WindowSpec, label: &str)
             sample.config_version, spec.config_version
         ));
     }
+    if sample.state != STATUS_STATE_RUNNING {
+        return Some(format!(
+            "{label} service state is '{}'; expected 'running'",
+            sanitize(&sample.state)
+        ));
+    }
+    if !sample.applied {
+        return Some(format!(
+            "{label} reports applied=false; the pipeline is not ready"
+        ));
+    }
     None
 }
 
@@ -1671,6 +1772,7 @@ mod tests {
     use crate::state::{ServiceObservation, StateReader, WindivertState};
     #[cfg(feature = "live-mode")]
     use crate::status::{StatusAttempt, StatusPoll, StatusSampler, StatusSnapshot};
+    use crate::text::display_path;
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER_HASH: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1720,11 +1822,22 @@ mod tests {
 
     impl StateReader for SequenceState {
         fn read(&self) -> Result<ServiceObservation, String> {
-            self.states
+            let state = self
+                .states
                 .borrow_mut()
                 .pop_front()
-                .unwrap_or(Ok(WindivertState::Running))
-                .map(ServiceObservation::new)
+                .unwrap_or(Ok(WindivertState::Running))?;
+            // A passing window journals the start type and image path at
+            // pre-window/after-install/restore; the fake must carry the same
+            // read-only identity the production SCM reader returns.
+            Ok(ServiceObservation {
+                state,
+                start_type: crate::state::ServiceStartType::System,
+                image_path: Some(
+                    "C:\\\\Windows\\\\System32\\\\drivers\\\\WinDivert64.sys".to_owned(),
+                ),
+                raw_start_types: std::collections::BTreeMap::new(),
+            })
         }
     }
 
@@ -2115,6 +2228,7 @@ mod tests {
             service: "AdaptiveDPI".to_owned(),
             state: "running".to_owned(),
             pipeline: "attached".to_owned(),
+            applied: true,
             config_version: spec.config_version,
             success: 10,
             failure: 1,
@@ -2190,6 +2304,35 @@ mod tests {
         }
     }
 
+    /// An executable in an operator-writable directory.
+    struct RejectProbeLocation;
+
+    impl VerifierCheck for RejectProbeLocation {
+        fn check(&self, script: &Path, _root: &Path) -> Result<PathBuf, String> {
+            Ok(script.to_path_buf())
+        }
+
+        fn check_probe_location(&self, probe: &Path) -> Result<PathBuf, String> {
+            Err(format!(
+                "{} is writable by the operator",
+                display_path(probe)
+            ))
+        }
+    }
+
+    /// An archive that disagrees with the official trust anchor.
+    struct RejectAnchor;
+
+    impl VerifierCheck for RejectAnchor {
+        fn check(&self, script: &Path, _root: &Path) -> Result<PathBuf, String> {
+            Ok(script.to_path_buf())
+        }
+
+        fn check_archive_pin(&self, _zip: &Path) -> Result<(), String> {
+            Err("the ZIP does not match the pinned WinDivert trust anchor".to_owned())
+        }
+    }
+
     #[cfg(feature = "live-mode")]
     struct FakeProbe(ProbeReport);
 
@@ -2197,6 +2340,45 @@ mod tests {
     impl ProbeRunner for FakeProbe {
         fn run(&self, _request: &ProbeRequest) -> Result<ProbeReport, String> {
             Ok(self.0.clone())
+        }
+    }
+
+    /// Probe runner that records each spawn so a rejected hash can prove no
+    /// process was started.
+    #[cfg(feature = "live-mode")]
+    struct CountingProbe {
+        runs: RefCell<u32>,
+    }
+
+    #[cfg(feature = "live-mode")]
+    impl ProbeRunner for CountingProbe {
+        fn run(&self, _request: &ProbeRequest) -> Result<ProbeReport, String> {
+            *self.runs.borrow_mut() += 1;
+            Ok(clean_probe().0)
+        }
+    }
+
+    /// Hashes the pinned value on the first probe read (preflight) and a
+    /// mismatch on the second, which happens immediately before the spawn.
+    #[cfg(feature = "live-mode")]
+    struct ProbeFlipHasher {
+        reads: RefCell<Vec<PathBuf>>,
+    }
+
+    #[cfg(feature = "live-mode")]
+    impl FileHasher for ProbeFlipHasher {
+        fn sha256_file(&self, path: &Path) -> Result<String, String> {
+            let is_probe = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("probe.exe"));
+            let mut reads = self.reads.borrow_mut();
+            let seen = reads.iter().any(|seen| seen == path);
+            reads.push(path.to_path_buf());
+            if is_probe && seen {
+                Ok(OTHER_HASH.to_owned())
+            } else {
+                Ok(HASH.to_owned())
+            }
         }
     }
 
@@ -2270,12 +2452,26 @@ mod tests {
             "probe.exe",
             "adpi-cli.exe",
             "verify-windivert-package.ps1",
-            "service.toml",
-            "domains.toml",
-            "strategies.toml",
         ] {
             fs::write(dir.join(name), b"fake input").expect("fake input file");
         }
+        // Preflight parses and validates the same three documents the CLI
+        // install copies, so fixtures must be real shipped configs.
+        fs::write(
+            dir.join("service.toml"),
+            include_str!("../../../config/service.toml"),
+        )
+        .expect("service config");
+        fs::write(
+            dir.join("domains.toml"),
+            include_str!("../../../config/domains.toml"),
+        )
+        .expect("domains config");
+        fs::write(
+            dir.join("strategies.toml"),
+            include_str!("../../../config/strategies.toml"),
+        )
+        .expect("strategies config");
         dir
     }
 
@@ -2312,6 +2508,67 @@ mod tests {
     fn output_dir() -> PathBuf {
         let unique = NEXT.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("adpi-window-orch-{}-{unique}", std::process::id()))
+    }
+
+    #[test]
+    fn unprotected_probe_blocks_preflight() {
+        let spec = spec(output_dir());
+        let error = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &FakeElevation(false),
+            &RejectProbeLocation,
+            &NO_RECORD,
+        )
+        .expect_err("an operator-writable probe must block preflight");
+        assert!(
+            matches!(error, PreflightError::ProbeLocation(_)),
+            "{error:?}"
+        );
+        assert!(!spec.output_dir.exists());
+    }
+
+    #[test]
+    fn official_trust_anchor_is_checked_in_preflight() {
+        let spec = spec(output_dir());
+        let error = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &FakeElevation(false),
+            &RejectAnchor,
+            &NO_RECORD,
+        )
+        .expect_err("the operator pin alone must not establish package trust");
+        assert!(matches!(error, PreflightError::TrustAnchor(_)), "{error:?}");
+    }
+
+    #[test]
+    fn invalid_install_config_blocks_preflight() {
+        let spec = spec(output_dir());
+        fs::write(
+            spec.windivert_verifier_root.join("service.toml"),
+            "this is not TOML",
+        )
+        .expect("corrupt config");
+        let error = run_preflight(
+            &spec,
+            &FixedHasher(HASH),
+            &SequenceState::running(1),
+            &ABSENT_STATE,
+            &FakeElevation(false),
+            &AcceptVerifier,
+            &NO_RECORD,
+        )
+        .expect_err("invalid configs must block preflight");
+        assert!(
+            matches!(error, PreflightError::InstallSource(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("cannot be loaded"), "{error}");
     }
 
     #[cfg(feature = "live-mode")]
@@ -4108,6 +4365,91 @@ mod tests {
         assert!(failure.contains("WinDivert ZIP"), "{failure}");
         assert!(cli.calls().is_empty());
         let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn probe_flipped_after_the_status_poll_is_rejected() {
+        // The poll can consume the whole command timeout. A probe swapped
+        // after that poll must be re-hashed immediately before the spawn, and
+        // no process may run.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = CountingProbe {
+            runs: RefCell::new(0),
+        };
+        let hasher = ProbeFlipHasher {
+            reads: RefCell::new(Vec::new()),
+        };
+        let state = SequenceState::running(3);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("pre-use hash check failed"), "{failure}");
+        assert!(failure.contains("probe binary"), "{failure}");
+        assert_eq!(*probe.runs.borrow(), 0, "no probe may be spawned");
+        assert_eq!(*status.poll_calls.borrow(), 1, "the status poll ran first");
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn paused_or_unapplied_status_fails_the_window() {
+        for field in ["paused", "unapplied"] {
+            let output = output_dir();
+            let spec = spec(output.clone());
+            let mut document = matching_doc(&spec);
+            if field == "paused" {
+                document.state = "paused".to_owned();
+            } else {
+                document.applied = false;
+            }
+            let status = FakeStatus::scripted(vec![Ok(document)], vec![Ok(matching_doc(&spec))]);
+            let cli = FakeCli::ok();
+            let probe = clean_probe();
+            let state = SequenceState::running(3);
+            let elevation = FakeElevation(true);
+            let staging = PlainStaging;
+            let verifier = AcceptVerifier;
+            let ports = Ports {
+                hasher: &FixedHasher(HASH),
+                state: &state,
+                adpi_state: &ABSENT_STATE,
+                elevation: &elevation,
+                verifier: &verifier,
+                cli: &cli,
+                probe: &probe,
+                status: &status,
+                record: &NO_RECORD,
+                clock: &WALL_CLOCK,
+                staging: &staging,
+            };
+            let outcome = run_live(&spec, &ports, NONCE).expect("live");
+            assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{field}");
+            let failure = outcome.evidence.failure.as_deref().expect("failure");
+            assert!(failure.contains("status before probe"), "{failure}");
+            assert!(outcome.final_path.is_none());
+            let _ = fs::remove_dir_all(output);
+        }
     }
 
     #[test]
