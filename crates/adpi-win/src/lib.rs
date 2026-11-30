@@ -56,6 +56,7 @@ pub mod metrics;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod owner_file;
+pub mod policy_types;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod production;
@@ -119,10 +120,11 @@ pub use metrics::{
 pub use adpi_core::Metrics;
 #[cfg(windows)]
 pub use owner_file::{OwnerFileError, OwnerFilePolicy};
+pub use policy_types::PolicySnapshot;
 #[cfg(windows)]
 pub use production::{
     build_runtime_policy, start, start_with_factory, AdapterHandle, DataPath, DataPathConfig,
-    DataPathControl, DataPathError, DataPathFactory, DataPathLoader, OpenedAdapter, PolicySnapshot,
+    DataPathControl, DataPathError, DataPathFactory, DataPathLoader, OpenedAdapter,
     RecoverableSourceError, RuntimePolicy, WindowsDataPathFactory, PACKET_THREAD_NAME,
 };
 pub use service_manager::{

@@ -490,6 +490,34 @@ fn control_only_stop_is_fatal_and_blocks_reattach() {
 }
 
 #[test]
+fn control_only_is_non_live_and_replacement_closes_the_previous_one() {
+    let app = ServiceApp::new(None);
+    let first = Arc::new(FakeStatus::new(Log::default(), CloseOutcome::Closed));
+    let first_status = Arc::clone(&first);
+    app.attach_control_only(first_status)
+        .expect("first diagnostic control attaches");
+
+    let snapshot = status(&app);
+    assert_eq!(snapshot["pipeline"], serde_json::json!("control_only"));
+    assert_eq!(snapshot["windivert"], serde_json::json!("unknown"));
+    assert_eq!(snapshot["applied"], serde_json::json!(false));
+
+    let second = FakeStatus::new(Log::default(), CloseOutcome::Closed);
+    app.attach_control_only(Arc::new(second))
+        .expect("second diagnostic control replaces the first");
+    assert_eq!(
+        first.outcome(),
+        Some(CloseOutcome::Closed),
+        "the replaced diagnostic attachment must be closed"
+    );
+
+    app.service_start().expect("service starts");
+    let snapshot = status(&app);
+    assert_eq!(snapshot["pipeline"], serde_json::json!("control_only"));
+    assert_eq!(snapshot["applied"], serde_json::json!(false));
+}
+
+#[test]
 fn attached_probe_explains_that_live_probe_is_not_wired() {
     let log = Log::default();
     let (app, _control) = attached_app(&log, CloseOutcome::Closed);

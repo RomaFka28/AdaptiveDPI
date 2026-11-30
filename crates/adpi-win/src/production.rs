@@ -112,6 +112,7 @@ use crate::divert::{
     AdapterStats, CloseOutcome, DivertError, WindowsPacketSink, WindowsPacketSource,
 };
 use crate::metrics::LocalMetrics;
+use crate::policy_types::PolicySnapshot;
 use crate::windivert_loader::{load_from_install_root, LoadedWinDivert, LoaderError};
 
 /// Name of the packet thread, visible in a crash dump and a debugger.
@@ -576,15 +577,6 @@ impl DataPathState {
     }
 }
 
-/// Version and skipped rules of the active runtime policy, read together.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PolicySnapshot {
-    /// Config-store version the policy was built from, when known.
-    pub version: Option<u64>,
-    /// Rules the active policy cannot represent and leaves direct.
-    pub skipped_rules: Vec<String>,
-}
-
 /// Policy and its version under one lock so Task 5 can swap them atomically.
 #[derive(Debug)]
 struct LivePolicy {
@@ -684,11 +676,13 @@ impl DataPathControl {
             .clone()
     }
 
-    /// Reads the policy version and skipped rules from one locked snapshot.
+    /// Reads the currently stored policy version and skipped rules together.
     ///
-    /// Status uses this accessor so it cannot observe a new version with old
-    /// skipped rules. Task 5 `replace_policy` must update both fields under the
-    /// same lock before publishing the new version here.
+    /// Status uses this accessor so it cannot mix reads. It reports what is
+    /// stored; the actual Task 5 live-policy swap is not implemented yet.
+    /// Task 5 `replace_policy` must replace `LivePolicy.policy` and
+    /// `LivePolicy.version` in one critical section, then swap the pipeline.
+    /// It must not be called while the service holds its data_path lock.
     #[must_use]
     pub fn policy_snapshot(&self) -> PolicySnapshot {
         let live = self
@@ -701,11 +695,12 @@ impl DataPathControl {
         }
     }
 
-    /// Updates the snapshot version under the policy lock.
+    /// Updates only the snapshot version under the policy lock.
     ///
-    /// Task 5 `replace_policy` must call this together with the policy swap in
-    /// one critical section; this method is the version-only seam for the
-    /// current control plane.
+    /// This is Task 4 attach/control-plane bookkeeping, not a policy swap.
+    /// Task 5 must add `replace_policy(RuntimePolicy, Option<u64>)` that
+    /// replaces policy and version together and then swaps the pipeline; this
+    /// setter alone must not be used as that writer.
     pub fn set_policy_snapshot_version(&self, version: Option<u64>) {
         self.policy
             .lock()

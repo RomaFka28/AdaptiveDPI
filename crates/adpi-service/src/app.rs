@@ -153,7 +153,7 @@ pub trait DataPathStatus: Send + Sync {
         }
     }
 
-    /// Task 5 version seam; real control stores it with the policy snapshot.
+    /// Version-only bookkeeping hook. This is not the Task 5 policy writer.
     fn set_policy_snapshot_version(&self, _version: Option<u64>) {}
 }
 
@@ -676,8 +676,12 @@ fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
         return false;
     }
     // Re-read after `!is_open()`: a normal close may have recorded its outcome
-    // between reads. Only a stable no-outcome state is fatal.
-    status.close_outcome().is_none_or(CloseOutcome::is_failed)
+    // or entered the closing state between reads.
+    let outcome = status.close_outcome();
+    if let Some(outcome) = outcome {
+        return outcome.is_failed();
+    }
+    !status.is_closing()
 }
 
 /// Реализация `App` для сервисного процесса.
@@ -768,21 +772,26 @@ impl ServiceApp {
         }
         let snapshot_version = self.current_store_version();
         status.set_policy_snapshot_version(snapshot_version);
-        let mut guard = lock(&self.data_path);
-        if guard
-            .as_ref()
-            .is_some_and(|attached| attached.owner.is_some())
-        {
-            return Err(DataPathAttachError::OwnerAttached);
+        let old = {
+            let mut guard = lock(&self.data_path);
+            if guard
+                .as_ref()
+                .is_some_and(|attached| attached.owner.is_some())
+            {
+                return Err(DataPathAttachError::OwnerAttached);
+            }
+            guard.replace(AttachedDataPath {
+                status,
+                owner: None,
+                snapshot_version,
+                fatal: false,
+                loader_released: false,
+                control_only: true,
+            })
+        };
+        if let Some(old) = old {
+            old.status.close();
         }
-        *guard = Some(AttachedDataPath {
-            status,
-            owner: None,
-            snapshot_version,
-            fatal: false,
-            loader_released: false,
-            control_only: true,
-        });
         Ok(())
     }
 
@@ -831,30 +840,37 @@ impl ServiceApp {
         }
         let status = owner.status();
         status.set_policy_snapshot_version(snapshot_version);
-        let mut guard = lock(&self.data_path);
-        if guard
-            .as_ref()
-            .is_some_and(|attached| attached.owner.is_some())
-        {
-            return Err(DataPathAttachError::OwnerAttached);
+        let old = {
+            let mut guard = lock(&self.data_path);
+            if guard
+                .as_ref()
+                .is_some_and(|attached| attached.owner.is_some())
+            {
+                return Err(DataPathAttachError::OwnerAttached);
+            }
+            guard.replace(AttachedDataPath {
+                status,
+                owner: Some(owner),
+                snapshot_version,
+                fatal: false,
+                loader_released: false,
+                control_only: false,
+            })
+        };
+        if let Some(old) = old {
+            old.status.close();
         }
-        *guard = Some(AttachedDataPath {
-            status,
-            owner: Some(owner),
-            snapshot_version,
-            fatal: false,
-            loader_released: false,
-            control_only: false,
-        });
         Ok(())
     }
 
-    /// Task 5 interface: обновляет версию активного policy snapshot после swap.
+    /// Task 4 version bookkeeping; not the live policy swap.
     ///
-    /// Task 5 `replace_policy` обязан вызвать этот метод в той же критической
-    /// секции, где меняются policy и skipped_rules, чтобы status не видел
-    /// новую версию со старым набором правил. Возвращает false, если data path
-    /// ещё не прикреплён. Версия не выдумывается из store.
+    /// This only records the version the control plane believes is attached.
+    /// Task 5 must implement `replace_policy(RuntimePolicy, Option<u64>)` that
+    /// replaces policy, version and skipped_rules atomically in DataPathControl
+    /// and then swaps the pipeline. `status` reads those values through
+    /// [`DataPathStatus::policy_snapshot`]. Returns false when no data path is
+    /// attached; the version is never guessed from the store.
     pub fn record_policy_snapshot_version(&self, snapshot_version: Option<u64>) -> bool {
         let status = {
             let guard = lock(&self.data_path);
@@ -863,7 +879,8 @@ impl ServiceApp {
             };
             Arc::clone(&attached.status)
         };
-        // Never hold the service data_path lock while taking the control lock.
+        // Lock order: data_path snapshot -> release -> control policy lock.
+        // Never hold data_path while taking the control policy lock.
         status.set_policy_snapshot_version(snapshot_version);
         let mut guard = lock(&self.data_path);
         let Some(attached) = guard.as_mut() else {
@@ -1033,9 +1050,9 @@ impl ServiceApp {
     }
 
     fn pipeline_report_with_version(&self, store_version: Option<u64>) -> PipelineReport {
-        // Take the service-side view first and release the data_path lock:
-        // the control lock must never be acquired under it.
-        let (status, fallback_version, fatal_latched, loader_released) = {
+        // Lock order: data_path snapshot -> release -> control policy lock.
+        // The control lock is never acquired while data_path is held.
+        let (status, fallback_version, fatal_latched, loader_released, control_only) = {
             let guard = lock(&self.data_path);
             let Some(attached) = guard.as_ref() else {
                 return PipelineReport {
@@ -1052,6 +1069,7 @@ impl ServiceApp {
                 attached.snapshot_version,
                 attached.fatal,
                 attached.loader_released,
+                attached.control_only,
             )
         };
         let status = status.as_ref();
@@ -1069,6 +1087,16 @@ impl ServiceApp {
                 windivert,
                 applied: false,
                 fatal: true,
+                snapshot_version,
+                skipped_rules,
+            };
+        }
+        if control_only {
+            return PipelineReport {
+                pipeline: "control_only",
+                windivert: "unknown",
+                applied: false,
+                fatal: false,
                 snapshot_version,
                 skipped_rules,
             };
@@ -1152,6 +1180,16 @@ impl ServiceApp {
                         snapshot_version,
                         skipped_rules,
                     }
+                };
+            }
+            if status.is_closing() {
+                return PipelineReport {
+                    pipeline: "closing",
+                    windivert,
+                    applied: false,
+                    fatal: false,
+                    snapshot_version,
+                    skipped_rules,
                 };
             }
             PipelineReport {
@@ -1395,6 +1433,7 @@ fn metrics_scope(pipeline: &str) -> (&'static str, bool) {
         "attached" => ("pipeline", true),
         "failed" => ("pipeline_failed", false),
         "closing" => ("pipeline_closing", false),
+        "control_only" => ("control_only", false),
         "stopped" => ("pipeline_stopped", false),
         "unknown" => ("pipeline_unknown", false),
         _ => ("local_counters", false),
@@ -1441,7 +1480,7 @@ impl App for ServiceApp {
                 let store = self.config_store.as_ref().ok_or_else(|| {
                     error(
                         "config_apply_unavailable",
-                        "configuration reload is not wired to the pipeline in this build",
+                        "config apply requires a FileConfigStore; the live policy swap is Task 5",
                     )
                 })?;
                 let directory = canonical_config_directory(path)?;
