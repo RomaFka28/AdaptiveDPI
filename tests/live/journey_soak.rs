@@ -419,6 +419,14 @@ impl ServiceResult {
         if latency.samples > iterations {
             return Err(EvidenceError::InvalidValue { field: "samples" });
         }
+        // A recorded pass means the journey produced at least one real
+        // latency sample; zero percentiles are not a measurement.
+        if status == SoakStatus::Pass && latency.p50_us == 0 {
+            return Err(EvidenceError::InvalidValue { field: "p50_us" });
+        }
+        if status == SoakStatus::Pass && latency.p95_us == 0 {
+            return Err(EvidenceError::InvalidValue { field: "p95_us" });
+        }
         if latency.p50_us > latency.p95_us {
             return Err(EvidenceError::InvalidValue { field: "p50_us" });
         }
@@ -518,7 +526,9 @@ impl SoakMetadata {
             utc_span_seconds(started_at_utc, ended_at_utc).ok_or(EvidenceError::InvalidValue {
                 field: "ended_at_utc",
             })?;
-        if span > duration_budget_seconds {
+        // A zero-length window cannot bound any measurement, and a window
+        // longer than the approved budget is not the approved window.
+        if span == 0 || span > duration_budget_seconds {
             return Err(EvidenceError::InvalidValue {
                 field: "ended_at_utc",
             });
@@ -669,7 +679,9 @@ fn validate_token(value: &str, field: &'static str) -> Result<(), EvidenceError>
 
 fn validate_commit(value: &str, field: &'static str) -> Result<(), EvidenceError> {
     let bytes = value.as_bytes();
-    if !(7..=40).contains(&bytes.len()) || !bytes.iter().all(u8::is_ascii_hexdigit) {
+    // Evidence carries the full digest. Short forms are fixture-only: a short
+    // SHA cannot be compared with `git rev-parse HEAD`.
+    if bytes.len() != 40 || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return Err(EvidenceError::InvalidValue { field });
     }
     Ok(())
@@ -1009,9 +1021,22 @@ impl SoakEvidence {
             .ok_or(EvidenceError::InvalidValue {
                 field: "ended_at_utc",
             })?;
+        // A completed document must fit inside its own window: the six step
+        // durations cannot add up to more wall-clock time than the window
+        // actually covered, and a zero-length window proves nothing.
+        if span == 0 {
+            return Err(EvidenceError::InvalidValue {
+                field: "ended_at_utc",
+            });
+        }
         if span > self.metadata.duration_budget_seconds {
             return Err(EvidenceError::InvalidValue {
                 field: "ended_at_utc",
+            });
+        }
+        if total_elapsed_ms > span.saturating_mul(1_000) {
+            return Err(EvidenceError::InvalidValue {
+                field: "elapsed_ms",
             });
         }
         Ok(())
@@ -1289,6 +1314,14 @@ fn task14_live_journey_soak_evidence_is_complete_and_unblocked() {
 mod task14_tests {
     use super::*;
 
+    /// Synthetic 40-hex candidate used by the fixtures. Real evidence carries
+    /// the full `git rev-parse HEAD`; short forms are fixture-only and the
+    /// validator rejects them.
+    const FIXTURE_COMMIT: &str = "bada87e0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6";
+
+    /// Second synthetic digest used for mismatch cases.
+    const OTHER_COMMIT: &str = "df03517a1b2c3d4e5f60718293a4b5c6d7e8f901";
+
     fn latency() -> LatencySummary {
         LatencySummary::from_us(&[1_000; 10]).expect("ten samples")
     }
@@ -1329,7 +1362,7 @@ mod task14_tests {
         SoakMetadata::new(
             "window-2026-11-30-01",
             "owner",
-            "bada87e",
+            FIXTURE_COMMIT,
             "config-v3",
             "filter-v2",
             "2026-11-30T10:00:00Z",
@@ -1499,7 +1532,7 @@ mod task14_tests {
         let error = SoakMetadata::new(
             secret,
             "owner",
-            "bada87e",
+            FIXTURE_COMMIT,
             "config-v3",
             "filter-v2",
             "2026-11-30T10:00:00Z",
@@ -1696,7 +1729,7 @@ mod task14_tests {
             SoakMetadata::new(
                 "window-2026-11-30-01",
                 "owner",
-                "bada87e",
+                FIXTURE_COMMIT,
                 "config-v3",
                 "filter-v2",
                 "2026-11-30T10:00:00Z",
@@ -1711,21 +1744,62 @@ mod task14_tests {
 
     #[test]
     fn candidate_commit_is_bound_to_the_declared_commit_and_head() {
-        assert!(verify_candidate_commit("bada87e", Some("bada87e"), Some("bada87e")).is_ok());
-        assert!(verify_candidate_commit("bada87e", Some("bada87e"), None).is_ok());
+        assert!(verify_candidate_commit(
+            FIXTURE_COMMIT,
+            Some(FIXTURE_COMMIT),
+            Some(FIXTURE_COMMIT)
+        )
+        .is_ok());
+        assert!(verify_candidate_commit(FIXTURE_COMMIT, Some(FIXTURE_COMMIT), None).is_ok());
         for (declared, head) in [
-            (None, Some("bada87e")),
-            (Some("df03517"), Some("bada87e")),
-            (Some("bada87e"), Some("df03517")),
+            (None, Some(FIXTURE_COMMIT)),
+            (Some(OTHER_COMMIT), Some(FIXTURE_COMMIT)),
+            (Some(FIXTURE_COMMIT), Some(OTHER_COMMIT)),
         ] {
             assert!(
                 matches!(
-                    verify_candidate_commit("bada87e", declared, head),
+                    verify_candidate_commit(FIXTURE_COMMIT, declared, head),
                     Err(EvidenceError::Incomplete(_))
                 ),
                 "declared {declared:?} and HEAD {head:?} must not close the gate"
             );
         }
+    }
+
+    #[test]
+    fn candidate_commit_requires_the_full_forty_hex_digest() {
+        assert_eq!(FIXTURE_COMMIT.len(), 40);
+        assert_eq!(OTHER_COMMIT.len(), 40);
+
+        let build = |commit: &str| {
+            SoakMetadata::new(
+                "window-2026-11-30-01",
+                "owner",
+                commit,
+                "config-v3",
+                "filter-v2",
+                "2026-11-30T10:00:00Z",
+                "2026-11-30T10:02:00Z",
+                120,
+            )
+        };
+        for short in ["bada87e", "bada87ef1c2d", ""] {
+            assert_eq!(
+                build(short),
+                Err(EvidenceError::InvalidValue {
+                    field: "candidate_commit"
+                }),
+                "{short} is a fixture-only short form"
+            );
+        }
+        let too_long = format!("{FIXTURE_COMMIT}0");
+        assert_eq!(
+            build(&too_long),
+            Err(EvidenceError::InvalidValue {
+                field: "candidate_commit"
+            })
+        );
+        assert!(build(FIXTURE_COMMIT).is_ok());
     }
 
     #[test]
@@ -1813,6 +1887,111 @@ mod task14_tests {
             .expect_err("p95 longer than the step"),
             EvidenceError::InvalidValue { field: "p95_us" }
         );
+        assert_eq!(
+            build(
+                LatencySummary {
+                    samples: 1,
+                    p50_us: 0,
+                    p95_us: 0
+                },
+                1,
+                1_000
+            )
+            .expect_err("a pass row cannot claim zero p50"),
+            EvidenceError::InvalidValue { field: "p50_us" }
+        );
+        assert_eq!(
+            build(
+                LatencySummary {
+                    samples: 1,
+                    p50_us: 1,
+                    p95_us: 0
+                },
+                1,
+                1_000
+            )
+            .expect_err("a pass row cannot claim zero p95"),
+            EvidenceError::InvalidValue { field: "p95_us" }
+        );
+    }
+
+    #[test]
+    fn completed_rows_must_fit_the_window_span_and_span_must_be_positive() {
+        // A zero-length approved window cannot bound any measurement.
+        assert_eq!(
+            SoakMetadata::new(
+                "window-2026-11-30-01",
+                "owner",
+                FIXTURE_COMMIT,
+                "config-v3",
+                "filter-v2",
+                "2026-11-30T10:00:00Z",
+                "2026-11-30T10:00:00Z",
+                120,
+            ),
+            Err(EvidenceError::InvalidValue {
+                field: "ended_at_utc"
+            })
+        );
+
+        // Every row fits the 300s budget, but six 30s rows need 180s while the
+        // recorded window is only 120s. The sum-vs-span invariant must catch
+        // what the independent per-row budget check cannot.
+        let wide_budget = SoakMetadata::new(
+            "window-2026-11-30-01",
+            "owner",
+            FIXTURE_COMMIT,
+            "config-v3",
+            "filter-v2",
+            "2026-11-30T10:00:00Z",
+            "2026-11-30T10:02:00Z",
+            300,
+        )
+        .expect("valid metadata");
+        let wider_than_span = SoakEvidence::new(
+            wide_budget,
+            StopReason::Completed,
+            result_with(Journey::ControlBaseline, 30_000),
+            Journey::SERVICES
+                .iter()
+                .map(|journey| result_with(*journey, 30_000))
+                .collect(),
+        );
+        assert_eq!(
+            wider_than_span
+                .ensure_complete()
+                .expect_err("six 30s rows do not fit a 120s span"),
+            EvidenceError::InvalidValue {
+                field: "elapsed_ms"
+            }
+        );
+
+        // A metadata value that bypassed the constructor is rejected as well.
+        let mut zero_span = evidence();
+        zero_span.metadata.ended_at_utc = zero_span.metadata.started_at_utc.clone();
+        assert_eq!(
+            zero_span
+                .ensure_complete()
+                .expect_err("a completed document needs a positive span"),
+            EvidenceError::InvalidValue {
+                field: "ended_at_utc"
+            }
+        );
+
+        // Boundary: six 20s rows exactly fill the 120s span and budget.
+        let exact = SoakEvidence::new(
+            metadata(),
+            StopReason::Completed,
+            result_with(Journey::ControlBaseline, 20_000),
+            Journey::SERVICES
+                .iter()
+                .map(|journey| result_with(*journey, 20_000))
+                .collect(),
+        );
+        assert!(
+            exact.ensure_complete().is_ok(),
+            "sum == span*1000 == budget must be allowed"
+        );
     }
 
     #[test]
@@ -1824,7 +2003,7 @@ mod task14_tests {
   "schema_version": "task14-journey-soak-v2",
   "window_id": "window-2026-11-30-01",
   "operator": "owner",
-  "candidate_commit": "bada87e",
+  "candidate_commit": "bada87e0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6",
   "config_version": "config-v3",
   "filter_id": "filter-v2",
   "started_at_utc": "2026-11-30T10:00:00Z",

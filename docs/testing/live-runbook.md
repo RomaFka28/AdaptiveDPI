@@ -523,8 +523,11 @@ tests/live/journey_soak.rs содержит:
 (`--test live_site_matrix`, `--test live_browser_baseline` и `--test site_matrix`
 в adpi-win) больше не компилируют и не запускают Task 14 тесты.
 
-Обычный прогон без `--ignored` не открывает сокеты, не трогает драйвер и не
-запускает браузер. Control-проба — единственный сетевой путь в коде Task 14 —
+Target собирает и модуль Task 10 через `#[path = "site_matrix.rs"]`, поэтому
+он содержит и live-кейсы Task 10. Запуск с `--ignored` **без** `--exact`
+выполнит их из soak-target: все команды 10.3 используют `--exact`. Обычный
+прогон без `--ignored` даёт 5 ignored (3 Task 14 + 2 Task 10), не открывает
+сокеты, не трогает драйвер и не запускает браузер. Control-проба — единственный сетевой путь в коде Task 14 —
 выполняет один HTTPS/443 запрос через системный `curl` (тот же TLS-путь, что у
 браузерных journey) и принимает только строку статуса 2xx/3xx. Отдельная
 TCP-проба не используется: ошибка TLS, таймаут, 4xx/5xx, неразбираемый ответ
@@ -551,8 +554,10 @@ adapter=<реальный адаптер> owner_of_session=<роль опера�
 window_id, operator, config_version, filter_id — только токены из
 [A-Za-z0-9._-], не длиннее 128 символов; слова bearer, token, secret, cookie,
 password, credential, authorization, session отклоняются. candidate_commit —
-hex 7..40; в окне используется полный SHA из `git rev-parse HEAD`. На гейте
-обязателен `ADPI_CANDIDATE_COMMIT` с тем же значением: отсутствие переменной,
+ровно 40 hex, то есть полный SHA из `git rev-parse HEAD`. Короткие формы
+допустимы только в тестовых fixtures: гейт их отклоняет, потому что короткий
+SHA нельзя сравнить с HEAD. На гейте обязателен `ADPI_CANDIDATE_COMMIT` с тем
+же значением: отсутствие переменной,
 расхождение с evidence или с текущим HEAD — incomplete/BLOCKED. Попытка
 записать credential вместо токена приводит к отказу, а значение не попадает в
 сообщение об ошибке.
@@ -590,15 +595,43 @@ hex 7..40; в окне используется полный SHA из `git rev-p
    ответа не сохраняются и не попадают в отчёт.
 
    **Control-строка evidence JSON строится только из этого наблюдения шага 3.**
-   Повторить HEAD-пробу `iterations` раз (в примере 10), по одному sample
-   latency в миллисекундах на итерацию (в JSON значения в микросекундах).
-   `elapsed_ms` — полное время шага 3; `latency.samples` — число записанных
-   sample-ов; p50/p95 — nearest-rank по отсортированным sample-ам;
-   `throughput_ops_per_minute = iterations * 60000 / elapsed_ms` с
-   целочисленным делением. CPU и memory снимаются теми же командами, что и в
-   шаге 6. `queue_drops` — delta счётчика за шаг; при выключенном AdaptiveDPI
-   дропов быть не должно, поэтому завершённый pass-шаг с любым положительным
-   delta даёт `metrics_unavailable` и BLOCKED, а гейт такой JSON не примет.
+   Повторить ту же HEAD-пробу `$iterations` раз (в примере 10); каждая
+   итерация измеряется `Stopwatch`, полное время шага — вторым `Stopwatch`:
+
+   ```powershell
+   $iterations = 10
+   $latencies = [System.Collections.Generic.List[double]]::new()
+   $run = [System.Diagnostics.Stopwatch]::StartNew()
+   for ($i = 1; $i -le $iterations; $i++) {
+     $probe = [System.Diagnostics.Stopwatch]::StartNew()
+     $head = curl.exe --silent --show-error --head --proto "=https" --max-redirs 0 --connect-timeout 5 --max-time 10 https://example.com/
+     $probe.Stop()
+     $statusLine = ($head | Select-Object -First 1)
+     if ($statusLine -notmatch '^HTTP/[0-9.]+ (\d{3})') { throw 'network_loss' }
+     $status = [int]$Matches[1]
+     if ($status -lt 200 -or $status -ge 400) { throw 'network_loss' }
+     $latencies.Add($probe.Elapsed.TotalMilliseconds)
+   }
+   $run.Stop()
+   $elapsedMs = [int64]$run.Elapsed.TotalMilliseconds
+   $sorted = @($latencies | Sort-Object)
+   $rank50 = [int][math]::Max(1, [math]::Ceiling($sorted.Count * 50 / 100))
+   $rank95 = [int][math]::Max(1, [math]::Ceiling($sorted.Count * 95 / 100))
+   $p50us = [int64][math]::Round($sorted[$rank50 - 1] * 1000)
+   $p95us = [int64][math]::Round($sorted[$rank95 - 1] * 1000)
+   $throughput = [int][math]::Floor($iterations * 60000 / $elapsedMs)
+   ```
+
+   `iterations` — число завершённых HEAD-проб; `latency.samples =
+   $iterations` (число sample-ов); p50/p95 — nearest-rank (ранг `ceil(n*p/100)`, минимум 1), в
+   JSON в микросекундах; `throughput_ops_per_minute` — целочисленное деление.
+   Процесс control-строки — `curl.exe`, но CPU и memory для неё **не
+   измеряются**: AdaptiveDPI выключен, строка описывает только доступность
+   сети. В JSON пишется `cpu_peak_percent = 0`, `memory_peak_mb = 0`
+   (неприменимо, а не «нулевая нагрузка») и `queue_drops = 0`: источника
+   счётчика при выключенном AdaptiveDPI нет. Завершённый pass-шаг с любым
+   положительным delta всё равно даёт `metrics_unavailable`/BLOCKED, и гейт
+   такой JSON не примет.
 4. Вход в согласованное окно Task 9. Применить `config_version` и `filter_id`
    из approval, запустить службу AdaptiveDPI; `sc.exe query AdaptiveDPI`
    должен дать RUNNING. Если окно не открыто владельцем — шаг `not_run` и
@@ -617,12 +650,78 @@ hex 7..40; в окне используется полный SHA из `git rev-p
    абсолютное значение). Если `after < before` — счётчик сброшен, это
    `metrics_unavailable`. Если `delta > 0` — рост дропов за шаг, это
    failure/`metrics_unavailable`, прогон останавливается.
-   CPU: `Get-Counter '\Process(<process>)\% Processor Time'`, пик raw
-   нормализуется в 0..100 делением на число логических ядер
-   (`[Environment]::ProcessorCount`) и округлением; memory: `WorkingSet64` в
-   MiB. Сумма `elapsed_ms` всех шести строк и span `started_at_utc..ended_at_utc`
-   не должны превышать `duration_budget_seconds`.
-7. Stop и повтор control. Остановить службу AdaptiveDPI, выйти из окна Task 9.
+   Процесс для всех пяти service-строк — `adpi-service` (служба
+   AdaptiveDPI); другой процесс не подставляется. Точные команды на шаг
+   (English Windows; ниже fallback для локализованной):
+
+   ```powershell
+   $iterations = 10
+   $latencies = [System.Collections.Generic.List[double]]::new()
+   $proc = Get-Process -Name adpi-service -ErrorAction Stop | Select-Object -First 1
+   $memPeakMb = 0
+
+   $counter = '\Process(adpi-service)\% Processor Time'
+   try { $null = Get-Counter -Counter $counter -MaxSamples 1 -SampleInterval 1 -ErrorAction Stop }
+   catch {
+     # Локализованная Windows: перевести English-имена через тот же Perflib,
+     # которым пользуется Get-Counter, и проверить набор через -ListSet.
+     $perflib = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib'
+     $loc = @{}
+     $raw = (Get-ItemProperty -Path (Join-Path $perflib 'CurrentLanguage') -Name Counter).Counter
+     for ($i = 0; $i + 1 -lt $raw.Count; $i += 2) {
+       $id = 0
+       if ([int]::TryParse([string]$raw[$i], [ref]$id) -and $raw[$i + 1]) { $loc[$id] = [string]$raw[$i + 1] }
+     }
+     $en = @{}
+     $rawEn = (Get-ItemProperty -Path (Join-Path $perflib '009') -Name Counter).Counter
+     for ($i = 0; $i + 1 -lt $rawEn.Count; $i += 2) {
+       $id = 0
+       if ([int]::TryParse([string]$rawEn[$i], [ref]$id) -and $rawEn[$i + 1]) { $en[[string]$rawEn[$i + 1]] = $id }
+     }
+     $cpuName = $loc[$en['% Processor Time']]
+     $procSetName = $loc[$en['Process']]
+     if (-not $cpuName -or -not $procSetName) { throw 'metrics_unavailable: no localized counter names' }
+     if (-not (Get-Counter -ListSet $procSetName -ErrorAction SilentlyContinue)) { throw 'metrics_unavailable: Process counter set missing' }
+     $counter = "\$procSetName(adpi-service)\$cpuName"
+   }
+   $cpuJob = Start-Job -ScriptBlock {
+     param($c)
+     (Get-Counter -Counter $c -MaxSamples 30 -SampleInterval 1 -ErrorAction Stop).CounterSamples |
+       Measure-Object -Property CookedValue -Maximum
+   } -ArgumentList $counter
+
+   $run = [System.Diagnostics.Stopwatch]::StartNew()
+   for ($i = 1; $i -le $iterations; $i++) {
+     $probe = [System.Diagnostics.Stopwatch]::StartNew()
+     # <действие строки из таблицы: Discord / YouTube / X / GitHub>
+     $probe.Stop()
+     $latencies.Add($probe.Elapsed.TotalMilliseconds)
+     $proc.Refresh()
+     $memPeakMb = [math]::Max($memPeakMb, [int64][math]::Ceiling($proc.WorkingSet64 / 1MB))
+   }
+   $run.Stop()
+   $cpuRawPeak = (Receive-Job $cpuJob -Wait -ErrorAction Stop).Maximum
+   Remove-Job $cpuJob
+   $cpuPeak = [int][math]::Min(100, [math]::Round($cpuRawPeak / [Environment]::ProcessorCount))
+   $elapsedMs = [int64]$run.Elapsed.TotalMilliseconds
+   $sorted = @($latencies | Sort-Object)
+   $rank50 = [int][math]::Max(1, [math]::Ceiling($sorted.Count * 50 / 100))
+   $rank95 = [int][math]::Max(1, [math]::Ceiling($sorted.Count * 95 / 100))
+   $p50us = [int64][math]::Round($sorted[$rank50 - 1] * 1000)
+   $p95us = [int64][math]::Round($sorted[$rank95 - 1] * 1000)
+   $throughput = [int][math]::Floor($iterations * 60000 / $elapsedMs)
+   ```
+
+   `cpu_peak_percent` — пик сырого `% Processor Time`, делённый на
+   `[Environment]::ProcessorCount` и округлённый; `memory_peak_mb` — максимум
+   `WorkingSet64 / 1MB` по итерациям; `elapsed_ms` — полное время шага;
+   `latency.samples` — число sample-ов. Сумма `elapsed_ms` всех шести строк не
+   должна превышать ни `duration_budget_seconds*1000`, ни `span*1000`, где
+   span = `ended_at_utc - started_at_utc`; span обязан быть больше нуля.
+7. Stop и повтор control. Остановить службу AdaptiveDPI: этим закрывается окно
+   Task 9 (адаптивных измерений и доступа к драйверу больше нет), но
+   согласованное окно Task 14 остаётся открытым. Оно покрывает повторный
+   control здесь и гейт шага 9 и закрывается только после шага 9.
    Повторить HTTPS-control из шага 3 тем же HEAD-запросом, тем же правилом
    2xx/3xx, тем же запретом редиректов и записать UTC и
    `post_run_control=<pass|fail>` в provenance раздела 10.6. Этот повтор —
@@ -634,7 +733,8 @@ hex 7..40; в окне используется полный SHA из `git rev-p
 8. Evidence. Записать JSON по схеме 10.4 в файл вне репозитория (например,
    `%TEMP%\adpi-task14-soak.json`) и посчитать SHA-256. В git попадает только
    агрегат без данных.
-9. Гейт (только внутри окна, после измерений). Тесты запускаются по одному,
+9. Гейт (в пределах согласованного окна Task 14, после измерений; служба уже
+   остановлена, драйвер не активен). Тесты запускаются по одному,
    в указанном порядке, с `--test-threads=1` и `--exact`; иначе фильтр может
    захватить чужие тесты, а параллельный запуск смешает шаги:
 
@@ -658,13 +758,16 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
    правилом 2xx/3xx, что и шаг 3, и при не-2xx/3xx падает с BLOCKED. Третий
    связывает evidence с `ADPI_SOAK_SECONDS`, `ADPI_CANDIDATE_COMMIT`,
    текущим HEAD и чистым `git status --porcelain` (грязный checkout —
-   incomplete), затем проверяет полноту, фазы, сумму elapsed, span окна,
-   нулевые `queue_drops` в завершённых pass-строках и здоровье control.
+   incomplete), затем проверяет полноту, фазы, сумму elapsed, span окна
+   (`span > 0` и `sum(elapsed_ms) <= span*1000`), нулевые `queue_drops` в
+   завершённых pass-строках и здоровье control.
    Без гейтов тесты остаются ignored; отсутствие evidence — ошибка, а не
    проход.
-10. Rollback. Если драйвер был активен, вернуть исходное состояние по
-    maintenance-window.md: служба остановлена, zapret работает, control
-    повторён, UTC записан. Проверить `git status --short`: `config/` не изменён.
+10. Rollback. Согласованное окно Task 14 закрывается в конце шага 9; этот шаг
+    выполняется после закрытия и не даёт измерений. Если драйвер был активен,
+    вернуть исходное состояние по maintenance-window.md: служба остановлена,
+    zapret работает, control повторён, UTC записан. Проверить
+    `git status --short`: `config/` не изменён.
 
 | Journey | slug | Действие в окне | Подтверждение |
 |---|---|---|---|
@@ -683,11 +786,11 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
 | schema_version | string | только task14-journey-soak-v2 |
 | window_id | string | токен approval |
 | operator | string | токен роли |
-| candidate_commit | string | hex 7..40, равен ADPI_CANDIDATE_COMMIT и текущему HEAD |
+| candidate_commit | string | ровно 40 hex (полный HEAD), равен ADPI_CANDIDATE_COMMIT и текущему HEAD; короткие формы — только fixtures |
 | config_version | string | токен |
 | filter_id | string | токен |
-| started_at_utc | string | YYYY-MM-DDTHH:MM:SSZ |
-| ended_at_utc | string | тот же формат, не раньше начала; span не больше бюджета |
+| started_at_utc | string | YYYY-MM-DDTHH:MM:SSZ, начало шага 3 |
+| ended_at_utc | string | тот же формат, конец шага 8; строго позже начала (span > 0), span <= бюджета и span*1000 >= суммы elapsed_ms |
 | duration_budget_seconds | number | 1..=900, равен ADPI_SOAK_SECONDS |
 | stop_reason | string | completed, network_loss, duration_exceeded, metrics_unavailable, owner_abort |
 | control | object | результат control baseline, 9 ключей ниже, phase=baseline |
@@ -702,13 +805,13 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
 | status | string | pass, fail, not_run, blocked |
 | error_category | string | none, dns, tls, timeout, http_status, navigation, unknown; fail требует не-none, остальные — none |
 | iterations | number | завершённые циклы, > 0 для pass |
-| elapsed_ms | number | длительность шага, > 0 для pass; сумма по шести объектам <= budget*1000 |
+| elapsed_ms | number | длительность шага, > 0 для pass; сумма по шести объектам <= budget*1000 и <= span*1000 |
 | latency.samples | number | число sample-ов, > 0 и не больше iterations |
-| latency.p50_us | number | nearest-rank p50 в микросекундах, <= p95 |
-| latency.p95_us | number | nearest-rank p95 в микросекундах, <= elapsed_ms*1000 |
+| latency.p50_us | number | nearest-rank p50 в микросекундах, > 0 для pass, <= p95 |
+| latency.p95_us | number | nearest-rank p95 в микросекундах, > 0 для pass, <= elapsed_ms*1000 |
 | throughput_ops_per_minute | number | ровно iterations * 60000 / elapsed_ms, целочисленное деление |
-| resources.cpu_peak_percent | number | 0..=100, нормализовано на число логических ядер |
-| resources.memory_peak_mb | number | MiB, 0..=1048576 |
+| resources.cpu_peak_percent | number | 0..=100, нормализовано на число логических ядер; для service-строк процесс adpi-service, для control 0 = not applicable |
+| resources.memory_peak_mb | number | MiB, 0..=1048576; для service-строк WorkingSet64 adpi-service, для control 0 = not applicable |
 | resources.queue_drops | number | прирост счётчика за шаг (after - before), не абсолютное значение; для `stop_reason=completed` и status=pass ровно 0, любое положительное значение — incomplete/BLOCKED |
 
 Пример формы (не результат; значения вымышлены):
@@ -718,7 +821,7 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
   "schema_version": "task14-journey-soak-v2",
   "window_id": "window-2026-11-30-01",
   "operator": "owner",
-  "candidate_commit": "bada87ef1c2d",
+  "candidate_commit": "bada87e0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6",
   "config_version": "config-v3",
   "filter_id": "filter-v2",
   "started_at_utc": "2026-11-30T10:00:00Z",
@@ -763,7 +866,8 @@ URL с параметрами, HAR, скриншоты, содержимое с�
 по maintenance-window.md, повторный control (только provenance) и запись UTC.
 Гейт принимает только `stop_reason=completed`, healthy control pass/none с
 phase=baseline, пять сервисов pass/none с phase=adaptive, сумму elapsed и span
-окна в пределах бюджета и `resources.queue_drops == 0` в каждой pass-строке.
+окна в пределах бюджета, `span > 0` с `sum(elapsed_ms) <= span*1000` и
+`resources.queue_drops == 0` в каждой pass-строке.
 Control-строка считается по шагу 3 (iterations, latency, nearest-rank p50/p95,
 throughput); повторный control из шага 7 в неё не входит. not_run, fail,
 blocked, неполный набор, неверная фаза и положительные дропы не закрывают
