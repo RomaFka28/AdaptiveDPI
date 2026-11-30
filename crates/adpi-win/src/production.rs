@@ -1323,8 +1323,10 @@ where
                 Arc::new(metrics.clone()),
                 Arc::clone(&job_live.selection),
             );
-            // Fail-safe resolver placeholder: no DNS data is consulted, so an
-            // unclassified flow stays direct until Task 10 wires the DNS cache.
+            // The pipeline resolves through SharedDnsCache: no DNS query is
+            // made here and the cache starts empty. Only an explicit
+            // `DataPathControl::observe_dns` source publishes TTL-bounded
+            // entries, so an unclassified flow stays direct until then.
             let mut pipeline = Pipeline::new(
                 policy.pipeline,
                 source,

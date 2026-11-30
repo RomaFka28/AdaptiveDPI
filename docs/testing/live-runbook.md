@@ -16,7 +16,7 @@
 | Mock/replay suite | выполняется локально и в CI, команды ниже |
 | Реальный WinDivert | **NOT RUN** — окно не согласовано |
 | Установка/запуск/остановка/удаление службы | **NOT RUN** — install/start/stop/uninstall реализованы как локальные SCM-команды и покрыты детерминированными тестами, но на этой машине не выполнялись (нужно подтверждение владельца) |
-| Обновление службы | **BLOCKED** — update требует pinned release transport и verifier |
+| Обновление службы | **BLOCKED** — update dispatch не подключён, `PINNED_RELEASE_PUBLIC_KEY = None`; transport и verifier подготовлены |
 
 Browser-результат подтверждает только доступность сайта в конкретный момент. Он
 не доказывает packet-level корректность, fail-open, отсутствие BSOD и работу SCM.
@@ -154,8 +154,9 @@ cargo run -p adpi-cli -- --help
   доказанный успех. `uninstall` не требует соседних `adpi-service.exe`/TOML —
   он работает по `install.json`; `install` требует полный набор файлов рядом
   с CLI.
-- `update` и `update --check` требуют pinned release transport (и verifier),
-  которых в сборке нет: exit 1, `update_unavailable`.
+- `update` и `update --check` заблокированы, потому что dispatch не подключён
+  и production release public key не закреплён (`PINNED_RELEASE_PUBLIC_KEY =
+  None`); transport и verifier в сборке есть: exit 1, `update_unavailable`.
 - Реальная SCM-служба, загрузка WinDivert, browser A/B и сетевые измерения
   остаются **NOT RUN / BLOCKED**: локальные тесты IPC этого не заменяют.
 

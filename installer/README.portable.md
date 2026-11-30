@@ -97,7 +97,7 @@ WinDivert: без opt-in ZIP с `WinDivert.dll`/`WinDivert64.sys` в install roo
 | config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML до IPC: неверный кандидат даёт exit 2 и `invalid_config`, не доходя до службы. Корректный кандидат служба применяет через FileConfigStore, атомарно публикует policy snapshot и возвращает `scope=control_plane`, `pipeline_attached`, `old_version`, `new_version`, `warnings`; `applied=true` только после установки snapshot. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Отказ службы (`invalid_config`, `config_unreadable`) относится к кандидату, дошедшему до IPC, и сохраняет активный снимок |
 | stop | `.\adpi-cli.exe stop` | локальный SCM, требует администратора; ждёт `stopped`, exit 0, `service state: stopped`. `sc.exe stop AdaptiveDPI` — альтернатива; `shutdown` — терминальная IPC-команда администратора, а не синоним stop |
 | uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером этой установки, записанные файлы AdaptiveDPI и WinDivert-файлы из `windivert.json`: DLL/SYS/LICENSE сверяются с pinned anchor, авторские NOTICE/SOURCE-OFFER — с hash/size записи; чужие/изменённые файлы сохраняются в `preserved_files`. Без `install.json` — `install_record`. WinDivert-компоненты, не записанные этой установкой, zapret/routes/DNS не трогаются |
-| update | `.\adpi-cli.exe update --check` | exit 1, `update_unavailable`: pinned release transport и verifier не подключены |
+| update | `.\adpi-cli.exe update --check` | exit 1, `update_unavailable`: update dispatch не подключён, `PINNED_RELEASE_PUBLIC_KEY` равен `None` (transport и verifier подготовлены) |
 
 Owner SID разрешается как `ADPI_OWNER_SID` → доверенный
 `%ProgramData%\AdaptiveDPI\owner.sid` → SID текущего процесса; токен процесса
@@ -130,8 +130,9 @@ fail-open — в `fail_open`.
 `config apply` атомарно публикует и устанавливает новый policy snapshot;
 `applied=true` означает, что packet thread уже переключил трафик на него. `domains add/remove` на установленной службе отклоняются кодом
 `config_store_authoritative`: правила задаются TOML и применяются через
-`config apply`. `probe` возвращает `probe_unavailable`; `update` заблокирован до
-pinned release transport и verifier.
+`config apply`. `probe` возвращает `probe_unavailable`; `update` заблокирован, пока dispatch
+не подключён и не закреплён production release public key (`PINNED_RELEASE_PUBLIC_KEY = None`);
+transport и verifier подготовлены.
 
 ## Rollback
 
