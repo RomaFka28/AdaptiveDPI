@@ -19,9 +19,11 @@ It then fails when
     compiler-artifact messages;
   * the blocked notice claims that the service binary is not a build target or
     that only the CLI and configs ship;
-  * one of the still-open gates (publication, unsigned attestation, installer,
-    trust anchor, LGPL, HTTPS transport, runtime gates) disappears from the
-    notice.
+  * the notice repeats stale claims that the installer is missing, WinDivert
+    installer wiring is pending, or the LGPL notice/source offer is not shipped;
+  * one of the still-open gates (publication, unsigned attestation, official
+    downloader, signing/publication, admin/live driver, loopback/runtime, HTTPS
+    transport) disappears from the notice.
 
 No build and no release are performed; only the shipped script is inspected.
 #>
@@ -166,21 +168,33 @@ Assert-Case 'blocked notice names both permitted executables' {
     }
 }
 
+Assert-Case 'blocked notice drops the stale installer and licence claims' {
+    $staleClaims = @(
+        'installer is not implemented',
+        'installer wiring is pending',
+        'source offer for WinDivert are not shipped',
+        'LGPL notice and source offer for WinDivert are not shipped'
+    )
+    foreach ($claim in $staleClaims) {
+        Assert-True (-not ($blockedText -match [regex]::Escape($claim))) "blocked notice still repeats the stale claim '$claim': $blockedText"
+    }
+}
+
 Assert-Case 'blocked notice keeps every open gate' {
     $gates = [ordered]@{
         'publication disabled' = 'Publication is disabled'
         'unsigned attestation' = 'UNSIGNED'
-        'installer' = 'installer is not implemented'
+        'official downloader' = 'official WinDivert package downloader is not implemented'
+        'release signing' = 'release signing and publication are not enabled'
+        'admin/live driver' = 'real admin install/uninstall and live driver gates have not run'
+        'loopback/runtime' = 'loopback self-test, queue overflow and runtime/soak gates have not run'
         'signature verification' = 'signature'
-        'trust anchor' = 'trust anchor is pinned'
-        'LGPL notice' = 'LGPL'
         'HTTPS transport' = 'HTTPS'
-        'runtime gates' = 'runtime gates'
     }
     foreach ($gate in $gates.Keys) {
         Assert-True ($blockedText -match [regex]::Escape($gates[$gate])) "blocked notice must keep the $gate gate"
     }
-    # installer, trust anchor, LGPL, HTTPS transport and runtime gates.
+    # downloader, signing/publication, admin/live, loopback/runtime, HTTPS.
     $blockedCount = @($blockedLines | Where-Object { $_ -match '^BLOCKED:' }).Count
     Assert-True ($blockedCount -ge 5) "expected at least 5 BLOCKED lines, found $blockedCount"
 }

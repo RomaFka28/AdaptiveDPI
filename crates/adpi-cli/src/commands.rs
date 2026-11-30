@@ -836,12 +836,34 @@ fn render_status(value: &Value, text: &mut String) {
         "windivert",
         "pipeline",
         "applied",
+        "fatal",
+        "pipeline_version",
+        "skipped_rules",
+        "maintenance_scope",
     ] {
         if let Some(field) = value.get(key) {
             push_field(text, key, field);
         }
     }
+    render_config(value, text);
     render_selection(value, text);
+}
+
+/// Рендерит config store/version одной строкой, не печатая сырой JSON.
+fn render_config(value: &Value, text: &mut String) {
+    let Some(config) = value.get("config").filter(|config| config.is_object()) else {
+        return;
+    };
+    let storage = config
+        .get("storage")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    match config.get("version").and_then(Value::as_u64) {
+        Some(version) => {
+            text.push_str(&format!("config: storage={storage} version={version}\n"));
+        }
+        None => text.push_str(&format!("config: storage={storage}\n")),
+    }
 }
 
 /// Рендерит активную стратегию и причину последней смены по доменам.

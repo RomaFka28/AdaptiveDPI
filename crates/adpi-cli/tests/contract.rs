@@ -722,6 +722,46 @@ fn status_renders_active_strategy_and_last_switch_reason() {
 }
 
 #[test]
+fn status_text_reports_fatal_pipeline_version_config_and_maintenance_scope() {
+    let cli = parse(["adpi", "status"]).unwrap();
+    let mut transport = FixedReplyTransport::success(serde_json::json!({
+        "service": "AdaptiveDPI",
+        "version": "0.1.0",
+        "state": "running",
+        "paused": false,
+        "uptime_secs": 12,
+        "domains": 2,
+        "ipc_requests": 3,
+        "windivert": "loaded",
+        "pipeline": "attached",
+        "applied": true,
+        "fatal": false,
+        "pipeline_version": 4,
+        "skipped_rules": ["*.wild.example"],
+        "config": { "storage": "file", "version": 7 },
+        "maintenance_scope": "scm",
+        "selection": { "auto_switch": false, "domains": [] }
+    }));
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    for expected in [
+        "fatal: false",
+        "pipeline_version: 4",
+        "skipped_rules: [\"*.wild.example\"]",
+        "config: storage=file version=7",
+        "maintenance_scope: scm",
+    ] {
+        assert!(
+            result.stdout.contains(expected),
+            "text status must include {expected:?}: {}",
+            result.stdout
+        );
+    }
+}
+
+#[test]
 fn auto_switch_text_output_reports_the_gate() {
     let cli = parse(["adpi", "auto-switch", "enable"]).unwrap();
     let mut transport = FixedReplyTransport::success(serde_json::json!({

@@ -28,9 +28,10 @@
    `transport_closed` (`IPC transport is closed`). Поэтому шаг проверки IPC в
    окне выполнить нельзя.
 3. Production data path реализован и служба запускает его до SCM Running из
-   install root (`%ProgramFiles%\AdaptiveDPI`). Текущий installer не копирует
-   `WinDivert.dll`/`WinDivert64.sys`: они попадают туда только из отдельного
-   opt-in ZIP (Task 15). На этой машине файлов нет, поэтому `start` завершится
+   install root (`%ProgramFiles%\AdaptiveDPI`). Без `ADPI_WINDIVERT_PACKAGE`
+   установщик не копирует `WinDivert.dll`/`WinDivert64.sys`; с заданным
+   проверенным локальным ZIP (Task 15) он копирует DLL/SYS/LICENSE/NOTICE/
+   SOURCE-OFFER в install root. На этой машине файлов нет, поэтому `start` завершится
    ошибкой старта, а `status` не покажет `pipeline=attached`/`windivert=loaded`.
    Реальный драйверный прогон не выполнялся.
 4. Runtime gates не выполнялись вживую: SCM install/start/stop/uninstall и

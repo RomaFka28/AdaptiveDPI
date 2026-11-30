@@ -14,8 +14,8 @@ use adpi_core::resolver::InMemoryResolver;
 use adpi_core::selection::{SelectionPolicy, SelectorController};
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
 use adpi_core::{
-    BreakerConfig, Clock, Controller, FlowProbeOwnership, HandshakeOutcome, SelectionRuntime,
-    SwitchReason,
+    BreakerConfig, CircuitBreaker, Clock, Controller, FlowProbeOwnership, HandshakeOutcome,
+    SelectionRuntime, SwitchReason,
 };
 use adpi_model::{Decision, DomainName, PacketAddr, PacketRecord, StrategyId};
 use adpi_packet::{
@@ -560,9 +560,11 @@ fn live_policy_replacement_keeps_pins_and_new_flows_use_new_candidates() {
         Some(StrategyId::new("split"))
     );
 
-    pipeline
-        .controller_mut()
-        .replace_policy(SelectionPolicy::default(), candidates(&domain, &["other"]));
+    pipeline.controller_mut().replace_policy(
+        SelectionPolicy::default(),
+        candidates(&domain, &["other"]),
+        Duration::from_millis(1),
+    );
 
     assert_eq!(
         pipeline.controller().pinned_strategy(&flow),
@@ -1370,6 +1372,96 @@ fn disabling_auto_switch_stops_adaptive_decisions() {
 }
 
 #[test]
+fn disabled_auto_switch_recovers_the_current_strategy_after_cooldown_without_switching() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let current = StrategyId::new("a");
+    let mut controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["a", "b"]));
+    controller.set_auto_switch(true);
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_631,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(current.clone())
+    );
+
+    // Three failures without a success open the domain breaker at t=3s for the
+    // default 60s cooldown, so it becomes usable again at t=63s.
+    let failing = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_632,
+    ));
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &failing,
+            &domain,
+            &current,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    assert_eq!(
+        controller
+            .domain_state(&domain)
+            .expect("domain state")
+            .breaker(&current)
+            .expect("breaker")
+            .state(),
+        CircuitBreaker::Open(Duration::from_secs(63))
+    );
+
+    controller.set_auto_switch(false);
+    assert!(!controller.auto_switch());
+
+    let blocked = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_633,
+    ));
+    assert_eq!(
+        controller.decide_at(&blocked, Some(&domain), Duration::from_secs(30)),
+        Decision::Direct,
+        "an open breaker must still cut traffic off while adaptation is disabled"
+    );
+    let status = controller.selection_status();
+    assert!(!status.auto_switch);
+    assert_eq!(
+        status.domains[0].active_strategy,
+        Some(current.clone()),
+        "status names the explicit strategy that recovery will restore"
+    );
+
+    let recovered = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 4),
+        51_634,
+    ));
+    assert_eq!(
+        controller.decide_at(&recovered, Some(&domain), Duration::from_secs(63)),
+        Decision::Apply(current.clone()),
+        "after cooldown the disabled gate restores the current strategy instead of stranding it in Direct forever"
+    );
+    let state = controller.domain_state(&domain).expect("domain state");
+    assert_eq!(
+        state.breaker(&current).expect("breaker").state(),
+        CircuitBreaker::Closed,
+        "gate-off recovery clears the cooldown so the same strategy keeps applying"
+    );
+    assert_eq!(
+        state.switches(),
+        0,
+        "gate-off recovery is not an adaptive switch"
+    );
+    assert_eq!(
+        controller.selection_status().domains[0].active_strategy,
+        Some(current),
+        "status reports the strategy that traffic actually receives after recovery"
+    );
+}
+
+#[test]
 fn replacing_policy_repairs_or_removes_domains_without_candidates() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let runtime = Arc::new(SelectionRuntime::new());
@@ -1414,7 +1506,11 @@ fn replacing_policy_repairs_or_removes_domains_without_candidates() {
     );
 
     let replacement = StrategyId::new("c");
-    controller.replace_policy(SelectionPolicy::default(), candidates(&domain, &["c"]));
+    controller.replace_policy(
+        SelectionPolicy::default(),
+        candidates(&domain, &["c"]),
+        Duration::from_secs(62),
+    );
     let state = controller.domain_state(&domain).expect("repaired domain");
     assert_eq!(state.current(), Some(&replacement));
     assert_eq!(
@@ -1430,7 +1526,11 @@ fn replacing_policy_repairs_or_removes_domains_without_candidates() {
     );
     assert_eq!(status.domains[0].last_switch_reason, None);
 
-    controller.replace_policy(SelectionPolicy::default(), BTreeMap::new());
+    controller.replace_policy(
+        SelectionPolicy::default(),
+        BTreeMap::new(),
+        Duration::from_secs(62),
+    );
     assert!(
         controller.domain_state(&domain).is_none(),
         "a domain with no candidates is removed with its stale scores"
@@ -1439,11 +1539,53 @@ fn replacing_policy_repairs_or_removes_domains_without_candidates() {
 }
 
 #[test]
+fn replacing_policy_uses_the_swap_time_instead_of_the_last_decision() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let policy = SelectionPolicy::default();
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a"]));
+    let flow = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_641,
+    ));
+    assert_eq!(
+        controller.decide_at(&flow, Some(&domain), Duration::from_secs(10)),
+        Decision::Apply(StrategyId::new("a"))
+    );
+    assert_eq!(
+        controller
+            .domain_state(&domain)
+            .expect("domain state")
+            .last_seen(),
+        Duration::from_secs(10)
+    );
+
+    // The swap happens long after the last packet decision. Using last_now here
+    // would move last_seen backwards and restart dwell from the stale time.
+    controller.replace_policy(
+        policy,
+        candidates(&domain, &["b"]),
+        Duration::from_secs(100),
+    );
+    let state = controller.domain_state(&domain).expect("repaired domain");
+    assert_eq!(state.current(), Some(&StrategyId::new("b")));
+    assert_eq!(
+        state.last_seen(),
+        Duration::from_secs(100),
+        "a policy swap must not move last_seen backwards to the last decision time"
+    );
+    assert_eq!(
+        state.last_switch(),
+        Duration::from_secs(100),
+        "a repaired strategy starts dwell at the swap time, not at the last decision"
+    );
+}
+
+#[test]
 fn replacing_policy_preserves_the_auto_switch_gate() {
     let policy = SelectionPolicy::default();
     let mut controller = SelectorController::new(policy, BTreeMap::new());
     controller.set_auto_switch(true);
-    controller.replace_policy(policy, BTreeMap::new());
+    controller.replace_policy(policy, BTreeMap::new(), Duration::ZERO);
     assert!(
         controller.auto_switch(),
         "a live policy swap must not disable the admin gate"
@@ -1708,7 +1850,7 @@ fn config_apply_does_not_create_domains_or_evict_an_active_pin() {
         let other = DomainName::parse(&format!("domain-{index}.example")).unwrap();
         replacement.insert(other, vec![StrategyId::new("a")]);
     }
-    controller.replace_policy(policy, replacement);
+    controller.replace_policy(policy, replacement, Duration::from_secs(1));
 
     assert_eq!(
         controller.pinned_strategy(&flow),
@@ -1730,7 +1872,7 @@ fn a_configured_domain_is_created_on_its_first_decision() {
     configured.insert(second.clone(), vec![StrategyId::new("a")]);
     let mut controller = SelectorController::new(policy, BTreeMap::new());
 
-    controller.replace_policy(policy, configured);
+    controller.replace_policy(policy, configured, Duration::ZERO);
     assert!(controller.domain_state(&first).is_none());
     assert!(controller.domain_state(&second).is_none());
 
