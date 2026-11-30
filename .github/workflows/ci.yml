@@ -100,6 +100,10 @@ jobs:
         run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
       - name: Run live-mode library tests
         run: cargo test -p adpi-window --features live-mode --lib --locked
+      # The grandchild helper is gated by live-mode, so the containment
+      # regression it powers has to run in this job to keep its coverage.
+      - name: Run gated job-object containment tests
+        run: cargo test -p adpi-window --features live-mode --test grandchild_containment --locked
       - name: Reject live-mode in a release build
         shell: pwsh
         run: |
