@@ -17,6 +17,7 @@ use adpi_win::installer::{
     InstallRecord, Installer, InstallerHost, WindivertRemoval, INSTALL_RECORD_FILE,
     INSTALL_RECORD_SCHEMA_VERSION, MAX_INSTALL_ID_BYTES, OWNER_SID_FILE, SERVICE_BINARY_FILE,
 };
+use adpi_win::installer_windows::reap_stale_staging_roots;
 use adpi_win::{Scm, ServiceControlError, ServiceState};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -196,6 +197,7 @@ struct FakeHost {
     record_conflict: RecordConflict,
     preserved: Arc<Mutex<Vec<String>>>,
     preflight_failure: Arc<Mutex<Option<ServiceControlError>>>,
+    prepare_failure: Arc<Mutex<Option<ServiceControlError>>>,
 }
 
 const TEST_USER_SID: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -213,12 +215,18 @@ impl FakeHost {
             record_conflict: RecordConflict::None,
             preserved: Arc::new(Mutex::new(Vec::new())),
             preflight_failure: Arc::new(Mutex::new(None)),
+            prepare_failure: Arc::new(Mutex::new(None)),
         }
     }
 
     fn set_preserved(&self, names: &[&str]) {
         *self.preserved.lock().expect("preserved lock") =
             names.iter().map(|name| (*name).to_owned()).collect();
+    }
+
+    fn fail_prepare(&self, message: &str) {
+        *self.prepare_failure.lock().expect("prepare lock") =
+            Some(ServiceControlError::Io(message.to_owned()));
     }
 
     fn fail_preflight(&self, message: &str) {
@@ -380,6 +388,22 @@ impl InstallerHost for FakeHost {
                 ))
             }
         }
+    }
+
+    fn prepare_windivert(&self, _staging_parent: &Path) -> Result<(), ServiceControlError> {
+        if let Some(error) = self.prepare_failure.lock().expect("prepare lock").take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn reap_stale_staging(
+        &self,
+        data_root: &Path,
+        staging_parent: &Path,
+    ) -> Result<(), ServiceControlError> {
+        self.log("reap_stale_staging");
+        reap_stale_staging_roots(data_root, staging_parent)
     }
 
     fn preflight_windivert(
@@ -1343,7 +1367,10 @@ fn uninstall_preserves_foreign_install_root_entries_and_stops_the_service() {
         b"foreign document"
     );
     assert!(!fixture.install_root().join(SERVICE_BINARY_FILE).exists());
-    assert!(!fixture.data_root().exists());
+    assert!(
+        fixture.data_root().join(INSTALL_RECORD_FILE).is_file(),
+        "a preserved payload keeps the record needed for a retry"
+    );
     assert!(!host.event_log_registered());
     let calls = host.calls();
     let preflight = calls
@@ -1426,4 +1453,145 @@ fn uninstall_accepts_a_case_only_log_directory_rename() {
 
     assert!(!fixture.install_root().exists());
     assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
+    let fixture = Fixture::new("stale-stage-missing-record");
+    let data_root = fixture.data_root();
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    std::fs::create_dir_all(stage.join("package")).expect("stale stage");
+    std::fs::write(stage.join("package.zip"), b"stale").expect("stale archive");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("the missing install record is still reported");
+
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    assert!(!stage.exists(), "the known stale stage is reaped");
+}
+
+#[test]
+fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
+    let fixture = Fixture::new("stale-stage-corrupt-record");
+    let data_root = fixture.data_root();
+    std::fs::create_dir_all(&data_root).expect("data root");
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    std::fs::create_dir_all(stage.join("install-root")).expect("stale stage");
+    std::fs::write(data_root.join(INSTALL_RECORD_FILE), b"not json").expect("corrupt record");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("the corrupt install record is still reported");
+
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    assert!(!stage.exists(), "the known stale stage is reaped");
+    assert!(data_root.join(INSTALL_RECORD_FILE).is_file());
+}
+
+#[test]
+fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
+    let fixture = Fixture::new("nested-verify-temp");
+    let data_root = fixture.data_root();
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    let verifier_temp = stage.join("adpi-windivert-verify-stale");
+    std::fs::create_dir_all(&verifier_temp).expect("verifier temp");
+    std::fs::write(verifier_temp.join("WinDivert.dll"), b"fixture").expect("temp file");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    let _ = Installer::new(&host).uninstall(&fixture.options());
+    assert!(
+        !stage.exists(),
+        "the nested verifier temp is part of the owned stage"
+    );
+}
+
+#[test]
+fn an_unknown_data_root_entry_survives_stale_stage_reaping() {
+    let fixture = Fixture::new("stale-stage-foreign");
+    let data_root = fixture.data_root();
+    std::fs::create_dir_all(data_root.join("adpi-windivert-stage-stale")).expect("stale stage");
+    std::fs::write(data_root.join("Foreign.txt"), b"not ours").expect("foreign file");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    let _ = Installer::new(&host).uninstall(&fixture.options());
+    assert!(!data_root.join("adpi-windivert-stage-stale").exists());
+    assert_eq!(
+        std::fs::read(data_root.join("Foreign.txt")).expect("foreign survives"),
+        b"not ours"
+    );
+}
+
+#[test]
+fn a_rejected_windivert_package_leaves_final_roots_and_service_untouched() {
+    let fixture = Fixture::new("prepare-rejected");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    host.fail_prepare("package signature mismatch");
+
+    let error = Installer::new(&host)
+        .install(&fixture.options())
+        .expect_err("a rejected package must fail before final writes");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+    assert!(!fixture.install_root().join(SERVICE_BINARY_FILE).exists());
+    let calls = host.calls();
+    assert!(
+        !calls.iter().any(|call| call.starts_with("create:")
+            || call.starts_with("prepare_")
+            || call.starts_with("write_owner_sid")
+            || call.starts_with("register_event_log:")
+            || call == "stop"
+            || call == "delete"),
+        "a rejected package must not touch final state: {calls:?}"
+    );
+}
+
+#[test]
+fn install_reaps_a_stale_stage_before_creating_the_data_root() {
+    let fixture = Fixture::new("install-stale-stage");
+    let data_root = fixture.data_root();
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    std::fs::create_dir_all(stage.join("package")).expect("stale stage");
+    std::fs::write(stage.join("package.zip"), b"stale").expect("stale archive");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    Installer::new(&host)
+        .install(&fixture.options())
+        .expect("a known stale stage does not block install");
+
+    assert!(!stage.exists(), "the stale stage is reaped");
+    assert!(fixture.install_root().join(SERVICE_BINARY_FILE).is_file());
+    assert!(fixture.data_root().join(INSTALL_RECORD_FILE).is_file());
+}
+
+#[test]
+fn install_refuses_unknown_stale_stage_content_without_deleting_it() {
+    let fixture = Fixture::new("install-stale-unknown");
+    let data_root = fixture.data_root();
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    std::fs::create_dir_all(&stage).expect("stale stage");
+    std::fs::write(stage.join("Foreign.txt"), b"not ours").expect("foreign file");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    let error = Installer::new(&host)
+        .install(&fixture.options())
+        .expect_err("unknown stale content must fail closed");
+
+    assert!(error.to_string().contains("unknown entry"), "{error}");
+    assert_eq!(
+        std::fs::read(stage.join("Foreign.txt")).expect("foreign file survives"),
+        b"not ours"
+    );
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().join(INSTALL_RECORD_FILE).exists());
 }

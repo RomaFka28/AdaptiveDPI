@@ -240,6 +240,11 @@ pub trait InstallerHost: Send + Sync {
         install_root: &Path,
         install_id: &str,
     ) -> Result<(), ServiceControlError>;
+    /// Verifies an optional host-specific package into protected temporary
+    /// staging before any final root or service write.
+    fn prepare_windivert(&self, _staging_parent: &Path) -> Result<(), ServiceControlError> {
+        Ok(())
+    }
     /// Installs an optional host-specific payload into the existing roots.
     ///
     /// The default leaves the roots untouched. An implementation must verify
@@ -254,9 +259,14 @@ pub trait InstallerHost: Send + Sync {
     }
     /// Reaps known stale payload staging directories before preflight.
     ///
-    /// The default does nothing. An implementation must never delete unknown
-    /// contents.
-    fn reap_stale_staging(&self, _data_root: &Path) -> Result<(), ServiceControlError> {
+    /// The installer calls this first so a crash before `install.json` cannot
+    /// block the next install or uninstall. The default does nothing. An
+    /// implementation must never delete unknown contents.
+    fn reap_stale_staging(
+        &self,
+        _data_root: &Path,
+        _staging_parent: &Path,
+    ) -> Result<(), ServiceControlError> {
         Ok(())
     }
     /// Builds the optional payload removal plan without deleting anything.
@@ -316,8 +326,11 @@ impl<'a> Installer<'a> {
     ///   rolled back and the original error is returned.
     pub fn install(&self, options: &InstallOptions) -> Result<InstallReport, ServiceControlError> {
         self.ensure_admin()?;
+        self.host
+            .reap_stale_staging(&options.data_root(), &options.program_data_dir)?;
         validate_source(options)?;
         self.ensure_not_installed()?;
+        self.host.prepare_windivert(&options.program_data_dir)?;
 
         let install_root = options.install_root();
         let data_root = options.data_root();
@@ -376,9 +389,10 @@ impl<'a> Installer<'a> {
         self.ensure_admin()?;
         let install_root = options.install_root();
         let data_root = options.data_root();
+        self.host
+            .reap_stale_staging(&data_root, &options.program_data_dir)?;
         let record = read_install_record(&data_root.join(INSTALL_RECORD_FILE))?;
         record.validate(options)?;
-        self.host.reap_stale_staging(&data_root)?;
         verify_data_root_removable(&data_root, self.host.data_root_extra_entries())?;
         let windivert_plan = self.host.preflight_windivert(&install_root, &data_root)?;
         verify_install_root_removable(
@@ -434,8 +448,12 @@ impl<'a> Installer<'a> {
         }
         // The record stays until every other artifact is gone, so a failure in
         // the log or install-root cleanup leaves a retryable uninstall behind.
-        remove_owned_file(&data_root.join(INSTALL_RECORD_FILE))?;
-        remove_owned_directory(&data_root)?;
+        // Preserved foreign files also keep the record: it is the ownership
+        // evidence a later elevated retry needs.
+        if windivert.preserved.is_empty() {
+            remove_owned_file(&data_root.join(INSTALL_RECORD_FILE))?;
+            remove_owned_directory(&data_root)?;
+        }
 
         Ok(UninstallReport {
             install_root,

@@ -554,7 +554,10 @@ fn uninstall_removes_only_recorded_files_and_preserves_a_foreign_dll() {
         std::fs::read(fixture.install_dir().join("Foreign.dll")).expect("foreign DLL survives"),
         b"foreign DLL"
     );
-    assert!(!fixture.record_path().exists(), "the record is removed");
+    assert!(
+        fixture.record_path().is_file(),
+        "a preserved foreign payload keeps the record for a retry"
+    );
     for name in INSTALL_FILES {
         assert!(
             !fixture.install_file(name).exists(),
@@ -1194,6 +1197,7 @@ impl ScriptFixture {
             "wrong-dll-authenticode",
             "sys-not-valid",
             "raw-invalid",
+            "thumbprint-opposite",
         ] {
             let script = protected.join(format!("verify-{mode}.ps1"));
             std::fs::write(&script, SCRIPT_BODY.replace("__MODE__", mode))
@@ -1234,6 +1238,7 @@ impl Drop for ScriptFixture {
 
 const SCRIPT_BODY: &str = r#"param($PackagePath, $TrustAnchorPath, $InstallRoot, [switch]$AllowUnverifiedDirectory)
 $mode = '__MODE__'
+Set-Content -LiteralPath (Join-Path $PSScriptRoot 'script-ran.marker') -Value 'ran' -NoNewline
 if ($mode -eq 'exit') { throw 'synthetic verifier failure' }
 if ($mode -eq 'raw-invalid') { [Console]::OpenStandardOutput().WriteByte(0xFF); return }
 if ($mode -eq 'bad-json') { Write-Output 'not json'; return }
@@ -1267,6 +1272,7 @@ if ($mode -eq 'unverified-directory') { $payload.package_type = 'unverified-dire
 if ($mode -eq 'empty') { $payload.files = @() }
 if ($mode -eq 'unverified-false') { $payload.package_sha256_verified = $false }
 if ($mode -eq 'wrong-thumbprint') { $payload.files[1].publisher_thumbprint = '0' * 40 }
+if ($mode -eq 'thumbprint-opposite') { $payload.files[1].publisher_thumbprint = $anchor.x64.publisher_thumbprint.ToUpperInvariant() }
 if ($mode -eq 'wrong-dll-authenticode') { $payload.files[0].authenticode = 'Valid' }
 if ($mode -eq 'sys-not-valid') { $payload.files[1].authenticode = 'NotSigned' }
 $payload | ConvertTo-Json -Depth 6
@@ -1324,18 +1330,34 @@ fn the_production_script_verifier_fails_closed_on_bad_script_results() {
 }
 
 #[test]
-fn a_wrong_archive_pin_prevents_staging_and_script_execution() {
+fn a_wrong_archive_pin_leaves_no_fresh_stage_extraction_or_script_run() {
     let fixture = ScriptFixture::new("script-pin-first");
+    let parent = fixture.root.join("staging-parent");
+    std::fs::create_dir(&parent).expect("fresh staging parent");
+    let garbage = fixture.root.join("garbage.zip");
+    std::fs::write(&garbage, b"not a zip at all").expect("garbage archive");
     let mut anchor = fixture.anchor.clone();
     anchor.package_sha256 = "f".repeat(64);
-    let verifier = fixture.verifier();
+    let verifier = ScriptWindivertVerifier::for_test_fresh_staging(
+        fixture.script.clone(),
+        fixture.protected.clone(),
+        parent.clone(),
+    )
+    .expect("fresh staging verifier");
+
     let error = verifier
-        .verify(&fixture.zip, &anchor)
-        .expect_err("the archive pin must fail first");
+        .verify(&garbage, &anchor)
+        .expect_err("the archive pin must fail before extraction");
+
     assert!(error.to_string().contains("pinned archive"), "{error}");
+    assert_eq!(
+        std::fs::read_dir(&parent).expect("staging parent").count(),
+        0,
+        "no new stage survives a bad pin"
+    );
     assert!(
-        !fixture.staging.exists(),
-        "the failed attempt removes the protected staging directory"
+        !fixture.protected.join("script-ran.marker").exists(),
+        "the verifier script must not run after a bad pin"
     );
 }
 
@@ -1690,11 +1712,24 @@ fn a_lowercase_anchor_thumbprint_is_accepted() {
     let fixture = ScriptFixture::new("lowercase-thumbprint");
     let mut anchor = fixture.anchor.clone();
     anchor.x64.publisher_thumbprint = anchor.x64.publisher_thumbprint.to_ascii_lowercase();
+    let mut fixture = fixture;
+    fixture.set_mode("thumbprint-opposite");
     let verifier = fixture.verifier();
-    verifier
+    let verified = verifier
         .verify(&fixture.zip, &anchor)
         .expect("thumbprint comparison is case-insensitive");
-    let _ = std::fs::remove_dir_all(&fixture.root);
+    assert_eq!(
+        verified.publisher_thumbprint,
+        verified.publisher_thumbprint.to_ascii_uppercase(),
+        "the script returns the opposite case from the lowercase anchor"
+    );
+    assert_ne!(
+        verified.publisher_thumbprint,
+        anchor.x64.publisher_thumbprint
+    );
+    assert!(verified
+        .publisher_thumbprint
+        .eq_ignore_ascii_case(&anchor.x64.publisher_thumbprint));
 }
 
 #[test]
@@ -1739,4 +1774,65 @@ fn zip_entry_and_expansion_limits_are_enforced_before_extraction() {
     let error = inspect_zip_limits(&fixture.zip, 4096, 1)
         .expect_err("one-byte expansion cap rejects the archive");
     assert!(error.to_string().contains("expands"), "{error}");
+}
+
+#[test]
+fn a_foreign_record_temporary_file_blocks_publication_without_overwrite() {
+    let fixture = Fixture::new("record-temp-conflict");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    let temporary = fixture
+        .data_root
+        .join(format!("{WINDIVERT_RECORD_FILE}.tmp"));
+    std::fs::write(&temporary, b"foreign temporary").expect("foreign temp");
+
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect_err("a foreign temporary record blocks publication");
+
+    assert_eq!(
+        std::fs::read(&temporary).expect("foreign temporary survives"),
+        b"foreign temporary"
+    );
+    assert!(!fixture.record_path().exists());
+    fixture.assert_no_install_files();
+}
+
+#[test]
+fn a_preserved_payload_keeps_the_record_for_a_repeated_uninstall() {
+    let fixture = Fixture::new("repeated-uninstall");
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    let anchor = fixture.anchor();
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    std::fs::write(
+        fixture.install_file(WINDIVERT_DLL_FILE),
+        b"foreign replacement",
+    )
+    .expect("foreign DLL replaces the recorded one");
+
+    let first = uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+        .expect("the first uninstall reports the preserved file");
+    assert_eq!(first.preserved, vec![WINDIVERT_DLL_FILE.to_owned()]);
+    assert!(
+        fixture.record_path().is_file(),
+        "windivert.json is the ownership evidence a retry needs"
+    );
+    assert_eq!(
+        std::fs::read(fixture.install_file(WINDIVERT_DLL_FILE)).expect("foreign DLL survives"),
+        b"foreign replacement"
+    );
+
+    let second =
+        uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+            .expect("a repeated uninstall stays retryable");
+    assert_eq!(second.preserved, vec![WINDIVERT_DLL_FILE.to_owned()]);
+    assert!(fixture.record_path().is_file());
+    assert_eq!(
+        std::fs::read(fixture.install_file(WINDIVERT_DLL_FILE)).expect("foreign DLL survives"),
+        b"foreign replacement"
+    );
 }

@@ -28,6 +28,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -467,6 +468,7 @@ pub struct WindowsWindivertConfig {
 pub struct WindowsInstallerHost {
     scm: WindowsScm,
     windivert: Option<WindowsWindivertConfig>,
+    prepared: Mutex<Option<VerifiedWindivertPackage>>,
 }
 
 impl WindowsInstallerHost {
@@ -479,6 +481,7 @@ impl WindowsInstallerHost {
         Ok(Self {
             scm: WindowsScm::new()?,
             windivert: None,
+            prepared: Mutex::new(None),
         })
     }
 
@@ -488,6 +491,7 @@ impl WindowsInstallerHost {
         Self {
             scm,
             windivert: None,
+            prepared: Mutex::new(None),
         }
     }
 
@@ -550,6 +554,28 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
         unregister_event_log_source(install_root, install_id)
     }
 
+    fn prepare_windivert(&self, staging_parent: &Path) -> Result<(), ServiceControlError> {
+        let Some(config) = &self.windivert else {
+            return Ok(());
+        };
+        let anchor = pinned_windivert_trust_anchor()?;
+        let staging_root = create_protected_staging_directory(staging_parent)?;
+        let verifier = match ScriptWindivertVerifier::new_with_staging(
+            config.verifier_script.clone(),
+            config.verifier_root.clone(),
+            staging_root.clone(),
+        ) {
+            Ok(verifier) => verifier,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&staging_root);
+                return Err(error);
+            }
+        };
+        let verified = verifier.verify(&config.package, &anchor)?;
+        *self.prepared.lock().expect("prepared package lock") = Some(verified);
+        Ok(())
+    }
+
     fn install_windivert(
         &self,
         install_root: &Path,
@@ -558,24 +584,34 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
         let Some(config) = &self.windivert else {
             return Ok(());
         };
+        let Some(verified) = self.prepared.lock().expect("prepared package lock").take() else {
+            return Err(io_error(
+                "the WinDivert package was not verified before final installation",
+            ));
+        };
         let anchor = pinned_windivert_trust_anchor()?;
         let verifier = ScriptWindivertVerifier::new(
             config.verifier_script.clone(),
             config.verifier_root.clone(),
             data_root.to_path_buf(),
         )?;
-        WindivertInstaller::new(&verifier, &LoaderWindivertSelfTest, anchor).install(
+        WindivertInstaller::new(&verifier, &LoaderWindivertSelfTest, anchor).install_verified(
             &WindivertInstallOptions {
                 package: config.package.clone(),
                 install_root: install_root.to_path_buf(),
                 data_root: data_root.to_path_buf(),
             },
+            verified,
         )?;
         Ok(())
     }
 
-    fn reap_stale_staging(&self, data_root: &Path) -> Result<(), ServiceControlError> {
-        reap_stale_staging_directories(data_root)
+    fn reap_stale_staging(
+        &self,
+        data_root: &Path,
+        staging_parent: &Path,
+    ) -> Result<(), ServiceControlError> {
+        reap_stale_staging_roots(data_root, staging_parent)
     }
 
     fn preflight_windivert(
@@ -1902,6 +1938,8 @@ pub struct ScriptWindivertVerifier {
     test_existing_staging: bool,
     #[cfg(debug_assertions)]
     test_skip_ancestors: bool,
+    #[cfg(debug_assertions)]
+    test_plain_staging: bool,
 }
 
 impl ScriptWindivertVerifier {
@@ -1936,6 +1974,46 @@ impl ScriptWindivertVerifier {
             test_existing_staging: false,
             #[cfg(debug_assertions)]
             test_skip_ancestors: false,
+            #[cfg(debug_assertions)]
+            test_plain_staging: false,
+        })
+    }
+
+    /// Creates a verifier that uses an already-created protected staging
+    /// directory directly.
+    ///
+    /// The pre-install verification path creates the staging directory before
+    /// any final root exists, validates it here and lets the verified package
+    /// own (and remove) it. No nested stage is created, so a successful or
+    /// failed verification leaves no empty stage behind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [ServiceControlError::Io] for an unprotected script, staging
+    /// root or a missing fixed PowerShell.
+    pub fn new_with_staging(
+        script: PathBuf,
+        protected_root: PathBuf,
+        staging_root: PathBuf,
+    ) -> Result<Self, ServiceControlError> {
+        let script = validate_verifier_script(&script, &protected_root)?;
+        if !is_plain_directory(&staging_root)? {
+            return Err(io_error(format!(
+                "the staging root {} must be a plain directory",
+                staging_root.display()
+            )));
+        }
+        require_staging_root_acl(&staging_root)?;
+        Ok(Self {
+            script,
+            protected_root,
+            system: system_powershell()?,
+            staging_root,
+            test_existing_staging: true,
+            #[cfg(debug_assertions)]
+            test_skip_ancestors: false,
+            #[cfg(debug_assertions)]
+            test_plain_staging: false,
         })
     }
 
@@ -1968,7 +2046,28 @@ impl ScriptWindivertVerifier {
             test_existing_staging: true,
             #[cfg(debug_assertions)]
             test_skip_ancestors: true,
+            #[cfg(debug_assertions)]
+            test_plain_staging: false,
         })
+    }
+
+    /// Creates a debug-only verifier that exercises the production fresh
+    /// staging path.
+    ///
+    /// The first staging directory is created under `staging_parent`; on
+    /// failure it must not survive. The owner/ancestor checks are relaxed the
+    /// same way as [Self::for_test].
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn for_test_fresh_staging(
+        script: PathBuf,
+        protected_root: PathBuf,
+        staging_parent: PathBuf,
+    ) -> Result<Self, ServiceControlError> {
+        let mut verifier = Self::for_test(script, protected_root, staging_parent)?;
+        verifier.test_existing_staging = false;
+        verifier.test_plain_staging = true;
+        Ok(verifier)
     }
 
     /// Returns the fixed PowerShell executable used by this verifier.
@@ -2025,11 +2124,16 @@ impl ScriptWindivertVerifier {
             )));
         }
 
+        #[cfg(debug_assertions)]
         let staging = if self.test_existing_staging {
             self.staging_root.clone()
+        } else if self.test_plain_staging {
+            create_test_staging_directory(&self.staging_root)?
         } else {
             create_protected_staging_directory(&self.staging_root)?
         };
+        #[cfg(not(debug_assertions))]
+        let staging = create_protected_staging_directory(&self.staging_root)?;
         let result = self.verify_staged(package, anchor, kind, &staging, &script);
         if result.is_err() {
             let _ = std::fs::remove_dir_all(&staging);
@@ -2039,8 +2143,8 @@ impl ScriptWindivertVerifier {
 
     /// Verifies only the archive SHA-256 and size against the anchor.
     ///
-    /// The verifier calls this before it creates a staging directory or extracts
-    /// a single entry.
+    /// The verifier calls this after copying the source into protected staging
+    /// and before extraction or running the verifier script.
     ///
     /// # Errors
     ///
@@ -2540,7 +2644,11 @@ fn validate_script_result(
             "the WinDivert verifier did not report a Valid SYS signature",
         ));
     }
-    if sys.publisher_thumbprint.as_deref() != Some(anchor.x64.publisher_thumbprint.as_str()) {
+    if sys
+        .publisher_thumbprint
+        .as_deref()
+        .is_none_or(|observed| !observed.eq_ignore_ascii_case(&anchor.x64.publisher_thumbprint))
+    {
         return Err(io_error(
             "the WinDivert verifier reported a different publisher thumbprint",
         ));
@@ -2920,6 +3028,40 @@ pub fn create_protected_staging_directory(parent: &Path) -> Result<PathBuf, Serv
     }
     Err(io_error(
         "a unique protected WinDivert staging directory cannot be created",
+    ))
+}
+
+#[cfg(debug_assertions)]
+fn create_test_staging_directory(parent: &Path) -> Result<PathBuf, ServiceControlError> {
+    if !is_plain_directory(parent)? {
+        return Err(io_error(format!(
+            "the test staging parent {} must be a plain directory",
+            parent.display()
+        )));
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let path = parent.join(format!(
+            "adpi-windivert-stage-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        if std::fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(_) if std::fs::symlink_metadata(&path).is_ok() => continue,
+            Err(error) => {
+                return Err(io_error(format!(
+                    "{} cannot be created: {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Err(io_error(
+        "a unique test WinDivert staging directory cannot be created",
     ))
 }
 
@@ -3408,6 +3550,22 @@ impl<'a> WindivertInstaller<'a> {
         self.install_with_hook(options, |_| Ok(()))
     }
 
+    /// Installs an already verified immutable package.
+    ///
+    /// Production uses this after [crate::installer::InstallerHost::prepare_windivert] verified
+    /// the package before any final root or service write.
+    ///
+    /// # Errors
+    ///
+    /// Forwards the artifact-install errors.
+    pub fn install_verified(
+        &self,
+        options: &WindivertInstallOptions,
+        verified: VerifiedWindivertPackage,
+    ) -> Result<WindivertInstallReport, ServiceControlError> {
+        self.install_verified_with_hook(options, verified, |_| Ok(()))
+    }
+
     fn install_with_hook<F>(
         &self,
         options: &WindivertInstallOptions,
@@ -3418,6 +3576,18 @@ impl<'a> WindivertInstaller<'a> {
     {
         validate_windivert_anchor(&self.anchor)?;
         let verified = self.verifier.verify(&options.package, &self.anchor)?;
+        self.install_verified_with_hook(options, verified, after_copy)
+    }
+
+    fn install_verified_with_hook<F>(
+        &self,
+        options: &WindivertInstallOptions,
+        verified: VerifiedWindivertPackage,
+        after_copy: F,
+    ) -> Result<WindivertInstallReport, ServiceControlError>
+    where
+        F: FnOnce(&Path) -> Result<(), ServiceControlError>,
+    {
         if verified.kind != WindivertPackageKind::Zip {
             return Err(io_error(format!(
                 "{} must be a .zip archive with a verified SHA-256; extracted directories are diagnostic-only",
@@ -3882,21 +4052,56 @@ fn write_windivert_record(
             "the WinDivert record cannot be serialized: {error}"
         ))
     })?;
+    let temporary = path.with_file_name(format!("{WINDIVERT_RECORD_FILE}.tmp"));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)
-        .map_err(|error| io_error(format!("{} cannot be created: {error}", path.display())))?;
+        .open(&temporary)
+        .map_err(|error| {
+            io_error(format!(
+                "{} cannot be created: {error}",
+                temporary.display()
+            ))
+        })?;
     let written = std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(error) = written {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&temporary);
         return Err(io_error(format!(
             "{} cannot be written: {error}",
+            temporary.display()
+        )));
+    }
+    if let Err(error) = std::fs::hard_link(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(io_error(format!(
+            "{} cannot be published without overwriting it: {error}",
             path.display()
         )));
     }
-    Ok(())
+    if let Err(error) = std::fs::remove_file(&temporary) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&temporary);
+        return Err(io_error(format!(
+            "{} cannot be removed after publication: {error}",
+            temporary.display()
+        )));
+    }
+    match read_windivert_record(path) {
+        Ok(actual) if actual == *record => Ok(()),
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+            Err(io_error(
+                "windivert.json read-back differs from the written record",
+            ))
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(path);
+            Err(io_error(format!(
+                "windivert.json read-back failed: {error}"
+            )))
+        }
+    }
 }
 
 /// Removes only files named by the WinDivert record whose bytes still match.
@@ -4155,15 +4360,21 @@ fn apply_windivert_plan(
             .map_err(|error| io_error(format!("{} cannot be removed: {error}", path.display())))?;
         report.removed.push(name);
     }
-    let record_path = data_root.join(WINDIVERT_RECORD_FILE);
-    match std::fs::remove_file(&record_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(io_error(format!(
-                "{} cannot be removed: {error}",
-                record_path.display()
-            )))
+    // A preserved foreign payload file keeps windivert.json: it is the
+    // ownership evidence a later elevated retry needs, and deleting it would
+    // orphan those files. The record is retried once every recorded file is
+    // gone.
+    if report.preserved.is_empty() {
+        let record_path = data_root.join(WINDIVERT_RECORD_FILE);
+        match std::fs::remove_file(&record_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io_error(format!(
+                    "{} cannot be removed: {error}",
+                    record_path.display()
+                )))
+            }
         }
     }
     Ok(report)
@@ -4202,34 +4413,64 @@ fn anchored_file_pin(
     Ok(None)
 }
 
-/// Removes only staging directories this installer could have created.
+/// Reaps known stale staging directories under both owned roots.
 ///
-/// A stale stage may contain package/, install-root/, package.zip and anchor
-/// JSON files. Any other entry, reparse point or non-directory blocks deletion
-/// with an explicit error.
+/// The installer calls this before its own data-root checks, so a crash after
+/// staging but before `install.json` cannot block the next install or
+/// uninstall. Unknown entries are never deleted.
 ///
 /// # Errors
 ///
 /// Returns [ServiceControlError::Io] for an unreadable or unknown stale stage.
-pub fn reap_stale_staging_directories(data_root: &Path) -> Result<(), ServiceControlError> {
-    let entries = match std::fs::read_dir(data_root) {
+pub fn reap_stale_staging_roots(
+    data_root: &Path,
+    staging_parent: &Path,
+) -> Result<(), ServiceControlError> {
+    reap_stale_staging_directories(data_root)?;
+    if staging_parent != data_root {
+        reap_stale_staging_directories(staging_parent)?;
+    }
+    // Only the data root is a candidate for removal: the staging parent is an
+    // existing base directory such as %ProgramData% and must never be pruned.
+    if !data_root.join(INSTALL_RECORD_FILE).exists()
+        && std::fs::read_dir(data_root)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false)
+    {
+        let _ = std::fs::remove_dir(data_root);
+    }
+    Ok(())
+}
+
+/// Reaps known stale staging directories directly under `root`.
+///
+/// Only `adpi-windivert-stage-*` entries are considered. A verifier temp
+/// (`adpi-windivert-verify-*`) is removed only when it is nested inside a
+/// stage this installer owns; a top-level one is left untouched because it may
+/// belong to a running verification.
+///
+/// # Errors
+///
+/// Returns [ServiceControlError::Io] for an unreadable or unknown stale stage.
+pub fn reap_stale_staging_directories(root: &Path) -> Result<(), ServiceControlError> {
+    let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(io_error(format!(
                 "{} cannot be listed: {error}",
-                data_root.display()
+                root.display()
             )))
         }
     };
     for entry in entries {
-        let entry = entry.map_err(|error| {
-            io_error(format!("{} cannot be listed: {error}", data_root.display()))
-        })?;
+        let entry = entry
+            .map_err(|error| io_error(format!("{} cannot be listed: {error}", root.display())))?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
         if !name.starts_with("adpi-windivert-stage-") {
+            // A top-level verifier temp may belong to a running verification.
             continue;
         }
         let metadata = std::fs::symlink_metadata(entry.path()).map_err(|error| {
@@ -4266,7 +4507,8 @@ pub fn reap_stale_staging_directories(data_root: &Path) -> Result<(), ServiceCon
             let known = inner_name == "package"
                 || inner_name == "install-root"
                 || inner_name == "package.zip"
-                || inner_name.starts_with(".adpi-windivert-anchor-");
+                || inner_name.starts_with(".adpi-windivert-anchor-")
+                || inner_name.starts_with("adpi-windivert-verify-");
             if !known {
                 return Err(io_error(format!(
                     "stale WinDivert staging {} contains unknown entry {inner_name:?}; refusing to delete it",
