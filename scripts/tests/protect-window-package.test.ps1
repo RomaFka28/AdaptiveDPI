@@ -16,13 +16,20 @@
       ordered ACE list (type, flags, mask, SID) built by the same .NET API,
       never as an Access string carrying AI/AR control flags; the DACL is
       applied deepest-first so the parent is applied last;
-    * the icacls owner change has no /C switch, and every object's owner is
-      checked by SID before any DACL is applied;
-    * dangerous targets and an incomplete layout are refused, the ancestor
-      walk stops before the volume root and an unreadable ancestor fails
-      with exit 2 naming the ancestor and the repair command, the ancestor
-      check is documented as not a preflight readiness signal, and the
-      journal prints verifier SHA-256 plus readback;
+    * the icacls owner change has no /C switch and is applied per object
+      (no recursive switch that a junction could redirect), and every
+      object's owner is checked by SID before any DACL is applied;
+    * dangerous targets (lexical and resolved), an incomplete layout and
+      reparse points are refused before the first mutation: on PackageDir,
+      on every ancestor of the walk and on every item of the package tree;
+      the ancestor walk stops before the volume root and an unreadable
+      ancestor fails with exit 2 naming the ancestor and the repair command,
+      the ancestor check is documented as not a preflight readiness signal,
+      and the journal prints verifier SHA-256 plus a per-object readback
+      with the observed and the expected Access section;
+    * a junction PackageDir and a junction inside the tree are detected by
+      the shipped reparse helpers, and the tree walk is never followed into
+      the junction target (skipped when junction creation is unavailable);
     * canonicalization: a descriptor built from the declared SDDL with
       SetSecurityDescriptorSddlForm has owner SID S-1-5-32-544; its Access
       section differs from the raw SDDL string (a raw comparison could
@@ -49,6 +56,7 @@ if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
 
 $script:passed = 0
 $script:failed = 0
+$script:skipped = 0
 
 function Assert-Equal($Expected, $Actual, [string]$Message) {
     if ($Expected -cne $Actual) {
@@ -58,6 +66,11 @@ function Assert-Equal($Expected, $Actual, [string]$Message) {
 
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
+}
+
+function Skip-Case([string]$Name, [string]$Reason) {
+    $script:skipped++
+    Write-Output "skip $Name : $Reason"
 }
 
 function Assert-Case([string]$Name, [scriptblock]$Body) {
@@ -96,9 +109,11 @@ try {
         Assert-True ($source -match 'applied last') 'deepest-first rationale comment is missing'
     }
 
-    Assert-Case 'icacls owner change is strict and owner is checked before DACL' {
+    Assert-Case 'icacls owner change is per object, strict, and owner is checked before DACL' {
         Assert-True ($source -notmatch '/setowner[^\r\n]*/C') 'icacls /setowner must not use /C'
-        Assert-True ($source.Contains('/setowner $IcaclsAdministratorsSid /T /Q')) 'expected strict icacls owner command is missing'
+        Assert-True ($source.Contains('& icacls $item.FullName /setowner $IcaclsAdministratorsSid /Q')) 'expected per-object icacls owner command is missing'
+        Assert-True ($source -notmatch '& icacls[^\r\n]*\s/T\b') 'no icacls invocation may use the recursive switch (junctions)'
+        Assert-True ($source.Contains('foreach ($item in $items) {')) 'the owner change must iterate the enumerated items'
         Assert-True ($source.Contains('2. Verify the owner of every object by SID before touching any DACL.')) 'per-object owner verification before DACL is missing'
         Assert-True ($source -match 'LASTEXITCODE -ne 0') 'icacls exit code must be checked'
     }
@@ -107,6 +122,13 @@ try {
         Assert-True ($source.Contains('refusing a drive root as PackageDir')) 'drive-root refusal is missing'
         Assert-True ($source.Contains('refusing a product root as PackageDir')) 'product-root refusal is missing'
         Assert-True ($source.Contains('refusing the repository checkout as PackageDir')) 'repo-root refusal is missing'
+        Assert-True ($source.Contains('$guardTargets')) 'dangerous-target guards must compare every candidate path'
+        Assert-True ($source -match 'Get-ResolvedPath') 'the resolved final path must feed the dangerous-target guards'
+        Assert-True ($source.Contains('refusing PackageDir')) 'PackageDir reparse refusal is missing'
+        Assert-True ($source.Contains('because it is a reparse point')) 'reparse refusals must name the reparse point'
+        Assert-True ($source.Contains('refusing ancestor')) 'ancestor reparse refusal is missing'
+        Assert-True ($source.Contains('refusing reparse points inside the package')) 'in-tree reparse refusal is missing'
+        Assert-True ($source.Contains("'S-1-3-0'")) 'ancestor owner allowlist must match preflight (CREATOR OWNER)'
         Assert-True ($source.Contains('incomplete package layout, missing:')) 'package layout check is missing'
         Assert-True ($source.Contains('which is not one of')) 'ancestor owner refusal is missing'
         Assert-True ($source.Contains('is unreadable:')) 'unreadable-ancestor refusal is missing'
@@ -115,6 +137,12 @@ try {
         Assert-True ($source.Contains('/setowner ')) 'exact icacls repair command is missing'
         Assert-True ($source.Contains('sha256=')) 'verifier SHA-256 journal line is missing'
         Assert-True ($source.Contains('readback ')) 'observed SDDL readback journal line is missing'
+        Assert-True ($source.Contains("' expectedAccess=' + $expectedItemAccess")) 'per-object expected Access must be printed in the readback'
+        Assert-True ($source.Contains('expectedAccessDir=')) 'directory-form expected Access must be printed'
+        Assert-True ($source.Contains('expectedAccessFile=')) 'file-form expected Access must be printed'
+        $refuseAt = $source.IndexOf('refusing reparse points inside the package')
+        $mutateAt = $source.IndexOf('& icacls $item.FullName /setowner')
+        Assert-True ($refuseAt -ge 0 -and $mutateAt -gt $refuseAt) 'the in-tree reparse refusal must precede the first ACL mutation'
     }
 
     Assert-Case 'declared SDDL canonicalizes to the Administrators SID and Access section' {
@@ -234,6 +262,95 @@ try {
         }
     }
 
+    # Junction availability probe: directory junctions need neither
+    # elevation nor developer mode, but a filesystem without reparse support
+    # exists, so the two cases below skip rather than fail.
+    $junctionRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('adpi-junc-probe-' + [guid]::NewGuid().ToString('N'))
+    $junctionTarget = Join-Path ([System.IO.Path]::GetTempPath()) ('adpi-junc-target-' + [guid]::NewGuid().ToString('N'))
+    $junctionsAvailable = $false
+    try {
+        New-Item -ItemType Directory -Path $junctionRoot -Force | Out-Null
+        New-Item -ItemType Directory -Path $junctionTarget -Force | Out-Null
+        $probeLink = Join-Path $junctionRoot 'link'
+        New-Item -ItemType Junction -Path $probeLink -Target $junctionTarget -ErrorAction Stop | Out-Null
+        $junctionsAvailable = [bool]((Get-Item -LiteralPath $probeLink -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+    }
+    catch { }
+    finally {
+        if (Test-Path -LiteralPath (Join-Path $junctionRoot 'link')) {
+            try { & cmd /c rmdir (Join-Path $junctionRoot 'link') 2>&1 | Out-Null } catch { }
+        }
+        foreach ($path in @($junctionRoot, $junctionTarget)) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+        }
+    }
+
+    if (-not $junctionsAvailable) {
+        Skip-Case 'junction PackageDir is refused' 'junction creation is unavailable'
+        Skip-Case 'junction inside the tree is detected and not followed' 'junction creation is unavailable'
+    }
+    else {
+        Assert-Case 'junction PackageDir is refused' {
+            $helpers = @()
+            foreach ($name in @('Get-ComparablePath', 'Test-ReparsePoint', 'Get-ResolvedPath')) {
+                $match = [regex]::Match($source, 'function ' + [regex]::Escape($name) + '[\s\S]*?\r?\n}')
+                Assert-True $match.Success "cannot extract $name"
+                $helpers += $match.Value
+            }
+            Invoke-Expression ($helpers -join [Environment]::NewLine)
+
+            $sandbox = Join-Path ([System.IO.Path]::GetTempPath()) ('adpi-junc-pkg-' + [guid]::NewGuid().ToString('N'))
+            $targetDir = Join-Path ([System.IO.Path]::GetTempPath()) ('adpi-junc-pkg-target-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+            try {
+                New-Item -ItemType Junction -Path $sandbox -Target $targetDir -ErrorAction Stop | Out-Null
+                Assert-True (Test-ReparsePoint $sandbox) 'the shipped reparse helper must flag a junction PackageDir'
+                Assert-True (-not (Test-ReparsePoint $targetDir)) 'a plain directory must not be flagged as a reparse point'
+                Assert-True ($source -match 'refusing PackageDir[\s\S]{0,400}reparse point') 'PackageDir refusal must name the reparse point'
+                Assert-Equal (Get-ComparablePath $targetDir) (Get-ResolvedPath $sandbox) 'the resolved path must expose the junction target to the dangerous-target guards'
+            }
+            finally {
+                if (Test-Path -LiteralPath $sandbox) { try { & cmd /c rmdir $sandbox 2>&1 | Out-Null } catch { } }
+                if (Test-Path -LiteralPath $targetDir) { Remove-Item -LiteralPath $targetDir -Recurse -Force }
+            }
+        }
+
+        Assert-Case 'junction inside the tree is detected and not followed' {
+            $helpers = @()
+            foreach ($name in @('Test-ReparsePoint', 'Get-PackageItems')) {
+                $match = [regex]::Match($source, 'function ' + [regex]::Escape($name) + '[\s\S]*?\r?\n}')
+                Assert-True $match.Success "cannot extract $name"
+                $helpers += $match.Value
+            }
+            Invoke-Expression ($helpers -join [Environment]::NewLine)
+
+            $sandbox = Join-Path ([System.IO.Path]::GetTempPath()) ('adpi-junc-tree-' + [guid]::NewGuid().ToString('N'))
+            $outside = Join-Path ([System.IO.Path]::GetTempPath()) ('adpi-junc-tree-target-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path (Join-Path $sandbox 'child') -Force | Out-Null
+            New-Item -ItemType Directory -Path $outside -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $sandbox 'child\probe.txt') -Value 'probe'
+            Set-Content -LiteralPath (Join-Path $outside 'outside.txt') -Value 'outside'
+            $link = Join-Path $sandbox 'link'
+            try {
+                New-Item -ItemType Junction -Path $link -Target $outside -ErrorAction Stop | Out-Null
+                $walk = Get-PackageItems $sandbox
+                Assert-Equal 1 @($walk.Reparse).Count 'the junction must be reported as a reparse point'
+                Assert-Equal $link (@($walk.Reparse)[0].FullName) 'the reported reparse point must be the junction'
+                $followed = @($walk.Items) | Where-Object { $_.FullName -eq (Join-Path $outside 'outside.txt') }
+                Assert-True (@($followed).Count -eq 0) 'the walk must not follow the junction into its target'
+                Assert-True ($source.Contains('refusing reparse points inside the package')) 'in-tree reparse refusal is missing'
+                $refuseAt = $source.IndexOf('refusing reparse points inside the package')
+                $mutateAt = $source.IndexOf('& icacls $item.FullName /setowner')
+                Assert-True ($refuseAt -ge 0 -and $mutateAt -gt $refuseAt) 'the in-tree reparse refusal must precede the first ACL mutation'
+            }
+            finally {
+                if (Test-Path -LiteralPath $link) { try { & cmd /c rmdir $link 2>&1 | Out-Null } catch { } }
+                Remove-Item -LiteralPath $sandbox -Recurse -Force
+                Remove-Item -LiteralPath $outside -Recurse -Force
+            }
+        }
+    }
+
     Assert-Case 'Fail returns the requested exit code under Stop' {
         $match = [regex]::Match($source, 'function Fail[\s\S]*?\r?\n}')
         Assert-True $match.Success 'cannot extract the Fail function'
@@ -260,7 +377,7 @@ try {
         }
     }
 
-    Write-Output "protect-window-package checks: $($script:passed) passed, $($script:failed) failed"
+    Write-Output "protect-window-package checks: $($script:passed) passed, $($script:failed) failed, $($script:skipped) skipped"
     if ($script:failed -gt 0) { exit 1 }
 }
 finally {
