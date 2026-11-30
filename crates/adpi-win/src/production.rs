@@ -92,9 +92,9 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adpi_config::{
     ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig, SystemClock,
@@ -117,6 +117,14 @@ use crate::windivert_loader::{load_from_install_root, LoadedWinDivert, LoaderErr
 
 /// Name of the packet thread, visible in a crash dump and a debugger.
 pub const PACKET_THREAD_NAME: &str = "adpi-datapath";
+
+/// How long config apply waits for the packet thread to install a swap.
+///
+/// The packet thread can only observe a new policy after recv returns. Waiting
+/// forever would hang config apply on an idle service, so the snapshot stays
+/// published and pending instead and status keeps reporting the last installed
+/// snapshot until the next captured packet.
+const POLICY_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Caller-supplied production data path inputs.
 ///
@@ -186,8 +194,9 @@ impl std::error::Error for DataPathError {
 /// Immutable runtime policy built from a configuration bundle.
 ///
 /// It is the exact snapshot the data path starts with: the pipeline settings,
-/// the selector policy and the per-domain strategy candidates. Task 5 replaces
-/// this snapshot at runtime through the control plane.
+/// the selector policy and the per-domain strategy candidates. The control
+/// plane replaces this snapshot at runtime through
+/// [DataPathControl::replace_policy].
 ///
 /// # Deferred: auto_switch
 ///
@@ -577,11 +586,87 @@ impl DataPathState {
     }
 }
 
-/// Policy and its version under one lock so Task 5 can swap them atomically.
+/// Policy and its version under one lock so the control plane can swap them
+/// atomically.
 #[derive(Debug)]
 struct LivePolicy {
+    /// Latest desired snapshot published by the control plane.
     version: Option<u64>,
     policy: RuntimePolicy,
+    /// Monotonic generation of the desired snapshot.
+    generation: u64,
+    /// Generation the packet thread has actually installed in the pipeline.
+    applied_generation: u64,
+    /// Version of the snapshot the packet thread is running.
+    active_version: Option<u64>,
+    /// Skipped rules of the snapshot the packet thread is running.
+    active_skipped_rules: Vec<String>,
+    /// True once the packet thread can no longer install a snapshot.
+    thread_ended: bool,
+}
+
+/// Shared live policy plus the wakeup used by replace_policy waiters.
+#[derive(Debug)]
+struct LivePolicyState {
+    inner: Mutex<LivePolicy>,
+    changed: Condvar,
+}
+
+impl LivePolicyState {
+    fn new(policy: RuntimePolicy) -> Self {
+        let skipped_rules = policy.skipped_rules.clone();
+        Self {
+            inner: Mutex::new(LivePolicy {
+                version: None,
+                policy,
+                generation: 1,
+                applied_generation: 0,
+                active_version: None,
+                active_skipped_rules: skipped_rules,
+                thread_ended: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LivePolicy> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns the desired policy generation and a cloned snapshot.
+    fn pending(&self) -> Option<(u64, Option<u64>, Vec<String>, RuntimePolicy)> {
+        let live = self.lock();
+        if live.generation <= live.applied_generation {
+            return None;
+        }
+        Some((
+            live.generation,
+            live.version,
+            live.policy.skipped_rules.clone(),
+            live.policy.clone(),
+        ))
+    }
+
+    /// Records the snapshot the packet thread built or installed.
+    fn mark_applied(&self, generation: u64, version: Option<u64>, skipped_rules: Vec<String>) {
+        {
+            let mut live = self.lock();
+            if generation > live.applied_generation {
+                live.applied_generation = generation;
+                live.active_version = version;
+                live.active_skipped_rules = skipped_rules;
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    /// Ends policy waits once the packet thread can no longer apply a swap.
+    fn mark_thread_ended(&self) {
+        self.lock().thread_ended = true;
+        self.changed.notify_all();
+    }
 }
 
 /// Pause and stop surface shared with the service lifecycle.
@@ -592,7 +677,7 @@ struct LivePolicy {
 #[derive(Clone, Debug)]
 pub struct DataPathControl {
     state: Arc<DataPathState>,
-    policy: Arc<Mutex<LivePolicy>>,
+    policy: Arc<LivePolicyState>,
 }
 
 impl DataPathControl {
@@ -662,50 +747,121 @@ impl DataPathControl {
         self.state.is_failed()
     }
 
-    /// Returns a copy of the active runtime policy.
+    /// Returns a copy of the latest desired runtime policy.
     ///
     /// Diagnostics can read the skipped rules and the effective candidates.
-    /// Task 5 replaces the policy through the same lock that guards
-    /// [DataPathControl::policy_snapshot].
+    /// The packet thread may still be running the previous snapshot until it
+    /// installs this one; [DataPathControl::policy_snapshot] is the honest
+    /// accessor for the snapshot that is actually active.
     #[must_use]
     pub fn policy(&self) -> RuntimePolicy {
-        self.policy
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .policy
-            .clone()
+        self.policy.lock().policy.clone()
     }
 
-    /// Reads the currently stored policy version and skipped rules together.
+    /// Reads the active policy version and skipped rules together.
     ///
-    /// Status uses this accessor so it cannot mix reads. It reports what is
-    /// stored; the actual Task 5 live-policy swap is not implemented yet.
-    /// Task 5 `replace_policy` must replace `LivePolicy.policy` and
-    /// `LivePolicy.version` in one critical section, then swap the pipeline.
-    /// It must not be called while the service holds its data_path lock.
+    /// The value is the snapshot the packet thread has installed in the
+    /// pipeline, not merely the latest request. Replacing the policy updates
+    /// the desired generation under the same lock; a reader can never observe
+    /// a version from one snapshot and skipped rules from another.
     #[must_use]
     pub fn policy_snapshot(&self) -> PolicySnapshot {
-        let live = self
-            .policy
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = self.policy.lock();
         PolicySnapshot {
-            version: live.version,
-            skipped_rules: live.policy.skipped_rules.clone(),
+            version: live.active_version,
+            skipped_rules: live.active_skipped_rules.clone(),
         }
     }
 
-    /// Updates only the snapshot version under the policy lock.
+    /// Replaces policy, version and skipped rules as one atomic snapshot.
     ///
-    /// This is Task 4 attach/control-plane bookkeeping, not a policy swap.
-    /// Task 5 must add `replace_policy(RuntimePolicy, Option<u64>)` that
-    /// replaces policy and version together and then swaps the pipeline; this
-    /// setter alone must not be used as that writer.
+    /// The desired snapshot is published under the single live-policy lock, so
+    /// version and skipped rules always change together. The packet thread
+    /// installs that snapshot in its pipeline after the next recv and only then
+    /// records it through [DataPathControl::policy_snapshot]. This method waits
+    /// for that acknowledgement, but a pipeline blocked in recv cannot
+    /// acknowledge without traffic: after a bounded wait the snapshot stays
+    /// published and pending, and status continues to report the last installed
+    /// snapshot instead of claiming an unapplied version.
+    ///
+    /// Existing flow pins are not cleared. Pinned flows finish their current
+    /// strategy until handshake completion or pin TTL; new flows use the new
+    /// candidates. The caller must not hold the service data_path lock while
+    /// calling this method (see the Task 4 lock order).
+    ///
+    /// # Errors
+    ///
+    /// Returns [DataPathError::CloseFailed] when the data path is fatally
+    /// degraded and [DataPathError::Stopped] when the packet thread has already
+    /// ended. In both cases the old policy/version remains active.
+    pub fn replace_policy(
+        &self,
+        policy: RuntimePolicy,
+        version: Option<u64>,
+    ) -> Result<(), DataPathError> {
+        if self.state.is_failed() {
+            return Err(DataPathError::CloseFailed);
+        }
+        if self.state.is_stopping() {
+            return Err(DataPathError::Stopped);
+        }
+        let target = {
+            let mut live = self.policy.lock();
+            if live.thread_ended {
+                return Err(DataPathError::Stopped);
+            }
+            live.policy = policy;
+            live.version = version;
+            live.generation = live.generation.wrapping_add(1);
+            live.generation
+        };
+        self.policy.changed.notify_all();
+        self.wait_for_policy(target)
+    }
+
+    /// Waits for the packet thread to install a published generation.
+    ///
+    /// A bounded wait keeps config apply responsive when the packet thread is
+    /// blocked in recv and no traffic arrives. The snapshot is already
+    /// published at that point; the next captured packet installs it before
+    /// classification, and status flips to it at that moment.
+    fn wait_for_policy(&self, target: u64) -> Result<(), DataPathError> {
+        let deadline = Instant::now() + POLICY_ACK_TIMEOUT;
+        let mut live = self.policy.lock();
+        loop {
+            if live.applied_generation >= target {
+                return Ok(());
+            }
+            if live.thread_ended || self.state.is_stopping() {
+                return Err(DataPathError::Stopped);
+            }
+            if self.state.is_failed() {
+                return Err(DataPathError::CloseFailed);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let wait = (deadline - now).min(Duration::from_millis(25));
+            let (guard, _) = self
+                .policy
+                .changed
+                .wait_timeout(live, wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            live = guard;
+        }
+    }
+
+    /// Updates the snapshot version recorded for an already active policy.
+    ///
+    /// This is attach/control-plane bookkeeping, not a policy swap: the
+    /// packet thread is already running this exact policy, so both the desired
+    /// and active versions move together. It must not be used as the config
+    /// apply writer; [DataPathControl::replace_policy] is that writer.
     pub fn set_policy_snapshot_version(&self, version: Option<u64>) {
-        self.policy
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .version = version;
+        let mut live = self.policy.lock();
+        live.version = version;
+        live.active_version = version;
     }
 
     /// Returns the first close outcome, or None while the handle is still open.
@@ -939,15 +1095,10 @@ where
             return Err(release_after_rollback(loader, outcome, error));
         }
     };
-    let pipeline = policy.pipeline.clone();
-    let selection = policy.selection;
-    let candidates = policy.candidates.clone();
+    let live = Arc::new(LivePolicyState::new(policy));
     let control = DataPathControl {
         state: Arc::clone(&state),
-        policy: Arc::new(Mutex::new(LivePolicy {
-            version: None,
-            policy,
-        })),
+        policy: Arc::clone(&live),
     };
     let OpenedAdapter {
         source,
@@ -956,18 +1107,33 @@ where
     } = opened;
     let shutdown = Arc::clone(&state);
     let hook = factory.packet_thread_hook();
+    let job_live = Arc::clone(&live);
     let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
         // The whole body is guarded: controller/pipeline construction happens
         // before run_packet_loop's own catch, and a panic there must not leave
         // the handle open without a reader.
         let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             hook();
-            let controller =
-                SelectorController::with_metrics(selection, candidates, Arc::new(metrics.clone()));
+            // Read the current snapshot on this thread: a replace published
+            // before the thread starts must be the one it builds from.
+            let (generation, version, skipped_rules, policy) = {
+                let live = job_live.lock();
+                (
+                    live.generation,
+                    live.version,
+                    live.policy.skipped_rules.clone(),
+                    live.policy.clone(),
+                )
+            };
+            let controller = SelectorController::with_metrics(
+                policy.selection,
+                policy.candidates,
+                Arc::new(metrics.clone()),
+            );
             // Fail-safe resolver placeholder: no DNS data is consulted, so an
             // unclassified flow stays direct until Task 10 wires the DNS cache.
             let mut pipeline = Pipeline::new(
-                pipeline,
+                policy.pipeline,
                 source,
                 sink,
                 SystemClock::new(),
@@ -975,7 +1141,8 @@ where
                 InMemoryResolver::new(),
             )
             .with_controller(controller);
-            run_packet_loop(&mut pipeline, &state);
+            job_live.mark_applied(generation, version, skipped_rules);
+            run_packet_loop(&mut pipeline, &state, &job_live);
         }));
         if body.is_err() {
             // A panic escaped construction or the loop cleanup. Keep the same
@@ -983,6 +1150,7 @@ where
             state.mark_fatal();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
             state.mark_stopping();
+            job_live.mark_thread_ended();
         }
     });
     let spawned = factory.spawn(job);
@@ -1035,6 +1203,7 @@ fn run_packet_loop<Source, Sink>(
         SelectorController,
     >,
     state: &DataPathState,
+    live: &LivePolicyState,
 ) where
     Source: PacketSource,
     Sink: PacketSink,
@@ -1053,7 +1222,9 @@ fn run_packet_loop<Source, Sink>(
             } else {
                 pipeline.resume();
             }
-            pipeline.run_next()
+            // The swap is installed after recv and before classification, so
+            // even a packet that wakes a blocked recv uses the new snapshot.
+            pipeline.run_next_with(|pipeline| apply_pending_policy(pipeline, live))
         }));
         match step {
             Ok(Ok(PipelineStep::Shutdown)) => break,
@@ -1095,6 +1266,37 @@ fn run_packet_loop<Source, Sink>(
         state.mark_fatal();
     }
     state.mark_stopping();
+    live.mark_thread_ended();
+}
+
+/// Installs the latest published policy snapshot into the running pipeline.
+///
+/// The clone happens under the live-policy lock and the application happens
+/// outside it, so status readers never wait on pipeline work and the packet
+/// thread never holds the policy lock while transforming a packet. A newer
+/// replace published during the apply is left pending for the next packet.
+fn apply_pending_policy<Source, Sink>(
+    pipeline: &mut Pipeline<
+        Source,
+        Sink,
+        SystemClock,
+        LocalMetrics,
+        InMemoryResolver,
+        SelectorController,
+    >,
+    live: &LivePolicyState,
+) where
+    Source: PacketSource,
+    Sink: PacketSink,
+{
+    let Some((generation, version, skipped_rules, policy)) = live.pending() else {
+        return;
+    };
+    pipeline.replace_config(policy.pipeline);
+    pipeline
+        .controller_mut()
+        .replace_policy(policy.selection, policy.candidates);
+    live.mark_applied(generation, version, skipped_rules);
 }
 
 /// Builds the runtime policy snapshot from a validated bundle.
@@ -1476,5 +1678,120 @@ mod tests {
             adpi_model::Decision::Apply(candidates[1].clone())
         );
         assert_eq!(metrics.snapshot().strategy_switches, 1);
+    }
+
+    #[test]
+    fn applying_a_live_policy_keeps_pipeline_pins_and_publishes_atomically() {
+        use std::collections::BTreeMap;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::Duration;
+
+        use adpi_core::pipeline::{Pipeline, PipelineConfig};
+        use adpi_core::resolver::InMemoryResolver;
+        use adpi_core::selection::{SelectionPolicy, SelectorController};
+        use adpi_core::testing::{FakePacketSink, FakePacketSource};
+        use adpi_core::Controller;
+        use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
+        use adpi_strategies::Strategy;
+
+        use crate::metrics::LocalMetrics;
+
+        let domain = DomainName::parse("discord.com").expect("valid domain");
+        let split = StrategyId::new("tls_split");
+        let fake = StrategyId::new("tls_fake_sni");
+        let pipeline_config = PipelineConfig {
+            strategies: vec![
+                Strategy::tls_record_split(split.clone(), 1).expect("split profile"),
+                Strategy::fake_tls(
+                    fake.clone(),
+                    DomainName::parse("fake.example.net").expect("valid fake host"),
+                    3,
+                )
+                .expect("fake tls profile"),
+            ],
+            ..PipelineConfig::default()
+        };
+        let mut initial_candidates = BTreeMap::new();
+        initial_candidates.insert(domain.clone(), vec![split.clone()]);
+
+        let flow = FlowKey::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            51_515,
+            443,
+            Protocol::Tcp,
+        );
+        let mut controller = SelectorController::with_metrics(
+            SelectionPolicy::default(),
+            initial_candidates.clone(),
+            std::sync::Arc::new(LocalMetrics::new()),
+        );
+        assert_eq!(
+            controller.decide_at(&flow, Some(&domain), Duration::ZERO),
+            Decision::Apply(split.clone())
+        );
+        assert_eq!(controller.pinned_strategy(&flow), Some(split.clone()));
+
+        let mut pipeline = Pipeline::new(
+            pipeline_config.clone(),
+            FakePacketSource::new([]),
+            FakePacketSink::new(),
+            super::SystemClock::new(),
+            LocalMetrics::new(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(controller);
+
+        let live = super::LivePolicyState::new(super::RuntimePolicy {
+            pipeline: pipeline_config.clone(),
+            selection: SelectionPolicy::default(),
+            candidates: initial_candidates,
+            skipped_rules: Vec::new(),
+        });
+        let mut replacement_candidates = BTreeMap::new();
+        replacement_candidates.insert(domain.clone(), vec![fake.clone()]);
+        {
+            let mut live = live.lock();
+            live.policy = super::RuntimePolicy {
+                pipeline: pipeline_config,
+                selection: SelectionPolicy::default(),
+                candidates: replacement_candidates,
+                skipped_rules: vec!["replaced".to_owned()],
+            };
+            live.version = Some(9);
+            live.generation += 1;
+        }
+
+        super::apply_pending_policy(&mut pipeline, &live);
+
+        let snapshot = {
+            let live = live.lock();
+            crate::policy_types::PolicySnapshot {
+                version: live.active_version,
+                skipped_rules: live.active_skipped_rules.clone(),
+            }
+        };
+        assert_eq!(snapshot.version, Some(9));
+        assert_eq!(snapshot.skipped_rules, vec!["replaced".to_owned()]);
+        assert_eq!(
+            pipeline.controller().pinned_strategy(&flow),
+            Some(split),
+            "the live swap must not clear an active flow pin"
+        );
+        assert_eq!(
+            pipeline.controller_mut().decide_at(
+                &FlowKey::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+                    51_516,
+                    443,
+                    Protocol::Tcp,
+                ),
+                Some(&domain),
+                Duration::from_millis(1),
+            ),
+            Decision::Apply(fake),
+            "a new flow uses the new candidates"
+        );
     }
 }

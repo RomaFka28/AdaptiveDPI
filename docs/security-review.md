@@ -44,7 +44,7 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 - Сервисные и широкие групповые SID запрещены как настроенный `owner.sid`.
 - DACL защищён от наследования и содержит ровно владельца и Administrators; число ACE обязано совпадать с числом allow-ACE, лишняя запись любого типа отклоняется, маски побайтно не сравниваются.
 - Объектный owner pipe может быть ожидаемым пользователем, SYSTEM, LocalService, NetworkService или Administrators; точный DACL обязателен. Это нужно для LocalSystem-службы и не требует SeRestorePrivilege.
-- status отдаёт `config.version` (текущий FileConfigStore) и `pipeline_version` (версия снимка, из которого построен активный RuntimePolicy); `applied=true` только при их совпадении, открытом data path, пустом `skipped_rules` и отсутствии maintenance/paused. Config apply меняет store, но не заменяет snapshot до Task 5, поэтому после apply `applied=false`.
+- status отдаёт `config.version` (текущий FileConfigStore) и `pipeline_version` (версия снимка, который packet thread установил в RuntimePolicy); `applied=true` только при их совпадении, открытом data path, пустом `skipped_rules` и отсутствии maintenance/paused. Config apply публикует policy, version и skipped_rules атомарно и сообщает `applied=true` только после установки snapshot; невалидный кандидат не меняет активный snapshot.
 - Реальная LocalSystem/cross-user проверка остаётся runtime gate.
 
 ## Update / supply chain
@@ -70,7 +70,7 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 | Gate | Статус | Что отсутствует |
 |---|---|---|
 | Production WinDivert loader + pipeline composition | PARTIAL | loader, trust checks, service wiring, packet-thread close/join и status реализованы и покрыты mock-тестами; реальный driver-level window, soak и stop/kill остаются BLOCKED |
-| Config apply / probe | PARTIAL / BLOCKED | config apply применяет FileConfigStore, но не заменяет активный policy snapshot до Task 5; status различает config.version и pipeline_version; probe остаётся unavailable |
+| Config apply / probe | PARTIAL / BLOCKED | config apply атомарно публикует и устанавливает новый policy snapshot; status различает config.version и установленный pipeline_version; probe остаётся unavailable |
 | Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка и LocalSystem/cross-user проверка не выполнялись |
 | Cross-user ACL | BLOCKED | второй пользователь и установленная LocalSystem-служба |
 | Browser baseline / A/B | BLOCKED | Discord/YouTube/X/GitHub evidence |

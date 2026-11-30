@@ -546,6 +546,24 @@ where
         }
     }
 
+    /// Заменяет runtime-настройки pipeline, сохраняя flow state и pins.
+    ///
+    /// Уже привязанный поток может ссылаться на стратегию, которой нет в
+    /// новом наборе: такая стратегия остаётся в registry, чтобы handshake
+    /// дошёл до конца. Новые потоки её не выберут, потому что selector
+    /// ограничен новым списком кандидатов. Ёмкость и TTL таблицы потоков не
+    /// меняются: она выделена при старте, и подмена конфигурации не должна
+    /// молча пересоздавать live-state.
+    pub fn replace_config(&mut self, config: PipelineConfig) {
+        let mut config = config.sanitized();
+        for old in &self.config.strategies {
+            if !config.strategies.iter().any(|new| new.id == old.id) {
+                config.strategies.push(old.clone());
+            }
+        }
+        self.config = config;
+    }
+
     /// Включает maintenance direct mode.
     pub fn pause(&mut self) {
         self.paused = true;
@@ -841,6 +859,22 @@ where
 
     /// Обрабатывает следующий захваченный пакет.
     pub fn run_next(&mut self) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        self.run_next_with(|_| ())
+    }
+
+    /// Обрабатывает пакет, применяя внешнее состояние после recv.
+    ///
+    /// Callback вызывается между получением пакета и его классификацией.
+    /// Composition root применяет здесь новый policy snapshot: даже если
+    /// поток был заблокирован в recv, первый же захваченный пакет уже
+    /// обрабатывается по новой политике. Ошибка recv callback не вызывает.
+    pub fn run_next_with<F>(
+        &mut self,
+        mut after_recv: F,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>>
+    where
+        F: FnMut(&mut Self),
+    {
         if self.shutdown {
             return Ok(PipelineStep::Shutdown);
         }
@@ -858,6 +892,7 @@ where
             }
         };
         self.increment(METRIC_PACKETS, 1);
+        after_recv(self);
         self.process(packet)
     }
 

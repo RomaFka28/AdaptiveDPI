@@ -526,6 +526,63 @@ fn candidate_update_invalidates_old_pins() {
 }
 
 #[test]
+fn live_policy_replacement_keeps_pins_and_new_flows_use_new_candidates() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
+    let flow = flow_of(&input);
+    let clock = SharedClock::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, input]),
+        FakePacketSink::new(),
+        clock.clone(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates(&domain, &["split"]),
+    ));
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    pipeline.run_next().unwrap();
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow),
+        Some(StrategyId::new("split"))
+    );
+
+    pipeline
+        .controller_mut()
+        .replace_policy(SelectionPolicy::default(), candidates(&domain, &["other"]));
+
+    assert_eq!(
+        pipeline.controller().pinned_strategy(&flow),
+        Some(StrategyId::new("split")),
+        "a live policy swap must not clear an active pin"
+    );
+    assert_eq!(
+        pipeline
+            .controller_mut()
+            .decide_at(&flow, Some(&domain), Duration::from_millis(1)),
+        Decision::Apply(StrategyId::new("split")),
+        "the pinned flow keeps its strategy until handshake completion"
+    );
+
+    let next = with_source_port(generate::http_get(generate::ALLOWED_HOST, 1), 51_516);
+    assert_eq!(
+        pipeline.controller_mut().decide_at(
+            &flow_of(&next),
+            Some(&domain),
+            Duration::from_millis(1)
+        ),
+        Decision::Apply(StrategyId::new("other")),
+        "a new flow sees the new candidate set"
+    );
+}
+
+#[test]
 fn pipeline_records_feedback_and_updates_candidates() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let (syn, input) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));

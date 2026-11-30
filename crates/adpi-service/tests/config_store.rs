@@ -3,14 +3,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use adpi_config::{FileConfigStore, SystemClock};
 use adpi_ipc::{Command, ConfigCommand, DomainCommand, Request, PROTOCOL_VERSION};
 use adpi_service::app::dispatch;
-use adpi_service::{DataPathOwner, DataPathStatus, ServiceApp};
+use adpi_service::{App, DataPathOwner, DataPathStatus, ServiceApp};
 use adpi_win::doctor::{ConfigCheck, DoctorReport};
-use adpi_win::CloseOutcome;
+use adpi_win::{CloseOutcome, PolicySnapshot};
 use serde_json::{json, Value};
 
 const SERVICE: &str = "version = 1\n";
@@ -70,11 +70,15 @@ impl TestDir {
     }
 
     fn sources(&self, name: &str, domains: &str) -> PathBuf {
+        self.sources_with_strategies(name, domains, STRATEGIES)
+    }
+
+    fn sources_with_strategies(&self, name: &str, domains: &str, strategies: &str) -> PathBuf {
         let directory = self.0.join(name);
         fs::create_dir_all(&directory).expect("create configuration directory");
         fs::write(directory.join("service.toml"), SERVICE).expect("write service config");
         fs::write(directory.join("domains.toml"), domains).expect("write domains config");
-        fs::write(directory.join("strategies.toml"), STRATEGIES).expect("write strategies config");
+        fs::write(directory.join("strategies.toml"), strategies).expect("write strategies config");
         directory
     }
 
@@ -101,8 +105,37 @@ fn request(id: u64, command: Command) -> Request {
     }
 }
 
-/// Always-open control surface for snapshot/version tests.
-struct OpenStatus;
+/// Always-open control surface with a real, stateful policy snapshot.
+struct OpenStatus {
+    snapshot: Mutex<PolicySnapshot>,
+    on_replace: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl OpenStatus {
+    fn new() -> Self {
+        Self {
+            snapshot: Mutex::new(PolicySnapshot {
+                version: None,
+                skipped_rules: Vec::new(),
+            }),
+            on_replace: Mutex::new(None),
+        }
+    }
+
+    fn snapshot(&self) -> PolicySnapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_on_replace(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self
+            .on_replace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+}
 
 impl DataPathStatus for OpenStatus {
     fn is_failed(&self) -> bool {
@@ -132,14 +165,63 @@ impl DataPathStatus for OpenStatus {
     fn close(&self) -> CloseOutcome {
         CloseOutcome::Closed
     }
+
+    fn policy_snapshot(&self) -> PolicySnapshot {
+        self.snapshot()
+    }
+
+    fn set_policy_snapshot_version(&self, version: Option<u64>) {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .version = version;
+    }
+
+    #[cfg(windows)]
+    fn replace_policy(
+        &self,
+        policy: adpi_win::RuntimePolicy,
+        version: Option<u64>,
+    ) -> Result<(), String> {
+        {
+            let mut snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+            snapshot.version = version;
+            snapshot.skipped_rules = policy.skipped_rules;
+        }
+        // Call outside the snapshot lock: the hook exists to prove that the
+        // service does not hold its data_path lock across replace_policy, and
+        // it may re-enter status (which reads this snapshot).
+        let guard = self
+            .on_replace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(hook) = guard.as_ref() {
+            hook();
+        }
+        Ok(())
+    }
 }
 
 /// Owner with no packet thread; version tests only need an attached snapshot.
-struct OpenOwner;
+struct OpenOwner {
+    status: Arc<OpenStatus>,
+}
+
+impl OpenOwner {
+    fn new() -> (Self, Arc<OpenStatus>) {
+        let status = Arc::new(OpenStatus::new());
+        (
+            Self {
+                status: Arc::clone(&status),
+            },
+            status,
+        )
+    }
+}
 
 impl DataPathOwner for OpenOwner {
     fn status(&self) -> Arc<dyn DataPathStatus> {
-        Arc::new(OpenStatus)
+        self.status.clone()
     }
 
     fn stop(&mut self) {}
@@ -238,6 +320,7 @@ fn valid_apply_increments_version_and_replaces_the_domain_view() {
         response,
         json!({
             "scope": "control_plane",
+            "pipeline_attached": false,
             "old_version": 1,
             "new_version": 2,
             "warnings": [],
@@ -291,11 +374,13 @@ fn file_backed_status_does_not_claim_traffic_is_applied() {
     assert_eq!(status["config"], json!({ "storage": "file", "version": 2 }));
 }
 
+#[cfg(windows)]
 #[test]
-fn attached_pipeline_reports_its_snapshot_version_not_a_new_store_version() {
+fn config_apply_swaps_the_live_snapshot_and_reports_applied() {
     let directory = TestDir::new("snapshot-version");
     let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
-    app.attach_owned_data_path(Box::new(OpenOwner))
+    let (owner, status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
         .expect("data path attaches");
 
     let initial = dispatch(&app, &request(20, Command::Status))
@@ -310,34 +395,181 @@ fn attached_pipeline_reports_its_snapshot_version_not_a_new_store_version() {
     assert_eq!(initial["config"]["version"], json!(1));
 
     let candidate = directory.sources("candidate", APPLIED_DOMAINS);
-    let applied = apply(&app, &candidate).expect("valid candidate applies to the store");
-    assert_eq!(applied["applied"], json!(false));
-    assert_eq!(applied["snapshot_version"], json!(1));
-    assert_eq!(applied["store_version"], json!(2));
+    let applied = apply(&app, &candidate).expect("valid candidate applies");
+    assert_eq!(
+        applied,
+        json!({
+            "scope": "control_plane",
+            "pipeline_attached": true,
+            "old_version": 1,
+            "new_version": 2,
+            "warnings": [],
+            "applied": true,
+            "snapshot_version": 2,
+            "store_version": 2,
+        })
+    );
+    assert_eq!(status.snapshot().version, Some(2));
 
-    let status = dispatch(&app, &request(21, Command::Status))
+    let status_json = dispatch(&app, &request(21, Command::Status))
         .result
         .expect("status succeeds");
     assert_eq!(
-        status["applied"],
-        json!(false),
-        "the live snapshot still has the old config version"
+        status_json["applied"],
+        json!(true),
+        "the packet thread accepted the new snapshot"
     );
-    assert_eq!(status["pipeline_version"], json!(1));
-    assert_eq!(status["config"]["version"], json!(2));
+    assert_eq!(status_json["pipeline_version"], json!(2));
+    assert_eq!(status_json["config"]["version"], json!(2));
 
     let listed = dispatch(&app, &request(22, Command::Domains(DomainCommand::List)))
         .result
         .expect("domains list succeeds");
     assert_eq!(listed["domains"], json!(["youtube.com"]));
-    assert_eq!(listed["applied"], json!(false));
+    assert_eq!(listed["applied"], json!(true));
     assert!(
         listed["reason"]
             .as_str()
             .expect("reason")
-            .contains("snapshot"),
+            .contains("active policy snapshot"),
         "the reason must name the active policy snapshot: {listed}"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn invalid_runtime_policy_preserves_the_old_snapshot_and_version() {
+    let directory = TestDir::new("invalid-policy");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+    let before = status.snapshot();
+
+    let unknown_strategy = r#"version = 1
+
+[[strategies]]
+id = "tls_disorder"
+enabled = true
+risk = "low"
+cost = 10
+"#;
+    let candidate =
+        directory.sources_with_strategies("candidate", APPLIED_DOMAINS, unknown_strategy);
+
+    let failure = apply(&app, &candidate).expect_err("an unknown strategy is rejected");
+    assert_eq!(failure.code, "invalid_config");
+    assert_eq!(
+        status.snapshot(),
+        before,
+        "the active policy snapshot must not change"
+    );
+
+    let status_json = dispatch(&app, &request(30, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status_json["config"]["version"], json!(1));
+    assert_eq!(status_json["pipeline_version"], json!(1));
+    assert_eq!(status_json["applied"], json!(true));
+
+    let listed = dispatch(&app, &request(31, Command::Domains(DomainCommand::List)))
+        .result
+        .expect("domains list succeeds");
+    assert_eq!(listed["domains"], json!(["discord.com"]));
+}
+
+#[cfg(windows)]
+#[test]
+fn config_apply_does_not_hold_the_data_path_lock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = TestDir::new("lock-order");
+    let app = Arc::new(
+        ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS)),
+    );
+    let (owner, status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let weak = Arc::downgrade(&app);
+    status.set_on_replace(move || {
+        let app = weak.upgrade().expect("service is alive during apply");
+        let _ = App::status(app.as_ref()).expect("status during replace succeeds");
+    });
+
+    let candidate = directory.sources("candidate", APPLIED_DOMAINS);
+    let (tx, rx) = mpsc::channel();
+    let app_thread = Arc::clone(&app);
+    std::thread::spawn(move || {
+        let result = apply(&app_thread, &candidate);
+        let _ = tx.send(result.is_ok());
+    });
+    let completed = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("config apply must not deadlock on the data_path lock");
+    assert!(
+        completed,
+        "the candidate applies after a re-entrant status read"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn concurrent_status_and_apply_never_mix_pipeline_fields() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let directory = TestDir::new("concurrent-status");
+    let app = Arc::new(
+        ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS)),
+    );
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let skipped_domains = r#"version = 1
+
+[[rules]]
+pattern = "*.example.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let skipped = directory.sources("skipped", skipped_domains);
+    let applied = directory.sources("applied", APPLIED_DOMAINS);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let app = Arc::clone(&app);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let status = App::status(app.as_ref()).expect("status succeeds");
+                match status["pipeline_version"].as_u64() {
+                    Some(1) => assert_eq!(status["skipped_rules"], json!([])),
+                    Some(2) => assert_eq!(
+                        status["skipped_rules"]
+                            .as_array()
+                            .expect("skipped rules")
+                            .len(),
+                        1,
+                        "version 2 always carries its skipped rule: {status}"
+                    ),
+                    Some(3) => assert_eq!(status["skipped_rules"], json!([])),
+                    other => panic!("unexpected pipeline version: {other:?}"),
+                }
+            }
+        })
+    };
+
+    apply(&app, &skipped).expect("skipped candidate applies");
+    apply(&app, &applied).expect("clean candidate applies");
+    stop.store(true, Ordering::SeqCst);
+    reader.join().expect("status reader joins");
+
+    let status = App::status(app.as_ref()).expect("status succeeds");
+    assert_eq!(status["pipeline_version"], json!(3));
+    assert_eq!(status["skipped_rules"], json!([]));
+    assert_eq!(status["applied"], json!(true));
 }
 
 #[test]
@@ -386,7 +618,8 @@ fn skipped_wildcard_rules_are_visible_and_mark_the_snapshot_partial() {
 fn explicit_snapshot_version_drives_applied_and_can_be_replaced() {
     let directory = TestDir::new("explicit-version");
     let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
-    app.attach_owned_data_path_with_version(Box::new(OpenOwner), Some(7))
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path_with_version(Box::new(owner), Some(7))
         .expect("data path attaches with the bundle version");
 
     let status = dispatch(&app, &request(25, Command::Status))

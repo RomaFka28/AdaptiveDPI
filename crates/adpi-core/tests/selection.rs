@@ -1266,7 +1266,7 @@ fn a_pinned_flow_does_not_consume_the_global_probe() {
     );
 }
 #[test]
-fn a_pin_is_dropped_when_its_strategy_leaves_the_candidates() {
+fn a_pin_survives_candidate_replacement_until_handshake_completion() {
     let mut selector = Selector::new(SelectionPolicy::default());
     let example = domain("example.com");
     let candidates = [strategy("tcp_split"), strategy("fake_tls")];
@@ -1278,16 +1278,23 @@ fn a_pin_is_dropped_when_its_strategy_leaves_the_candidates() {
         Decision::Apply(candidates[0].clone())
     );
 
+    // A live policy swap changes the candidates, but an active flow keeps its
+    // pin until handshake completion: new flows use the new set, the pinned
+    // flow finishes the strategy it already started.
     let replacement = [strategy("fake_tls")];
     assert_eq!(
         selector.decide(&pinned, &example, &replacement, Duration::from_secs(1)),
-        Decision::Apply(candidates[1].clone()),
-        "a pin that is no longer a candidate must not be applied"
+        Decision::Apply(candidates[0].clone()),
+        "a pinned flow keeps its strategy across a candidate replacement"
     );
+    assert_eq!(selector.pinned_strategy(&pinned), Some(&candidates[0]));
+
+    selector.complete_handshake(&pinned);
+    assert_eq!(selector.pinned_strategy(&pinned), None);
     assert_eq!(
-        selector.pinned_strategy(&pinned),
-        Some(&candidates[1]),
-        "the flow is re-pinned to a current candidate"
+        selector.decide(&pinned, &example, &replacement, Duration::from_secs(2)),
+        Decision::Apply(candidates[1].clone()),
+        "the next decision after release uses the current candidates"
     );
 }
 

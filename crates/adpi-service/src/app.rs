@@ -153,8 +153,31 @@ pub trait DataPathStatus: Send + Sync {
         }
     }
 
-    /// Version-only bookkeeping hook. This is not the Task 5 policy writer.
+    /// Version-only bookkeeping hook for an already active snapshot.
+    ///
+    /// Policy replacement goes through [`DataPathStatus::replace_policy`];
+    /// this setter must not be used as that writer.
     fn set_policy_snapshot_version(&self, _version: Option<u64>) {}
+
+    /// Replaces the live policy snapshot used by the packet thread.
+    ///
+    /// Production returns only after the packet thread installed the snapshot
+    /// or after the bounded acknowledgement wait. Fakes implement the same
+    /// contract without a driver. The default refuses the swap so a test
+    /// double cannot silently claim that traffic uses a policy it never
+    /// received.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the data path cannot accept a live policy.
+    #[cfg(windows)]
+    fn replace_policy(
+        &self,
+        _policy: adpi_win::RuntimePolicy,
+        _version: Option<u64>,
+    ) -> Result<(), String> {
+        Err("this data path has no live policy writer".to_owned())
+    }
 }
 
 #[cfg(windows)]
@@ -196,7 +219,7 @@ impl DataPathStatus for DataPathControl {
     }
 
     fn skipped_rules(&self) -> Vec<String> {
-        self.policy().skipped_rules.clone()
+        self.policy_snapshot().skipped_rules
     }
 
     fn policy_snapshot(&self) -> PolicySnapshot {
@@ -205,6 +228,14 @@ impl DataPathStatus for DataPathControl {
 
     fn set_policy_snapshot_version(&self, version: Option<u64>) {
         DataPathControl::set_policy_snapshot_version(self, version);
+    }
+
+    fn replace_policy(
+        &self,
+        policy: adpi_win::RuntimePolicy,
+        version: Option<u64>,
+    ) -> Result<(), String> {
+        DataPathControl::replace_policy(self, policy, version).map_err(|error| error.to_string())
     }
 }
 
@@ -863,12 +894,12 @@ impl ServiceApp {
         Ok(())
     }
 
-    /// Task 4 version bookkeeping; not the live policy swap.
+    /// Version bookkeeping for an already active snapshot; not a policy swap.
     ///
-    /// This only records the version the control plane believes is attached.
-    /// Task 5 must implement `replace_policy(RuntimePolicy, Option<u64>)` that
-    /// replaces policy, version and skipped_rules atomically in DataPathControl
-    /// and then swaps the pipeline. `status` reads those values through
+    /// The live writer is [`DataPathStatus::replace_policy`], which publishes
+    /// policy, version and skipped rules atomically and waits for the packet
+    /// thread. This method only records the version of the policy that was
+    /// attached at startup. `status` reads the deployed values through
     /// [`DataPathStatus::policy_snapshot`]. Returns false when no data path is
     /// attached; the version is never guessed from the store.
     pub fn record_policy_snapshot_version(&self, snapshot_version: Option<u64>) -> bool {
@@ -882,6 +913,32 @@ impl ServiceApp {
         // Lock order: data_path snapshot -> release -> control policy lock.
         // Never hold data_path while taking the control policy lock.
         status.set_policy_snapshot_version(snapshot_version);
+        let mut guard = lock(&self.data_path);
+        let Some(attached) = guard.as_mut() else {
+            return false;
+        };
+        attached.snapshot_version = snapshot_version;
+        true
+    }
+
+    /// Возвращает control-порт прикреплённого data path без удержания lock.
+    ///
+    /// Вызывающий не должен держать ServiceApp::data_path во время
+    /// replace_policy: control берёт собственный policy lock. Копия Arc
+    /// позволяет отпустить data_path до этой операции и не нарушает порядок
+    /// блокировок Task 4.
+    fn attached_status(&self) -> Option<Arc<dyn DataPathStatus>> {
+        lock(&self.data_path)
+            .as_ref()
+            .map(|attached| Arc::clone(&attached.status))
+    }
+
+    /// Обновляет fallback-версию прикреплённого snapshot после swap.
+    ///
+    /// Основной источник — policy_snapshot; fallback нужен только fake
+    /// control, который не отдаёт версию. Lock data_path берётся после
+    /// release policy lock, а не наоборот.
+    fn record_attached_snapshot_version(&self, snapshot_version: Option<u64>) -> bool {
         let mut guard = lock(&self.data_path);
         let Some(attached) = guard.as_mut() else {
             return false;
@@ -1342,9 +1399,9 @@ impl ServiceApp {
 
     fn domains_json(&self) -> Value {
         let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
-        // The attached pipeline starts from one policy snapshot. This task
-        // does not swap that snapshot at runtime, so a later config-store
-        // version must not be reported as applied to traffic.
+        // The attached pipeline uses one installed policy snapshot. A config
+        // apply publishes a new snapshot, but status only reports it applied
+        // once the packet thread has installed it.
         let report = self.pipeline_report();
         let paused = self.maintenance_active();
         let applied = self.config_store.is_some() && report.applied && !paused;
@@ -1490,7 +1547,7 @@ impl App for ServiceApp {
                 let store = self.config_store.as_ref().ok_or_else(|| {
                     error(
                         "config_apply_unavailable",
-                        "config apply requires a FileConfigStore; the live policy swap is Task 5",
+                        "config apply requires a FileConfigStore to publish a live policy snapshot",
                     )
                 })?;
                 let directory = canonical_config_directory(path)?;
@@ -1501,6 +1558,12 @@ impl App for ServiceApp {
                         }
                         _ => error("invalid_config", "configuration candidate is invalid"),
                     })?;
+                // Build the runtime policy before touching the store: a
+                // candidate with an unimplemented enabled strategy must leave
+                // the old policy, version and status untouched.
+                #[cfg(windows)]
+                let runtime_policy = adpi_win::build_runtime_policy(&candidate)
+                    .map_err(|failure| error("invalid_config", failure.to_string()))?;
                 let report = store.apply(candidate).map_err(|failure| match failure {
                     ConfigError::Io { .. } => error(
                         "config_unreadable",
@@ -1511,18 +1574,47 @@ impl App for ServiceApp {
                         "configuration candidate could not be applied",
                     ),
                 })?;
+                let new_version = report.new_version.get();
+                #[cfg(windows)]
+                let pipeline_attached = if self.pipeline_report().pipeline == "attached" {
+                    let status = self.attached_status().ok_or_else(|| {
+                        error(
+                            "policy_apply_failed",
+                            "the attached data path disappeared during config apply",
+                        )
+                    })?;
+                    // Lock order: data_path has already been released; the
+                    // control policy lock is taken only here.
+                    status
+                        .replace_policy(runtime_policy, Some(new_version))
+                        .map_err(|message| error("policy_apply_failed", message))?;
+                    // A pending swap that the packet thread has not installed
+                    // yet must not move the fallback version: status keeps
+                    // reporting the previous snapshot until it is active.
+                    if status.policy_snapshot().version == Some(new_version) {
+                        self.record_attached_snapshot_version(Some(new_version));
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(windows))]
+                let pipeline_attached = false;
                 self.replace_domains_from_bundle(&store.current());
                 let snapshot = self.pipeline_report();
                 let mut response = json!({
                     "scope": "control_plane",
+                    "pipeline_attached": pipeline_attached,
                     "old_version": report.old_version.get(),
-                    "new_version": report.new_version.get(),
+                    "new_version": new_version,
                     "warnings": report.warnings,
-                    "applied": snapshot.applied && !self.maintenance_active(),
+                    "applied": pipeline_attached
+                        && snapshot.applied
+                        && !self.maintenance_active(),
                 });
                 if let Some(version) = snapshot.snapshot_version {
                     response["snapshot_version"] = json!(version);
-                    response["store_version"] = json!(report.new_version.get());
+                    response["store_version"] = json!(new_version);
                 }
                 if !snapshot.skipped_rules.is_empty() {
                     response["skipped_rules"] = json!(snapshot.skipped_rules);
@@ -1590,7 +1682,7 @@ impl App for ServiceApp {
             .map_err(|error| self::error("invalid_domain", error.to_string()))?;
         let message = if self.pipeline_report().pipeline == "attached" {
             format!(
-                "live strategy probe for {} is not wired in this build; the packet pipeline is attached but live probe/apply requires the policy swap step",
+                "live strategy probe for {} is not wired in this build; the packet pipeline is attached but live per-domain probe is not implemented",
                 domain.as_str()
             )
         } else {
