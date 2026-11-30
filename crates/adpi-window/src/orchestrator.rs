@@ -860,8 +860,9 @@ fn run_live_impl(
     let mut status_after: Option<StatusSnapshot> = None;
     // No pre-side-effect baseline block here: a clean machine (Absent baseline)
     // is a normal live path. Install must leave the driver untouched (checked at
-    // after install); service start is what loads it, so after start still
-    // requires Running (see the evidence rule below).
+    // after install); service start is what loads it, so after start requires
+    // Running SCM state for every baseline. The evidence gate applies the same
+    // rule: status samples prove the pipeline, not the driver-load transition.
     // A later checkpoint write is diagnostics, not a lifecycle step: it must
     // never stop stop/uninstall/restore. Errors are collected and folded into
     // the failure text so a checkpoint problem cannot publish a pass. The
