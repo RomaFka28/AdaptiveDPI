@@ -112,6 +112,7 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 
 ```powershell
 cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu
+cargo build -p adpi-service --locked --target x86_64-pc-windows-gnu
 cargo build -p adpi-window --locked
 cargo test -p adpi-win --test filter
 git diff --exit-code -- config/
@@ -124,7 +125,23 @@ git diff --exit-code -- config/
 аргументов отказывает с exit 2. В журнал записываются путь к
 `target\debug\adpi-window.exe` и его SHA-256.
 
-В журнал записываются: путь к `target\x86_64-pc-windows-gnu\debug\adpi-cli.exe`,
+Размещение пакета окна: каталог пакета собирается вне корней продукта —
+например `C:\Program Files\AdaptiveDPI-window\<id>` (строго не
+`%ProgramFiles%\AdaptiveDPI` и не `%ProgramData%\AdaptiveDPI`: оба корня
+продукта обязаны оставаться отсутствующими, иначе preflight даёт
+`ready=false` и exit 6, а окно не начинается). Раскладка пакета:
+`adpi-cli.exe`, `adpi-service.exe` (оба — свежие артефакты `cargo build`
+выше, stale exe от старой сборки не упаковывается), `service.toml`,
+`domains.toml`, `strategies.toml` и `verify-windivert-package.ps1`
+(flat asset из `scripts/release.ps1`; при ручной сборке — защищённая копия
+из §2.2). `--cli` указывает на `adpi-cli.exe` внутри пакета, `--binary` —
+на `adpi-service.exe` в том же каталоге, `--windivert-verifier-root` — на
+тот же каталог. Каталог пакета обязан лежать в admin-protected
+расположении (владелец SYSTEM/Administrators/TrustedInstaller, запись
+только у них; проверяются и все предки): пакет под `%LOCALAPPDATA%`
+отклоняется preflight с exit 3.
+
+В журнал записываются: пути к `adpi-cli.exe` и `adpi-service.exe` пакета,
 вывод фильтр-теста и точная строка production-фильтра. Сборка бинаря не
 устанавливает службу: установка выполняется отдельно `adpi-cli install` из
 каталога пакета и только после подтверждения владельца, иначе окно не
@@ -170,7 +187,12 @@ adpi-window --mode preflight `
 `adpi-service.exe`, три TOML-файла и `verify-windivert-package.ps1`
 (скрипт включён в `release.json`, `checksums.txt` и attestation).
 `adpi-window.exe` и тестовый helper `adpi-window-grandchild.exe` в пакет
-не входят.
+не входят. Сам каталог пакета обязан находиться вне корней продукта
+(`%ProgramFiles%\AdaptiveDPI`, `%ProgramData%\AdaptiveDPI`): размещение
+пакета прямо в корне продукта делает `install_root_exists=true`,
+`ready=false` и exit 6 (см. сборку и выбор пути в §2.1). Корни продукта до
+окна обязаны оставаться отсутствующими — это предусловие preflight, а не
+следствие установки.
 
 Если пакет собран не `release.ps1`, а командой из §2.1, обязательна
 защищённая копия верификатора до запуска preflight:
@@ -189,6 +211,18 @@ $acl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)'
 проверяются Task 15 валидатором; копия в пользовательском каталоге даёт
 exit 3. В журнал записываются путь, SHA-256 и применённый SDDL.
 
+Предусловие зонда (проверяется тем же валидатором Task 15, при нарушении —
+exit 3 с причиной probe location): зонд обязан лежать в admin-protected
+расположении — сам объект и все предки принадлежат
+SYSTEM/Administrators/TrustedInstaller, запись только у них. Для окна
+используется штатный системный `C:\Windows\System32\curl.exe` (владелец —
+TrustedInstaller) с зафиксированным в журнале SHA-256 и явными
+`--probe-arg` (`--proto =https`, `--max-time 15`, URL; голый бинарь без
+аргументов запрещён разбором). Зонд из `%LOCALAPPDATA%`, `%TEMP%` или
+иного пользовательского каталога отклоняется до любых побочных эффектов.
+Пин зонда перепроверяется re-hash непосредственно перед спавном (после
+статусного опроса), а не только в preflight.
+
 Предусловие чекаута: бинарь запускается из discoverable checkout репозитория
 (каталог находится по рабочему каталогу или по пути исполняемого файла).
 Без найденного корня репозитория разбор аргументов отказывает с exit 2: пути
@@ -196,11 +230,17 @@ exit 3. В журнал записываются путь, SHA-256 и приме
 
 Коды выхода preflight: `0` — ready; `6` — проверка прошла, но машина не
 готова (`ready=false`, точная причина в поле `not_ready_reason` документа,
-части разделены `; `); `3` — ошибка чтения/хеша/пути preflight;
-`2` — неверные аргументы, `--mode live`, неизвестная переменная `ADPI_WINDOW_*`
-или ненайденный корень репозитория. Коды `5` (elevation) и `4` (провал
-live-окна) в preflight-скопе недостижимы: live отдельно требует elevation
-до любых побочных эффектов.
+части разделены `; `); `2` — неверные аргументы, `--mode live`,
+неизвестная переменная `ADPI_WINDOW_*` или ненайденный корень репозитория.
+Код `3` — любая ошибка чтения/хеша/пути preflight, с точной причиной
+в сообщении: несовпадение хеша пина, нарушение containment пути,
+ненадёжный верификатор или защищённый корень, расхождение ZIP с официальным
+trust anchor (`TrustAnchor`), незащищённое расположение зонда
+(`ProbeLocation`), отсутствующий/невалидный install config или чужой
+источник `--binary` (`InstallSource`). Копия пакета или зонда в
+пользовательском каталоге даёт именно `3`, а не `6`. Коды `5` (elevation)
+и `4` (провал live-окна) в preflight-скопе недостижимы: live отдельно
+требует elevation до любых побочных эффектов.
 
 Значение готовности (`ready=true`) требует одновременно: каталог
 `--output-dir` НЕ существует (preflight ничего не создаёт), запись
@@ -226,6 +266,11 @@ live-окна) в preflight-скопе недостижимы: live отдель
 (владелец — пользователь, запись — у пользователя) отклоняется: preflight
 с хеш-корректным временным пакетом завершается exit 3 именно на проверке
 защищённого каталога — это ожидаемо до размещения настоящего пакета окна.
+Сам хеш-пин ZIP недостаточен: ZIP дополнительно сверяется с официальным
+trust anchor (`pinned_windivert_trust_anchor` + `verify_archive_pin`);
+расхождение даёт exit 3 с причиной trust anchor, а ZIP в пользовательском
+каталоге остаётся там до установки — его целостность на этом этапе держат
+пин, anchor и re-hash, а при установке перепроверяет Task 8 verifier.
 
 Действие владельца до 07:00: прогнать один настоящий preflight собранным
 бинарём против размещённого пакета окна, записать exit-код и документ в

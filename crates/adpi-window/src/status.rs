@@ -131,24 +131,26 @@ pub struct StatusAttempt {
 /// bounded timeout and never blocks forever. Every invocation is appended to
 /// the caller-supplied journal, including the attempts of a failed poll.
 pub trait StatusSampler {
-    /// Polls until the pipeline is attached or the timeout expires.
+    /// Polls until the pipeline is ready (attached, running and applied)
+    /// or the timeout expires.
     ///
     /// # Errors
     ///
     /// Returns an ASCII message when every attempt fails, no document reports
-    /// an attached pipeline before the deadline, or a document is malformed.
+    /// a ready pipeline before the deadline, or a document is malformed.
     fn poll_until_attached(
         &self,
         timeout: Duration,
         attempts: &mut Vec<StatusAttempt>,
     ) -> Result<StatusPoll, String>;
 
-    /// Takes a single status sample and requires an attached pipeline.
+    /// Takes a single status sample and requires a ready pipeline
+    /// (attached, running and applied).
     ///
     /// # Errors
     ///
     /// Returns an ASCII message when the command fails, the document is
-    /// malformed, or the pipeline is not attached.
+    /// malformed, or the pipeline is not ready.
     fn sample_once(&self, attempts: &mut Vec<StatusAttempt>) -> Result<StatusSnapshot, String>;
 }
 
@@ -202,13 +204,13 @@ impl StatusSampler for CliStatusSampler<'_> {
                         stderr: outcome.stderr.clone(),
                     });
                     match parse_status_document(&outcome.stdout) {
-                        Ok(document) if document.is_attached() => {
+                        Ok(document) if document.is_ready() => {
                             return Ok(StatusPoll {
                                 document,
                                 attempts: count,
                             });
                         }
-                        Ok(_) => last = Some("pipeline is not attached".to_owned()),
+                        Ok(document) => last = Some(not_ready_reason(&document)),
                         Err(message) => last = Some(message),
                     }
                 }
@@ -235,7 +237,7 @@ impl StatusSampler for CliStatusSampler<'_> {
             std::thread::sleep(remaining.min(POLL_INTERVAL));
         }
         Err(sanitize(&format!(
-            "pipeline was not attached after {count} status poll(s): {}",
+            "pipeline was not ready after {count} status poll(s): {}",
             last.unwrap_or_else(|| "no status sample was taken".to_owned())
         )))
     }
@@ -260,11 +262,35 @@ impl StatusSampler for CliStatusSampler<'_> {
             stderr: outcome.stderr.clone(),
         });
         let document = parse_status_document(&outcome.stdout)?;
-        if !document.is_attached() {
-            return Err("pipeline is not attached after the probe".to_owned());
+        if !document.is_ready() {
+            return Err(sanitize(&format!(
+                "{} after the probe",
+                not_ready_reason(&document)
+            )));
         }
         Ok(document)
     }
+}
+
+/// Explains why a parsed document is not a ready pipeline.
+///
+/// The poll keeps the last reason so a failure names the blocking condition
+/// (detached pipeline, non-running service or unapplied config) instead of
+/// a bare timeout.
+fn not_ready_reason(document: &StatusSnapshot) -> String {
+    if !document.is_attached() {
+        return "pipeline is not attached".to_owned();
+    }
+    if document.state != STATUS_STATE_RUNNING {
+        return format!(
+            "service state is '{}'; expected 'running'",
+            sanitize(&document.state)
+        );
+    }
+    if !document.applied {
+        return "pipeline reports applied=false; the pipeline is not ready".to_owned();
+    }
+    "pipeline is not ready".to_owned()
 }
 
 /// Parses one `adpi-cli status --json` stdout document.
@@ -574,7 +600,7 @@ mod tests {
         let error = sampler
             .poll_until_attached(poll_timeout, &mut attempts)
             .expect_err("never attached");
-        assert!(error.contains("pipeline was not attached"), "{error}");
+        assert!(error.contains("pipeline was not ready"), "{error}");
         let timeouts = runner.timeouts.borrow();
         assert!(!timeouts.is_empty(), "at least one attempt must run");
         assert_eq!(attempts.len(), timeouts.len());

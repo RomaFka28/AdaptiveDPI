@@ -618,11 +618,18 @@ impl Evidence {
             }
             // A foreign driver's identity is only useful when the read-only
             // SCM query actually returned it. Absent start type or image path
-            // cannot prove that restore returned the original service.
-            if matches!(
-                entry.step,
-                JournalStep::PreWindow | JournalStep::AfterInstall | JournalStep::Restore
-            ) {
+            // cannot prove that restore returned the original service, while
+            // an absent WinDivert state carries no identity at all: the
+            // production SCM reader returns `ServiceObservation::new(Absent)`
+            // (unknown start type, no image path) for a missing service, so
+            // identity is required only when the journaled state is present
+            // and baseline/restore equality below covers the absent case.
+            if entry.windivert != WindivertState::Absent
+                && matches!(
+                    entry.step,
+                    JournalStep::PreWindow | JournalStep::AfterInstall | JournalStep::Restore
+                )
+            {
                 if entry.start_type.is_none() {
                     return Err(invalid(format!(
                         "{} must record the WinDivert start type",
@@ -816,8 +823,11 @@ pub trait StagingFactory {
     fn open(&self, output_dir: &Path, name: &str) -> Result<PathBuf, EvidenceError>;
 }
 
-/// Production staging factory with a protected DACL for SYSTEM,
-/// Administrators and the current user.
+/// Production staging factory with a protected DACL: owner Administrators,
+/// full control for SYSTEM and Administrators, file-read for Users
+/// (`STAGING_ROOT_SDDL`: `O:BA`, `BU:FR`). No write ACE is granted to the
+/// operator, so a swap after staging cannot come from the same unprivileged
+/// shell.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProtectedStaging;
@@ -828,10 +838,11 @@ impl StagingFactory for ProtectedStaging {
         validate_staging_name(name)?;
         check_use_path(output_dir, "the window output directory").map_err(invalid)?;
         check_use_path(&output_dir.join(name), "the window staging directory").map_err(invalid)?;
-        // Task 15 staging policy: Administrators own both directories, SYSTEM
-        // and Administrators keep full control, and Users get read/execute
-        // only. The operator's own account has no write ACE, so a swap after
-        // staging cannot come from the same unprivileged shell.
+        // Task 15 staging policy (`STAGING_ROOT_SDDL`, `O:BA`, `BU:FR`):
+        // Administrators own both directories, SYSTEM and Administrators
+        // keep full control, and Users get file-read only. The operator's
+        // own account has no write ACE, so a swap after staging cannot come
+        // from the same unprivileged shell.
         let sddl = adpi_win::installer_windows::STAGING_ROOT_SDDL;
         adpi_win::installer_windows::create_secured_directory(output_dir, sddl).map_err(
             |error| {
@@ -985,13 +996,17 @@ impl EvidenceStore {
         Ok(path)
     }
 
-    /// Renames validated passing evidence from pending to final and writes
-    /// its SHA-256 digest sidecar.
+    /// Writes the SHA-256 digest sidecar and then renames validated passing
+    /// evidence from pending to final.
     ///
     /// The pending document must validate as a pass and belong to the window
     /// id and nonce this store was opened for; an existing final file or
-    /// digest sidecar is never overwritten. The digest is read back from the
-    /// renamed file, so the sidecar describes the published bytes.
+    /// digest sidecar is never overwritten. The digest is computed from the
+    /// pending bytes and the sidecar is created before the rename, so a
+    /// crash can leave a sidecar without final but never a final without
+    /// its sidecar: an observable final file always implies its sidecar.
+    /// The rename preserves the bytes, so the sidecar describes the
+    /// published file.
     ///
     /// # Errors
     ///
@@ -1039,14 +1054,8 @@ impl EvidenceStore {
                 "pending evidence does not belong to this window and nonce",
             ));
         }
-        fs::rename(&pending, &final_path).map_err(|error| {
-            invalid(format!(
-                "cannot publish '{}': {error}",
-                display_path(&final_path)
-            ))
-        })?;
         let digest = hasher
-            .sha256_file(&final_path)
+            .sha256_file(&pending)
             .map_err(|error| invalid(format!("cannot hash published evidence: {error}")))?;
         if digest.len() != HASH_HEX_LEN || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(invalid("published evidence digest is not SHA-256 hex"));
@@ -1071,6 +1080,13 @@ impl EvidenceStore {
                     display_path(&digest_path)
                 ))
             })?;
+        drop(sidecar);
+        fs::rename(&pending, &final_path).map_err(|error| {
+            invalid(format!(
+                "cannot publish '{}': {error}",
+                display_path(&final_path)
+            ))
+        })?;
         Ok(final_path)
     }
 }
@@ -1516,6 +1532,27 @@ mod tests {
                 message.contains("must record the WinDivert image path"),
                 "{message}"
             );
+        }
+    }
+
+    #[test]
+    fn pass_accepts_an_absent_windivert_state_without_identity() {
+        // A clean machine has no WinDivert service: the production SCM
+        // reader returns `ServiceObservation::new(Absent)` (unknown start
+        // type, no image path), so identity cannot be required there.
+        // Baseline/restore equality still holds (absent at both ends).
+        let mut evidence = passing();
+        for index in [0, 1, 4] {
+            evidence.transitions[index].windivert = WindivertState::Absent;
+            evidence.transitions[index].start_type = None;
+            evidence.transitions[index].image_path = None;
+        }
+        match evidence.validate() {
+            Ok(()) => {}
+            Err(error) => panic!(
+                "absent pre-window/after-install/restore must not require identity: {}",
+                error.message()
+            ),
         }
     }
 

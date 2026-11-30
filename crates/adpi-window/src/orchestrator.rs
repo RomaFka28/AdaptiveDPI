@@ -918,9 +918,13 @@ fn run_live_impl(
     // after start and the status poll, so its pin is re-checked immediately
     // before the spawn below, not here.
     //
-    // Residual TOCTOU: these hashes bind bytes at hash time. The CLI, ZIP,
-    // binary and probe must all live in admin-protected locations checked in
-    // preflight, so an unprivileged same-user swap is blocked. A privileged
+    // Residual TOCTOU: these hashes bind bytes at hash time. The CLI,
+    // binary and probe must live in admin-protected locations checked in
+    // preflight, so an unprivileged same-user swap of an executable is
+    // blocked. The ZIP is different: it stays in a user directory, so on
+    // disk it is protected only by the pinned hash plus the official trust
+    // anchor (both checked in preflight and re-hashed here); its integrity
+    // is re-verified by the Task 8 verifier at install time. A privileged
     // swap in the milliseconds between a re-hash and the subsequent
     // open/spawn is still not re-detected; no filesystem check can close that
     // window, so it stays a documented residual risk.
@@ -1546,8 +1550,9 @@ enum InstallStatus {
 }
 
 /// Verifies one observed status document against the run inputs. SCM Running
-/// alone can come from a foreign driver; only a document that agrees on the
-/// service name and the config version proves this window's pipeline.
+/// alone can come from a foreign driver; only a ready document (attached,
+/// running, applied) that agrees on the service name and the config version
+/// proves this window's pipeline.
 /// (The real document carries no binary path and no filter id, so there is
 /// no live gate on either; the filter id stays bound in evidence only.)
 ///
@@ -1563,6 +1568,12 @@ fn verify_status_sample(sample: &StatusSnapshot, spec: &WindowSpec, label: &str)
         return Some(format!(
             "{label} config version {} does not match the run input {}",
             sample.config_version, spec.config_version
+        ));
+    }
+    if !sample.is_attached() {
+        return Some(format!(
+            "{label} pipeline is '{}'; expected 'attached'",
+            sanitize(&sample.pipeline)
         ));
     }
     if sample.state != STATUS_STATE_RUNNING {
@@ -1771,7 +1782,9 @@ mod tests {
     use crate::spec::{Mode, WindowSpec};
     use crate::state::{ServiceObservation, StateReader, WindivertState};
     #[cfg(feature = "live-mode")]
-    use crate::status::{StatusAttempt, StatusPoll, StatusSampler, StatusSnapshot};
+    use crate::status::{
+        StatusAttempt, StatusPoll, StatusSampler, StatusSnapshot, STATUS_STATE_RUNNING,
+    };
     use crate::text::display_path;
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1829,7 +1842,13 @@ mod tests {
                 .unwrap_or(Ok(WindivertState::Running))?;
             // A passing window journals the start type and image path at
             // pre-window/after-install/restore; the fake must carry the same
-            // read-only identity the production SCM reader returns.
+            // read-only identity the production SCM reader returns, including
+            // the absent case (`ServiceObservation::new(Absent)`: unknown
+            // start type and no image path, exactly as `ScmStateReader`
+            // reports a missing service).
+            if state == WindivertState::Absent {
+                return Ok(ServiceObservation::new(WindivertState::Absent));
+            }
             Ok(ServiceObservation {
                 state,
                 start_type: crate::state::ServiceStartType::System,
@@ -2181,23 +2200,45 @@ mod tests {
                 });
             }
             let mut count = 0u32;
+            // Like the production sampler, the fake keeps polling past a
+            // non-ready document and reports the last reason on exhaustion.
+            let mut last: Option<String> = None;
             loop {
                 match self.polls.borrow_mut().pop_front() {
                     Some(Ok(document)) => {
                         count = count.saturating_add(1);
                         attempts.push(Self::attempt(&document));
-                        if document.is_attached() {
+                        if document.is_ready() {
                             return Ok(StatusPoll {
                                 document,
                                 attempts: count,
                             });
                         }
+                        last = Some(if !document.is_attached() {
+                            "pipeline is not attached".to_owned()
+                        } else if document.state != STATUS_STATE_RUNNING {
+                            format!(
+                                "service state is '{}'; expected 'running'",
+                                document.state
+                            )
+                        } else if !document.applied {
+                            "pipeline reports applied=false; the pipeline is not ready".to_owned()
+                        } else {
+                            "pipeline is not ready".to_owned()
+                        });
                     }
                     Some(Err(message)) => {
                         attempts.push(Self::failed_attempt(&message));
                         return Err(message);
                     }
-                    None => return Err("fake status: no more scripted polls".to_owned()),
+                    None => {
+                        return Err(match last {
+                            Some(reason) => {
+                                format!("fake status: no more scripted polls; last: {reason}")
+                            }
+                            None => "fake status: no more scripted polls".to_owned(),
+                        });
+                    }
                 }
             }
         }
@@ -2207,10 +2248,10 @@ mod tests {
             match self.singles.borrow_mut().pop_front() {
                 Some(Ok(document)) => {
                     attempts.push(Self::attempt(&document));
-                    if document.is_attached() {
+                    if document.is_ready() {
                         Ok(document)
                     } else {
-                        Err("pipeline is not attached after the probe".to_owned())
+                        Err("pipeline is not ready after the probe".to_owned())
                     }
                 }
                 Some(Err(message)) => {
@@ -4446,7 +4487,15 @@ mod tests {
             let outcome = run_live(&spec, &ports, NONCE).expect("live");
             assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{field}");
             let failure = outcome.evidence.failure.as_deref().expect("failure");
-            assert!(failure.contains("status before probe"), "{failure}");
+            // A non-ready document never satisfies the poll, so the window
+            // fails in the polling phase carrying the last poll reason.
+            assert!(failure.contains("status polling failed"), "{failure}");
+            let reason = if field == "paused" {
+                "service state is 'paused'"
+            } else {
+                "applied=false"
+            };
+            assert!(failure.contains(reason), "{failure}");
             assert!(outcome.final_path.is_none());
             let _ = fs::remove_dir_all(output);
         }

@@ -72,7 +72,9 @@ staging до первой записи в install/data root или service, за
       adpi-service.exe от старой сборки, отклоняется, а не упаковывается.
       Исполняемые имена ограничены adpi-cli.exe (обязателен) и adpi-service.exe,
       набор берётся из compiler-artifact сообщений cargo; к нему добавляются
-      service.toml, domains.toml и strategies.toml.
+      service.toml, domains.toml и strategies.toml, а также
+      scripts/verify-windivert-package.ps1 как flat asset (verify-windivert-package.ps1
+      в release.json/checksums.txt/attestation и в allowlist validate-release-manifest.ps1).
 - [ ] release.json собран и проверен валидатором.
 - [ ] docs/release-notes.md заполнен под эту версию, а не оставлен шаблоном:
       версия, дата, commit/tag, изменения, проверки, известные ограничения;
@@ -102,7 +104,7 @@ protected main и сборка релиза в CI по тегу.
 
 ## Updater contract
 
-- [ ] Asset contract имеет единственного producer — Task 16 `scripts/release.ps1`: flat-имена (`adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`, `strategies.toml`), оба бинарника из cargo `compiler-artifact`, `size` = длина упакованного файла (> 0).
+- [ ] Asset contract имеет единственного producer — Task 16 `scripts/release.ps1`: flat-имена (`adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`, `strategies.toml`, `verify-windivert-package.ps1`), оба бинарника из cargo `compiler-artifact`, `size` = длина упакованного файла (> 0); verifier-скрипт — единственный не-бинарный, не-TOML asset, включён в `release.json`, `checksums.txt` и attestation.
 - [ ] Updater не дублирует packaging: он только валидирует контракт и устанавливает уже упакованные assets, включая замену `adpi-cli.exe` и `adpi-service.exe`.
 - [ ] Service не заменяется файлами, пока SCM не подтвердил остановку; ошибка опроса или неэффективный stop завершаются fail-closed.
 - [ ] Самообновление `adpi-cli.exe`: running image переименовывается в уникальный `.old`; если Windows не даёт переименовать — `SelfUpdateRequiresRestart` до изменения файлов.
