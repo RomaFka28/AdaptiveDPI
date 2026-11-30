@@ -108,16 +108,28 @@ fn request(id: u64, command: Command) -> Request {
 /// Always-open control surface with a real, stateful policy snapshot.
 struct OpenStatus {
     snapshot: Mutex<PolicySnapshot>,
+    apply_policy: bool,
     on_replace: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl OpenStatus {
     fn new() -> Self {
+        Self::with_apply(true)
+    }
+
+    /// Models a packet thread blocked in recv: the swap is accepted but not
+    /// installed yet, so the active snapshot stays on the old version.
+    fn pending() -> Self {
+        Self::with_apply(false)
+    }
+
+    fn with_apply(apply_policy: bool) -> Self {
         Self {
             snapshot: Mutex::new(PolicySnapshot {
                 version: None,
                 skipped_rules: Vec::new(),
             }),
+            apply_policy,
             on_replace: Mutex::new(None),
         }
     }
@@ -183,6 +195,9 @@ impl DataPathStatus for OpenStatus {
         policy: adpi_win::RuntimePolicy,
         version: Option<u64>,
     ) -> Result<(), String> {
+        if !self.apply_policy {
+            return Ok(());
+        }
         {
             let mut snapshot = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
             snapshot.version = version;
@@ -209,7 +224,15 @@ struct OpenOwner {
 
 impl OpenOwner {
     fn new() -> (Self, Arc<OpenStatus>) {
-        let status = Arc::new(OpenStatus::new());
+        Self::with_status(OpenStatus::new())
+    }
+
+    fn pending() -> (Self, Arc<OpenStatus>) {
+        Self::with_status(OpenStatus::pending())
+    }
+
+    fn with_status(status: OpenStatus) -> (Self, Arc<OpenStatus>) {
+        let status = Arc::new(status);
         (
             Self {
                 status: Arc::clone(&status),
@@ -434,6 +457,44 @@ fn config_apply_swaps_the_live_snapshot_and_reports_applied() {
             .contains("active policy snapshot"),
         "the reason must name the active policy snapshot: {listed}"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn config_apply_reports_applied_only_after_the_thread_installs_the_snapshot() {
+    let directory = TestDir::new("pending-snapshot");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, status) = OpenOwner::pending();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+    assert_eq!(status.snapshot().version, Some(1));
+
+    let candidate = directory.sources("candidate", APPLIED_DOMAINS);
+    let applied = apply(&app, &candidate).expect("the candidate is accepted and published");
+    assert_eq!(
+        applied,
+        json!({
+            "scope": "control_plane",
+            "pipeline_attached": true,
+            "old_version": 1,
+            "new_version": 2,
+            "warnings": [],
+            "applied": false,
+            "snapshot_version": 1,
+            "store_version": 2,
+        }),
+        "a published but not installed snapshot must not claim applied"
+    );
+    assert_eq!(
+        status.snapshot().version,
+        Some(1),
+        "the fake still runs the old snapshot"
+    );
+
+    let status_json = App::status(&app).expect("status succeeds");
+    assert_eq!(status_json["config"]["version"], json!(2));
+    assert_eq!(status_json["pipeline_version"], json!(1));
+    assert_eq!(status_json["applied"], json!(false));
 }
 
 #[cfg(windows)]
