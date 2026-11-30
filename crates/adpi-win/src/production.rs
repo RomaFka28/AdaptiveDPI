@@ -829,7 +829,13 @@ impl DataPathControl {
             return Err(DataPathError::CloseFailed);
         }
         if self.state.is_stopping() {
-            return Err(DataPathError::Stopped);
+            // A stop may still be in progress. Poll until the close latches
+            // fatal or the packet thread ends, so a failed close is not hidden
+            // behind the stopping flag.
+            self.policy.waiters.fetch_add(1, Ordering::SeqCst);
+            let result = self.wait_for_stop_outcome();
+            self.policy.waiters.fetch_sub(1, Ordering::SeqCst);
+            return result;
         }
         let target = {
             let mut live = self.policy.lock();
@@ -856,14 +862,45 @@ impl DataPathControl {
         result
     }
 
-    /// Returns the number of callers waiting for a published snapshot.
+    /// Returns the number of callers committed to a policy wait.
     ///
-    /// Diagnostic/test seam only; a non-zero value means publication already
-    /// happened and the caller has entered the acknowledgement wait.
+    /// Diagnostic/test seam only. A non-zero value means either a published
+    /// snapshot is waiting for installation or a stop outcome is being polled;
+    /// in both cases the caller has passed the initial state check.
     #[doc(hidden)]
     #[must_use]
     pub fn policy_waiter_count(&self) -> usize {
         self.policy.waiters.load(Ordering::SeqCst)
+    }
+
+    /// Waits for an in-progress stop to resolve into a terminal state.
+    ///
+    /// The close may not have latched its outcome yet when the stopping flag is
+    /// observed. Poll the same bounded budget and prefer the fatal close over
+    /// the normal stop. Timeout is Stopped: a stopping pipeline cannot install
+    /// a new snapshot.
+    fn wait_for_stop_outcome(&self) -> Result<(), DataPathError> {
+        let deadline = Instant::now() + POLICY_ACK_TIMEOUT;
+        let mut live = self.policy.lock();
+        loop {
+            if self.state.is_failed() {
+                return Err(DataPathError::CloseFailed);
+            }
+            if live.thread_ended {
+                return Err(DataPathError::Stopped);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(DataPathError::Stopped);
+            }
+            let wait = (deadline - now).min(Duration::from_millis(25));
+            let (guard, _) = self
+                .policy
+                .changed
+                .wait_timeout(live, wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            live = guard;
+        }
     }
 
     /// Waits for the packet thread to install a published generation.
@@ -890,12 +927,19 @@ impl DataPathControl {
             if self.state.is_failed() {
                 return Err(DataPathError::CloseFailed);
             }
-            if live.thread_ended || self.state.is_stopping() {
+            if live.thread_ended {
                 return Err(DataPathError::Stopped);
             }
             let now = Instant::now();
             if now >= deadline {
-                return Ok(());
+                // A normal idle recv leaves the snapshot published and
+                // pending. If a stop is in progress, there is no live pipeline
+                // left to install it, so report Stopped instead.
+                return if self.state.is_stopping() {
+                    Err(DataPathError::Stopped)
+                } else {
+                    Ok(())
+                };
             }
             let wait = (deadline - now).min(Duration::from_millis(25));
             let (guard, _) = self

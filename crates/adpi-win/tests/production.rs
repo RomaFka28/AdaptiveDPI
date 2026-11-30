@@ -1741,6 +1741,47 @@ fn replace_policy_after_a_failed_close_is_close_failed() {
 }
 
 #[test]
+fn replace_policy_during_a_failing_close_recovers_the_fatal_outcome() {
+    use std::sync::mpsc;
+
+    let mut factory = FakeFactory::new();
+    factory.gate.hold();
+    let close_gate = Arc::new(CloseGate::default());
+    factory.close_gate = Some(Arc::clone(&close_gate));
+    factory.close_outcome = CloseOutcome::Failed;
+    let mut data_path = start_with_factory(&factory, config(), LocalMetrics::new()).expect("start");
+    let control = data_path.control();
+    control.set_policy_snapshot_version(Some(1));
+
+    let stopper = std::thread::spawn(move || data_path.stop());
+    close_gate.wait_entered();
+    assert!(control.is_stopping());
+    assert!(!control.is_failed());
+
+    let (tx, rx) = mpsc::channel();
+    let waiter = control.clone();
+    std::thread::spawn(move || {
+        let result = waiter.replace_policy(replacement_policy(DOMAINS), Some(2));
+        let _ = tx.send(result);
+    });
+    wait_for_policy_waiter(&control);
+
+    close_gate.release();
+    let result = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the early-stopping waiter finishes");
+    stopper.join().expect("stop thread joins");
+    assert!(
+        matches!(result, Err(DataPathError::CloseFailed)),
+        "the fatal close must win over the early stopping flag, got {result:?}"
+    );
+    assert_eq!(control.policy_waiter_count(), 0, "the waiter has left");
+
+    factory.gate.release();
+    factory.log.wait_for("thread.exit");
+}
+
+#[test]
 fn stop_while_a_swap_waits_reports_stopped() {
     use std::sync::mpsc;
 

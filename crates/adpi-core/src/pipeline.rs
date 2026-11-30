@@ -557,16 +557,28 @@ where
 
     /// Заменяет runtime-настройки pipeline, сохраняя flow state и pins.
     ///
-    /// Уже привязанный поток может ссылаться на стратегию, которой нет в
-    /// новом наборе: такая стратегия остаётся в registry, чтобы handshake
-    /// дошёл до конца. Новые потоки её не выберут, потому что selector
-    /// ограничен новым списком кандидатов. Ёмкость и TTL таблицы потоков не
-    /// меняются: она выделена при старте, и подмена конфигурации не должна
-    /// молча пересоздавать live-state.
+    /// Ёмкость и TTL таблицы потоков фиксируются при старте: она уже
+    /// выделена, поэтому входящие значения этих двух полей игнорируются, а
+    /// не создают расхождение между config и live FlowTable.
+    ///
+    /// Стратегия, удалённая из нового набора, остаётся в registry только пока
+    /// на неё ссылается хотя бы один активный pin. Это сохраняет разрешение
+    /// стратегии для pinned-flow (точный профиль всё равно берётся из
+    /// pin snapshot); после освобождения pin следующий swap её уже не
+    /// удерживает. Новые потоки используют только новый набор.
     pub fn replace_config(&mut self, config: PipelineConfig) {
+        let startup_flow_capacity = self.config.flow_capacity;
+        let startup_flow_ttl = self.config.flow_ttl;
         let mut config = config.sanitized();
+        config.flow_capacity = startup_flow_capacity;
+        config.flow_ttl = startup_flow_ttl;
         for old in &self.config.strategies {
-            if !config.strategies.iter().any(|new| new.id == old.id) {
+            let removed = !config.strategies.iter().any(|new| new.id == old.id);
+            let pinned = self
+                .pinned_strategies
+                .values()
+                .any(|strategy| strategy.id == old.id);
+            if removed && pinned {
                 config.strategies.push(old.clone());
             }
         }
@@ -1867,6 +1879,143 @@ mod tests {
         assert!(
             !pipeline.pinned_strategies.contains_key(&first_flow),
             "handshake completion releases the pinned strategy snapshot"
+        );
+    }
+
+    #[test]
+    fn a_removed_strategy_is_retained_only_while_a_pin_references_it() {
+        use std::collections::BTreeMap;
+
+        use crate::selection::{SelectionPolicy, SelectorController};
+
+        let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+        let split = StrategyId::new("split");
+        let other = StrategyId::new("other");
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain.clone(), vec![split.clone()]);
+
+        let first = generate::http_get(generate::ALLOWED_HOST, 1);
+        let (first_syn, first_input) = handshake(first);
+        let first_flow = PacketView::parse(&first_input.bytes, &first_input.addr)
+            .expect("parse")
+            .flow_key();
+        let pinned_retry = generate::http_get(generate::ALLOWED_HOST, 2);
+        let (pinned_syn, pinned_input) = handshake(pinned_retry);
+        let new_flow = with_source_port(generate::http_get(generate::ALLOWED_HOST, 10), 51_516);
+        let (new_syn, new_input) = handshake(new_flow);
+
+        let initial = PipelineConfig {
+            strategies: vec![Strategy::tcp_split(split.clone(), 1).expect("split profile")],
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            initial,
+            FakePacketSource::new([
+                first_syn,
+                first_input,
+                pinned_syn,
+                pinned_input,
+                new_syn,
+                new_input,
+            ]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(SelectorController::new(
+            SelectionPolicy::default(),
+            candidates,
+        ));
+
+        assert!(matches!(
+            pipeline.run_next().expect("first SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.run_next().expect("first ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+
+        pipeline.pending_handshakes.clear();
+        pipeline.flows.remove(&first_flow);
+        let replacement = PipelineConfig {
+            strategies: vec![Strategy::tcp_split(other, 5).expect("other split profile")],
+            ..PipelineConfig::default()
+        };
+        pipeline.replace_config(replacement.clone());
+        assert!(
+            pipeline.config.strategy(&split).is_some(),
+            "the removed strategy is retained while a pin references it"
+        );
+        pipeline
+            .controller_mut()
+            .replace_policy(SelectionPolicy::default(), BTreeMap::new());
+
+        assert!(matches!(
+            pipeline.run_next().expect("pinned SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.run_next().expect("pinned ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+        let sent = pipeline.sink().sent();
+        assert_eq!(
+            tcp_payload_len(&sent[sent.len() - 2]),
+            1,
+            "the pinned flow keeps the old removed profile"
+        );
+
+        assert!(matches!(
+            pipeline.run_next().expect("new SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(
+            matches!(
+                pipeline.run_next().expect("new ClientHello"),
+                PipelineStep::Forwarded(_)
+            ),
+            "a new flow with no candidates goes direct"
+        );
+
+        pipeline.complete_handshake(&first_flow);
+        pipeline.replace_config(replacement);
+        assert!(
+            pipeline.config.strategy(&split).is_none(),
+            "without a pin the removed strategy is no longer retained"
+        );
+    }
+
+    #[test]
+    fn replace_config_preserves_startup_flow_capacity_and_ttl() {
+        let initial = PipelineConfig {
+            flow_capacity: 8,
+            flow_ttl: Duration::from_secs(30),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            initial,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+
+        pipeline.replace_config(PipelineConfig {
+            flow_capacity: 999,
+            flow_ttl: Duration::from_secs(999),
+            handshake_budget: Duration::from_millis(11),
+            ..PipelineConfig::default()
+        });
+
+        assert_eq!(pipeline.config.flow_capacity, 8);
+        assert_eq!(pipeline.config.flow_ttl, Duration::from_secs(30));
+        assert_eq!(
+            pipeline.config.handshake_budget,
+            Duration::from_millis(11),
+            "other runtime settings still update"
         );
     }
 

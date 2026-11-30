@@ -296,6 +296,86 @@ impl DataPathOwner for OpenOwner {
     fn stop(&mut self) {}
 }
 
+#[derive(Clone, Copy)]
+enum NonLiveKind {
+    Failed,
+    Stopped,
+    Closing,
+    Unknown,
+}
+
+impl NonLiveKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Closing => "closing",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+struct NonLiveStatus {
+    kind: NonLiveKind,
+}
+
+impl DataPathStatus for NonLiveStatus {
+    fn is_failed(&self) -> bool {
+        matches!(self.kind, NonLiveKind::Failed)
+    }
+
+    fn is_open(&self) -> bool {
+        false
+    }
+
+    fn is_paused(&self) -> bool {
+        false
+    }
+
+    fn close_outcome(&self) -> Option<CloseOutcome> {
+        match self.kind {
+            NonLiveKind::Failed => Some(CloseOutcome::Failed),
+            NonLiveKind::Stopped => Some(CloseOutcome::Closed),
+            NonLiveKind::Closing | NonLiveKind::Unknown => None,
+        }
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&self) -> CloseOutcome {
+        CloseOutcome::AlreadyClosed
+    }
+
+    fn is_closing(&self) -> bool {
+        matches!(self.kind, NonLiveKind::Closing)
+    }
+
+    #[cfg(windows)]
+    fn replace_policy(
+        &self,
+        _policy: adpi_win::RuntimePolicy,
+        _version: Option<u64>,
+    ) -> Result<(), String> {
+        Err("a non-live pipeline must not receive a policy".to_owned())
+    }
+}
+
+struct NonLiveOwner(NonLiveKind);
+
+impl DataPathOwner for NonLiveOwner {
+    fn status(&self) -> Arc<dyn DataPathStatus> {
+        Arc::new(NonLiveStatus { kind: self.0 })
+    }
+
+    fn stop(&mut self) {}
+}
+
 /// Control surface that reports rules the active policy left direct.
 struct SkippedStatus {
     skipped_rules: Vec<String>,
@@ -676,6 +756,69 @@ fn config_apply_does_not_hold_the_data_path_lock() {
         completed,
         "the candidate applies after a re-entrant status read"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn non_live_attached_pipeline_fails_config_apply_after_the_store_write() {
+    for kind in [
+        NonLiveKind::Failed,
+        NonLiveKind::Stopped,
+        NonLiveKind::Closing,
+        NonLiveKind::Unknown,
+    ] {
+        let label = kind.label();
+        let directory = TestDir::new(&format!("non-live-{label}"));
+        let app =
+            ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+        app.attach_owned_data_path(Box::new(NonLiveOwner(kind)))
+            .expect("data path attaches");
+
+        let candidate = directory.sources("candidate", APPLIED_DOMAINS);
+        let failure = apply(&app, &candidate)
+            .expect_err("a non-live attached pipeline must not look like success");
+        assert_eq!(failure.code, "policy_apply_failed");
+        assert!(
+            failure.message.contains(label),
+            "the error must name the {label} pipeline: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("advanced to version 2"),
+            "the error must say the store advanced: {}",
+            failure.message
+        );
+
+        let listed = dispatch(&app, &request(50, Command::Domains(DomainCommand::List)))
+            .result
+            .expect("domains list succeeds");
+        assert_eq!(listed["domains"], json!(["youtube.com"]));
+        let status_json = App::status(&app).expect("status succeeds");
+        assert_eq!(status_json["pipeline"], json!(label));
+        assert_eq!(status_json["config"]["version"], json!(2));
+        assert_eq!(status_json["applied"], json!(false));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn control_only_config_apply_keeps_the_control_plane_result() {
+    let directory = TestDir::new("control-only-apply");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    app.attach_control_only(Arc::new(OpenStatus::new()))
+        .expect("diagnostic control attaches");
+
+    let candidate = directory.sources("candidate", APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("control-only apply succeeds");
+    assert_eq!(response["scope"], json!("control_plane"));
+    assert_eq!(response["pipeline_attached"], json!(false));
+    assert_eq!(response["applied"], json!(false));
+    assert_eq!(response["store_version"], json!(2));
+
+    let status_json = App::status(&app).expect("status succeeds");
+    assert_eq!(status_json["pipeline"], json!("control_only"));
+    assert_eq!(status_json["config"]["version"], json!(2));
+    assert_eq!(status_json["applied"], json!(false));
 }
 
 #[cfg(windows)]

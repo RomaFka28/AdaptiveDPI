@@ -1588,48 +1588,65 @@ impl App for ServiceApp {
                 let new_version = report.new_version.get();
                 let mut swap_failure: Option<ErrorPayload> = None;
                 #[cfg(windows)]
-                let pipeline_attached = if self.pipeline_report().pipeline == "attached" {
-                    let no_op = new_version == report.old_version.get();
-                    match self.attached_status() {
-                        Some(_) if no_op => {
-                            // An identical candidate leaves the store version
-                            // unchanged. There is no new snapshot to publish;
-                            // equal versions are never accepted as a replace.
-                        }
-                        Some(status) => {
-                            // Lock order: data_path has already been released;
-                            // the control policy lock is taken only here.
-                            match status.replace_policy(runtime_policy, Some(new_version)) {
-                                Ok(()) => {
-                                    // A pending swap that the packet thread has
-                                    // not installed yet must not move the
-                                    // fallback version.
-                                    if status.policy_snapshot().version == Some(new_version) {
-                                        self.record_attached_snapshot_version(Some(new_version));
+                let pipeline_attached = match self.pipeline_report().pipeline {
+                    "attached" => {
+                        let no_op = new_version == report.old_version.get();
+                        match self.attached_status() {
+                            Some(_) if no_op => {
+                                // An identical candidate leaves the store
+                                // version unchanged. There is no new snapshot
+                                // to publish; equal versions are never
+                                // accepted as a replace.
+                            }
+                            Some(status) => {
+                                // Lock order: data_path has already been
+                                // released; the control policy lock is taken
+                                // only here.
+                                match status.replace_policy(runtime_policy, Some(new_version)) {
+                                    Ok(()) => {
+                                        // A pending swap that the packet thread
+                                        // has not installed yet must not move
+                                        // the fallback version.
+                                        if status.policy_snapshot().version == Some(new_version) {
+                                            self.record_attached_snapshot_version(Some(
+                                                new_version,
+                                            ));
+                                        }
+                                    }
+                                    Err(message) => {
+                                        swap_failure = Some(error(
+                                            "policy_apply_failed",
+                                            format!(
+                                                "{message}; the configuration store advanced to version {new_version} but the live pipeline kept its previous policy"
+                                            ),
+                                        ));
                                     }
                                 }
-                                Err(message) => {
-                                    swap_failure = Some(error(
-                                        "policy_apply_failed",
-                                        format!(
-                                            "{message}; the configuration store advanced to version {new_version} but the live pipeline kept its previous policy"
-                                        ),
-                                    ));
-                                }
+                            }
+                            None => {
+                                swap_failure = Some(error(
+                                    "policy_apply_failed",
+                                    format!(
+                                        "the attached data path disappeared during config apply; the configuration store advanced to version {new_version} but no live pipeline received the policy"
+                                    ),
+                                ));
                             }
                         }
-                        None => {
-                            swap_failure = Some(error(
-                                "policy_apply_failed",
-                                format!(
-                                    "the attached data path disappeared during config apply; the configuration store advanced to version {new_version} but no live pipeline received the policy"
-                                ),
-                            ));
-                        }
+                        true
                     }
-                    true
-                } else {
-                    false
+                    // Control-plane-only and detached modes retain their
+                    // existing applied=false response: there is no live packet
+                    // pipeline to publish to, but that is a supported mode.
+                    "not_attached" | "control_only" => false,
+                    state => {
+                        swap_failure = Some(error(
+                            "policy_apply_failed",
+                            format!(
+                                "the data path is {state}; the configuration store advanced to version {new_version} but no live pipeline received the policy"
+                            ),
+                        ));
+                        false
+                    }
                 };
                 #[cfg(not(windows))]
                 let pipeline_attached = false;
