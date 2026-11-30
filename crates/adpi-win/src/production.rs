@@ -68,10 +68,12 @@
 //!
 //! # Resolver
 //!
-//! The composition starts with an empty [InMemoryResolver] as a fail-safe
-//! placeholder. No DNS data is consulted, so a packet whose domain was not
-//! classified from its own handshake stays direct. Wiring the DNS cache into
-//! the resolver is Task 10; this task deliberately does not add a resolver.
+//! The composition installs a [SharedDnsCache] as the pipeline resolver. The
+//! cache starts empty: no DNS query is sent and no system resolver is read, so
+//! a packet whose domain was not classified from its own handshake stays
+//! direct until the control plane publishes a fresh observation. Every
+//! observation is TTL-bounded; an unresolved or IP-literal flow never becomes
+//! transformed traffic.
 //!
 //! # Packet-loop panic
 //!
@@ -90,6 +92,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -99,13 +102,12 @@ use std::time::{Duration, Instant};
 use adpi_config::{
     ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig, SystemClock,
 };
-use adpi_core::resolver::InMemoryResolver;
 use adpi_core::selection::{
     SelectionPolicy, SelectionRuntime, SelectionStatus, SelectorController,
 };
 use adpi_core::{
-    BreakerConfig, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig, PipelineError,
-    PipelineStep, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL,
+    BreakerConfig, Clock, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig,
+    PipelineError, PipelineStep, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL,
 };
 use adpi_model::{DomainName, StrategyId};
 use adpi_strategies::Strategy;
@@ -113,6 +115,7 @@ use adpi_strategies::Strategy;
 use crate::divert::{
     AdapterStats, CloseOutcome, DivertError, WindowsPacketSink, WindowsPacketSource,
 };
+use crate::dns_cache::{SharedDnsCache, DEFAULT_TTL_MS};
 use crate::metrics::LocalMetrics;
 use crate::policy_types::PolicySnapshot;
 use crate::windivert_loader::{load_from_install_root, LoadedWinDivert, LoaderError};
@@ -716,6 +719,8 @@ impl LivePolicyState {
 pub struct DataPathControl {
     state: Arc<DataPathState>,
     policy: Arc<LivePolicyState>,
+    /// TTL-bounded DNS observations shared with the packet thread.
+    resolver: SharedDnsCache,
 }
 
 impl DataPathControl {
@@ -809,6 +814,34 @@ impl DataPathControl {
             version: live.active_version,
             skipped_rules: live.active_skipped_rules.clone(),
         }
+    }
+
+    /// Publishes one TTL-bounded DNS observation for IP-only classification.
+    ///
+    /// The observation is passive evidence: it never overrides a Host or SNI
+    /// that the packet itself carries, an IP-literal authority keeps the
+    /// security-review direct rule, and a flow without a fresh observation
+    /// stays direct. The entry expires after `ttl`, capped by
+    /// [`crate::dns_cache::MAX_OBSERVATION_TTL_MS`]. Returns false when `ttl`
+    /// is zero and nothing was stored.
+    ///
+    /// No network call is made here: the caller supplies what DNS already
+    /// answered. This is the seam for a DNS observation source; the default
+    /// composition publishes nothing, so behavior is unchanged until one is
+    /// wired.
+    pub fn observe_dns(&self, ip: IpAddr, domain: DomainName, ttl: Duration) -> bool {
+        let now_ms = SystemClock::new().wall_clock_ms();
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        self.resolver.observe(ip, domain, ttl_ms, now_ms)
+    }
+
+    /// Returns the number of stored DNS observations, stale ones included.
+    ///
+    /// Diagnostic only: stale entries are ignored by the resolver even before
+    /// they are purged.
+    #[must_use]
+    pub fn dns_observation_count(&self) -> usize {
+        self.resolver.len()
     }
 
     /// Returns the last published adaptive-selection snapshot.
@@ -1250,9 +1283,13 @@ where
         }
     };
     let live = Arc::new(LivePolicyState::new(policy));
+    // The cache is shared, but empty at startup: the packet thread only reads
+    // it and the control plane only publishes explicit observations.
+    let resolver = SharedDnsCache::new(DEFAULT_TTL_MS);
     let control = DataPathControl {
         state: Arc::clone(&state),
         policy: Arc::clone(&live),
+        resolver: resolver.clone(),
     };
     let OpenedAdapter {
         source,
@@ -1262,6 +1299,7 @@ where
     let shutdown = Arc::clone(&state);
     let hook = factory.packet_thread_hook();
     let job_live = Arc::clone(&live);
+    let resolver = control.resolver.clone();
     let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
         // The whole body is guarded: controller/pipeline construction happens
         // before run_packet_loop's own catch, and a panic there must not leave
@@ -1293,7 +1331,7 @@ where
                 sink,
                 SystemClock::new(),
                 metrics,
-                InMemoryResolver::new(),
+                resolver,
             )
             .with_controller(controller);
             job_live.mark_applied(generation, version, skipped_rules);
@@ -1354,7 +1392,7 @@ fn run_packet_loop<Source, Sink>(
         Sink,
         SystemClock,
         LocalMetrics,
-        InMemoryResolver,
+        SharedDnsCache,
         SelectorController,
     >,
     state: &DataPathState,
@@ -1436,7 +1474,7 @@ fn apply_pending_policy<Source, Sink>(
         Sink,
         SystemClock,
         LocalMetrics,
-        InMemoryResolver,
+        SharedDnsCache,
         SelectorController,
     >,
     live: &LivePolicyState,
@@ -1916,6 +1954,7 @@ mod tests {
         let control = super::DataPathControl {
             state,
             policy: Arc::clone(&live),
+            resolver: crate::dns_cache::SharedDnsCache::default(),
         };
 
         {
@@ -1988,6 +2027,7 @@ mod tests {
         let control = super::DataPathControl {
             state,
             policy: Arc::clone(&live),
+            resolver: crate::dns_cache::SharedDnsCache::default(),
         };
         control.set_policy_snapshot_version(Some(1));
 
@@ -2025,7 +2065,6 @@ mod tests {
         use std::time::Duration;
 
         use adpi_core::pipeline::{Pipeline, PipelineConfig};
-        use adpi_core::resolver::InMemoryResolver;
         use adpi_core::selection::{SelectionPolicy, SelectorController};
         use adpi_core::testing::{FakePacketSink, FakePacketSource};
         use adpi_core::Controller;
@@ -2076,7 +2115,7 @@ mod tests {
             FakePacketSink::new(),
             super::SystemClock::new(),
             LocalMetrics::new(),
-            InMemoryResolver::new(),
+            crate::dns_cache::SharedDnsCache::default(),
         )
         .with_controller(controller);
 
@@ -2171,6 +2210,7 @@ mod tests {
             let control = super::DataPathControl {
                 state,
                 policy: Arc::clone(&live),
+                resolver: crate::dns_cache::SharedDnsCache::default(),
             };
             (control, live)
         }

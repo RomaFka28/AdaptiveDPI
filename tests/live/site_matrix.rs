@@ -768,3 +768,319 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 10 — real outbound TCP 80/443 live harness
+// ---------------------------------------------------------------------------
+//
+// The tests below are ignored and env-gated on purpose. The default and CI
+// runs compile them but never open a socket: `#[ignore]` keeps them out of a
+// normal run, and `require_live` refuses to proceed unless the operator sets
+// `ADPI_LIVE_SITE_MATRIX=1` for an approved window. A normal run therefore
+// proves the matrix shape only; real capture evidence is deferred until the
+// approved window.
+//
+// The harness captures the exact bytes it sends to each allowlisted target and
+// classifies them with the production parser. It never stores a response body,
+// a header, a cookie or a token: only the sent request bytes and a coarse
+// outcome leave the check.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use adpi_core::resolver::InMemoryResolver;
+use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+use adpi_core::{classify_payload, Pipeline, PipelineConfig, PipelineStep, HTTP_PORT, TLS_PORT};
+use adpi_model::DomainName;
+
+#[allow(dead_code)]
+#[path = "../fixtures/generate.rs"]
+mod generate;
+
+/// Explicit live-run opt-in. Without it the live tests fail instead of passing.
+pub const LIVE_GATE_ENV: &str = "ADPI_LIVE_SITE_MATRIX";
+
+/// Upper bound for a live connect, write and read.
+const LIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Response bytes read only to make the exchange a real round trip.
+const LIVE_READ_LIMIT: usize = 512;
+
+/// Why a live exchange did not produce a real server response.
+///
+/// A successful live check requires at least one byte back. EOF, a timeout, a
+/// reset and every other I/O error are failures: an ignored test that "passes"
+/// because the server closed the connection proves nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseError {
+    /// The peer closed the connection without sending any byte.
+    Eof,
+    /// The read timed out or would block.
+    Timeout,
+    /// The peer reset, aborted or broke the connection.
+    Reset,
+    /// Any other I/O failure.
+    Io(std::io::ErrorKind),
+}
+
+impl fmt::Display for ResponseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => formatter.write_str("the peer closed the connection without a response"),
+            Self::Timeout => formatter.write_str("the response read timed out"),
+            Self::Reset => formatter.write_str("the peer reset the connection"),
+            Self::Io(kind) => write!(formatter, "the response read failed ({kind:?})"),
+        }
+    }
+}
+
+/// Requires a bounded, non-empty response from one real exchange.
+///
+/// The returned count is the number of bytes read into the caller's bounded
+/// buffer; the bytes themselves are never returned, stored or logged. Zero
+/// bytes is EOF, not success.
+fn accepted_response(read: std::io::Result<usize>) -> Result<usize, ResponseError> {
+    match read {
+        Ok(0) => Err(ResponseError::Eof),
+        Ok(received) => Ok(received),
+        Err(error) => Err(match error.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ResponseError::Timeout,
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe => ResponseError::Reset,
+            kind => ResponseError::Io(kind),
+        }),
+    }
+}
+
+/// Returns Ok only when the operator explicitly enabled the live harness.
+fn live_gate() -> Result<(), String> {
+    match std::env::var(LIVE_GATE_ENV).as_deref() {
+        Ok("1") => Ok(()),
+        _ => Err(format!(
+            "live site matrix is gated: set {LIVE_GATE_ENV}=1 inside an approved window; a missing opt-in is not a pass"
+        )),
+    }
+}
+
+/// Fails loudly when the live harness was not explicitly enabled.
+fn require_live() {
+    if let Err(reason) = live_gate() {
+        panic!("{reason}");
+    }
+}
+
+/// Opens a real TCP connection to a matrix host.
+fn open(host: &str, port: u16) -> TcpStream {
+    let addresses = (host, port).to_socket_addrs().unwrap_or_else(|error| {
+        panic!("resolve {host}:{port} failed: {error}");
+    });
+    let mut last_error = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, LIVE_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(LIVE_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(LIVE_TIMEOUT));
+                return stream;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    panic!(
+        "connect {host}:{port} failed: {}",
+        last_error.map_or_else(|| "no address".to_owned(), |error| error.to_string())
+    );
+}
+
+/// Sends one real request and returns the exact bytes sent.
+///
+/// The response is read with a bound and dropped: only the fact that a real
+/// round trip happened is used, never the server content.
+fn exchange(host: &str, port: u16, request: &[u8]) -> Vec<u8> {
+    let mut stream = open(host, port);
+    stream
+        .write_all(request)
+        .unwrap_or_else(|error| panic!("write {host}:{port} failed: {error}"));
+    stream
+        .flush()
+        .unwrap_or_else(|error| panic!("flush {host}:{port} failed: {error}"));
+    let mut response = [0u8; LIVE_READ_LIMIT];
+    // A real exchange must return at least one byte. The buffer is bounded and
+    // the bytes are discarded: only the fact that the server answered counts.
+    let received = accepted_response(stream.read(&mut response))
+        .unwrap_or_else(|error| panic!("read {host}:{port} failed: {error}"));
+    debug_assert!(received > 0 && received <= LIVE_READ_LIMIT);
+    request.to_vec()
+}
+
+/// Minimal HTTP/1.1 Host request used by the live harness.
+fn http_request(host: &str) -> Vec<u8> {
+    format!(
+        "HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: AdaptiveDPI-live-check\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// Returns the matrix site whose allowlist domain covers `domain`.
+fn matrix_site(domain: &str) -> Option<SiteId> {
+    SiteId::ALL.into_iter().find(|site| {
+        let allowed = site.allowlist_domain();
+        domain == allowed || domain.ends_with(&format!(".{allowed}"))
+    })
+}
+
+#[test]
+fn non_target_domains_are_outside_the_live_allowlist_matrix() {
+    for host in ["unlisted.example.net", "cdn.example.org"] {
+        let request = http_request(host);
+        let classified = classify_payload(HTTP_PORT, &request);
+        assert_eq!(
+            classified.domain().map(DomainName::as_str),
+            Some(host),
+            "the parser must classify the non-target request before the direct decision"
+        );
+        assert_eq!(
+            matrix_site(host),
+            None,
+            "a non-target domain must stay outside the allowlist matrix"
+        );
+    }
+}
+
+#[test]
+#[ignore = "live network: real TLS/HTTP to the four targets; needs ADPI_LIVE_SITE_MATRIX=1"]
+fn live_tls_sni_and_http_host_classify_every_target() {
+    require_live();
+    for site in SiteId::ALL {
+        let host = site.allowlist_domain();
+        assert_eq!(matrix_site(host), Some(site), "the matrix covers {host}");
+
+        let tls = exchange(host, TLS_PORT, &generate::tls_client_hello_payload(host));
+        let tls_classification = classify_payload(TLS_PORT, &tls);
+        assert_eq!(
+            tls_classification.domain().map(DomainName::as_str),
+            Some(host),
+            "{} TLS SNI",
+            site.display_name()
+        );
+        assert_eq!(
+            tls_classification.evidence,
+            adpi_core::ClassificationEvidence::TlsSni,
+            "{} must be classified from the real ClientHello",
+            site.display_name()
+        );
+
+        let http = exchange(host, HTTP_PORT, &http_request(host));
+        let http_classification = classify_payload(HTTP_PORT, &http);
+        assert_eq!(
+            http_classification.domain().map(DomainName::as_str),
+            Some(host),
+            "{} HTTP Host",
+            site.display_name()
+        );
+        assert_eq!(
+            http_classification.evidence,
+            adpi_core::ClassificationEvidence::HttpHost,
+            "{} must be classified from the real Host header",
+            site.display_name()
+        );
+    }
+}
+
+#[test]
+#[ignore = "live matrix behaviour: needs ADPI_LIVE_SITE_MATRIX=1; uses synthetic captured bytes only"]
+fn live_preexisting_and_interrupted_flows_stay_direct() {
+    require_live();
+
+    // A connection that started before capture: the first captured segment is
+    // post-handshake TLS application data, so no SNI is present.
+    let preexisting =
+        generate::tcp_packet(443, 4_000, 0x18, b"\x17\x03\x03\x00\x10application-data");
+
+    // The sniffed stream began in the middle of a ClientHello, so the prefix is
+    // an incomplete handshake.
+    let hello = generate::tls_client_hello_payload("discord.com");
+    let interrupted = generate::tcp_packet(443, 7_000, 0x18, &hello[..8]);
+
+    let expected_preexisting = preexisting.clone();
+    let expected_interrupted = interrupted.clone();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new([preexisting, interrupted]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(expected_preexisting.clone()),
+        "a pre-existing flow must fail open and stay direct"
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(expected_interrupted.clone()),
+        "an interrupted handshake must fail open and stay direct"
+    );
+    assert_eq!(
+        pipeline.sink().sent(),
+        &[expected_preexisting, expected_interrupted],
+        "both flows must be reinjected byte-identically"
+    );
+}
+
+#[cfg(test)]
+mod live_response_tests {
+    use super::{accepted_response, ResponseError};
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn zero_byte_eof_is_not_a_response() {
+        assert_eq!(accepted_response(Ok(0)), Err(ResponseError::Eof));
+    }
+
+    #[test]
+    fn would_block_and_timed_out_are_timeouts() {
+        assert_eq!(
+            accepted_response(Err(Error::from(ErrorKind::WouldBlock))),
+            Err(ResponseError::Timeout)
+        );
+        assert_eq!(
+            accepted_response(Err(Error::from(ErrorKind::TimedOut))),
+            Err(ResponseError::Timeout)
+        );
+    }
+
+    #[test]
+    fn reset_and_aborted_connections_are_resets() {
+        assert_eq!(
+            accepted_response(Err(Error::from(ErrorKind::ConnectionReset))),
+            Err(ResponseError::Reset)
+        );
+        assert_eq!(
+            accepted_response(Err(Error::from(ErrorKind::ConnectionAborted))),
+            Err(ResponseError::Reset)
+        );
+        assert_eq!(
+            accepted_response(Err(Error::from(ErrorKind::BrokenPipe))),
+            Err(ResponseError::Reset)
+        );
+    }
+
+    #[test]
+    fn any_other_io_error_stays_an_io_failure() {
+        let error = Error::from(ErrorKind::UnexpectedEof);
+        assert_eq!(
+            accepted_response(Err(error)),
+            Err(ResponseError::Io(ErrorKind::UnexpectedEof))
+        );
+    }
+
+    #[test]
+    fn one_or_more_response_bytes_are_accepted() {
+        assert_eq!(accepted_response(Ok(1)), Ok(1));
+        assert_eq!(accepted_response(Ok(512)), Ok(512));
+    }
+}
