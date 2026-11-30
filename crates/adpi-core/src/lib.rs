@@ -48,7 +48,8 @@ pub use scoring::{
     WILSON_Z,
 };
 pub use selection::{
-    SelectionPolicy, Selector, SelectorController, DEFAULT_DOMAIN_CAPACITY, DEFAULT_DOMAIN_TTL,
+    DomainSelection, SelectionPolicy, SelectionRuntime, SelectionStatus, Selector,
+    SelectorController, SwitchReason, DEFAULT_DOMAIN_CAPACITY, DEFAULT_DOMAIN_TTL,
     DEFAULT_HYSTERESIS, DEFAULT_MIN_DWELL,
 };
 pub use traits::{

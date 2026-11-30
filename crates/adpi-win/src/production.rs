@@ -100,7 +100,9 @@ use adpi_config::{
     ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig, SystemClock,
 };
 use adpi_core::resolver::InMemoryResolver;
-use adpi_core::selection::{SelectionPolicy, SelectorController};
+use adpi_core::selection::{
+    SelectionPolicy, SelectionRuntime, SelectionStatus, SelectorController,
+};
 use adpi_core::{
     BreakerConfig, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig, PipelineError,
     PipelineStep,
@@ -217,12 +219,12 @@ impl std::error::Error for DataPathError {
 /// plane replaces this snapshot at runtime through
 /// [DataPathControl::replace_policy].
 ///
-/// # Deferred: auto_switch
+/// # auto_switch is not part of the snapshot
 ///
-/// service.limits.auto_switch is intentionally not carried in this snapshot.
-/// Task 12 must consult it before recording handshake outcomes and keep
-/// automatic strategy switching disabled until then; this task does not change
-/// selection behaviour.
+/// service.limits.auto_switch is intentionally not carried here. The selector
+/// starts with outcome recording disabled and the control plane enables it only
+/// through [DataPathControl::set_auto_switch], an explicit admin command. A
+/// config apply therefore cannot silently turn adaptive switching on.
 #[derive(Clone, Debug)]
 pub struct RuntimePolicy {
     /// Flow table, handshake budget and strategy registry for the pipeline.
@@ -631,6 +633,12 @@ struct LivePolicy {
 struct LivePolicyState {
     inner: Mutex<LivePolicy>,
     changed: Condvar,
+    /// Shared selector snapshot and the explicit auto_switch gate.
+    ///
+    /// It lives beside the policy because the controller is constructed in the
+    /// packet thread, while status and the admin command come from the control
+    /// plane. The runtime is the only shared mutable selection state.
+    selection: Arc<SelectionRuntime>,
     /// Number of callers committed to wait for a published snapshot.
     ///
     /// Publication happens before this counter is incremented, so a non-zero
@@ -655,6 +663,7 @@ impl LivePolicyState {
             }),
             changed: Condvar::new(),
             waiters: AtomicUsize::new(0),
+            selection: Arc::new(SelectionRuntime::new()),
         }
     }
 
@@ -800,6 +809,37 @@ impl DataPathControl {
             version: live.active_version,
             skipped_rules: live.active_skipped_rules.clone(),
         }
+    }
+
+    /// Returns the last published adaptive-selection snapshot.
+    ///
+    /// Values come from the packet thread's controller through the shared
+    /// runtime: active strategy, last switch reason and the auto_switch gate.
+    /// Before any decision the domain list is empty, which is the honest state
+    /// rather than a fabricated strategy.
+    #[must_use]
+    pub fn selection_status(&self) -> SelectionStatus {
+        self.policy.selection.status()
+    }
+
+    /// Enables or disables automatic outcome recording for the selector.
+    ///
+    /// This is an explicit administrative control, not part of
+    /// [RuntimePolicy]: config apply cannot turn adaptive switching on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [DataPathError::CloseFailed] when the data path is fatally
+    /// degraded and [DataPathError::Stopped] after [DataPath::stop].
+    pub fn set_auto_switch(&self, enabled: bool) -> Result<(), DataPathError> {
+        if self.state.is_failed() {
+            return Err(DataPathError::CloseFailed);
+        }
+        if self.state.is_stopping() {
+            return Err(DataPathError::Stopped);
+        }
+        self.policy.selection.set_auto_switch(enabled);
+        Ok(())
     }
 
     /// Replaces policy, version and skipped rules as one atomic snapshot.
@@ -1239,10 +1279,11 @@ where
                     live.policy.clone(),
                 )
             };
-            let controller = SelectorController::with_metrics(
+            let controller = SelectorController::with_metrics_and_runtime(
                 policy.selection,
                 policy.candidates,
                 Arc::new(metrics.clone()),
+                Arc::clone(&job_live.selection),
             );
             // Fail-safe resolver placeholder: no DNS data is consulted, so an
             // unclassified flow stays direct until Task 10 wires the DNS cache.
@@ -1427,9 +1468,8 @@ fn apply_pending_policy<Source, Sink>(
 /// Returns [DataPathError::Policy] when an enabled strategy cannot be built.
 ///
 /// service.limits.auto_switch is deliberately not applied here: see
-/// [RuntimePolicy] and Task 12. The selector always keeps its adaptive policy,
-/// but automatic switching must stay gated until Task 12 consults the flag
-/// before recording handshake outcomes.
+/// [RuntimePolicy]. The selector always keeps its adaptive policy, but outcome
+/// recording stays behind the explicit admin gate on [DataPathControl].
 pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, DataPathError> {
     let service = &bundle.service;
     let strategies = build_strategy_registry(&bundle.strategies)?;
@@ -2053,5 +2093,63 @@ mod tests {
             Decision::Apply(fake),
             "a new flow uses the new candidates"
         );
+    }
+
+    #[test]
+    fn data_path_control_shares_the_auto_switch_gate_with_selection_status() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use adpi_core::selection::SelectionPolicy;
+        use adpi_core::PipelineConfig;
+
+        use super::RuntimePolicy;
+        use crate::divert::CloseOutcome;
+        use crate::metrics::LocalMetrics;
+
+        use super::AdapterHandle;
+
+        #[derive(Debug)]
+        struct TestHandle;
+
+        impl AdapterHandle for TestHandle {
+            fn close(&self) -> CloseOutcome {
+                CloseOutcome::Closed
+            }
+
+            fn is_open(&self) -> bool {
+                true
+            }
+        }
+
+        let policy = RuntimePolicy {
+            pipeline: PipelineConfig::default(),
+            selection: SelectionPolicy::default(),
+            candidates: BTreeMap::new(),
+            skipped_rules: Vec::new(),
+        };
+        let state = Arc::new(super::DataPathState::new(
+            Arc::new(TestHandle),
+            LocalMetrics::new(),
+        ));
+        let live = Arc::new(super::LivePolicyState::new(policy));
+        let control = super::DataPathControl {
+            state,
+            policy: Arc::clone(&live),
+        };
+
+        assert!(!control.selection_status().auto_switch);
+        control
+            .set_auto_switch(true)
+            .expect("an open data path accepts the admin gate");
+        assert!(control.selection_status().auto_switch);
+        assert!(
+            live.selection.auto_switch(),
+            "the packet thread must observe the same atomic gate"
+        );
+        control
+            .set_auto_switch(false)
+            .expect("the gate can be disabled explicitly");
+        assert!(!control.selection_status().auto_switch);
     }
 }

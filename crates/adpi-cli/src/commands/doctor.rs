@@ -31,6 +31,21 @@ pub fn render_text(report: &DoctorReport) -> String {
     ] {
         text.push_str(&format!("{label}: {status} ({summary})\n"));
     }
+    if let Some(selection) = &report.selection {
+        text.push_str(&format!(
+            "selection: auto_switch={}\n",
+            selection.auto_switch
+        ));
+        for domain in &selection.domains {
+            text.push_str(&format!(
+                "  {}: strategy={} last_switch_reason={} switches={}\n",
+                domain.domain,
+                domain.active_strategy.as_deref().unwrap_or("direct"),
+                domain.last_switch_reason.as_deref().unwrap_or("none"),
+                domain.switches,
+            ));
+        }
+    }
     text.push_str(&format!("verdict: {}\n", report.verdict()));
     text
 }

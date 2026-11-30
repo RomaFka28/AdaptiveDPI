@@ -384,6 +384,16 @@ fn unsafe_mvp_settings_are_rejected() {
         ValidationCode::UnsafeAutoSwitch,
         "limits.auto_switch",
     );
+    let message = error
+        .issues()
+        .iter()
+        .find(|issue| issue.code() == ValidationCode::UnsafeAutoSwitch)
+        .map(|issue| issue.message())
+        .unwrap_or_default();
+    assert!(
+        message.contains("auto-switch enable"),
+        "the config gate must name the explicit admin command: {message}"
+    );
 
     let service = SERVICE.replace("mode = \"automatic\"", "mode = \"manual\"");
     let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();

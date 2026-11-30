@@ -53,6 +53,15 @@ pub enum Command {
     Pause,
     /// Выключить maintenance direct mode.
     Resume,
+    /// Включить или выключить автоматическую запись handshake-исходов.
+    ///
+    /// Это явный административный переключатель селектора; RuntimePolicy его
+    /// не несёт, поэтому config apply не включает адаптацию молча.
+    #[serde(rename = "auto-switch")]
+    AutoSwitch {
+        /// True включает автоматические смены стратегий.
+        enabled: bool,
+    },
     /// Проверить стратегию для домена.
     Probe(String),
     /// Последние строки локального лога.
@@ -95,6 +104,11 @@ impl Command {
                     "log-tail" => LogTailWire::deserialize(value)
                         .map(|wire| Self::LogTail { lines: wire.lines })
                         .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
+                    "auto-switch" => AutoSwitchWire::deserialize(value)
+                        .map(|wire| Self::AutoSwitch {
+                            enabled: wire.enabled,
+                        })
+                        .map_err(|error| ProtocolError::InvalidCommandShape(error.to_string())),
                     _ => Err(ProtocolError::UnknownCommand),
                 }
             }
@@ -118,6 +132,11 @@ impl<'de> Deserialize<'de> for Command {
 #[derive(Deserialize)]
 struct LogTailWire {
     lines: u32,
+}
+
+#[derive(Deserialize)]
+struct AutoSwitchWire {
+    enabled: bool,
 }
 
 /// Запрос CLI к сервису.

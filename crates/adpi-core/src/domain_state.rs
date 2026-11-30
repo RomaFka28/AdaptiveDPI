@@ -15,7 +15,7 @@ use adpi_model::{Decision, DomainName, StrategyId};
 
 use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, SwitchBudget};
 use crate::scoring::{AttemptOutcome, StrategyScore};
-use crate::selection::SelectionPolicy;
+use crate::selection::{SelectionPolicy, SwitchReason};
 
 /// Проба, которой владеет конкретный поток.
 ///
@@ -41,6 +41,7 @@ pub struct DomainState {
     current: Option<StrategyId>,
     scores: BTreeMap<StrategyId, StrategyScore>,
     last_switch: Duration,
+    last_switch_reason: Option<SwitchReason>,
     last_probe: Duration,
     budget: SwitchBudget,
     breaker_config: BreakerConfig,
@@ -75,6 +76,7 @@ impl DomainState {
             current,
             scores,
             last_switch: now,
+            last_switch_reason: None,
             last_probe: now,
             budget: SwitchBudget::new(
                 policy.max_switches_per_domain_per_hour,
@@ -162,6 +164,15 @@ impl DomainState {
     #[must_use]
     pub const fn last_switch(&self) -> Duration {
         self.last_switch
+    }
+
+    /// Возвращает причину последней настоящей смены стратегии.
+    ///
+    /// None означает, что адаптивных смен ещё не было: начальный кандидат и
+    /// починка списка после config apply сменой не считаются.
+    #[must_use]
+    pub const fn last_switch_reason(&self) -> Option<SwitchReason> {
+        self.last_switch_reason
     }
 
     /// Возвращает true, когда breaker запрещает указанную стратегию.
@@ -557,6 +568,11 @@ impl DomainState {
         self.current = Some(best.clone());
         self.switches = self.switches.saturating_add(1);
         self.last_switch = now;
+        self.last_switch_reason = Some(if recovering {
+            SwitchReason::BreakerRecovery
+        } else {
+            SwitchReason::SustainedAdvantage
+        });
         if half_open {
             self.probe_deadlines.insert(
                 best.clone(),

@@ -558,6 +558,32 @@ impl FailOpenCheck {
     }
 }
 
+/// Состояние адаптивного выбора в отчёте doctor.
+///
+/// None в [DoctorReport] означает, что data path не прикреплён и наблюдать
+/// активную стратегию нечего. Локальный doctor без IPC тоже не выдумывает
+/// выбор: он возвращает None.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionCheck {
+    /// Явный административный переключатель автоматических смен.
+    pub auto_switch: bool,
+    /// Активная стратегия и причина последней смены по доменам.
+    pub domains: Vec<SelectionDomainCheck>,
+}
+
+/// Активная стратегия одного домена для doctor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionDomainCheck {
+    /// Канонический домен.
+    pub domain: String,
+    /// Активная стратегия; None означает direct или отсутствие выбора.
+    pub active_strategy: Option<String>,
+    /// Машинное имя причины последней смены.
+    pub last_switch_reason: Option<String>,
+    /// Число настоящих смен стратегии.
+    pub switches: u64,
+}
+
 /// Полный отчёт doctor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -571,6 +597,9 @@ pub struct DoctorReport {
     pub conflicts: ConflictReport,
     /// Состояние fail-open.
     pub fail_open: FailOpenCheck,
+    /// Активная стратегия и причина последней смены, когда data path прикреплён.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionCheck>,
 }
 
 impl DoctorReport {
@@ -634,6 +663,7 @@ pub fn run(probes: &dyn DoctorProbes) -> DoctorReport {
         config: config.check,
         conflicts: probes.conflicts(),
         fail_open: probes.fail_open(service, config.queue_capacity),
+        selection: None,
     }
 }
 

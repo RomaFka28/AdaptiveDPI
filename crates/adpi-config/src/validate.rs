@@ -227,7 +227,7 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             issues,
             ValidationCode::UnsafeAutoSwitch,
             "service.limits.auto_switch",
-            "automatic strategy switching is disabled until a separate command enables it",
+            "automatic strategy switching is enabled only by an explicit admin 'auto-switch enable' command, never by configuration",
         );
     }
     if limits.updates.mode != UpdateMode::Automatic
