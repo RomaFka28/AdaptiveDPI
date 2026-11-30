@@ -98,6 +98,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "adpi-window"
+version = "0.1.0"
+dependencies = [
+ "adpi-win",
+ "serde",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

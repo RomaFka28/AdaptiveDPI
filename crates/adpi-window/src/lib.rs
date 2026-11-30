@@ -1,0 +1,74 @@
+//! Phase-1 live window orchestrator for AdaptiveDPI.
+//!
+//! The crate prepares and, in `live` mode, runs one controlled maintenance
+//! window around the prebuilt `adpi-cli` binary:
+//!
+//! 1. strict argument and environment validation;
+//! 2. read-only preflight (hashes, absolute paths outside the repository,
+//!    elevation only for `live`, current WinDivert state);
+//! 3. exclusive protected staging with CreateNew evidence writes;
+//! 4. install/start/stop/uninstall through a narrow command seam;
+//! 5. one probe process inside a Windows job object with
+//!    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, a bounded wait and job-accounting
+//!    verification;
+//! 6. pending evidence that is renamed to final only after successful cleanup.
+//!
+//! Phase 1 deliberately contains no network checks and no automatic repair of
+//! a changed foreign WinDivert state: a mismatch is recorded and the window
+//! fails closed. Real driver, SCM and elevation paths stay behind the approved
+//! live window; the default test suite uses fakes, temporary files and
+//! harmless child processes.
+//!
+//! `unsafe` is denied crate-wide and allowed only in the modules that call
+//! Win32 directly.
+
+#![deny(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod cli;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod elevation;
+pub mod evidence;
+#[allow(unsafe_code)]
+pub mod hash;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod job;
+pub mod orchestrator;
+pub mod probe;
+pub mod spec;
+pub mod state;
+pub mod text;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod windivert_scm;
+
+pub use cli::{CliError, CliOutcome, CliRunner, CliStep, ProcessCliRunner};
+#[cfg(windows)]
+pub use elevation::TokenElevation;
+#[cfg(windows)]
+pub use evidence::ProtectedStaging;
+pub use evidence::{
+    Counters, Evidence, EvidenceError, EvidenceStore, JournalStep, Outcome, StagingFactory,
+    Transition, EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE, EVIDENCE_SCHEMA_VERSION,
+};
+pub use hash::FileHasher;
+#[cfg(windows)]
+pub use hash::{random_nonce, CngHasher};
+#[cfg(windows)]
+pub use job::JobProbeRunner;
+pub use orchestrator::{
+    run_live, run_preflight, ElevationCheck, LiveError, LiveOutcome, Ports, PreflightError,
+    PreflightReport,
+};
+pub use probe::{ProbeReport, ProbeRequest, ProbeRunner};
+pub use spec::{
+    discover_repository_root, parse, ArgError, Invocation, Mode, WindowSpec, COMMIT_HEX_LEN,
+    ENV_PREFIX, HASH_HEX_LEN, MAX_COMMAND_TIMEOUT_MS, MAX_WINDOW_ID_BYTES, MIN_COMMAND_TIMEOUT_MS,
+    MIN_PROBE_TIMEOUT_MS, NONCE_HEX_LEN,
+};
+pub use state::{StateReader, WindivertState};
+pub use text::sanitize;
+#[cfg(windows)]
+pub use windivert_scm::ScmStateReader;

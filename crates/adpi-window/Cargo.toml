@@ -1,0 +1,29 @@
+[package]
+name = "adpi-window"
+description = "Phase-1 live window orchestrator for AdaptiveDPI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+adpi-win = { path = "../adpi-win" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Job object, SCM query, CNG hashing and token elevation calls. The same
+# windows-sys version is already pinned by adpi-win; this target enables only
+# the namespaces this binary calls directly.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

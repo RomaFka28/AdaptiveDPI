@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/adpi-model", "crates/adpi-core", "crates/adpi-packet", "crates/adpi-config", "crates/adpi-win", "crates/adpi-strategies", "crates/adpi-ipc", "crates/adpi-service", "crates/adpi-cli"]
+members = ["crates/adpi-model", "crates/adpi-core", "crates/adpi-packet", "crates/adpi-config", "crates/adpi-win", "crates/adpi-strategies", "crates/adpi-ipc", "crates/adpi-service", "crates/adpi-cli", "crates/adpi-window"]
 
 [workspace.package]
 version = "0.1.0"
