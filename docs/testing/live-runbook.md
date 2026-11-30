@@ -551,6 +551,9 @@ budget_seconds=<1..900>
 adapter=<реальный адаптер> owner_of_session=<роль оператора>
 ```
 
+Бюджет по умолчанию, когда `ADPI_SOAK_SECONDS` не задан, — 600 с. Бюджет
+120 с не покрывает пять journey, две control-пробы и накладные расходы.
+
 window_id, operator, config_version, filter_id — только токены из
 [A-Za-z0-9._-], не длиннее 128 символов; слова bearer, token, secret, cookie,
 password, credential, authorization, session отклоняются. candidate_commit —
@@ -684,11 +687,11 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
      if (-not (Get-Counter -ListSet $procSetName -ErrorAction SilentlyContinue)) { throw 'metrics_unavailable: Process counter set missing' }
      $counter = "\$procSetName(adpi-service)\$cpuName"
    }
-   $cpuJob = Start-Job -ScriptBlock {
-     param($c)
-     (Get-Counter -Counter $c -MaxSamples 30 -SampleInterval 1 -ErrorAction Stop).CounterSamples |
-       Measure-Object -Property CookedValue -Maximum
-   } -ArgumentList $counter
+   # По одному sample на итерацию, только внутри цикла: -MaxSamples 1 не
+   # продолжает выборку после шага. Фоновый -MaxSamples 30 занял бы 30 с на
+   # каждый шаг и вместе с пятью journey не уложился бы в бюджет.
+   $cpuValues = [System.Collections.Generic.List[double]]::new()
+   $maxSamples = $iterations
 
    $run = [System.Diagnostics.Stopwatch]::StartNew()
    for ($i = 1; $i -le $iterations; $i++) {
@@ -696,12 +699,15 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
      # <действие строки из таблицы: Discord / YouTube / X / GitHub>
      $probe.Stop()
      $latencies.Add($probe.Elapsed.TotalMilliseconds)
+     if ($cpuValues.Count -lt $maxSamples) {
+       $sample = Get-Counter -Counter $counter -MaxSamples 1 -SampleInterval 1 -ErrorAction Stop
+       $cpuValues.Add([double]$sample.CounterSamples[0].CookedValue)
+     }
      $proc.Refresh()
      $memPeakMb = [math]::Max($memPeakMb, [int64][math]::Ceiling($proc.WorkingSet64 / 1MB))
    }
    $run.Stop()
-   $cpuRawPeak = (Receive-Job $cpuJob -Wait -ErrorAction Stop).Maximum
-   Remove-Job $cpuJob
+   $cpuRawPeak = ($cpuValues | Measure-Object -Maximum).Maximum
    $cpuPeak = [int][math]::Min(100, [math]::Round($cpuRawPeak / [Environment]::ProcessorCount))
    $elapsedMs = [int64]$run.Elapsed.TotalMilliseconds
    $sorted = @($latencies | Sort-Object)
@@ -715,9 +721,15 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
    `cpu_peak_percent` — пик сырого `% Processor Time`, делённый на
    `[Environment]::ProcessorCount` и округлённый; `memory_peak_mb` — максимум
    `WorkingSet64 / 1MB` по итерациям; `elapsed_ms` — полное время шага;
-   `latency.samples` — число sample-ов. Сумма `elapsed_ms` всех шести строк не
+   `latency.samples` — число sample-ов (равно `iterations`: по одному CPU-
+   sample и latency-sample на итерацию). Сумма `elapsed_ms` всех шести строк не
    должна превышать ни `duration_budget_seconds*1000`, ни `span*1000`, где
    span = `ended_at_utc - started_at_utc`; span обязан быть больше нуля.
+   Сумма длительностей всех шести шагов плюс накладные расходы (запуск службы,
+   `status --json`, повторный control, запись JSON и сам гейт) обязана
+   укладываться в `duration_budget_seconds`, иначе гейт возвращает BLOCKED.
+   Бюджет по умолчанию — 600 с: пять journey не более 30 с каждая, две
+   control-пробы не более 10 с каждая и накладные расходы помещаются с запасом.
 7. Stop и повтор control. Остановить службу AdaptiveDPI: этим закрывается окно
    Task 9 (адаптивных измерений и доступа к драйверу больше нет), но
    согласованное окно Task 14 остаётся открытым. Оно покрывает повторный
@@ -730,20 +742,41 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
    control-строки и не заменяет наблюдение шага 3. При не-2xx/3xx после
    останова записать fail и выполнить rollback по maintenance-window.md;
    новый прогон — только с новым approval по 10.2.
-8. Evidence. Записать JSON по схеме 10.4 в файл вне репозитория (например,
-   `%TEMP%\adpi-task14-soak.json`) и посчитать SHA-256. В git попадает только
-   агрегат без данных.
+8. Evidence. Записать JSON по схеме 10.4 **вне репозитория** (например,
+   `%TEMP%\adpi-task14-soak.json`) в кодировке UTF-8 **без BOM**. Явно задать
+   кодировку через .NET: `Out-File -Encoding UTF8` в PowerShell 5.1 добавляет
+   BOM, а гейт принимает только чистый UTF-8.
+
+   ```powershell
+   $evidencePath = Join-Path $env:TEMP "adpi-task14-soak.json"
+   $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+   [System.IO.File]::WriteAllText($evidencePath, $json, $utf8NoBom)
+   $bytes = [System.IO.File]::ReadAllBytes($evidencePath)
+   if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { throw 'evidence must be UTF-8 without BOM' }
+   $sha = (Get-FileHash -Algorithm SHA256 -Path $evidencePath).Hash
+   ```
+
+   Гейт читает файл как UTF-8; BOM или некорректная кодировка дают
+   `soak evidence is not valid UTF-8 JSON`. Все артефакты прогона — evidence
+   JSON, вывод `status --json`, журнал Browser MCP и временный каталог клона —
+   создаются вне рабочего дерева. Файл внутри репозитория делает
+   `git status --porcelain` непустым, и гейт шага 9 вернёт incomplete/BLOCKED.
+   В git попадает только агрегат без данных.
 9. Гейт (в пределах согласованного окна Task 14, после измерений; служба уже
-   остановлена, драйвер не активен). Тесты запускаются по одному,
-   в указанном порядке, с `--test-threads=1` и `--exact`; иначе фильтр может
-   захватить чужие тесты, а параллельный запуск смешает шаги:
+   остановлена, драйвер не активен). Перед гейтом `git status --porcelain`
+   обязан быть пустым: любой изменённый или неотслеженный файл, включая
+   артефакты прогона внутри репозитория, даёт incomplete/BLOCKED. Тесты
+   запускаются по одному, в указанном порядке, с `--test-threads=1` и
+   `--exact`; иначе фильтр может захватить чужие тесты, а параллельный запуск
+   смешает шаги:
 
 ```powershell
 $env:ADPI_LIVE_SITE_MATRIX="1"
 $env:ADPI_LIVE_JOURNEYS="1"
-$env:ADPI_SOAK_SECONDS="120"
+$env:ADPI_SOAK_SECONDS="600"
 $env:ADPI_SOAK_EVIDENCE=Join-Path $env:TEMP "adpi-task14-soak.json"
 $env:ADPI_CANDIDATE_COMMIT=(git rev-parse HEAD).Trim()
+if (git status --porcelain) { throw 'BLOCKED: git status --porcelain is not empty' }
 cargo test -p adpi-core --test live_journey_soak -- --ignored --test-threads=1 --exact task14_live_soak_budget_env_value_is_valid
 cargo test -p adpi-core --test live_journey_soak -- --ignored --test-threads=1 --exact task14_live_control_probe_marks_loss_as_blocked
 cargo test -p adpi-core --test live_journey_soak -- --ignored --test-threads=1 --exact task14_live_journey_soak_evidence_is_complete_and_unblocked
@@ -760,7 +793,8 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
    текущим HEAD и чистым `git status --porcelain` (грязный checkout —
    incomplete), затем проверяет полноту, фазы, сумму elapsed, span окна
    (`span > 0` и `sum(elapsed_ms) <= span*1000`), нулевые `queue_drops` в
-   завершённых pass-строках и здоровье control.
+   завершённых pass-строках, отсутствие пары 0/0 в service-строках,
+   границу `samples*p50_us <= elapsed_ms*2000` и здоровье control.
    Без гейтов тесты остаются ignored; отсутствие evidence — ошибка, а не
    проход.
 10. Rollback. Согласованное окно Task 14 закрывается в конце шага 9; этот шаг
@@ -807,11 +841,11 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
 | iterations | number | завершённые циклы, > 0 для pass |
 | elapsed_ms | number | длительность шага, > 0 для pass; сумма по шести объектам <= budget*1000 и <= span*1000 |
 | latency.samples | number | число sample-ов, > 0 и не больше iterations |
-| latency.p50_us | number | nearest-rank p50 в микросекундах, > 0 для pass, <= p95 |
+| latency.p50_us | number | nearest-rank p50 в микросекундах, > 0 для pass, <= p95; `samples*p50_us <= elapsed_ms*2000`, граница включительна |
 | latency.p95_us | number | nearest-rank p95 в микросекундах, > 0 для pass, <= elapsed_ms*1000 |
 | throughput_ops_per_minute | number | ровно iterations * 60000 / elapsed_ms, целочисленное деление |
-| resources.cpu_peak_percent | number | 0..=100, нормализовано на число логических ядер; для service-строк процесс adpi-service, для control 0 = not applicable |
-| resources.memory_peak_mb | number | MiB, 0..=1048576; для service-строк WorkingSet64 adpi-service, для control 0 = not applicable |
+| resources.cpu_peak_percent | number | 0..=100, нормализовано на число логических ядер; для service-строк процесс adpi-service; 0 допустимо только при измеренном memory > 0, для control 0 = not applicable |
+| resources.memory_peak_mb | number | MiB, 0..=1048576; для service-строк WorkingSet64 adpi-service и строго > 0; пара 0/0, скопированная из control-строки, даёт incomplete; для control 0 = not applicable |
 | resources.queue_drops | number | прирост счётчика за шаг (after - before), не абсолютное значение; для `stop_reason=completed` и status=pass ровно 0, любое положительное значение — incomplete/BLOCKED |
 
 Пример формы (не результат; значения вымышлены):
@@ -825,8 +859,8 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
   "config_version": "config-v3",
   "filter_id": "filter-v2",
   "started_at_utc": "2026-11-30T10:00:00Z",
-  "ended_at_utc": "2026-11-30T10:02:00Z",
-  "duration_budget_seconds": 120,
+  "ended_at_utc": "2026-11-30T10:08:00Z",
+  "duration_budget_seconds": 600,
   "stop_reason": "completed",
   "control": {
     "journey": "control_baseline",
@@ -881,12 +915,17 @@ blocked, неполный набор, неверная фаза и положи�
 ```text
 window_id=<id из approval> window_utc=<начало>..<конец>
 candidate_commit=<полный SHA> env_candidate_commit=<ADPI_CANDIDATE_COMMIT>
-evidence_path=<путь к файлу вне репозитория> evidence_sha256=<sha256>
-adpi_status_json=<путь> sha256=<sha256 вывода status --json>
-mcp_log=<путь> sha256=<sha256 журнала>
+evidence_path=%TEMP%\adpi-task14-soak.json evidence_sha256=<sha256>
+adpi_status_json=%TEMP%\adpi-status.json sha256=<sha256 вывода status --json>
+mcp_log=%TEMP%\adpi-mcp.log sha256=<sha256 журнала>
 operator=<роль> recorded_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
 post_run_control=<pass|fail> git_status=<чистый|изменения>
 ```
+
+Все перечисленные артефакты — evidence JSON, вывод `status --json` и
+журнал Browser MCP — пишутся вне репозитория, например в `%TEMP%`. В рабочем
+дереве не должно появляться файлов прогона: `git status --porcelain` в шаге 9
+обязан быть пустым, иначе гейт возвращает incomplete/BLOCKED.
 
 `post_run_control` — итог повторного HEAD-запроса шага 7: provenance о
 доступности сети после останова, а не вторая control-строка и не источник её

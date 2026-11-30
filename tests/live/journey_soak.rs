@@ -37,7 +37,7 @@ pub const SOAK_EVIDENCE_ENV: &str = "ADPI_SOAK_EVIDENCE";
 pub const CANDIDATE_COMMIT_ENV: &str = "ADPI_CANDIDATE_COMMIT";
 
 /// Default soak budget when the operator does not set SOAK_SECONDS_ENV.
-pub const SOAK_DEFAULT_SECONDS: u64 = 120;
+pub const SOAK_DEFAULT_SECONDS: u64 = 600;
 
 /// Hard upper bound for an approved soak window.
 pub const SOAK_MAX_SECONDS: u64 = 900;
@@ -443,6 +443,12 @@ impl ServiceResult {
         if latency.p95_us > elapsed_ms.saturating_mul(1_000) {
             return Err(EvidenceError::InvalidValue { field: "p95_us" });
         }
+        // Conservative bound: the sum of median samples cannot exceed twice
+        // the step duration. u128 avoids overflow on hostile JSON numbers.
+        if u128::from(latency.samples) * u128::from(latency.p50_us) > u128::from(elapsed_ms) * 2_000
+        {
+            return Err(EvidenceError::InvalidValue { field: "p50_us" });
+        }
         let elapsed = Duration::from_millis(elapsed_ms);
         if throughput_ops_per_minute != Self::expected_throughput(iterations, elapsed) {
             return Err(EvidenceError::InvalidValue {
@@ -602,7 +608,7 @@ impl fmt::Display for EvidenceError {
                 "soak evidence cannot be read ({kind:?}): {}",
                 path.display()
             ),
-            Self::BadJson => formatter.write_str("soak evidence is not a JSON object"),
+            Self::BadJson => formatter.write_str("soak evidence is not valid UTF-8 JSON"),
             Self::UnexpectedField => {
                 formatter.write_str("field outside the Task 14 evidence schema (name redacted)")
             }
@@ -991,6 +997,21 @@ impl SoakEvidence {
                 return Err(EvidenceError::Incomplete(
                     "a service result without measured samples is not evidence",
                 ));
+            }
+            // The control row legitimately records 0/0 because AdaptiveDPI
+            // is off. Copying that pair into a service row copies "not
+            // applicable", not a measurement, so the gate stays incomplete.
+            if !result.journey.is_control() {
+                if result.resources.cpu_peak_percent == 0 && result.resources.memory_peak_mb == 0 {
+                    return Err(EvidenceError::Incomplete(
+                        "a service pass row copied the control 0/0 resource pair",
+                    ));
+                }
+                if result.resources.memory_peak_mb == 0 {
+                    return Err(EvidenceError::Incomplete(
+                        "a service pass row has no memory measurement",
+                    ));
+                }
             }
             let elapsed = Duration::from_millis(result.elapsed_ms);
             if elapsed > Duration::from_secs(self.metadata.duration_budget_seconds) {
@@ -2099,6 +2120,99 @@ mod task14_tests {
         // A failed/stopped run may still record a positive delta; the gate
         // rejects that stop reason anyway, so the parser stays permissive.
         ResourceSummary::new(12, 512, 3).expect("a metric-failure row records drops");
+    }
+
+    #[test]
+    fn default_soak_budget_fits_the_measured_steps_and_overhead() {
+        // Runbook 10.3: five journeys capped at 30 s each, two control probes
+        // at 10 s each, plus service start/status and evidence/gate overhead.
+        const MINIMUM_PLAUSIBLE_SECONDS: u64 = 5 * 30 + 2 * 10 + 60 + 60;
+        const {
+            assert!(
+                SOAK_DEFAULT_SECONDS >= MINIMUM_PLAUSIBLE_SECONDS,
+                "the default budget must fit plan plus overhead"
+            );
+            assert!(SOAK_DEFAULT_SECONDS <= SOAK_MAX_SECONDS);
+        }
+    }
+
+    #[test]
+    fn control_resource_template_cannot_close_a_service_row() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&evidence().to_json()).expect("fixture JSON");
+        // The runbook records 0/0 for the control row (AdaptiveDPI off).
+        let control_resources = serde_json::json!({
+            "cpu_peak_percent": 0,
+            "memory_peak_mb": 0,
+            "queue_drops": 0
+        });
+        value["control"]["resources"] = control_resources.clone();
+
+        // The exact control 0/0 pair copied into each service row must not
+        // pass as a service measurement, even though the phase stays adaptive.
+        for service in value["services"].as_array_mut().expect("services") {
+            service["resources"] = control_resources.clone();
+        }
+        let copied = SoakEvidence::parse_json(&value.to_string()).expect("parses");
+        assert!(matches!(
+            copied.ensure_complete(),
+            Err(EvidenceError::Incomplete(_))
+        ));
+
+        // A nonzero CPU reading cannot stand in for a missing memory sample.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&evidence().to_json()).expect("fixture JSON");
+        for service in value["services"].as_array_mut().expect("services") {
+            service["resources"]["cpu_peak_percent"] = serde_json::json!(12);
+            service["resources"]["memory_peak_mb"] = serde_json::json!(0);
+        }
+        let no_memory = SoakEvidence::parse_json(&value.to_string()).expect("parses");
+        assert!(matches!(
+            no_memory.ensure_complete(),
+            Err(EvidenceError::Incomplete(_))
+        ));
+
+        assert!(evidence().ensure_complete().is_ok());
+    }
+
+    #[test]
+    fn sample_sum_p50_bound_is_checked_at_the_boundary() {
+        let build = |samples: u64, p50_us: u64, elapsed_ms: u64| {
+            ServiceResult::new(
+                Journey::DiscordConnect,
+                Phase::Adaptive,
+                SoakStatus::Pass,
+                ErrorCategory::None,
+                samples,
+                elapsed_ms,
+                LatencySummary {
+                    samples,
+                    p50_us,
+                    p95_us: p50_us,
+                },
+                throughput_ops_per_minute(samples, Duration::from_millis(elapsed_ms)),
+                ResourceSummary::new(12, 512, 0).expect("resources"),
+            )
+        };
+        // 10 * 200_000 us == 1_000 ms * 2000: the bound is inclusive.
+        assert!(build(10, 200_000, 1_000).is_ok(), "equality is allowed");
+        assert_eq!(
+            build(10, 200_001, 1_000).expect_err("sum above the bound"),
+            EvidenceError::InvalidValue { field: "p50_us" }
+        );
+    }
+
+    #[test]
+    fn bad_json_error_names_the_utf8_json_requirement() {
+        assert_eq!(
+            EvidenceError::BadJson.to_string(),
+            "soak evidence is not valid UTF-8 JSON"
+        );
+        let bom = format!("\u{feff}{}", evidence().to_json());
+        assert_eq!(
+            SoakEvidence::parse_json(&bom).expect_err("a BOM is not valid evidence"),
+            EvidenceError::BadJson
+        );
     }
 
     #[test]
