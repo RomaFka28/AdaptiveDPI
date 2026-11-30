@@ -194,17 +194,27 @@ adpi-window --mode preflight `
 окна обязаны оставаться отсутствующими — это предусловие preflight, а не
 следствие установки.
 
-Если пакет собран не `release.ps1`, а командой из §2.1, обязательна
-защищённая копия верификатора до запуска preflight:
+Защита пакета обязательна для обоих видов сборки — и командой из §2.1, и
+`scripts/release.ps1` (он копирует верификатор в dist, но ACL наследуются от
+родителя): до запуска preflight, из elevated-оболочки, выполнить
 
 ```powershell
-$src = '<checkout>\scripts\verify-windivert-package.ps1'
-$dst = '<protected cli dir>\verify-windivert-package.ps1'
-Copy-Item -LiteralPath $src -Destination $dst -ErrorAction Stop
-$acl = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)'
-# Назначение: владелец Administrators, запись только у SYSTEM и
-# Administrators, Users — чтение/исполнение, наследование отключено (P).
+powershell -NoProfile -ExecutionPolicy Bypass -File '<checkout>\scripts\protect-window-package.ps1' -PackageDir '<package dir>'
 ```
+
+Скрипт применяет ко всему каталогу пакета рекурсивно (включая верификатор):
+владельца Administrators (явный `icacls /setowner *S-1-5-32-544` — SID группы
+Administrators) и DACL ровно из объявленного SDDL
+`O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)`
+(владелец Administrators, запись только у SYSTEM и Administrators, Users —
+чтение/исполнение, наследование от родителя отключено (P)). Затем скрипт
+проверяет каждый объект (`Get-Acl`: владелец `BUILTIN\\Administrators`,
+SDDL совпадает) и показывает вывод `icacls <dir> /T`: код возврата 0
+обязателен, вывод записывается в журнал окна (путь, SHA-256 верификатора,
+применённый SDDL). Без elevated-оболочки скрипт отказывает с exit 2 до любых
+изменений. Ручной `Copy-Item` верификатора из чекаута в каталог `--cli`
+без этого скрипта оставляет владельца-оператора и даёт preflight exit 3 от
+Task 15 валидатора — такой путь запрещён.
 
 Источник — только скрипт из чекаута, назначение — каталог `--cli`:
 `--windivert-verifier-root` обязан быть тем же каталогом. Владелец и DACL
@@ -250,9 +260,17 @@ trust anchor (`TrustAnchor`), незащищённое расположение 
 установщик отклоняет), служба `AdaptiveDPI` отсутствует. Все условия
 читаются только на чтение и выводятся в документе preflight.
 
-Чужой драйвер WinDivert в состоянии `RUNNING` разрешён: его
-состояние, тип запуска и путь образа журналируются в `transitions`
-(`pre_window`) и сверяются при restore. Флаг `elevated` в документе — только
+Чужой драйвер WinDivert в состоянии `RUNNING` разрешён, чистая машина
+(`Absent`) — тоже: install обязан не менять службу WinDivert (сверяется в
+`after_install`), а загружает драйвер старт службы, поэтому install и не
+может дать `RUNNING` на чистой машине. Переход `Absent → Running` в
+`after_start` — определённое доказательство загрузки для этого пути; гейт
+evidence требует SCM-`RUNNING` в `after_start` только при не-`Absent`
+базлайне (чужой драйвер обязан сохраниться), а при `Absent`-базлайне
+доказательством служат прилинкованные статусные сэмплы (attached, running,
+applied, растущие счётчики). Preflight остаётся read-only и только сообщает
+состояние. Его состояние, тип запуска и путь образа журналируются в
+`transitions` (`pre_window`) и сверяются при restore. Флаг `elevated` в документе — только
 отчёт read-only пробы `CheckTokenMembership`: не-elevated шелл всё равно
 получает `ready=true` и exit 0; в готовность флаг не входит осознанно, чтобы
 проверку можно было гонять без прав (выбор зафиксирован: live отдельно

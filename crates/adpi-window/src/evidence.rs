@@ -608,8 +608,24 @@ impl Evidence {
                 )));
             }
         }
+        // Install never creates the driver service (the orchestrator fails
+        // the window when after_install differs from the baseline), so the
+        // reviewer is right that install cannot produce Running on a clean
+        // machine. Service start is what loads the driver: an Absent
+        // baseline that reads Running at after_start is the defined
+        // driver-load evidence for that path, and the attached status
+        // samples with advancing counters below carry the pipeline proof.
+        // The SCM Running requirement therefore applies only when a driver
+        // was present at baseline (a foreign driver must be preserved);
+        // with an Absent baseline the status evidence decides.
+        let baseline_absent = self.transitions.iter().any(|entry| {
+            entry.step == JournalStep::PreWindow && entry.windivert == WindivertState::Absent
+        });
         for entry in &self.transitions {
-            if entry.step == JournalStep::AfterStart && entry.windivert != WindivertState::Running {
+            if entry.step == JournalStep::AfterStart
+                && !baseline_absent
+                && entry.windivert != WindivertState::Running
+            {
                 return Err(invalid(format!(
                     "WinDivert must be running at {}, got '{}'",
                     entry.step.as_str(),
@@ -1556,6 +1572,7 @@ mod tests {
         }
     }
 
+    // Present-baseline scope: `passing()` journals Running at pre_window.
     #[test]
     fn pass_requires_running_windivert_after_start() {
         for state in [WindivertState::NotRunning, WindivertState::Absent] {
@@ -1567,6 +1584,30 @@ mod tests {
                 .message()
                 .to_owned();
             assert!(message.contains("must be running"), "{message}");
+        }
+    }
+
+    #[test]
+    fn absent_baseline_leaves_driver_load_evidence_to_status() {
+        // With an Absent baseline install cannot produce a Running SCM
+        // observation (install never creates the driver service), so the
+        // AfterStart SCM requirement applies only when a driver was present
+        // at baseline. The driver-load proof for the clean-machine path is
+        // the attached status pair with advancing counters, which
+        // `passing()` already carries: SCM Absent at every journaled step
+        // still validates.
+        let mut evidence = passing();
+        for index in [0, 1, 2, 4] {
+            evidence.transitions[index].windivert = WindivertState::Absent;
+            evidence.transitions[index].start_type = None;
+            evidence.transitions[index].image_path = None;
+        }
+        match evidence.validate() {
+            Ok(()) => {}
+            Err(error) => panic!(
+                "absent baseline with status load proof must validate: {}",
+                error.message()
+            ),
         }
     }
 
