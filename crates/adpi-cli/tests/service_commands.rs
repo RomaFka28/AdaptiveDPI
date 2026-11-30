@@ -404,7 +404,7 @@ mod windivert_verifier_location {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use adpi_cli::resolve_windivert_verifier_script_for_test;
-    use adpi_win::installer_windows::{set_dacl_sddl, set_dacl_sddl_no_follow, INSTALL_ROOT_SDDL};
+    use adpi_win::installer_windows::{set_dacl_sddl, INSTALL_ROOT_SDDL};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -459,18 +459,15 @@ mod windivert_verifier_location {
         };
         for entry in entries.flatten() {
             let child = entry.path();
-            // Junctions are test fixtures: relax the link itself through a
-            // no-follow handle so the target keeps its own DACL.
+            // Junctions are test fixtures: never follow the link. Its own
+            // DACL does not need relaxing because the parent was just relaxed
+            // with CLEANUP_SDDL, which grants FILE_DELETE_CHILD; that is what
+            // authorises remove_dir_all to unlink the reparse point. The
+            // target is owned by another fixture and keeps its own DACL.
             let Ok(metadata) = std::fs::symlink_metadata(&child) else {
                 continue;
             };
             if metadata.file_type().is_symlink() {
-                if let Err(error) = set_dacl_sddl_no_follow(&child, CLEANUP_SDDL) {
-                    eprintln!(
-                        "test cleanup: relax junction DACL failed for {}: {error}",
-                        child.display()
-                    );
-                }
                 continue;
             }
             if metadata.is_dir() {
@@ -550,8 +547,11 @@ mod windivert_verifier_location {
 
     #[test]
     fn a_junction_inside_a_protected_parent_is_removed_on_drop() {
-        // The junction target lives outside the temp root: drop must remove
-        // the link itself without following it into the target.
+        // Regression coverage only: this proves the protected temp tree is
+        // removed on drop, because relaxing the parent restores
+        // FILE_DELETE_CHILD. It does not require or exercise any change to the
+        // junction's own DACL. The target lives outside the temp root and the
+        // link must not be followed into it.
         let outer = TempRoot::new("protected-junction-outer");
         let target = outer.0.join("target");
         std::fs::create_dir_all(&target).expect("junction target");
@@ -572,10 +572,6 @@ mod windivert_verifier_location {
                 return;
             }
             protect_root(&protected);
-            // Simulate the DACL a junction inherits when it is created inside
-            // an already protected install root. The DACL lands on the link
-            // itself so the outside target keeps its own DACL.
-            set_dacl_sddl_no_follow(&scripts, INSTALL_ROOT_SDDL).expect("junction DACL");
             root.0.clone()
         };
         assert!(

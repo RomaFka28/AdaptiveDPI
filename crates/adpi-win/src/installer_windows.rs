@@ -42,7 +42,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION, SE_FILE_OBJECT,
+    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
@@ -50,10 +50,9 @@ use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_HASH_HANDLE, BCRYPT_OBJECT_LENGTH, BCRYPT_SHA256_ALGORITHM,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl,
-    GetSecurityDescriptorDacl, SetFileSecurityW, ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
+    AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl, SetFileSecurityW,
+    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FileDispositionInfo, FlushFileBuffers, GetDriveTypeW,
@@ -62,7 +61,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
-    READ_CONTROL, WRITE_DAC,
+    READ_CONTROL,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -214,74 +213,6 @@ pub fn set_dacl_sddl(path: &Path, sddl: &str) -> Result<(), ServiceControlError>
         unsafe { SetFileSecurityW(path_wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor.0) };
     if applied == 0 {
         return Err(win32_error("SetFileSecurityW", path));
-    }
-    Ok(())
-}
-
-/// Applies a DACL from an SDDL string to the link itself, never following reparse points.
-///
-/// The handle is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, so the DACL
-/// lands on a junction instead of its target. Used by tests to reproduce the
-/// DACL a junction inherits inside a protected install root and to relax it
-/// again before removal.
-///
-/// # Errors
-///
-/// Returns [ServiceControlError::Io] when the SDDL is invalid, the handle
-/// cannot be opened with `WRITE_DAC`, or the DACL cannot be applied.
-pub fn set_dacl_sddl_no_follow(path: &Path, sddl: &str) -> Result<(), ServiceControlError> {
-    let descriptor = OwnedSecurityDescriptor::from_sddl(sddl)?;
-    let path_wide = wide_path(path);
-    // SAFETY: the path is NUL-terminated and the returned handle is owned by
-    // the guard below.
-    let handle = unsafe {
-        CreateFileW(
-            path_wide.as_ptr(),
-            // READ_CONTROL is required alongside WRITE_DAC: SetSecurityInfo
-            // reads the owner and group back when they are passed as null.
-            WRITE_DAC | READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(win32_error("CreateFileW", path));
-    }
-    let guard = FileGuard(handle);
-    let mut dacl: *mut ACL = null_mut();
-    let mut present = 0;
-    let mut defaulted = 0;
-    // SAFETY: the descriptor outlives the extracted DACL pointer, which is
-    // consumed by SetSecurityInfo before the descriptor is freed.
-    let queried =
-        unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) };
-    if queried == 0 || present == 0 || dacl.is_null() {
-        return Err(io_error(format!(
-            "GetSecurityDescriptorDacl failed for {}",
-            path.display()
-        )));
-    }
-    // SAFETY: the handle is open with WRITE_DAC and the DACL pointer is valid
-    // for the duration of the call.
-    let status = unsafe {
-        SetSecurityInfo(
-            guard.0,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            dacl,
-            null_mut(),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io_error(format!(
-            "SetSecurityInfo failed for {} with Win32 error {status}",
-            path.display()
-        )));
     }
     Ok(())
 }

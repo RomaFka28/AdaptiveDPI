@@ -1,69 +1,93 @@
-# aggregate-fix3 report
+# aggregate-fix3 report (fix3b update)
 
-Branch `feature/aggregate-fix3`, base `eb7311e` (merge of fix2 delta).
-Worktree-only; no push/merge, no live/driver/admin/network actions, no new dependencies.
+Branch `feature/aggregate-fix3`, base `eb7311e`. fix3 was committed as
+`1951370`; fix3b is a new commit, not an amend. Worktree-only; no push/merge,
+no live/driver/admin/network actions, no new dependencies.
 
-## Changes
+## Changes retained from fix3
 
-1. `docs/security-review.md` release-signature row: no longer says the verifier is
-   missing. Now BLOCKED on the pinned release key and wiring the verifier to
-   `release.ps1`/dispatch; transport and verifier are stated as prepared.
-2. `installer/README.portable.md:40`: removed the nonexistent "packaging Task 17"
-   reference. Now states the portable ZIP deliberately excludes WinDivert and the
-   verifier script, and install requires the separate verified local ZIP
-   (`ADPI_WINDIVERT_PACKAGE`).
-3. `crates/adpi-win/src/installer_windows.rs`: new public helper
-   `set_dacl_sddl_no_follow` — applies an SDDL DACL to the link itself through a
-   handle opened with `FILE_FLAG_OPEN_REPARSE_POINT | WRITE_DAC | READ_CONTROL`.
-   `READ_CONTROL` is required alongside `WRITE_DAC` because `SetSecurityInfo`
-   reads the owner/group back when they are passed as null (with `WRITE_DAC`
-   alone the call fails with Win32 error 5; probed in isolation before fixing).
-   `crates/adpi-cli/tests/service_commands.rs`: `relax_dacl` now relaxes junction
-   nodes via the no-follow handle instead of skipping them. New fixture
-   `a_junction_inside_a_protected_parent_is_removed_on_drop` builds a junction
-   inside a protected parent (link DACL set to `INSTALL_ROOT_SDDL` via the
-   no-follow helper, target outside the temp root), drops the `TempRoot`, and
-   asserts the root is gone while the outside target sentinel survives. The
-   existing `scripts` junction fixture now also writes a target sentinel and
-   asserts it survives, proving the resolver rejects the reparse point without
-   following it.
-4. Same file: `TempRoot::drop` and `relax_dacl` now log DACL/removal errors with
-   the path via `eprintln!`, matching the `cleanup_protected` style in
-   adpi-win tests, so leaks stay visible.
-5. Every evidence log below ends with an explicit `EXITCODE=` line; MSRV and
-   release logs are retained.
+1. `docs/security-review.md` release-signature row: BLOCKED on the pinned
+   release key and wiring the verifier to `release.ps1`/dispatch; transport and
+   verifier are stated as prepared (no longer "verifier missing").
+2. `TempRoot::drop` and `relax_dacl` log DACL/removal errors with the path via
+   `eprintln!`, matching `cleanup_protected` in adpi-win tests.
 
-## TDD red/green
+## fix3b: review-2 resolution
 
-- RED: with a pre-fix `Drop` (plain `remove_dir_all`, no relax) the new fixture
-  fails with "a protected temp root with a junction must be gone after drop"
-  (transient local run, log not retained; the one leaked nonce dir was removed
-  afterwards with the same relax logic, also proving the relax removes such trees).
-- GREEN: with the fix, the fixture passes; service_commands is 22/22 x3.
-- Helper isolation probe (transient, not retained): `set_dacl_sddl_no_follow` on
-  a junction leaves the target writable, proving the DACL lands on the link;
-  `SetSecurityInfo` returns 5 with `WRITE_DAC` alone and 0 with
-  `WRITE_DAC | READ_CONTROL`.
+### Important — the junction link-DACL helper was a no-op
+
+Review-2 reproduced the leak fixture against pre-fix code: `Drop` returns `Ok`
+and the root is gone. `CLEANUP_SDDL` applied to the parent grants
+`FILE_DELETE_CHILD` (included in `FA`), so `remove_dir_all` unlinks the
+junction regardless of the link's own DACL. The fix3 link-DACL helper did not
+change that outcome; its RED came from a different configuration (plain
+`remove_dir_all` with no parent relax).
+
+Resolved by reverting rather than keeping an untestable helper:
+
+- `set_dacl_sddl_no_follow` removed; `crates/adpi-win/src/installer_windows.rs`
+  is identical to `eb7311e` again (no public test-only API, no
+  `SetSecurityInfo`/`GetSecurityDescriptorDacl` imports).
+- `crates/adpi-cli/tests/service_commands.rs`: `relax_dacl` again skips
+  reparse points. The code comment now states that the relaxed parent grants
+  `FILE_DELETE_CHILD`, which authorises deletion of the link, so the link's own
+  DACL need not be relaxed; the target keeps its own DACL.
+- The protected-parent junction fixture is kept **only as regression coverage**.
+  Its comment states explicitly that it proves the protected temp tree is gone
+  after `drop`, not that a link-DACL relaxation path is required. It would also
+  pass against `eb7311e` and is intentionally non-discriminating for that path.
+- No discriminating link-DACL test exists and none is claimed: the only
+  link-DACL-controlled behaviour (open the link with `DELETE` +
+  `FILE_FLAG_OPEN_REPARSE_POINT`, denied before / allowed after) has no
+  production helper behind it now, so keeping such a test would only test a
+  test-only API.
+
+### Minors
+
+1. Moot: with the helper removed there is no dropped `SE_DACL_PROTECTED`, no
+   wrong `present == 0` error text, and no test-only public API.
+2. `installer/README.portable.md`: install is optional-WinDivert — driver files
+   are copied only when a verified local ZIP is supplied via
+   `ADPI_WINDIVERT_PACKAGE`; without it `install` still succeeds but a later
+   `start` fails because the driver files are absent. The duplicated
+   "portable ZIP" wording was removed.
+3. Leak check regenerated as `aggregate-fix3b-leakcheck.log` with the exact
+   command line, timestamp, `BEFORE-COUNT`, `AFTER-COUNT` and one explicit
+   `EXITCODE=` line. Every fix3b evidence log below has a command line and an
+   explicit `EXITCODE=` line; the old fix3 logs are retained but superseded and
+   are not claimed to have them.
+
+## What the RED proves and what it does not
+
+- The fix3 RED (pre-fix `Drop`, plain `remove_dir_all`, no parent relax)
+  proves that a protected directory DACL without `DELETE`/`FILE_DELETE_CHILD`
+  leaks a temp tree unless the tree is relaxed first. It does **not** prove that
+  a junction link's own DACL blocks removal, nor that a no-follow link-DACL
+  helper is needed.
+- Review-2's reproduction proves the fix3 fixture could not distinguish the
+  helper from its absence. Consequently fix3b claims no new RED: removing dead
+  code is not a behaviour fix. The retained green tests prove cleanup works and
+  the tree is removed; they do not prove a link-DACL path is exercised.
 
 ## Verification (CARGO_TARGET_DIR=%LOCALAPPDATA%/Temp/opencode/adpi-target-fix3, CARGO_INCREMENTAL=0, CARGO_PROFILE_DEV_DEBUG=0)
 
 | Check | Result | Evidence |
 |---|---|---|
-| `cargo test -p adpi-cli --test service_commands` x3 | exit 0 x3; 22 passed, 0 failed each | evidence/aggregate-fix3-svc{1,2,3}.log |
-| temp-dir leak check (nonce-format `adpi-verifier-location-*-*-*-*` before/after) | 0 before, 0 after | evidence/aggregate-fix3-leakcheck.log |
-| `cargo fmt --all -- --check` | exit 0 | evidence/aggregate-fix3-fmt.log |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 | evidence/aggregate-fix3-clippy.log |
-| `cargo test --workspace --all-targets --locked` | exit 0; 80 suites, 1446 passed, 0 failed, 12 ignored | evidence/aggregate-fix3-ws.log |
-| `cargo +1.83 check --workspace --all-targets --locked` (MSRV) | exit 0 | evidence/aggregate-fix3-msrv.log |
-| `cargo build --release --workspace --locked --target x86_64-pc-windows-gnu` (release-checklist :40) | exit 0 | evidence/aggregate-fix3-release.log |
+| `cargo test -p adpi-cli --test service_commands` x3 | exit 0 x3; 22 passed, 0 failed each | `aggregate-fix3b-svc1.log`, `aggregate-fix3b-svc2.log`, `aggregate-fix3b-svc3.log` |
+| nonce-format temp-dir leak check (`adpi-verifier-location-*-*-*-*`) | before 0, after 0; exit 0 | `aggregate-fix3b-leakcheck.log` |
+| `cargo fmt --all -- --check` | exit 0 | `aggregate-fix3b-fmt.log` |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 | `aggregate-fix3b-clippy.log` |
+| `cargo test --workspace --all-targets --locked` | exit 0; 80 suites, 1446 passed, 0 failed, 12 ignored | `aggregate-fix3b-ws.log` |
+| `cargo +1.83 check --workspace --all-targets --locked` (MSRV) | exit 0 | `aggregate-fix3b-msrv.log` |
+| `cargo build --release --workspace --locked --target x86_64-pc-windows-gnu` | exit 0 | `aggregate-fix3b-release.log` |
 
-`git diff --check` clean. Old-format (pre-nonce) stale directories from other
-worktrees on old branches remain in temp and are excluded from the leak
-comparison by design (only nonce-format names are compared).
+`git diff --check` clean. Old-format (pre-nonce) directories leaked from other
+worktrees/branches are excluded from the leak comparison by design; only the
+nonce-format names are counted.
 
 ## Residual risk
 
 - The nanosecond nonce is not a cryptographic RNG; a PID-recycled collision is
-  still theoretically possible, but DACL reset on drop makes it harmless.
+  still theoretically possible, but the DACL reset on drop makes it harmless.
 - No live driver/SCM/admin, packaging, or release publication was attempted;
   those gates remain NOT RUN / BLOCKED as documented.

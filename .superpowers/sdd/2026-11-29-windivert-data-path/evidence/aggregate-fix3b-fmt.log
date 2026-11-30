@@ -1,0 +1,5 @@
+COMMAND: cargo fmt --all -- --check
+WORKDIR: C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\aggregate-fix3
+TIMESTAMP: 2026-11-30T23:55:32.7361338+07:00
+
+EXITCODE=0
