@@ -4,11 +4,19 @@
 //! AdaptiveDPI pipeline is attached: the name-keyed SCM query cannot tell a
 //! foreign WinDivert driver from this window's service. The orchestrator polls
 //! this seam until the status document reports an attached pipeline, then
-//! binds the observed service name, binary path, config version, filter id
-//! and counters into evidence. The before-probe sample proves the pipeline
-//! the probe ran against; the after-probe sample captures the real counters.
+//! binds the observed service name, state and config version into evidence.
+//! The before-probe sample proves the pipeline the probe ran against; the
+//! after-probe sample captures the real counters.
+//!
+//! The parser matches the document the real CLI prints (relayed from the
+//! service over IPC), not a Task 9 invention:
+//! `{"service":"AdaptiveDPI","state":"running","pipeline":"attached",
+//! "config":{"version":N},"metrics":{"snapshot":{"success":..,"failure":..,
+//! "fail_open":..,"queue_drops":..,"strategy_switches":..,...}}}`.
+//! There is no top-level `status`, no `binary_path` and no `filter_id` in
+//! the product: the live gate checks the service name and the config version
+//! against the run inputs, while `filter_id` stays an evidence input only.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -19,31 +27,47 @@ use crate::text::{is_ascii_text, sanitize};
 /// How long the production sampler waits between attached polls.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Service name the real status document reports.
+pub const STATUS_SERVICE_NAME: &str = "AdaptiveDPI";
+
+/// Pipeline value that proves the data path is attached.
+const ATTACHED_PIPELINE: &str = "attached";
+
 /// One observed `adpi-cli status --json` document.
 ///
-/// Expected stdout shape (one JSON document):
-/// `{"status":"ok","service":"WinDivert","binary_path":"C:/...","config_version":4,"filter_id":"filter-4","pipeline_attached":true,"injected":10,"direct":5,"fail_open":0,"queue_drops":0}`.
+/// Only the fields the live gate and the counters need are kept; the real
+/// document carries more (version, uptime, domains, latency percentiles),
+/// which the parser ignores so additive service fields never break the
+/// window.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusSnapshot {
     /// Service the status document describes.
     pub service: String,
-    /// Installed service binary path reported by the status document.
-    pub binary_path: String,
+    /// Service state text (`running`, `stopped`, `paused`, `stopping`).
+    pub state: String,
+    /// Pipeline text (`attached`, `control_only`, `closing`, ...).
+    pub pipeline: String,
     /// Configuration version the running service reports.
     pub config_version: u64,
-    /// Filter id the running service reports.
-    pub filter_id: String,
-    /// True when the pipeline is attached.
-    pub attached: bool,
-    /// Packets injected by the pipeline.
-    pub injected: u64,
-    /// Packets passed through directly.
-    pub direct: u64,
-    /// Packets passed through while fail-open.
+    /// Successful handshake completions.
+    pub success: u64,
+    /// Failed handshake completions.
+    pub failure: u64,
+    /// Fail-open events with a delivered original packet.
     pub fail_open: u64,
-    /// Packets dropped by queue overflow.
+    /// Adapter packets truly lost by the queue.
     pub queue_drops: u64,
+    /// Real strategy switches.
+    pub strategy_switches: u64,
+}
+
+impl StatusSnapshot {
+    /// True when the document reports an attached pipeline.
+    #[must_use]
+    pub fn is_attached(&self) -> bool {
+        self.pipeline == ATTACHED_PIPELINE
+    }
 }
 
 /// Successful poll: the attached document plus the attempts it took.
@@ -55,10 +79,28 @@ pub struct StatusPoll {
     pub attempts: u32,
 }
 
+/// One status invocation observed for the command journal.
+///
+/// The orchestrator records every attempt as a repeatable `status` command
+/// with its exit code, wall time and captured streams, so polling is visible
+/// in evidence instead of bypassing the journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusAttempt {
+    /// Process exit code, when the CLI produced one.
+    pub exit_code: Option<i32>,
+    /// Wall time of the invocation.
+    pub wall_ms: u64,
+    /// Captured stdout (lossy, capped by the CLI runner).
+    pub stdout: String,
+    /// Captured stderr (lossy, capped by the CLI runner).
+    pub stderr: String,
+}
+
 /// Narrow seam over `adpi-cli status --json`.
 ///
 /// Tests inject a scripted sampler; production polls the prebuilt CLI with a
-/// bounded timeout and never blocks forever.
+/// bounded timeout and never blocks forever. Every invocation is appended to
+/// the caller-supplied journal, including the attempts of a failed poll.
 pub trait StatusSampler {
     /// Polls until the pipeline is attached or the timeout expires.
     ///
@@ -66,7 +108,11 @@ pub trait StatusSampler {
     ///
     /// Returns an ASCII message when every attempt fails, no document reports
     /// an attached pipeline before the deadline, or a document is malformed.
-    fn poll_until_attached(&self, timeout: Duration) -> Result<StatusPoll, String>;
+    fn poll_until_attached(
+        &self,
+        timeout: Duration,
+        attempts: &mut Vec<StatusAttempt>,
+    ) -> Result<StatusPoll, String>;
 
     /// Takes a single status sample and requires an attached pipeline.
     ///
@@ -74,40 +120,76 @@ pub trait StatusSampler {
     ///
     /// Returns an ASCII message when the command fails, the document is
     /// malformed, or the pipeline is not attached.
-    fn sample_once(&self) -> Result<StatusSnapshot, String>;
+    fn sample_once(&self, attempts: &mut Vec<StatusAttempt>) -> Result<StatusSnapshot, String>;
 }
 
 /// Production sampler over the prebuilt CLI.
-#[derive(Clone, Copy)]
 pub struct CliStatusSampler<'a> {
     /// Prebuilt CLI runner; `status --json` runs inside its job object.
     pub cli: &'a dyn CliRunner,
+    /// Bound on one CLI invocation; each poll attempt is additionally capped
+    /// by the remaining poll deadline so the total can never reach twice the
+    /// command timeout.
+    pub command_timeout: Duration,
 }
 
 impl<'a> CliStatusSampler<'a> {
     /// Creates a sampler bound to one CLI runner.
     #[must_use]
-    pub const fn new(cli: &'a dyn CliRunner) -> Self {
-        Self { cli }
+    pub const fn new(cli: &'a dyn CliRunner, command_timeout: Duration) -> Self {
+        Self {
+            cli,
+            command_timeout,
+        }
     }
 }
 
 impl StatusSampler for CliStatusSampler<'_> {
-    fn poll_until_attached(&self, timeout: Duration) -> Result<StatusPoll, String> {
+    fn poll_until_attached(
+        &self,
+        timeout: Duration,
+        attempts: &mut Vec<StatusAttempt>,
+    ) -> Result<StatusPoll, String> {
         let deadline = Instant::now() + timeout;
-        let mut attempts = 0u32;
+        let mut count = 0u32;
         let mut last: Option<String>;
         loop {
-            attempts = attempts.saturating_add(1);
-            match self.cli.run(CliStep::Status) {
-                Ok(outcome) => match parse_status_document(&outcome.stdout) {
-                    Ok(document) if document.attached => {
-                        return Ok(StatusPoll { document, attempts });
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                last = Some("poll deadline expired before the next attempt".to_owned());
+                break;
+            }
+            // One attempt may never outlive the poll deadline: without this
+            // cap a slow CLI invocation started just before the deadline
+            // would run a second full command timeout.
+            let attempt_timeout = remaining.min(self.command_timeout);
+            count = count.saturating_add(1);
+            match self.cli.run(CliStep::Status, attempt_timeout) {
+                Ok(outcome) => {
+                    attempts.push(StatusAttempt {
+                        exit_code: Some(outcome.exit_code),
+                        wall_ms: outcome.wall_ms,
+                        stdout: outcome.stdout.clone(),
+                        stderr: outcome.stderr.clone(),
+                    });
+                    match parse_status_document(&outcome.stdout) {
+                        Ok(document) if document.is_attached() => {
+                            return Ok(StatusPoll {
+                                document,
+                                attempts: count,
+                            });
+                        }
+                        Ok(_) => last = Some("pipeline is not attached".to_owned()),
+                        Err(message) => last = Some(message),
                     }
-                    Ok(_) => last = Some("pipeline is not attached".to_owned()),
-                    Err(message) => last = Some(message),
-                },
+                }
                 Err(error) => {
+                    attempts.push(StatusAttempt {
+                        exit_code: error.exit_code,
+                        wall_ms: error.wall_ms,
+                        stdout: error.stdout.clone(),
+                        stderr: error.stderr.clone(),
+                    });
                     last = Some(sanitize(&format!(
                         "status command failed: {}",
                         error.message
@@ -118,21 +200,38 @@ impl StatusSampler for CliStatusSampler<'_> {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             std::thread::sleep(remaining.min(POLL_INTERVAL));
         }
         Err(sanitize(&format!(
-            "pipeline was not attached after {attempts} status poll(s): {}",
+            "pipeline was not attached after {count} status poll(s): {}",
             last.unwrap_or_else(|| "no status sample was taken".to_owned())
         )))
     }
 
-    fn sample_once(&self) -> Result<StatusSnapshot, String> {
+    fn sample_once(&self, attempts: &mut Vec<StatusAttempt>) -> Result<StatusSnapshot, String> {
         let outcome = self
             .cli
-            .run(CliStep::Status)
-            .map_err(|error| sanitize(&format!("status command failed: {}", error.message)))?;
+            .run(CliStep::Status, self.command_timeout)
+            .map_err(|error| {
+                attempts.push(StatusAttempt {
+                    exit_code: error.exit_code,
+                    wall_ms: error.wall_ms,
+                    stdout: error.stdout.clone(),
+                    stderr: error.stderr.clone(),
+                });
+                sanitize(&format!("status command failed: {}", error.message))
+            })?;
+        attempts.push(StatusAttempt {
+            exit_code: Some(outcome.exit_code),
+            wall_ms: outcome.wall_ms,
+            stdout: outcome.stdout.clone(),
+            stderr: outcome.stderr.clone(),
+        });
         let document = parse_status_document(&outcome.stdout)?;
-        if !document.attached {
+        if !document.is_attached() {
             return Err("pipeline is not attached after the probe".to_owned());
         }
         Ok(document)
@@ -141,16 +240,19 @@ impl StatusSampler for CliStatusSampler<'_> {
 
 /// Parses one `adpi-cli status --json` stdout document.
 ///
+/// The shape mirrors the service `status_json` relayed by the CLI: the
+/// service name, state and pipeline are top-level text, the config version is
+/// `config.version`, and the counters are `metrics.snapshot` fields.
+/// Extra service fields (version, uptime, latency, the counters map) are
+/// ignored so additive service output never breaks the window.
+///
 /// # Errors
 ///
-/// Returns a precise ASCII message for a non-JSON document, a non-ok status,
-/// or a missing or malformed field.
+/// Returns a precise ASCII message for a non-JSON document or a missing or
+/// malformed field.
 pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| sanitize(&format!("status stdout is not JSON: {error}")))?;
-    if value.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
-        return Err("status document does not report status ok".to_owned());
-    }
     let text_field = |name: &str| {
         value
             .get(name)
@@ -159,65 +261,113 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
             .map(str::to_owned)
             .ok_or_else(|| format!("status document has no usable text field '{name}'"))
     };
+    let config_version = value
+        .get("config")
+        .and_then(|config| config.get("version"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "status document has no usable count field 'config.version'".to_owned())?;
+    let snapshot = value
+        .get("metrics")
+        .and_then(|metrics| metrics.get("snapshot"))
+        .ok_or_else(|| {
+            "status document has no usable object field 'metrics.snapshot'".to_owned()
+        })?;
     let count_field = |name: &str| {
-        value
+        snapshot
             .get(name)
             .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| format!("status document has no usable count field '{name}'"))
+            .ok_or_else(|| {
+                format!("status document has no usable count field 'metrics.snapshot.{name}'")
+            })
     };
-    let attached = value
-        .get("pipeline_attached")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or_else(|| "status document has no usable field 'pipeline_attached'".to_owned())?;
     Ok(StatusSnapshot {
         service: text_field("service")?,
-        binary_path: text_field("binary_path")?,
-        config_version: count_field("config_version")?,
-        filter_id: text_field("filter_id")?,
-        attached,
-        injected: count_field("injected")?,
-        direct: count_field("direct")?,
+        state: text_field("state")?,
+        pipeline: text_field("pipeline")?,
+        config_version,
+        success: count_field("success")?,
+        failure: count_field("failure")?,
         fail_open: count_field("fail_open")?,
         queue_drops: count_field("queue_drops")?,
+        strategy_switches: count_field("strategy_switches")?,
     })
-}
-
-/// Compares a status-document binary path with a canonical install path.
-///
-/// The document carries a plain path while canonicalization may add the
-/// `\\?\` prefix; comparison is case-insensitive with normalized
-/// separators so the same file agrees in both spellings.
-#[must_use]
-pub fn same_binary_path(document: &str, canonical: &Path) -> bool {
-    normalize_binary_path(document) == normalize_binary_path(&canonical.to_string_lossy())
-}
-
-fn normalize_binary_path(path: &str) -> String {
-    let lowered = path.to_ascii_lowercase().replace('/', "\\");
-    lowered
-        .strip_prefix("\\\\?\\")
-        .unwrap_or(&lowered)
-        .to_owned()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_status_document, same_binary_path};
+    use std::cell::RefCell;
+    use std::time::Duration;
 
-    const DOCUMENT: &str = r#"{"status":"ok","service":"WinDivert","binary_path":"C:/svc/adpi-service.exe","config_version":4,"filter_id":"filter-4","pipeline_attached":true,"injected":10,"direct":5,"fail_open":0,"queue_drops":1}"#;
+    use super::{parse_status_document, CliStatusSampler, StatusSampler, STATUS_SERVICE_NAME};
+    use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
+
+    /// Builds the exact document the real service emits (relayed by
+    /// `adpi-cli status --json`), serialized the way the CLI prints it: one
+    /// compact JSON document. No service runs here; the shape mirrors
+    /// `ServiceApp::status_json` with a `metrics.snapshot` projection.
+    fn real_status_stdout(pipeline: &str, config_version: u64) -> String {
+        serde_json::json!({
+            "service": "AdaptiveDPI",
+            "version": "0.1.0",
+            "state": "running",
+            "paused": false,
+            "uptime_secs": 12,
+            "domains": 2,
+            "ipc_requests": 3,
+            "windivert": "loaded",
+            "pipeline": pipeline,
+            "applied": true,
+            "fatal": false,
+            "pipeline_version": 4,
+            "skipped_rules": [],
+            "selection": {"auto_switch": false, "domains": []},
+            "config": {"storage": "file", "version": config_version},
+            "maintenance_scope": "scm",
+            "metrics": {
+                "scope": "pipeline",
+                "driver_composition": true,
+                "snapshot": {
+                    "success": 10,
+                    "failure": 1,
+                    "fail_open": 2,
+                    "queue_drops": 3,
+                    "strategy_switches": 0,
+                    "latency": {
+                        "samples": 4,
+                        "window": 4,
+                        "p50_micros": 100,
+                        "p95_micros": 200,
+                        "max_micros": 300
+                    },
+                    "counters": {"handshake.success": 10}
+                }
+            }
+        })
+        .to_string()
+    }
 
     #[test]
-    fn valid_document_parses_with_counters() {
-        let snapshot = parse_status_document(DOCUMENT).expect("valid");
-        assert_eq!(snapshot.service, "WinDivert");
-        assert_eq!(snapshot.binary_path, "C:/svc/adpi-service.exe");
-        assert_eq!(snapshot.config_version, 4);
-        assert_eq!(snapshot.filter_id, "filter-4");
-        assert!(snapshot.attached);
-        assert_eq!(snapshot.injected, 10);
-        assert_eq!(snapshot.direct, 5);
-        assert_eq!(snapshot.fail_open, 0);
-        assert_eq!(snapshot.queue_drops, 1);
+    fn parses_a_document_captured_from_the_real_cli_status_shape() {
+        let snapshot =
+            parse_status_document(&real_status_stdout("attached", 7)).expect("real shape");
+        assert_eq!(snapshot.service, STATUS_SERVICE_NAME);
+        assert_eq!(snapshot.service, "AdaptiveDPI");
+        assert_eq!(snapshot.state, "running");
+        assert_eq!(snapshot.pipeline, "attached");
+        assert!(snapshot.is_attached());
+        assert_eq!(snapshot.config_version, 7);
+        assert_eq!(snapshot.success, 10);
+        assert_eq!(snapshot.failure, 1);
+        assert_eq!(snapshot.fail_open, 2);
+        assert_eq!(snapshot.queue_drops, 3);
+        assert_eq!(snapshot.strategy_switches, 0);
+    }
+
+    #[test]
+    fn detached_pipeline_parses_but_is_not_attached() {
+        let snapshot =
+            parse_status_document(&real_status_stdout("control_only", 7)).expect("parse");
+        assert!(!snapshot.is_attached());
     }
 
     #[test]
@@ -225,51 +375,121 @@ mod tests {
         assert!(parse_status_document("not json")
             .expect_err("garbage")
             .contains("not JSON"));
+        // A machine-readable error document is not a status document: the
+        // parser names the first missing status field.
         assert!(parse_status_document(
-            r#"{"status":"error","code":"already_installed","message":"x"}"#
+            r#"{"status":"error","code":"timeout","message":"outcome is unknown"}"#
         )
-        .expect_err("error status")
-        .contains("does not report status ok"));
+        .expect_err("error document")
+        .contains("config.version"));
     }
 
     #[test]
-    fn missing_fields_are_rejected_with_names() {
-        assert!(parse_status_document(r#"{"status":"ok"}"#)
-            .expect_err("bare ok")
-            .contains("pipeline_attached"));
-        let without_service = r#"{"status":"ok","binary_path":"C:/s.exe","config_version":4,"filter_id":"f","pipeline_attached":true,"injected":0,"direct":0,"fail_open":0,"queue_drops":0}"#;
-        assert!(parse_status_document(without_service)
-            .expect_err("no service")
-            .contains("service"));
-        let without_counters = r#"{"status":"ok","service":"WinDivert","binary_path":"C:/s.exe","config_version":4,"filter_id":"f","pipeline_attached":true}"#;
-        assert!(parse_status_document(without_counters)
-            .expect_err("no counters")
-            .contains("injected"));
-        let without_attached = r#"{"status":"ok","service":"WinDivert","binary_path":"C:/s.exe","config_version":4,"filter_id":"f","injected":0,"direct":0,"fail_open":0,"queue_drops":0}"#;
-        assert!(parse_status_document(without_attached)
-            .expect_err("no attached flag")
-            .contains("pipeline_attached"));
+    fn missing_nested_fields_are_rejected_with_names() {
+        assert!(parse_status_document(r#"{"service":"AdaptiveDPI"}"#)
+            .expect_err("bare service")
+            .contains("config.version"));
+        let without_snapshot = serde_json::json!({
+            "service": "AdaptiveDPI",
+            "state": "running",
+            "pipeline": "attached",
+            "config": {"storage": "file", "version": 7},
+            "metrics": {"scope": "pipeline"}
+        })
+        .to_string();
+        assert!(parse_status_document(&without_snapshot)
+            .expect_err("no snapshot")
+            .contains("metrics.snapshot"));
+        let without_counter = serde_json::json!({
+            "service": "AdaptiveDPI",
+            "state": "running",
+            "pipeline": "attached",
+            "config": {"storage": "file", "version": 7},
+            "metrics": {"snapshot": {
+                "success": 10, "failure": 1, "fail_open": 2, "strategy_switches": 0
+            }}
+        })
+        .to_string();
+        assert!(parse_status_document(&without_counter)
+            .expect_err("no queue_drops")
+            .contains("metrics.snapshot.queue_drops"));
+        let without_state = serde_json::json!({
+            "service": "AdaptiveDPI",
+            "pipeline": "attached",
+            "config": {"storage": "file", "version": 7},
+            "metrics": {"snapshot": {
+                "success": 0, "failure": 0, "fail_open": 0,
+                "queue_drops": 0, "strategy_switches": 0
+            }}
+        })
+        .to_string();
+        assert!(parse_status_document(&without_state)
+            .expect_err("no state")
+            .contains("state"));
+    }
+
+    struct TimeoutRecorder {
+        timeouts: RefCell<Vec<Duration>>,
+        stdout: String,
+    }
+
+    impl CliRunner for TimeoutRecorder {
+        fn run(&self, _step: CliStep, timeout: Duration) -> Result<CliOutcome, CliError> {
+            self.timeouts.borrow_mut().push(timeout);
+            Ok(CliOutcome {
+                exit_code: 0,
+                wall_ms: 1,
+                stdout: self.stdout.clone(),
+                stderr: String::new(),
+            })
+        }
     }
 
     #[test]
-    fn detached_document_parses_but_reports_detached() {
-        let snapshot = parse_status_document(&DOCUMENT.replace("true", "false")).expect("parse");
-        assert!(!snapshot.attached);
+    fn poll_bounds_each_attempt_by_the_remaining_deadline() {
+        let poll_timeout = Duration::from_millis(150);
+        let runner = TimeoutRecorder {
+            timeouts: RefCell::new(Vec::new()),
+            stdout: real_status_stdout("control_only", 4),
+        };
+        let sampler = CliStatusSampler::new(&runner, Duration::from_secs(30));
+        let mut attempts = Vec::new();
+        let error = sampler
+            .poll_until_attached(poll_timeout, &mut attempts)
+            .expect_err("never attached");
+        assert!(error.contains("pipeline was not attached"), "{error}");
+        let timeouts = runner.timeouts.borrow();
+        assert!(!timeouts.is_empty(), "at least one attempt must run");
+        assert_eq!(attempts.len(), timeouts.len());
+        for timeout in timeouts.iter() {
+            assert!(
+                *timeout <= poll_timeout,
+                "attempt {timeout:?} outlives the poll deadline {poll_timeout:?}"
+            );
+        }
     }
 
     #[test]
-    fn binary_path_comparison_ignores_case_separators_and_prefix() {
-        assert!(same_binary_path(
-            "C:/svc/adpi-service.exe",
-            std::path::Path::new("c:\\svc\\adpi-service.exe")
-        ));
-        assert!(same_binary_path(
-            "C:\\svc\\adpi-service.exe",
-            std::path::Path::new("\\\\?\\C:\\svc\\adpi-service.exe")
-        ));
-        assert!(!same_binary_path(
-            "C:/other/adpi-service.exe",
-            std::path::Path::new("C:\\svc\\adpi-service.exe")
-        ));
+    fn sample_records_one_attempt_and_requires_attachment() {
+        let runner = TimeoutRecorder {
+            timeouts: RefCell::new(Vec::new()),
+            stdout: real_status_stdout("attached", 4),
+        };
+        let sampler = CliStatusSampler::new(&runner, Duration::from_secs(30));
+        let mut attempts = Vec::new();
+        let snapshot = sampler.sample_once(&mut attempts).expect("attached");
+        assert!(snapshot.is_attached());
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].exit_code, Some(0));
+
+        let runner = TimeoutRecorder {
+            timeouts: RefCell::new(Vec::new()),
+            stdout: real_status_stdout("control_only", 4),
+        };
+        let sampler = CliStatusSampler::new(&runner, Duration::from_secs(30));
+        let mut attempts = Vec::new();
+        let error = sampler.sample_once(&mut attempts).expect_err("detached");
+        assert!(error.contains("not attached"), "{error}");
+        assert_eq!(attempts.len(), 1);
     }
 }

@@ -111,13 +111,17 @@ impl std::error::Error for CliError {}
 
 /// Narrow seam over the prebuilt CLI.
 pub trait CliRunner {
-    /// Runs one operation.
+    /// Runs one operation with a bounded wait.
+    ///
+    /// The caller passes the timeout for this invocation: status polling
+    /// caps it by the remaining poll deadline so one slow attempt can never
+    /// outlive the whole poll.
     ///
     /// # Errors
     ///
     /// Returns [CliError] when the process cannot be started, exits non-zero,
     /// or exceeds its timeout.
-    fn run(&self, step: CliStep) -> Result<CliOutcome, CliError>;
+    fn run(&self, step: CliStep, timeout: Duration) -> Result<CliOutcome, CliError>;
 }
 
 /// Production runner for the prebuilt adpi-cli binary.
@@ -127,7 +131,6 @@ pub struct ProcessCliRunner {
     package_dir: PathBuf,
     windivert_zip: PathBuf,
     windivert_verifier: PathBuf,
-    timeout: Duration,
 }
 
 impl ProcessCliRunner {
@@ -144,14 +147,12 @@ impl ProcessCliRunner {
         package_dir: PathBuf,
         windivert_zip: PathBuf,
         windivert_verifier: PathBuf,
-        timeout: Duration,
     ) -> Self {
         Self {
             cli,
             package_dir,
             windivert_zip,
             windivert_verifier,
-            timeout,
         }
     }
 }
@@ -167,7 +168,7 @@ const CLI_CAPTURE_CAP_BYTES: usize = 1024 * 1024;
 
 impl CliRunner for ProcessCliRunner {
     #[cfg(windows)]
-    fn run(&self, step: CliStep) -> Result<CliOutcome, CliError> {
+    fn run(&self, step: CliStep, timeout: Duration) -> Result<CliOutcome, CliError> {
         let cli = revalidate_use_path(&self.cli, "the CLI binary").map_err(|message| CliError {
             step,
             message,
@@ -240,11 +241,11 @@ impl CliRunner for ProcessCliRunner {
             stdout: String::new(),
             stderr: String::new(),
         })?;
-        supervise_child(step, child, job, self.timeout)
+        supervise_child(step, child, job, timeout)
     }
 
     #[cfg(not(windows))]
-    fn run(&self, step: CliStep) -> Result<CliOutcome, CliError> {
+    fn run(&self, step: CliStep, timeout: Duration) -> Result<CliOutcome, CliError> {
         let _ = &self.windivert_verifier;
         let mut command = Command::new(&self.cli);
         command
@@ -299,7 +300,7 @@ impl CliRunner for ProcessCliRunner {
                     };
                 }
                 Ok(None) => {
-                    if started.elapsed() >= self.timeout {
+                    if started.elapsed() >= timeout {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(CliError {
@@ -432,6 +433,11 @@ pub(crate) fn supervise_child(
 }
 
 /// Reads one pipe to a capped lossy string.
+///
+/// The reader keeps draining after the cap is reached and discards the
+/// rest: stopping early would leave pipe data behind, and a child that
+/// still writes could then block on a full pipe while the supervisor waits
+/// for its exit.
 #[cfg(windows)]
 fn drain_capped(pipe: Option<impl Read + Send + 'static>) -> String {
     let Some(mut pipe) = pipe else {
@@ -444,12 +450,8 @@ fn drain_capped(pipe: Option<impl Read + Send + 'static>) -> String {
             Ok(0) => break,
             Ok(read) => {
                 let room = CLI_CAPTURE_CAP_BYTES.saturating_sub(bytes.len());
-                if room == 0 {
-                    break;
-                }
-                bytes.extend_from_slice(&chunk[..read.min(room)]);
-                if read >= room {
-                    break;
+                if room > 0 {
+                    bytes.extend_from_slice(&chunk[..read.min(room)]);
                 }
             }
             Err(_) => break,
@@ -553,6 +555,42 @@ mod tests {
             outcome.stdout.contains("installed-ok"),
             "stdout must be captured, got {:?}",
             outcome.stdout
+        );
+    }
+
+    #[test]
+    fn drain_capped_stops_at_the_cap_but_drains_the_pipe() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        struct Drainer {
+            remaining: usize,
+            total: Arc<AtomicUsize>,
+        }
+        impl Read for Drainer {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let take = buffer.len().min(self.remaining);
+                buffer[..take].fill(b'x');
+                self.remaining -= take;
+                self.total.fetch_add(take, Ordering::Relaxed);
+                Ok(take)
+            }
+        }
+        let total = Arc::new(AtomicUsize::new(0));
+        let produced = super::CLI_CAPTURE_CAP_BYTES + 16_384;
+        let text = super::drain_capped(Some(Drainer {
+            remaining: produced,
+            total: total.clone(),
+        }));
+        assert_eq!(text.len(), super::CLI_CAPTURE_CAP_BYTES);
+        assert!(text.bytes().all(|byte| byte == b'x'));
+        assert_eq!(
+            total.load(Ordering::Relaxed),
+            produced,
+            "the pipe must be drained past the cap"
         );
     }
 

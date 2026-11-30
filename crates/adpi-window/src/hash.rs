@@ -2,6 +2,11 @@
 //!
 //! Only SHA-256 of a file is exposed. The hash is an integrity binding for
 //! evidence, not an authentication primitive.
+//!
+//! Residual TOCTOU: the hash binds the file bytes at hash time, and a swap
+//! between the pre-use re-hash and the subsequent open or spawn is not
+//! re-detected. Callers narrow the window by re-hashing immediately before
+//! first use, but the check cannot close it on a mutable filesystem.
 
 use std::path::Path;
 

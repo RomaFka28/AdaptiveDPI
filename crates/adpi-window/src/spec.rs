@@ -81,6 +81,17 @@ const FLAG_ENV: &[(&str, &str)] = &[
     ("--nonce", "ADPI_WINDOW_NONCE"),
 ];
 
+/// Exact message when `--mode live` is rejected: live stays unreachable
+/// until phase 2, so the 07:00 window runs preflight only.
+pub const LIVE_DISABLED_MESSAGE: &str = "live mode is disabled until phase 2; preflight only";
+
+/// Debug-only test opt-in that lets unit tests exercise the live parse path.
+///
+/// The value must be exactly `1`. Release builds never honor it: without
+/// `debug_assertions` live mode is unconditionally rejected before any side
+/// effect, so no install/start/status/probe/stop/uninstall call can occur.
+pub const LIVE_OPT_IN_ENV: &str = "ADPI_WINDOW_ALLOW_LIVE";
+
 /// Requested window mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -88,7 +99,8 @@ pub enum Mode {
     /// for elevation.
     Preflight,
     /// Full maintenance window; requires elevation and performs the
-    /// install/probe/cleanup sequence.
+    /// install/probe/cleanup sequence. Parse rejects it until phase 2
+    /// unless the debug-only [`LIVE_OPT_IN_ENV`] opt-in is set.
     Live,
 }
 
@@ -263,7 +275,10 @@ pub fn parse(
     }
 
     for key in environment.keys() {
-        if key.starts_with(ENV_PREFIX) && !FLAG_ENV.iter().any(|(_, env)| env == key) {
+        if key.starts_with(ENV_PREFIX)
+            && *key != LIVE_OPT_IN_ENV
+            && !FLAG_ENV.iter().any(|(_, env)| env == key)
+        {
             return Err(ArgError::new(format!(
                 "unknown environment variable '{key}'; reserved prefix is {ENV_PREFIX}"
             )));
@@ -310,7 +325,8 @@ pub fn parse(
             probe_args = env_args;
         }
     }
-    build(&values, repository_root, probe_args).map(|spec| Invocation::Run(Box::new(spec)))
+    build(&values, repository_root, probe_args, environment)
+        .map(|spec| Invocation::Run(Box::new(spec)))
 }
 
 /// Validates every probe argument before it reaches a process creation.
@@ -354,6 +370,25 @@ pub fn validate_probe_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Debug-only gate for `--mode live`.
+///
+/// Unit tests set `ADPI_WINDOW_ALLOW_LIVE=1` to exercise the live parse
+/// path. Release builds always return false, so `--mode live` fails closed
+/// before hashing, staging, elevation or any CLI call.
+fn live_opt_in(environment: &BTreeMap<String, String>) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        environment
+            .get(LIVE_OPT_IN_ENV)
+            .is_some_and(|value| value == "1")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = environment;
+        false
+    }
+}
+
 fn missing_value(flag: &str) -> String {
     let env = FLAG_ENV
         .iter()
@@ -381,6 +416,7 @@ fn build(
     values: &BTreeMap<&'static str, String>,
     repository_root: Option<&Path>,
     probe_args: Vec<String>,
+    environment: &BTreeMap<String, String>,
 ) -> Result<WindowSpec, ArgError> {
     let mode = match values
         .get("--mode")
@@ -396,6 +432,12 @@ fn build(
             )));
         }
     };
+    // Live mode is demoted until phase 2: reject before any side effect with
+    // a precise message. Only debug unit tests may opt in; release builds
+    // never honor the variable.
+    if mode == Mode::Live && !live_opt_in(environment) {
+        return Err(ArgError::new(LIVE_DISABLED_MESSAGE));
+    }
 
     let window_id = required(values, "--window-id")?;
     validate_token("--window-id", window_id, MAX_WINDOW_ID_BYTES, b"-_")?;
@@ -868,15 +910,45 @@ mod tests {
     }
 
     #[test]
-    fn live_mode_requires_elevation() {
+    fn live_mode_is_disabled_until_phase_2() {
+        // No install/start/status/probe/stop/uninstall call can occur: the
+        // rejection happens at parse time, before hashing, staging or any
+        // side effect, with a precise message.
         let mut args = base_args();
         args.push("--mode".to_owned());
         args.push("live".to_owned());
-        let Invocation::Run(spec) = parse_ok(&args, &BTreeMap::new()) else {
+        expect_error(
+            &args,
+            &BTreeMap::new(),
+            "live mode is disabled until phase 2; preflight only",
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn live_opt_in_is_debug_only() {
+        let mut args = base_args();
+        args.push("--mode".to_owned());
+        args.push("live".to_owned());
+        let mut env = BTreeMap::new();
+        env.insert(super::LIVE_OPT_IN_ENV.to_owned(), "1".to_owned());
+        let Invocation::Run(spec) = parse(&args, &env, Some(&repo_root())).expect("opt-in") else {
             panic!("expected a window");
         };
         assert_eq!(spec.mode, Mode::Live);
         assert!(spec.requires_elevation());
+
+        let mut env = BTreeMap::new();
+        env.insert(super::LIVE_OPT_IN_ENV.to_owned(), "yes".to_owned());
+        expect_error(&args, &env, super::LIVE_DISABLED_MESSAGE);
+    }
+
+    #[test]
+    fn live_opt_in_absent_env_is_always_disabled() {
+        // The predicate release builds evaluate: without the opt-in variable
+        // live is unreachable, so `--mode live` can never reach hashing,
+        // staging, elevation or any CLI call.
+        assert!(!super::live_opt_in(&BTreeMap::new()));
     }
 
     #[test]

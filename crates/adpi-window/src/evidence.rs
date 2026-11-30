@@ -16,8 +16,8 @@ use crate::spec::{check_use_path, revalidate_use_path};
 use crate::spec::{
     validate_probe_args, COMMIT_HEX_LEN, HASH_HEX_LEN, MAX_FILTER_ID_BYTES, MAX_WINDOW_ID_BYTES,
 };
-use crate::state::{WindivertState, WINDIVERT_SERVICE_NAME};
-use crate::status::{same_binary_path, StatusSnapshot};
+use crate::state::WindivertState;
+use crate::status::{StatusSnapshot, STATUS_SERVICE_NAME};
 use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 
 /// Evidence schema version understood by this binary.
@@ -29,8 +29,14 @@ pub const EVIDENCE_PENDING_FILE: &str = "evidence.pending.json";
 /// Final evidence file name.
 pub const EVIDENCE_FINAL_FILE: &str = "evidence.final.json";
 
-/// The only CLI command steps, in the order a window may invoke them.
+/// The only lifecycle CLI command steps, in the order a window may invoke them.
 pub const CLI_COMMAND_SEQUENCE: [&str; 4] = ["install", "start", "stop", "uninstall"];
+
+/// Repeatable journal step for one `adpi-cli status --json` invocation.
+///
+/// Status polling runs a bounded series of read-only invocations; every
+/// attempt is recorded under this step so polling is visible in evidence.
+pub const STATUS_COMMAND_STEP: &str = "status";
 
 /// Maximum length of a captured CLI stream carried in evidence.
 pub const MAX_EVIDENCE_TEXT_BYTES: usize = 1024 * 1024;
@@ -251,8 +257,6 @@ pub struct RunBinding<'a> {
     pub probe_sha256: &'a str,
     /// Pinned SHA-256 of the WinDivert ZIP.
     pub windivert_zip_sha256: &'a str,
-    /// Canonical attested install source the status binary path must match.
-    pub service_binary: &'a str,
 }
 
 impl Evidence {
@@ -397,19 +401,10 @@ impl Evidence {
             ("status_after", &self.status_after),
         ] {
             if let Some(sample) = sample {
-                if sample.service != WINDIVERT_SERVICE_NAME {
+                if sample.service != STATUS_SERVICE_NAME {
                     return Err(invalid(format!(
-                        "{label} service '{}' is not {WINDIVERT_SERVICE_NAME}",
+                        "{label} service '{}' is not {STATUS_SERVICE_NAME}",
                         sanitize(&sample.service)
-                    )));
-                }
-                if !same_binary_path(
-                    &sample.binary_path,
-                    std::path::Path::new(binding.service_binary),
-                ) {
-                    return Err(invalid(format!(
-                        "{label} binary path '{}' does not match the attested install source",
-                        sanitize(&sample.binary_path)
                     )));
                 }
             }
@@ -417,16 +412,22 @@ impl Evidence {
         Ok(())
     }
 
-    /// Checks that the recorded commands are a unique subsequence of the
-    /// allowed order, with bounded ASCII streams and a count that matches the
-    /// counters. A failed window may skip steps; it may never reorder them.
+    /// Checks that the recorded commands are a lifecycle-ordered subsequence
+    /// with repeatable status records, bounded ASCII streams and a count that
+    /// matches the counters. Lifecycle steps appear at most once and in
+    /// order; status attempts may repeat anywhere. A failed window may skip
+    /// steps; it may never reorder or duplicate lifecycle steps.
     fn validate_commands(&self) -> Result<(), EvidenceError> {
         if self.commands.len() != usize::try_from(self.counters.cli_commands).unwrap_or(usize::MAX)
         {
             return Err(invalid("the CLI command records do not match cli_commands"));
         }
         let mut previous_position: Option<usize> = None;
-        for (index, command) in self.commands.iter().enumerate() {
+        for command in &self.commands {
+            if command.step == STATUS_COMMAND_STEP {
+                Self::validate_streams(command)?;
+                continue;
+            }
             let Some(position) = CLI_COMMAND_SEQUENCE
                 .iter()
                 .position(|step| *step == command.step)
@@ -436,9 +437,12 @@ impl Evidence {
                     sanitize(&command.step)
                 )));
             };
-            if self.commands[..index]
+            if self
+                .commands
                 .iter()
-                .any(|earlier| earlier.step == command.step)
+                .filter(|earlier| earlier.step == command.step)
+                .count()
+                > 1
             {
                 return Err(invalid(format!(
                     "duplicate CLI command step '{}'",
@@ -460,25 +464,48 @@ impl Evidence {
                 )));
             }
             previous_position = Some(position);
-            for (label, value) in [
-                ("stdout", command.stdout.as_str()),
-                ("stderr", command.stderr.as_str()),
-            ] {
-                if !is_ascii_text(value) || value.len() > MAX_EVIDENCE_TEXT_BYTES {
-                    return Err(invalid(format!(
-                        "CLI command {label} must be capped ASCII text"
-                    )));
-                }
+            Self::validate_streams(command)?;
+        }
+        Ok(())
+    }
+
+    fn validate_streams(command: &CliCommandRecord) -> Result<(), EvidenceError> {
+        for (label, value) in [
+            ("stdout", command.stdout.as_str()),
+            ("stderr", command.stderr.as_str()),
+        ] {
+            if !is_ascii_text(value) || value.len() > MAX_EVIDENCE_TEXT_BYTES {
+                return Err(invalid(format!(
+                    "CLI command {label} must be capped ASCII text"
+                )));
             }
         }
         Ok(())
     }
+
     fn validate_pass(&self) -> Result<(), EvidenceError> {
         if self.failure.is_some() {
             return Err(invalid("a passing window must not carry a failure"));
         }
-        if self.counters.cli_commands != 4 {
-            return Err(invalid(format!("a passing window must record exactly 4 CLI commands (install/start/stop/uninstall), got {}", self.counters.cli_commands)));
+        let lifecycle = self
+            .commands
+            .iter()
+            .filter(|command| command.step != STATUS_COMMAND_STEP)
+            .count();
+        if lifecycle != CLI_COMMAND_SEQUENCE.len() {
+            return Err(invalid(format!(
+                "a passing window must record install/start/stop/uninstall exactly once, got {lifecycle} lifecycle commands"
+            )));
+        }
+        let status_records = self
+            .commands
+            .iter()
+            .filter(|command| command.step == STATUS_COMMAND_STEP)
+            .count();
+        if status_records < 2 {
+            return Err(invalid(format!(
+                "a passing window must journal at least two status samples in the command journal, got {status_records}"
+            )));
         }
         if self.counters.cli_failures != 0 {
             return Err(invalid("a passing window must not record CLI failures"));
@@ -539,7 +566,7 @@ impl Evidence {
             ));
         };
         for (label, sample) in [("status_before", before), ("status_after", after)] {
-            if !sample.attached {
+            if !sample.is_attached() {
                 return Err(invalid(format!("{label} must report an attached pipeline")));
             }
             if sample.config_version != self.config_version {
@@ -548,24 +575,12 @@ impl Evidence {
                     sample.config_version, self.config_version
                 )));
             }
-            if sample.filter_id != self.filter_id {
+            if sample.service != STATUS_SERVICE_NAME {
                 return Err(invalid(format!(
-                    "{label} filter id '{}' does not match the run ('{}')",
-                    sanitize(&sample.filter_id),
-                    sanitize(&self.filter_id)
-                )));
-            }
-            if sample.service != WINDIVERT_SERVICE_NAME {
-                return Err(invalid(format!(
-                    "{label} service '{}' is not {WINDIVERT_SERVICE_NAME}",
+                    "{label} service '{}' is not {STATUS_SERVICE_NAME}",
                     sanitize(&sample.service)
                 )));
             }
-        }
-        if before.binary_path != after.binary_path {
-            return Err(invalid(
-                "status samples before and after the probe must agree on the binary path",
-            ));
         }
         let sequence = JournalStep::required_sequence();
         if self.transitions.len() != sequence.len() {
@@ -607,8 +622,8 @@ impl Evidence {
 fn validate_snapshot(label: &str, sample: &StatusSnapshot) -> Result<(), EvidenceError> {
     for (field, value) in [
         ("service", sample.service.as_str()),
-        ("binary_path", sample.binary_path.as_str()),
-        ("filter_id", sample.filter_id.as_str()),
+        ("state", sample.state.as_str()),
+        ("pipeline", sample.pipeline.as_str()),
     ] {
         if value.is_empty() || !is_ascii_text(value) {
             return Err(invalid(format!(
@@ -924,7 +939,7 @@ mod tests {
     fn passing_counters() -> Counters {
         Counters {
             probe_exit_code: Some(0),
-            cli_commands: 4,
+            cli_commands: 6,
             total_processes: 1,
             ..Counters::default()
         }
@@ -938,17 +953,24 @@ mod tests {
         ]
     }
 
+    fn record(step: &str) -> CliCommandRecord {
+        CliCommandRecord {
+            step: step.to_owned(),
+            exit_code: Some(0),
+            wall_ms: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
     fn commands() -> Vec<CliCommandRecord> {
-        CLI_COMMAND_SEQUENCE
+        let mut commands: Vec<CliCommandRecord> = CLI_COMMAND_SEQUENCE
             .iter()
-            .map(|step| CliCommandRecord {
-                step: (*step).to_owned(),
-                exit_code: Some(0),
-                wall_ms: 1,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-            .collect()
+            .map(|step| record(step))
+            .collect();
+        commands.insert(2, record(super::STATUS_COMMAND_STEP));
+        commands.insert(3, record(super::STATUS_COMMAND_STEP));
+        commands
     }
 
     fn passing_install() -> super::InstallReportSummary {
@@ -999,15 +1021,15 @@ mod tests {
 
     fn passing_snapshot() -> super::StatusSnapshot {
         super::StatusSnapshot {
-            service: "WinDivert".to_owned(),
-            binary_path: "C:/svc/adpi-service.exe".to_owned(),
+            service: "AdaptiveDPI".to_owned(),
+            state: "running".to_owned(),
+            pipeline: "attached".to_owned(),
             config_version: 3,
-            filter_id: "filter-1".to_owned(),
-            attached: true,
-            injected: 10,
-            direct: 5,
+            success: 10,
+            failure: 1,
             fail_open: 0,
             queue_drops: 1,
+            strategy_switches: 0,
         }
     }
 
@@ -1023,7 +1045,6 @@ mod tests {
             cli_sha256: HASH,
             probe_sha256: HASH,
             windivert_zip_sha256: HASH,
-            service_binary: "C:/svc/adpi-service.exe",
         }
     }
 
@@ -1071,9 +1092,9 @@ mod tests {
             "status_missing",
             "status_detached",
             "status_config",
-            "status_filter",
             "status_service",
-            "status_binary",
+            "status_empty_state",
+            "status_journal",
             "window_dot",
         ] {
             let mut evidence = passing();
@@ -1092,7 +1113,7 @@ mod tests {
                 }
                 "filter_id" => {
                     evidence.filter_id = "filter-2".to_owned();
-                    "filter id"
+                    "evidence filter_id does not match the run"
                 }
                 "commands_count" => {
                     evidence.counters.cli_commands = 3;
@@ -1151,7 +1172,8 @@ mod tests {
                     "status samples before and after"
                 }
                 "status_detached" => {
-                    evidence.status_before.as_mut().expect("before").attached = false;
+                    evidence.status_before.as_mut().expect("before").pipeline =
+                        "control_only".to_owned();
                     "attached pipeline"
                 }
                 "status_config" => {
@@ -1162,22 +1184,20 @@ mod tests {
                         .config_version = 9;
                     "config version"
                 }
-                "status_filter" => {
-                    evidence.status_after.as_mut().expect("after").filter_id = "other".to_owned();
-                    "filter id"
-                }
                 "status_service" => {
                     evidence.status_before.as_mut().expect("before").service = "Other".to_owned();
-                    "is not WinDivert"
+                    "is not AdaptiveDPI"
                 }
-                "status_binary" => {
-                    for sample in [
-                        evidence.status_before.as_mut().expect("before"),
-                        evidence.status_after.as_mut().expect("after"),
-                    ] {
-                        sample.binary_path = "C:/other/adpi-service.exe".to_owned();
-                    }
-                    "attested install source"
+                "status_empty_state" => {
+                    evidence.status_before.as_mut().expect("before").state = String::new();
+                    "status_before state must be non-empty ASCII text"
+                }
+                "status_journal" => {
+                    evidence
+                        .commands
+                        .retain(|command| command.step != super::STATUS_COMMAND_STEP);
+                    evidence.counters.cli_commands = 4;
+                    "at least two status samples in the command journal"
                 }
                 _ => {
                     evidence.window_id = "window.1".to_owned();
@@ -1231,7 +1251,7 @@ mod tests {
     #[test]
     fn cli_commands_must_be_ordered_unique_and_counted() {
         let mut evidence = passing();
-        evidence.commands.swap(1, 2);
+        evidence.commands.swap(0, 4);
         assert!(evidence
             .validate()
             .expect_err("reordered")
@@ -1367,12 +1387,24 @@ mod tests {
             .contains("status samples before and after"));
 
         let mut evidence = passing();
-        evidence.status_before.as_mut().expect("before").attached = false;
+        evidence.status_before.as_mut().expect("before").pipeline = "control_only".to_owned();
         assert!(evidence
             .validate()
             .expect_err("detached status")
             .message()
             .contains("attached pipeline"));
+    }
+
+    #[test]
+    fn status_records_may_repeat_anywhere_in_the_journal() {
+        let mut evidence = passing();
+        evidence
+            .commands
+            .insert(0, record(super::STATUS_COMMAND_STEP));
+        evidence.commands.push(record(super::STATUS_COMMAND_STEP));
+        evidence.counters.cli_commands = 8;
+        let args = probe_args();
+        assert!(evidence.validate_bound(&binding(&args)).is_ok());
     }
 
     #[test]

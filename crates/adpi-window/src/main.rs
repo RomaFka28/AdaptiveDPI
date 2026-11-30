@@ -45,8 +45,8 @@ Optional:
   --help                          print this text
 
 Modes:
-  preflight (default)  read-only: hashes, paths and the current WinDivert state
-  live                 requires elevation; install, start, probe, stop, uninstall
+  preflight (default)  read-only: hashes, paths, install record and WinDivert state
+  live                 disabled until phase 2; preflight only
 
 All paths must be absolute, ASCII and outside the repository. The output
 directory must not exist; it is created exclusively with a protected DACL.
@@ -122,15 +122,17 @@ fn window_environment() -> Result<BTreeMap<String, String>, CliFailure> {
 fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     use adpi_window::{
         run_live, run_preflight, CliStatusSampler, CngHasher, JobProbeRunner, Ports,
-        ProcessCliRunner, ProtectedStaging, ScmStateReader, TokenElevation,
+        ProcessCliRunner, ProductionInstallRecord, ProtectedStaging, ScmStateReader,
+        TokenElevation,
     };
 
     let hasher = CngHasher;
     let state = ScmStateReader::windivert();
     let verifier = adpi_window::ProductionVerifier;
+    let record = ProductionInstallRecord;
 
     if spec.mode == Mode::Preflight {
-        let report = run_preflight(spec, &hasher, &state, &verifier)
+        let report = run_preflight(spec, &hasher, &state, &verifier, &record)
             .map_err(|error| CliFailure::new(EXIT_PREFLIGHT, error.to_string()))?;
         let document = serde_json::json!({
             "schema_version": 1,
@@ -166,11 +168,10 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
         install_paths.cli_dir,
         spec.windivert_zip.clone(),
         install_paths.verifier,
-        spec.command_timeout,
     );
     let elevation = TokenElevation;
     let probe = JobProbeRunner;
-    let status_sampler = CliStatusSampler::new(&cli);
+    let status_sampler = CliStatusSampler::new(&cli, spec.command_timeout);
     let staging = ProtectedStaging;
     let ports = Ports {
         hasher: &hasher,
@@ -180,6 +181,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
         cli: &cli,
         probe: &probe,
         status: &status_sampler,
+        record: &record,
         staging: &staging,
     };
     let outcome = run_live(spec, &ports, &nonce).map_err(map_live_error)?;
@@ -214,6 +216,70 @@ fn map_live_error(error: LiveError) -> CliFailure {
         LiveError::Staging(_) | LiveError::Evidence(_) => {
             CliFailure::new(EXIT_WINDOW, error.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run, EXIT_USAGE};
+
+    /// `--mode live` fails closed at the CLI entry: parse rejects it before
+    /// any hashing, staging, elevation check or child process, with the
+    /// precise phase-2 message. The debug-only opt-in variable is absent
+    /// here, so this is the release behavior too: no install, start,
+    /// status, probe, stop or uninstall call can occur.
+    #[test]
+    fn live_is_rejected_before_any_side_effect() {
+        let dir =
+            std::env::temp_dir().join(format!("adpi-window-live-reject-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temporary directory");
+        let file = |name: &str| dir.join(name).display().to_string();
+        let hex = "aa".repeat(32);
+        let args = vec![
+            "--mode".to_owned(),
+            "live".to_owned(),
+            "--window-id".to_owned(),
+            "window-1".to_owned(),
+            "--commit".to_owned(),
+            "01".repeat(20),
+            "--binary".to_owned(),
+            file("adpi-service.exe"),
+            "--binary-sha256".to_owned(),
+            hex.clone(),
+            "--windivert-zip".to_owned(),
+            file("WinDivert.zip"),
+            "--windivert-zip-sha256".to_owned(),
+            hex.clone(),
+            "--output-dir".to_owned(),
+            file("out"),
+            "--probe".to_owned(),
+            file("probe.exe"),
+            "--probe-sha256".to_owned(),
+            hex.clone(),
+            "--probe-arg".to_owned(),
+            "--proto".to_owned(),
+            "--probe-timeout-ms".to_owned(),
+            "5000".to_owned(),
+            "--windivert-verifier".to_owned(),
+            file("verify-windivert-package.ps1"),
+            "--windivert-verifier-root".to_owned(),
+            file("verifier-root"),
+            "--cli".to_owned(),
+            file("adpi-cli.exe"),
+            "--cli-sha256".to_owned(),
+            hex.clone(),
+            "--command-timeout-ms".to_owned(),
+            "30000".to_owned(),
+            "--config-version".to_owned(),
+            "7".to_owned(),
+            "--filter-id".to_owned(),
+            "filter-1".to_owned(),
+        ];
+        let error = run(&args).expect_err("live is disabled");
+        assert_eq!(error.code, EXIT_USAGE);
+        assert_eq!(error.message, adpi_window::spec::LIVE_DISABLED_MESSAGE);
+        assert!(!dir.join("out").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

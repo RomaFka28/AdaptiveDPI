@@ -9,6 +9,51 @@ fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_adpi-window"))
 }
 
+fn live_args(dir: &std::path::Path) -> Vec<String> {
+    let file = |name: &str| dir.join(name).display().to_string();
+    let hex = "aa".repeat(32);
+    vec![
+        "--mode".to_owned(),
+        "live".to_owned(),
+        "--window-id".to_owned(),
+        "window-1".to_owned(),
+        "--commit".to_owned(),
+        "01".repeat(20),
+        "--binary".to_owned(),
+        file("adpi-service.exe"),
+        "--binary-sha256".to_owned(),
+        hex.clone(),
+        "--windivert-zip".to_owned(),
+        file("WinDivert.zip"),
+        "--windivert-zip-sha256".to_owned(),
+        hex.clone(),
+        "--output-dir".to_owned(),
+        file("out"),
+        "--probe".to_owned(),
+        file("probe.exe"),
+        "--probe-sha256".to_owned(),
+        hex.clone(),
+        "--probe-arg".to_owned(),
+        "--proto".to_owned(),
+        "--probe-timeout-ms".to_owned(),
+        "5000".to_owned(),
+        "--windivert-verifier".to_owned(),
+        file("verify-windivert-package.ps1"),
+        "--windivert-verifier-root".to_owned(),
+        file("verifier-root"),
+        "--cli".to_owned(),
+        file("adpi-cli.exe"),
+        "--cli-sha256".to_owned(),
+        hex.clone(),
+        "--command-timeout-ms".to_owned(),
+        "30000".to_owned(),
+        "--config-version".to_owned(),
+        "7".to_owned(),
+        "--filter-id".to_owned(),
+        "filter-1".to_owned(),
+    ]
+}
+
 #[test]
 fn help_exits_zero_and_prints_usage() {
     let output = binary().arg("--help").output().expect("run");
@@ -53,4 +98,27 @@ fn invalid_mode_exits_two() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).expect("utf-8");
     assert!(stderr.contains("must be 'preflight' or 'live'"));
+}
+
+#[test]
+fn live_mode_fails_closed_before_any_side_effect() {
+    // `--mode live` is disabled until phase 2: the binary must reject it at
+    // parse time with exit 2, so no install/start/status/probe/stop/uninstall
+    // call can occur in any build. The debug-only opt-in is removed here, so
+    // this is the release behavior too.
+    let dir = std::env::temp_dir().join(format!("adpi-window-live-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let output = binary()
+        .args(live_args(&dir))
+        .env_remove("ADPI_WINDOW_ALLOW_LIVE")
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("utf-8");
+    assert!(
+        stderr.contains("live mode is disabled until phase 2; preflight only"),
+        "{stderr}"
+    );
+    assert!(!dir.join("out").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
