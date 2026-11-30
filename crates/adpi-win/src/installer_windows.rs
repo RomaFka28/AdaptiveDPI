@@ -1609,8 +1609,11 @@ fn has_unc_prefix(path: &Path) -> bool {
 /// Validates that a verifier script lives in an administrator-protected root.
 ///
 /// The script must be an absolute regular file without reparse points, under
-/// protected_root, and both paths must have a protected DACL that grants write
-/// access only to SYSTEM and Administrators.
+/// protected_root. The owner may be SYSTEM, Administrators, TrustedInstaller
+/// or the installing administrator SID. Every effective (not INHERIT_ONLY)
+/// write/delete ACE must belong to SYSTEM, Administrators, TrustedInstaller or
+/// CREATOR OWNER; inherited DACLs are accepted. Ancestors are checked up to,
+/// but not including, the drive root.
 ///
 /// # Errors
 ///
@@ -3175,7 +3178,7 @@ pub struct WindivertInstallReport {
 pub struct WindivertUninstallReport {
     /// Recorded files removed by this call.
     pub removed: Vec<String>,
-    /// Files left in place because they are foreign or unreadable.
+    /// Files left in place because they are foreign or modified.
     pub preserved: Vec<String>,
 }
 
@@ -3742,7 +3745,8 @@ fn write_windivert_record(
 pub struct WindivertUninstallPlan {
     /// Recorded files whose bytes and pins match.
     pub removable: Vec<String>,
-    /// Files left in place because they are foreign, modified or unreadable.
+    /// Files left in place because they are foreign or modified. Unreadable recorded
+    /// files abort the preflight instead.
     pub preserved: Vec<String>,
 }
 

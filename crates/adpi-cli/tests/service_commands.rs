@@ -228,7 +228,7 @@ fn uninstall_renders_preserved_foreign_files() {
     let text = run_service_command(&parse(["adpi", "uninstall"]).unwrap(), &text_runner);
     assert_ok(
         text,
-        "service uninstalled\ninstall_root: C:/Program Files/AdaptiveDPI\ndata_root: C:/ProgramData/AdaptiveDPI\npreserved (foreign or unreadable): Foreign.dll\n",
+        "service uninstalled\ninstall_root: C:/Program Files/AdaptiveDPI\ndata_root: C:/ProgramData/AdaptiveDPI\npreserved (foreign or modified): Foreign.dll\n",
     );
 
     let json_runner = FakeRunner::default();

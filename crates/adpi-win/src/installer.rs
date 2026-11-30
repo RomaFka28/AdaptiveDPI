@@ -188,7 +188,7 @@ pub struct UninstallReport {
     pub install_root: PathBuf,
     /// Directory whose owned files were removed.
     pub data_root: PathBuf,
-    /// Files the host preserved because they are foreign or unreadable.
+    /// Files the host preserved because they are foreign or modified.
     pub preserved_files: Vec<String>,
 }
 
@@ -197,7 +197,7 @@ pub struct UninstallReport {
 pub struct WindivertRemoval {
     /// Owned files removed by this call.
     pub removed: Vec<String>,
-    /// Foreign or unreadable files left in place.
+    /// Foreign or modified files left in place.
     pub preserved: Vec<String>,
 }
 

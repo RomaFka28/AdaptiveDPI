@@ -161,7 +161,7 @@ impl ServiceOutput {
                         report.data_root.display(),
                     );
                     for name in &report.preserved_files {
-                        text.push_str(&format!("preserved (foreign or unreadable): {name}\n"));
+                        text.push_str(&format!("preserved (foreign or modified): {name}\n"));
                     }
                     text
                 }

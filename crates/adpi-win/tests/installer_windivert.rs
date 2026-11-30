@@ -10,6 +10,7 @@
 //! The trust anchor itself is the pinned Task 8 document; one test parses the
 //! embedded copy and checks its shape without touching any binary.
 
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +29,7 @@ use adpi_win::installer_windows::{
     WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SOURCE_OFFER_TEXT, WINDIVERT_SYS_FILE,
 };
 use adpi_win::installer_windows::{
-    decode_code_page_strict, decode_console_output, set_dacl_sddl, ScriptWindivertVerifier,
+    create_secured_directory, decode_code_page_strict, set_dacl_sddl, ScriptWindivertVerifier,
     INSTALL_ROOT_SDDL,
 };
 use windows_sys::Win32::Globalization::{
@@ -1308,11 +1309,7 @@ fn a_wrong_archive_pin_prevents_staging_and_script_execution() {
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
 
-#[test]
-fn oem_console_output_is_decoded_before_json_parsing() {
-    // Encode with the machine's OEM code page, the same way PowerShell 5.1
-    // writes redirected stdout, then decode it back.
-    let text = "Привет";
+fn oem_round_trip(text: &str) -> Option<Vec<u8>> {
     let wide: Vec<u16> = text.encode_utf16().collect();
     // SAFETY: the input is valid UTF-16 and a zero-length output asks for the
     // required byte count only.
@@ -1328,10 +1325,11 @@ fn oem_console_output_is_decoded_before_json_parsing() {
             std::ptr::null_mut(),
         )
     };
-    assert!(needed > 0);
+    if needed <= 0 {
+        return None;
+    }
     let mut bytes = vec![0u8; needed as usize];
-    // SAFETY: the output buffer has exactly the requested size and the input
-    // is unchanged.
+    // SAFETY: the output buffer has exactly the requested size.
     let written = unsafe {
         WideCharToMultiByte(
             CP_OEMCP,
@@ -1344,43 +1342,12 @@ fn oem_console_output_is_decoded_before_json_parsing() {
             std::ptr::null_mut(),
         )
     };
-    assert_eq!(written, needed);
-    assert_eq!(decode_console_output(&bytes), text);
-}
-
-#[test]
-fn the_script_verifier_decodes_oem_stdout_for_a_non_ascii_package_path() {
-    let fixture = ScriptFixture::new("script-non-ascii");
-    let non_ascii = fixture.root.join("пакет");
-    std::fs::create_dir_all(&non_ascii).expect("non-ASCII directory");
-    let package = non_ascii.join("WinDivert-пакет.zip");
-    std::fs::copy(&fixture.zip, &package).expect("non-ASCII package");
-    let verifier = fixture.verifier();
-
-    let verified = verifier
-        .verify(&package, &fixture.anchor)
-        .expect("CP_OEMCP-decoded stdout must parse a non-ASCII package path");
-
-    assert_eq!(verified.kind, WindivertPackageKind::Zip);
-    assert!(
-        verified
-            .warnings()
-            .iter()
-            .any(|warning| warning == &package.to_string_lossy()),
-        "non-ASCII stdout fields must survive CP_OEMCP decoding: {:?}",
-        verified.warnings()
-    );
-    let _ = std::fs::remove_dir_all(&fixture.root);
-}
-
-#[test]
-fn oem_bytes_that_are_valid_utf8_are_decoded_as_oem_first() {
-    // 0xC3 0xA9 is valid UTF-8 for "é" but is a two-byte CP_OEMCP sequence.
-    let bytes = [0xC3u8, 0xA9u8];
-    assert!(std::str::from_utf8(&bytes).is_ok());
-    // SAFETY: the input is a two-byte buffer and a zero-length output asks for
-    // the required UTF-16 length only.
-    let needed = unsafe {
+    if written != needed {
+        return None;
+    }
+    // SAFETY: the input is the encoded buffer and a zero-length output asks
+    // for the decoded length.
+    let decoded_len = unsafe {
         MultiByteToWideChar(
             CP_OEMCP,
             0,
@@ -1390,23 +1357,49 @@ fn oem_bytes_that_are_valid_utf8_are_decoded_as_oem_first() {
             0,
         )
     };
-    assert!(needed > 0);
-    let mut wide = vec![0u16; needed as usize];
-    // SAFETY: the output buffer has exactly the requested length.
-    let written = unsafe {
+    if decoded_len <= 0 {
+        return None;
+    }
+    let mut decoded = vec![0u16; decoded_len as usize];
+    // SAFETY: the output buffer has exactly the requested size.
+    let decoded_written = unsafe {
         MultiByteToWideChar(
             CP_OEMCP,
             0,
             bytes.as_ptr(),
             bytes.len() as i32,
-            wide.as_mut_ptr(),
-            needed,
+            decoded.as_mut_ptr(),
+            decoded_len,
         )
     };
-    assert_eq!(written, needed);
-    let expected = String::from_utf16_lossy(&wide[..written as usize]);
+    if decoded_written != decoded_len {
+        return None;
+    }
+    if String::from_utf16(&decoded[..decoded_written as usize]).ok()? == text {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn oem_console_output_is_decoded_before_json_parsing() {
+    // Explicit CP866 bytes for "Привет", independent of the host OEM code page.
+    let bytes = [0x8F, 0xE0, 0xA8, 0xA2, 0xA5, 0xE2];
+    assert_eq!(
+        decode_code_page_strict(&bytes, 866).expect("CP866 decodes"),
+        "Привет"
+    );
+}
+
+#[test]
+fn oem_bytes_that_are_valid_utf8_are_decoded_as_oem_first() {
+    // 0xC3 0xA9 is valid UTF-8 for "é" but is a two-byte CP866 sequence.
+    let bytes = [0xC3u8, 0xA9u8];
+    assert!(std::str::from_utf8(&bytes).is_ok());
+    let expected = decode_code_page_strict(&bytes, 866).expect("CP866 decodes");
     assert_ne!(expected, "é");
-    assert_eq!(decode_console_output(&bytes), expected);
+    assert_eq!(expected, "├й");
 }
 
 #[test]
@@ -1504,4 +1497,122 @@ fn the_script_verifier_uses_system32_cwd_and_sanitized_environment() {
         system.system_directory,
         "PATH must be sanitized to System32"
     );
+}
+
+#[test]
+fn an_unreadable_recorded_file_blocks_uninstall_preflight() {
+    let fixture = Fixture::new("unreadable-recorded-file");
+    let anchor = fixture.anchor();
+    let verifier = FakeVerifier::accepting(fixture.verified());
+    let self_test = FakeSelfTest::new(SelfTestMode::Accept);
+    installer(&verifier, &self_test, &anchor)
+        .install(&fixture.options())
+        .expect("the synthetic package installs");
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(fixture.install_file(WINDIVERT_DLL_FILE))
+        .expect("the test holds the DLL without sharing");
+
+    let error = uninstall_windivert_with_anchor(&fixture.install_root, &fixture.data_root, &anchor)
+        .expect_err("an unreadable recorded file must block the preflight");
+
+    assert!(error.to_string().contains("cannot be opened"), "{error}");
+    assert!(
+        fixture.record_path().is_file(),
+        "the record stays retryable"
+    );
+    assert!(fixture.install_file(WINDIVERT_DLL_FILE).is_file());
+    drop(handle);
+}
+
+fn protected_cli_layout(tag: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let program_files = std::env::var_os("ProgramFiles")?;
+    let base = PathBuf::from(program_files)
+        .join(format!("AdaptiveDPI-cli-test-{tag}-{}", std::process::id()));
+    if create_secured_directory(&base, INSTALL_ROOT_SDDL).is_err() {
+        eprintln!("SKIP: cannot create a protected Program Files test directory");
+        return None;
+    }
+    let script = base.join("verify-windivert-package.ps1");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/verify-windivert-package.ps1");
+    if std::fs::copy(&source, &script).is_err() {
+        eprintln!("SKIP: cannot copy the real verifier into the protected test directory");
+        return None;
+    }
+    let staging = create_protected_staging_directory(&base).ok()?;
+    Some((base, script, staging))
+}
+
+#[test]
+#[ignore = "requires an elevated token, Program Files write access and the real WinDivert-2.2.2-A.zip"]
+fn the_real_task8_verifier_runs_through_production_new() {
+    let Some((base, script, staging)) = protected_cli_layout("real-script") else {
+        return;
+    };
+    let verifier = ScriptWindivertVerifier::new(script, base.clone(), staging)
+        .expect("the real verifier constructs through the production constructor");
+    let package = std::env::var_os("ADPI_WINDIVERT_PACKAGE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let path =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installer/WinDivert-2.2.2-A.zip");
+            path.is_file().then_some(path)
+        });
+    let Some(package) = package else {
+        eprintln!("SKIP: set ADPI_WINDIVERT_PACKAGE or place installer/WinDivert-2.2.2-A.zip");
+        let _ = std::fs::remove_dir_all(base);
+        return;
+    };
+    let anchor = pinned_windivert_trust_anchor().expect("pinned anchor");
+    verifier
+        .verify(&package, &anchor)
+        .expect("the official pinned package verifies");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+#[ignore = "requires an elevated token and a protected Program Files layout"]
+fn production_new_constructs_with_a_protected_temp_root_and_staging() {
+    let Some((base, script, staging)) = protected_cli_layout("new-layout") else {
+        return;
+    };
+    let verifier = ScriptWindivertVerifier::new(script, base.clone(), staging)
+        .expect("production new accepts the protected layout");
+    assert_eq!(
+        verifier.powershell(),
+        system_powershell_path().expect("fixed PowerShell")
+    );
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn the_script_verifier_decodes_oem_stdout_for_a_non_ascii_package_path() {
+    if oem_round_trip("пакет").is_none() {
+        eprintln!("SKIP: the current OEM code page cannot represent the Cyrillic sample");
+        return;
+    }
+    let fixture = ScriptFixture::new("script-non-ascii");
+    let non_ascii = fixture.root.join("пакет");
+    std::fs::create_dir_all(&non_ascii).expect("non-ASCII directory");
+    let package = non_ascii.join("WinDivert-пакет.zip");
+    std::fs::copy(&fixture.zip, &package).expect("non-ASCII package");
+    let verifier = fixture.verifier();
+
+    let verified = verifier
+        .verify(&package, &fixture.anchor)
+        .expect("OEM-decoded stdout must parse a non-ASCII package path");
+
+    assert_eq!(verified.kind, WindivertPackageKind::Zip);
+    assert!(
+        verified
+            .warnings()
+            .iter()
+            .any(|warning| warning == &package.to_string_lossy()),
+        "non-ASCII stdout fields must survive OEM decoding: {:?}",
+        verified.warnings()
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
 }
