@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use adpi_config::{FileConfigStore, SystemClock};
@@ -117,6 +117,8 @@ fn request(id: u64, command: Command) -> Request {
 struct OpenStatus {
     snapshot: Mutex<PolicySnapshot>,
     apply_policy: bool,
+    pause_on_replace: bool,
+    paused: AtomicBool,
     replace_error: Option<String>,
     on_replace: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
@@ -140,6 +142,14 @@ impl OpenStatus {
         }
     }
 
+    /// Pauses the data path while the new snapshot is being installed.
+    fn pausing_on_replace() -> Self {
+        Self {
+            pause_on_replace: true,
+            ..Self::with_apply(true)
+        }
+    }
+
     fn with_apply(apply_policy: bool) -> Self {
         Self {
             snapshot: Mutex::new(PolicySnapshot {
@@ -147,6 +157,8 @@ impl OpenStatus {
                 skipped_rules: Vec::new(),
             }),
             apply_policy,
+            pause_on_replace: false,
+            paused: AtomicBool::new(false),
             replace_error: None,
             on_replace: Mutex::new(None),
         }
@@ -177,7 +189,7 @@ impl DataPathStatus for OpenStatus {
     }
 
     fn is_paused(&self) -> bool {
-        false
+        self.paused.load(Ordering::SeqCst)
     }
 
     fn close_outcome(&self) -> Option<CloseOutcome> {
@@ -185,10 +197,12 @@ impl DataPathStatus for OpenStatus {
     }
 
     fn pause(&self) -> Result<(), String> {
+        self.paused.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     fn resume(&self) -> Result<(), String> {
+        self.paused.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -224,6 +238,9 @@ impl DataPathStatus for OpenStatus {
             snapshot.version = version;
             snapshot.skipped_rules = policy.skipped_rules;
         }
+        if self.pause_on_replace {
+            self.paused.store(true, Ordering::SeqCst);
+        }
         // Call outside the snapshot lock: the hook exists to prove that the
         // service does not hold its data_path lock across replace_policy, and
         // it may re-enter status (which reads this snapshot).
@@ -254,6 +271,10 @@ impl OpenOwner {
 
     fn failing(message: &str) -> (Self, Arc<OpenStatus>) {
         Self::with_status(OpenStatus::failing(message))
+    }
+
+    fn pausing_on_replace() -> (Self, Arc<OpenStatus>) {
+        Self::with_status(OpenStatus::pausing_on_replace())
     }
 
     fn with_status(status: OpenStatus) -> (Self, Arc<OpenStatus>) {
@@ -547,6 +568,36 @@ fn config_apply_reports_applied_only_after_the_thread_installs_the_snapshot() {
     assert_eq!(status_json["config"]["version"], json!(2));
     assert_eq!(status_json["pipeline_version"], json!(1));
     assert_eq!(status_json["applied"], json!(false));
+}
+
+#[cfg(windows)]
+#[test]
+fn config_apply_reports_not_applied_when_the_data_path_pauses_during_publication() {
+    let directory = TestDir::new("pause-during-apply");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, status) = OpenOwner::pausing_on_replace();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate = directory.sources("candidate", APPLIED_DOMAINS);
+    let applied = apply(&app, &candidate).expect("publication succeeds");
+    assert!(status.is_paused(), "the fake paused during publication");
+    assert_eq!(
+        applied["applied"],
+        json!(false),
+        "a paused data path must not report applied for the same snapshot"
+    );
+    assert_eq!(applied["pipeline_attached"], json!(true));
+    assert_eq!(applied["snapshot_version"], json!(2));
+    assert_eq!(applied["store_version"], json!(2));
+
+    let status_json = App::status(&app).expect("status succeeds");
+    assert_eq!(status_json["pipeline_version"], json!(2));
+    assert_eq!(
+        status_json["applied"],
+        json!(false),
+        "status agrees that a paused pipeline did not apply traffic"
+    );
 }
 
 #[cfg(windows)]

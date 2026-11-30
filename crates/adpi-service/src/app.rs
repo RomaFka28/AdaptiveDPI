@@ -1645,9 +1645,9 @@ impl App for ServiceApp {
                 let installed_this_version = snapshot.snapshot_version == Some(new_version);
                 let applied = pipeline_attached
                     && snapshot.pipeline == "attached"
+                    && snapshot.applied
                     && installed_this_version
                     && store_version == Some(new_version)
-                    && snapshot.skipped_rules.is_empty()
                     && !self.maintenance_active();
                 let mut response = json!({
                     "scope": "control_plane",

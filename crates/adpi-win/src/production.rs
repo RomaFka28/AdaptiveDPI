@@ -91,7 +91,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -617,6 +617,12 @@ struct LivePolicy {
 struct LivePolicyState {
     inner: Mutex<LivePolicy>,
     changed: Condvar,
+    /// Number of callers committed to wait for a published snapshot.
+    ///
+    /// Publication happens before this counter is incremented, so a non-zero
+    /// value proves both the publish and the waiter entry without timing
+    /// assumptions in stop/fatal tests.
+    waiters: AtomicUsize,
 }
 
 impl LivePolicyState {
@@ -633,6 +639,7 @@ impl LivePolicyState {
                 thread_ended: false,
             }),
             changed: Condvar::new(),
+            waiters: AtomicUsize::new(0),
         }
     }
 
@@ -829,7 +836,22 @@ impl DataPathControl {
             live.generation
         };
         self.policy.changed.notify_all();
-        self.wait_for_policy(target)
+        // Publication is complete before the waiter is counted. Tests use the
+        // counter to stop/fail the data path only after this point.
+        self.policy.waiters.fetch_add(1, Ordering::SeqCst);
+        let result = self.wait_for_policy(target);
+        self.policy.waiters.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    /// Returns the number of callers waiting for a published snapshot.
+    ///
+    /// Diagnostic/test seam only; a non-zero value means publication already
+    /// happened and the caller has entered the acknowledgement wait.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn policy_waiter_count(&self) -> usize {
+        self.policy.waiters.load(Ordering::SeqCst)
     }
 
     /// Waits for the packet thread to install a published generation.

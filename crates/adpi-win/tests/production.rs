@@ -1593,6 +1593,17 @@ fn pause_cannot_resurrect_maintenance_mode_after_stop() {
     assert_eq!(factory.log.count("loader.drop"), 1);
 }
 
+fn wait_for_policy_waiter(control: &DataPathControl) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while control.policy_waiter_count() == 0 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(
+        control.policy_waiter_count() > 0,
+        "the caller did not enter the policy acknowledgement wait"
+    );
+}
+
 fn wait_for_installed_version(control: &DataPathControl, version: u64) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while control.policy_snapshot().version != Some(version) && Instant::now() < deadline {
@@ -1745,7 +1756,7 @@ fn stop_while_a_swap_waits_reports_stopped() {
         let result = waiter.replace_policy(replacement_policy(DOMAINS), Some(2));
         let _ = tx.send(result);
     });
-    std::thread::sleep(Duration::from_millis(20));
+    wait_for_policy_waiter(&control);
 
     data_path.stop();
 
@@ -1756,6 +1767,7 @@ fn stop_while_a_swap_waits_reports_stopped() {
         matches!(result, Err(DataPathError::Stopped)),
         "stop must release the swap waiter with Stopped, got {result:?}"
     );
+    assert_eq!(control.policy_waiter_count(), 0, "the waiter has left");
 }
 
 #[test]
@@ -1775,7 +1787,7 @@ fn failed_close_while_a_swap_waits_reports_close_failed() {
         let result = waiter.replace_policy(replacement_policy(DOMAINS), Some(2));
         let _ = tx.send(result);
     });
-    std::thread::sleep(Duration::from_millis(20));
+    wait_for_policy_waiter(&control);
 
     data_path.stop();
 
@@ -1786,6 +1798,7 @@ fn failed_close_while_a_swap_waits_reports_close_failed() {
         matches!(result, Err(DataPathError::CloseFailed)),
         "a failed close must release the swap waiter with CloseFailed, got {result:?}"
     );
+    assert_eq!(control.policy_waiter_count(), 0, "the waiter has left");
 
     factory.source.close();
     factory.log.wait_for("thread.exit");

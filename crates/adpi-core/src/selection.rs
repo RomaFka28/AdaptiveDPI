@@ -215,10 +215,15 @@ impl Selector {
     ///
     /// Так применяется живая замена policy snapshot: уже привязанные потоки
     /// доигрывают свои решения, а новые решения используют новые пороги.
-    /// Состояние breaker не сбрасывается: замена конфигурации не должна
-    /// выдавать деградировавшего домена за здоровый.
+    /// Пороги глобального и доменных breaker'ов и switch budget обновляются
+    /// на месте: state, записанные отказы и switches сохраняются, поэтому
+    /// замена конфигурации не выдаёт деградировавший домен за здоровый.
     pub fn set_policy(&mut self, policy: SelectionPolicy) {
         self.policy = policy;
+        self.global.set_config(policy.global_breaker);
+        for state in self.domains.values_mut() {
+            state.set_policy(policy);
+        }
     }
 
     /// Возвращает глобальный breaker.
