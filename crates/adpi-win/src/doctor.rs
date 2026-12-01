@@ -1007,7 +1007,9 @@ fn validation_problems(issues: &[ValidationIssue]) -> Vec<ConfigProblem> {
         .map(|issue| match issue.code() {
             ValidationCode::UnsupportedVersion => ConfigProblem::UnsupportedVersion,
             ValidationCode::ThresholdOutOfRange => ConfigProblem::ThresholdOutOfRange,
-            ValidationCode::InvalidFilter => ConfigProblem::InvalidFilter,
+            ValidationCode::InvalidFilter | ValidationCode::InvalidQuicConfig => {
+                ConfigProblem::InvalidFilter
+            }
             ValidationCode::UnsafeTransport => ConfigProblem::UnsafeTransport,
             ValidationCode::UnsafeStartMode => ConfigProblem::UnsafeStartMode,
             ValidationCode::UnsafeAutoSwitch => ConfigProblem::UnsafeAutoSwitch,

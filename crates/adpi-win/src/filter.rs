@@ -13,8 +13,9 @@
 //! разбор нужен только для исхода handshake. Адаптер хранит копию в pending
 //! только для reinject при close, если отправка ещё не подтверждена.
 //!
-//! UDP/QUIC остаются исходящими: это сохранение существующего exclusion-
-//! поведения, а не расширение захвата на входящий UDP.
+//! UDP/QUIC захватывается только по явному opt-in и только как исходящий
+//! IPv4 UDP/443 с payload не меньше 1200 байт: короткий UDP и игровой трафик
+//! не должны попадать в пользовательский процесс.
 //!
 //! Фильтр не полагается на то, что конфигурация уже прошла `validate_bundle`:
 //! `build_filter` принимает любое значение и в вырожденном случае строит
@@ -33,6 +34,14 @@ use adpi_config::ServiceConfig;
 /// ни с одним пакетом. Это безопаснее, чем выпустить фильтр без ограничений.
 const MATCH_NOTHING: &str = "ip and ipv6";
 
+/// Narrow opt-in QUIC clause.
+///
+/// Only outbound IPv4 UDP/443 datagrams that can carry a 1200-byte client
+/// Initial reach the user process. Short UDP, game traffic and every other UDP
+/// port stay in the driver, which is the whole point of the payload-length
+/// predicate.
+const QUIC_CLAUSE: &str = "udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and outbound";
+
 /// Строит ANSI-фильтр WinDivert из `ServiceConfig`.
 ///
 /// Правила:
@@ -40,8 +49,9 @@ const MATCH_NOTHING: &str = "ip and ipv6";
 /// * семейство адресов берётся из `filter.ipv4`/`filter.ipv6`;
 /// * TCP-ветвь — объединение `outbound and tcp.DstPort` и
 ///   `inbound and tcp.SrcPort` по одним и тем же портам конфигурации;
-/// * UDP и QUIC остаются `outbound`, чтобы не расширять захват на входящий
-///   UDP;
+/// * UDP-ветвь добавляется только когда включены оба флага `udp` и `quic`
+///   и секция `[quic]`, и ограничена `outbound`, портом 443 и длиной payload
+///   не меньше 1200 байт;
 /// * `!loopback` и `!impostor` добавляются всегда;
 /// * вырожденная конфигурация даёт фильтр, который не совпадает ни с одним
 ///   пакетом; пустой список TCP-портов тоже считается вырожденным и никогда
@@ -63,11 +73,11 @@ pub fn build_filter(config: &ServiceConfig) -> String {
     if filter.tcp {
         transports.push(tcp_clause(&filter.ports));
     }
-    if filter.udp {
-        transports.push("udp and outbound".to_owned());
-    }
-    if filter.quic {
-        transports.push("udp and udp.DstPort == 443 and outbound".to_owned());
+    // UDP is captured only for QUIC: both switches and the opt-in section must
+    // agree. A lone udp or quic flag, or a missing opt-in, must never widen
+    // capture, so it contributes no branch at all.
+    if filter.udp && filter.quic && config.quic.enabled {
+        transports.push(QUIC_CLAUSE.to_owned());
     }
 
     clauses.push(if families.is_empty() {

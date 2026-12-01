@@ -48,10 +48,13 @@ use adpi_model::{
 };
 use adpi_packet::{
     fix_ipv4_checksum, fix_tcp_checksum,
+    quic::{parse_quic_initial, QUIC_INITIAL_MIN_DATAGRAM_LEN},
     tls::{client_hello_record_len, TLS_CONTENT_TYPE_HANDSHAKE},
     PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
-use adpi_strategies::{OutPacket, OutPacketKind, Strategy, StrategyProfile, TransformPlan};
+use adpi_strategies::{
+    quic_fake, OutPacket, OutPacketKind, Strategy, StrategyProfile, TransformPlan,
+};
 
 use crate::classify::{
     classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
@@ -70,6 +73,8 @@ use crate::traits::{
 
 /// Число байтов, достаточных для проверки framing одной TLS-записи.
 const CLIENT_HELLO_PREFIX_LEN: usize = 9;
+/// Destination port of the opt-in QUIC capture and UDP decoy branch.
+const QUIC_PORT: u16 = 443;
 /// Совпадает с жёстким пределом классификатора: дальнейшие фрагменты не
 /// могут завершить пересборку, а значит не должны считаться безопасными.
 const MAX_SEGMENTED_CLIENT_HELLO_FRAGMENTS: usize = 16;
@@ -291,6 +296,16 @@ impl PendingHandshake {
     }
 }
 
+/// Outcome of inspecting one captured UDP datagram for QUIC handling.
+enum QuicOutcome {
+    /// The datagram is not a decryptable QUIC v1 Initial.
+    NotInitial,
+    /// A decrypted Initial without an allowlisted SNI.
+    NoFakes,
+    /// An allowlisted SNI with ready fake datagrams.
+    Fakes(Vec<OutPacket>),
+}
+
 /// Что входящий пакет доказывает об ожидающем handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InboundEvidence {
@@ -338,6 +353,18 @@ pub const REASON_POLICY_PANIC: &str = "policy_panic";
 pub const REASON_TRANSFORM_PANIC: &str = "transform_panic";
 /// Счётчик ошибок источника.
 pub const METRIC_SOURCE_ERRORS: &str = "pipeline.source_errors";
+
+/// Captured outbound UDP/443 datagrams while QUIC handling is enabled.
+pub const METRIC_UDP_CAPTURED: &str = "pipeline.udp.captured";
+/// Datagrams that decrypted as a QUIC v1 Initial.
+pub const METRIC_UDP_INITIAL: &str = "pipeline.udp.initial";
+/// Datagrams whose allowlisted SNI produced a fake and the original.
+pub const METRIC_UDP_TRANSFORMED: &str = "pipeline.udp.transformed";
+/// Datagrams that stayed direct: no Initial, no SNI, unknown domain or a
+/// failed fake delivery.
+pub const METRIC_UDP_FAIL_OPEN: &str = "pipeline.udp.fail_open";
+/// Individual fake datagrams accepted by the sink.
+pub const METRIC_UDP_FAKE_SENT: &str = "pipeline.udp.fake_sent";
 
 /// Счётчик обработанных захваченных пакетов.
 pub const METRIC_PACKETS: &str = "pipeline.packets";
@@ -1072,7 +1099,24 @@ where
             }
         };
 
-        if self.paused || packet.addr.impostor || packet.addr.loopback || !view.is_tcp() {
+        if self.paused || packet.addr.impostor || packet.addr.loopback {
+            return self.forward(packet);
+        }
+
+        // Opt-in UDP/QUIC branch. It runs before the TCP-only guard and never
+        // mutates the captured datagram: fakes are separate impostor packets
+        // and the original is delivered exactly once after them.
+        if let Some(datagram) = view.udp() {
+            if self.config.quic.is_some()
+                && packet.addr.direction == PacketDirection::Outbound
+                && datagram.header.dst_port == QUIC_PORT
+            {
+                return self.process_quic(packet);
+            }
+            return self.forward(packet);
+        }
+
+        if !view.is_tcp() {
             return self.forward(packet);
         }
 
@@ -1472,6 +1516,92 @@ where
             self.pending_handshakes.remove(&key);
         }
         result
+    }
+
+    /// Handles one opt-in outbound UDP/443 datagram.
+    ///
+    /// The original datagram is never modified. An allowlisted decrypted SNI
+    /// sends the configured fakes first and the original once afterwards. Any
+    /// failure on the way keeps fail-open absolute: the original is still
+    /// delivered exactly once and the fake burst is abandoned.
+    fn process_quic(
+        &mut self,
+        packet: PacketRecord,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        self.increment(METRIC_UDP_CAPTURED, 1);
+        let fakes = match self.quic_outcome(&packet) {
+            QuicOutcome::NotInitial => {
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            }
+            QuicOutcome::NoFakes => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            }
+            QuicOutcome::Fakes(fakes) => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                fakes
+            }
+        };
+
+        for output in &fakes {
+            let fake = packet_from_output(output);
+            match self.deliver(&fake) {
+                Ok(()) => self.increment(METRIC_UDP_FAKE_SENT, 1),
+                Err(DeliveryError::Failed(_)) => {
+                    self.increment(METRIC_SINK_ERRORS, 1);
+                    self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                    return self.forward(packet);
+                }
+                Err(DeliveryError::Panicked) => {
+                    self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                    return self.forward(packet);
+                }
+            }
+        }
+
+        let result = self.forward(packet);
+        if result.is_ok() {
+            self.increment(METRIC_UDP_TRANSFORMED, 1);
+        }
+        result
+    }
+
+    /// Inspects one datagram for a decryptable, allowlisted QUIC Initial.
+    ///
+    /// The method only reads pipeline state, so the caller can borrow it while
+    /// the captured packet is still owned by the caller.
+    fn quic_outcome(&self, packet: &PacketRecord) -> QuicOutcome {
+        let Some(config) = self.config.quic.as_ref() else {
+            return QuicOutcome::NotInitial;
+        };
+        let Ok(view) = PacketView::parse(&packet.bytes, &packet.addr) else {
+            return QuicOutcome::NotInitial;
+        };
+        let Some(datagram) = view.udp() else {
+            return QuicOutcome::NotInitial;
+        };
+        if datagram.payload.len() < QUIC_INITIAL_MIN_DATAGRAM_LEN {
+            return QuicOutcome::NotInitial;
+        }
+        let Ok(initial) = parse_quic_initial(datagram.payload) else {
+            return QuicOutcome::NotInitial;
+        };
+        let Some(sni) = initial.sni else {
+            return QuicOutcome::NoFakes;
+        };
+        let Ok(domain) = DomainName::parse(&sni) else {
+            return QuicOutcome::NoFakes;
+        };
+        if config.allowlist.candidates_for(&domain).is_none() {
+            return QuicOutcome::NoFakes;
+        }
+        let fakes = quic_fake::fake_initial(&view, &config.fake);
+        if fakes.is_empty() {
+            return QuicOutcome::NoFakes;
+        }
+        QuicOutcome::Fakes(fakes)
     }
 
     /// Наблюдает только TLS-поток, который может быть собран из фрагментов.

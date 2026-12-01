@@ -119,11 +119,11 @@ use adpi_core::selection::{
 };
 use adpi_core::{
     BreakerConfig, Clock, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig,
-    PipelineError, PipelineStep, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL,
-    MAX_PROBES_PER_DOMAIN_PER_HOUR,
+    PipelineError, PipelineStep, QuicPipelineConfig, DEFAULT_MAX_SWITCHES_PER_HOUR,
+    DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
 use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
-use adpi_strategies::{FakeTlsOptions, Strategy, TlsSplitPosition};
+use adpi_strategies::{FakeTlsOptions, QuicFakeProfile, Strategy, TlsSplitPosition};
 
 use crate::divert::{
     AdapterStats, CloseOutcome, DivertError, WindowsPacketSink, WindowsPacketSource,
@@ -276,6 +276,12 @@ pub struct RuntimePolicy {
     /// affected domain direct. A wildcard allow or a CIDR allow is now
     /// representable, so a non-empty list is a real operator warning.
     pub skipped_rules: Vec<String>,
+    /// Opt-in UDP/QUIC handling, disabled unless the bundle enables it.
+    ///
+    /// None keeps every UDP datagram direct. The allowlist is the same compiled
+    /// rule set as the TCP selector, so enabling QUIC never invents a second
+    /// allowlist.
+    pub quic: Option<QuicPipelineConfig>,
 }
 
 impl RuntimePolicy {
@@ -1622,6 +1628,7 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
     let mut skipped_rules = Vec::new();
     let candidates = build_candidates(&bundle.domains, &strategies, &mut skipped_rules);
     let rule_index = build_rule_index(&bundle.domains, &strategies, &mut skipped_rules);
+    let quic = build_quic_policy(service, &candidates, &rule_index);
     Ok(RuntimePolicy {
         pipeline: PipelineConfig {
             // The only pipeline field with an exact configuration counterpart.
@@ -1636,6 +1643,7 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
         candidates,
         rule_index,
         skipped_rules,
+        quic,
     })
 }
 
@@ -2198,6 +2206,35 @@ fn build_rule_index(
     index
 }
 
+/// Builds the opt-in QUIC pipeline settings from the service section.
+///
+/// Any inconsistency leaves UDP direct instead of failing startup: capture must
+/// be enabled deliberately, both filter switches must agree, the fake host must
+/// parse, and TTL/repeats must fit the profile ranges. Validation rejects the
+/// same cases earlier with a precise diagnostic; this builder is the runtime
+/// fail-closed backstop for a bundle assembled without validation.
+fn build_quic_policy(
+    service: &ServiceConfig,
+    candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
+    rule_index: &RuleIndex,
+) -> Option<QuicPipelineConfig> {
+    if !service.quic.enabled {
+        return None;
+    }
+    if !service.filter.ipv4 || service.filter.ipv6 || !service.filter.udp || !service.filter.quic {
+        return None;
+    }
+    let config = service.quic.fake.as_ref()?;
+    let host = DomainName::parse(&config.fake_host).ok()?;
+    let ttl = u8::try_from(config.ttl).ok()?;
+    let repeats = u8::try_from(config.repeats).ok()?;
+    let fake = QuicFakeProfile::new(host, ttl, repeats).ok()?;
+    Some(QuicPipelineConfig {
+        fake,
+        allowlist: RuleCandidates::new(candidates.clone(), rule_index.clone()),
+    })
+}
+
 /// Collects the enabled, deduplicated strategy candidates of one allow rule.
 ///
 /// A candidate that this build did not construct is recorded in skipped_rules;
@@ -2476,6 +2513,7 @@ mod tests {
                 selection: SelectionPolicy::default(),
                 candidates: BTreeMap::new(),
                 rule_index: super::RuleIndex::default(),
+                quic: None,
                 skipped_rules: Vec::new(),
             }
         }
@@ -2550,6 +2588,7 @@ mod tests {
                 selection: SelectionPolicy::default(),
                 candidates: BTreeMap::new(),
                 rule_index: super::RuleIndex::default(),
+                quic: None,
                 skipped_rules: Vec::new(),
             }
         }
@@ -2659,6 +2698,7 @@ mod tests {
             selection: SelectionPolicy::default(),
             candidates: initial_candidates,
             rule_index: super::RuleIndex::default(),
+            quic: None,
             skipped_rules: Vec::new(),
         });
         let mut replacement_candidates = BTreeMap::new();
@@ -2670,6 +2710,7 @@ mod tests {
                 selection: SelectionPolicy::default(),
                 candidates: replacement_candidates,
                 rule_index: super::RuleIndex::default(),
+                quic: None,
                 skipped_rules: vec!["replaced".to_owned()],
             };
             live.version = Some(9);
@@ -2758,6 +2799,7 @@ mod tests {
             selection: SelectionPolicy::default(),
             candidates: BTreeMap::new(),
             rule_index: super::RuleIndex::default(),
+            quic: None,
             skipped_rules: Vec::new(),
         };
         let (control, live) = build_control(policy.clone());

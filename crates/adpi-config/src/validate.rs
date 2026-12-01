@@ -24,8 +24,10 @@ pub enum ValidationCode {
     ThresholdOutOfRange,
     /// The filter or queue settings would widen capture beyond the MVP.
     InvalidFilter,
-    /// IPv4 TCP only is required; UDP, QUIC or IPv6 were requested.
+    /// IPv4 TCP capture is required, or IPv6 was requested.
     UnsafeTransport,
+    /// The opt-in QUIC section is incomplete or names an invalid value.
+    InvalidQuicConfig,
     /// The service was configured to start automatically.
     UnsafeStartMode,
     /// Automatic strategy switching was requested in configuration.
@@ -152,14 +154,15 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             "the MVP requires IPv4 TCP capture",
         );
     }
-    if filter.ipv6 || filter.udp || filter.quic {
+    if filter.ipv6 {
         push(
             issues,
             ValidationCode::UnsafeTransport,
             "service.filter",
-            "IPv6, UDP and QUIC are excluded from the MVP",
+            "IPv6 is excluded from the MVP",
         );
     }
+    validate_quic(service, issues);
     if filter.ports.is_empty() {
         push(
             issues,
@@ -297,6 +300,88 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             breaker.cooldown_seconds,
             60,
             3_600,
+        );
+    }
+}
+
+/// Ranges mirrored from `QuicFakeProfile::MAX_TTL` and `MAX_REPEATS`.
+const QUIC_MAX_TTL: u32 = 8;
+const QUIC_MAX_REPEATS: u32 = 8;
+
+/// Validates the opt-in UDP/QUIC capture switches together.
+///
+/// Capture is accepted only when both filter switches agree, the quic section
+/// is enabled, and the fake profile is complete. Every inconsistency is
+/// rejected instead of silently leaving one side enabled, so a typo cannot
+/// turn capture on without the operator asking for it.
+fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<ValidationIssue>) {
+    let filter = &service.filter;
+    let quic = &service.quic;
+
+    if filter.udp != filter.quic {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.filter",
+            "udp and quic must be enabled together: QUIC is the only UDP protocol this build handles",
+        );
+    }
+    if filter.udp && filter.quic && !quic.enabled {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.quic.enabled",
+            "UDP/QUIC capture requires service.quic.enabled = true",
+        );
+    }
+    if quic.enabled && (!filter.udp || !filter.quic) {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.filter",
+            "service.quic.enabled requires filter.udp = true and filter.quic = true",
+        );
+    }
+    if !quic.enabled {
+        // A fake section without enablement is inert and accepted: an operator
+        // can prepare the parameters before turning capture on.
+        return;
+    }
+
+    let Some(fake) = quic.fake.as_ref() else {
+        push(
+            issues,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fake",
+            "service.quic.enabled requires a [quic.fake] section",
+        );
+        return;
+    };
+    if let Err(error) = DomainName::parse(&fake.fake_host) {
+        push(
+            issues,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fake.fake_host",
+            format!("fake_host is not a valid domain: {error}"),
+        );
+    }
+    if !(1..=QUIC_MAX_TTL).contains(&fake.ttl) {
+        push(
+            issues,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fake.ttl",
+            format!("ttl {} must be between 1 and {QUIC_MAX_TTL}", fake.ttl),
+        );
+    }
+    if !(1..=QUIC_MAX_REPEATS).contains(&fake.repeats) {
+        push(
+            issues,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fake.repeats",
+            format!(
+                "repeats {} must be between 1 and {QUIC_MAX_REPEATS}",
+                fake.repeats
+            ),
         );
     }
 }

@@ -3,6 +3,7 @@
 //! Vectors come from FIPS 180-4, RFC 5869, FIPS 197, the NIST GCM
 //! specification and RFC 9001 Appendix A.
 
+use adpi_packet::quic::parse_quic_initial;
 use adpi_packet::quic_crypto::{
     aes128_gcm_open, aes128_gcm_seal, aes128_header_protection_mask, hkdf_expand_label,
     hkdf_sha256_expand, hkdf_sha256_extract, quic_nonce, quic_v1_initial_keys, sha256, Aes128,
@@ -285,6 +286,26 @@ fn rfc9001_appendix_a2_client_initial_decrypts() {
     assert_eq!(
         aes128_gcm_seal(&client.key, &nonce, &header, &plaintext),
         payload
+    );
+}
+
+#[test]
+fn rfc9001_appendix_a2_client_initial_parses_without_sni() {
+    let packet = hex(RFC9001_CLIENT_INITIAL);
+    let initial = parse_quic_initial(&packet).expect("RFC 9001 A.2 Initial parses");
+
+    assert_eq!(initial.version, 1);
+    assert_eq!(initial.dcid, hex("8394c8f03e515708"));
+    assert!(initial.scid.is_empty());
+    assert_eq!(initial.packet_number, 2);
+    assert_eq!(
+        initial.crypto_len,
+        Some(241),
+        "the CRYPTO frame carries the 241-byte ClientHello"
+    );
+    assert_eq!(
+        initial.sni, None,
+        "the RFC example ClientHello carries no server_name extension"
     );
 }
 

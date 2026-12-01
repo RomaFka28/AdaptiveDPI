@@ -1399,6 +1399,73 @@ fn runtime_policy_uses_the_allowlist_and_strategy_registry() {
     assert!(!policy.candidates.contains_key(&unlisted));
 }
 
+/// Service document with the opt-in QUIC switches and fake section.
+fn quic_service(ttl: u32, repeats: u32, host: &str) -> String {
+    format!(
+        "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = true\nquic = true\nports = [80, 443]\n\n[quic]\nenabled = true\n\n[quic.fake]\nfake_host = \"{host}\"\nttl = {ttl}\nrepeats = {repeats}\n"
+    )
+}
+
+#[test]
+fn quic_policy_is_built_only_from_a_complete_opt_in() {
+    let bundle = ConfigBundle::from_toml_strs(
+        &quic_service(4, 2, "decoy.example.org"),
+        DOMAINS,
+        STRATEGIES,
+    )
+    .expect("quic service parses");
+    let policy = build_runtime_policy(&bundle).expect("quic policy builds");
+    let quic = policy.quic.as_ref().expect("QUIC is enabled");
+    assert_eq!(quic.fake.fake_host().as_str(), "decoy.example.org");
+    assert_eq!(quic.fake.ttl(), 4);
+    assert_eq!(quic.fake.repeats(), 2);
+    assert!(
+        quic.allowlist
+            .candidates_for(&DomainName::parse("discord.com").expect("valid domain"))
+            .is_some(),
+        "the TCP allowlist is the UDP allowlist"
+    );
+    assert!(quic
+        .allowlist
+        .candidates_for(&DomainName::parse("example.net").expect("valid domain"))
+        .is_none());
+}
+
+#[test]
+fn an_incomplete_or_malformed_quic_section_leaves_udp_direct() {
+    let disabled = ConfigBundle::from_toml_strs("version = 1\n", DOMAINS, STRATEGIES)
+        .expect("default service parses");
+    assert!(build_runtime_policy(&disabled)
+        .expect("default policy builds")
+        .quic
+        .is_none());
+
+    for service in [
+        quic_service(9, 2, "decoy.example.org"),
+        quic_service(4, 0, "decoy.example.org"),
+        quic_service(4, 2, "not a domain"),
+    ] {
+        let bundle = ConfigBundle::from_toml_strs(&service, DOMAINS, STRATEGIES)
+            .expect("invalid values still parse");
+        let policy = build_runtime_policy(&bundle).expect("runtime policy stays fail-closed");
+        assert!(
+            policy.quic.is_none(),
+            "a malformed QUIC profile must leave UDP direct"
+        );
+    }
+
+    let missing_fake = ConfigBundle::from_toml_strs(
+        "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = true\nquic = true\nports = [80, 443]\n\n[quic]\nenabled = true\n",
+        DOMAINS,
+        STRATEGIES,
+    )
+    .expect("missing fake section parses");
+    assert!(build_runtime_policy(&missing_fake)
+        .expect("policy builds")
+        .quic
+        .is_none());
+}
+
 #[test]
 fn shipped_config_builds_the_fake_tls_profile() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1417,6 +1484,10 @@ fn shipped_config_builds_the_fake_tls_profile() {
         policy.skipped_rules
     );
     assert!(policy.rule_counts().exact > 0);
+    assert!(
+        policy.quic.is_none(),
+        "the shipped configuration must not enable QUIC"
+    );
 
     let id = adpi_model::StrategyId::new("tls_fake_sni");
     let strategy = policy

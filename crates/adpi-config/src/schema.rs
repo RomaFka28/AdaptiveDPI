@@ -40,6 +40,9 @@ pub struct ServiceConfig {
     /// Packet capture filter.
     #[serde(default)]
     pub filter: FilterConfig,
+    /// Opt-in UDP/QUIC capture and fake Initial settings.
+    #[serde(default)]
+    pub quic: QuicConfig,
     /// Capture queue sizing.
     #[serde(default)]
     pub queue: QueueConfig,
@@ -56,6 +59,7 @@ impl Default for ServiceConfig {
         Self {
             version: SCHEMA_VERSION,
             filter: FilterConfig::default(),
+            quic: QuicConfig::default(),
             queue: QueueConfig::default(),
             limits: LimitsConfig::default(),
             breaker: BreakerConfig::default(),
@@ -97,6 +101,46 @@ impl Default for FilterConfig {
             ports: MVP_TCP_PORTS.to_vec(),
         }
     }
+}
+
+/// Opt-in UDP/QUIC capture and fake Initial settings.
+///
+/// The section is absent from the shipped document, so UDP stays direct. Both
+/// filter switches and this section must agree before capture is enabled; no
+/// combination turns QUIC on by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicConfig {
+    /// Whether the UDP/QUIC branch participates in capture and transformation.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Fake Initial parameters; required when enabled is true.
+    #[serde(default)]
+    pub fake: Option<QuicFakeConfig>,
+}
+
+/// Fake QUIC Initial parameters from the opt-in quic section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicFakeConfig {
+    /// Decoy server name placed in the fake ClientHello.
+    pub fake_host: String,
+    /// TTL of every fake datagram, 1..=8.
+    #[serde(default = "default_quic_ttl")]
+    pub ttl: u32,
+    /// Number of identical fake copies, 1..=8.
+    #[serde(default = "default_quic_repeats")]
+    pub repeats: u32,
+}
+
+/// Default TTL of a fake QUIC Initial.
+fn default_quic_ttl() -> u32 {
+    3
+}
+
+/// Default number of fake QUIC Initial copies.
+fn default_quic_repeats() -> u32 {
+    1
 }
 
 /// Bounded capture queue configuration.

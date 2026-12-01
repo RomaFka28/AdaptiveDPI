@@ -8,7 +8,9 @@
 use std::time::Duration;
 
 use adpi_model::PacketRecord;
-use adpi_strategies::{Strategy, TransformPlan};
+use adpi_strategies::{QuicFakeProfile, Strategy, TransformPlan};
+
+use crate::rules::RuleCandidates;
 
 /// Жёсткий предел одновременно привязанных handshake по умолчанию.
 ///
@@ -31,6 +33,20 @@ pub const MAX_FLOW_CAPACITY: usize = 65_536;
 /// Верхняя граница одновременно привязанных handshake.
 pub const MAX_HANDSHAKE_CAPACITY: usize = 65_536;
 
+/// Opt-in QUIC handling for captured outbound UDP/443 datagrams.
+///
+/// The allowlist is the same compiled rule set the TCP selector receives, so a
+/// domain allowed by an exact or wildcard rule enables the UDP decoy without a
+/// second configuration language. A missing entry never widens behaviour: the
+/// datagram stays direct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuicPipelineConfig {
+    /// Fake Initial parameters: decoy host, TTL and repeat count.
+    pub fake: QuicFakeProfile,
+    /// Domains whose decrypted QUIC SNI may trigger the fake.
+    pub allowlist: RuleCandidates,
+}
+
 /// Настройки одного pure pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipelineConfig {
@@ -50,6 +66,12 @@ pub struct PipelineConfig {
     pub handshake_budget: Duration,
     /// Проверенные стратегии, доступные для выбора controller.
     pub strategies: Vec<Strategy>,
+    /// Opt-in UDP/QUIC handling, disabled by default.
+    ///
+    /// None keeps every UDP datagram on the original direct path, which is the
+    /// shipped configuration. Some(..) enables only the narrow outbound UDP/443
+    /// Initial branch; the TCP path is unchanged.
+    pub quic: Option<QuicPipelineConfig>,
 }
 
 impl Default for PipelineConfig {
@@ -60,6 +82,7 @@ impl Default for PipelineConfig {
             handshake_capacity: DEFAULT_HANDSHAKE_CAPACITY,
             handshake_budget: Duration::from_millis(5),
             strategies: vec![Strategy::direct()],
+            quic: None,
         }
     }
 }

@@ -13,6 +13,7 @@
 pub mod direct;
 pub mod fake_tls;
 pub mod plan;
+pub mod quic_fake;
 pub mod split_position;
 pub mod tcp_split;
 pub mod tls_record_split;
@@ -24,6 +25,7 @@ use adpi_packet::PacketView;
 
 pub use fake_tls::{FakeTlsOptions, FakeTlsProfile};
 pub use plan::{OutPacket, OutPacketKind, TransformPlan};
+pub use quic_fake::QuicFakeProfile;
 pub use split_position::TlsSplitPosition;
 pub use tcp_split::TcpSplitProfile;
 pub use tls_record_split::TlsRecordSplitProfile;
