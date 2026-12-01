@@ -40,8 +40,9 @@
       creation is unavailable);
     * a two-junction chain resolves segment-wise through the shipped
       resolver under one global hop budget (a link cycle terminates), and
-      the resolver treats '\\?\Volume{GUID}\' and '\\.\' prefixes as
-      roots without a real mount point;
+      the resolver treats '\\?\Volume{GUID}\' and '\\.\' prefixes,
+      device UNC roots and the NT '\??\' spellings as roots without a
+      real mount point or device;
     * the per-object identity re-check always runs (no junction needed): a
       modified file, a changed ancestor directory and a vanished object
       exit 2, while an unchanged object is the positive control that
@@ -49,13 +50,17 @@
       object-set comparison detects additions and removals;
     * a junction swapped in after the walk is refused before any ACL
       change: a leaf swap exits 2 naming the reparse point, an intermediate
-      directory swapped for a junction exits 2 naming the ancestor, and in
-      both cases the probe's apply never runs and the junction target's
+      directory swapped for a junction exits 2 naming the ancestor, an
+      ancestor above PackageDir swapped for a junction exits 2 naming the
+      preliminary ancestor, and in all cases the probe's apply never runs
+      and the junction target's
       ACL stays untouched (junction-gated);
     * before every per-object apply the script re-checks every ancestor
+      directory above PackageDir recorded at walk time, then every
       directory from PackageDir down to the item's parent and then the item
       (existence, reparse attribute, walk-time identity) in each of the
-      owner apply, DACL apply, verification and icacls readback loops, and
+      owner apply, owner verification, DACL apply, verification, icacls
+      readback and verifier hash steps, and
       after the DACL apply it re-enumerates the tree and fails on any set
       change or any new reparse point;
     * canonicalization: a descriptor built from the declared SDDL with
@@ -162,7 +167,7 @@ function Get-AccessSddl([string]$Path) {
         [System.Security.AccessControl.AccessControlSections]::Access)
 }
 
-function New-IdentityProbe([string]$Path, [string]$Root, [hashtable]$Fingerprints, [hashtable]$DirectoryFingerprints, [bool]$ApplyAfterCheck) {
+function New-IdentityProbe([string]$Path, [string]$Root, [hashtable]$Fingerprints, [hashtable]$DirectoryFingerprints, [bool]$ApplyAfterCheck, [hashtable]$PreliminaryFingerprints) {
     # Probe body for the per-apply re-check: the shipped Assert-ObjectUnchanged
     # with the recorded walk-time identity, then -- only when the check lets the
     # apply through -- a DACL change and an APPLIED marker, so a refusal that
@@ -175,8 +180,12 @@ function New-IdentityProbe([string]$Path, [string]$Root, [hashtable]$Fingerprint
     foreach ($key in $DirectoryFingerprints.Keys) {
         $body += ('$__dirs[' + [char]39 + $key + [char]39 + '] = ' + [char]39 + $DirectoryFingerprints[$key] + [char]39)
     }
+    $body += '$__prelim = @{}'
+    foreach ($key in $PreliminaryFingerprints.Keys) {
+        $body += ('$__prelim[' + [char]39 + $key + [char]39 + '] = ' + [char]39 + $PreliminaryFingerprints[$key] + [char]39)
+    }
     $body += ('$__item = New-Object System.IO.FileInfo ' + [char]39 + $Path + [char]39)
-    $body += ('Assert-ObjectUnchanged $__item $__fps $__dirs ' + [char]39 + $Root + [char]39)
+    $body += ('Assert-ObjectUnchanged $__item $__fps $__dirs ' + [char]39 + $Root + [char]39 + ' $__prelim')
     if ($ApplyAfterCheck) {
         $body += '$__acl = Get-Acl -LiteralPath $__item.FullName'
         $body += ('$__acl.SetSecurityDescriptorSddlForm(' + [char]39 + 'D:P(A;;FR;;;BU)' + [char]39 + ')')
@@ -270,22 +279,33 @@ try {
         Assert-True ($source.Contains('function Test-SameObjectSet')) 'object-set comparison helper is missing'
         Assert-True ($source.Contains('function Get-AncestorChain')) 'ancestor-chain helper is missing'
         Assert-True ($source.Contains('function Assert-AncestorsUnchanged')) 'ancestor re-check helper is missing'
-        Assert-True ($source.Contains('Assert-AncestorsUnchanged $Item.FullName $PackageRoot $DirectoryFingerprints')) 'the per-apply re-check must cover every ancestor directory'
+        Assert-True ($source.Contains('Assert-AncestorsUnchanged $Item.FullName $PackageRoot $DirectoryFingerprints $PreliminaryFingerprints')) 'the per-apply re-check must cover every ancestor directory'
         Assert-True ($source.Contains('$directoryFingerprints[(Get-ComparablePath $item.FullName)]')) 'directory fingerprints must be recorded during the walk'
         Assert-True ($source.Contains('ancestor directory became a reparse point')) 'a swapped intermediate directory must be refused by name'
         Assert-True ($source.Contains('ancestor directory identity changed after the walk')) 'a changed ancestor must be refused by identity'
-        Assert-True ($source.Contains('Assert-ObjectUnchanged $item $fingerprints $directoryFingerprints $full')) 'the identity re-check must run before each per-object apply'
+        Assert-True ($source.Contains('Assert-ObjectUnchanged $item $fingerprints $directoryFingerprints $full $preliminaryAncestorFingerprints')) 'the identity re-check must run before each per-object apply'
         Assert-True (($source -notmatch 'junction created after the walk could not redirect')) 'the false no-redirect guarantee must be gone'
         Assert-True ($source -match 'privileged swap') 'the residual privileged-swap risk must be documented'
         Assert-True ($source -match 'handle-based apply') 'the handle-based apply impracticality must be documented'
         Assert-True ($source.Contains('$fingerprints = @{}')) 'the walk must record item fingerprints'
         # Every loop that applies or reads back an object must re-check it
-        # first: the owner apply, the DACL apply, the verification readback
-        # and the icacls journal readback.
+        # first: the owner apply, the owner verification Get-Acl, the DACL
+        # apply, the verification readback, the icacls journal readback and
+        # the verifier hash.
         Assert-RecheckRunsBefore '# 1. Owner Administrators' '& icacls $item.FullName /setowner'
+        Assert-RecheckRunsBefore '# 2. Verify the owner' '$acl = Get-Acl -LiteralPath $item.FullName'
         Assert-RecheckRunsBefore 'foreach ($item in $applyOrder) {' 'Set-Acl -LiteralPath $item.FullName -AclObject $acl'
         Assert-RecheckRunsBefore '# 4. Verify every object' '$acl = Get-Acl -LiteralPath $item.FullName'
         Assert-RecheckRunsBefore '# 5. Per-object icacls readback' '$icaclsOutput = & icacls $item.FullName'
+        Assert-True ($source.Contains('$preliminaryAncestorFingerprints = @{}')) 'the pre-walk check must record preliminary ancestor fingerprints'
+        Assert-True ($source.Contains('$preliminaryAncestorFingerprints[(Get-ComparablePath $ancestor)]')) 'the pre-walk check must fingerprint every ancestor above PackageDir'
+        Assert-True ($source.Contains('preliminary ancestor directory became a reparse point')) 'a swapped ancestor above PackageDir must be refused by name'
+        Assert-True ($source.Contains('preliminary ancestor directory identity changed after the walk')) 'a changed ancestor above PackageDir must be refused by identity'
+        Assert-True ($source.Contains('preliminary ancestor directory disappeared after the walk')) 'a vanished ancestor above PackageDir must be refused'
+        Assert-True ($source.Contains('Assert-ObjectUnchanged $verifierItem $fingerprints $directoryFingerprints $full $preliminaryAncestorFingerprints')) 'the verifier hash must run after the identity re-check'
+        $hashAt = $source.IndexOf('Get-FileHash -LiteralPath $verifier')
+        $verifierCheckAt = $source.IndexOf('Assert-ObjectUnchanged $verifierItem')
+        Assert-True ($verifierCheckAt -gt 0 -and $verifierCheckAt -lt $hashAt) 'the identity re-check must run before the verifier Get-FileHash'
         Assert-True ($source.Contains('$afterWalk = Get-PackageItems $full')) 'the tree must be re-enumerated after the DACL apply'
         Assert-True ($source.Contains('reparse points appeared after the walk')) 'a new reparse point after the walk must fail the script'
         Assert-True ($source.Contains('the package object set changed after the walk')) 'an object-set change after the walk must fail the script'
@@ -455,6 +475,14 @@ try {
         Assert-Equal $device (Get-ResolvedPath $device) 'a device path must keep its prefix'
         Assert-Equal ($volume + '\') (Get-PathRootOrDevicePrefix ($volume + '\dir')) 'the volume prefix must be reported as the root'
         Assert-Equal '' (Get-PathRootOrDevicePrefix 'AdaptiveDPI\relative') 'a relative path must not invent a root'
+        # The NT spelling a junction Target can carry needs no device either:
+        # it resolves to itself instead of a relative suffix walk.
+        $ntVolume = '\??\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}'
+        Assert-Equal ($ntVolume + '\dir\sub') (Get-ResolvedPath ($ntVolume + '\dir\sub')) 'an NT volume path must keep its prefix'
+        Assert-True (-not [string]::IsNullOrEmpty((Get-PathRootOrDevicePrefix ($ntVolume + '\dir')))) 'the NT volume prefix must be treated as a root'
+        Assert-True (-not [string]::IsNullOrEmpty((Get-PathRootOrDevicePrefix '\??\UNC\server\share\dir'))) 'the NT UNC prefix must be treated as a root'
+        Assert-True ((Get-PathRootOrDevicePrefix '\\?\UNC\server\share\dir').StartsWith('\\?\UNC\server\share')) 'the device UNC prefix must be reported as the root'
+        Assert-True ($source.Contains('?\'' + $target.Substring(4)')) 'NT targets must be mapped to the device prefix before resolving'
     }
 
     Assert-Case 'per-apply re-check refuses a changed object and accepts an unchanged one' {
@@ -489,7 +517,7 @@ try {
             $directories[(Get-ComparablePath $sandbox)] = Get-ObjectFingerprint (Get-Item -LiteralPath $sandbox -Force)
             # Positive control: an unchanged object passes the shipped check
             # with exit 0 and reaches the line after it.
-            $probe = New-IdentityProbe $file.FullName $sandbox $fingerprints $directories $false
+            $probe = New-IdentityProbe $file.FullName $sandbox $fingerprints $directories $false @{}
             try {
                 $result = Invoke-ShippedProbe $probe
                 Assert-Equal 0 $result.Code ('an unchanged object must pass the re-check (output: ' + $result.Text.Trim() + ')')
@@ -502,7 +530,7 @@ try {
             # A content change invalidates the fingerprint.
             $directories[(Get-ComparablePath $sandbox)] = Get-ObjectFingerprint (Get-Item -LiteralPath $sandbox -Force)
             Set-Content -LiteralPath $file.FullName -Value 'v1 with more bytes' | Out-Null
-            $probe = New-IdentityProbe $file.FullName $sandbox $fingerprints $directories $false
+            $probe = New-IdentityProbe $file.FullName $sandbox $fingerprints $directories $false @{}
             try {
                 $result = Invoke-ShippedProbe $probe
                 Assert-Equal 2 $result.Code ('a modified file must exit 2 (output: ' + $result.Text.Trim() + ')')
@@ -516,7 +544,7 @@ try {
             # even looked at (no junction needed for this one either).
             $tampered = @{}
             foreach ($key in $directories.Keys) { $tampered[$key] = ($directories[$key] + '-tampered') }
-            $probe = New-IdentityProbe $file.FullName $sandbox $fingerprints $tampered $false
+            $probe = New-IdentityProbe $file.FullName $sandbox $fingerprints $tampered $false @{}
             try {
                 $result = Invoke-ShippedProbe $probe
                 Assert-Equal 2 $result.Code ('a changed ancestor must exit 2 (output: ' + $result.Text.Trim() + ')')
@@ -529,7 +557,7 @@ try {
             # A vanished object is refused.
             Remove-Item -LiteralPath $file.FullName -Force
             $directories[(Get-ComparablePath $sandbox)] = Get-ObjectFingerprint (Get-Item -LiteralPath $sandbox -Force)
-            $probe = New-IdentityProbe $file.FullName $sandbox $fingerprints $directories $false
+            $probe = New-IdentityProbe $file.FullName $sandbox $fingerprints $directories $false @{}
             try {
                 $result = Invoke-ShippedProbe $probe
                 Assert-Equal 2 $result.Code ('a vanished object must exit 2 (output: ' + $result.Text.Trim() + ')')
@@ -549,6 +577,7 @@ try {
         Skip-Case 'junction inside the tree is detected and not followed' 'junction creation is unavailable'
         Skip-Case 'two-junction chain resolves segment-wise under one global budget' 'junction creation is unavailable'
         Skip-Case 'post-walk junction swaps are refused before any ACL change' 'junction creation is unavailable'
+        Skip-Case 'an ancestor above PackageDir swapped for a junction is refused before any ACL change' 'junction creation is unavailable'
     }
     else {
         Assert-Case 'junction PackageDir is refused' {
@@ -734,7 +763,7 @@ try {
                 $junction = Join-Path $pkg 'child'
                 New-Item -ItemType Junction -Path $junction -Target $outside -ErrorAction Stop | Out-Null
                 try {
-                    $probe = New-IdentityProbe (Join-Path $junction 'victim.txt') $pkgItem.FullName $fingerprints $directories $true
+                    $probe = New-IdentityProbe (Join-Path $junction 'victim.txt') $pkgItem.FullName $fingerprints $directories $true @{}
                     try {
                         $result = Invoke-ShippedProbe $probe
                         Assert-Equal 2 $result.Code ('intermediate directory swap must exit 2 (output: ' + $result.Text.Trim() + ')')
@@ -779,7 +808,7 @@ try {
                 # leaf check: the ancestor is genuine, the item is a link.
                 $directories2[(Get-ComparablePath $pkg2Item.FullName)] = Get-ObjectFingerprint (Get-Item -LiteralPath $pkg2Item.FullName -Force)
                 try {
-                    $probe2 = New-IdentityProbe $victimItem.FullName $pkg2Item.FullName $fingerprints2 $directories2 $true
+                    $probe2 = New-IdentityProbe $victimItem.FullName $pkg2Item.FullName $fingerprints2 $directories2 $true @{}
                     try {
                         $result2 = Invoke-ShippedProbe $probe2
                         Assert-Equal 2 $result2.Code ('leaf junction swap must exit 2 (output: ' + $result2.Text.Trim() + ')')
@@ -797,6 +826,62 @@ try {
             }
             finally {
                 foreach ($path in @($pkg2, $outside2)) {
+                    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+                }
+            }
+        }
+
+        Assert-Case 'an ancestor above PackageDir swapped for a junction is refused before any ACL change' {
+            # Replacing a preliminary ancestor (above PackageDir) with a
+            # junction redirects every apply below it while the whole
+            # in-package chain stays intact, so only the preliminary half of
+            # the re-check can see it. The probe applies a DACL once the
+            # check lets it through, so an unrefused swap shows up as an
+            # APPLIED line and a changed target ACL. Both must stay untouched.
+            Invoke-Expression (Get-ShippedHelperText @('Get-ComparablePath', 'Test-UnderPath', 'Get-ObjectFingerprint'))
+
+            $base = Join-Path ([System.IO.Path]::GetTempPath()) ('adpi-above-' + [guid]::NewGuid().ToString('N'))
+            $mid = Join-Path $base 'mid'
+            $pkg = Join-Path $mid 'pkg'
+            New-Item -ItemType Directory -Path $pkg -Force | Out-Null
+            $outside = Join-Path ([System.IO.Path]::GetTempPath()) ('adpi-above-target-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path (Join-Path $outside 'pkg') -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $pkg 'victim.txt') -Value 'victim' | Out-Null
+            Set-Content -LiteralPath (Join-Path $outside 'pkg\victim.txt') -Value 'outside' | Out-Null
+            Set-Content -LiteralPath (Join-Path $outside 'target.txt') -Value 'target' | Out-Null
+            try {
+                $leafItem = Get-Item -LiteralPath (Join-Path $pkg 'victim.txt') -Force
+                $pkgItem = Get-Item -LiteralPath $pkg -Force
+                $midItem = Get-Item -LiteralPath $mid -Force
+                $fingerprints = @{}
+                $fingerprints[$leafItem.FullName] = Get-ObjectFingerprint $leafItem
+                $directories = @{}
+                $directories[(Get-ComparablePath $pkgItem.FullName)] = Get-ObjectFingerprint $pkgItem
+                $prelim = @{}
+                $prelim[(Get-ComparablePath $midItem.FullName)] = Get-ObjectFingerprint $midItem
+                $targetAcl = Get-AccessSddl (Join-Path $outside 'target.txt')
+
+                Remove-Item -LiteralPath $mid -Recurse -Force
+                New-Item -ItemType Junction -Path $mid -Target $outside -ErrorAction Stop | Out-Null
+                try {
+                    $probe = New-IdentityProbe (Join-Path $mid 'pkg\victim.txt') $pkgItem.FullName $fingerprints $directories $true $prelim
+                    try {
+                        $result = Invoke-ShippedProbe $probe
+                        Assert-Equal 2 $result.Code ('an above-package ancestor swap must exit 2 (output: ' + $result.Text.Trim() + ')')
+                        Assert-True ($result.Text -match 'preliminary ancestor directory became a reparse point') 'the refusal must name the swapped preliminary ancestor'
+                        Assert-True (-not ($result.Text -match 'APPLIED')) 'no apply may run after a refused preliminary ancestor swap'
+                        Assert-Equal $targetAcl (Get-AccessSddl (Join-Path $outside 'target.txt')) 'the junction target ACL must be unchanged'
+                    }
+                    finally {
+                        if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force }
+                    }
+                }
+                finally {
+                    if (Test-Path -LiteralPath $mid) { try { & cmd /c rmdir $mid 2>&1 | Out-Null } catch { } }
+                }
+            }
+            finally {
+                foreach ($path in @($base, $outside)) {
                     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
                 }
             }
