@@ -4578,6 +4578,7 @@ mod tests {
     #[cfg(feature = "live-mode")]
     #[test]
     fn absent_baseline_with_a_verified_delete_passes() {
+        DELETING_RESTORER_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
         // A clean machine whose window-created service was verified and
         // deleted: the journal runs Absent -> Absent -> Running -> Absent ->
         // Absent and the restore record carries the Delete action.
@@ -4635,6 +4636,7 @@ mod tests {
     #[cfg(feature = "live-mode")]
     #[test]
     fn pre_uninstall_restore_failure_is_not_erased_by_the_post_cleanup_noop() {
+        CLEANUP_FAILING_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
         // The pre-uninstall restore is the one that unloads the driver. If it
         // fails and the post-cleanup observation then sees the baseline, the
         // window must still fail rather than publish a pass.

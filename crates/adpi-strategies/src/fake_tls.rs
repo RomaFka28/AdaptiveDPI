@@ -41,6 +41,10 @@ impl FakeTlsProfile {
     ///
     /// Одна копия теряется при перегрузке или фильтрации; промежуточное
     /// оборудование должно увидеть подделку до настоящего ClientHello.
+    /// Каждая копия для получателя — старый дубль или сегмент вне окна, и он
+    /// отвечает на неё ACK; серия одинаковых копий может вызвать лишний
+    /// fast retransmit настоящего ClientHello. Это ожидаемая цена техники, а
+    /// не свойство, которое отменяет split.
     pub const MAX_REPEATS: u8 = 8;
 
     /// Максимальный сдвиг назад от начала текущего сегмента.
@@ -176,13 +180,16 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
     let Some(payload) = build_client_hello(profile.sni(), random) else {
         return TransformPlan::direct_view(packet);
     };
-    // The fake is placed entirely below the current segment, so its end stays
-    // below the receiver's RCV.NXT: a compliant peer treats it as an old
-    // duplicate, acknowledges current data and does not buffer it. On a fresh
-    // connection those sequence numbers were never sent, so the safety comes
-    // from the old-duplicate check, not from an acknowledged range. The on-path
-    // equipment still parses the ClientHello. Placing the fake in front of the
-    // data (an in-window hole) would be queued and could replace real bytes.
+    // The fake ends below the current segment, so a compliant peer either sees
+    // an old duplicate (end at or below RCV.NXT) or a segment far outside the
+    // window; both are discarded and never buffered. On a fresh connection
+    // those sequence numbers were never sent, so safety comes from that check,
+    // not from an acknowledged range. The bound matters under u32 wrap: when
+    // the ISN is smaller than the offset the fake lands about 2^32 - behind
+    // ahead of RCV.NXT, which is still outside any legal window (at most 1 GB)
+    // because seq_offset <= 65535 << 2^31. The on-path equipment still parses
+    // the ClientHello. Placing the fake in front of the data (an in-window
+    // hole) would be queued and could replace real bytes.
     let Ok(payload_len) = u32::try_from(payload.len()) else {
         return TransformPlan::direct_view(packet);
     };

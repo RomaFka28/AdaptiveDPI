@@ -603,6 +603,35 @@ fn fake_tls_repeats_without_split_emit_only_fakes() {
 }
 
 #[test]
+fn fake_tls_inert_split_still_emits_the_fakes() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    let strategy = Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_split(
+                DomainName::parse("www.google.com").expect("domain"),
+                8,
+                3,
+                0,
+                16000,
+            )
+            .expect("profile"),
+        ),
+    );
+
+    let plan = strategy.apply(&view);
+
+    assert_eq!(
+        plan.outputs.len(),
+        1,
+        "an offset above the record leaves the real segment intact"
+    );
+    assert_eq!(plan.fake_packets.len(), 3);
+}
+
+#[test]
 fn fake_tls_with_split_fragments_the_real_client_hello() {
     let payload = client_hello("www.youtube.com");
     let bytes = tcp_packet(&payload);
