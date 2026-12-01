@@ -2984,3 +2984,160 @@ strategy_candidates = ["http_host_split"]
 
     drop(data_path);
 }
+
+const COMPOSITE_DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["composite_shipped"]
+"#;
+
+fn composite_strategy_doc(steps: &str) -> String {
+    format!(
+        "version = 1\n\n[[strategies]]\nid = \"composite_shipped\"\nenabled = true\nrisk = \"medium\"\ncost = 20\n\n{steps}"
+    )
+}
+
+#[test]
+fn composite_steps_build_the_same_plan_as_the_flat_fake_and_split() {
+    const FLAT: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "www.google.com"
+ttl = 8
+repeats = 6
+seq_offset = 1000
+split_offset = 1
+"#;
+    const FLAT_DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni"]
+"#;
+    let flat_policy = build_runtime_policy(&bundle(FLAT, FLAT_DOMAINS)).expect("flat policy");
+    let flat = flat_policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_fake_sni"))
+        .expect("flat strategy");
+
+    let steps = r#"[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 8
+repeats = 6
+seq_offset = 1000
+
+[[strategies.steps]]
+kind = "split"
+split_offset = 1"#;
+    let doc = composite_strategy_doc(steps);
+    let composite_policy =
+        build_runtime_policy(&bundle(&doc, COMPOSITE_DOMAINS)).expect("composite policy");
+    let composite = composite_policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("composite_shipped"))
+        .expect("composite strategy");
+
+    match &composite.profile {
+        adpi_strategies::StrategyProfile::Composite(profile) => {
+            assert_eq!(profile.fake().map(|fake| fake.ttl()), Some(8));
+            assert_eq!(profile.split().map(|split| split.split_at()), Some(1));
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+    assert_eq!(composite.chain(), vec!["fake", "split"]);
+
+    let packet = generate::tls_client_hello("discord.com", 2_000);
+    let expected = flat.apply_bytes(&packet.bytes, &packet.addr);
+    let actual = composite.apply_bytes(&packet.bytes, &packet.addr);
+    assert_eq!(actual, expected);
+    assert_eq!(actual.fake_packets.len(), 6);
+    assert_eq!(actual.outputs.len(), 2);
+}
+
+#[test]
+fn composite_step_shape_and_parameter_errors_fail_validation_and_the_builder() {
+    let cases = [
+        ("steps = []", "empty steps list"),
+        (
+            "[[strategies.steps]]\nkind = \"teleport\"\n",
+            "unknown step kind",
+        ),
+        (
+            "[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"a.example\"\nttl = 3\n\n[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"b.example\"\nttl = 3\n",
+            "repeats a step kind",
+        ),
+        (
+            "[strategies.parameters]\nsplit_offset = 1\n\n[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"a.example\"\nttl = 3\n",
+            "mixes typed steps",
+        ),
+        (
+            "[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"a.example\"\nttl = 3\nsplit_offset = 1\n",
+            "not supported by a fake step",
+        ),
+        (
+            "[[strategies.steps]]\nkind = \"split\"\nsplit_offset = 1\nfake_host = \"a.example\"\n",
+            "not supported by a split step",
+        ),
+        (
+            "[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"a.example\"\nttl = 3\nbogus = 1\n",
+            "bogus",
+        ),
+    ];
+
+    for (steps, expected) in cases {
+        let doc = composite_strategy_doc(steps);
+        let bundle = bundle(&doc, COMPOSITE_DOMAINS);
+        assert!(
+            validate_bundle(&bundle).is_err(),
+            "validation must reject: {steps}"
+        );
+        let error = build_runtime_policy(&bundle).expect_err("the builder must reject the same");
+        let DataPathError::Policy(message) = error else {
+            panic!("expected a policy error for {steps}");
+        };
+        assert!(
+            message.contains(expected),
+            "builder error must mention {expected:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn split_only_and_fake_only_composites_build() {
+    let packet = generate::tls_client_hello("discord.com", 2_000);
+
+    let fake_only = composite_strategy_doc(
+        "[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"www.google.com\"\nttl = 3\n",
+    );
+    let policy = build_runtime_policy(&bundle(&fake_only, COMPOSITE_DOMAINS)).expect("fake only");
+    let strategy = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("composite_shipped"))
+        .expect("fake-only composite");
+    let plan = strategy.apply_bytes(&packet.bytes, &packet.addr);
+    assert_eq!(strategy.chain(), vec!["fake"]);
+    assert_eq!(plan.fake_packets.len(), 1);
+    assert_eq!(plan.outputs.len(), 1);
+
+    let split_only =
+        composite_strategy_doc("[[strategies.steps]]\nkind = \"split\"\nsplit_offset = 1\n");
+    let policy = build_runtime_policy(&bundle(&split_only, COMPOSITE_DOMAINS)).expect("split only");
+    let strategy = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("composite_shipped"))
+        .expect("split-only composite");
+    let plan = strategy.apply_bytes(&packet.bytes, &packet.addr);
+    assert_eq!(strategy.chain(), vec!["split"]);
+    assert!(plan.fake_packets.is_empty());
+    assert_eq!(plan.outputs.len(), 2);
+}

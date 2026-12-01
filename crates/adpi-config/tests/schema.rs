@@ -1372,3 +1372,198 @@ exclusions = ["kept.example.com"]
         "domains[0].exclusions",
     );
 }
+
+const COMPOSITE_FIXTURE: &str = r#"version = 1
+
+[[strategies]]
+id = "composite_shipped"
+enabled = true
+risk = "medium"
+cost = 20
+
+[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 8
+repeats = 6
+seq_offset = 1000
+
+[[strategies.steps]]
+kind = "split"
+split_positions = ["midsld"]
+disorder = true
+seqovl = 8
+"#;
+
+fn composite_error(strategies: &str) -> ValidationError {
+    let domains = domains_for("composite_shipped");
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, strategies)
+        .unwrap_or_else(|error| panic!("composite fixture should parse: {error}"));
+    validate_bundle(&bundle).expect_err("invalid composite steps must be rejected")
+}
+
+#[test]
+fn typed_fake_and_split_steps_validate() {
+    let domains = domains_for("composite_shipped");
+    let bundle = parse(SERVICE, &domains, COMPOSITE_FIXTURE);
+    validate_bundle(&bundle).expect("fake+split composite must validate");
+
+    let strategy = &bundle.strategies[0];
+    assert!(
+        strategy.parameters.is_empty(),
+        "a composed profile uses steps, not flat parameters"
+    );
+    let steps = strategy.steps.as_deref().expect("steps are present");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].kind, "fake");
+    assert_eq!(steps[0].parameters["ttl"].as_integer(), Some(8));
+    assert_eq!(steps[1].kind, "split");
+    assert_eq!(
+        steps[1].parameters["split_positions"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn composed_steps_round_trip_through_a_persisted_snapshot() {
+    let domains = domains_for("composite_shipped");
+    let bundle = parse(SERVICE, &domains, COMPOSITE_FIXTURE);
+    let encoded = toml::to_string_pretty(&toml::Value::try_from(&bundle).expect("serializes"))
+        .expect("encodes");
+    let decoded: ConfigBundle = toml::from_str(&encoded).expect("decodes");
+    assert_eq!(
+        decoded.strategies[0].steps, bundle.strategies[0].steps,
+        "a composite survives the active snapshot round trip"
+    );
+
+    // A legacy profile keeps the earlier document shape: no empty steps key
+    // appears, so existing snapshots stay byte-compatible.
+    let encoded = toml::to_string_pretty(
+        &toml::Value::try_from(parse(SERVICE, DOMAINS, STRATEGIES)).expect("serializes"),
+    )
+    .expect("encodes");
+    assert!(
+        !encoded.contains("steps"),
+        "flat profiles must not serialize a steps key: {encoded}"
+    );
+}
+
+#[test]
+fn split_only_and_fake_only_composites_validate() {
+    let fake_only = COMPOSITE_FIXTURE
+        .split("\n[[strategies.steps]]\nkind = \"split\"")
+        .next()
+        .expect("fixture has a split step");
+    let domains = domains_for("composite_shipped");
+    let bundle = parse(SERVICE, &domains, fake_only);
+    validate_bundle(&bundle).expect("fake-only composite must validate");
+
+    let split_only = fake_only.replace(
+        "kind = \"fake\"\nfake_host = \"www.google.com\"\nttl = 8\nrepeats = 6\nseq_offset = 1000",
+        "kind = \"split\"\nsplit_offset = 1",
+    );
+    let bundle = parse(SERVICE, &domains, &split_only);
+    validate_bundle(&bundle).expect("split-only composite must validate");
+}
+
+#[test]
+fn composite_step_shape_errors_are_rejected() {
+    let domains = domains_for("composite_shipped");
+    let empty = r#"version = 1
+
+[[strategies]]
+id = "composite_shipped"
+enabled = true
+risk = "medium"
+cost = 20
+steps = []
+"#;
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, empty)
+        .expect("the empty list still parses");
+    assert_issue(
+        &validate_bundle(&bundle).expect_err("empty steps must fail"),
+        ValidationCode::InvalidStrategySteps,
+        "steps",
+    );
+
+    let unknown = COMPOSITE_FIXTURE.replace("kind = \"fake\"", "kind = \"accelerate\"");
+    assert_issue(
+        &composite_error(&unknown),
+        ValidationCode::InvalidStrategySteps,
+        "steps[0].kind",
+    );
+
+    let duplicate = COMPOSITE_FIXTURE.replace("kind = \"split\"", "kind = \"fake\"");
+    assert_issue(
+        &composite_error(&duplicate),
+        ValidationCode::InvalidStrategySteps,
+        "steps[1].kind",
+    );
+
+    let mixed = COMPOSITE_FIXTURE.replace(
+        "[[strategies.steps]]\nkind = \"fake\"",
+        "[strategies.parameters]\nsplit_offset = 1\n\n[[strategies.steps]]\nkind = \"fake\"",
+    );
+    assert_issue(
+        &composite_error(&mixed),
+        ValidationCode::InvalidStrategySteps,
+        "parameters",
+    );
+}
+
+#[test]
+fn composite_step_parameter_errors_are_rejected() {
+    let fake_with_split =
+        COMPOSITE_FIXTURE.replace("seq_offset = 1000", "seq_offset = 1000\nsplit_offset = 1");
+    assert_issue(
+        &composite_error(&fake_with_split),
+        ValidationCode::UnknownStrategyParameter,
+        "steps[0].split_offset",
+    );
+
+    let split_with_fake = COMPOSITE_FIXTURE.replace(
+        "split_positions = [\"midsld\"]",
+        "split_positions = [\"midsld\"]\nfake_host = \"cover.example\"",
+    );
+    assert_issue(
+        &composite_error(&split_with_fake),
+        ValidationCode::UnknownStrategyParameter,
+        "steps[1].fake_host",
+    );
+
+    let missing_ttl = COMPOSITE_FIXTURE.replace("ttl = 8\n", "");
+    assert_issue(
+        &composite_error(&missing_ttl),
+        ValidationCode::MissingStrategyParameter,
+        "steps[0].ttl",
+    );
+
+    let missing_split = COMPOSITE_FIXTURE.replace(
+        "split_positions = [\"midsld\"]\ndisorder = true\nseqovl = 8",
+        "disorder = true",
+    );
+    assert_issue(
+        &composite_error(&missing_split),
+        ValidationCode::MissingStrategyParameter,
+        "steps[1].split_offset",
+    );
+
+    let both_splits = COMPOSITE_FIXTURE.replace(
+        "split_positions = [\"midsld\"]",
+        "split_positions = [\"midsld\"]\nsplit_offset = 1",
+    );
+    assert_issue(
+        &composite_error(&both_splits),
+        ValidationCode::InvalidStrategyParameter,
+        "steps[1].split_positions",
+    );
+
+    let no_fake_sni = COMPOSITE_FIXTURE.replace("fake_host = \"www.google.com\"\n", "");
+    assert_issue(
+        &composite_error(&no_fake_sni),
+        ValidationCode::MissingStrategyParameter,
+        "steps[0].fake_host",
+    );
+}

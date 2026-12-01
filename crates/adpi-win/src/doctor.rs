@@ -343,6 +343,8 @@ pub enum ConfigProblem {
     UnknownStrategyParameter,
     /// Параметр стратегии имеет неверный тип или диапазон.
     InvalidStrategyParameter,
+    /// Список шагов композиции имеет неверную форму.
+    InvalidStrategySteps,
     /// Другой процесс удерживает config lock.
     Locked,
 }
@@ -374,6 +376,7 @@ impl ConfigProblem {
             Self::MissingStrategyParameter => "missing_strategy_parameter",
             Self::UnknownStrategyParameter => "unknown_strategy_parameter",
             Self::InvalidStrategyParameter => "invalid_strategy_parameter",
+            Self::InvalidStrategySteps => "invalid_strategy_steps",
             Self::Locked => "locked",
         }
     }
@@ -1022,6 +1025,7 @@ fn validation_problems(issues: &[ValidationIssue]) -> Vec<ConfigProblem> {
             ValidationCode::MissingStrategyParameter => ConfigProblem::MissingStrategyParameter,
             ValidationCode::UnknownStrategyParameter => ConfigProblem::UnknownStrategyParameter,
             ValidationCode::InvalidStrategyParameter => ConfigProblem::InvalidStrategyParameter,
+            ValidationCode::InvalidStrategySteps => ConfigProblem::InvalidStrategySteps,
         })
         .collect();
     problems.sort_unstable();

@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod composite;
 pub mod direct;
 pub mod fake_tls;
 pub mod plan;
@@ -22,6 +23,7 @@ use std::fmt;
 use adpi_model::{PacketAddr, StrategyId};
 use adpi_packet::PacketView;
 
+pub use composite::CompositeProfile;
 pub use fake_tls::{FakeTlsOptions, FakeTlsProfile};
 pub use plan::{OutPacket, OutPacketKind, TransformPlan};
 pub use split_position::TlsSplitPosition;
@@ -60,6 +62,10 @@ pub enum ProfileError {
     SeqOvlWithoutSplit,
     /// `ack_offset` больше `FakeTlsProfile::MAX_ACK_OFFSET` по модулю.
     AckOffsetTooLarge,
+    /// Композиция не содержит ни одного шага.
+    EmptyComposite,
+    /// Fake-шаг несёт параметры реального split.
+    FakeStepHasSplit,
 }
 
 impl fmt::Display for ProfileError {
@@ -82,6 +88,10 @@ impl fmt::Display for ProfileError {
                 "sequence overlap requires a split offset or split positions"
             }
             Self::AckOffsetTooLarge => "fake packet ACK offset is larger than the profile maximum",
+            Self::EmptyComposite => "a composite profile requires at least one step",
+            Self::FakeStepHasSplit => {
+                "the fake step must not carry split parameters; add a split step instead"
+            }
         };
         f.write_str(message)
     }
@@ -101,6 +111,8 @@ pub enum StrategyProfile {
     /// Добавляется синтетический ClientHello с impostor-меткой; профиль может
     /// также фрагментировать настоящий ClientHello (`split_at != 0`).
     FakeTls(FakeTlsProfile),
+    /// Типизированная композиция шагов `fake` и/или `split`.
+    Composite(CompositeProfile),
 }
 
 /// Одна стратегия: стабильный идентификатор и проверенный профиль.
@@ -243,6 +255,23 @@ impl Strategy {
             StrategyProfile::TlsRecordSplit(profile) => tls_record_split::apply(profile, packet),
             StrategyProfile::TcpSplit(profile) => tcp_split::apply(profile, packet),
             StrategyProfile::FakeTls(profile) => fake_tls::apply(profile, packet),
+            StrategyProfile::Composite(profile) => composite::apply(profile, packet),
+        }
+    }
+
+    /// Возвращает виды шагов профиля в порядке применения.
+    ///
+    /// Описание только для диагностики и evidence и не меняет IPC-контракт:
+    /// композиция возвращает `["fake", "split"]`, `["fake"]` или
+    /// `["split"]`; плоские профили — один элемент.
+    #[must_use]
+    pub fn chain(&self) -> Vec<&'static str> {
+        match &self.profile {
+            StrategyProfile::Direct => vec!["direct"],
+            StrategyProfile::TlsRecordSplit(_) => vec!["split"],
+            StrategyProfile::TcpSplit(_) => vec!["tcp_split"],
+            StrategyProfile::FakeTls(_) => vec!["fake"],
+            StrategyProfile::Composite(profile) => profile.chain(),
         }
     }
 
