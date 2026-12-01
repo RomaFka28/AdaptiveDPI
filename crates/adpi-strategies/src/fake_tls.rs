@@ -47,6 +47,11 @@ pub struct FakeTlsOptions {
     /// Семантические позиции разделения реального ClientHello. Непустой
     /// список несовместим с `split_at`.
     pub split_positions: Vec<TlsSplitPosition>,
+    /// Отправлять сегменты реального ClientHello в обратном порядке.
+    pub disorder: bool,
+    /// Перекрытие sequence между соседними сегментами (0 — без перекрытия).
+    /// Требует реального split.
+    pub seqovl: usize,
     /// Каждая копия получает собственный 32-байтовый client random.
     pub rnd: bool,
     /// Копия несёт session id настоящего ClientHello вместо пустого.
@@ -74,6 +79,8 @@ pub struct FakeTlsProfile {
     seq_offset: u32,
     split_at: usize,
     split_positions: Vec<TlsSplitPosition>,
+    disorder: bool,
+    seqovl: usize,
     rnd: bool,
     dupsid: bool,
     rndsni: Vec<DomainName>,
@@ -166,6 +173,8 @@ impl FakeTlsProfile {
             seq_offset,
             split_at,
             split_positions: Vec::new(),
+            disorder: false,
+            seqovl: 0,
             rnd: false,
             dupsid: false,
             rndsni: Vec::new(),
@@ -199,6 +208,8 @@ impl FakeTlsProfile {
             seq_offset,
             split_at: 0,
             split_positions,
+            disorder: false,
+            seqovl: 0,
             rnd: false,
             dupsid: false,
             rndsni: Vec::new(),
@@ -214,7 +225,8 @@ impl FakeTlsProfile {
     ///
     /// Возвращает ошибку для недопустимых TTL, повторов, сдвига sequence,
     /// числового смещения, конфликта `split_at`/`split_positions`, слишком
-    /// длинного списка позиций и `ack_offset` больше `MAX_ACK_OFFSET`.
+    /// длинного списка позиций, `seqovl` больше `MAX_SEQOVL`, `seqovl` без
+    /// реального split и `ack_offset` больше `MAX_ACK_OFFSET`.
     pub fn with_options(mut options: FakeTlsOptions) -> Result<Self, ProfileError> {
         if options.ttl == 0 {
             return Err(ProfileError::ZeroTtl);
@@ -240,6 +252,12 @@ impl FakeTlsProfile {
         if options.split_positions.len() > TlsRecordSplitProfile::MAX_SPLIT_POSITIONS {
             return Err(ProfileError::SplitPositionsTooMany);
         }
+        if options.seqovl > TlsRecordSplitProfile::MAX_SEQOVL {
+            return Err(ProfileError::SeqOvlTooLarge);
+        }
+        if options.seqovl > 0 && options.split_at == 0 && options.split_positions.is_empty() {
+            return Err(ProfileError::SeqOvlWithoutSplit);
+        }
         if options.ack_offset.unsigned_abs() > Self::MAX_ACK_OFFSET {
             return Err(ProfileError::AckOffsetTooLarge);
         }
@@ -255,6 +273,8 @@ impl FakeTlsProfile {
             seq_offset: options.seq_offset,
             split_at: options.split_at,
             split_positions: options.split_positions,
+            disorder: options.disorder,
+            seqovl: options.seqovl,
             rnd: options.rnd,
             dupsid: options.dupsid,
             rndsni: options.rndsni,
@@ -274,6 +294,8 @@ impl FakeTlsProfile {
             seq_offset: 0,
             split_at: 0,
             split_positions: Vec::new(),
+            disorder: false,
+            seqovl: 0,
             rnd: false,
             dupsid: false,
             rndsni: Vec::new(),
@@ -317,6 +339,20 @@ impl FakeTlsProfile {
     #[must_use]
     pub fn split_positions(&self) -> &[TlsSplitPosition] {
         &self.split_positions
+    }
+
+    /// Возвращает true, когда сегменты реального ClientHello уходят в
+    /// обратном порядке.
+    #[must_use]
+    pub const fn disorder(&self) -> bool {
+        self.disorder
+    }
+
+    /// Возвращает перекрытие sequence соседних сегментов реального
+    /// ClientHello.
+    #[must_use]
+    pub const fn seqovl(&self) -> usize {
+        self.seqovl
     }
 
     /// Возвращает true, когда каждая копия получает свой client random.
@@ -454,17 +490,18 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
 }
 
 /// Строит план разделения настоящего ClientHello.
+///
+/// Профиль fake уже проверил `disorder`/`seqovl`; ошибка переноса в профиль
+/// split остаётся fail-open и не отбрасывает подделки.
 fn real_split(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> TransformPlan {
-    if !profile.split_positions().is_empty() {
-        return match TlsRecordSplitProfile::with_positions(profile.split_positions().to_vec()) {
-            Ok(split) => crate::tls_record_split::apply(&split, packet),
-            Err(_) => TransformPlan::direct_view(packet),
-        };
-    }
-    if profile.split_at() == 0 {
+    let split = if !profile.split_positions().is_empty() {
+        TlsRecordSplitProfile::with_positions(profile.split_positions().to_vec())
+    } else if profile.split_at() == 0 {
         return TransformPlan::direct_view(packet);
-    }
-    match TlsRecordSplitProfile::new(profile.split_at()) {
+    } else {
+        TlsRecordSplitProfile::new(profile.split_at())
+    };
+    match split.and_then(|split| split.with_desync(profile.disorder(), profile.seqovl())) {
         Ok(split) => crate::tls_record_split::apply(&split, packet),
         Err(_) => TransformPlan::direct_view(packet),
     }

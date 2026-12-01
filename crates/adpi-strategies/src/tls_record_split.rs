@@ -1,8 +1,7 @@
 //! TLS record split: делит ClientHello на TCP-сегменты внутри первой
 //! TLS-записи по числовому смещению или по семантическим точкам.
 
-use adpi_model::PacketRecord;
-use adpi_packet::{client_hello_info, PacketView, TCP_FLAG_PSH};
+use adpi_packet::{client_hello_info, PacketView};
 
 use crate::plan::{self, TransformPlan};
 use crate::split_position::TlsSplitPosition;
@@ -39,6 +38,8 @@ const TLS_VERSION_MAX: u16 = 0x0303;
 pub struct TlsRecordSplitProfile {
     split_at: usize,
     positions: Vec<TlsSplitPosition>,
+    disorder: bool,
+    seqovl: usize,
 }
 
 impl TlsRecordSplitProfile {
@@ -47,6 +48,9 @@ impl TlsRecordSplitProfile {
 
     /// Максимальное число семантических позиций в одном профиле.
     pub const MAX_SPLIT_POSITIONS: usize = 8;
+
+    /// Максимальное перекрытие sequence между соседними сегментами.
+    pub const MAX_SEQOVL: usize = crate::plan::MAX_SEQOVL;
 
     /// Создаёт профиль со смещением `split_at` от начала payload записи.
     ///
@@ -64,6 +68,8 @@ impl TlsRecordSplitProfile {
         Ok(Self {
             split_at,
             positions: Vec::new(),
+            disorder: false,
+            seqovl: 0,
         })
     }
 
@@ -88,6 +94,8 @@ impl TlsRecordSplitProfile {
         Ok(Self {
             split_at: 0,
             positions,
+            disorder: false,
+            seqovl: 0,
         })
     }
 
@@ -106,6 +114,39 @@ impl TlsRecordSplitProfile {
     #[must_use]
     pub fn positions(&self) -> &[TlsSplitPosition] {
         &self.positions
+    }
+
+    /// Возвращает true, когда сегменты уходят в обратном порядке.
+    #[must_use]
+    pub const fn disorder(&self) -> bool {
+        self.disorder
+    }
+
+    /// Возвращает перекрытие sequence между соседними сегментами.
+    ///
+    /// Ноль означает непрерывные сегменты.
+    #[must_use]
+    pub const fn seqovl(&self) -> usize {
+        self.seqovl
+    }
+
+    /// Включает обратный порядок отправки и/или перекрытие sequence.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `ProfileError::SeqOvlTooLarge` выше `MAX_SEQOVL` и
+    /// `ProfileError::SeqOvlWithoutSplit`, если перекрытие задано без
+    /// реального split.
+    pub fn with_desync(mut self, disorder: bool, seqovl: usize) -> Result<Self, ProfileError> {
+        if seqovl > Self::MAX_SEQOVL {
+            return Err(ProfileError::SeqOvlTooLarge);
+        }
+        if seqovl > 0 && self.split_at == 0 && self.positions.is_empty() {
+            return Err(ProfileError::SeqOvlWithoutSplit);
+        }
+        self.disorder = disorder;
+        self.seqovl = seqovl;
+        Ok(self)
     }
 }
 
@@ -192,7 +233,8 @@ pub(crate) fn apply(profile: &TlsRecordSplitProfile, packet: &PacketView<'_>) ->
     }
 }
 
-/// Числовой путь сохраняет поведение прежних версий побайтово.
+/// Числовой путь при выключенных `disorder`/`seqovl` сохраняет поведение
+/// прежних версий побайтово.
 fn apply_numeric(
     profile: &TlsRecordSplitProfile,
     packet: &PacketView<'_>,
@@ -206,43 +248,22 @@ fn apply_numeric(
     }
 
     let split_offset = TLS_RECORD_HEADER_LEN + profile.split_at;
-    let (Some(first_payload), Some(second_payload)) =
-        (payload.get(..split_offset), payload.get(split_offset..))
-    else {
-        return TransformPlan::direct_view(packet);
-    };
-    let Ok(seq_offset) = u32::try_from(split_offset) else {
-        return TransformPlan::direct_view(packet);
-    };
-
-    let Some(first) = plan::rebuild_tcp(packet, seq, flags & !TCP_FLAG_PSH, first_payload, None)
-    else {
-        return TransformPlan::direct_view(packet);
-    };
-    let Some(second) = plan::rebuild_tcp(
+    plan::split_plan(
         packet,
-        seq.wrapping_add(seq_offset),
+        payload,
+        seq,
         flags,
-        second_payload,
-        None,
-    ) else {
-        return TransformPlan::direct_view(packet);
-    };
-
-    TransformPlan {
-        original: PacketRecord::new(packet.bytes(), *packet.addr()),
-        outputs: vec![
-            plan::rewritten(first, *packet.addr()),
-            plan::rewritten(second, *packet.addr()),
-        ],
-        fake_packets: Vec::new(),
-        seq_delta: 0,
-    }
+        &[split_offset],
+        profile.disorder(),
+        profile.seqovl(),
+    )
+    .unwrap_or_else(|| TransformPlan::direct_view(packet))
 }
 
 /// Семантический путь: все позиции разрешаются в абсолютные смещения, затем
-/// payload режется в возрастающем порядке. Любая инертная позиция делает план
-/// Direct, чтобы набор сегментов не изменился молча.
+/// payload режется в возрастающем порядке. Порядок отправки и перекрытие
+/// sequence задаёт профиль. Любая инертная позиция делает план Direct, чтобы
+/// набор сегментов не изменился молча.
 fn apply_positions(
     profile: &TlsRecordSplitProfile,
     packet: &PacketView<'_>,
@@ -266,43 +287,14 @@ fn apply_positions(
         return TransformPlan::direct_view(packet);
     }
 
-    let mut outputs = Vec::with_capacity(splits.len() + 1);
-    let mut payload_start = 0_usize;
-    for (index, payload_end) in splits
-        .iter()
-        .copied()
-        .chain(core::iter::once(payload.len()))
-        .enumerate()
-    {
-        let (Some(segment), Ok(seq_offset)) = (
-            payload.get(payload_start..payload_end),
-            u32::try_from(payload_start),
-        ) else {
-            return TransformPlan::direct_view(packet);
-        };
-        // Only the last segment carries PSH, matching the two-segment path.
-        let segment_flags = if index == splits.len() {
-            flags
-        } else {
-            flags & !TCP_FLAG_PSH
-        };
-        let Some(segment) = plan::rebuild_tcp(
-            packet,
-            seq.wrapping_add(seq_offset),
-            segment_flags,
-            segment,
-            None,
-        ) else {
-            return TransformPlan::direct_view(packet);
-        };
-        outputs.push(plan::rewritten(segment, *packet.addr()));
-        payload_start = payload_end;
-    }
-
-    TransformPlan {
-        original: PacketRecord::new(packet.bytes(), *packet.addr()),
-        outputs,
-        fake_packets: Vec::new(),
-        seq_delta: 0,
-    }
+    plan::split_plan(
+        packet,
+        payload,
+        seq,
+        flags,
+        &splits,
+        profile.disorder(),
+        profile.seqovl(),
+    )
+    .unwrap_or_else(|| TransformPlan::direct_view(packet))
 }

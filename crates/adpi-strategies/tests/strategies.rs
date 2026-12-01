@@ -262,6 +262,8 @@ fn fake_options(sni: &str) -> FakeTlsOptions {
         seq_offset: 0,
         split_at: 0,
         split_positions: Vec::new(),
+        disorder: false,
+        seqovl: 0,
         rnd: false,
         dupsid: false,
         rndsni: Vec::new(),
@@ -1670,6 +1672,8 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             seq_offset: 0,
             split_at: 1,
             split_positions: vec![TlsSplitPosition::Sni],
+            disorder: false,
+            seqovl: 0,
             rnd: false,
             dupsid: false,
             rndsni: Vec::new(),
@@ -1687,6 +1691,8 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             seq_offset: 0,
             split_at: 0,
             split_positions: Vec::new(),
+            disorder: false,
+            seqovl: 0,
             rnd: false,
             dupsid: false,
             rndsni: Vec::new(),
@@ -1700,4 +1706,370 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
         TlsRecordSplitProfile::with_positions(Vec::new()),
         Err(ProfileError::SplitPositionsEmpty)
     );
+}
+
+fn tls_record_split_desync(split_at: usize, disorder: bool, seqovl: usize) -> Strategy {
+    let profile = TlsRecordSplitProfile::new(split_at)
+        .expect("valid tls split profile")
+        .with_desync(disorder, seqovl)
+        .expect("valid desync parameters");
+    Strategy::new(
+        StrategyId::new("tls_record_split"),
+        StrategyProfile::TlsRecordSplit(profile),
+    )
+}
+
+fn tls_record_split_positions_desync(
+    positions: Vec<TlsSplitPosition>,
+    disorder: bool,
+    seqovl: usize,
+) -> Strategy {
+    let profile = TlsRecordSplitProfile::with_positions(positions)
+        .expect("valid positions")
+        .with_desync(disorder, seqovl)
+        .expect("valid desync parameters");
+    Strategy::new(
+        StrategyId::new("tls_record_split"),
+        StrategyProfile::TlsRecordSplit(profile),
+    )
+}
+
+fn flags_of(packet: &[u8]) -> u8 {
+    PacketView::parse(packet, &outbound_addr())
+        .expect("packet parses")
+        .tcp()
+        .expect("tcp segment")
+        .header
+        .flags
+}
+
+/// Reassembles plan outputs by sequence number and proves the receiver sees
+/// exactly the original payload: every segment starts at its sequence offset,
+/// overlapping bytes are identical, and sequence order has no gaps.
+fn assert_stream_consistent(plan: &TransformPlan, payload: &[u8], base_seq: u32) {
+    let mut assembled: Vec<Option<u8>> = vec![None; payload.len()];
+    for output in &plan.outputs {
+        assert_eq!(output.kind, OutPacketKind::Rewritten);
+        let offset = usize::try_from(seq_of(&output.bytes).wrapping_sub(base_seq))
+            .expect("sequence offset fits usize");
+        let segment = payload_of(&output.bytes);
+        assert!(!segment.is_empty(), "a segment must not be empty");
+        assert!(
+            offset + segment.len() <= payload.len(),
+            "segment at {offset} runs past the payload end"
+        );
+        for (index, byte) in segment.iter().enumerate() {
+            match assembled[offset + index] {
+                Some(existing) => assert_eq!(
+                    existing,
+                    *byte,
+                    "overlapping bytes must be identical at offset {}",
+                    offset + index
+                ),
+                None => assembled[offset + index] = Some(*byte),
+            }
+        }
+    }
+    let assembled: Vec<u8> = assembled
+        .into_iter()
+        .enumerate()
+        .map(|(index, byte)| byte.unwrap_or_else(|| panic!("gap at payload offset {index}")))
+        .collect();
+    assert_eq!(
+        assembled, payload,
+        "sequence order must rebuild the payload"
+    );
+}
+
+/// Checks the exact segment ranges: the first starts at the payload start and
+/// every later segment starts seqovl bytes before its boundary, repeating the
+/// identical bytes of the previous segment.
+fn assert_seqovl_layout(plan: &TransformPlan, payload: &[u8], boundaries: &[usize], seqovl: usize) {
+    let mut ordered: Vec<(usize, &[u8])> = plan
+        .outputs
+        .iter()
+        .map(|output| {
+            let offset = usize::try_from(seq_of(&output.bytes).wrapping_sub(SEQ))
+                .expect("sequence offset fits usize");
+            (offset, output.bytes.as_slice())
+        })
+        .collect();
+    ordered.sort_by_key(|(offset, _)| *offset);
+    assert_eq!(ordered.len(), boundaries.len() + 1);
+    for (index, (offset, bytes)) in ordered.iter().enumerate() {
+        let start = if index == 0 {
+            0
+        } else {
+            boundaries[index - 1] - seqovl
+        };
+        let end = boundaries.get(index).copied().unwrap_or(payload.len());
+        assert_eq!(*offset, start, "segment {index} must start at {start}");
+        assert_eq!(
+            payload_of(bytes),
+            payload[start..end],
+            "segment {index} must repeat the previous {seqovl} bytes and continue"
+        );
+    }
+}
+
+fn assert_only_the_payload_end_carries_psh(plan: &TransformPlan, payload_len: usize) {
+    for (index, output) in plan.outputs.iter().enumerate() {
+        let offset = usize::try_from(seq_of(&output.bytes).wrapping_sub(SEQ))
+            .expect("sequence offset fits usize");
+        let ends_payload = offset + payload_of(&output.bytes).len() == payload_len;
+        let psh = flags_of(&output.bytes) & 0x08 != 0;
+        assert_eq!(
+            psh, ends_payload,
+            "segment {index} must carry PSH only when it ends the payload"
+        );
+    }
+}
+
+#[test]
+fn default_desync_parameters_keep_the_split_bytes_identical() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+
+    let legacy = tls_record_split(10).apply_bytes(&bytes, &outbound_addr());
+    let explicit = tls_record_split_desync(10, false, 0).apply_bytes(&bytes, &outbound_addr());
+    assert_eq!(legacy, explicit);
+
+    let positions = vec![TlsSplitPosition::Sni, TlsSplitPosition::EndHost];
+    let legacy =
+        tls_record_split_positions(positions.clone()).apply_bytes(&bytes, &outbound_addr());
+    let explicit = tls_record_split_positions_desync(positions, false, 0)
+        .apply_bytes(&bytes, &outbound_addr());
+    assert_eq!(legacy, explicit);
+
+    let mut options = fake_options("decoy.example");
+    options.split_at = 1;
+    let legacy = fake_tls_with_options(options.clone()).apply_bytes(&bytes, &outbound_addr());
+    options.disorder = false;
+    options.seqovl = 0;
+    let explicit = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+    assert_eq!(legacy, explicit);
+}
+
+#[test]
+fn numeric_split_stream_reassembles_and_disorder_reverses_the_send_order() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+
+    let contiguous = tls_record_split_desync(10, false, 0).apply_bytes(&bytes, &outbound_addr());
+    assert_stream_consistent(&contiguous, &payload, SEQ);
+    assert_eq!(
+        usize::try_from(seq_of(&contiguous.outputs[0].bytes).wrapping_sub(SEQ)).expect("offset"),
+        0
+    );
+    assert_eq!(
+        usize::try_from(seq_of(&contiguous.outputs[1].bytes).wrapping_sub(SEQ)).expect("offset"),
+        15,
+        "the numeric split lands after the record header and ten bytes"
+    );
+    assert_only_the_payload_end_carries_psh(&contiguous, payload.len());
+
+    let disorder = tls_record_split_desync(10, true, 0).apply_bytes(&bytes, &outbound_addr());
+    assert_eq!(disorder.outputs.len(), 2);
+    assert_stream_consistent(&disorder, &payload, SEQ);
+    assert_eq!(
+        usize::try_from(seq_of(&disorder.outputs[0].bytes).wrapping_sub(SEQ)).expect("offset"),
+        15,
+        "with disorder the last logical segment is sent first"
+    );
+    assert_eq!(
+        usize::try_from(seq_of(&disorder.outputs[1].bytes).wrapping_sub(SEQ)).expect("offset"),
+        0
+    );
+    assert_only_the_payload_end_carries_psh(&disorder, payload.len());
+    assert_ne!(
+        flags_of(&disorder.outputs[0].bytes) & 0x08,
+        0,
+        "the segment sent first still ends the payload"
+    );
+    assert_eq!(flags_of(&disorder.outputs[1].bytes) & 0x08, 0);
+}
+
+#[test]
+fn semantic_multiple_positions_stream_reassembles_without_desync() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let strategy = tls_record_split_positions(vec![
+        TlsSplitPosition::EndHost,
+        TlsSplitPosition::Sni,
+        TlsSplitPosition::MidSld,
+    ]);
+
+    let plan = strategy.apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(plan.outputs.len(), 4);
+    assert_stream_consistent(&plan, &payload, SEQ);
+    assert_only_the_payload_end_carries_psh(&plan, payload.len());
+}
+
+#[test]
+fn seqovl_overlaps_every_boundary_with_identical_bytes() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let boundaries = [61_usize, 64, 72];
+
+    for seqovl in [1_usize, 2, 3] {
+        let plan = tls_record_split_positions_desync(
+            vec![
+                TlsSplitPosition::Sni,
+                TlsSplitPosition::MidSld,
+                TlsSplitPosition::EndHost,
+            ],
+            false,
+            seqovl,
+        )
+        .apply_bytes(&bytes, &outbound_addr());
+
+        assert_eq!(plan.outputs.len(), boundaries.len() + 1);
+        assert_stream_consistent(&plan, &payload, SEQ);
+        assert_seqovl_layout(&plan, &payload, &boundaries, seqovl);
+        assert_only_the_payload_end_carries_psh(&plan, payload.len());
+        for output in &plan.outputs {
+            assert_valid_checksums(&output.bytes);
+        }
+    }
+}
+
+#[test]
+fn seqovl_applies_to_each_boundary_separately() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+
+    for (position, boundary) in [
+        (TlsSplitPosition::Sni, 61_usize),
+        (TlsSplitPosition::MidSld, 64),
+        (TlsSplitPosition::EndHost, 72),
+    ] {
+        let plan = tls_record_split_positions_desync(vec![position], false, 4)
+            .apply_bytes(&bytes, &outbound_addr());
+        assert_eq!(plan.outputs.len(), 2);
+        assert_stream_consistent(&plan, &payload, SEQ);
+        assert_seqovl_layout(&plan, &payload, &[boundary], 4);
+        assert_only_the_payload_end_carries_psh(&plan, payload.len());
+    }
+}
+
+#[test]
+fn disorder_and_seqovl_combine_on_numeric_and_semantic_splits() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+
+    let numeric = tls_record_split_desync(10, true, 4).apply_bytes(&bytes, &outbound_addr());
+    assert_stream_consistent(&numeric, &payload, SEQ);
+    assert_seqovl_layout(&numeric, &payload, &[15], 4);
+    assert_eq!(
+        usize::try_from(seq_of(&numeric.outputs[0].bytes).wrapping_sub(SEQ)).expect("offset"),
+        11,
+        "disorder sends the last logical segment first, starting four bytes earlier"
+    );
+    assert_eq!(
+        usize::try_from(seq_of(&numeric.outputs[1].bytes).wrapping_sub(SEQ)).expect("offset"),
+        0,
+        "the first logical segment still starts at the payload start"
+    );
+
+    let semantic = tls_record_split_positions_desync(
+        vec![TlsSplitPosition::Sni, TlsSplitPosition::EndHost],
+        true,
+        5,
+    )
+    .apply_bytes(&bytes, &outbound_addr());
+    assert_stream_consistent(&semantic, &payload, SEQ);
+    assert_seqovl_layout(&semantic, &payload, &[61, 72], 5);
+    assert_eq!(
+        usize::try_from(seq_of(&semantic.outputs[0].bytes).wrapping_sub(SEQ)).expect("offset"),
+        67,
+        "the last logical segment is sent first, starting five bytes earlier"
+    );
+    assert_only_the_payload_end_carries_psh(&semantic, payload.len());
+}
+
+#[test]
+fn fake_tls_inherits_disorder_and_seqovl_for_the_real_split() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let mut options = fake_options("decoy.example");
+    options.split_at = 1;
+    options.repeats = 2;
+    options.disorder = true;
+    options.seqovl = 4;
+
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(plan.fake_packets.len(), 2);
+    assert!(plan.fake_packets.iter().all(|fake| fake.impostor));
+    assert_eq!(plan.outputs.len(), 2, "the real ClientHello is still split");
+    assert_stream_consistent(&plan, &payload, SEQ);
+    assert_seqovl_layout(&plan, &payload, &[6], 4);
+    assert_eq!(
+        usize::try_from(seq_of(&plan.outputs[0].bytes).wrapping_sub(SEQ)).expect("offset"),
+        2,
+        "the fakes go first, then the reversed real segments start four bytes earlier"
+    );
+    assert_only_the_payload_end_carries_psh(&plan, payload.len());
+    for output in &plan.outputs {
+        assert_valid_checksums(&output.bytes);
+    }
+}
+
+#[test]
+fn seqovl_that_cannot_fit_before_the_first_boundary_fails_open() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+
+    // split_at = 1 leaves a six-byte first segment; an eight-byte overlap
+    // cannot start before the payload, so the packet must stay unchanged.
+    let numeric = tls_record_split_desync(1, true, 8).apply_bytes(&bytes, &outbound_addr());
+    assert!(numeric.is_fail_open());
+    assert_eq!(numeric.outputs[0].bytes, bytes);
+
+    let semantic = tls_record_split_positions_desync(vec![TlsSplitPosition::Sni], false, 62)
+        .apply_bytes(&bytes, &outbound_addr());
+    assert!(
+        semantic.is_fail_open(),
+        "a 61-byte first segment cannot hold 62 bytes of overlap"
+    );
+}
+
+#[test]
+fn desync_profiles_reject_invalid_parameters() {
+    let domain = DomainName::parse("example.com").expect("domain");
+
+    assert_eq!(
+        TlsRecordSplitProfile::new(1)
+            .expect("profile")
+            .with_desync(false, TlsRecordSplitProfile::MAX_SEQOVL + 1),
+        Err(ProfileError::SeqOvlTooLarge)
+    );
+    assert_eq!(
+        TlsRecordSplitProfile::new(1)
+            .expect("profile")
+            .with_desync(true, TlsRecordSplitProfile::MAX_SEQOVL)
+            .expect("the maximum overlap is accepted")
+            .seqovl(),
+        TlsRecordSplitProfile::MAX_SEQOVL
+    );
+
+    let mut without_split = fake_options("decoy.example");
+    without_split.seqovl = 1;
+    assert_eq!(
+        FakeTlsProfile::with_options(without_split),
+        Err(ProfileError::SeqOvlWithoutSplit)
+    );
+
+    let mut too_large = fake_options("decoy.example");
+    too_large.split_at = 1;
+    too_large.seqovl = TlsRecordSplitProfile::MAX_SEQOVL + 1;
+    assert_eq!(
+        FakeTlsProfile::with_options(too_large),
+        Err(ProfileError::SeqOvlTooLarge)
+    );
+
+    let profile = FakeTlsProfile::with_split(domain, 3, 1, 0, 1).expect("split profile");
+    assert!(!profile.disorder());
+    assert_eq!(profile.seqovl(), 0);
 }
