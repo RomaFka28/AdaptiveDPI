@@ -2393,3 +2393,149 @@ fn a_dns_observation_never_overrides_an_ip_literal_sni() {
     );
     drop(data_path);
 }
+
+#[test]
+fn semantic_split_positions_and_fake_modifiers_map_into_runtime_profiles() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["midsld", "endhost"]
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "cover.example"
+ttl = 4
+repeats = 2
+split_positions = ["sni"]
+rndsni = ["a.example", "b.example"]
+rnd = true
+dupsid = true
+tcp_md5 = true
+tcp_ts_up = true
+ack_offset = -7
+"#;
+    const DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+
+    let split_id = adpi_model::StrategyId::new("tls_split");
+    let split = policy
+        .pipeline
+        .strategy(&split_id)
+        .expect("tls_split is built");
+    match &split.profile {
+        adpi_strategies::StrategyProfile::TlsRecordSplit(profile) => {
+            assert_eq!(
+                profile.positions(),
+                &[
+                    adpi_strategies::TlsSplitPosition::EndHost,
+                    adpi_strategies::TlsSplitPosition::MidSld,
+                ],
+                "semantic positions reach the profile in a deterministic order"
+            );
+            assert_eq!(profile.split_at(), 0);
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+
+    let fake_id = adpi_model::StrategyId::new("tls_fake_sni");
+    let fake = policy
+        .pipeline
+        .strategy(&fake_id)
+        .expect("tls_fake_sni is built");
+    match &fake.profile {
+        adpi_strategies::StrategyProfile::FakeTls(profile) => {
+            assert_eq!(profile.ttl(), 4);
+            assert_eq!(profile.repeats(), 2);
+            assert_eq!(profile.split_at(), 0);
+            assert_eq!(
+                profile.split_positions(),
+                &[adpi_strategies::TlsSplitPosition::Sni]
+            );
+            assert!(profile.rnd());
+            assert!(profile.dupsid());
+            assert!(profile.tcp_md5());
+            assert!(profile.tcp_ts_up());
+            assert_eq!(profile.ack_offset(), -7);
+            assert_eq!(
+                profile
+                    .rndsni()
+                    .iter()
+                    .map(adpi_model::DomainName::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["a.example", "b.example"]
+            );
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+}
+
+#[test]
+fn explicit_fake_sni_maps_into_the_profile() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+sni = "cover.example"
+ttl = 3
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+    let fake = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_fake_sni"))
+        .expect("tls_fake_sni is built");
+    match &fake.profile {
+        adpi_strategies::StrategyProfile::FakeTls(profile) => {
+            assert_eq!(profile.sni().as_str(), "cover.example");
+            assert_eq!(profile.split_at(), 0);
+            assert!(profile.split_positions().is_empty());
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+}
+
+#[test]
+fn both_split_forms_are_a_clear_policy_error_even_without_validation() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+split_positions = ["sni"]
+"#;
+    let error = build_runtime_policy(&bundle(STRATEGIES, DOMAINS))
+        .expect_err("both split forms must not build");
+    let DataPathError::Policy(message) = error else {
+        panic!("expected a policy error");
+    };
+    assert!(
+        message.contains("split_offset") && message.contains("split_positions"),
+        "the error must name both forms: {message}"
+    );
+}

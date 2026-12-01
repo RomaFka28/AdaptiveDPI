@@ -2,12 +2,12 @@
 
 use adpi_model::{DomainName, PacketAddr, StrategyId};
 use adpi_packet::{
-    fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum, tcp_checksum, PacketView,
-    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
+    client_hello_info, extract_sni, fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum,
+    tcp_checksum, PacketView, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
 use adpi_strategies::{
-    FakeTlsProfile, OutPacketKind, ProfileError, Strategy, StrategyProfile, TcpSplitProfile,
-    TlsRecordSplitProfile, TransformPlan,
+    FakeTlsOptions, FakeTlsProfile, OutPacketKind, ProfileError, Strategy, StrategyProfile,
+    TcpSplitProfile, TlsRecordSplitProfile, TlsSplitPosition, TransformPlan,
 };
 
 const SRC_IP: [u8; 4] = [203, 0, 113, 10];
@@ -106,11 +106,17 @@ fn udp_packet(payload: &[u8]) -> Vec<u8> {
 
 /// Собирает минимальный корректный TLS ClientHello с указанным SNI.
 fn client_hello(sni: &str) -> Vec<u8> {
+    client_hello_with_session_id(sni, &[])
+}
+
+/// Собирает ClientHello с копией session id.
+fn client_hello_with_session_id(sni: &str, session_id: &[u8]) -> Vec<u8> {
     let name = sni.as_bytes();
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
     body.extend((0..32_u8).map(|value| value.wrapping_mul(7).wrapping_add(0x5a)));
-    body.push(0);
+    body.push(u8::try_from(session_id.len()).expect("session id fits"));
+    body.extend_from_slice(session_id);
 
     body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
     body.extend_from_slice(&[0x01, 0x00]);
@@ -153,6 +159,40 @@ fn client_hello(sni: &str) -> Vec<u8> {
     record.extend_from_slice(&record_len.to_be_bytes());
     record.extend_from_slice(&handshake);
     record
+}
+
+/// Собирает структурно корректный ClientHello без расширений (без SNI).
+fn client_hello_without_sni() -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend((0..32_u8).map(|value| value.wrapping_mul(13).wrapping_add(0x11)));
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+
+    let handshake_len = u32::try_from(body.len()).expect("handshake fits");
+    let mut handshake = vec![
+        0x01,
+        ((handshake_len >> 16) & 0xff) as u8,
+        ((handshake_len >> 8) & 0xff) as u8,
+        (handshake_len & 0xff) as u8,
+    ];
+    handshake.extend_from_slice(&body);
+
+    let record_len = u16::try_from(handshake.len()).expect("record fits");
+    let mut record = vec![0x16, 0x03, 0x01];
+    record.extend_from_slice(&record_len.to_be_bytes());
+    record.extend_from_slice(&handshake);
+    record
+}
+
+/// Возвращает область TCP-опций пакета (может быть пустой).
+fn tcp_options_of(packet: &[u8]) -> Vec<u8> {
+    let view = PacketView::parse(packet, &outbound_addr()).expect("packet parses");
+    let tcp = view.tcp().expect("tcp segment");
+    let start = usize::from(view.ipv4().header_len) + 20;
+    let end = usize::from(view.ipv4().header_len) + usize::from(tcp.header.header_len);
+    packet[start..end].to_vec()
 }
 
 fn payload_of(packet: &[u8]) -> Vec<u8> {
@@ -200,6 +240,42 @@ fn tls_record_split(split_at: usize) -> Strategy {
         StrategyId::new("tls_record_split"),
         StrategyProfile::TlsRecordSplit(
             TlsRecordSplitProfile::new(split_at).expect("valid tls split profile"),
+        ),
+    )
+}
+
+fn tls_record_split_positions(positions: Vec<TlsSplitPosition>) -> Strategy {
+    Strategy::new(
+        StrategyId::new("tls_record_split"),
+        StrategyProfile::TlsRecordSplit(
+            TlsRecordSplitProfile::with_positions(positions).expect("valid positions"),
+        ),
+    )
+}
+
+/// Baseline fake TLS options: one copy, no split, every modifier off.
+fn fake_options(sni: &str) -> FakeTlsOptions {
+    FakeTlsOptions {
+        sni: DomainName::parse(sni).expect("domain"),
+        ttl: 3,
+        repeats: 1,
+        seq_offset: 0,
+        split_at: 0,
+        split_positions: Vec::new(),
+        rnd: false,
+        dupsid: false,
+        rndsni: Vec::new(),
+        tcp_md5: false,
+        tcp_ts_up: false,
+        ack_offset: 0,
+    }
+}
+
+fn fake_tls_with_options(options: FakeTlsOptions) -> Strategy {
+    Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_options(options).expect("valid fake TLS options"),
         ),
     )
 }
@@ -1053,5 +1129,502 @@ fn profile_constructors_reject_invalid_parameters() {
             .expect("valid profile")
             .ttl(),
         FakeTlsProfile::DEFAULT_TTL
+    );
+}
+
+/// Applies a split strategy and returns the TCP payload boundary of every
+/// segment after the first, checking contiguity and per-segment sequence.
+fn split_boundaries(strategy: &Strategy, bytes: &[u8]) -> Vec<usize> {
+    let payload = payload_of(bytes);
+    let plan = strategy.apply_bytes(bytes, &outbound_addr());
+    assert!(!plan.outputs.is_empty());
+
+    let mut joined = Vec::new();
+    let mut boundaries = Vec::new();
+    for (index, output) in plan.outputs.iter().enumerate() {
+        let segment = payload_of(&output.bytes);
+        let start = joined.len();
+        let expected_seq =
+            SEQ.wrapping_add(u32::try_from(start).expect("payload offset fits in u32"));
+        assert_eq!(
+            seq_of(&output.bytes),
+            expected_seq,
+            "segment {index} must start at payload offset {start}"
+        );
+        assert!(!segment.is_empty(), "segment {index} must not be empty");
+        joined.extend_from_slice(&segment);
+        if index + 1 < plan.outputs.len() {
+            boundaries.push(joined.len());
+        }
+    }
+    assert_eq!(joined, payload, "split must preserve every payload byte");
+    boundaries
+}
+
+#[test]
+fn semantic_split_positions_have_exact_boundaries() {
+    // The fixture layout places the host name at payload offset 61.
+    type SplitCase = (&'static str, Vec<(Vec<TlsSplitPosition>, Vec<usize>)>);
+    let cases: [SplitCase; 3] = [
+        (
+            "discord.com",
+            vec![
+                (vec![TlsSplitPosition::Sni], vec![61]),
+                (vec![TlsSplitPosition::MidSld], vec![64]),
+                (vec![TlsSplitPosition::EndHost], vec![72]),
+                (
+                    vec![
+                        TlsSplitPosition::EndHost,
+                        TlsSplitPosition::Sni,
+                        TlsSplitPosition::MidSld,
+                    ],
+                    vec![61, 64, 72],
+                ),
+            ],
+        ),
+        (
+            "www.youtube.com",
+            vec![
+                (vec![TlsSplitPosition::MidSld], vec![68]),
+                (vec![TlsSplitPosition::EndHost], vec![76]),
+                (
+                    vec![TlsSplitPosition::Sni, TlsSplitPosition::EndHost],
+                    vec![61, 76],
+                ),
+            ],
+        ),
+        (
+            "x.com",
+            // The single-char SLD label starts exactly at the host start, so
+            // sni and midsld collapse into one boundary.
+            vec![
+                (vec![TlsSplitPosition::MidSld], vec![61]),
+                (vec![TlsSplitPosition::EndHost], vec![66]),
+                (
+                    vec![
+                        TlsSplitPosition::Sni,
+                        TlsSplitPosition::MidSld,
+                        TlsSplitPosition::EndHost,
+                    ],
+                    vec![61, 66],
+                ),
+            ],
+        ),
+    ];
+
+    for (host, profiles) in cases {
+        let payload = client_hello(host);
+        let bytes = tcp_packet(&payload);
+        for (positions, expected) in profiles {
+            let strategy = tls_record_split_positions(positions);
+            let plan = strategy.apply_bytes(&bytes, &outbound_addr());
+            assert_eq!(
+                split_boundaries(&strategy, &bytes),
+                expected,
+                "{host} must split exactly at the semantic boundaries"
+            );
+            assert_eq!(
+                plan.outputs.len(),
+                expected.len() + 1,
+                "{host} must produce one segment per distinct boundary plus one"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_split_segment_keeps_checksums_and_only_the_last_carries_psh() {
+    let payload = client_hello("www.youtube.com");
+    let bytes = tcp_packet_with(&payload, SEQ, TCP_PSH_ACK | TCP_FLAG_ACK);
+    let strategy = tls_record_split_positions(vec![
+        TlsSplitPosition::Sni,
+        TlsSplitPosition::MidSld,
+        TlsSplitPosition::EndHost,
+    ]);
+
+    let plan = strategy.apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(plan.outputs.len(), 4);
+    for (index, output) in plan.outputs.iter().enumerate() {
+        assert_valid_checksums(&output.bytes);
+        let view = PacketView::parse(&output.bytes, &output.address).expect("output parses");
+        let flags = view.tcp().expect("tcp").header.flags;
+        if index + 1 == plan.outputs.len() {
+            assert_eq!(flags & 0x08, 0x08, "the last segment keeps PSH");
+        } else {
+            assert_eq!(flags & 0x08, 0, "earlier segments clear PSH");
+        }
+    }
+}
+
+#[test]
+fn inert_semantic_position_falls_back_to_direct() {
+    // A structurally valid ClientHello without server_name cannot resolve any
+    // semantic position: the whole real-split plan must stay Direct.
+    let payload = client_hello_without_sni();
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+
+    let strategy = tls_record_split_positions(vec![TlsSplitPosition::Sni]);
+    let plan = strategy.apply(&view);
+    assert!(plan.is_fail_open());
+    assert_eq!(plan.outputs[0].bytes, bytes);
+
+    // The same positions on HTTP traffic are inert because no ClientHello is
+    // present at all.
+    let http = tcp_packet(
+        b"GET / HTTP/1.1
+Host: example.com
+
+",
+    );
+    assert!(tls_record_split_positions(vec![TlsSplitPosition::EndHost])
+        .apply_bytes(&http, &outbound_addr())
+        .is_fail_open());
+}
+
+#[test]
+fn inert_semantic_split_on_fake_tls_keeps_the_fakes() {
+    // Matches the numeric inert offset: only the real split is dropped, the
+    // synthetic copies are still useful.
+    let bytes = tcp_packet(&client_hello_without_sni());
+    let mut options = fake_options("decoy.example");
+    options.split_positions = vec![TlsSplitPosition::Sni];
+    options.repeats = 2;
+
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.outputs[0].kind, OutPacketKind::Original);
+    assert_eq!(plan.outputs[0].bytes, bytes);
+    assert_eq!(plan.fake_packets.len(), 2);
+}
+
+#[test]
+fn fake_tls_split_positions_fragment_the_real_client_hello() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let mut options = fake_options("decoy.example");
+    options.split_positions = vec![TlsSplitPosition::MidSld, TlsSplitPosition::Sni];
+
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(plan.fake_packets.len(), 1);
+    assert_eq!(plan.outputs.len(), 3);
+    let segments: Vec<Vec<u8>> = plan
+        .outputs
+        .iter()
+        .map(|output| payload_of(&output.bytes))
+        .collect();
+    assert_eq!(
+        [
+            segments[0].as_slice(),
+            segments[1].as_slice(),
+            segments[2].as_slice()
+        ]
+        .concat(),
+        payload
+    );
+    assert_eq!(segments[0].len(), 61);
+    assert_eq!(segments[1].len(), 3);
+    assert_eq!(segments[2].len(), payload.len() - 64);
+    for output in &plan.outputs {
+        assert_valid_checksums(&output.bytes);
+    }
+}
+
+fn fake_payloads(plan: &TransformPlan) -> Vec<Vec<u8>> {
+    plan.fake_packets
+        .iter()
+        .map(|fake| {
+            PacketView::parse(&fake.bytes, &fake.address)
+                .expect("fake parses")
+                .tcp_payload()
+                .expect("fake payload")
+                .to_vec()
+        })
+        .collect()
+}
+
+fn random_of(payload: &[u8]) -> [u8; 32] {
+    fake_client_random(payload)
+}
+
+#[test]
+fn rnd_gives_each_fake_copy_its_own_deterministic_random() {
+    let bytes = tcp_packet(&client_hello("discord.com"));
+    let mut options = fake_options("decoy.example");
+    options.repeats = 3;
+    options.rnd = true;
+    let strategy = fake_tls_with_options(options);
+
+    let first = strategy.apply_bytes(&bytes, &outbound_addr());
+    let repeated = strategy.apply_bytes(&bytes, &outbound_addr());
+    assert_eq!(first, repeated, "the same input and copy index must agree");
+
+    let payloads = fake_payloads(&first);
+    assert_eq!(payloads.len(), 3);
+    let randoms: Vec<[u8; 32]> = payloads.iter().map(|payload| random_of(payload)).collect();
+    assert_ne!(randoms[0], randoms[1]);
+    assert_ne!(randoms[1], randoms[2]);
+    assert_ne!(randoms[0], randoms[2]);
+
+    // Every synthetic ClientHello stays structurally valid.
+    for payload in payloads {
+        let info = client_hello_info(&payload).expect("fake ClientHello parses");
+        assert_eq!(info.client_random_offset, 11);
+        assert_eq!(info.record_len, payload.len());
+        assert_eq!(extract_sni(&payload), Ok("decoy.example"));
+    }
+}
+
+#[test]
+fn dupsid_copies_the_real_session_id() {
+    let session_id = [0x3c; 16];
+    let bytes = tcp_packet(&client_hello_with_session_id("discord.com", &session_id));
+    let mut options = fake_options("decoy.example");
+    options.dupsid = true;
+    options.repeats = 2;
+
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+    let payloads = fake_payloads(&plan);
+    assert_eq!(payloads.len(), 2);
+    for payload in payloads {
+        let info = client_hello_info(&payload).expect("fake ClientHello parses");
+        assert_eq!(info.session_id_len, session_id.len());
+        assert_eq!(
+            &payload[info.session_id_offset..info.session_id_offset + info.session_id_len],
+            &session_id
+        );
+    }
+
+    // A real ClientHello without a session id stays valid with an empty one.
+    let bytes = tcp_packet(&client_hello("discord.com"));
+    let mut options = fake_options("decoy.example");
+    options.dupsid = true;
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+    let payload = &fake_payloads(&plan)[0];
+    let info = client_hello_info(payload).expect("fake ClientHello parses");
+    assert_eq!(info.session_id_len, 0);
+}
+
+#[test]
+fn rndsni_picks_a_listed_name_deterministically() {
+    let bytes = tcp_packet(&client_hello("discord.com"));
+    let mut options = fake_options("decoy.example");
+    options.repeats = 4;
+    options.rndsni = vec![
+        DomainName::parse("host-a.example").expect("domain"),
+        DomainName::parse("host-b.example").expect("domain"),
+        DomainName::parse("host-c.example").expect("domain"),
+    ];
+    let strategy = fake_tls_with_options(options);
+
+    let first = strategy.apply_bytes(&bytes, &outbound_addr());
+    let repeated = strategy.apply_bytes(&bytes, &outbound_addr());
+    assert_eq!(first, repeated);
+
+    let names: Vec<String> = fake_payloads(&first)
+        .iter()
+        .map(|payload| {
+            extract_sni(payload)
+                .expect("fake ClientHello carries an SNI")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(names.len(), 4);
+    for name in &names {
+        assert!(
+            ["host-a.example", "host-b.example", "host-c.example"].contains(&name.as_str()),
+            "unexpected fake SNI {name}"
+        );
+    }
+    assert!(
+        names.iter().any(|name| name != &names[0]),
+        "a four-copy burst must not be forced to one constant name: {names:?}"
+    );
+}
+
+#[test]
+fn tcp_md5_appends_a_padded_deterministic_option() {
+    let payload = client_hello("youtube.com");
+    let bytes = tcp_packet_with_options(&payload, SEQ, TCP_PSH_ACK, &[], &TCP_TIMESTAMP_OPTIONS);
+    let original_options = tcp_options_of(&bytes);
+    let mut options = fake_options("decoy.example");
+    options.repeats = 2;
+    options.tcp_md5 = true;
+    let strategy = fake_tls_with_options(options);
+
+    let plan = strategy.apply_bytes(&bytes, &outbound_addr());
+    let repeated = strategy.apply_bytes(&bytes, &outbound_addr());
+    assert_eq!(plan, repeated);
+
+    let mut digests = Vec::new();
+    for (copy, fake) in plan.fake_packets.iter().enumerate() {
+        assert_valid_checksums(&fake.bytes);
+        let fake_options = tcp_options_of(&fake.bytes);
+        assert_eq!(fake_options.len() % 4, 0, "option area stays aligned");
+        assert_eq!(
+            &fake_options[..original_options.len()],
+            original_options.as_slice(),
+            "mock copy {copy} keeps the captured options before the MD5 option"
+        );
+        assert_eq!(fake_options[original_options.len()], 19, "option kind");
+        assert_eq!(
+            fake_options[original_options.len() + 1],
+            18,
+            "option length"
+        );
+        let digest_start = original_options.len() + 2;
+        let digest = &fake_options[digest_start..digest_start + 16];
+        assert!(digest.iter().any(|byte| *byte != 0));
+        digests.push(digest.to_vec());
+
+        let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+        let expected_header_len = 20 + fake_options.len();
+        assert_eq!(
+            usize::from(fake_view.tcp().expect("tcp").header.header_len),
+            expected_header_len,
+            "data offset must cover the enlarged option area"
+        );
+    }
+    assert_ne!(
+        digests[0], digests[1],
+        "the digest depends on the copy index"
+    );
+}
+
+#[test]
+fn tcp_ts_up_moves_the_timestamp_to_the_first_position() {
+    // MSS (4) + timestamp (10) + EOL (1) + NOP (1).
+    const OPTIONS: [u8; 16] = [
+        0x02, 0x04, 0x05, 0xb4, 0x08, 0x0a, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x01,
+    ];
+    let payload = client_hello("youtube.com");
+    let bytes = tcp_packet_with_options(&payload, SEQ, TCP_PSH_ACK, &[], &OPTIONS);
+    assert_eq!(tcp_options_of(&bytes), OPTIONS);
+
+    let mut options = fake_options("decoy.example");
+    options.tcp_ts_up = true;
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+    let fake_options = tcp_options_of(&plan.fake_packets[0].bytes);
+
+    assert_eq!(fake_options.len() % 4, 0);
+    assert_eq!(&fake_options[..2], &[0x08, 0x0a], "timestamp is first");
+    assert_eq!(
+        &fake_options[2..10],
+        &[0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02]
+    );
+    assert_eq!(&fake_options[10..14], &[0x02, 0x04, 0x05, 0xb4], "MSS kept");
+    assert_valid_checksums(&plan.fake_packets[0].bytes);
+}
+
+#[test]
+fn tcp_ts_up_without_a_timestamp_keeps_the_options_unchanged() {
+    // MSS only: no kind-8 option, so the fake header must copy the bytes.
+    const OPTIONS: [u8; 4] = [0x02, 0x04, 0x05, 0xb4];
+    let payload = client_hello("youtube.com");
+    let bytes = tcp_packet_with_options(&payload, SEQ, TCP_PSH_ACK, &[], &OPTIONS);
+
+    let mut options = fake_options("decoy.example");
+    options.tcp_ts_up = true;
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(tcp_options_of(&plan.fake_packets[0].bytes), OPTIONS);
+}
+
+#[test]
+fn ack_offset_is_signed_and_wraps() {
+    let payload = client_hello("discord.com");
+    let mut bytes = tcp_packet(&payload);
+    let ip_header_len = usize::from(
+        PacketView::parse(&bytes, &outbound_addr())
+            .expect("packet parses")
+            .ipv4()
+            .header_len,
+    );
+    let starting_ack = 5_u32;
+    bytes[ip_header_len + 8..ip_header_len + 12].copy_from_slice(&starting_ack.to_be_bytes());
+    fix_ipv4_checksum(&mut bytes).expect("ipv4");
+    fix_tcp_checksum(&mut bytes).expect("tcp");
+
+    let mut options = fake_options("decoy.example");
+    options.ack_offset = -10;
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+    let fake = PacketView::parse(&plan.fake_packets[0].bytes, &plan.fake_packets[0].address)
+        .expect("fake parses");
+    assert_eq!(
+        fake.tcp().expect("tcp").header.ack,
+        starting_ack.wrapping_add_signed(-10),
+        "a negative offset subtracts with u32 wrap"
+    );
+    assert_eq!(
+        fake.tcp().expect("tcp").header.flags & TCP_FLAG_ACK,
+        TCP_FLAG_ACK
+    );
+    assert_valid_checksums(&plan.fake_packets[0].bytes);
+}
+
+#[test]
+fn absent_modifiers_keep_the_fake_bytes_identical_to_the_legacy_profile() {
+    let bytes = tcp_packet(&client_hello("discord.com"));
+    let legacy = fake_tls("decoy.example", 3).apply_bytes(&bytes, &outbound_addr());
+    let explicit =
+        fake_tls_with_options(fake_options("decoy.example")).apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(legacy, explicit);
+    assert_eq!(legacy.fake_packets.len(), 1);
+    assert_eq!(
+        tcp_options_of(&legacy.fake_packets[0].bytes),
+        tcp_options_of(&bytes),
+        "without tcp_md5 and tcp_ts_up the option bytes stay untouched"
+    );
+}
+
+#[test]
+fn fake_tls_profile_constructors_validate_new_parameters() {
+    let domain = DomainName::parse("example.com").expect("domain");
+    assert_eq!(
+        FakeTlsProfile::with_split_positions(domain.clone(), 3, 1, 0, Vec::new()),
+        Err(ProfileError::SplitPositionsEmpty)
+    );
+    assert_eq!(
+        FakeTlsProfile::with_options(FakeTlsOptions {
+            sni: domain.clone(),
+            ttl: 3,
+            repeats: 1,
+            seq_offset: 0,
+            split_at: 1,
+            split_positions: vec![TlsSplitPosition::Sni],
+            rnd: false,
+            dupsid: false,
+            rndsni: Vec::new(),
+            tcp_md5: false,
+            tcp_ts_up: false,
+            ack_offset: 0,
+        }),
+        Err(ProfileError::SplitConflict)
+    );
+    assert_eq!(
+        FakeTlsProfile::with_options(FakeTlsOptions {
+            sni: domain.clone(),
+            ttl: 3,
+            repeats: 1,
+            seq_offset: 0,
+            split_at: 0,
+            split_positions: Vec::new(),
+            rnd: false,
+            dupsid: false,
+            rndsni: Vec::new(),
+            tcp_md5: false,
+            tcp_ts_up: false,
+            ack_offset: 65_536,
+        }),
+        Err(ProfileError::AckOffsetTooLarge)
+    );
+    assert_eq!(
+        TlsRecordSplitProfile::with_positions(Vec::new()),
+        Err(ProfileError::SplitPositionsEmpty)
     );
 }

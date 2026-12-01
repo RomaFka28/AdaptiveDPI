@@ -1067,3 +1067,143 @@ fn selector_safety_bounds_are_enforced() {
         "the boundary values 6 switches, 60 s dwell and 60 s cooldown are valid"
     );
 }
+
+#[test]
+fn semantic_split_positions_and_fake_modifiers_are_accepted() {
+    let strategies = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld", "endhost"]
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+sni = "cover.example"
+ttl = 3
+repeats = 2
+split_positions = ["midsld"]
+rnd = true
+dupsid = true
+tcp_md5 = true
+tcp_ts_up = true
+ack_offset = -100
+"#;
+    let bundle = parse(SERVICE, DOMAINS, strategies);
+    validate_bundle(&bundle).expect("the new opt-in parameters must validate");
+
+    // The rotation list replaces the explicit fake SNI and stays compatible
+    // with the legacy fake_host spelling.
+    let rotation = strategies.replace(
+        "sni = \"cover.example\"",
+        "fake_host = \"cover.example\"\nrndsni = [\"a.example\", \"b.example\"]",
+    );
+    let bundle = parse(SERVICE, DOMAINS, &rotation);
+    validate_bundle(&bundle).expect("rndsni with fake_host must validate");
+}
+
+#[test]
+fn invalid_semantic_split_and_fake_parameter_combinations_are_rejected() {
+    let cases = [
+        (
+            "tls_split",
+            "split_positions = [\"nope\"]\n",
+            "split_positions",
+        ),
+        ("tls_split", "split_positions = []\n", "split_positions"),
+        (
+            "tls_split",
+            "split_positions = [\"sni\", \"sni\"]\n",
+            "split_positions",
+        ),
+        (
+            "tls_split",
+            "split_offset = 1\nsplit_positions = [\"sni\"]\n",
+            "split_positions",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 1\nsplit_positions = [\"sni\"]\n",
+            "split_positions",
+        ),
+        (
+            "tls_fake_sni",
+            "sni = \"example.org\"\nrndsni = [\"a.example\"]\nttl = 3\n",
+            "rndsni",
+        ),
+        (
+            "tls_fake_sni",
+            "sni = \"example.org\"\nfake_host = \"example.net\"\nttl = 3\n",
+            "sni",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nack_offset = 65536\n",
+            "ack_offset",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nack_offset = -65536\n",
+            "ack_offset",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrnd = 1\n",
+            "rnd",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrndsni = []\n",
+            "rndsni",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrndsni = [\"bad host\"]\n",
+            "rndsni",
+        ),
+        (
+            "tls_split",
+            "split_positions = [\"sni\", \"sni\", \"sni\", \"sni\", \"sni\", \"sni\", \"sni\", \"sni\", \"sni\"]\n",
+            "split_positions",
+        ),
+    ];
+
+    for (id, parameters, field) in cases {
+        let error = validate_strategy(id, parameters);
+        assert_issue(&error, ValidationCode::InvalidStrategyParameter, field);
+    }
+
+    // http_host_split has no semantic positions: the parameter is unknown, not
+    // merely invalid, so the diagnostic lists the supported names.
+    let error = validate_strategy(
+        "http_host_split",
+        "split_offset = 1\nsplit_positions = [\"sni\"]\n",
+    );
+    assert_issue(
+        &error,
+        ValidationCode::UnknownStrategyParameter,
+        "split_positions",
+    );
+}
+
+#[test]
+fn fake_tls_with_split_positions_does_not_warn_about_a_whole_client_hello() {
+    let parameters =
+        "fake_host = \"example.org\"\nttl = 8\nrepeats = 6\nsplit_positions = [\"sni\"]\n";
+    let warnings = validate_strategy_warnings("tls_fake_sni", parameters);
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.code == "strategy.fake_tls_without_split"),
+        "a configured split must not trigger the missing-split warning: {warnings:?}"
+    );
+}
