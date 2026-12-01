@@ -1477,6 +1477,14 @@ fn run_live_impl(
     }
     progress!("after stop");
 
+    // The WinDivert driver must be unloaded before uninstall deletes its SYS.
+    // Restoring the pre-window state first stops and, for an Absent baseline,
+    // deletes the window-created service; the post-cleanup restore below then
+    // observes the journaled state. Errors are folded in there.
+    if let Ok(outcome) = ports.restore.restore(&preflight.windivert) {
+        restore_record = Some(outcome);
+    }
+
     // Never uninstall a pre-existing installation. Rollback is limited to an
     // install this window applied (including exit-0 with an unparsable
     // report) or an uncertain one with no install record on disk.
@@ -1577,6 +1585,12 @@ fn run_live_impl(
             format!("checkpoint writes failed: {}", checkpoint_errors.join("; ")),
         );
     }
+    // Evidence strings must stay ASCII: SCM errors carry localized text.
+    let mut failure = failure.map(|text| sanitize(&text));
+    if let Some(record) = restore_record.as_mut() {
+        record.error = record.error.as_deref().map(sanitize);
+    }
+
     let mut outcome = if failure.is_none() {
         Outcome::Pass
     } else {
