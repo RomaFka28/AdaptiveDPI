@@ -1,0 +1,1960 @@
+//! Window evidence, exclusive staging and pending-to-final publication.
+//!
+//! Evidence is written once with `create_new` under an exclusive staging
+//! directory. A failing window leaves `evidence.pending.json`; a passing
+//! window renames it to `evidence.final.json` only after cleanup succeeded,
+//! so a pass artifact can never exist without a completed cleanup.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::hash::FileHasher;
+#[cfg(windows)]
+use crate::spec::{check_use_path, revalidate_use_path};
+use crate::spec::{
+    validate_probe_args, COMMIT_HEX_LEN, HASH_HEX_LEN, MAX_FILTER_ID_BYTES, MAX_WINDOW_ID_BYTES,
+};
+use crate::state::{ServiceObservation, ServiceStartType, WindivertState};
+use crate::status::{StatusSnapshot, STATUS_SERVICE_NAME, STATUS_STATE_RUNNING};
+use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
+
+/// Evidence schema version understood by this binary.
+pub const EVIDENCE_SCHEMA_VERSION: u32 = 1;
+
+/// Pending evidence file name.
+pub const EVIDENCE_PENDING_FILE: &str = "evidence.pending.json";
+
+/// Final evidence file name.
+pub const EVIDENCE_FINAL_FILE: &str = "evidence.final.json";
+
+/// SHA-256 sidecar written only after the final rename succeeds.
+pub const EVIDENCE_FINAL_DIGEST_FILE: &str = "evidence.final.json.sha256";
+
+/// The only lifecycle CLI command steps, in the order a window may invoke them.
+pub const CLI_COMMAND_SEQUENCE: [&str; 4] = ["install", "start", "stop", "uninstall"];
+
+/// Repeatable journal step for one `adpi-cli status --json` invocation.
+///
+/// Status polling runs a bounded series of read-only invocations; every
+/// attempt is recorded under this step so polling is visible in evidence.
+pub const STATUS_COMMAND_STEP: &str = "status";
+
+/// Maximum length of a captured CLI stream carried in evidence.
+pub const MAX_EVIDENCE_TEXT_BYTES: usize = 1024 * 1024;
+
+/// One transition-journal step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalStep {
+    /// State observed before the window changed anything.
+    PreWindow,
+    /// State observed after the CLI installed the service.
+    AfterInstall,
+    /// State observed after the CLI started the service.
+    AfterStart,
+    /// State observed after the CLI stopped the service.
+    AfterStop,
+    /// State observed after uninstall, compared with [Self::PreWindow].
+    Restore,
+}
+
+impl JournalStep {
+    /// Stable text used in evidence.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreWindow => "pre_window",
+            Self::AfterInstall => "after_install",
+            Self::AfterStart => "after_start",
+            Self::AfterStop => "after_stop",
+            Self::Restore => "restore",
+        }
+    }
+
+    /// The five steps a passing window must record, in order.
+    #[must_use]
+    pub const fn required_sequence() -> [Self; 5] {
+        [
+            Self::PreWindow,
+            Self::AfterInstall,
+            Self::AfterStart,
+            Self::AfterStop,
+            Self::Restore,
+        ]
+    }
+}
+
+/// One journal entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transition {
+    /// Journal step.
+    pub step: JournalStep,
+    /// WinDivert state observed at that step.
+    pub windivert: WindivertState,
+    /// Observation time, Unix milliseconds.
+    pub unix_ms: u64,
+    /// SCM start type observed with `QueryServiceConfigW`, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_type: Option<ServiceStartType>,
+    /// SCM image path observed with `QueryServiceConfigW`, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+}
+
+impl Transition {
+    /// Creates an entry.
+    #[must_use]
+    pub const fn new(step: JournalStep, windivert: WindivertState, unix_ms: u64) -> Self {
+        Self {
+            step,
+            windivert,
+            unix_ms,
+            start_type: None,
+            image_path: None,
+        }
+    }
+
+    /// Creates an entry carrying the full read-only service observation.
+    #[must_use]
+    pub fn from_observation(
+        step: JournalStep,
+        observed: &ServiceObservation,
+        unix_ms: u64,
+    ) -> Self {
+        Self {
+            step,
+            windivert: observed.state,
+            unix_ms,
+            start_type: Some(observed.start_type),
+            image_path: observed.image_path.clone(),
+        }
+    }
+}
+
+/// Final window outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Every step succeeded and cleanup restored the baseline.
+    Pass,
+    /// At least one step failed; the final artifact is not published.
+    Fail,
+}
+
+impl Outcome {
+    /// Stable text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+/// Real counters observed during the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Counters {
+    /// CLI invocations attempted.
+    pub cli_commands: u32,
+    /// CLI invocations that exited non-zero or could not start.
+    pub cli_failures: u32,
+    /// Probe exit code, when one was produced.
+    pub probe_exit_code: Option<i32>,
+    /// The bounded probe wait expired.
+    pub probe_timed_out: bool,
+    /// The job was terminated by the runner.
+    pub probe_killed: bool,
+    /// Processes still active after the direct probe child exited and were
+    /// terminated by the runner.
+    pub leftover_processes_terminated: u32,
+    /// Job accounting active-process count immediately before close.
+    pub active_processes_at_close: u32,
+    /// Job accounting total-process count observed at close.
+    pub total_processes: u32,
+    /// Probe wall time in milliseconds.
+    pub probe_wall_ms: u64,
+}
+
+/// One CLI invocation recorded in evidence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliCommandRecord {
+    /// Subcommand name.
+    pub step: String,
+    /// Process exit code, when one was produced.
+    pub exit_code: Option<i32>,
+    /// Bounded wait wall time in milliseconds.
+    pub wall_ms: u64,
+    /// Capped, sanitized stdout.
+    pub stdout: String,
+    /// Capped, sanitized stderr.
+    pub stderr: String,
+}
+
+/// Install command report captured from the CLI `--json` stdout.
+///
+/// The orchestrator parses the install command's stdout; a missing or
+/// unparsable report fails the window so evidence never claims an install it
+/// cannot describe.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallReportSummary {
+    /// Install root reported by the CLI.
+    pub install_root: String,
+    /// Data root reported by the CLI.
+    pub data_root: String,
+    /// Service state reported by the CLI.
+    pub state: String,
+}
+
+/// Window-scoped evidence document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Operator-supplied window id.
+    pub window_id: String,
+    /// Per-run nonce.
+    pub nonce: String,
+    /// Candidate commit.
+    pub commit: String,
+    /// SHA-256 of the candidate binary.
+    pub binary_sha256: String,
+    /// SHA-256 of the CLI binary.
+    pub cli_sha256: String,
+    /// SHA-256 of the probe binary.
+    pub probe_sha256: String,
+    /// SHA-256 of the WinDivert ZIP.
+    pub windivert_zip_sha256: String,
+    /// Configuration version supplied to the window.
+    pub config_version: u64,
+    /// Filter id recorded from the operator-supplied `--filter-id` input.
+    /// Provenance: the real `adpi-cli status --json` document carries no
+    /// filter id, so evidence cannot observe it from the pipeline; the value
+    /// is bound from the run inputs and validated for shape only. A live gate
+    /// on the observed filter is a known gap for phase 2.
+    pub filter_id: String,
+    /// Arguments handed to the probe; a bare probe binary cannot run.
+    pub probe_args: Vec<String>,
+    /// Final outcome.
+    pub outcome: Outcome,
+    /// Failure explanation; present exactly for a failed outcome.
+    pub failure: Option<String>,
+    /// Window start, Unix milliseconds.
+    pub started_unix_ms: u64,
+    /// Window finish, Unix milliseconds.
+    pub finished_unix_ms: u64,
+    /// Observed counters.
+    pub counters: Counters,
+    /// Install command report parsed from the CLI stdout.
+    pub install: Option<InstallReportSummary>,
+    /// Status sample taken after start, before the probe; it proves the
+    /// attached pipeline the probe ran against.
+    pub status_before: Option<StatusSnapshot>,
+    /// Status sample taken after the probe; it captures the real counters.
+    pub status_after: Option<StatusSnapshot>,
+    /// Per-command step, exit code, wall time and captured streams.
+    pub commands: Vec<CliCommandRecord>,
+    /// Transition journal.
+    pub transitions: Vec<Transition>,
+}
+
+/// Run inputs evidence must be bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunBinding<'a> {
+    /// Operator-supplied window identifier.
+    pub window_id: &'a str,
+    /// Per-run nonce.
+    pub nonce: &'a str,
+    /// Configuration version supplied to the window.
+    pub config_version: u64,
+    /// Operator-supplied filter id bound from the run inputs (never observed
+    /// from the status document, which carries no filter id; see the
+    /// evidence field for the phase-2 gap).
+    pub filter_id: &'a str,
+    /// Arguments handed to the probe.
+    pub probe_args: &'a [String],
+    /// Candidate Git commit the window attested.
+    pub commit: &'a str,
+    /// Pinned SHA-256 of the candidate binary.
+    pub binary_sha256: &'a str,
+    /// Pinned SHA-256 of the CLI binary.
+    pub cli_sha256: &'a str,
+    /// Pinned SHA-256 of the probe binary.
+    pub probe_sha256: &'a str,
+    /// Pinned SHA-256 of the WinDivert ZIP.
+    pub windivert_zip_sha256: &'a str,
+}
+
+impl Evidence {
+    /// Checks schema, binding values, invariants and pass/fail rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns a precise ASCII message for every violation.
+    pub fn validate(&self) -> Result<(), EvidenceError> {
+        if self.schema_version != EVIDENCE_SCHEMA_VERSION {
+            return Err(invalid(format!(
+                "schema version {} is not {EVIDENCE_SCHEMA_VERSION}",
+                self.schema_version
+            )));
+        }
+        for (label, value) in [
+            ("window_id", self.window_id.as_str()),
+            ("nonce", self.nonce.as_str()),
+            ("commit", self.commit.as_str()),
+            ("binary_sha256", self.binary_sha256.as_str()),
+            ("cli_sha256", self.cli_sha256.as_str()),
+            ("probe_sha256", self.probe_sha256.as_str()),
+            ("windivert_zip_sha256", self.windivert_zip_sha256.as_str()),
+            ("filter_id", self.filter_id.as_str()),
+        ] {
+            if !is_ascii_text(value) {
+                return Err(invalid(format!("{label} must be ASCII text")));
+            }
+        }
+        if !valid_token(&self.window_id, MAX_WINDOW_ID_BYTES, b"-_") {
+            return Err(invalid("window_id is not a valid token"));
+        }
+        if !valid_token(&self.filter_id, MAX_FILTER_ID_BYTES, b".:-") {
+            return Err(invalid("filter_id is not a valid token"));
+        }
+        parse_hex_exact(&self.nonce, 16, "nonce").map_err(invalid)?;
+        parse_hex_exact(&self.commit, COMMIT_HEX_LEN / 2, "commit").map_err(invalid)?;
+        for (label, value) in [
+            ("binary_sha256", self.binary_sha256.as_str()),
+            ("cli_sha256", self.cli_sha256.as_str()),
+            ("probe_sha256", self.probe_sha256.as_str()),
+            ("windivert_zip_sha256", self.windivert_zip_sha256.as_str()),
+        ] {
+            parse_hex_exact(value, HASH_HEX_LEN / 2, label).map_err(invalid)?;
+        }
+        for (label, sample) in [
+            ("status_before", &self.status_before),
+            ("status_after", &self.status_after),
+        ] {
+            if let Some(sample) = sample {
+                validate_snapshot(label, sample)?;
+            }
+        }
+        if self.finished_unix_ms < self.started_unix_ms {
+            return Err(invalid("finished_unix_ms precedes started_unix_ms"));
+        }
+        let mut previous: Option<u64> = None;
+        for transition in &self.transitions {
+            if let Some(previous) = previous {
+                if transition.unix_ms < previous {
+                    return Err(invalid(
+                        "transition journal times must be monotonically non-decreasing",
+                    ));
+                }
+            }
+            previous = Some(transition.unix_ms);
+        }
+        if let Some(last) = previous {
+            if self.finished_unix_ms < last {
+                return Err(invalid("finished_unix_ms precedes the last journal entry"));
+            }
+        }
+        if self.counters.cli_failures > self.counters.cli_commands {
+            return Err(invalid("cli_failures exceeds cli_commands"));
+        }
+        validate_probe_args(&self.probe_args)
+            .map_err(|message| invalid(format!("probe_args: {message}")))?;
+        self.validate_commands()?;
+        if self.transitions.is_empty() {
+            return Err(invalid("transition journal is empty"));
+        }
+        match self.outcome {
+            Outcome::Pass => self.validate_pass(),
+            Outcome::Fail => self.validate_fail(),
+        }
+    }
+
+    /// Checks this evidence against the inputs of the run that produced it.
+    ///
+    /// Schema and invariant checks run first; the binding then proves the
+    /// document describes this window, nonce, config version and filter id
+    /// instead of another run.
+    ///
+    /// # Errors
+    ///
+    /// Returns a precise ASCII message for any schema, invariant or binding
+    /// violation.
+    pub fn validate_bound(&self, binding: &RunBinding<'_>) -> Result<(), EvidenceError> {
+        self.validate()?;
+        if self.window_id != binding.window_id {
+            return Err(invalid("evidence window_id does not match the run"));
+        }
+        if self.nonce != binding.nonce {
+            return Err(invalid("evidence nonce does not match the run"));
+        }
+        if self.config_version != binding.config_version {
+            return Err(invalid("evidence config_version does not match the run"));
+        }
+        if self.filter_id != binding.filter_id {
+            return Err(invalid("evidence filter_id does not match the run"));
+        }
+        if self.probe_args != binding.probe_args {
+            return Err(invalid("evidence probe_args do not match the run"));
+        }
+        if self.commit != binding.commit {
+            return Err(invalid("evidence commit does not match the run"));
+        }
+        for (label, value, bound) in [
+            (
+                "binary_sha256",
+                self.binary_sha256.as_str(),
+                binding.binary_sha256,
+            ),
+            ("cli_sha256", self.cli_sha256.as_str(), binding.cli_sha256),
+            (
+                "probe_sha256",
+                self.probe_sha256.as_str(),
+                binding.probe_sha256,
+            ),
+            (
+                "windivert_zip_sha256",
+                self.windivert_zip_sha256.as_str(),
+                binding.windivert_zip_sha256,
+            ),
+        ] {
+            if value != bound {
+                return Err(invalid(format!("evidence {label} does not match the run")));
+            }
+        }
+        for (label, sample) in [
+            ("status_before", &self.status_before),
+            ("status_after", &self.status_after),
+        ] {
+            if let Some(sample) = sample {
+                if sample.service != STATUS_SERVICE_NAME {
+                    return Err(invalid(format!(
+                        "{label} service '{}' is not {STATUS_SERVICE_NAME}",
+                        sanitize(&sample.service)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that the recorded commands are a lifecycle-ordered subsequence
+    /// with repeatable status records, bounded ASCII streams and a count that
+    /// matches the counters. Lifecycle steps appear at most once and in
+    /// order; status attempts may repeat anywhere. A failed window may skip
+    /// steps; it may never reorder or duplicate lifecycle steps.
+    fn validate_commands(&self) -> Result<(), EvidenceError> {
+        if self.commands.len() != usize::try_from(self.counters.cli_commands).unwrap_or(usize::MAX)
+        {
+            return Err(invalid("the CLI command records do not match cli_commands"));
+        }
+        let mut previous_position: Option<usize> = None;
+        for command in &self.commands {
+            if command.step == STATUS_COMMAND_STEP {
+                Self::validate_streams(command)?;
+                continue;
+            }
+            let Some(position) = CLI_COMMAND_SEQUENCE
+                .iter()
+                .position(|step| *step == command.step)
+            else {
+                return Err(invalid(format!(
+                    "unknown CLI command step '{}'",
+                    sanitize(&command.step)
+                )));
+            };
+            if self
+                .commands
+                .iter()
+                .filter(|earlier| earlier.step == command.step)
+                .count()
+                > 1
+            {
+                return Err(invalid(format!(
+                    "duplicate CLI command step '{}'",
+                    command.step
+                )));
+            }
+            if previous_position.is_some_and(|previous| previous >= position) {
+                return Err(invalid(format!(
+                    "CLI command order requires '{}' after '{}', got '{}'",
+                    CLI_COMMAND_SEQUENCE
+                        .get(position.saturating_add(1))
+                        .copied()
+                        .unwrap_or("no further command"),
+                    previous_position
+                        .and_then(|earlier| CLI_COMMAND_SEQUENCE.get(earlier))
+                        .copied()
+                        .unwrap_or("none"),
+                    sanitize(&command.step)
+                )));
+            }
+            previous_position = Some(position);
+            Self::validate_streams(command)?;
+        }
+        Ok(())
+    }
+
+    fn validate_streams(command: &CliCommandRecord) -> Result<(), EvidenceError> {
+        for (label, value) in [
+            ("stdout", command.stdout.as_str()),
+            ("stderr", command.stderr.as_str()),
+        ] {
+            if !is_ascii_text(value) || value.len() > MAX_EVIDENCE_TEXT_BYTES {
+                return Err(invalid(format!(
+                    "CLI command {label} must be capped ASCII text"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_pass(&self) -> Result<(), EvidenceError> {
+        if self.failure.is_some() {
+            return Err(invalid("a passing window must not carry a failure"));
+        }
+        let lifecycle = self
+            .commands
+            .iter()
+            .filter(|command| command.step != STATUS_COMMAND_STEP)
+            .count();
+        if lifecycle != CLI_COMMAND_SEQUENCE.len() {
+            return Err(invalid(format!(
+                "a passing window must record install/start/stop/uninstall exactly once, got {lifecycle} lifecycle commands"
+            )));
+        }
+        let status_records = self
+            .commands
+            .iter()
+            .filter(|command| command.step == STATUS_COMMAND_STEP)
+            .count();
+        if status_records < 2 {
+            return Err(invalid(format!(
+                "a passing window must journal at least two status samples in the command journal, got {status_records}"
+            )));
+        }
+        if self.counters.cli_failures != 0 {
+            return Err(invalid("a passing window must not record CLI failures"));
+        }
+        // Lifecycle steps never retry, so each must be exit 0. Status
+        // sampling retries read-only reads: every attempt is journaled, but
+        // only the accepted sample of each sampling operation (the last
+        // record of each contiguous `status` run) gates a pass. A superseded
+        // non-zero retry is journaled history, not a failure.
+        let mut pending_status: Option<&CliCommandRecord> = None;
+        for command in &self.commands {
+            if command.step == STATUS_COMMAND_STEP {
+                pending_status = Some(command);
+                continue;
+            }
+            if let Some(accepted) = pending_status.take() {
+                if accepted.exit_code != Some(0) {
+                    return Err(invalid(
+                        "a passing window requires exit code 0 for the accepted status sample",
+                    ));
+                }
+            }
+            if command.exit_code != Some(0) {
+                return Err(invalid(format!(
+                    "a passing window requires exit code 0 for lifecycle command '{}'",
+                    sanitize(&command.step)
+                )));
+            }
+        }
+        if let Some(accepted) = pending_status {
+            if accepted.exit_code != Some(0) {
+                return Err(invalid(
+                    "a passing window requires exit code 0 for the accepted status sample",
+                ));
+            }
+        }
+        if self.counters.total_processes < 1 {
+            return Err(invalid(
+                "a passing window must observe at least one probe process",
+            ));
+        }
+        if self.counters.probe_exit_code != Some(0) {
+            return Err(invalid("a passing window requires probe exit code 0"));
+        }
+        if self.counters.probe_timed_out || self.counters.probe_killed {
+            return Err(invalid(
+                "a passing window must not time out or kill the probe",
+            ));
+        }
+        if self.counters.leftover_processes_terminated != 0
+            || self.counters.active_processes_at_close != 0
+        {
+            return Err(invalid("a passing window must leave no probe process"));
+        }
+        let Some(install) = &self.install else {
+            return Err(invalid("a passing window must carry the install report"));
+        };
+        for (label, value) in [
+            ("install_root", install.install_root.as_str()),
+            ("data_root", install.data_root.as_str()),
+            ("state", install.state.as_str()),
+        ] {
+            if !is_ascii_text(value) || value.is_empty() {
+                return Err(invalid(format!(
+                    "a passing window needs a non-empty ASCII install {label}"
+                )));
+            }
+        }
+        // One rule for every baseline: install never creates the driver
+        // service (the orchestrator fails the window when after_install
+        // differs from the baseline), so install cannot produce Running on
+        // a clean machine. Service start is what loads the driver, so
+        // after_start must observe SCM Running whether the baseline was a
+        // foreign driver (which must be preserved) or Absent (where the
+        // transition is the driver-load evidence). The attached status pair
+        // with advancing counters below proves the pipeline, not the load.
+        for entry in &self.transitions {
+            if entry.step == JournalStep::AfterStart && entry.windivert != WindivertState::Running {
+                return Err(invalid(format!(
+                    "WinDivert must be running at {}, got '{}'",
+                    entry.step.as_str(),
+                    entry.windivert
+                )));
+            }
+            // A foreign driver's identity is only useful when the read-only
+            // SCM query actually returned it. Absent start type or image path
+            // cannot prove that restore returned the original service, while
+            // an absent WinDivert state carries no identity at all: the
+            // production SCM reader returns `ServiceObservation::new(Absent)`
+            // (unknown start type, no image path) for a missing service, so
+            // identity is required only when the journaled state is present
+            // and baseline/restore equality below covers the absent case.
+            if entry.windivert != WindivertState::Absent
+                && matches!(
+                    entry.step,
+                    JournalStep::PreWindow | JournalStep::AfterInstall | JournalStep::Restore
+                )
+            {
+                if entry.start_type.is_none() {
+                    return Err(invalid(format!(
+                        "{} must record the WinDivert start type",
+                        entry.step.as_str()
+                    )));
+                }
+                if entry
+                    .image_path
+                    .as_deref()
+                    .is_none_or(|path| path.is_empty() || !is_ascii_text(path))
+                {
+                    return Err(invalid(format!(
+                        "{} must record the WinDivert image path",
+                        entry.step.as_str()
+                    )));
+                }
+            }
+        }
+        let (Some(before), Some(after)) = (&self.status_before, &self.status_after) else {
+            return Err(invalid(
+                "a passing window must carry status samples before and after the probe",
+            ));
+        };
+        for (label, sample) in [("status_before", before), ("status_after", after)] {
+            if !sample.is_attached() {
+                return Err(invalid(format!("{label} must report an attached pipeline")));
+            }
+            if sample.state != STATUS_STATE_RUNNING {
+                return Err(invalid(format!(
+                    "{label} state '{}' is not running",
+                    sanitize(&sample.state)
+                )));
+            }
+            if !sample.applied {
+                return Err(invalid(format!("{label} must report applied=true")));
+            }
+            if sample.config_version != self.config_version {
+                return Err(invalid(format!(
+                    "{label} config version {} does not match the run ({})",
+                    sample.config_version, self.config_version
+                )));
+            }
+            if sample.service != STATUS_SERVICE_NAME {
+                return Err(invalid(format!(
+                    "{label} service '{}' is not {STATUS_SERVICE_NAME}",
+                    sanitize(&sample.service)
+                )));
+            }
+        }
+        // The real status document only carries touched counters
+        // (`pipeline.direct`, `pipeline.packets`); absent keys read as zero,
+        // so the pass gate sums exactly those two.
+        // Phase-2 residual: an advancing sum is necessary but not causal proof
+        // that the probe caused the traffic. Ambient traffic between the two
+        // samples can satisfy it. Phase 2 must bind the probe to a dedicated
+        // counter/filter or isolate the loopback path; this scope only proves
+        // the evidence arithmetic, never that a live probe ran.
+        let packets_delta = after
+            .counter("pipeline.packets")
+            .saturating_sub(before.counter("pipeline.packets"));
+        let direct_delta = after
+            .counter("pipeline.direct")
+            .saturating_sub(before.counter("pipeline.direct"));
+        if packets_delta + direct_delta == 0 {
+            return Err(invalid(
+                "pipeline.packets + pipeline.direct did not advance between status_before and status_after",
+            ));
+        }
+        let sequence = JournalStep::required_sequence();
+        if self.transitions.len() != sequence.len() {
+            return Err(invalid(format!(
+                "a passing window needs {} journal steps, got {}",
+                sequence.len(),
+                self.transitions.len()
+            )));
+        }
+        for (entry, expected) in self.transitions.iter().zip(sequence) {
+            if entry.step != expected {
+                return Err(invalid(format!(
+                    "journal step '{}' must be '{}'",
+                    entry.step.as_str(),
+                    expected.as_str()
+                )));
+            }
+        }
+        let baseline = &self.transitions[0];
+        let restored = &self.transitions[sequence.len() - 1];
+        if baseline.windivert != restored.windivert {
+            return Err(invalid(format!(
+                "WinDivert state was '{}' before the window and '{}' after restore",
+                baseline.windivert, restored.windivert
+            )));
+        }
+        if baseline.start_type != restored.start_type || baseline.image_path != restored.image_path
+        {
+            return Err(invalid(format!(
+                "WinDivert service config changed: start type '{}' -> '{}', image path '{}' -> '{}'",
+                baseline.start_type.map_or("unknown", ServiceStartType::as_str),
+                restored.start_type.map_or("unknown", ServiceStartType::as_str),
+                baseline.image_path.as_deref().unwrap_or("absent"),
+                restored.image_path.as_deref().unwrap_or("absent")
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_fail(&self) -> Result<(), EvidenceError> {
+        match &self.failure {
+            Some(message) if !message.is_empty() && is_ascii_text(message) => Ok(()),
+            Some(_) => Err(invalid("failure text must be non-empty ASCII")),
+            None => Err(invalid("a failed window must carry a failure message")),
+        }
+    }
+}
+
+fn validate_snapshot(label: &str, sample: &StatusSnapshot) -> Result<(), EvidenceError> {
+    for (field, value) in [
+        ("service", sample.service.as_str()),
+        ("state", sample.state.as_str()),
+        ("pipeline", sample.pipeline.as_str()),
+    ] {
+        if value.is_empty() || !is_ascii_text(value) {
+            return Err(invalid(format!(
+                "{label} {field} must be non-empty ASCII text"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn valid_token(value: &str, maximum: usize, extra: &[u8]) -> bool {
+    if value.is_empty() || value.len() > maximum {
+        return false;
+    }
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
+}
+
+fn invalid(message: impl Into<String>) -> EvidenceError {
+    EvidenceError(sanitize(&message.into()))
+}
+
+/// Evidence or staging failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceError(String);
+
+impl EvidenceError {
+    /// ASCII message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for EvidenceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EvidenceError {}
+
+impl From<String> for EvidenceError {
+    fn from(message: String) -> Self {
+        invalid(message)
+    }
+}
+
+impl From<&str> for EvidenceError {
+    fn from(message: &str) -> Self {
+        invalid(message)
+    }
+}
+
+/// Exclusive staging directory factory.
+///
+/// Production creates both directories with a protected DACL; tests may use a
+/// plain factory, but both must refuse an existing path.
+pub trait StagingFactory {
+    /// Creates or validates the output directory and creates the exclusive
+    /// staging child.
+    ///
+    /// # Errors
+    ///
+    /// Returns [EvidenceError] when a directory exists, is not a plain
+    /// directory, or cannot be created.
+    fn open(&self, output_dir: &Path, name: &str) -> Result<PathBuf, EvidenceError>;
+}
+
+/// Production staging factory with a protected DACL: owner Administrators,
+/// full control for SYSTEM and Administrators, file-read for Users
+/// (`STAGING_ROOT_SDDL`: `O:BA`, `BU:FR`). No write ACE is granted to the
+/// operator, so a swap after staging cannot come from the same unprivileged
+/// shell.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProtectedStaging;
+
+#[cfg(windows)]
+impl StagingFactory for ProtectedStaging {
+    fn open(&self, output_dir: &Path, name: &str) -> Result<PathBuf, EvidenceError> {
+        validate_staging_name(name)?;
+        check_use_path(output_dir, "the window output directory").map_err(invalid)?;
+        check_use_path(&output_dir.join(name), "the window staging directory").map_err(invalid)?;
+        // Task 15 staging policy (`STAGING_ROOT_SDDL`, `O:BA`, `BU:FR`):
+        // Administrators own both directories, SYSTEM and Administrators
+        // keep full control, and Users get file-read only. The operator's
+        // own account has no write ACE, so a swap after staging cannot come
+        // from the same unprivileged shell.
+        let sddl = adpi_win::installer_windows::STAGING_ROOT_SDDL;
+        adpi_win::installer_windows::create_secured_directory(output_dir, sddl).map_err(
+            |error| {
+                invalid(format!(
+                    "cannot create protected output directory '{}': {error}",
+                    display_path(output_dir)
+                ))
+            },
+        )?;
+        let staging = output_dir.join(name);
+        adpi_win::installer_windows::create_secured_directory(&staging, sddl).map_err(|error| {
+            invalid(format!(
+                "cannot create protected staging directory '{}': {error}",
+                display_path(&staging)
+            ))
+        })?;
+        revalidate_use_path(&staging, "the window staging directory").map_err(invalid)?;
+        Ok(staging)
+    }
+}
+
+fn validate_staging_name(name: &str) -> Result<(), EvidenceError> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(invalid("staging name is empty or a parent component"));
+    }
+    if name.len() > 128 {
+        return Err(invalid("staging name is longer than 128 bytes"));
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(invalid(
+            "staging name contains a character outside [A-Za-z0-9_-]",
+        ));
+    }
+    Ok(())
+}
+
+/// Exclusive evidence directory.
+#[derive(Clone, Debug)]
+pub struct EvidenceStore {
+    staging: PathBuf,
+    window_id: String,
+    nonce: String,
+}
+
+impl EvidenceStore {
+    /// Creates the output directory if needed and the exclusive staging child.
+    ///
+    /// The staging name is derived from the window id and nonce so a pending
+    /// file can only be published as final for the run that created it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [EvidenceError] when the directory already exists or cannot be
+    /// created with the requested protection.
+    pub fn open(
+        output_dir: &Path,
+        window_id: &str,
+        nonce: &str,
+        factory: &dyn StagingFactory,
+    ) -> Result<Self, EvidenceError> {
+        let name = format!("{window_id}-{nonce}");
+        validate_staging_name(&name)?;
+        let staging = factory.open(output_dir, &name)?;
+        Ok(Self {
+            staging,
+            window_id: window_id.to_owned(),
+            nonce: nonce.to_owned(),
+        })
+    }
+
+    /// Staging directory.
+    #[must_use]
+    pub fn staging_dir(&self) -> &Path {
+        &self.staging
+    }
+
+    /// Pending evidence path.
+    #[must_use]
+    pub fn pending_path(&self) -> PathBuf {
+        self.staging.join(EVIDENCE_PENDING_FILE)
+    }
+
+    /// Final evidence path.
+    #[must_use]
+    pub fn final_path(&self) -> PathBuf {
+        self.staging.join(EVIDENCE_FINAL_FILE)
+    }
+
+    /// Writes pending evidence with `create_new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [EvidenceError] when validation fails, the file already exists,
+    /// serialization produces non-ASCII bytes or the write fails.
+    pub fn write_pending(&self, evidence: &Evidence) -> Result<PathBuf, EvidenceError> {
+        evidence.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(evidence)
+            .map_err(|error| invalid(format!("cannot serialize evidence: {error}")))?;
+        bytes.push(b'\n');
+        if !bytes.is_ascii() {
+            return Err(invalid("serialized evidence is not ASCII"));
+        }
+        let path = self.pending_path();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| {
+                invalid(format!("cannot create '{}': {error}", display_path(&path)))
+            })?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| invalid(format!("cannot write '{}': {error}", display_path(&path))))?;
+        Ok(path)
+    }
+
+    /// Rewrites the pending document after each transition.
+    ///
+    /// Unlike `write_pending` this replaces the existing pending file so an
+    /// interrupted window always leaves the most recent observed state on
+    /// disk. The file stays inside the exclusive staging directory and is
+    /// never published: only `publish_pass` renames it to final.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EvidenceError` when validation, serialization or the write
+    /// fails.
+    pub fn overwrite_pending(&self, evidence: &Evidence) -> Result<PathBuf, EvidenceError> {
+        evidence.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(evidence)
+            .map_err(|error| invalid(format!("cannot serialize evidence: {error}")))?;
+        bytes.push(b'\n');
+        if !bytes.is_ascii() {
+            return Err(invalid("serialized evidence is not ASCII"));
+        }
+        let path = self.pending_path();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|error| {
+                invalid(format!("cannot rewrite '{}': {error}", display_path(&path)))
+            })?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| invalid(format!("cannot write '{}': {error}", display_path(&path))))?;
+        Ok(path)
+    }
+
+    /// Writes the SHA-256 digest sidecar and then renames validated passing
+    /// evidence from pending to final.
+    ///
+    /// The pending document must validate as a pass and belong to the window
+    /// id and nonce this store was opened for; an existing final file or
+    /// digest sidecar is never overwritten. The digest is computed from the
+    /// pending bytes and the sidecar is created before the rename, so a
+    /// crash can leave a sidecar without final but never a final without
+    /// its sidecar: an observable final file always implies its sidecar.
+    /// The rename preserves the bytes, so the sidecar describes the
+    /// published file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [EvidenceError] when pending is missing or torn (reported as
+    /// stale or unreadable, distinct from a genuine failed-evidence refusal),
+    /// does not validate as a pass, belongs to another run, final already
+    /// exists, or the digest cannot be hashed or written.
+    pub fn publish_pass(
+        &self,
+        binding: &RunBinding<'_>,
+        hasher: &dyn FileHasher,
+    ) -> Result<PathBuf, EvidenceError> {
+        let final_path = self.final_path();
+        if fs::symlink_metadata(&final_path).is_ok() {
+            return Err(invalid(format!(
+                "refusing to overwrite existing final evidence '{}'",
+                display_path(&final_path)
+            )));
+        }
+        let digest_path = self.staging.join(EVIDENCE_FINAL_DIGEST_FILE);
+        if fs::symlink_metadata(&digest_path).is_ok() {
+            return Err(invalid(format!(
+                "refusing to overwrite existing evidence digest '{}'",
+                display_path(&digest_path)
+            )));
+        }
+        let pending = self.pending_path();
+        let bytes = fs::read(&pending).map_err(|error| {
+            invalid(format!(
+                "pending evidence is stale or unreadable and cannot be published as final: cannot read '{}': {error}",
+                display_path(&pending)
+            ))
+        })?;
+        let evidence: Evidence = serde_json::from_slice(&bytes).map_err(|error| {
+            invalid(format!(
+                "pending evidence is stale or unreadable and cannot be published as final: cannot parse: {error}"
+            ))
+        })?;
+        evidence.validate_bound(binding)?;
+        if evidence.outcome != Outcome::Pass {
+            return Err(invalid("refusing to publish failed evidence as final"));
+        }
+        if evidence.window_id != self.window_id || evidence.nonce != self.nonce {
+            return Err(invalid(
+                "pending evidence does not belong to this window and nonce",
+            ));
+        }
+        let digest = hasher
+            .sha256_file(&pending)
+            .map_err(|error| invalid(format!("cannot hash published evidence: {error}")))?;
+        if digest.len() != HASH_HEX_LEN || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid("published evidence digest is not SHA-256 hex"));
+        }
+        let mut sidecar = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&digest_path)
+            .map_err(|error| {
+                invalid(format!(
+                    "cannot create evidence digest '{}': {error}",
+                    display_path(&digest_path)
+                ))
+            })?;
+        let line = format!("{}  {}\n", digest.to_ascii_lowercase(), EVIDENCE_FINAL_FILE);
+        sidecar
+            .write_all(line.as_bytes())
+            .and_then(|()| sidecar.sync_all())
+            .map_err(|error| {
+                invalid(format!(
+                    "cannot write evidence digest '{}': {error}",
+                    display_path(&digest_path)
+                ))
+            })?;
+        drop(sidecar);
+        fs::rename(&pending, &final_path).map_err(|error| {
+            invalid(format!(
+                "cannot publish '{}': {error}",
+                display_path(&final_path)
+            ))
+        })?;
+        Ok(final_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{
+        CliCommandRecord, Counters, Evidence, EvidenceStore, JournalStep, Outcome, StagingFactory,
+        Transition, CLI_COMMAND_SEQUENCE, EVIDENCE_FINAL_DIGEST_FILE,
+    };
+    use crate::hash::FileHasher;
+    use crate::state::{ServiceObservation, ServiceStartType, WindivertState};
+
+    const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// Test hasher: the sidecar is checked for exact agreement with whatever
+    /// the injected hasher reports, never with a hard-coded digest.
+    struct FixedHasher(&'static str);
+
+    impl FileHasher for FixedHasher {
+        fn sha256_file(&self, _path: &Path) -> Result<String, String> {
+            Ok(self.0.to_owned())
+        }
+    }
+
+    struct PlainStaging;
+
+    impl StagingFactory for PlainStaging {
+        fn open(&self, output_dir: &Path, name: &str) -> Result<PathBuf, super::EvidenceError> {
+            super::validate_staging_name(name)?;
+            match fs::symlink_metadata(output_dir) {
+                Ok(_) => return Err(super::invalid("output already exists")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(output_dir)
+                        .map_err(|error| super::invalid(format!("output: {error}")))?;
+                }
+                Err(error) => {
+                    return Err(super::invalid(format!("output: {error}")));
+                }
+            }
+            let staging = output_dir.join(name);
+            fs::create_dir(&staging)
+                .map_err(|error| super::invalid(format!("staging: {error}")))?;
+            Ok(staging)
+        }
+    }
+
+    fn temp_root() -> PathBuf {
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "adpi-window-evidence-{}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    fn transitions() -> Vec<Transition> {
+        [
+            (JournalStep::PreWindow, WindivertState::Running),
+            (JournalStep::AfterInstall, WindivertState::Running),
+            (JournalStep::AfterStart, WindivertState::Running),
+            (JournalStep::AfterStop, WindivertState::Running),
+            (JournalStep::Restore, WindivertState::Running),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (step, state))| {
+            let observed = ServiceObservation {
+                state,
+                start_type: ServiceStartType::System,
+                image_path: Some(
+                    "C:\\\\Windows\\\\System32\\\\drivers\\\\WinDivert64.sys".to_owned(),
+                ),
+                raw_start_types: std::collections::BTreeMap::new(),
+            };
+            Transition::from_observation(step, &observed, 10 + index as u64)
+        })
+        .collect()
+    }
+
+    fn passing_counters() -> Counters {
+        Counters {
+            probe_exit_code: Some(0),
+            cli_commands: 6,
+            total_processes: 1,
+            ..Counters::default()
+        }
+    }
+
+    fn probe_args() -> Vec<String> {
+        vec![
+            "--proto".to_owned(),
+            "=https".to_owned(),
+            "https://example.com".to_owned(),
+        ]
+    }
+
+    fn record(step: &str) -> CliCommandRecord {
+        CliCommandRecord {
+            step: step.to_owned(),
+            exit_code: Some(0),
+            wall_ms: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
+    fn commands() -> Vec<CliCommandRecord> {
+        let mut commands: Vec<CliCommandRecord> = CLI_COMMAND_SEQUENCE
+            .iter()
+            .map(|step| record(step))
+            .collect();
+        commands.insert(2, record(super::STATUS_COMMAND_STEP));
+        commands.insert(3, record(super::STATUS_COMMAND_STEP));
+        commands
+    }
+
+    fn passing_install() -> super::InstallReportSummary {
+        super::InstallReportSummary {
+            install_root: "C:/ProgramData/AdaptiveDPI".to_owned(),
+            data_root: "C:/Program Files/AdaptiveDPI".to_owned(),
+            state: "running".to_owned(),
+        }
+    }
+
+    fn passing() -> Evidence {
+        Evidence {
+            schema_version: super::EVIDENCE_SCHEMA_VERSION,
+            window_id: "window-1".to_owned(),
+            nonce: NONCE.to_owned(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            binary_sha256: HASH.to_owned(),
+            cli_sha256: HASH.to_owned(),
+            probe_sha256: HASH.to_owned(),
+            windivert_zip_sha256: HASH.to_owned(),
+            config_version: 3,
+            filter_id: "filter-1".to_owned(),
+            probe_args: probe_args(),
+            outcome: Outcome::Pass,
+            failure: None,
+            started_unix_ms: 10,
+            finished_unix_ms: 20,
+            counters: passing_counters(),
+            install: Some(passing_install()),
+            status_before: Some(passing_snapshot()),
+            status_after: Some(passing_after_snapshot()),
+            commands: commands(),
+            transitions: transitions(),
+        }
+    }
+
+    fn failing() -> Evidence {
+        let mut evidence = passing();
+        evidence.outcome = Outcome::Fail;
+        evidence.failure = Some("probe timed out".to_owned());
+        evidence.install = None;
+        evidence.status_before = None;
+        evidence.status_after = None;
+        evidence.counters.cli_commands = 1;
+        evidence.commands = commands()[..1].to_vec();
+        evidence
+    }
+
+    fn passing_snapshot() -> super::StatusSnapshot {
+        super::StatusSnapshot {
+            service: "AdaptiveDPI".to_owned(),
+            state: "running".to_owned(),
+            pipeline: "attached".to_owned(),
+            applied: true,
+            config_version: 3,
+            success: 10,
+            failure: 1,
+            fail_open: 0,
+            queue_drops: 1,
+            strategy_switches: 0,
+            // The real document only carries touched counters
+            // (`pipeline.direct`, `pipeline.packets`); `injected` is
+            // deliberately absent here and reads as zero.
+            counters: BTreeMap::from([
+                ("pipeline.direct".to_owned(), 9),
+                ("pipeline.packets".to_owned(), 11),
+            ]),
+        }
+    }
+
+    fn passing_after_snapshot() -> super::StatusSnapshot {
+        let mut snapshot = passing_snapshot();
+        snapshot.counters.insert("pipeline.direct".to_owned(), 14);
+        snapshot.counters.insert("pipeline.packets".to_owned(), 12);
+        snapshot
+    }
+
+    fn binding<'a>(args: &'a [String]) -> super::RunBinding<'a> {
+        super::RunBinding {
+            window_id: "window-1",
+            nonce: NONCE,
+            config_version: 3,
+            filter_id: "filter-1",
+            probe_args: args,
+            commit: "0123456789abcdef0123456789abcdef01234567",
+            binary_sha256: HASH,
+            cli_sha256: HASH,
+            probe_sha256: HASH,
+            windivert_zip_sha256: HASH,
+        }
+    }
+
+    #[test]
+    fn pass_evidence_validates_and_fail_needs_a_message() {
+        let mut evidence = failing();
+        evidence.failure = None;
+        assert!(evidence
+            .validate()
+            .expect_err("missing failure")
+            .message()
+            .contains("failure"));
+
+        let mut evidence = passing();
+        evidence.counters.active_processes_at_close = 1;
+        assert!(evidence
+            .validate()
+            .expect_err("survivor")
+            .message()
+            .contains("no probe process"));
+    }
+
+    #[test]
+    fn pass_binds_run_inputs_and_counts() {
+        assert!(passing().validate_bound(&binding(&probe_args())).is_ok());
+
+        for mutate in [
+            "window",
+            "nonce",
+            "config_version",
+            "filter_id",
+            "commands_count",
+            "processes",
+            "monotonic",
+            "install",
+            "probe_args",
+            "commands",
+            "running",
+            "commit",
+            "binary_hash",
+            "cli_hash",
+            "probe_hash",
+            "zip_hash",
+            "exit_code",
+            "status_missing",
+            "status_detached",
+            "status_config",
+            "status_service",
+            "status_empty_state",
+            "status_journal",
+            "window_dot",
+        ] {
+            let mut evidence = passing();
+            let needle = match mutate {
+                "window" => {
+                    evidence.window_id = "window-2".to_owned();
+                    "window_id"
+                }
+                "nonce" => {
+                    evidence.nonce = "ffffffffffffffffffffffffffffffff".to_owned();
+                    "nonce"
+                }
+                "config_version" => {
+                    evidence.config_version = 4;
+                    "config version"
+                }
+                "filter_id" => {
+                    evidence.filter_id = "filter-2".to_owned();
+                    "evidence filter_id does not match the run"
+                }
+                "commands_count" => {
+                    evidence.counters.cli_commands = 3;
+                    "do not match cli_commands"
+                }
+                "processes" => {
+                    evidence.counters.total_processes = 0;
+                    "at least one probe process"
+                }
+                "monotonic" => {
+                    evidence.transitions[2].unix_ms = 1;
+                    "non-decreasing"
+                }
+                "install" => {
+                    evidence.install = None;
+                    "install report"
+                }
+                "probe_args" => {
+                    evidence.probe_args = vec!["--proto".to_owned()];
+                    "probe_args do not match"
+                }
+                "commands" => {
+                    evidence.commands[1].step = "stop".to_owned();
+                    "duplicate CLI command"
+                }
+                "running" => {
+                    evidence.transitions[2].windivert = WindivertState::Absent;
+                    "must be running"
+                }
+                "commit" => {
+                    evidence.commit = "ffffffffffffffffffffffffffffffffffffffff".to_owned();
+                    "commit"
+                }
+                "binary_hash" => {
+                    evidence.binary_sha256 = "f".repeat(64);
+                    "binary_sha256"
+                }
+                "cli_hash" => {
+                    evidence.cli_sha256 = "f".repeat(64);
+                    "cli_sha256"
+                }
+                "probe_hash" => {
+                    evidence.probe_sha256 = "f".repeat(64);
+                    "probe_sha256"
+                }
+                "zip_hash" => {
+                    evidence.windivert_zip_sha256 = "f".repeat(64);
+                    "windivert_zip_sha256"
+                }
+                "exit_code" => {
+                    evidence.commands[0].exit_code = Some(1);
+                    "requires exit code 0 for lifecycle command 'install'"
+                }
+                "status_missing" => {
+                    evidence.status_after = None;
+                    "status samples before and after"
+                }
+                "status_detached" => {
+                    evidence.status_before.as_mut().expect("before").pipeline =
+                        "control_only".to_owned();
+                    "attached pipeline"
+                }
+                "status_config" => {
+                    evidence
+                        .status_before
+                        .as_mut()
+                        .expect("before")
+                        .config_version = 9;
+                    "config version"
+                }
+                "status_service" => {
+                    evidence.status_before.as_mut().expect("before").service = "Other".to_owned();
+                    "is not AdaptiveDPI"
+                }
+                "status_empty_state" => {
+                    evidence.status_before.as_mut().expect("before").state = String::new();
+                    "status_before state must be non-empty ASCII text"
+                }
+                "status_journal" => {
+                    evidence
+                        .commands
+                        .retain(|command| command.step != super::STATUS_COMMAND_STEP);
+                    evidence.counters.cli_commands = 4;
+                    "at least two status samples in the command journal"
+                }
+                _ => {
+                    evidence.window_id = "window.1".to_owned();
+                    "window_id is not a valid token"
+                }
+            };
+            assert!(
+                evidence
+                    .validate_bound(&binding(&probe_args()))
+                    .expect_err(mutate)
+                    .message()
+                    .contains(needle),
+                "mutation {mutate} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn pass_requires_the_full_journal_and_restore() {
+        let mut evidence = passing();
+        evidence.transitions.pop();
+        assert!(evidence
+            .validate()
+            .expect_err("short journal")
+            .message()
+            .contains("journal steps"));
+
+        let mut evidence = passing();
+        evidence.transitions[4].windivert = WindivertState::Absent;
+        assert!(evidence
+            .validate()
+            .expect_err("restore mismatch")
+            .message()
+            .contains("before the window"));
+    }
+
+    #[test]
+    fn pass_requires_running_applied_status_samples() {
+        let mut evidence = passing();
+        evidence.status_before.as_mut().expect("before").state = "paused".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("paused service must block a pass")
+            .message()
+            .contains("is not running"));
+
+        let mut evidence = passing();
+        evidence.status_after.as_mut().expect("after").applied = false;
+        assert!(evidence
+            .validate()
+            .expect_err("unapplied pipeline must block a pass")
+            .message()
+            .contains("applied=true"));
+    }
+
+    #[test]
+    fn pass_requires_start_type_and_image_path_in_the_identity_journal() {
+        for index in [0, 1, 4] {
+            let mut evidence = passing();
+            evidence.transitions[index].start_type = None;
+            let message = evidence
+                .validate()
+                .expect_err("missing start type")
+                .message()
+                .to_owned();
+            assert!(
+                message.contains("must record the WinDivert start type"),
+                "{message}"
+            );
+
+            let mut evidence = passing();
+            evidence.transitions[index].image_path = None;
+            let message = evidence
+                .validate()
+                .expect_err("missing image path")
+                .message()
+                .to_owned();
+            assert!(
+                message.contains("must record the WinDivert image path"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn pass_accepts_an_absent_windivert_state_without_identity() {
+        // A clean machine has no WinDivert service: the production SCM
+        // reader returns `ServiceObservation::new(Absent)` (unknown start
+        // type, no image path), so identity cannot be required there.
+        // Baseline/restore equality still holds (absent at both ends).
+        let mut evidence = passing();
+        for index in [0, 1, 4] {
+            evidence.transitions[index].windivert = WindivertState::Absent;
+            evidence.transitions[index].start_type = None;
+            evidence.transitions[index].image_path = None;
+        }
+        match evidence.validate() {
+            Ok(()) => {}
+            Err(error) => panic!(
+                "absent pre-window/after-install/restore must not require identity: {}",
+                error.message()
+            ),
+        }
+    }
+
+    // Present-baseline scope: `passing()` journals Running at pre_window.
+    #[test]
+    fn pass_requires_running_windivert_after_start() {
+        for state in [WindivertState::NotRunning, WindivertState::Absent] {
+            let mut evidence = passing();
+            evidence.transitions[2].windivert = state;
+            let message = evidence
+                .validate()
+                .expect_err("stopped or absent WinDivert must block a pass")
+                .message()
+                .to_owned();
+            assert!(message.contains("must be running"), "{message}");
+        }
+    }
+
+    #[test]
+    fn absent_baseline_still_requires_running_windivert_after_start() {
+        // One rule for every baseline: install never creates the driver
+        // service, service start loads it, so after_start must observe SCM
+        // Running even on a clean machine. The status pair proves the
+        // pipeline; it does not replace the driver-load transition.
+        let mut evidence = passing();
+        for index in [0, 1, 2, 4] {
+            evidence.transitions[index].windivert = WindivertState::Absent;
+            evidence.transitions[index].start_type = None;
+            evidence.transitions[index].image_path = None;
+        }
+        let message = evidence
+            .validate()
+            .expect_err("absent driver at after_start must block a pass")
+            .message()
+            .to_owned();
+        assert!(message.contains("must be running"), "{message}");
+
+        // Running at after_start restores a valid Absent-baseline journal;
+        // identity is still not required at the absent steps.
+        evidence.transitions[2].windivert = WindivertState::Running;
+        evidence
+            .validate()
+            .expect("absent baseline with running after_start must validate");
+    }
+
+    #[test]
+    fn cli_commands_must_be_ordered_unique_and_counted() {
+        let mut evidence = passing();
+        evidence.commands.swap(0, 4);
+        assert!(evidence
+            .validate()
+            .expect_err("reordered")
+            .message()
+            .contains("CLI command order"));
+
+        let mut evidence = passing();
+        evidence.commands[1].step = "install".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("duplicate")
+            .message()
+            .contains("duplicate CLI command"));
+
+        let mut evidence = passing();
+        evidence.commands.pop();
+        assert!(evidence
+            .validate()
+            .expect_err("count")
+            .message()
+            .contains("do not match cli_commands"));
+
+        let mut evidence = passing();
+        evidence.commands[0].stdout = "caf\u{e9}".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("non-ascii output")
+            .message()
+            .contains("capped ASCII"));
+    }
+
+    #[test]
+    fn window_id_dot_is_rejected_in_evidence() {
+        let mut evidence = passing();
+        evidence.window_id = "window.1".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("dot in window id")
+            .message()
+            .contains("window_id is not a valid token"));
+    }
+
+    #[test]
+    fn pending_is_exclusive_and_final_is_created_only_for_pass() {
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        let evidence = passing();
+        let pending = store.write_pending(&evidence).expect("pending");
+        assert!(pending.exists());
+        store
+            .write_pending(&evidence)
+            .expect_err("second pending write must fail");
+        assert!(!store.final_path().exists());
+        let args = probe_args();
+        let binding = binding(&args);
+        let path = store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect("publish");
+        assert!(path.exists());
+        assert!(!pending.exists());
+        let digest = fs::read_to_string(store.staging.join(EVIDENCE_FINAL_DIGEST_FILE))
+            .expect("digest sidecar");
+        assert_eq!(digest, format!("{HASH}  evidence.final.json\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pass_tolerates_a_superseded_nonzero_status_retry() {
+        // A non-zero status retry journaled before the accepted sample of
+        // the same sampling operation does not block a pass.
+        let mut evidence = passing();
+        let retry = CliCommandRecord {
+            step: super::STATUS_COMMAND_STEP.to_owned(),
+            exit_code: Some(1),
+            wall_ms: 1,
+            stdout: String::new(),
+            stderr: "pipeline down".to_owned(),
+        };
+        evidence.commands.insert(2, retry);
+        evidence.counters.cli_commands = 7;
+        let args = probe_args();
+        assert!(evidence.validate_bound(&binding(&args)).is_ok());
+
+        // The accepted sample itself is still gated: a non-zero last record
+        // of a status run blocks a pass.
+        let mut gated = passing();
+        gated.commands[3].exit_code = Some(1);
+        assert!(gated
+            .validate()
+            .expect_err("accepted status sample must be exit 0")
+            .message()
+            .contains("accepted status sample"),);
+    }
+
+    #[test]
+    fn publish_distinguishes_stale_pending_from_failed_evidence() {
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        fs::write(store.pending_path(), b"not json").expect("torn pending");
+        let args = probe_args();
+        let binding = binding(&args);
+        let error = store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect_err("torn pending must fail");
+        assert!(
+            error.message().contains("stale or unreadable"),
+            "{}",
+            error.message()
+        );
+        assert!(!store.final_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fail_stays_pending_and_cannot_be_published() {
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&failing()).expect("pending");
+        let args = probe_args();
+        let binding = binding(&args);
+        let error = store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect_err("failed evidence must fail");
+        assert!(
+            error
+                .message()
+                .contains("refusing to publish failed evidence"),
+            "{}",
+            error.message()
+        );
+        assert!(store.pending_path().exists());
+        assert!(!store.final_path().exists());
+        let text = fs::read_to_string(store.pending_path()).expect("read");
+        assert!(text.is_ascii());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_never_overwrites_final() {
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&passing()).expect("pending");
+        let args = probe_args();
+        let binding = binding(&args);
+        store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect("publish");
+        let error = store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect_err("second publish must fail");
+        assert!(error.message().contains("refusing to overwrite"));
+        let _ = fs::remove_dir_all(&root);
+
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&passing()).expect("pending");
+        fs::write(store.staging.join(EVIDENCE_FINAL_DIGEST_FILE), b"stale").expect("stale digest");
+        let error = store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect_err("a stale digest must block publication before the rename");
+        assert!(error.message().contains("existing evidence digest"));
+        assert!(!store.final_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_refuses_foreign_pending() {
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-9", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&passing()).expect("pending");
+        let args = probe_args();
+        let binding = binding(&args);
+        let error = store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect_err("foreign pending must fail");
+        assert!(error.message().contains("does not belong"));
+        assert!(store.pending_path().exists());
+        assert!(!store.final_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_refuses_binding_mismatch() {
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&passing()).expect("pending");
+        let args = probe_args();
+        let mut binding = binding(&args);
+        binding.commit = "ffffffffffffffffffffffffffffffffffffffff";
+        let error = store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect_err("commit mismatch must fail");
+        assert!(error.message().contains("commit"));
+        assert!(store.pending_path().exists());
+        assert!(!store.final_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pass_requires_attached_status_before_and_after() {
+        let mut evidence = passing();
+        evidence.status_after = None;
+        assert!(evidence
+            .validate()
+            .expect_err("missing after-probe status")
+            .message()
+            .contains("status samples before and after"));
+
+        let mut evidence = passing();
+        evidence.status_before.as_mut().expect("before").pipeline = "control_only".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("detached status")
+            .message()
+            .contains("attached pipeline"));
+    }
+
+    #[test]
+    fn pass_requires_a_nonzero_pipeline_counter_delta() {
+        let mut evidence = passing();
+        evidence.status_after = Some(passing_snapshot());
+        assert!(evidence
+            .validate()
+            .expect_err("no counter movement")
+            .message()
+            .contains("did not advance"));
+
+        // Either named counter alone is enough; the gate uses their sum.
+        // Both cases start from the before-probe sample so only one counter
+        // advances.
+        let mut packets_only = passing();
+        packets_only.status_after = Some(passing_snapshot());
+        packets_only
+            .status_after
+            .as_mut()
+            .expect("after")
+            .counters
+            .insert("pipeline.packets".to_owned(), 12);
+        assert!(packets_only.validate().is_ok());
+
+        let mut direct_only = passing();
+        direct_only.status_after = Some(passing_snapshot());
+        direct_only
+            .status_after
+            .as_mut()
+            .expect("after")
+            .counters
+            .insert("pipeline.direct".to_owned(), 10);
+        assert!(direct_only.validate().is_ok());
+
+        // A counter that moved backwards cannot fabricate a delta.
+        let mut backwards = passing();
+        let after = backwards.status_after.as_mut().expect("after");
+        after.counters.insert("pipeline.packets".to_owned(), 10);
+        after.counters.insert("pipeline.direct".to_owned(), 9);
+        assert!(backwards.validate().is_err());
+    }
+
+    #[test]
+    fn pass_compares_the_journaled_service_start_type_and_image_path() {
+        use crate::state::ServiceStartType;
+
+        let mut evidence = passing();
+        evidence.transitions[4].start_type = Some(ServiceStartType::Manual);
+        assert!(evidence
+            .validate()
+            .expect_err("start type changed")
+            .message()
+            .contains("service config changed"));
+
+        let mut evidence = passing();
+        evidence.transitions[0].start_type = Some(ServiceStartType::Manual);
+        evidence.transitions[4].start_type = Some(ServiceStartType::Manual);
+        evidence.transitions[4].image_path = Some("C:\\drivers\\foreign.sys".to_owned());
+        assert!(evidence
+            .validate()
+            .expect_err("image path changed")
+            .message()
+            .contains("service config changed"));
+
+        evidence.transitions[0].image_path = evidence.transitions[4].image_path.clone();
+        assert!(evidence.validate().is_ok());
+    }
+
+    #[test]
+    fn status_records_may_repeat_anywhere_in_the_journal() {
+        let mut evidence = passing();
+        evidence
+            .commands
+            .insert(0, record(super::STATUS_COMMAND_STEP));
+        evidence.commands.push(record(super::STATUS_COMMAND_STEP));
+        evidence.counters.cli_commands = 8;
+        let args = probe_args();
+        assert!(evidence.validate_bound(&binding(&args)).is_ok());
+    }
+
+    #[test]
+    fn staging_directory_is_exclusive() {
+        let root = temp_root();
+        let _store = EvidenceStore::open(&root, "window-3", NONCE, &PlainStaging).expect("store");
+        EvidenceStore::open(&root, "window-3", NONCE, &PlainStaging).expect_err("duplicate");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staging_name_rejects_separators() {
+        assert!(super::validate_staging_name("a/b").is_err());
+        assert!(super::validate_staging_name("..").is_err());
+        assert!(super::validate_staging_name("safe-name_1").is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_staging_uses_the_task15_policy_and_requires_an_elevated_owner() {
+        use super::ProtectedStaging;
+        use crate::orchestrator::ElevationCheck;
+        // O:BA with BU:FR only: the operator account has no write ACE.
+        assert_eq!(
+            adpi_win::installer_windows::STAGING_ROOT_SDDL,
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)"
+        );
+        let root = temp_root();
+        let elevated = crate::elevation::TokenElevation
+            .is_elevated()
+            .expect("elevation probe");
+        if elevated {
+            let store = EvidenceStore::open(&root, "window-4", NONCE, &ProtectedStaging)
+                .expect("protected store");
+            assert!(store.staging_dir().is_dir());
+            EvidenceStore::open(&root, "window-4", NONCE, &ProtectedStaging)
+                .expect_err("duplicate");
+        } else {
+            // A non-elevated shell cannot set the Administrators owner; the
+            // protected factory must fail closed instead of falling back to
+            // an operator-owned directory.
+            let error = EvidenceStore::open(&root, "window-4", NONCE, &ProtectedStaging)
+                .expect_err("non-elevated protected staging");
+            assert!(
+                error
+                    .message()
+                    .contains("cannot create protected output directory"),
+                "{}",
+                error.message()
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+}

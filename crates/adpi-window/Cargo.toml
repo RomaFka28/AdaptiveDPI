@@ -1,0 +1,50 @@
+[package]
+name = "adpi-window"
+description = "Phase-1 live window orchestrator for AdaptiveDPI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Test-only opt-in for the demoted live parse path. Release packaging never
+# enables this feature; see spec::live_opt_in_available.
+live-mode = []
+
+# Native helper for the job-object containment regression. It is a test
+# artifact only: neither the default build nor the release packaging build
+# produces it. The integration test that spawns it is gated by the same feature.
+[[bin]]
+name = "adpi-window-grandchild"
+path = "src/bin/adpi-window-grandchild.rs"
+required-features = ["live-mode"]
+doc = false
+test = false
+
+[[test]]
+name = "grandchild_containment"
+required-features = ["live-mode"]
+
+[dependencies]
+adpi-config.workspace = true
+adpi-win = { path = "../adpi-win" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Job object, suspended spawn (thread snapshot), SCM query, CNG hashing and
+# token elevation calls. The same windows-sys version is already pinned by
+# adpi-win; this target enables only the namespaces this binary calls directly.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+
+[lints]
+workspace = true

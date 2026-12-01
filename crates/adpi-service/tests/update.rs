@@ -419,6 +419,12 @@ fn driver_and_foreign_asset_names_are_rejected() {
         );
     }
 
+    // The exact verifier script name is a support asset; other WinDivert
+    // names remain installer-only.
+    assert_eq!(
+        classify_asset("verify-windivert-package.ps1").unwrap(),
+        AssetKind::VerifierScript
+    );
     assert_eq!(
         classify_asset("adpi-service.exe").unwrap(),
         AssetKind::ServiceExecutable
