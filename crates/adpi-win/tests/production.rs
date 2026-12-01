@@ -1602,17 +1602,24 @@ strategy_candidates = ["http_host_split"]
 
     wait_for_counter(&metrics, "pipeline.injected", 1);
     let status = data_path.control().selection_status();
-    assert!(
-        status
-            .domains
-            .iter()
-            .any(|row| row.domain.as_str() == "ip-198.51.100.20"),
-        "status must show the synthetic IPv4 rule key: {:?}",
-        status
-            .domains
-            .iter()
-            .map(|row| row.domain.as_str())
-            .collect::<Vec<_>>()
+    let row = status
+        .domains
+        .iter()
+        .find(|row| row.domain.as_str() == "ip-198.51.100.20")
+        .unwrap_or_else(|| {
+            panic!(
+                "status must show the IPv4 rule display key: {:?}",
+                status
+                    .domains
+                    .iter()
+                    .map(|row| row.domain.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        row.ipv4,
+        Some("198.51.100.20".parse().expect("IPv4")),
+        "the additive ipv4 field must mark the row as an IPv4 rule"
     );
 
     drop(data_path);
@@ -2815,4 +2822,92 @@ strategy_candidates = ["tls_fake_sni"]
             "the builder error must name {field}: {message}"
         );
     }
+}
+
+#[test]
+fn an_ip_shaped_domain_and_cidr_rule_keep_separate_state() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    // The exact rule matches a client-controlled SNI that looks like the IPv4
+    // display label. The CIDR rule must decide only the no-SNI flow, and both
+    // states must stay independent.
+    const BOTH_STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "http_host_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+"#;
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "ip-198.51.100.20"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "198.51.100.0/24"
+action = "allow"
+strategy_candidates = ["http_host_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(BOTH_STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("ip-198.51.100.20", 51_730, 10);
+    factory.source.push(syn);
+    factory.source.push(hello);
+    wait_for_counter(&metrics, "pipeline.injected", 1);
+
+    let (syn, data) = ip_only_flow(51_731, 20);
+    factory.source.push(syn);
+    factory.source.push(data);
+    wait_for_counter(&metrics, "pipeline.injected", 2);
+
+    let status = data_path.control().selection_status();
+    let rows: Vec<_> = status
+        .domains
+        .iter()
+        .filter(|row| row.domain.as_str() == "ip-198.51.100.20")
+        .collect();
+    assert_eq!(
+        rows.len(),
+        2,
+        "a same-named domain and IPv4 rule must keep two states: {:?}",
+        status
+            .domains
+            .iter()
+            .map(|row| (
+                row.domain.as_str(),
+                row.ipv4,
+                row.active_strategy.as_ref().map(|s| s.as_str())
+            ))
+            .collect::<Vec<_>>()
+    );
+    let strategies: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.active_strategy.as_ref().map(|s| s.as_str()))
+        .collect();
+    assert!(strategies.contains(&"tls_split"));
+    assert!(strategies.contains(&"http_host_split"));
+    assert!(rows.iter().any(|row| row.ipv4.is_none()));
+    assert!(rows
+        .iter()
+        .any(|row| row.ipv4 == Some("198.51.100.20".parse().expect("IPv4"))));
+
+    drop(data_path);
 }

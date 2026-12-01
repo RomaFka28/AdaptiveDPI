@@ -43,6 +43,7 @@ struct TestController {
     require_domain: bool,
     allowed: Option<DomainName>,
     ip: Option<(Ipv4Addr, Decision)>,
+    panic_ip: bool,
     decides: Cell<usize>,
     ip_decides: Cell<usize>,
     completes: Cell<usize>,
@@ -80,6 +81,12 @@ impl TestController {
         self
     }
 
+    /// Panics inside the IPv4 decision seam.
+    fn ip_panic(mut self) -> Self {
+        self.panic_ip = true;
+        self
+    }
+
     fn ip_decisions(&self) -> usize {
         self.ip_decides.get()
     }
@@ -112,6 +119,7 @@ impl Default for TestController {
             require_domain: false,
             allowed: None,
             ip: None,
+            panic_ip: false,
             decides: Cell::new(0),
             ip_decides: Cell::new(0),
             completes: Cell::new(0),
@@ -143,13 +151,15 @@ impl Controller for TestController {
         _now: Duration,
     ) -> Option<IpFlowDecision> {
         self.ip_decides.set(self.ip_decides.get() + 1);
+        if self.panic_ip {
+            panic!("test-only IPv4 policy panic");
+        }
         let (expected, decision) = self.ip.as_ref()?;
         if *expected != ip {
             return None;
         }
-        let key = DomainName::parse(&adpi_core::ip_rule_key(ip)).expect("synthetic key is valid");
         Some(IpFlowDecision {
-            key,
+            key: adpi_core::RuleKey::ipv4(ip),
             decision: decision.clone(),
         })
     }
@@ -3517,5 +3527,48 @@ fn sni_wins_over_an_ipv4_rule() {
         pipeline.controller().ip_decisions(),
         0,
         "a present SNI must be decided before the IPv4 fallback"
+    );
+}
+
+#[test]
+fn a_panicking_ip_policy_fails_open_with_full_cleanup() {
+    let syn = generate::tcp_packet(80, 0, 0x02, b"");
+    let input = generate::tcp_packet(80, 1, 0x18, b"GET / HTTP/1.1\r\n\r\n");
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::always(Decision::Direct).ip_panic());
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(syn.clone())
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(input.clone()),
+        "a panicking IP policy must forward the original packet"
+    );
+    assert_eq!(pipeline.sink().sent(), &[syn, input]);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_POLICY_PANIC), 1);
+    assert_eq!(
+        pipeline.controller().completes(),
+        1,
+        "the IP panic path must release the flow pin"
+    );
+    let events = pipeline.controller().events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.reason.as_deref() == Some(REASON_POLICY_PANIC))
+            .count(),
+        1,
+        "the IP panic path must record a policy_panic decision"
     );
 }

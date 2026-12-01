@@ -330,6 +330,7 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
         false,
         vec![DomainSelectionView {
             domain: "example.com".to_owned(),
+            ipv4: None,
             active_strategy: Some("tls_split".to_owned()),
             last_switch_reason: Some("sustained_advantage".to_owned()),
             switches: 2,
@@ -827,6 +828,7 @@ fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
         let domains = (0..count)
             .map(|index| DomainSelectionView {
                 domain: format!("{index:04}-{long_suffix}.example.com"),
+                ipv4: None,
                 active_strategy: Some("tls_split".to_owned()),
                 last_switch_reason: Some("sustained_advantage".to_owned()),
                 switches: 1,

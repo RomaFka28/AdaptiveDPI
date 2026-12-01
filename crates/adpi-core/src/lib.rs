@@ -44,10 +44,7 @@ pub use metric_names::{
 };
 pub use pipeline::{Pipeline, PipelineError, SinkDelivery};
 pub use resolver::InMemoryResolver;
-pub use rules::{
-    ip_from_rule_key, ip_rule_key, DomainExclusion, RuleCandidates, RuleIndex, SuffixRule,
-    IP_RULE_KEY_PREFIX,
-};
+pub use rules::{DomainExclusion, RuleCandidates, RuleIndex, RuleKey, SuffixRule};
 pub use scoring::{
     AttemptOutcome, StrategyScore, LATENCY_BUDGET, LATENCY_PENALTY_WEIGHT, MIN_SCORE_SAMPLES,
     WILSON_Z,

@@ -62,6 +62,7 @@ use crate::metric_names::{
     ADAPTER_FAIL_OPEN_METRIC, HANDSHAKE_FAILURE_METRIC, HANDSHAKE_LATENCY_METRIC,
     HANDSHAKE_SUCCESS_METRIC,
 };
+use crate::rules::RuleKey;
 use crate::traits::{
     Clock, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics, PacketSink,
     PacketSource,
@@ -223,7 +224,11 @@ struct PendingHandshake {
     first_seen: Duration,
     /// Момент последнего пакета pinned-потока.
     last_seen: Duration,
-    domain: DomainName,
+    /// Ключ состояния селектора, зафиксированный вместе с pin.
+    ///
+    /// Variant distinguishes a real domain from an IPv4 rule, so a late
+    /// outcome can never be applied to a same-named domain.
+    key: RuleKey,
     strategy: StrategyId,
     /// Наблюдается ли handshake. Только TLS: HTTP pin сохраняет прежнюю
     /// семантику без ServerHello и без timeout-исхода.
@@ -239,7 +244,7 @@ struct PendingHandshake {
 impl PendingHandshake {
     fn new(
         now: Duration,
-        domain: DomainName,
+        key: RuleKey,
         strategy: StrategyId,
         observes: bool,
         client_hello: Option<ClientHelloId>,
@@ -248,7 +253,7 @@ impl PendingHandshake {
         Self {
             first_seen: now,
             last_seen: now,
-            domain,
+            key,
             strategy,
             observes,
             client_hello,
@@ -797,9 +802,9 @@ where
         }
         self.observe(HANDSHAKE_LATENCY_METRIC, latency);
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.controller.record_outcome_with_probe(
+            self.controller.record_outcome_for_key_with_probe(
                 &flow,
-                &pending.domain,
+                &pending.key,
                 &pending.strategy,
                 outcome,
                 latency,
@@ -1206,16 +1211,25 @@ where
             })) {
                 Ok(decision) => ip_decision = decision,
                 Err(_) => {
-                    // A panicking policy must not delay or lose the packet.
-                    let result = self.forward(packet);
-                    self.count_fail_open(REASON_POLICY_PANIC, result.is_ok());
-                    return result;
+                    // Same contract as the domain decide_at panic: release the
+                    // pin, drop the pending handshake, forward the original and
+                    // record the policy_panic decision. The key is known from
+                    // the destination even though the decision never returned.
+                    let rule_key = RuleKey::ipv4(view.ipv4().dst);
+                    let domain = rule_key.display_domain();
+                    return self.fail_open_direct(&key, &domain, None, REASON_POLICY_PANIC, packet);
                 }
             }
         }
-        let (domain, ip_decision) = match (domain, ip_decision) {
-            (Some(domain), _) => (domain, None),
-            (None, Some(ip_decision)) => (ip_decision.key, Some(ip_decision.decision)),
+        let (domain, rule_key, ip_decision) = match (domain, ip_decision) {
+            (Some(domain), _) => {
+                let rule_key = RuleKey::domain(domain.clone());
+                (domain, rule_key, None)
+            }
+            (None, Some(ip_decision)) => {
+                let domain = ip_decision.key.display_domain();
+                (domain, ip_decision.key.clone(), Some(ip_decision.decision))
+            }
             (None, None) => return self.forward(packet),
         };
         if ip_decision.is_none() && update != FlowUpdate::Classified {
@@ -1423,7 +1437,7 @@ where
             key,
             PendingHandshake::new(
                 started,
-                domain.clone(),
+                rule_key,
                 strategy_id.clone(),
                 key.dst_port == TLS_PORT,
                 client_hello,

@@ -7,41 +7,89 @@
 //! 33 probes). Exclusions are compiled into the same indexes, so an exclude
 //! removes a candidate regardless of file order.
 //!
-//! # Synthetic keys for IP rules
+//! # Selector state keys
 //!
 //! A flow whose domain is unknown but whose destination IPv4 is known is
 //! matched through [`RuleCandidates::candidates_for_ip`]. Its selector state
-//! uses one stable synthetic key, `ip-<address>` (for example
-//! `ip-203.0.113.7`), so pins, breaker history and status all refer to the
-//! same address. The `ip-` prefix is reserved for this purpose: DNS names are
-//! never rewritten into it, and status shows the key with its address.
+//! uses [`RuleKey::Ipv4`], so it can never share a `DomainState` with a real
+//! DNS name. In particular, a client-controlled SNI such as
+//! `ip-203.0.113.7` is an ordinary [`RuleKey::Domain`] and is matched only
+//! by domain rules. The `ip-<address>` string exists solely as a display
+//! label for status and audit; it is never parsed back into a state key.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::net::Ipv4Addr;
 
 use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 
-/// Prefix of the synthetic selector key used for IPv4 rule matches.
-pub const IP_RULE_KEY_PREFIX: &str = "ip-";
-
-/// Returns the stable synthetic selector key for an IPv4 address.
-#[must_use]
-pub fn ip_rule_key(ip: Ipv4Addr) -> String {
-    format!("{IP_RULE_KEY_PREFIX}{ip}")
+/// Stable identity of one selector state entry.
+///
+/// The variant is part of the identity: a domain that happens to look like an
+/// IPv4 display label is still [`RuleKey::Domain`], so it never shares
+/// scores, breakers, the current strategy or a probe with an IPv4 rule.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RuleKey {
+    /// State selected by an exact or leading-wildcard domain rule.
+    Domain(DomainName),
+    /// State selected by an IPv4 CIDR rule.
+    Ipv4(Ipv4Addr),
 }
 
-/// Parses a synthetic selector key back into an IPv4 address.
-///
-/// Returns None for every ordinary DNS name, so a real domain never selects an
-/// IP rule by accident unless the operator configured the reserved `ip-`
-/// shape as a literal domain.
-#[must_use]
-pub fn ip_from_rule_key(domain: &DomainName) -> Option<Ipv4Addr> {
-    domain
-        .as_str()
-        .strip_prefix(IP_RULE_KEY_PREFIX)?
-        .parse()
-        .ok()
+impl RuleKey {
+    /// Builds a domain key.
+    #[must_use]
+    pub fn domain(domain: DomainName) -> Self {
+        Self::Domain(domain)
+    }
+
+    /// Builds an IPv4 key.
+    #[must_use]
+    pub const fn ipv4(ip: Ipv4Addr) -> Self {
+        Self::Ipv4(ip)
+    }
+
+    /// Returns the domain, when this key belongs to a domain rule.
+    #[must_use]
+    pub const fn as_domain(&self) -> Option<&DomainName> {
+        match self {
+            Self::Domain(domain) => Some(domain),
+            Self::Ipv4(_) => None,
+        }
+    }
+
+    /// Returns the address, when this key belongs to an IPv4 rule.
+    #[must_use]
+    pub const fn as_ipv4(&self) -> Option<Ipv4Addr> {
+        match self {
+            Self::Domain(_) => None,
+            Self::Ipv4(ip) => Some(*ip),
+        }
+    }
+
+    /// Returns the display label used by status and audit.
+    ///
+    /// An IPv4 key renders as `ip-<address>`. The label is display-only: a
+    /// real domain may have exactly the same text, and status distinguishes
+    /// the two with its additive `ipv4` field.
+    #[must_use]
+    pub fn display_domain(&self) -> DomainName {
+        match self {
+            Self::Domain(domain) => domain.clone(),
+            Self::Ipv4(ip) => {
+                DomainName::parse(&format!("ip-{ip}")).expect("IPv4 display label is a valid name")
+            }
+        }
+    }
+}
+
+impl fmt::Display for RuleKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Domain(domain) => f.write_str(domain.as_str()),
+            Self::Ipv4(ip) => write!(f, "ip-{ip}"),
+        }
+    }
 }
 
 /// One per-rule exclusion compiled from an exact or leading-wildcard pattern.
@@ -319,13 +367,16 @@ impl RuleCandidates {
 
     /// Returns the candidates for a selector state key.
     ///
-    /// Ordinary domains use the domain indexes; a synthetic `ip-<address>`
-    /// key also consults the IPv4 index so status reconciliation keeps state
-    /// created by an IP rule.
+    /// The key variant selects the index: [`RuleKey::Domain`] uses exact and
+    /// wildcard rules, [`RuleKey::Ipv4`] uses the CIDR index. A domain that
+    /// looks like an IP display label is therefore never matched by an IPv4
+    /// rule.
     #[must_use]
-    pub fn candidates_for_rule_key(&self, domain: &DomainName) -> Option<&[StrategyId]> {
-        self.candidates_for(domain)
-            .or_else(|| ip_from_rule_key(domain).and_then(|ip| self.candidates_for_ip(ip)))
+    pub fn candidates_for_rule_key(&self, key: &RuleKey) -> Option<&[StrategyId]> {
+        match key {
+            RuleKey::Domain(domain) => self.candidates_for(domain),
+            RuleKey::Ipv4(ip) => self.candidates_for_ip(*ip),
+        }
     }
 
     /// Returns the number of exact allow rules.
@@ -390,9 +441,7 @@ mod tests {
 
     use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 
-    use super::{
-        ip_from_rule_key, ip_rule_key, DomainExclusion, RuleCandidates, RuleIndex, SuffixRule,
-    };
+    use super::{DomainExclusion, RuleCandidates, RuleIndex, RuleKey, SuffixRule};
 
     fn domain(name: &str) -> DomainName {
         DomainName::parse(name).expect("valid test domain")
@@ -566,11 +615,9 @@ mod tests {
     }
 
     #[test]
-    fn ip_rule_keys_round_trip_and_do_not_parse_as_domains() {
+    fn ip_keys_never_share_candidates_with_ip_shaped_domains() {
         let ip: Ipv4Addr = "203.0.113.7".parse().expect("valid IPv4");
-        let key = domain(&ip_rule_key(ip));
-        assert_eq!(ip_from_rule_key(&key), Some(ip));
-        assert_eq!(ip_from_rule_key(&domain("example.com")), None);
+        let ip_shaped = domain("ip-203.0.113.7");
 
         let rules = RuleCandidates::new(exact(&[]), {
             let mut index = RuleIndex::default();
@@ -581,8 +628,34 @@ mod tests {
             index
         });
         assert_eq!(
-            rules.candidates_for_rule_key(&domain("ip-203.0.113.7")),
+            rules.candidates_for_rule_key(&RuleKey::Ipv4(ip)),
             Some(candidates(&["ip"]).as_slice())
+        );
+        assert_eq!(
+            rules.candidates_for_rule_key(&RuleKey::Domain(ip_shaped.clone())),
+            None,
+            "an IPv4 display-shaped domain must not reach the CIDR index"
+        );
+        assert_eq!(RuleKey::Ipv4(ip).display_domain(), ip_shaped);
+        assert_eq!(RuleKey::Ipv4(ip).as_ipv4(), Some(ip));
+        assert!(RuleKey::Domain(ip_shaped.clone()).as_ipv4().is_none());
+        assert_eq!(
+            RuleKey::Domain(ip_shaped.clone()).as_domain(),
+            Some(&ip_shaped)
+        );
+
+        let exact_rules = RuleCandidates::new(
+            exact(&[("ip-203.0.113.7", &["domain"])]),
+            RuleIndex::default(),
+        );
+        assert_eq!(
+            exact_rules.candidates_for_rule_key(&RuleKey::Domain(ip_shaped)),
+            Some(candidates(&["domain"]).as_slice())
+        );
+        assert_eq!(
+            exact_rules.candidates_for_rule_key(&RuleKey::Ipv4(ip)),
+            None,
+            "the domain rule must not decide an IPv4 key"
         );
     }
 

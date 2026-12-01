@@ -15,7 +15,7 @@ use adpi_core::{
     SelectionPolicy, Selector, SelectorController, StrategyScore, SwitchBudget, DEFAULT_HYSTERESIS,
     LATENCY_BUDGET, MIN_SCORE_SAMPLES, WILSON_Z,
 };
-use adpi_core::{RuleCandidates, RuleIndex};
+use adpi_core::{RuleCandidates, RuleIndex, RuleKey};
 use adpi_model::{Decision, DomainName, FlowKey, Ipv4Cidr, Protocol, StrategyId};
 
 fn domain(name: &str) -> DomainName {
@@ -2509,7 +2509,11 @@ fn selector_controller_decides_an_ipv4_flow_with_a_synthetic_key() {
             Duration::ZERO,
         )
         .expect("the /32 rule matches");
-    assert_eq!(first.key.as_str(), "ip-203.0.113.7");
+    assert_eq!(
+        first.key,
+        RuleKey::Ipv4("203.0.113.7".parse().expect("IPv4"))
+    );
+    assert_eq!(first.key.display_domain().as_str(), "ip-203.0.113.7");
     assert_eq!(first.decision, Decision::Apply(strategy("host")));
     assert_eq!(
         controller
@@ -2583,4 +2587,71 @@ fn selector_controller_reconciles_state_created_by_a_suffix_rule() {
         Decision::Apply(strategy("renamed")),
         "the new suffix candidate is used"
     );
+}
+
+#[test]
+fn an_ip_shaped_domain_and_ipv4_rule_never_share_state() {
+    let ip: Ipv4Addr = "203.0.113.7".parse().expect("IPv4");
+    let ip_shaped = domain("ip-203.0.113.7");
+    let mut index = RuleIndex::default();
+    index.insert_ipv4(
+        Ipv4Cidr::parse("203.0.113.0/24").expect("canonical CIDR"),
+        vec![strategy("cidr")],
+    );
+    let mut exact = BTreeMap::new();
+    exact.insert(ip_shaped.clone(), vec![strategy("domain")]);
+    let rules = RuleCandidates::new(exact, index);
+    let mut controller = SelectorController::with_rules(SelectionPolicy::default(), rules.clone());
+
+    assert_eq!(
+        controller.decide_at(&flow(380), Some(&ip_shaped), Duration::ZERO),
+        Decision::Apply(strategy("domain"))
+    );
+    let ip_decision = controller
+        .decide_ip(&flow(381), ip, Duration::ZERO)
+        .expect("the CIDR rule matches");
+    assert_eq!(ip_decision.key, RuleKey::Ipv4(ip));
+    assert_eq!(ip_decision.decision, Decision::Apply(strategy("cidr")));
+
+    let domain_state = controller.domain_state(&ip_shaped).expect("domain state");
+    let ip_state = controller.ipv4_state(ip).expect("IPv4 state");
+    assert_eq!(domain_state.current(), Some(&strategy("domain")));
+    assert_eq!(ip_state.current(), Some(&strategy("cidr")));
+    assert_ne!(domain_state, ip_state, "the states must not be shared");
+
+    controller.record_failure(
+        &flow(380),
+        &ip_shaped,
+        &strategy("domain"),
+        millis(1),
+        Duration::from_secs(1),
+    );
+    assert!(
+        controller
+            .ipv4_state(ip)
+            .expect("IPv4 state remains")
+            .score(&strategy("domain"))
+            .is_none(),
+        "a domain outcome must not enter the IPv4 state"
+    );
+
+    controller.replace_rules(SelectionPolicy::default(), rules, Duration::from_secs(2));
+    assert!(
+        controller.domain_state(&ip_shaped).is_some(),
+        "reconciliation must keep the domain state"
+    );
+    assert!(
+        controller.ipv4_state(ip).is_some(),
+        "reconciliation must keep the IPv4 state"
+    );
+
+    let status = controller.selection_status();
+    let rows: Vec<_> = status
+        .domains
+        .iter()
+        .filter(|row| row.domain == ip_shaped)
+        .collect();
+    assert_eq!(rows.len(), 2, "both states stay visible in status");
+    assert!(rows.iter().any(|row| row.ipv4 == Some(ip)));
+    assert!(rows.iter().any(|row| row.ipv4.is_none()));
 }

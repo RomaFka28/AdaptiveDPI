@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use adpi_model::{AuditEvent, ConfigVersion, Decision, DomainName, FlowKey, PacketRecord};
 
+use crate::rules::RuleKey;
+
 /// Источник захваченных пакетов.
 ///
 /// Ok(None) означает штатное завершение источника; ошибка означает сбой
@@ -142,14 +144,14 @@ pub struct FlowProbeOwnership {
 
 /// Решение для потока, у которого известен только IPv4 назначения.
 ///
-/// Поле `key` — стабильный ключ состояния селектора. Для IPv4-правила это
-/// синтетический `ip-<address>` (например `ip-203.0.113.7`), поэтому pin,
-/// breaker и status относятся к одному адресу. Такой ключ не выдаётся за
-/// домен из SNI или Host: pipeline передаёт его только в селектор.
+/// `key` — [`RuleKey::Ipv4`], отдельный вариант ключа состояния. Клиентский
+/// SNI или Host, который выглядит как `ip-<address>`, остаётся
+/// [`RuleKey::Domain`] и не делит с правилом по адресу оценки, breaker'ы,
+/// текущую стратегию или pin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IpFlowDecision {
     /// Стабильный ключ состояния селектора для этого IPv4.
-    pub key: DomainName,
+    pub key: RuleKey,
     /// Решение селектора по CIDR-правилам.
     pub decision: Decision,
 }
@@ -264,5 +266,29 @@ pub trait Controller {
         _ownership: FlowProbeOwnership,
     ) {
         self.record_outcome(flow, domain, strategy, outcome, latency, now);
+    }
+
+    /// Records a handshake outcome for the exact selector key.
+    ///
+    /// The pipeline captures the key together with the pin, so an outcome for
+    /// an IPv4 rule can never be applied to a same-named domain. The default
+    /// delegates domain keys to [Controller::record_outcome_with_probe] and
+    /// ignores IPv4 keys, preserving custom controllers that predate IP rules.
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_for_key_with_probe(
+        &mut self,
+        flow: &FlowKey,
+        key: &RuleKey,
+        strategy: &adpi_model::StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        ownership: FlowProbeOwnership,
+    ) {
+        if let RuleKey::Domain(domain) = key {
+            self.record_outcome_with_probe(
+                flow, domain, strategy, outcome, latency, now, ownership,
+            );
+        }
     }
 }

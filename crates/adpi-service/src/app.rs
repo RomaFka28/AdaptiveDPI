@@ -266,6 +266,7 @@ impl DataPathStatus for DataPathControl {
                 .into_iter()
                 .map(|domain| DomainSelectionView {
                     domain: domain.domain.as_str().to_owned(),
+                    ipv4: domain.ipv4.map(|ip| ip.to_string()),
                     active_strategy: domain
                         .active_strategy
                         .map(|strategy| strategy.as_str().to_owned()),
@@ -767,8 +768,12 @@ pub struct SelectionView {
 /// One domain's active strategy and last switch reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainSelectionView {
-    /// Canonical domain name.
+    /// Canonical domain name, or the `ip-<address>` display label for an IPv4
+    /// rule.
     pub domain: String,
+    /// IPv4 address when the row was created by a CIDR rule, additive to the
+    /// pre-existing `domain` field.
+    pub ipv4: Option<String>,
     /// Active strategy; None means direct or not selected yet.
     pub active_strategy: Option<String>,
     /// Machine label of the last adaptive switch reason.
@@ -802,6 +807,7 @@ impl SelectionView {
         let mut used = 0_usize;
         for domain in self.domains.drain(..) {
             let cost = domain.domain.len()
+                + domain.ipv4.as_deref().map_or(0, str::len)
                 + domain.active_strategy.as_deref().map_or(0, str::len)
                 + domain.last_switch_reason.as_deref().map_or(0, str::len)
                 + 96;
@@ -827,6 +833,7 @@ impl SelectionView {
                 .iter()
                 .map(|domain| json!({
                     "domain": domain.domain,
+                    "ipv4": domain.ipv4,
                     "active_strategy": domain.active_strategy,
                     "last_switch_reason": domain.last_switch_reason,
                     "switches": domain.switches,
@@ -1751,6 +1758,7 @@ impl App for ServiceApp {
                 .into_iter()
                 .map(|domain| SelectionDomainCheck {
                     domain: domain.domain,
+                    ipv4: domain.ipv4,
                     active_strategy: domain.active_strategy,
                     last_switch_reason: domain.last_switch_reason,
                     switches: domain.switches,
@@ -2092,6 +2100,7 @@ mod tests {
             true,
             vec![DomainSelectionView {
                 domain: "example.com".to_owned(),
+                ipv4: None,
                 active_strategy: Some("tls_split".to_owned()),
                 last_switch_reason: None,
                 switches: 0,
