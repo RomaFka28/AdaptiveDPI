@@ -31,7 +31,7 @@ pub use classify::{
     DomainMatch, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
 pub use decision::{
-    PipelineConfig, PipelineStep, DEFAULT_HANDSHAKE_CAPACITY, MAX_FLOW_CAPACITY,
+    PipelineConfig, PipelineStep, DEFAULT_HANDSHAKE_CAPACITY, MAX_DATA_PACKETS, MAX_FLOW_CAPACITY,
     MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL,
 };
 pub use domain_state::DomainState;

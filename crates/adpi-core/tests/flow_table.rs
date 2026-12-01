@@ -90,6 +90,32 @@ fn client_hello(host: &str) -> Vec<u8> {
 }
 
 #[test]
+fn data_packet_counter_is_monotonic_and_ignores_empty_segments() {
+    let clock = FakeClock::new();
+    let mut table = table(4, 30);
+    let key = flow(TLS_PORT);
+    let entry = table
+        .get_or_create(key, clock.now())
+        .expect("capacity is available");
+
+    assert_eq!(entry.data_packets(), 0);
+    assert_eq!(
+        entry.observe_data_packet(0),
+        0,
+        "an ACK without payload is not a data packet"
+    );
+    assert_eq!(entry.observe_data_packet(300), 1);
+    assert_eq!(entry.observe_syn(7), FlowUpdate::Unchanged);
+    assert_eq!(
+        entry.observe_data_packet(1),
+        2,
+        "a SYN must not reset the counter mid-flow"
+    );
+    assert_eq!(entry.observe_data_packet(1), 3);
+    assert_eq!(entry.data_packets(), 3);
+}
+
+#[test]
 fn new_flow_is_tracked_and_disappears_after_the_ttl() {
     let clock = FakeClock::new();
     let mut table = table(4, 30);

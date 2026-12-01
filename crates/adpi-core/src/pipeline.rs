@@ -359,6 +359,11 @@ pub const METRIC_CLOCK_ERRORS: &str = "pipeline.clock_errors";
 pub const METRIC_PARSE_ERRORS: &str = "pipeline.parse_errors";
 /// Счётчик пакетов, отправленных direct из-за sticky-решения потока.
 pub const METRIC_STICKY_DIRECT: &str = "pipeline.sticky_direct";
+/// Счётчик пакетов, отправленных direct после исчерпания лимита осмотра.
+///
+/// Сюда попадают только сегменты уже решённого потока (`max_data_packets` > 0):
+/// классификация, resolver, controller и стратегия для них не вызываются.
+pub const METRIC_FAST_DIRECT: &str = "pipeline.fast_direct";
 /// Счётчик переполнения таблицы потоков.
 pub const METRIC_FLOW_OVERFLOW: &str = "pipeline.flow_overflow";
 /// Счётчик превышений бюджета классификации.
@@ -1111,6 +1116,15 @@ where
             self.reset_reused_flow(&key, tcp.header.seq.wrapping_add(1), started);
         }
 
+        let payload = tcp.payload;
+        // Ограниченный осмотр потока: после лимита решённый поток уходит
+        // direct без классификации, resolver, controller и стратегии. Ноль
+        // отключает ветку и сохраняет прежнее поведение байт-в-байт.
+        if self.cutoff_allows_fast_direct(&key, tcp.header.flags, payload.len(), started) {
+            self.increment(METRIC_FAST_DIRECT, 1);
+            return self.forward(packet);
+        }
+
         if let Some(sticky) = self.direct_flows.get(&key).copied() {
             if sticky.until > started {
                 self.increment(METRIC_STICKY_DIRECT, 1);
@@ -1119,7 +1133,6 @@ where
             self.direct_flows.remove(&key);
         }
 
-        let payload = tcp.payload;
         if self.pending_handshakes.contains_key(&key) {
             let retransmit = self
                 .pending_handshakes
@@ -1587,6 +1600,52 @@ where
         self.flows.remove(key);
         self.direct_flows.remove(key);
         self.increment(METRIC_FLOW_REUSE, 1);
+    }
+
+    /// Проверяет, можно ли отправить сегмент уже решённого потока direct.
+    ///
+    /// Счётчик осмотра растёт только при ненулевом `max_data_packets`: ноль
+    /// сохраняет прежнее поведение и не трогает таблицу потоков. Быстрый путь
+    /// запрещён для SYN и сегментов без payload: управление соединением и
+    /// первый ClientHello/HTTP head обязаны пройти обычную обработку.
+    ///
+    /// Поток допускается на быстрый путь только когда решение уже принято
+    /// (известная классификация или sticky-direct) и не осталось работы по
+    /// наблюдению: незавершённая пересборка ClientHello и ожидаемое
+    /// TLS-свидетельство ServerHello/RST требуют прежней ветки. HTTP-pin
+    /// ничего не наблюдает (`observes == false`), поэтому он быстрый путь не
+    /// блокирует. Любое недостающее состояние оставляет пакет на обычном пути:
+    /// лимит никогда не отменяет fail-open и не меняет байты.
+    fn cutoff_allows_fast_direct(
+        &mut self,
+        key: &FlowKey,
+        flags: u8,
+        payload_len: usize,
+        now: Duration,
+    ) -> bool {
+        let limit = self.config.max_data_packets;
+        if limit == 0 || payload_len == 0 || flags & TCP_FLAG_SYN != 0 {
+            return false;
+        }
+        let Some(entry) = self.flows.get_or_create(*key, now) else {
+            return false;
+        };
+        let counted = entry.observe_data_packet(payload_len);
+        if counted <= limit {
+            return false;
+        }
+        let settled = entry.is_classified()
+            || self
+                .direct_flows
+                .get(key)
+                .is_some_and(|sticky| sticky.until > now);
+        if !settled || entry.has_pending_handshake() {
+            return false;
+        }
+        !self
+            .pending_handshakes
+            .get(key)
+            .is_some_and(|pending| pending.observes)
     }
 
     /// Отправляет direct после паники policy/transform или недоступного

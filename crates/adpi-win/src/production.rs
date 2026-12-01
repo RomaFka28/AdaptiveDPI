@@ -1626,11 +1626,13 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
     let rule_index = build_rule_index(&bundle.domains, &strategies, &mut skipped_rules);
     Ok(RuntimePolicy {
         pipeline: PipelineConfig {
-            // The only pipeline field with an exact configuration counterpart.
-            // Flow capacity and TTL keep their documented defaults: queue
-            // capacity and queue wait are driver-queue limits, not flow-table
-            // limits, and mapping them here would silently change semantics.
+            // The only pipeline fields with an exact configuration
+            // counterpart. Flow capacity and TTL keep their documented
+            // defaults: queue capacity and queue wait are driver-queue limits,
+            // not flow-table limits, and mapping them here would silently
+            // change semantics.
             handshake_budget: Duration::from_micros(service.limits.handshake_budget_micros),
+            max_data_packets: service.limits.max_data_packets,
             strategies,
             ..PipelineConfig::default()
         },
@@ -2383,8 +2385,31 @@ impl AdapterHandle for SinkAdapter {
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_domain, selection_policy};
-    use adpi_config::ServiceConfig;
+    use super::{build_runtime_policy, exact_domain, selection_policy};
+    use adpi_config::{ConfigBundle, ServiceConfig};
+
+    #[test]
+    fn runtime_policy_carries_the_flow_cutoff_limit() {
+        let mut service = ServiceConfig::default();
+        service.limits.max_data_packets = 7;
+        let bundle = ConfigBundle {
+            service,
+            domains: Vec::new(),
+            strategies: Vec::new(),
+        };
+
+        let policy = build_runtime_policy(&bundle).expect("the default policy builds");
+
+        assert_eq!(
+            policy.pipeline.max_data_packets, 7,
+            "the configured cutoff must reach the pipeline"
+        );
+        assert_eq!(
+            ServiceConfig::default().limits.max_data_packets,
+            0,
+            "the shipped default keeps the cutoff disabled"
+        );
+    }
 
     #[test]
     fn wildcard_patterns_are_not_exact_domains() {

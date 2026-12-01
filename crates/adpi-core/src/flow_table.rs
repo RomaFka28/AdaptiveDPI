@@ -77,6 +77,7 @@ pub struct FlowEntry {
     first_seen: Duration,
     last_seen: Duration,
     segments: u64,
+    data_packets: u32,
     classification: Option<Classification>,
     /// Sequence number первого байта данных (ISN+1); None до наблюдения SYN.
     origin: Option<u32>,
@@ -91,6 +92,7 @@ impl FlowEntry {
             first_seen: now,
             last_seen: now,
             segments: 0,
+            data_packets: 0,
             classification: None,
             origin: None,
             handshake: HandshakeBuffer::new(),
@@ -119,6 +121,25 @@ impl FlowEntry {
     #[must_use]
     pub const fn segments(&self) -> u64 {
         self.segments
+    }
+
+    /// Учитывает клиентский TCP-сегмент с payload и возвращает счётчик.
+    ///
+    /// Счётчик монотонно растёт в пределах одной записи потока: SYN/FIN/RST
+    /// не сбрасывают его, а новый пятикортеж начинается с новой записи
+    /// (reset_reused_flow удаляет старую). Пустой payload не считается
+    /// данными. Насыщение на `u32::MAX` защищает долгий поток от переполнения.
+    pub fn observe_data_packet(&mut self, payload_len: usize) -> u32 {
+        if payload_len > 0 {
+            self.data_packets = self.data_packets.saturating_add(1);
+        }
+        self.data_packets
+    }
+
+    /// Возвращает число клиентских сегментов с payload.
+    #[must_use]
+    pub const fn data_packets(&self) -> u32 {
+        self.data_packets
     }
 
     /// Возвращает сохранённую классификацию, если она уже есть.

@@ -152,6 +152,13 @@ pub struct LimitsConfig {
     pub min_dwell_seconds: u64,
     /// Time budget for classifying one handshake packet.
     pub handshake_budget_micros: u64,
+    /// Maximum client TCP segments with payload inspected per flow.
+    ///
+    /// Missing in older service.toml files: zero keeps the previous behaviour
+    /// (every segment is classified and decided) and stays parseable on
+    /// upgrade. Validation rejects values above 4096.
+    #[serde(default)]
+    pub max_data_packets: u32,
 }
 
 impl Default for LimitsConfig {
@@ -164,6 +171,7 @@ impl Default for LimitsConfig {
             max_probes_per_domain_per_hour: default_max_probes_per_domain_per_hour(),
             min_dwell_seconds: 60,
             handshake_budget_micros: 5_000,
+            max_data_packets: 0,
         }
     }
 }

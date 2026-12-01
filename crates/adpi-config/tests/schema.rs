@@ -30,6 +30,7 @@ max_switches_per_domain_per_hour = 6
 max_probes_per_domain_per_hour = 12
 min_dwell_seconds = 60
 handshake_budget_micros = 5000
+max_data_packets = 0
 
 [limits.updates]
 mode = "automatic"
@@ -134,6 +135,10 @@ fn default_service_config_is_safe() {
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);
     assert_eq!(service.limits.max_probes_per_domain_per_hour, 12);
+    assert_eq!(
+        service.limits.max_data_packets, 0,
+        "the cutoff is off by default and keeps the previous behaviour"
+    );
     assert!(service.filter.ipv4);
     assert!(service.filter.tcp);
     assert!(!service.filter.ipv6);
@@ -287,6 +292,11 @@ fn invalid_thresholds_are_rejected() {
             "handshake_budget_micros = 50001",
             "limits.handshake_budget_micros",
         ),
+        (
+            "max_data_packets = 0",
+            "max_data_packets = 4097",
+            "limits.max_data_packets",
+        ),
         ("failures = 3", "failures = 0", "breaker.failures"),
         ("failures = 3", "failures = 21", "breaker.failures"),
         (
@@ -317,6 +327,19 @@ fn invalid_thresholds_are_rejected() {
         let error = validate_bundle(&bundle).unwrap_err();
         assert_issue(&error, ValidationCode::ThresholdOutOfRange, field);
     }
+}
+
+#[test]
+fn missing_max_data_packets_keeps_the_cutoff_disabled() {
+    let legacy = SERVICE.replace("max_data_packets = 0\n", "");
+    assert_ne!(legacy, SERVICE, "the fixture must contain the cutoff field");
+
+    let bundle = bundle_with_service(&legacy);
+    assert_eq!(
+        bundle.service.limits.max_data_packets, 0,
+        "an older service.toml must keep parsing with the cutoff off"
+    );
+    validate_bundle(&bundle).expect("omitting the cutoff must stay valid");
 }
 
 #[test]
