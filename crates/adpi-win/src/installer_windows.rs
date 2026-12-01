@@ -75,7 +75,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
     REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
@@ -85,13 +85,18 @@ use windows_sys::Win32::System::WindowsProgramming::{
     DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN,
 };
 
+use windows_service::service::{Service, ServiceAccess};
+use windows_service::service_manager::ServiceManager;
+
 use crate::installer::{
     valid_install_id, validated_owner_sid, CONFIG_FILES, INSTALL_RECORD_FILE, OWNER_SID_FILE,
-    SERVICE_BINARY_FILE,
+    SERVICE_BINARY_FILE, WINDIVERT_DRIVER_SERVICE_NAME,
 };
 use crate::owner_file::{read_owner_sid, OwnerFilePolicy};
-use crate::service_manager::{Scm, ServiceControlError};
-use crate::service_manager_windows::WindowsScm;
+use crate::service_manager::{Scm, ServiceControlError, ServiceState, SERVICE_WAIT_TIMEOUT};
+use crate::service_manager_windows::{
+    map_scm_error, map_service_state, ServiceManagerAccess, WindowsScm,
+};
 
 pub use crate::owner_file::MAX_OWNER_SID_BYTES;
 pub use windows_sys::Win32::System::Registry::{REG_CREATED_NEW_KEY, REG_OPENED_EXISTING_KEY};
@@ -615,6 +620,31 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
         unregister_event_log_source(install_root, install_id)
     }
 
+    fn detach_windivert_driver(&self, install_root: &Path) -> Result<(), ServiceControlError> {
+        // A reparse point cannot prove which file the driver maps, so the
+        // driver is left alone. A missing file is different: the service may
+        // still be registered to this install's path after a partial attempt,
+        // and the path comparison below is the ownership proof.
+        let sys = install_root.join(WINDIVERT_SYS_FILE);
+        match std::fs::symlink_metadata(&sys) {
+            Ok(metadata)
+                if !metadata.is_file()
+                    || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 =>
+            {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(()),
+        }
+        crate::installer::detach_owned_windivert_driver(
+            &WindowsWindivertDriver,
+            install_root,
+            |name| std::env::var(name).ok(),
+            SERVICE_WAIT_TIMEOUT,
+        )
+    }
+
     fn prepare_windivert(&self, staging_parent: &Path) -> Result<(), ServiceControlError> {
         let Some(config) = &self.windivert else {
             return Ok(());
@@ -713,6 +743,79 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
     fn data_root_extra_entries(&self) -> &'static [&'static str] {
         windivert_data_root_file_names()
     }
+}
+
+/// Registry value of the WinDivert driver service that names its SYS file.
+const WINDIVERT_IMAGE_PATH_VALUE: &str = "ImagePath";
+
+/// SCM and registry backend of [crate::installer::WindivertDriver].
+struct WindowsWindivertDriver;
+
+impl crate::installer::WindivertDriver for WindowsWindivertDriver {
+    fn image_path(&self) -> Result<Option<String>, ServiceControlError> {
+        read_windivert_image_path()
+    }
+
+    fn query(&self) -> Result<ServiceState, ServiceControlError> {
+        let status = windivert_driver_service(ServiceAccess::QUERY_STATUS)?
+            .query_status()
+            .map_err(map_scm_error)?;
+        Ok(map_service_state(status.current_state))
+    }
+
+    fn stop(&self) -> Result<(), ServiceControlError> {
+        windivert_driver_service(ServiceAccess::STOP)?
+            .stop()
+            .map(|_status| ())
+            .map_err(map_scm_error)
+    }
+
+    fn delete(&self) -> Result<(), ServiceControlError> {
+        windivert_driver_service(ServiceAccess::DELETE)?
+            .delete()
+            .map_err(map_scm_error)
+    }
+}
+
+/// Opens the WinDivert driver service with just the rights one operation
+/// needs.
+fn windivert_driver_service(access: ServiceAccess) -> Result<Service, ServiceControlError> {
+    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(map_scm_error)?
+        .open_service(WINDIVERT_DRIVER_SERVICE_NAME, access)
+        .map_err(map_scm_error)
+}
+
+/// Reads the driver service `ImagePath` without changing anything.
+///
+/// A missing key, a missing value, a value of another type and any access
+/// failure are reported as `None`: an unreadable value must never authorize
+/// stopping or deleting the driver. REG_SZ and REG_EXPAND_SZ are accepted;
+/// the caller expands `%NAME%` variables before comparing the path.
+fn read_windivert_image_path() -> Result<Option<String>, ServiceControlError> {
+    let subkey = wide_str(&format!(
+        r"SYSTEM\CurrentControlSet\Services\{WINDIVERT_DRIVER_SERVICE_NAME}"
+    ));
+    let mut key: HKEY = null_mut();
+    // SAFETY: the subkey is NUL-terminated, no class and no security
+    // attributes are needed for a fixed machine key, and the handle is closed
+    // by the guard below.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if opened != ERROR_SUCCESS {
+        return Ok(None);
+    }
+    let guard = KeyGuard(key);
+    let value = registry_string_of_type(key, WINDIVERT_IMAGE_PATH_VALUE, true);
+    drop(guard);
+    Ok(value.ok())
 }
 
 /// Rejects every disposition except a newly created Event Log key.
@@ -912,6 +1015,15 @@ fn set_registry_dword(hkey: HKEY, name: &str, value: u32) -> Result<(), ServiceC
 }
 
 fn registry_string(hkey: HKEY, name: &str) -> Result<String, ServiceControlError> {
+    registry_string_of_type(hkey, name, false)
+}
+
+/// Reads a REG_SZ value, optionally also accepting REG_EXPAND_SZ.
+fn registry_string_of_type(
+    hkey: HKEY,
+    name: &str,
+    expandable: bool,
+) -> Result<String, ServiceControlError> {
     let name = wide_str(name);
     let mut value_type: REG_VALUE_TYPE = 0;
     let mut size = 0u32;
@@ -929,10 +1041,11 @@ fn registry_string(hkey: HKEY, name: &str) -> Result<String, ServiceControlError
     if status != ERROR_SUCCESS {
         return Err(registry_error("RegQueryValueExW", status));
     }
-    if value_type != REG_SZ || size == 0 {
-        return Err(io_error(format!(
-            "{EVENT_MESSAGE_FILE_VALUE} is not a REG_SZ value"
-        )));
+    let supported = value_type == REG_SZ || (expandable && value_type == REG_EXPAND_SZ);
+    if !supported || size == 0 {
+        return Err(io_error(
+            "the registry value is not a supported string type".to_owned(),
+        ));
     }
     let mut data = vec![0u8; size as usize];
     // SAFETY: the buffer has exactly the size requested above.
