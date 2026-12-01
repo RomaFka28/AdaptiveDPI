@@ -370,15 +370,16 @@ pub const METRIC_UDP_CAPTURED: &str = "pipeline.udp.captured";
 pub const METRIC_UDP_INITIAL: &str = "pipeline.udp.initial";
 /// Datagrams whose allowlisted SNI produced fakes and the original.
 ///
-/// Counted only when the original datagram is delivered after the fakes. If
-/// that delivery fails, the datagram is counted as a sink error and is not
-/// transformed or fail-open.
+/// Counted only when the original datagram is delivered after the fakes. A
+/// failed original delivery is reported as a sink error and not here.
 pub const METRIC_UDP_TRANSFORMED: &str = "pipeline.udp.transformed";
-/// Datagrams delivered unchanged: no Initial, no SNI, unknown domain or a
-/// failed fake delivery whose original was retried direct.
+/// Datagrams whose original was delivered unchanged: no Initial, no SNI, an
+/// unknown domain or a fake burst abandoned before delivery.
 ///
-/// A fake burst followed by a failed original delivery is not counted here:
-/// nothing reached the wire for that datagram, and the failure is a sink one.
+/// The counter is raised before the direct retry, so a failed retry can still
+/// leave it set and the sink counters describe that failure. A fake burst that
+/// was followed by a failed original delivery may already have reached the
+/// wire, so it is not evidence that the datagram stayed untouched.
 pub const METRIC_UDP_FAIL_OPEN: &str = "pipeline.udp.fail_open";
 /// Individual fake datagrams accepted by the sink.
 pub const METRIC_UDP_FAKE_SENT: &str = "pipeline.udp.fake_sent";

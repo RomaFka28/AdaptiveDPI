@@ -1082,6 +1082,54 @@ fn large_split_offsets_are_accepted_with_an_inert_warning() {
 }
 
 #[test]
+fn a_large_split_offset_advisory_follows_the_profile_shape() {
+    let domains = domains_for("composite_shipped");
+    let fake_and_split = COMPOSITE_FIXTURE.replace(
+        "split_positions = [\"midsld\"]\ndisorder = true\nseqovl = 8",
+        "split_offset = 2048",
+    );
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, &fake_and_split)
+        .expect("the fake+split fixture parses");
+    let warnings = validate_bundle(&bundle).expect("an in-range offset stays accepted");
+    let advisory = warnings
+        .iter()
+        .find(|warning| warning.code == "strategy.split_offset_above_typical_mtu")
+        .expect("a large offset in a composite is reported");
+    assert!(
+        advisory
+            .message
+            .contains("fake ClientHello copies are still emitted"),
+        "a fake step keeps fakes even when the split is inert: {}",
+        advisory.message
+    );
+
+    let split_only = r#"version = 1
+
+[[strategies]]
+id = "composite_shipped"
+enabled = true
+risk = "low"
+cost = 10
+
+[[strategies.steps]]
+kind = "split"
+split_offset = 2048
+"#;
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, split_only)
+        .expect("the split-only fixture parses");
+    let warnings = validate_bundle(&bundle).expect("an in-range offset stays accepted");
+    let advisory = warnings
+        .iter()
+        .find(|warning| warning.code == "strategy.split_offset_above_typical_mtu")
+        .expect("a large offset in a split-only composite is reported");
+    assert!(
+        advisory.message.contains("falls back to direct"),
+        "a split-only profile becomes inert: {}",
+        advisory.message
+    );
+}
+
+#[test]
 fn split_offset_warning_uses_the_strategy_specific_mtu_limit() {
     // tls_split counts from the TLS record payload: 1448 - 5 header - 1 byte
     // tail leaves 1442 as the largest useful offset.

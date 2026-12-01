@@ -976,10 +976,16 @@ fn config_apply_reports_a_service_side_restart_warning() {
         "code": "capture.restart_required",
         "message": "capture filter settings changed; restart the service so the WinDivert filter is rebuilt",
     });
+    // The service echoes the same migration warning the CLI produced locally;
+    // the merged output must keep one copy, not two.
+    let echoed_local = serde_json::json!({
+        "code": "schema.version_defaulted",
+        "message": "service.toml has no version field; assumed schema version 1",
+    });
     let report = serde_json::json!({
         "old_version": 1,
         "new_version": 2,
-        "warnings": [service_warning.clone()],
+        "warnings": [service_warning.clone(), echoed_local],
     });
 
     let cli = parse(["adpi", "config", "apply", path]).unwrap();
@@ -1019,6 +1025,14 @@ fn config_apply_reports_a_service_side_restart_warning() {
             .count(),
         1,
         "local warnings are not duplicated by the service copy"
+    );
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|warning| warning["code"] == "capture.restart_required")
+            .count(),
+        1,
+        "the service warning appears exactly once"
     );
 
     let _ = fs::remove_dir_all(dir);

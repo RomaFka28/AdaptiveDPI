@@ -729,8 +729,9 @@ const SPLIT_POSITION_NAMES: [&str; 3] = ["sni", "midsld", "endhost"];
 /// unbounded allocation from user input.
 const MAX_RNDSNI_NAMES: usize = 8;
 /// Split offsets above the payload of one ordinary 1500-byte IPv4 frame are
-/// accepted, because a large ClientHello or HTTP head can exceed it, but on
-/// normal paths the profile never sees that much data and falls back to direct.
+/// accepted, because a large ClientHello or HTTP head can exceed it. On normal
+/// paths the split becomes inert; whether that also means a direct packet
+/// depends on the profile shape, because a fake step still emits copies.
 ///
 /// `1_448 = 1500 MTU - 20 IPv4 header - 32 TCP header with timestamp options`
 /// is the largest TCP payload a single segment normally has.

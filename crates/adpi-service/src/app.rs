@@ -16,7 +16,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
     canonical_domain_pattern, quic_capture_enabled, ConfigBundle, ConfigError, ConfigStore,
-    ConfigWarning, FileConfigStore, FilterConfig, RuleAction, ServiceConfig,
+    ConfigWarning, FileConfigStore, RuleAction, ServiceConfig,
 };
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
@@ -934,30 +934,6 @@ fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
 }
 
 /// Реализация `App` для сервисного процесса.
-/// Capture settings that are baked into the WinDivert filter when it opens.
-///
-/// The adapter builds its filter once, so a config apply can publish a new
-/// policy but cannot rebuild capture. Comparing this signature with the
-/// candidate tells the operator when only a service restart takes effect.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CaptureFilterSignature {
-    filter: FilterConfig,
-    quic: bool,
-}
-
-impl CaptureFilterSignature {
-    fn of(service: &ServiceConfig) -> Self {
-        Self {
-            filter: service.filter.clone(),
-            quic: quic_capture_enabled(service),
-        }
-    }
-}
-
-/// Warning code for a config apply that changed the capture filter.
-pub const CAPTURE_FILTER_RESTART_REQUIRED: &str = "capture.restart_required";
-
-/// Service state that backs one attached data path and the IPC surface.
 pub struct ServiceApp {
     host: Mutex<ServiceHost<LocalControl>>,
     data_path: Mutex<Option<AttachedDataPath>>,
@@ -982,6 +958,43 @@ pub struct ServiceApp {
     ipc_requests: AtomicUsize,
     metrics: LocalMetrics,
 }
+
+/// Capture and queue settings baked into the adapter when it opens.
+///
+/// The adapter builds its WinDivert filter and queue length once. A config
+/// apply can publish a new policy but cannot rebuild capture, so comparing this
+/// signature with the candidate tells the operator when only a restart works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CaptureFilterSignature {
+    ipv4: bool,
+    ipv6: bool,
+    tcp: bool,
+    /// Canonical form: the filter builder sorts and deduplicates ports.
+    ports: Vec<u16>,
+    /// Full QUIC opt-in; the raw udp/quic flags alone widen nothing.
+    quic: bool,
+    /// Effective WinDivert queue length (max(1) at open).
+    queue_capacity: u32,
+}
+
+impl CaptureFilterSignature {
+    fn of(service: &ServiceConfig) -> Self {
+        let mut ports = service.filter.ports.clone();
+        ports.sort_unstable();
+        ports.dedup();
+        Self {
+            ipv4: service.filter.ipv4,
+            ipv6: service.filter.ipv6,
+            tcp: service.filter.tcp,
+            ports,
+            quic: quic_capture_enabled(service),
+            queue_capacity: service.queue.capacity.max(1),
+        }
+    }
+}
+
+/// Warning code for a config apply that changed capture-only settings.
+pub const CAPTURE_FILTER_RESTART_REQUIRED: &str = "capture.restart_required";
 
 impl ServiceApp {
     /// Создаёт остановленный сервис с необязательным именем pipe для Doctor.
@@ -1055,7 +1068,6 @@ impl ServiceApp {
         }
         let snapshot_version = self.current_store_version();
         status.set_policy_snapshot_version(snapshot_version);
-        *lock(&self.opened_capture) = None;
         let old = {
             let mut guard = lock(&self.data_path);
             if guard
@@ -1073,6 +1085,9 @@ impl ServiceApp {
                 control_only: true,
             })
         };
+        // Only a successful attach replaces the capture identity; a rejected
+        // attach must not change what the live adapter was opened with.
+        *lock(&self.opened_capture) = None;
         if let Some(old) = old {
             old.status.close();
         }
@@ -1124,10 +1139,6 @@ impl ServiceApp {
         }
         let status = owner.status();
         status.set_policy_snapshot_version(snapshot_version);
-        *lock(&self.opened_capture) = self
-            .config_store
-            .as_ref()
-            .map(|store| CaptureFilterSignature::of(&store.current().service));
         let old = {
             let mut guard = lock(&self.data_path);
             if guard
@@ -1145,6 +1156,10 @@ impl ServiceApp {
                 control_only: false,
             })
         };
+        *lock(&self.opened_capture) = self
+            .config_store
+            .as_ref()
+            .map(|store| CaptureFilterSignature::of(&store.current().service));
         if let Some(old) = old {
             old.status.close();
         }

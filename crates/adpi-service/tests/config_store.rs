@@ -782,6 +782,50 @@ fn a_strategy_only_change_does_not_ask_for_a_restart() {
 
 #[cfg(windows)]
 #[test]
+fn a_queue_capacity_change_warns_and_a_restart_clears_the_warning() {
+    let directory = TestDir::new("capture-queue");
+    let store = directory.store("active", INITIAL_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The WinDivert queue length is set when the adapter opens, exactly like
+    // the filter, so a capacity change cannot take effect on apply either.
+    // Everything else keeps the shipped defaults, so only the queue differs.
+    let queue_service =
+        "version = 1\n\n[queue]\ncapacity = 8192\nbatch_size = 64\nmax_wait_micros = 2000\n";
+    let candidate = directory.sources_with_service("queue", queue_service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the queue change applies");
+    assert!(
+        response["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings
+                .iter()
+                .any(|warning| warning["code"] == json!("capture.restart_required"))),
+        "a queue length change is also baked into the open adapter: {}",
+        response["warnings"]
+    );
+
+    // A restart builds fresh service state from the same store: the adapter
+    // opens with the active configuration, so the same candidate is clean.
+    let restarted = ServiceApp::new(None).with_config_store(store);
+    let (owner, _status) = OpenOwner::new();
+    restarted
+        .attach_owned_data_path(Box::new(owner))
+        .expect("a restarted data path attaches");
+    let response = apply(&restarted, &candidate).expect("the same candidate applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("capture.restart_required")),
+        "after the restart capture matches the configuration again: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn an_unrelated_change_keeps_warning_until_the_service_restarts() {
     let directory = TestDir::new("capture-restart-pending");
     let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
