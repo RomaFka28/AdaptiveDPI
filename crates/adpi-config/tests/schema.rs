@@ -504,7 +504,13 @@ fn constructed_bundles_can_be_canonicalized() {
 fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     let bundle =
         ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
-    validate_bundle(&bundle).expect("shipped config validates");
+    let warnings = validate_bundle(&bundle).expect("shipped config validates");
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.code == "strategy.fake_tls_without_split"),
+        "the shipped fake TLS profile must carry a split: {warnings:?}"
+    );
 
     let service = &bundle.service;
     assert_eq!(service.version, SCHEMA_VERSION);
@@ -690,6 +696,9 @@ fn fake_tls_without_split_warns_about_a_whole_client_hello() {
 
 #[test]
 fn oversized_split_offset_for_fake_tls_warns_only_about_the_split() {
+    // The shipped profile pairs repeats with split_offset, so the missing-split
+    // warning must stay silent here.
+
     let parameters = "fake_host = \"example.org\"\nttl = 3\nrepeats = 6\nseq_offset = 1000\nsplit_offset = 2000\n";
     let warnings = validate_strategy_warnings("tls_fake_sni", parameters);
     assert!(
@@ -698,6 +707,12 @@ fn oversized_split_offset_for_fake_tls_warns_only_about_the_split() {
                 && warning.message.contains("only the split is inert")
         ),
         "unexpected warnings: {warnings:?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.code == "strategy.fake_tls_without_split"),
+        "a configured split must not trigger the missing-split warning: {warnings:?}"
     );
 }
 

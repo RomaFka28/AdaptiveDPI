@@ -55,11 +55,15 @@ cargo test --workspace
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-Live-окно требует feature `live-mode` и debug assertions:
+Live-окно требует feature `live-mode` и включённых debug assertions в release-профиле: без них сборка падает с `compile_error!` (фича тестовая, релизный пакет её не включает).
 
 ```powershell
+$env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = 'true'
 cargo build --release --features live-mode -p adpi-window --bin adpi-window --target x86_64-pc-windows-gnu
+Remove-Item Env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS
 ```
+
+Подробная процедура — в [maintenance-window.md](docs/testing/maintenance-window.md).
 
 WinDivert в репозиторий не входит. Нужен официальный ZIP 2.2.2: путь передаётся через `ADPI_WINDIVERT_PACKAGE`, SHA-256 проверяется по закреплённому якорю (`installer/windivert-trust.json`).
 
@@ -125,7 +129,7 @@ $env:ADPI_WINDIVERT_VERIFIER = 'C:\path\to\package\verify-windivert-package.ps1'
 
 - UDP/QUIC не фильтруется: браузерный YouTube может идти по UDP/443 мимо службы.
 - Селектор поддерживает только точные домены; поддомены перечисляются вручную.
-- Преобразование рассчитано на первый ClientHello потока в одном сегменте. ClientHello, собранный из нескольких сегментов (например, с post-quantum key share), уходит direct и блокировка не обходится.
+- `tls_fake_sni` рассчитан на первый ClientHello потока в одном сегменте. Если ClientHello собран из нескольких сегментов (например, с post-quantum key share), эта стратегия уходит direct; пересобранный хвост может разрезать `tcp_split`, но без подделки SNI.
 - `adpi-cli uninstall` падает, если драйвер WinDivert загружен (Win32 error 5); в live-панели драйвер останавливается перед удалением.
 - Task 16 (release key/custody) и Task 17 (публикация) остаются заблокированными.
 

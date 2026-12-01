@@ -116,13 +116,17 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
 - TDD: RED command/output and GREEN command/output.
 - Full suite: fmt, clippy -D warnings, workspace tests, MSRV.
 - Live/driver: only with approval, a window, rollback and a saved transcript.
-- Evidence lives in .superpowers/sdd/<plan>/live-evidence/.
+- Machine-local evidence lives in .superpowers/sdd/<plan>/evidence/ and is not tracked in the repository.
 
 ## 9. Git and GitHub
 
 - Commits only in task branches.
 - Push/PR after task review.
-- Merge only after a clean aggregate review.
+- Merge only after **two consecutive clean reviews on the final commit**.
+- Clean = SPEC_COMPLIANT: yes, CRITICAL 0, IMPORTANT 0. Minor findings do not block.
+- Any fix after a review resets the count: two new clean reviews on the new commit are required.
+- Exception: documentation or comment-only changes may be checked by one review of the delta.
+- The primary reviewer is DeepSeek V4.1 Flash; Hy4 Flash and Muse Spark are secondary and do not replace its pass.
 - Force-push is forbidden without separate approval.
 - After merge, remove temporary worktrees/branches/target directories.
 

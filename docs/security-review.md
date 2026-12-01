@@ -11,7 +11,7 @@
 > остаётся BLOCKED: пакет unsigned, release public key не запинен, публикация
 > запрещена.
 Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-open pipeline, replay/mock soak, IPC protocol v2, Windows SCM/named-pipe/ACL code, CLI, doctor/privacy/audit, updater и release-gate scripts.
-Метод: независимые task reviews, scoped re-reviews, статический анализ диффов, Rust/PowerShell tests и GNU build evidence. Реальные WinDivert, установленная служба, cross-user ACL и браузерный baseline не проверялись.
+Метод: независимые task reviews, scoped re-reviews, статический анализ диффов, Rust/PowerShell tests и GNU build evidence. На момент аудита (4f02e18) реальные WinDivert, установленная служба, cross-user ACL и браузерный baseline не проверялись; live-окно выполнено позже, см. обновление выше.
 
 > Итоговая интеграция: `integration/final-audit`. Reviewed code — `4f02e18` после закрытия Minor M1 (лишние ACE в pipe/owner file). Whole-branch review: **Approved**, Critical/Important нет. Объединённое evidence: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --all-targets --locked` (907 passed, 0 failed, 3 ignored live-gates), `cargo build --workspace --all-targets --locked --target x86_64-pc-windows-gnu`, offline `cargo metadata`, release-script self-tests (23 shape checks, 14 provenance, 7 blocked-notice, 13 rollback) и `git diff --check`. Этот docs-коммит добавляет GitHub housekeeping и не меняет runtime-код.
 
@@ -24,8 +24,8 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 | Strategy transforms | implemented + tests | bounds, sequence, checksum, options, control-segment guard, fake TTL cap |
 | Adaptive selector | implemented + tests | scoring, hysteresis, breaker, single-flight probe, pin ownership/TTL, stale-score eviction |
 | Fail-open pipeline | implemented + tests | unknown/malformed direct, one-send fallback, panic accounting, sticky/reused-flow reset |
-| WinDivert ABI/adapter | compile-only + mock | ABI layout/signature tests, mock FFI order, queue, pending reinject, shutdown/timeout accounting |
-| Production WinDivert loader + composition | implemented, mock-only | trust-root/version guard, loader -> adapter -> pipeline order, packet-thread close/join, sticky fatal state, service attach and honest status; real driver not loaded |
+| WinDivert ABI/adapter (аудит 4f02e18) | compile-only + mock | ABI layout/signature tests, mock FFI order, queue, pending reinject, shutdown/timeout accounting |
+| Production WinDivert loader + composition (аудит 4f02e18) | implemented, mock-only | trust-root/version guard, loader -> adapter -> pipeline order, packet-thread close/join, sticky fatal state, service attach and honest status; real driver not loaded |
 | IPC protocol | implemented + tests | version, request_id, frame/value limits, unknown/invalid command, canonical SID |
 | Named pipe server/client | implemented + tests | protected DACL, impersonation, owner verification, trusted service object owners, reaping, shutdown ack |
 | Service lifecycle | implemented + tests | StartPending before fallible startup, Running before IPC, stop/shutdown/pause/resume state machine |
