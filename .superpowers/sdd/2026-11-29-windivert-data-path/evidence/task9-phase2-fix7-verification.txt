@@ -1,0 +1,52 @@
+# Task 9 phase-2 fix round 7 verification
+
+HEAD base: cbeff24
+Date (UTC): 2026-12-01
+Worktree: .worktrees/task-9-phase2, branch feature/task-9-phase2
+
+Env: CARGO_TARGET_DIR=%LOCALAPPDATA%/Temp/opencode/adpi-target-task9p2,
+CARGO_INCREMENTAL=0, CARGO_PROFILE_DEV_DEBUG=0, target x86_64-pc-windows-gnu
+
+## Findings addressed (review/task9-phase2-review7-findings.md)
+
+1. Important - preserved_files reconciled with observed residue.
+   `InstallRecordCheck` extended with read-only `residual_entries()` listing
+   relative entries under the install root and data root (files and
+   directories, `\\` separators, sorted, cap 1024/root, fail closed on
+   non-Unicode/unreadable/non-directory roots). `observe_cleanup` fills new
+   `CleanupObservation.install_entries/data_entries`; `check()` (single gate
+   used by orchestrator and pass shape) requires: empty preserved => no
+   booleans and no entries; non-empty preserved => install/data/record booleans
+   true, install set equals preserved set (parent dirs of nested preserved
+   allowed), data set subset of KNOWN_DATA_ROOT_RESIDUE
+   ([install.json, windivert.json]) containing install.json, every preserved
+   observed. Tests: extra residual fails, missing preserved fails, exact
+   subset passes (evidence + live-mode orchestrator).
+2. Important - preserved entry hardening. Components ending in dot/space
+   rejected (Windows trims them) and Windows reserved device names rejected
+   case-insensitively (CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without
+   extension, any component). Tests cover trailing dot/space and device names.
+3. Minor - maintenance-window.md documents two fresh output dirs: dry-run uses
+   <fresh-dry-run>, live uses a different <fresh-live>; the dry-run tree is
+   never reused (create_new refuses reuse, mixing evidence forbidden).
+   Schema version bumped 5 -> 6.
+
+## Verification (all in worktree; no live/driver/admin/network, no new deps)
+
+- cargo fmt --all -- --check: exit 0 (task9-phase2-fix7-fmt.log)
+- cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings: exit 0 (task9-phase2-fix7-clippy.log)
+- cargo test --workspace --all-targets --locked --target x86_64-pc-windows-gnu: exit 0, 86 test binaries, 1677 passed, 0 failed, 17 ignored (task9-phase2-fix7-test.log)
+- live-mode: lib 183 passed; dry_run 2 passed, cli_contract 8 passed,
+  adpi_cli_contract 3 passed, grandchild_containment 2 passed; exit 0
+  (task9-phase2-fix7-live.log). New live-mode test: residue reconciliation
+  exact-subset (extra fails, missing fails).
+- MSRV 1.83 (cargo +1.83.0 check --workspace --locked --target x86_64-pc-windows-gnu): exit 0 (task9-phase2-fix7-msrv.log)
+- release check (cargo check --workspace --release --locked --target x86_64-pc-windows-gnu): exit 0 (task9-phase2-fix7-release.log)
+- release + live-mode (cargo check -p adpi-window --release --features live-mode --locked --target x86_64-pc-windows-gnu): cargo exit 101 with
+  compile_error!(live-mode is a test-only feature; release packaging must not enable it) - expected fail-closed (task9-phase2-fix7-release-live.log)
+- dry-run evidence: live-mode dry_run suite (2 tests) rehearses the whole
+  sequence on fakes and publishes complete evidence.dryrun.json; exit 0.
+
+Note: the phase-2 report (task9-phase2-report.md) lives in the main checkout
+outside this worktree, so it was not edited here; merge the section above when
+updating it.

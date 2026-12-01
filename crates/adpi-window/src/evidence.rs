@@ -38,7 +38,11 @@ use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 /// Version 5 adds the post-cleanup AdaptiveDPI service observation and ties
 /// each preserved entry to the observed residue, so a preserved name can no
 /// longer excuse unexplained leftovers.
-pub const EVIDENCE_SCHEMA_VERSION: u32 = 5;
+/// Version 6 adds the observed residual entry lists (`install_entries` and
+/// `data_entries`): a pass requires the observed install set to equal the
+/// preserved set and the observed data set to be a subset of the known
+/// data-root artifacts, with every preserved entry observed on disk.
+pub const EVIDENCE_SCHEMA_VERSION: u32 = 6;
 
 /// Pending evidence file name.
 pub const EVIDENCE_PENDING_FILE: &str = "evidence.pending.json";
@@ -321,6 +325,17 @@ pub struct CleanupObservation {
     /// the install root. Empty when the uninstall removed everything it owned.
     #[serde(default)]
     pub preserved_files: Vec<String>,
+    /// Residual entries observed under the install root after cleanup,
+    /// relative to that root. Must equal `preserved_files` as a set when
+    /// residue remains; empty when the install root is gone.
+    #[serde(default)]
+    pub install_entries: Vec<String>,
+    /// Residual entries observed under the data root after cleanup, relative
+    /// to that root. Must be a subset of the known data-root artifacts and
+    /// must contain the install record when residue remains; empty when the
+    /// data root is gone.
+    #[serde(default)]
+    pub data_entries: Vec<String>,
 }
 
 /// Maximum number of preserved entries a cleanup observation accepts.
@@ -328,6 +343,15 @@ pub const MAX_CLEANUP_PRESERVED_FILES: usize = 64;
 
 /// Maximum length of one preserved path, in bytes.
 pub const MAX_CLEANUP_PRESERVED_PATH_BYTES: usize = 260;
+
+/// Known data-root artifacts that may remain alongside the install record
+/// when foreign files are preserved: the CLI keeps `install.json` as the
+/// ownership evidence a later retry needs, and the WinDivert payload keeps
+/// `windivert.json` for the same reason. Any other data-root entry fails.
+pub const KNOWN_DATA_ROOT_RESIDUE: [&str; 2] = ["install.json", "windivert.json"];
+
+/// Maximum number of observed residual entries accepted under one root.
+pub const MAX_CLEANUP_RESIDUE_ENTRIES: usize = 1024;
 
 impl Default for CleanupObservation {
     fn default() -> Self {
@@ -337,6 +361,8 @@ impl Default for CleanupObservation {
             data_root_exists: false,
             adpi_state: WindivertState::Absent,
             preserved_files: Vec::new(),
+            install_entries: Vec::new(),
+            data_entries: Vec::new(),
         }
     }
 }
@@ -372,14 +398,41 @@ impl CleanupObservation {
         let mut seen = BTreeSet::new();
         for name in &self.preserved_files {
             check_preserved_entry(name)?;
-            if !seen.insert(name.to_ascii_lowercase()) {
+            if !seen.insert(normalize_residue(name)) {
                 return Err(format!("cleanup preserved_files repeats '{name}'"));
+            }
+        }
+        if self.install_entries.len() > MAX_CLEANUP_RESIDUE_ENTRIES
+            || self.data_entries.len() > MAX_CLEANUP_RESIDUE_ENTRIES
+        {
+            return Err(format!(
+                "cleanup residue lists too many entries; at most {MAX_CLEANUP_RESIDUE_ENTRIES} per root are accepted"
+            ));
+        }
+        let mut seen_install = BTreeSet::new();
+        for name in &self.install_entries {
+            check_residue_entry("cleanup install_entries", name)?;
+            if !seen_install.insert(normalize_residue(name)) {
+                return Err(format!("cleanup install_entries repeats '{name}'"));
+            }
+        }
+        let mut seen_data = BTreeSet::new();
+        for name in &self.data_entries {
+            check_residue_entry("cleanup data_entries", name)?;
+            if !seen_data.insert(normalize_residue(name)) {
+                return Err(format!("cleanup data_entries repeats '{name}'"));
             }
         }
         if self.preserved_files.is_empty() {
             if self.record_present || self.install_root_exists || self.data_root_exists {
                 return Err(
                     "post-cleanup residue remains: the install record or a product root exists with no preserved files"
+                        .to_owned(),
+                );
+            }
+            if !self.install_entries.is_empty() || !self.data_entries.is_empty() {
+                return Err(
+                    "post-cleanup residue remains: residual entries observed with no preserved files"
                         .to_owned(),
                 );
             }
@@ -403,38 +456,145 @@ impl CleanupObservation {
                     .to_owned(),
             );
         }
+        let preserved: BTreeSet<String> = self
+            .preserved_files
+            .iter()
+            .map(|name| normalize_residue(name))
+            .collect();
+        let install: BTreeSet<String> = self
+            .install_entries
+            .iter()
+            .map(|name| normalize_residue(name))
+            .collect();
+        let data: BTreeSet<String> = self
+            .data_entries
+            .iter()
+            .map(|name| normalize_residue(name))
+            .collect();
+        let known: BTreeSet<String> = KNOWN_DATA_ROOT_RESIDUE
+            .iter()
+            .map(|name| normalize_residue(name))
+            .collect();
+        for observed in &install {
+            if preserved.contains(observed) {
+                continue;
+            }
+            let is_parent = preserved
+                .iter()
+                .any(|name| name.starts_with(&format!("{observed}/")));
+            if !is_parent {
+                return Err(format!(
+                    "post-cleanup install residue '{observed}' is not in preserved_files"
+                ));
+            }
+        }
+        for name in &preserved {
+            if !install.contains(name) {
+                return Err(format!(
+                    "cleanup preserved file '{name}' was not observed under the install root"
+                ));
+            }
+        }
+        for observed in &data {
+            if known.contains(observed) {
+                continue;
+            }
+            let is_parent = known
+                .iter()
+                .any(|name| name.starts_with(&format!("{observed}/")));
+            if !is_parent {
+                return Err(format!(
+                    "post-cleanup data residue '{observed}' is not a known data-root artifact"
+                ));
+            }
+        }
+        if !data.contains(&normalize_residue("install.json")) {
+            return Err(
+                "cleanup preserved_files keep the install record, but 'install.json' was not observed under the data root"
+                    .to_owned(),
+            );
+        }
         Ok(())
     }
 }
 
+/// Normalizes a residue path for case-insensitive comparison: backslashes
+/// become slashes and ASCII letters become lowercase. Validation already
+/// rejects empty components, so no collapsing is done here.
+fn normalize_residue(name: &str) -> String {
+    name.replace('\\', "/").to_ascii_lowercase()
+}
+
 /// Validates one preserved entry as a bounded, relative payload path.
 fn check_preserved_entry(name: &str) -> Result<(), String> {
+    check_residue_entry("cleanup preserved_files", name)
+        .map(|_| ())
+        .map_err(|message| {
+            message.replace("cleanup preserved_files entry", "cleanup preserved file")
+        })
+}
+
+/// Validates one observed residual entry with the same shape rules as a
+/// preserved entry, naming the field that did not hold.
+fn check_residue_entry(field: &str, name: &str) -> Result<(), String> {
     if name.is_empty() || !is_ascii_text(name) {
-        return Err("cleanup preserved_files must be non-empty ASCII text".to_owned());
+        return Err(format!("{field} must be non-empty ASCII text"));
     }
     if name.len() > MAX_CLEANUP_PRESERVED_PATH_BYTES {
         return Err(format!(
-            "cleanup preserved file '{name}' is longer than {MAX_CLEANUP_PRESERVED_PATH_BYTES} bytes"
+            "{field} entry '{name}' is longer than {MAX_CLEANUP_PRESERVED_PATH_BYTES} bytes"
         ));
     }
     if name.contains(':') || name.starts_with('\\') || name.starts_with('/') {
-        return Err(format!(
-            "cleanup preserved file '{name}' is not a relative path"
-        ));
+        return Err(format!("{field} entry '{name}' is not a relative path"));
     }
     for component in name.split(['\\', '/']) {
-        if component.is_empty() {
-            return Err(format!(
-                "cleanup preserved file '{name}' has an empty path component"
-            ));
-        }
-        if component == "." || component == ".." {
-            return Err(format!(
-                "cleanup preserved file '{name}' has a traversal component"
-            ));
-        }
+        check_residue_component(field, name, component)?;
     }
     Ok(())
+}
+
+/// Validates one path component of an observed or preserved entry.
+fn check_residue_component(field: &str, name: &str, component: &str) -> Result<(), String> {
+    if component.is_empty() {
+        return Err(format!(
+            "{field} entry '{name}' has an empty path component"
+        ));
+    }
+    if component == "." || component == ".." {
+        return Err(format!("{field} entry '{name}' has a traversal component"));
+    }
+    if component.ends_with('.') || component.ends_with(' ') {
+        return Err(format!(
+            "{field} entry '{name}' ends a component in dot or space"
+        ));
+    }
+    let base = component.split('.').next().unwrap_or(component);
+    if is_reserved_device_name(base) {
+        return Err(format!(
+            "{field} entry '{name}' uses a reserved device name"
+        ));
+    }
+    Ok(())
+}
+
+/// Windows reserved device names, compared case-insensitively without the
+/// extension: CON, PRN, AUX, NUL, COM1-9 and LPT1-9.
+fn is_reserved_device_name(base: &str) -> bool {
+    let upper = base.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    if upper.len() == 4 {
+        let (head, tail) = upper.split_at(3);
+        if (head == "COM" || head == "LPT")
+            && tail.len() == 1
+            && matches!(tail.as_bytes()[0], b'1'..=b'9')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Window-scoped evidence document.
@@ -2797,6 +2957,8 @@ mod tests {
             data_root_exists: false,
             adpi_state: super::WindivertState::Absent,
             preserved_files: Vec::new(),
+            install_entries: Vec::new(),
+            data_entries: Vec::new(),
         });
         assert!(evidence
             .validate()
@@ -2814,6 +2976,12 @@ mod tests {
             data_root_exists: true,
             adpi_state: super::WindivertState::Absent,
             preserved_files: vec!["WinDivert64.sys".to_owned(), "payload\\NOTICE".to_owned()],
+            install_entries: vec![
+                "WinDivert64.sys".to_owned(),
+                "payload\\NOTICE".to_owned(),
+                "payload".to_owned(),
+            ],
+            data_entries: vec!["install.json".to_owned(), "windivert.json".to_owned()],
         });
         assert!(evidence.validate().is_ok());
     }
@@ -2830,6 +2998,8 @@ mod tests {
             data_root_exists: false,
             adpi_state: super::WindivertState::Absent,
             preserved_files: vec!["WinDivert64.sys".to_owned()],
+            install_entries: Vec::new(),
+            data_entries: Vec::new(),
         });
         assert!(evidence
             .validate()
@@ -2845,6 +3015,8 @@ mod tests {
             data_root_exists: false,
             adpi_state: super::WindivertState::Absent,
             preserved_files: vec!["WinDivert64.sys".to_owned()],
+            install_entries: Vec::new(),
+            data_entries: Vec::new(),
         });
         assert!(evidence
             .validate()
@@ -2868,6 +3040,8 @@ mod tests {
                 data_root_exists: true,
                 adpi_state: super::WindivertState::Absent,
                 preserved_files: vec![name.to_owned()],
+                install_entries: Vec::new(),
+                data_entries: Vec::new(),
             });
             assert!(
                 evidence.validate().is_err(),
@@ -2883,6 +3057,8 @@ mod tests {
             data_root_exists: true,
             adpi_state: super::WindivertState::Absent,
             preserved_files: vec!["WinDivert64.sys".to_owned(), "windivert64.sys".to_owned()],
+            install_entries: Vec::new(),
+            data_entries: Vec::new(),
         });
         assert!(evidence
             .validate()
@@ -2899,12 +3075,120 @@ mod tests {
             preserved_files: (0..=super::MAX_CLEANUP_PRESERVED_FILES)
                 .map(|index| format!("file-{index}.dll"))
                 .collect(),
+            install_entries: Vec::new(),
+            data_entries: Vec::new(),
         });
         assert!(evidence
             .validate()
             .expect_err("too many entries")
             .message()
             .contains("are accepted"));
+    }
+
+    #[test]
+    fn pass_reconciles_preserved_files_with_observed_residue() {
+        // Exact subset passes: the install set equals the preserved set and
+        // the data set is exactly the known artifacts.
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: true,
+            install_root_exists: true,
+            data_root_exists: true,
+            adpi_state: super::WindivertState::Absent,
+            preserved_files: vec!["WinDivert64.sys".to_owned()],
+            install_entries: vec!["WinDivert64.sys".to_owned()],
+            data_entries: vec!["install.json".to_owned(), "windivert.json".to_owned()],
+        });
+        assert!(evidence.validate().is_ok());
+
+        // An extra residual file under the install root fails: the observed
+        // set is no longer a subset of the preserved set.
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: true,
+            install_root_exists: true,
+            data_root_exists: true,
+            adpi_state: super::WindivertState::Absent,
+            preserved_files: vec!["WinDivert64.sys".to_owned()],
+            install_entries: vec!["WinDivert64.sys".to_owned(), "extra.dll".to_owned()],
+            data_entries: vec!["install.json".to_owned()],
+        });
+        assert!(evidence
+            .validate()
+            .expect_err("extra residue")
+            .message()
+            .contains("not in preserved_files"));
+
+        // A preserved entry missing from disk fails: every preserved entry
+        // must be observed.
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: true,
+            install_root_exists: true,
+            data_root_exists: true,
+            adpi_state: super::WindivertState::Absent,
+            preserved_files: vec!["WinDivert64.sys".to_owned(), "other.dll".to_owned()],
+            install_entries: vec!["WinDivert64.sys".to_owned()],
+            data_entries: vec!["install.json".to_owned()],
+        });
+        assert!(evidence
+            .validate()
+            .expect_err("missing preserved")
+            .message()
+            .contains("was not observed"));
+
+        // An unknown data-root entry fails even when the install set matches.
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: true,
+            install_root_exists: true,
+            data_root_exists: true,
+            adpi_state: super::WindivertState::Absent,
+            preserved_files: vec!["WinDivert64.sys".to_owned()],
+            install_entries: vec!["WinDivert64.sys".to_owned()],
+            data_entries: vec!["install.json".to_owned(), "extra.log".to_owned()],
+        });
+        assert!(evidence
+            .validate()
+            .expect_err("data residue")
+            .message()
+            .contains("not a known data-root artifact"));
+    }
+
+    #[test]
+    fn preserved_entries_reject_trailing_dot_space_and_device_names() {
+        for name in [
+            "payload/WinDivert64.sys.",
+            "payload/WinDivert64.sys ",
+            "payload./WinDivert64.sys",
+            "payload /WinDivert64.sys",
+            "CON",
+            "con.txt",
+            "PRN.log",
+            "AUX",
+            "NUL",
+            "COM1",
+            "com9.sys",
+            "LPT1",
+            "lpt9.log",
+            "payload/COM1",
+            "payload/nul.txt",
+        ] {
+            let mut evidence = passing();
+            evidence.cleanup = Some(super::CleanupObservation {
+                record_present: true,
+                install_root_exists: true,
+                data_root_exists: true,
+                adpi_state: super::WindivertState::Absent,
+                preserved_files: vec![name.to_owned()],
+                install_entries: vec![name.to_owned()],
+                data_entries: vec!["install.json".to_owned()],
+            });
+            assert!(
+                evidence.validate().is_err(),
+                "entry '{name}' must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -2920,6 +3204,8 @@ mod tests {
                 data_root_exists: false,
                 adpi_state: state,
                 preserved_files: Vec::new(),
+                install_entries: Vec::new(),
+                data_entries: Vec::new(),
             });
             assert!(evidence
                 .validate()

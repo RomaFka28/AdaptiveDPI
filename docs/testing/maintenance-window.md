@@ -205,7 +205,7 @@ SHA256`), сверяет с `hashes.json` и с записью в журнале
 ```powershell
 # Cwd — корень чекаута; запуск — по полному staged-пути контроллера.
 $env:ADPI_WINDOW_ALLOW_LIVE = '1'
-& "<staging>\adpi-window.exe" --mode dry-run <тот же набор аргументов, что для live, включая --output-dir <fresh>>
+& "<staging>\adpi-window.exe" --mode dry-run <тот же набор аргументов, что для live, включая --output-dir <fresh-dry-run>>
 Remove-Item Env:ADPI_WINDOW_ALLOW_LIVE
 ```
 
@@ -213,6 +213,10 @@ Dry-run проходит всю последовательность на вст
 probe-helper (job object), включая журнал, restore и публикацию evidence;
 elevation, SCM, драйвер и сеть не затрагиваются. Успешный dry-run с
 `evidence.dryrun.json` (`mode: dry-run`, не final) — предусловие живого окна.
+Dry-run и live используют два разных свежих `--output-dir`: dry-run пишет в
+`<fresh-dry-run>`, live — в другой `<fresh-live>`; дерево dry-run никогда не
+переиспользуется для live (повторный `--output-dir` отклоняется staging
+`create_new`, а смешивание dry-run и live evidence запрещено).
 
 Гейт поведением: `--mode live` без `ADPI_WINDOW_ALLOW_LIVE=1` в этой сборке
 даёт exit 2 с требованием opt-in; в preflight-сборке тот же вызов даёт
@@ -507,7 +511,7 @@ exit 0 и опубликовал `evidence.dryrun.json` (`mode: dry-run`, не f
      --window-id <token> --commit <40 hex> `
      --binary <pkg>\adpi-service.exe --binary-sha256 <64 hex> `
      --windivert-zip <abs WinDivert.zip> --windivert-zip-sha256 <64 hex> `
-     --output-dir <fresh dir вне репозитория> `
+     --output-dir <fresh-live dir вне репозитории, отличается от <fresh-dry-run>> `
      --probe C:\Windows\System32\curl.exe --probe-sha256 <64 hex> `
      --probe-arg --proto --probe-arg =https --probe-arg --max-time `
      --probe-arg 15 --probe-arg https://www.gstatic.com/generate_204 `

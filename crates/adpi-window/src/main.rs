@@ -312,8 +312,8 @@ mod tests {
     use super::{map_live_error, preflight_exit_code, run, EXIT_NOT_READY, EXIT_USAGE};
     use adpi_window::{
         preflight_document, run_preflight, ElevationCheck, FileHasher, InstallRecordCheck,
-        InstallRoots, Mode, PreflightReport, ServiceObservation, StateReader, VerifierCheck,
-        WindivertState, WindowSpec,
+        InstallRoots, Mode, PreflightReport, ResidualEntries, ServiceObservation, StateReader,
+        VerifierCheck, WindivertState, WindowSpec,
     };
     use std::path::{Path, PathBuf};
 
@@ -397,6 +397,10 @@ mod tests {
 
         fn inspect_roots(&self) -> Result<InstallRoots, String> {
             Ok(InstallRoots::default())
+        }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Ok(ResidualEntries::default())
         }
     }
 

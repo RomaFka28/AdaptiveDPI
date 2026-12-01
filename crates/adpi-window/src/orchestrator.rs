@@ -175,6 +175,27 @@ pub trait InstallRecordCheck {
     ///
     /// Returns an ASCII message when a root cannot be inspected.
     fn inspect_roots(&self) -> Result<InstallRoots, String>;
+
+    /// Lists residual entries under both product roots without creating or
+    /// changing anything.
+    ///
+    /// The post-cleanup gate reconciles this list with the preserved files
+    /// the uninstall report named: a tampered report cannot leave managed
+    /// files behind and still pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an ASCII message when either root cannot be listed.
+    fn residual_entries(&self) -> Result<ResidualEntries, String>;
+}
+
+/// Read-only residual entries observed under both product roots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResidualEntries {
+    /// Entries under `%ProgramFiles%\\AdaptiveDPI`, relative to that root.
+    pub install_entries: Vec<String>,
+    /// Entries under `%ProgramData%\\AdaptiveDPI`, relative to that root.
+    pub data_entries: Vec<String>,
 }
 
 /// Read-only view of the two product roots the CLI install uses.
@@ -235,6 +256,126 @@ impl InstallRecordCheck for ProductionInstallRecord {
             data_root_exists: exists(&program_data)?,
         })
     }
+
+    fn residual_entries(&self) -> Result<ResidualEntries, String> {
+        let base = |name: &str| -> Result<PathBuf, String> {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("{name} is not set; the product root cannot be located"))
+        };
+        let program_files = base("ProgramFiles")?.join(adpi_win::installer::PRODUCT_NAME);
+        let program_data = base("ProgramData")?.join(adpi_win::installer::PRODUCT_NAME);
+        Ok(ResidualEntries {
+            install_entries: collect_residue_entries(&program_files)?,
+            data_entries: collect_residue_entries(&program_data)?,
+        })
+    }
+}
+
+/// Lists residual entries under one product root, read-only.
+///
+/// Returns relative paths with `\\` separators, files and directories
+/// alike so an extra empty directory cannot hide. A missing root yields no
+/// entries; any other inspection failure fails closed.
+#[cfg(windows)]
+fn collect_residue_entries(root: &std::path::Path) -> Result<Vec<String>, String> {
+    const MAX_ENTRIES: usize = 1024;
+    const MAX_DEPTH: usize = 32;
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(sanitize(&format!(
+                "the product root {} cannot be listed: {error}",
+                root.display()
+            )));
+        }
+        Ok(metadata) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    || !metadata.is_dir()
+                {
+                    return Err(sanitize(&format!(
+                        "the product root {} is not a directory",
+                        root.display()
+                    )));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if !metadata.is_dir() {
+                    return Err(sanitize(&format!(
+                        "the product root {} is not a directory",
+                        root.display()
+                    )));
+                }
+            }
+        }
+    }
+    let mut entries: Vec<String> = Vec::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Err(sanitize(&format!(
+                "the product root {} is too deep to list",
+                root.display()
+            )));
+        }
+        let read = fs::read_dir(&dir).map_err(|error| {
+            sanitize(&format!(
+                "the product root {} cannot be listed: {error}",
+                root.display()
+            ))
+        })?;
+        for entry in read {
+            let entry = entry.map_err(|error| {
+                sanitize(&format!(
+                    "the product root {} cannot be listed: {error}",
+                    root.display()
+                ))
+            })?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                return Err(sanitize(&format!(
+                    "the product root {} contains an entry with a non-Unicode name",
+                    root.display()
+                )));
+            };
+            let relative = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}\\{name}")
+            };
+            entries.push(relative.clone());
+            if entries.len() > MAX_ENTRIES {
+                return Err(sanitize(&format!(
+                    "the product root {} holds too many entries to reconcile",
+                    root.display()
+                )));
+            }
+            let metadata = fs::symlink_metadata(entry.path()).map_err(|error| {
+                sanitize(&format!(
+                    "the product root {} cannot be inspected: {error}",
+                    root.display()
+                ))
+            })?;
+            #[cfg(windows)]
+            let is_dir = {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            };
+            #[cfg(not(windows))]
+            let is_dir = metadata.is_dir() && !metadata.is_symlink();
+            if is_dir {
+                stack.push((entry.path(), relative, depth + 1));
+            }
+        }
+    }
+    entries.sort();
+    Ok(entries)
 }
 
 /// Elevation check port.
@@ -2002,12 +2143,17 @@ fn observe_cleanup(
         .read()
         .map_err(|message| sanitize(&message))?
         .state;
+    let residue = record
+        .residual_entries()
+        .map_err(|message| sanitize(&message))?;
     Ok(CleanupObservation {
         record_present,
         install_root_exists: roots.install_root_exists,
         data_root_exists: roots.data_root_exists,
         adpi_state,
         preserved_files: preserved_files.to_vec(),
+        install_entries: residue.install_entries,
+        data_entries: residue.data_entries,
     })
 }
 
@@ -2277,7 +2423,7 @@ mod tests {
     use crate::hash::FileHasher;
     use crate::orchestrator::{
         preflight_document, run_preflight, validated_install_paths, ElevationCheck,
-        InstallRecordCheck, InstallRoots, PreflightError, VerifierCheck,
+        InstallRecordCheck, InstallRoots, PreflightError, ResidualEntries, VerifierCheck,
     };
     #[cfg(feature = "live-mode")]
     use crate::orchestrator::{run_live, run_live_for_test, LiveError, Ports};
@@ -2407,6 +2553,10 @@ mod tests {
         fn inspect_roots(&self) -> Result<InstallRoots, String> {
             Ok(InstallRoots::default())
         }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Ok(ResidualEntries::default())
+        }
     }
 
     struct FailingRecord;
@@ -2418,6 +2568,10 @@ mod tests {
 
         fn inspect_roots(&self) -> Result<InstallRoots, String> {
             Err("the product root cannot be inspected".to_owned())
+        }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Err("the product root cannot be listed".to_owned())
         }
     }
 
@@ -2433,6 +2587,10 @@ mod tests {
         fn inspect_roots(&self) -> Result<InstallRoots, String> {
             Ok(self.0)
         }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Ok(ResidualEntries::default())
+        }
     }
 
     struct FailingRoots;
@@ -2444,6 +2602,10 @@ mod tests {
 
         fn inspect_roots(&self) -> Result<InstallRoots, String> {
             Err("the product root cannot be inspected".to_owned())
+        }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Err("the product root cannot be listed".to_owned())
         }
     }
 
@@ -6054,6 +6216,40 @@ mod tests {
                 data_root_exists: true,
             })
         }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Ok(ResidualEntries {
+                install_entries: vec!["WinDivert64.sys".to_owned()],
+                data_entries: vec!["install.json".to_owned()],
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    struct ResidueEntriesPresent {
+        install_entries: Vec<String>,
+        data_entries: Vec<String>,
+    }
+
+    #[cfg(feature = "live-mode")]
+    impl InstallRecordCheck for ResidueEntriesPresent {
+        fn is_installed(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        fn inspect_roots(&self) -> Result<InstallRoots, String> {
+            Ok(InstallRoots {
+                install_root_exists: true,
+                data_root_exists: true,
+            })
+        }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Ok(ResidualEntries {
+                install_entries: self.install_entries.clone(),
+                data_entries: self.data_entries.clone(),
+            })
+        }
     }
 
     #[cfg(feature = "live-mode")]
@@ -6269,6 +6465,81 @@ mod tests {
             assert!(outcome.final_path.is_none(), "{label}");
             let _ = fs::remove_dir_all(&output);
         }
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_residue_reconciliation_requires_exact_subset() {
+        // Extra residual files fail even when the preserved entry itself is
+        // observed.
+        let output = output_dir();
+        let spec1 = spec(output.clone());
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec1);
+        let record = ResidueEntriesPresent {
+            install_entries: vec!["WinDivert64.sys".to_owned(), "extra.dll".to_owned()],
+            data_entries: vec!["install.json".to_owned()],
+        };
+        let cli = FakeCli::preserving(vec!["WinDivert64.sys".to_owned()]);
+        let state = SequenceState::running(5);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &record,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live_for_test(&spec1, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("not in preserved_files"), "{failure}");
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(&output);
+
+        // A preserved entry missing from disk fails even when every observed
+        // entry is allowed.
+        let output2 = output_dir();
+        let spec2 = spec(output2.clone());
+        let record2 = ResidueEntriesPresent {
+            install_entries: vec!["WinDivert64.sys".to_owned()],
+            data_entries: vec!["install.json".to_owned()],
+        };
+        let cli2 = FakeCli::preserving(vec!["WinDivert64.sys".to_owned(), "other.dll".to_owned()]);
+        let state2 = SequenceState::running(5);
+        let status2 = FakeStatus::attached(&spec2);
+        let ports2 = Ports {
+            hasher: &hasher,
+            state: &state2,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli2,
+            probe: &probe,
+            status: &status2,
+            restore: &RESTORER,
+            record: &record2,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live_for_test(&spec2, &ports2, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("was not observed"), "{failure}");
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(&output2);
     }
 
     #[cfg(feature = "live-mode")]

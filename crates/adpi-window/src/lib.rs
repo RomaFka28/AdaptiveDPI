@@ -100,7 +100,7 @@ pub use orchestrator::{
     parse_install_report, parse_uninstall_report, preflight_document, run_live, run_preflight,
     validated_install_paths, verify_state_document, verify_uninstall_document, ElevationCheck,
     InstallPaths, InstallRecordCheck, InstallRoots, LiveError, LiveOutcome, Ports, PreflightError,
-    PreflightReport, TimeSource, VerifierCheck, WallClock,
+    PreflightReport, ResidualEntries, TimeSource, VerifierCheck, WallClock,
 };
 pub use probe::{ProbeReport, ProbeRequest, ProbeRunner};
 pub use spec::{

@@ -20,7 +20,7 @@ use crate::evidence::{EvidenceError, StagingFactory};
 use crate::hash::CngHasher;
 use crate::orchestrator::{
     run_dry_run, ElevationCheck, InstallRecordCheck, InstallRoots, LiveError, LiveOutcome, Ports,
-    VerifierCheck, WallClock,
+    ResidualEntries, VerifierCheck, WallClock,
 };
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
 use crate::spec::{WindowSpec, LIVE_DISABLED_MESSAGE};
@@ -292,6 +292,10 @@ impl InstallRecordCheck for DryRunRecord {
 
     fn inspect_roots(&self) -> Result<InstallRoots, String> {
         Ok(InstallRoots::default())
+    }
+
+    fn residual_entries(&self) -> Result<ResidualEntries, String> {
+        Ok(ResidualEntries::default())
     }
 }
 
