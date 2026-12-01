@@ -1,9 +1,0 @@
-COMMAND: cargo +1.83 check --workspace --all-targets --locked
-WORKDIR: C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\aggregate-fix3
-TIMESTAMP: 2026-11-30T23:56:13.3516366+07:00
-
-    Checking adpi-win v0.1.0 (C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\aggregate-fix3\crates\adpi-win)
-    Checking adpi-service v0.1.0 (C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\aggregate-fix3\crates\adpi-service)
-    Checking adpi-cli v0.1.0 (C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\aggregate-fix3\crates\adpi-cli)
-    Finished `dev` profile [unoptimized] target(s) in 4.89s
-EXITCODE=0
