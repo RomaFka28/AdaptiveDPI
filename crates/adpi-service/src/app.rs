@@ -30,7 +30,7 @@ use adpi_win::doctor::{
 use adpi_win::metrics::LocalMetrics;
 #[cfg(windows)]
 use adpi_win::production::{DataPath, DataPathControl};
-use adpi_win::{CloseOutcome, PolicySnapshot};
+use adpi_win::{CloseOutcome, PolicySnapshot, RuleCounts};
 use serde_json::{json, Value};
 
 use crate::service::{ServiceControl, ServiceError, ServiceHost, ServiceState};
@@ -152,6 +152,7 @@ pub trait DataPathStatus: Send + Sync {
         PolicySnapshot {
             version: None,
             skipped_rules: self.skipped_rules(),
+            rule_counts: RuleCounts::default(),
         }
     }
 
@@ -741,6 +742,7 @@ struct PipelineReport {
     fatal: bool,
     snapshot_version: Option<u64>,
     skipped_rules: Vec<String>,
+    rule_counts: RuleCounts,
     selection: Option<SelectionView>,
 }
 
@@ -1294,6 +1296,7 @@ impl ServiceApp {
                     fatal: false,
                     snapshot_version: None,
                     skipped_rules: Vec::new(),
+                    rule_counts: RuleCounts::default(),
                     selection: None,
                 };
             };
@@ -1310,6 +1313,7 @@ impl ServiceApp {
         let policy = status.policy_snapshot();
         let snapshot_version = policy.version.or(fallback_version);
         let skipped_rules = policy.skipped_rules;
+        let rule_counts = policy.rule_counts;
         let windivert = if loader_released {
             "released"
         } else {
@@ -1323,6 +1327,7 @@ impl ServiceApp {
                 fatal: true,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1334,6 +1339,7 @@ impl ServiceApp {
                 fatal: false,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1347,6 +1353,7 @@ impl ServiceApp {
                 fatal,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1358,6 +1365,7 @@ impl ServiceApp {
                 fatal: false,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1370,6 +1378,7 @@ impl ServiceApp {
                     fatal,
                     snapshot_version,
                     skipped_rules,
+                    rule_counts,
                     selection: selection.clone(),
                 }
             } else {
@@ -1380,6 +1389,7 @@ impl ServiceApp {
                     fatal,
                     snapshot_version,
                     skipped_rules,
+                    rule_counts,
                     selection: selection.clone(),
                 }
             };
@@ -1398,6 +1408,7 @@ impl ServiceApp {
                 fatal,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             }
         } else {
@@ -1411,6 +1422,7 @@ impl ServiceApp {
                         fatal,
                         snapshot_version,
                         skipped_rules,
+                        rule_counts,
                         selection: selection.clone(),
                     }
                 } else {
@@ -1421,6 +1433,7 @@ impl ServiceApp {
                         fatal,
                         snapshot_version,
                         skipped_rules,
+                        rule_counts,
                         selection: selection.clone(),
                     }
                 };
@@ -1433,6 +1446,7 @@ impl ServiceApp {
                     fatal: false,
                     snapshot_version,
                     skipped_rules,
+                    rule_counts,
                     selection: selection.clone(),
                 };
             }
@@ -1445,6 +1459,7 @@ impl ServiceApp {
                 fatal: true,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             }
         }
@@ -1570,6 +1585,7 @@ impl ServiceApp {
             "fatal": report.fatal,
             "pipeline_version": report.snapshot_version,
             "skipped_rules": report.skipped_rules,
+            "rule_counts": rule_counts_json(report.rule_counts),
             "selection": report.selection.as_ref().map(SelectionView::to_json),
             "metrics": {
                 "scope": scope,
@@ -1595,6 +1611,7 @@ impl ServiceApp {
         let paused = self.maintenance_active();
         let applied = self.config_store.is_some() && report.applied && !paused;
         let skipped_rules = report.skipped_rules;
+        let rule_counts = report.rule_counts;
         let (storage, reason) = if self.config_store.is_some() {
             if paused {
                 (
@@ -1639,6 +1656,7 @@ impl ServiceApp {
             "storage": storage,
             "applied": applied,
             "skipped_rules": skipped_rules,
+            "rule_counts": rule_counts_json(rule_counts),
             "reason": reason
         })
     }
@@ -1670,6 +1688,15 @@ fn json_timestamp(line: &str) -> Option<u64> {
         .ok()?
         .get("timestamp_ms")?
         .as_u64()
+}
+
+/// Renders applied rule counts in the stable status/domains shape.
+fn rule_counts_json(counts: RuleCounts) -> Value {
+    json!({
+        "exact": counts.exact,
+        "suffix": counts.suffix,
+        "ipv4": counts.ipv4,
+    })
 }
 
 fn state_name(state: ServiceState) -> &'static str {

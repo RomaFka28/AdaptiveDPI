@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use adpi_core::pipeline::{
 };
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
-use adpi_core::traits::{Clock, Controller, DomainResolver, PacketSink};
+use adpi_core::traits::{Clock, Controller, DomainResolver, IpFlowDecision, PacketSink};
 use adpi_core::{
     ADAPTER_FAIL_OPEN_METRIC, MAX_FLOW_CAPACITY, MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL,
 };
@@ -42,7 +42,9 @@ struct TestController {
     decision: Decision,
     require_domain: bool,
     allowed: Option<DomainName>,
+    ip: Option<(Ipv4Addr, Decision)>,
     decides: Cell<usize>,
+    ip_decides: Cell<usize>,
     completes: Cell<usize>,
     events: RefCell<Vec<AuditEvent>>,
 }
@@ -72,6 +74,16 @@ impl TestController {
         }
     }
 
+    /// Applies a strategy through the IPv4 seam for exactly one address.
+    fn ip_apply(mut self, ip: Ipv4Addr, strategy: impl Into<String>) -> Self {
+        self.ip = Some((ip, Decision::Apply(StrategyId::new(strategy))));
+        self
+    }
+
+    fn ip_decisions(&self) -> usize {
+        self.ip_decides.get()
+    }
+
     fn decisions(&self) -> usize {
         self.decides.get()
     }
@@ -99,7 +111,9 @@ impl Default for TestController {
             decision: Decision::Direct,
             require_domain: false,
             allowed: None,
+            ip: None,
             decides: Cell::new(0),
+            ip_decides: Cell::new(0),
             completes: Cell::new(0),
             events: RefCell::new(Vec::new()),
         }
@@ -120,6 +134,24 @@ impl Controller for TestController {
             return Decision::Direct;
         }
         self.decision.clone()
+    }
+
+    fn decide_ip(
+        &mut self,
+        _flow: &FlowKey,
+        ip: Ipv4Addr,
+        _now: Duration,
+    ) -> Option<IpFlowDecision> {
+        self.ip_decides.set(self.ip_decides.get() + 1);
+        let (expected, decision) = self.ip.as_ref()?;
+        if *expected != ip {
+            return None;
+        }
+        let key = DomainName::parse(&adpi_core::ip_rule_key(ip)).expect("synthetic key is valid");
+        Some(IpFlowDecision {
+            key,
+            decision: decision.clone(),
+        })
     }
 
     fn observe(&self, event: &AuditEvent) {
@@ -3398,4 +3430,92 @@ fn clock_panic_in_record_failure_releases_pin() {
 
     assert_eq!(metrics.counter(METRIC_CLOCK_ERRORS), 1);
     assert_eq!(pipeline.controller().completes(), 1);
+}
+
+#[test]
+fn an_ipv4_rule_decides_a_flow_that_has_no_domain() {
+    let syn = generate::tcp_packet(80, 0, 0x02, b"");
+    let input = generate::tcp_packet(80, 1, 0x18, b"GET / HTTP/1.1\r\n\r\n");
+    let controller =
+        TestController::apply("split").ip_apply(Ipv4Addr::from(generate::SERVER_IP), "split");
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(syn.clone())
+    );
+    assert!(
+        matches!(pipeline.run_next().unwrap(), PipelineStep::Injected(_)),
+        "the CIDR rule must apply without a domain"
+    );
+    assert_eq!(pipeline.controller().ip_decisions(), 1);
+}
+
+#[test]
+fn a_resolver_observation_wins_over_an_ipv4_rule() {
+    let syn = generate::tcp_packet(80, 0, 0x02, b"");
+    let input = generate::tcp_packet(80, 1, 0x18, b"GET / HTTP/1.1\r\n\r\n");
+    let mut resolver = InMemoryResolver::new();
+    resolver.insert(
+        IpAddr::V4(generate::SERVER_IP.into()),
+        DomainName::parse(generate::UNKNOWN_HOST).expect("valid domain"),
+    );
+    let controller = TestController::always(Decision::Direct)
+        .ip_apply(Ipv4Addr::from(generate::SERVER_IP), "split");
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        resolver,
+    )
+    .with_controller(controller);
+
+    pipeline.run_next().unwrap();
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(input.clone())
+    );
+    assert_eq!(
+        pipeline.controller().ip_decisions(),
+        0,
+        "the resolver domain must be decided before the IPv4 fallback"
+    );
+}
+
+#[test]
+fn sni_wins_over_an_ipv4_rule() {
+    let syn = generate::tcp_packet(443, 0, 0x02, b"");
+    let hello = generate::tls_client_hello(generate::UNKNOWN_HOST, 1);
+    let controller = TestController::always(Decision::Direct)
+        .ip_apply(Ipv4Addr::from(generate::SERVER_IP), "split");
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), hello.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+
+    pipeline.run_next().unwrap();
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(hello.clone())
+    );
+    assert_eq!(
+        pipeline.controller().ip_decisions(),
+        0,
+        "a present SNI must be decided before the IPv4 fallback"
+    );
 }

@@ -10,7 +10,7 @@ use adpi_ipc::{Command, ConfigCommand, DomainCommand, Request, PROTOCOL_VERSION}
 use adpi_service::app::{dispatch, SelectionView};
 use adpi_service::{App, DataPathOwner, DataPathStatus, ServiceApp};
 use adpi_win::doctor::{ConfigCheck, DoctorReport};
-use adpi_win::{CloseOutcome, PolicySnapshot};
+use adpi_win::{CloseOutcome, PolicySnapshot, RuleCounts};
 use serde_json::{json, Value};
 
 const SERVICE: &str = "version = 1\n";
@@ -156,6 +156,7 @@ impl OpenStatus {
             snapshot: Mutex::new(PolicySnapshot {
                 version: None,
                 skipped_rules: Vec::new(),
+                rule_counts: RuleCounts::default(),
             }),
             selection: Mutex::new(SelectionView::new(false, Vec::new())),
             apply_policy,
@@ -406,6 +407,7 @@ impl WriteOnceVersionStatus {
             snapshot: Mutex::new(PolicySnapshot {
                 version: None,
                 skipped_rules: Vec::new(),
+                rule_counts: RuleCounts::default(),
             }),
             recorded: AtomicBool::new(false),
         }
@@ -491,6 +493,7 @@ impl TransitionStatus {
             snapshot: Mutex::new(PolicySnapshot {
                 version: None,
                 skipped_rules: Vec::new(),
+                rule_counts: RuleCounts::default(),
             }),
             state: Mutex::new(None),
             target,
@@ -1370,9 +1373,10 @@ fn concurrent_status_and_apply_never_mix_pipeline_fields() {
     let skipped_domains = r#"version = 1
 
 [[rules]]
-pattern = "*.example.com"
+pattern = "api.example.com"
 action = "allow"
 strategy_candidates = ["tls_split"]
+exclusions = ["api.example.com"]
 "#;
     let skipped = directory.sources("skipped", skipped_domains);
     let applied = directory.sources("applied", APPLIED_DOMAINS);
@@ -1413,10 +1417,11 @@ strategy_candidates = ["tls_split"]
 }
 
 #[test]
-fn skipped_wildcard_rules_are_visible_and_mark_the_snapshot_partial() {
+fn skipped_rules_are_visible_and_mark_the_snapshot_partial() {
     let directory = TestDir::new("skipped-rules");
     let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
-    let skipped = "*.example.com: wildcard allow rules are not represented by the exact-domain selector; the affected traffic stays direct";
+    let skipped =
+        "api.example.com: the allowed domain is removed by the rule exclusions; it stays direct";
     app.attach_owned_data_path(Box::new(SkippedOwner {
         skipped_rules: vec![skipped.to_owned()],
     }))
@@ -1449,7 +1454,7 @@ fn skipped_wildcard_rules_are_visible_and_mark_the_snapshot_partial() {
         listed["reason"]
             .as_str()
             .expect("reason")
-            .contains("wildcard"),
+            .contains("exclusions"),
         "the reason must name the skipped rule: {listed}"
     );
 }

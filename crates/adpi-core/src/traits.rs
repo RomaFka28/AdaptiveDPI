@@ -4,7 +4,7 @@
 //! Tokio и Windows handles не упоминаются, поэтому ядро проверяется
 //! детерминированными fake'ами.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use adpi_model::{AuditEvent, ConfigVersion, Decision, DomainName, FlowKey, PacketRecord};
@@ -140,6 +140,20 @@ pub struct FlowProbeOwnership {
     pub global_probe: bool,
 }
 
+/// Решение для потока, у которого известен только IPv4 назначения.
+///
+/// Поле `key` — стабильный ключ состояния селектора. Для IPv4-правила это
+/// синтетический `ip-<address>` (например `ip-203.0.113.7`), поэтому pin,
+/// breaker и status относятся к одному адресу. Такой ключ не выдаётся за
+/// домен из SNI или Host: pipeline передаёт его только в селектор.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpFlowDecision {
+    /// Стабильный ключ состояния селектора для этого IPv4.
+    pub key: DomainName,
+    /// Решение селектора по CIDR-правилам.
+    pub decision: Decision,
+}
+
 /// Политика превращает поток и его домен в решение.
 pub trait Controller {
     /// Совместимый вход без явного времени.
@@ -160,6 +174,21 @@ pub trait Controller {
     ) -> Decision {
         let _ = now;
         self.decide(flow, domain)
+    }
+
+    /// Принимает решение для потока без домена по IPv4 назначения.
+    ///
+    /// Pipeline вызывает метод только для первого сегмента данных, когда нет
+    /// ни SNI, ни Host, ни свежей записи resolver. Default implementation
+    /// возвращает None: старая политика не знает IP-правил, и поток остаётся
+    /// direct. None — штатный fail-open, а не ошибка.
+    fn decide_ip(
+        &mut self,
+        _flow: &FlowKey,
+        _ip: Ipv4Addr,
+        _now: Duration,
+    ) -> Option<IpFlowDecision> {
+        None
     }
 
     /// Принимает audit event, возникший при обработке потока.

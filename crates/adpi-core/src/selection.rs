@@ -45,6 +45,7 @@
 //! M10 (quarantine).
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -52,7 +53,10 @@ use std::time::Duration;
 use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 
 use crate::metric_names::STRATEGY_SWITCH_METRIC;
-use crate::traits::{Controller, FlowProbeOwnership, HandshakeOutcome, MetricsDebug};
+use crate::rules::{ip_rule_key, RuleCandidates};
+use crate::traits::{
+    Controller, FlowProbeOwnership, HandshakeOutcome, IpFlowDecision, MetricsDebug,
+};
 
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
@@ -505,12 +509,22 @@ impl Selector {
         candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
         now: Duration,
     ) {
+        let rules = RuleCandidates::from_exact(candidates.clone());
+        self.reconcile_rules(&rules, now);
+    }
+
+    /// Приводит состояния доменов в соответствие с полным набором правил.
+    ///
+    /// Отличие от [Self::reconcile_candidates] только в источнике кандидатов:
+    /// суффиксное правило сохраняет состояние своего домена, а синтетический
+    /// ключ IPv4-правила (`ip-<address>`) сверяется с CIDR-индексом.
+    pub fn reconcile_rules(&mut self, rules: &RuleCandidates, now: Duration) {
         let removed: Vec<DomainName> = self
             .domains
             .keys()
             .filter(|domain| {
-                candidates
-                    .get(*domain)
+                rules
+                    .candidates_for_rule_key(domain)
                     .is_none_or(|strategies| strategies.is_empty())
             })
             .cloned()
@@ -527,10 +541,10 @@ impl Selector {
             .domains
             .keys()
             .filter_map(|domain| {
-                candidates
-                    .get(domain)
+                rules
+                    .candidates_for_rule_key(domain)
                     .filter(|strategies| !strategies.is_empty())
-                    .map(|strategies| (domain.clone(), strategies.clone()))
+                    .map(|strategies| (domain.clone(), strategies.to_vec()))
             })
             .collect();
         let mut repaired_any = false;
@@ -996,7 +1010,7 @@ fn switch_delta(before: u64, after: u64) -> u64 {
 #[derive(Debug)]
 pub struct SelectorController {
     selector: Mutex<Selector>,
-    candidates: Mutex<BTreeMap<DomainName, Vec<StrategyId>>>,
+    candidates: Mutex<RuleCandidates>,
     last_now: Mutex<Option<Duration>>,
     runtime: Arc<SelectionRuntime>,
 }
@@ -1009,7 +1023,22 @@ impl SelectorController {
     /// безопасное поведение для тестов и старых композиций.
     #[must_use]
     pub fn new(policy: SelectionPolicy, candidates: BTreeMap<DomainName, Vec<StrategyId>>) -> Self {
-        Self::build(policy, candidates, None, Arc::new(SelectionRuntime::new()))
+        Self::build(
+            policy,
+            RuleCandidates::from_exact(candidates),
+            None,
+            Arc::new(SelectionRuntime::new()),
+        )
+    }
+
+    /// Создаёт adapter с полным набором exact/suffix/IPv4 правил.
+    ///
+    /// Compatibility-конструкторы выше принимают только exact-карту; этот
+    /// вариант нужен production-композиции, где suffix и CIDR правила уже
+    /// скомпилированы в [RuleCandidates].
+    #[must_use]
+    pub fn with_rules(policy: SelectionPolicy, rules: RuleCandidates) -> Self {
+        Self::build(policy, rules, None, Arc::new(SelectionRuntime::new()))
     }
 
     /// Создаёт adapter, который публикует strategy.switches из селектора.
@@ -1024,7 +1053,7 @@ impl SelectorController {
     ) -> Self {
         Self::build(
             policy,
-            candidates,
+            RuleCandidates::from_exact(candidates),
             Some(metrics),
             Arc::new(SelectionRuntime::new()),
         )
@@ -1041,7 +1070,12 @@ impl SelectorController {
         candidates: BTreeMap<DomainName, Vec<StrategyId>>,
         runtime: Arc<SelectionRuntime>,
     ) -> Self {
-        Self::build(policy, candidates, None, runtime)
+        Self::build(
+            policy,
+            RuleCandidates::from_exact(candidates),
+            None,
+            runtime,
+        )
     }
 
     /// Создаёт adapter с метриками и общим runtime.
@@ -1052,12 +1086,32 @@ impl SelectorController {
         metrics: Arc<dyn MetricsDebug>,
         runtime: Arc<SelectionRuntime>,
     ) -> Self {
-        Self::build(policy, candidates, Some(metrics), runtime)
+        Self::build(
+            policy,
+            RuleCandidates::from_exact(candidates),
+            Some(metrics),
+            runtime,
+        )
+    }
+
+    /// Создаёт production-adapter с полным набором правил, метриками и общим
+    /// runtime.
+    ///
+    /// Единственный конструктор, который получает suffix и IPv4 CIDR правила,
+    /// уже скомпилированные в [RuleCandidates].
+    #[must_use]
+    pub fn with_metrics_and_runtime_rules(
+        policy: SelectionPolicy,
+        rules: RuleCandidates,
+        metrics: Arc<dyn MetricsDebug>,
+        runtime: Arc<SelectionRuntime>,
+    ) -> Self {
+        Self::build(policy, rules, Some(metrics), runtime)
     }
 
     fn build(
         policy: SelectionPolicy,
-        candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+        candidates: RuleCandidates,
         metrics: Option<Arc<dyn MetricsDebug>>,
         runtime: Arc<SelectionRuntime>,
     ) -> Self {
@@ -1082,7 +1136,8 @@ impl SelectorController {
         *self
             .candidates
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = candidates;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            RuleCandidates::from_exact(candidates);
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1104,18 +1159,27 @@ impl SelectorController {
         candidates: BTreeMap<DomainName, Vec<StrategyId>>,
         now: Duration,
     ) {
+        self.replace_rules(policy, RuleCandidates::from_exact(candidates), now);
+    }
+
+    /// Применяет новые пороги и полный набор правил, сохраняя активные pins.
+    ///
+    /// Production-путь замены snapshot: suffix и IPv4 CIDR правила входят в
+    /// тот же атомарный swap, что и exact-карта. Уже привязанные потоки
+    /// доигрывают стратегию до complete_handshake или pin TTL.
+    pub fn replace_rules(&mut self, policy: SelectionPolicy, rules: RuleCandidates, now: Duration) {
         {
             let mut selector = self
                 .selector
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             selector.set_policy(policy);
-            selector.reconcile_candidates(&candidates, now);
+            selector.reconcile_rules(&rules, now);
         }
         *self
             .candidates
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = candidates;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rules;
         self.publish_selection_status(true);
     }
 
@@ -1223,7 +1287,7 @@ impl SelectorController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let empty = Vec::new();
-        let candidates = candidates.get(domain).unwrap_or(&empty);
+        let candidates = candidates.candidates_for(domain).unwrap_or(&empty);
         let adaptive = self.runtime.auto_switch();
         let decision = self
             .selector
@@ -1232,6 +1296,38 @@ impl SelectorController {
             .decide_adaptive(flow, domain, candidates, now, adaptive);
         self.publish_selection_status(false);
         decision
+    }
+
+    /// Принимает решение для потока без домена по IPv4 назначения.
+    ///
+    /// CIDR-правила живут только в [SelectorController], поэтому pipeline не
+    /// видит список адресов. Ключ состояния — синтетический `ip-<address>`
+    /// из [crate::rules::ip_rule_key]; он документирован как IPv4-ключ и
+    /// показывается в status как есть. None означает, что правило не
+    /// совпало: вызывающий обязан остаться direct.
+    #[must_use]
+    pub fn decide_ip(&self, flow: &FlowKey, ip: Ipv4Addr, now: Duration) -> Option<IpFlowDecision> {
+        let candidates = self
+            .candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let candidates = candidates.candidates_for_ip(ip)?;
+        if candidates.is_empty() {
+            return None;
+        }
+        let key = DomainName::parse(&ip_rule_key(ip)).expect("synthetic IP key is a valid domain");
+        *self
+            .last_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+        let adaptive = self.runtime.auto_switch();
+        let decision = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .decide_adaptive(flow, &key, candidates, now, adaptive);
+        self.publish_selection_status(false);
+        Some(IpFlowDecision { key, decision })
     }
 }
 
@@ -1258,6 +1354,10 @@ impl Controller for SelectorController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
         self.decide_with_now(flow, domain, now)
+    }
+
+    fn decide_ip(&mut self, flow: &FlowKey, ip: Ipv4Addr, now: Duration) -> Option<IpFlowDecision> {
+        SelectorController::decide_ip(self, flow, ip, now)
     }
 
     fn observe(&self, _event: &AuditEvent) {}

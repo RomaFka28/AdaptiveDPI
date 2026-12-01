@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 
-use adpi_model::{DomainName, StrategyId};
+use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 use serde::{Deserialize, Serialize};
 
 use crate::migrate::migrate_service_toml;
@@ -231,9 +231,11 @@ impl Default for BreakerConfig {
 
 /// One domain rule from domains.toml.
 ///
-/// Exact patterns are stored as canonical DomainName strings; wildcard patterns
-/// use a canonical suffix with a leading "*.". Deserialization normalizes case
-/// and a trailing dot so stored and compared rules always agree.
+/// Exact patterns are stored as canonical DomainName strings, wildcard patterns
+/// use a canonical suffix with a leading "*." and IPv4 rules use canonical
+/// "network/prefix" form. Deserialization normalizes case and a trailing dot so
+/// stored and compared rules always agree; a CIDR address with host bits set is
+/// rejected instead of being silently masked.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DomainRule {
     /// Exact domain or wildcard suffix pattern.
@@ -280,8 +282,8 @@ impl<'de> Deserialize<'de> for DomainRule {
         D: serde::Deserializer<'de>,
     {
         let wire = DomainRuleWire::deserialize(deserializer)?;
-        let pattern = canonical_domain_pattern(&wire.pattern).map_err(|message| {
-            serde::de::Error::custom(format!("invalid domain pattern: {message}"))
+        let pattern = canonical_rule_pattern(&wire.pattern).map_err(|message| {
+            serde::de::Error::custom(format!("invalid rule pattern: {message}"))
         })?;
         let mut exclusions = Vec::with_capacity(wire.exclusions.len());
         for exclusion in wire.exclusions {
@@ -437,7 +439,7 @@ impl ConfigBundle {
     /// bundles assembled directly in Rust before they are applied or compared.
     pub fn canonicalize(&mut self) -> ConfigResult<()> {
         for rule in &mut self.domains {
-            rule.pattern = canonical_domain_pattern(&rule.pattern).map_err(canonical_error)?;
+            rule.pattern = canonical_rule_pattern(&rule.pattern).map_err(canonical_error)?;
             for exclusion in &mut rule.exclusions {
                 *exclusion = canonical_domain_pattern(exclusion).map_err(canonical_error)?;
             }
@@ -463,7 +465,29 @@ pub(crate) fn valid_domain_pattern(pattern: &str) -> bool {
     let Ok(canonical) = canonical_domain_pattern(pattern) else {
         return false;
     };
-    let host = canonical.strip_prefix("*.").unwrap_or(&canonical);
+    domain_pattern_is_safe(&canonical)
+}
+
+/// Returns true for any canonical rule pattern: exact domain, leading wildcard
+/// suffix or IPv4 CIDR.
+///
+/// CIDR rules are accepted for both allow and exclude actions; the kind is
+/// decided by the pattern itself, not by the action. A bare IPv4 address
+/// without a prefix is rejected so an operator cannot accidentally widen a
+/// single address to a domain rule.
+#[must_use]
+pub(crate) fn valid_rule_pattern(pattern: &str) -> bool {
+    let Ok(canonical) = canonical_rule_pattern(pattern) else {
+        return false;
+    };
+    if canonical.contains('/') {
+        return true;
+    }
+    domain_pattern_is_safe(&canonical)
+}
+
+fn domain_pattern_is_safe(canonical: &str) -> bool {
+    let host = canonical.strip_prefix("*.").unwrap_or(canonical);
     host.parse::<IpAddr>().is_err() && host.contains('.')
 }
 
@@ -495,6 +519,25 @@ pub fn canonical_domain_pattern(pattern: &str) -> Result<String, String> {
 
     let host = DomainName::parse(pattern).map_err(|error| error.to_string())?;
     Ok(host.as_str().to_owned())
+}
+
+/// Normalizes a rule pattern: exact domain, leading wildcard suffix or IPv4
+/// CIDR.
+///
+/// The configuration keeps one string field per rule, so this function decides
+/// the pattern kind from its shape. An IPv4 address must carry a prefix; a
+/// bare address fails instead of being read as four numeric DNS labels.
+pub fn canonical_rule_pattern(pattern: &str) -> Result<String, String> {
+    if pattern.contains('/') {
+        let cidr = Ipv4Cidr::parse(pattern).map_err(|error| error.to_string())?;
+        return Ok(cidr.to_string());
+    }
+    if pattern.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Err(
+            "IPv4 rule patterns must use CIDR notation; append /32 for a single address".to_owned(),
+        );
+    }
+    canonical_domain_pattern(pattern)
 }
 
 fn canonical_pattern_matches(pattern: &str, domain: &DomainName) -> bool {

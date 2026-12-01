@@ -433,10 +433,10 @@ fn malformed_domain_patterns_are_rejected() {
         assert_ne!(domains, DOMAINS, "malformed pattern must change the TOML");
         match ConfigBundle::from_toml_strs(SERVICE, &domains, STRATEGIES) {
             Err(ConfigError::Parse { message, .. }) => assert!(
-                message.contains("domain pattern"),
-                "error should name the domain pattern, got: {message}"
+                message.contains("pattern"),
+                "error should name the rule pattern, got: {message}"
             ),
-            other => panic!("expected a domain pattern parse error, got {other:?}"),
+            other => panic!("expected a rule pattern parse error, got {other:?}"),
         }
     }
 }
@@ -996,7 +996,15 @@ fn non_integer_version_diagnostic_keeps_its_span() {
 
 #[test]
 fn ip_literals_and_tld_wildcards_are_not_domain_policy_patterns() {
-    for pattern in ["127.0.0.1", "*.com", "localhost"] {
+    // A bare IPv4 address is rejected while the pattern is canonicalized: it
+    // must use CIDR notation instead of being read as four numeric labels.
+    let bare_ipv4 = DOMAINS.replacen("discord.com", "127.0.0.1", 1);
+    assert!(matches!(
+        ConfigBundle::from_toml_strs(SERVICE, &bare_ipv4, STRATEGIES),
+        Err(ConfigError::Parse { .. })
+    ));
+
+    for pattern in ["*.com", "localhost"] {
         let domains = DOMAINS.replacen("discord.com", pattern, 1);
         let bundle = parse(SERVICE, &domains, STRATEGIES);
         let error = validate_bundle(&bundle).expect_err("unsafe domain pattern must fail");
@@ -1205,5 +1213,89 @@ fn fake_tls_with_split_positions_does_not_warn_about_a_whole_client_hello() {
             .iter()
             .any(|warning| warning.code == "strategy.fake_tls_without_split"),
         "a configured split must not trigger the missing-split warning: {warnings:?}"
+    );
+}
+
+#[test]
+fn suffix_and_ipv4_cidr_rules_validate_and_normalize() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.Example.COM."
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "203.0.113.0/24"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "198.51.100.7/32"
+action = "exclude"
+"#;
+    let bundle = parse(SERVICE, domains, STRATEGIES);
+    validate_bundle(&bundle).expect("all three pattern kinds validate");
+
+    assert_eq!(bundle.domains[0].pattern, "*.example.com");
+    assert_eq!(bundle.domains[1].pattern, "203.0.113.0/24");
+    assert_eq!(bundle.domains[2].pattern, "198.51.100.7/32");
+}
+
+#[test]
+fn non_canonical_ipv4_rule_patterns_are_rejected_at_parse_time() {
+    for pattern in [
+        "2001:db8::/32",
+        "203.0.113.1/24",
+        "203.0.113.0/33",
+        "203.0.113.0/024",
+        "203.0.113.0:443/24",
+        " 203.0.113.0/24",
+        "203.0.113.0",
+    ] {
+        let domains = format!(
+            "version = 1\n\n[[rules]]\npattern = {pattern:?}\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n"
+        );
+        assert!(
+            ConfigBundle::from_toml_strs(SERVICE, &domains, STRATEGIES).is_err(),
+            "{pattern:?} must not parse as a rule pattern"
+        );
+    }
+}
+
+#[test]
+fn a_cidr_rule_cannot_list_domain_exclusions() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "203.0.113.0/24"
+action = "allow"
+strategy_candidates = ["tls_split"]
+exclusions = ["cdn.example.com"]
+"#;
+    let bundle = parse(SERVICE, domains, STRATEGIES);
+    let error = validate_bundle(&bundle).expect_err("a CIDR rule cannot carry domain exclusions");
+    assert_issue(
+        &error,
+        ValidationCode::InvalidPattern,
+        "domains[0].exclusions",
+    );
+}
+
+#[test]
+fn an_exclude_rule_cannot_list_exclusions() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.example.com"
+action = "exclude"
+exclusions = ["kept.example.com"]
+"#;
+    let bundle = parse(SERVICE, domains, STRATEGIES);
+    let error = validate_bundle(&bundle).expect_err("an exclude rule cannot carve names back in");
+    assert_issue(
+        &error,
+        ValidationCode::InvalidPattern,
+        "domains[0].exclusions",
     );
 }

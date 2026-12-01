@@ -22,7 +22,7 @@ use adpi_service::{
     App, DataPathAttachError, DataPathOwner, DataPathStatus, ServiceApp, ServiceError,
 };
 use adpi_win::metrics::SUCCESS_METRIC;
-use adpi_win::{CloseOutcome, Metrics, PolicySnapshot};
+use adpi_win::{CloseOutcome, Metrics, PolicySnapshot, RuleCounts};
 
 /// Ordered journal shared by the fake composition.
 #[derive(Clone, Debug, Default)]
@@ -75,6 +75,7 @@ impl FakeStatus {
             snapshot: Mutex::new(PolicySnapshot {
                 version: None,
                 skipped_rules: Vec::new(),
+                rule_counts: RuleCounts::default(),
             }),
             selection: Mutex::new(SelectionView::new(false, Vec::new())),
         }

@@ -1188,10 +1188,37 @@ where
             }
         }
 
-        let Some(domain) = domain else {
-            return self.forward(packet);
+        // IPv4 CIDR rules are the last fallback: SNI/Host and a fresh resolver
+        // observation both win because this runs only while the domain is
+        // still unknown. A Host/SNI that is an IP literal is a final answer
+        // (`non_domain`), so it never selects a CIDR rule. The controller owns
+        // the CIDR index; the pipeline only passes the destination address and
+        // never holds a copy of the rule list.
+        let mut ip_decision = None;
+        if domain.is_none()
+            && resolver_eligible
+            && !payload.is_empty()
+            && !incomplete
+            && !non_domain
+        {
+            match catch_unwind(AssertUnwindSafe(|| {
+                self.controller.decide_ip(&key, view.ipv4().dst, started)
+            })) {
+                Ok(decision) => ip_decision = decision,
+                Err(_) => {
+                    // A panicking policy must not delay or lose the packet.
+                    let result = self.forward(packet);
+                    self.count_fail_open(REASON_POLICY_PANIC, result.is_ok());
+                    return result;
+                }
+            }
+        }
+        let (domain, ip_decision) = match (domain, ip_decision) {
+            (Some(domain), _) => (domain, None),
+            (None, Some(ip_decision)) => (ip_decision.key, Some(ip_decision.decision)),
+            (None, None) => return self.forward(packet),
         };
-        if update != FlowUpdate::Classified {
+        if ip_decision.is_none() && update != FlowUpdate::Classified {
             return self.forward(packet);
         }
 
@@ -1253,13 +1280,16 @@ where
             return self.forward(packet);
         }
 
-        let decision = match catch_unwind(AssertUnwindSafe(|| {
-            self.controller.decide_at(&key, Some(&domain), started)
-        })) {
-            Ok(decision) => decision,
-            Err(_) => {
-                return self.fail_open_direct(&key, &domain, None, REASON_POLICY_PANIC, packet);
-            }
+        let decision = match ip_decision {
+            Some(decision) => decision,
+            None => match catch_unwind(AssertUnwindSafe(|| {
+                self.controller.decide_at(&key, Some(&domain), started)
+            })) {
+                Ok(decision) => decision,
+                Err(_) => {
+                    return self.fail_open_direct(&key, &domain, None, REASON_POLICY_PANIC, packet);
+                }
+            },
         };
         let is_probe = matches!(decision, Decision::Probe(_));
         let strategy_id = match decision {
