@@ -12,8 +12,8 @@ use adpi_core::metric_names::STRATEGY_SWITCH_METRIC;
 use adpi_core::testing::FakeMetrics;
 use adpi_core::{
     AttemptOutcome, Breaker, BreakerConfig, CircuitBreaker, Controller, DomainState, MetricsDebug,
-    SelectionPolicy, Selector, SelectorController, StrategyScore, SwitchBudget, DEFAULT_HYSTERESIS,
-    LATENCY_BUDGET, MIN_SCORE_SAMPLES, WILSON_Z,
+    ProbeOutcome, SelectionPolicy, Selector, SelectorController, StrategyScore, SwitchBudget,
+    DEFAULT_HYSTERESIS, LATENCY_BUDGET, MIN_SCORE_SAMPLES, WILSON_Z,
 };
 use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
 
@@ -230,6 +230,7 @@ fn selection_policy_defaults_match_the_starting_hypothesis() {
     assert_eq!(policy.min_dwell, Duration::from_secs(60));
     assert_eq!(policy.max_switches_per_domain_per_hour, 6);
     assert_eq!(policy.switch_window, Duration::from_secs(3_600));
+    assert_eq!(policy.max_probes_per_domain_per_hour, 12);
     assert_eq!(policy.min_samples, MIN_SCORE_SAMPLES);
     assert!(policy.hysteresis > 0.0);
     assert_eq!(policy.breaker, BreakerConfig::default());
@@ -519,7 +520,8 @@ fn circuit_breaker_forces_direct_until_a_successful_probe() {
     );
     assert_eq!(
         selector.decide(&flow(8), &example, &candidates, Duration::from_secs(10)),
-        Decision::Direct
+        Decision::Quarantine(Duration::from_secs(53)),
+        "a fully quarantined domain reports quarantine instead of plain Direct"
     );
     assert_eq!(
         selector.decide(&flow(9), &example, &candidates, Duration::from_secs(63)),
@@ -1139,7 +1141,7 @@ fn a_blocked_domain_does_not_consume_the_global_probe() {
 
     assert_eq!(
         selector.decide(&flow(20), &late, &candidates, Duration::from_secs(162)),
-        Decision::Direct,
+        Decision::Quarantine(Duration::from_secs(10)),
         "the late strategy is still inside its own cooldown"
     );
 
@@ -1225,7 +1227,7 @@ fn expired_probe_reopens_instead_of_retrying() {
     );
     assert_eq!(
         selector.decide(&flow(31), &example, &candidates, Duration::from_secs(73)),
-        Decision::Direct,
+        Decision::Quarantine(Duration::from_secs(60)),
         "an expired probe reopens the strategy instead of retrying"
     );
     assert_eq!(
@@ -1873,7 +1875,7 @@ fn stale_domain_probe_pin_does_not_release_a_newer_probe() {
     );
     assert_eq!(
         selector.decide(&flow(201), &example, &candidates, Duration::from_secs(80)),
-        Decision::Direct,
+        Decision::Quarantine(Duration::from_secs(60)),
         "the unanswered probe times out and reopens the strategy"
     );
 
@@ -2235,6 +2237,277 @@ fn stale_candidate_score_is_reverified_by_probe() {
             .domain_state(&example)
             .and_then(DomainState::current),
         Some(&candidates[0])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Probe budget, timeout and quarantine
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_budget_bounds_candidate_experiments() {
+    let policy = SelectionPolicy {
+        max_probes_per_domain_per_hour: 2,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("probe-budget.example");
+    let candidates = [
+        strategy("tcp_split"),
+        strategy("fake_tls"),
+        strategy("tls_record_split"),
+    ];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    // A opens its breaker at t=3; B becomes the only untested alternative.
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    let first = flow(401);
+    assert_eq!(
+        selector.decide(&first, &example, &candidates, Duration::from_secs(3)),
+        Decision::Probe(candidates[1].clone())
+    );
+    selector.record_success(&example, &candidates[1], millis(1), Duration::from_secs(3));
+    selector.complete_handshake(&first);
+
+    let second = flow(402);
+    assert_eq!(
+        selector.decide(&second, &example, &candidates, Duration::from_secs(4)),
+        Decision::Probe(candidates[1].clone())
+    );
+    selector.record_success(&example, &candidates[1], millis(1), Duration::from_secs(4));
+    selector.complete_handshake(&second);
+
+    let third = flow(403);
+    assert_eq!(
+        selector.decide(&third, &example, &candidates, Duration::from_secs(5)),
+        Decision::Direct,
+        "an exhausted probe budget must never be bypassed by another experiment"
+    );
+    let state = selector.domain_state(&example).expect("domain state");
+    assert_eq!(state.probe_attempts(Duration::from_secs(5)), 2);
+    assert_eq!(state.probe_budget_remaining(Duration::from_secs(5)), 0);
+    assert_eq!(
+        state.current(),
+        Some(&candidates[0]),
+        "the initial strategy stays active while the budget blocks experiments"
+    );
+    assert_eq!(
+        state.score(&candidates[2]).map(StrategyScore::attempts),
+        Some(0),
+        "no probe of the third candidate"
+    );
+}
+
+#[test]
+fn probe_timeout_expiry_consumes_exactly_one_attempt() {
+    let policy = SelectionPolicy {
+        max_probes_per_domain_per_hour: 1,
+        breaker: BreakerConfig {
+            probe_timeout: Duration::from_secs(1),
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("probe-timeout.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(411), &example, &candidates, Duration::from_secs(3)),
+        Decision::Probe(candidates[1].clone())
+    );
+
+    // The probe deadline was 4 s. At t=4 expiry records the single breaker
+    // verdict, but it must not charge a second probe attempt.
+    assert_eq!(
+        selector.decide(&flow(412), &example, &candidates, Duration::from_secs(4)),
+        Decision::Direct
+    );
+    let state = selector.domain_state(&example).expect("domain state");
+    assert_eq!(state.probe_attempts(Duration::from_secs(4)), 1);
+    assert_eq!(state.probe_budget_remaining(Duration::from_secs(4)), 0);
+    assert_eq!(state.last_probe_outcome(), ProbeOutcome::Timeout);
+    assert_eq!(
+        state
+            .breaker(&candidates[1])
+            .expect("candidate breaker")
+            .failures_in_window(Duration::from_secs(4)),
+        1,
+        "expiry must produce exactly one breaker failure"
+    );
+}
+
+#[test]
+fn expired_half_open_probe_reopens_the_breaker_without_recharging_budget() {
+    let policy = SelectionPolicy {
+        min_dwell: Duration::from_secs(5),
+        max_probes_per_domain_per_hour: 3,
+        breaker: BreakerConfig {
+            cooldown: Duration::from_secs(10),
+            probe_timeout: Duration::from_secs(1),
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("half-open-expiry.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    // B opens at t=3 and its cooldown ends at t=13.
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[1],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(421), &example, &candidates, Duration::from_secs(14)),
+        Decision::Probe(candidates[1].clone()),
+        "a cooled-down strategy is re-verified by one probe"
+    );
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .expect("domain state")
+            .probe_attempts(Duration::from_secs(14)),
+        1
+    );
+
+    // At t=16 exploration is still paced by min_dwell, so the decision reaches
+    // the score comparison, which expires the probe and reopens the breaker.
+    assert_eq!(
+        selector.decide(&flow(422), &example, &candidates, Duration::from_secs(16)),
+        Decision::Apply(candidates[0].clone())
+    );
+    let state = selector.domain_state(&example).expect("domain state");
+    assert_eq!(
+        state
+            .breaker(&candidates[1])
+            .expect("candidate breaker")
+            .state(),
+        CircuitBreaker::Open(Duration::from_secs(26))
+    );
+    assert_eq!(state.probe_attempts(Duration::from_secs(16)), 1);
+    assert_eq!(state.last_probe_outcome(), ProbeOutcome::Timeout);
+}
+
+#[test]
+fn all_quarantined_candidates_return_an_explicit_quarantine() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let example = domain("quarantine.example");
+    let candidates = [strategy("tcp_split")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(431), &example, &candidates, Duration::from_secs(10)),
+        Decision::Quarantine(Duration::from_secs(53)),
+        "a fully quarantined domain is distinguishable from ordinary Direct"
+    );
+    let status = selector.selection_status(false);
+    let selection = status
+        .domains
+        .iter()
+        .find(|entry| entry.domain == example)
+        .expect("domain in selection status");
+    assert_eq!(
+        selection.quarantined,
+        vec![(candidates[0].clone(), Duration::from_secs(53))]
+    );
+    assert_eq!(selection.probe_attempts, 0);
+    assert_eq!(selection.probe_budget_remaining, 12);
+    assert_eq!(selection.last_probe_outcome, ProbeOutcome::None);
+
+    // The breaker remains the only unblocking state: once its cooldown passes,
+    // the quarantine view is empty because the same breaker is half-open.
+    assert_eq!(
+        selector.decide(&flow(432), &example, &candidates, Duration::from_secs(63)),
+        Decision::Probe(candidates[0].clone())
+    );
+    let status = selector.selection_status(false);
+    assert!(status.domains[0].quarantined.is_empty());
+}
+
+#[test]
+fn config_apply_keeps_recorded_probe_attempts() {
+    let policy = SelectionPolicy {
+        max_probes_per_domain_per_hour: 2,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("probe-budget-config.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+    for second in 3..=4 {
+        let probe = flow(440 + second as u16);
+        assert_eq!(
+            selector.decide(&probe, &example, &candidates, Duration::from_secs(second)),
+            Decision::Probe(candidates[1].clone())
+        );
+        selector.record_success(
+            &example,
+            &candidates[1],
+            millis(1),
+            Duration::from_secs(second),
+        );
+        selector.complete_handshake(&probe);
+    }
+
+    selector.set_policy(SelectionPolicy {
+        max_probes_per_domain_per_hour: 5,
+        ..SelectionPolicy::default()
+    });
+    let state = selector.domain_state(&example).expect("domain state");
+    assert_eq!(
+        state.probe_attempts(Duration::from_secs(4)),
+        2,
+        "config apply must not erase recorded attempts"
+    );
+    assert_eq!(state.probe_budget_remaining(Duration::from_secs(4)), 3);
+
+    assert_eq!(
+        selector.decide(&flow(445), &example, &candidates, Duration::from_secs(5)),
+        Decision::Probe(candidates[1].clone()),
+        "the raised limit allows the next experiment"
     );
 }
 

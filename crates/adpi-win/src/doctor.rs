@@ -588,6 +588,27 @@ pub struct SelectionDomainCheck {
     pub last_switch_reason: Option<String>,
     /// Число настоящих смен стратегии.
     pub switches: u64,
+    /// Израсходованные пробы в текущем окне.
+    #[serde(default)]
+    pub probe_attempts: u32,
+    /// Остаток бюджета проб в текущем окне.
+    #[serde(default)]
+    pub probe_budget_remaining: u32,
+    /// Стратегии в карантине и остаток cooldown.
+    #[serde(default)]
+    pub quarantined: Vec<SelectionQuarantinedCheck>,
+    /// Машинное имя вердикта последней доменной пробы.
+    #[serde(default)]
+    pub last_probe_outcome: String,
+}
+
+/// Стратегия в карантине для doctor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionQuarantinedCheck {
+    /// Идентификатор стратегии.
+    pub strategy: String,
+    /// Остаток cooldown в секундах.
+    pub remaining_seconds: u64,
 }
 
 /// Полный отчёт doctor.

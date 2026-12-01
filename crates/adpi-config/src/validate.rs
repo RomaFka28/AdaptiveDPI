@@ -249,6 +249,15 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             6,
         );
     }
+    if !(1..=60).contains(&limits.max_probes_per_domain_per_hour) {
+        push_threshold(
+            issues,
+            "service.limits.max_probes_per_domain_per_hour",
+            limits.max_probes_per_domain_per_hour,
+            1,
+            60,
+        );
+    }
     if !(60..=3_600).contains(&limits.min_dwell_seconds) {
         push_threshold(
             issues,

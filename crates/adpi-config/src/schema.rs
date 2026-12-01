@@ -125,6 +125,11 @@ impl Default for QueueConfig {
     }
 }
 
+/// Default probe budget, shared by limits parsing and Default.
+fn default_max_probes_per_domain_per_hour() -> u32 {
+    12
+}
+
 /// Operational limits and service policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +142,12 @@ pub struct LimitsConfig {
     pub updates: UpdatePolicy,
     /// Maximum strategy switches per domain per hour.
     pub max_switches_per_domain_per_hour: u32,
+    /// Maximum candidate probes per domain per hour.
+    ///
+    /// Missing in older service.toml files: the safe default keeps existing
+    /// configurations parseable instead of rejecting them on upgrade.
+    #[serde(default = "default_max_probes_per_domain_per_hour")]
+    pub max_probes_per_domain_per_hour: u32,
     /// Minimum time a strategy stays active before another switch.
     pub min_dwell_seconds: u64,
     /// Time budget for classifying one handshake packet.
@@ -150,6 +161,7 @@ impl Default for LimitsConfig {
             auto_switch: false,
             updates: UpdatePolicy::default(),
             max_switches_per_domain_per_hour: 6,
+            max_probes_per_domain_per_hour: default_max_probes_per_domain_per_hour(),
             min_dwell_seconds: 60,
             handshake_budget_micros: 5_000,
         }

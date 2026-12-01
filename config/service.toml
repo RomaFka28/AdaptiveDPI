@@ -21,6 +21,7 @@ max_wait_micros = 2000
 start_mode = "demand"
 auto_switch = false
 max_switches_per_domain_per_hour = 6
+max_probes_per_domain_per_hour = 12
 min_dwell_seconds = 60
 handshake_budget_micros = 5000
 

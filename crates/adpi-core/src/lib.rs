@@ -21,7 +21,7 @@ pub mod testing;
 pub mod traits;
 
 pub use breaker::{
-    Breaker, BreakerConfig, CircuitBreaker, SwitchBudget, DEFAULT_BREAKER_COOLDOWN,
+    Breaker, BreakerConfig, CircuitBreaker, ProbeBudget, SwitchBudget, DEFAULT_BREAKER_COOLDOWN,
     DEFAULT_BREAKER_FAILURES, DEFAULT_BREAKER_WINDOW, DEFAULT_MAX_SWITCHES_PER_HOUR,
     DEFAULT_PROBE_TIMEOUT, DEFAULT_SWITCH_WINDOW,
 };
@@ -48,9 +48,10 @@ pub use scoring::{
     WILSON_Z,
 };
 pub use selection::{
-    DomainSelection, SelectionPolicy, SelectionRuntime, SelectionStatus, Selector,
+    DomainSelection, ProbeOutcome, SelectionPolicy, SelectionRuntime, SelectionStatus, Selector,
     SelectorController, SwitchReason, DEFAULT_DOMAIN_CAPACITY, DEFAULT_DOMAIN_TTL,
-    DEFAULT_HYSTERESIS, DEFAULT_MIN_DWELL,
+    DEFAULT_HYSTERESIS, DEFAULT_MAX_PROBES_PER_DOMAIN_PER_HOUR, DEFAULT_MIN_DWELL,
+    MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
 pub use traits::{
     Clock, ConfigStore, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics,

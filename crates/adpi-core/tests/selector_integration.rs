@@ -15,7 +15,7 @@ use adpi_core::selection::{SelectionPolicy, SelectorController};
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
 use adpi_core::{
     BreakerConfig, CircuitBreaker, Clock, Controller, FlowProbeOwnership, HandshakeOutcome,
-    SelectionRuntime, SwitchReason,
+    ProbeOutcome, SelectionRuntime, SwitchReason,
 };
 use adpi_model::{Decision, DomainName, PacketAddr, PacketRecord, StrategyId};
 use adpi_packet::{
@@ -915,6 +915,21 @@ fn auto_switch_is_off_until_explicitly_enabled() {
         0,
         "a disabled auto_switch must not record handshake outcomes"
     );
+
+    // The new status fields keep their zero values: the disabled gate neither
+    // probes nor quarantines, and it does not invent a probe verdict.
+    let status = controller.selection_status();
+    let selection = status
+        .domains
+        .iter()
+        .find(|entry| entry.domain == domain)
+        .expect("domain in selection status");
+    assert_eq!(selection.probe_attempts, 0);
+    assert_eq!(selection.probe_budget_remaining, 12);
+    assert!(selection.quarantined.is_empty());
+    assert_eq!(selection.last_probe_outcome, ProbeOutcome::None);
+    assert_eq!(selection.active_strategy, Some(StrategyId::new("split")));
+    assert_eq!(selection.switches, 0);
 }
 
 #[test]
@@ -1271,6 +1286,85 @@ fn shared_runtime_publishes_the_active_strategy_for_status() {
 
     controller.set_auto_switch(false);
     assert!(!runtime.status().auto_switch);
+}
+
+#[test]
+fn runtime_publishes_probe_budget_and_quarantine_status() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let runtime = Arc::new(SelectionRuntime::new());
+    let mut controller = SelectorController::with_runtime(
+        SelectionPolicy::default(),
+        candidates(&domain, &["a", "b"]),
+        Arc::clone(&runtime),
+    );
+    controller.set_auto_switch(true);
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_671,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(StrategyId::new("a"))
+    );
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &first,
+            &domain,
+            &StrategyId::new("a"),
+            HandshakeOutcome::Reset,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+
+    let published = runtime.status();
+    let selection = published
+        .domains
+        .iter()
+        .find(|entry| entry.domain == domain)
+        .expect("domain in published status");
+    assert_eq!(
+        selection.quarantined,
+        vec![(StrategyId::new("a"), Duration::from_secs(60))]
+    );
+    assert_eq!(selection.probe_attempts, 0);
+    assert_eq!(selection.probe_budget_remaining, 12);
+    assert_eq!(selection.last_probe_outcome, ProbeOutcome::None);
+
+    let probe = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_672,
+    ));
+    assert_eq!(
+        controller.decide_at(&probe, Some(&domain), Duration::from_secs(3)),
+        Decision::Probe(StrategyId::new("b"))
+    );
+    controller.record_outcome(
+        &probe,
+        &domain,
+        &StrategyId::new("b"),
+        HandshakeOutcome::Success,
+        Duration::from_millis(1),
+        Duration::from_secs(3),
+    );
+
+    let published = runtime.status();
+    let selection = published
+        .domains
+        .iter()
+        .find(|entry| entry.domain == domain)
+        .expect("domain in published status");
+    assert_eq!(
+        selection.probe_attempts, 1,
+        "the published snapshot must see the reservation"
+    );
+    assert_eq!(selection.probe_budget_remaining, 11);
+    assert_eq!(
+        selection.last_probe_outcome,
+        ProbeOutcome::Success,
+        "the probe verdict is published, not only kept in the packet thread"
+    );
 }
 
 #[test]
@@ -1809,6 +1903,11 @@ fn stale_probe_outcome_is_idempotent_and_preserves_a_newer_probe() {
     );
 
     let state = controller.domain_state(&domain).expect("domain state");
+    assert_eq!(
+        state.last_probe_outcome(),
+        ProbeOutcome::Timeout,
+        "the expired probe, not the stale late outcome, is the last verdict"
+    );
     let breaker = state.breaker(&strategy).expect("strategy breaker");
     assert_eq!(
         breaker.failures_in_window(Duration::from_millis(3)),

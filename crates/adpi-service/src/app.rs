@@ -25,7 +25,7 @@ use adpi_model::DomainName;
 use adpi_win::audit::{bound_tail, read_tail, LOG_TAIL_MAX_BYTES};
 use adpi_win::doctor::{
     ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, SelectionCheck,
-    SelectionDomainCheck, ServiceCheck,
+    SelectionDomainCheck, SelectionQuarantinedCheck, ServiceCheck,
 };
 use adpi_win::metrics::LocalMetrics;
 #[cfg(windows)]
@@ -272,6 +272,17 @@ impl DataPathStatus for DataPathControl {
                         .last_switch_reason
                         .map(|reason| reason.label().to_owned()),
                     switches: domain.switches,
+                    probe_attempts: domain.probe_attempts,
+                    probe_budget_remaining: domain.probe_budget_remaining,
+                    quarantined: domain
+                        .quarantined
+                        .into_iter()
+                        .map(|(strategy, remaining)| QuarantinedStrategyView {
+                            strategy: strategy.as_str().to_owned(),
+                            remaining_seconds: remaining.as_secs(),
+                        })
+                        .collect(),
+                    last_probe_outcome: domain.last_probe_outcome.label().to_owned(),
                 })
                 .collect(),
         ))
@@ -762,7 +773,7 @@ pub struct SelectionView {
     pub truncated: bool,
 }
 
-/// One domain's active strategy and last switch reason.
+/// One domain's active strategy, switch reason and probe state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainSelectionView {
     /// Canonical domain name.
@@ -773,6 +784,23 @@ pub struct DomainSelectionView {
     pub last_switch_reason: Option<String>,
     /// Number of real adaptive switches for this domain state.
     pub switches: u64,
+    /// Probes charged against the rolling budget in the current window.
+    pub probe_attempts: u32,
+    /// Probe budget left in the current window.
+    pub probe_budget_remaining: u32,
+    /// Strategies currently quarantined by their breaker.
+    pub quarantined: Vec<QuarantinedStrategyView>,
+    /// Machine label of the last domain probe verdict.
+    pub last_probe_outcome: String,
+}
+
+/// One quarantined strategy and the remaining cooldown in whole seconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantinedStrategyView {
+    /// Quarantined strategy id.
+    pub strategy: String,
+    /// Remaining cooldown, rounded down to whole seconds.
+    pub remaining_seconds: u64,
 }
 
 impl SelectionView {
@@ -802,6 +830,12 @@ impl SelectionView {
             let cost = domain.domain.len()
                 + domain.active_strategy.as_deref().map_or(0, str::len)
                 + domain.last_switch_reason.as_deref().map_or(0, str::len)
+                + domain.last_probe_outcome.len()
+                + domain
+                    .quarantined
+                    .iter()
+                    .map(|entry| entry.strategy.len() + 48)
+                    .sum::<usize>()
                 + 96;
             if kept.len() >= SELECTION_STATUS_MAX_DOMAINS
                 || used.saturating_add(cost) > SELECTION_STATUS_MAX_BYTES
@@ -828,6 +862,17 @@ impl SelectionView {
                     "active_strategy": domain.active_strategy,
                     "last_switch_reason": domain.last_switch_reason,
                     "switches": domain.switches,
+                    "probe_attempts": domain.probe_attempts,
+                    "probe_budget_remaining": domain.probe_budget_remaining,
+                    "quarantined": domain
+                        .quarantined
+                        .iter()
+                        .map(|entry| json!({
+                            "strategy": entry.strategy,
+                            "remaining_seconds": entry.remaining_seconds,
+                        }))
+                        .collect::<Vec<_>>(),
+                    "last_probe_outcome": domain.last_probe_outcome,
                 }))
                 .collect::<Vec<_>>(),
             "total_domains": self.total_domains,
@@ -1727,6 +1772,17 @@ impl App for ServiceApp {
                     active_strategy: domain.active_strategy,
                     last_switch_reason: domain.last_switch_reason,
                     switches: domain.switches,
+                    probe_attempts: domain.probe_attempts,
+                    probe_budget_remaining: domain.probe_budget_remaining,
+                    quarantined: domain
+                        .quarantined
+                        .into_iter()
+                        .map(|entry| SelectionQuarantinedCheck {
+                            strategy: entry.strategy,
+                            remaining_seconds: entry.remaining_seconds,
+                        })
+                        .collect(),
+                    last_probe_outcome: domain.last_probe_outcome,
                 })
                 .collect(),
         });
@@ -2068,6 +2124,10 @@ mod tests {
                 active_strategy: Some("tls_split".to_owned()),
                 last_switch_reason: None,
                 switches: 0,
+                probe_attempts: 0,
+                probe_budget_remaining: 12,
+                quarantined: Vec::new(),
+                last_probe_outcome: "none".to_owned(),
             }],
         )
         .summary_json();
