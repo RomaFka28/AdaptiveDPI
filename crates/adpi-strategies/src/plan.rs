@@ -7,8 +7,8 @@
 
 use adpi_model::{PacketAddr, PacketRecord};
 use adpi_packet::{
-    fix_ipv4_checksum, fix_tcp_checksum, PacketView, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
-    TCP_MIN_HEADER_LEN,
+    fix_ipv4_checksum, fix_tcp_checksum, PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
+    TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
 };
 
 /// Роль выходного пакета в плане.
@@ -130,6 +130,83 @@ pub(crate) struct TcpOverrides<'a> {
     pub(crate) ack: Option<u32>,
     /// Полная замена области TCP-опций.
     pub(crate) options: Option<&'a [u8]>,
+}
+
+/// Максимальное перекрытие sequence, которое принимают профили split.
+pub(crate) const MAX_SEQOVL: usize = 1_024;
+
+/// Строит реальный split по абсолютным границам TCP payload.
+///
+/// `boundaries` — строго возрастающие смещения от начала payload; каждое
+/// оставляет непустые данные с обеих сторон. При `seqovl = 0` сегменты
+/// непрерывны и идут в возрастающем порядке, поэтому результат побайтово
+/// совпадает с прежним split. При `seqovl > 0` каждый сегмент после первого
+/// начинается на `seqovl` байт раньше своей границы и повторяет те же байты
+/// из предыдущего сегмента; sequence сдвигается на то же смещение. Если
+/// перекрытие не помещается в payload или параметры некорректны, возвращается
+/// None и вызывающая сторона обязана уйти в Direct.
+///
+/// PSH остаётся только на последнем логическом сегменте (том, который
+/// заканчивает payload), независимо от порядка отправки. При `disorder`
+/// выходные пакеты разворачиваются: последний сегмент уходит первым.
+pub(crate) fn split_plan(
+    packet: &PacketView<'_>,
+    payload: &[u8],
+    seq: u32,
+    flags: u8,
+    boundaries: &[usize],
+    disorder: bool,
+    seqovl: usize,
+) -> Option<TransformPlan> {
+    if boundaries.is_empty() || seqovl > MAX_SEQOVL {
+        return None;
+    }
+    let mut previous = 0_usize;
+    for boundary in boundaries {
+        if *boundary <= previous || *boundary >= payload.len() {
+            return None;
+        }
+        previous = *boundary;
+    }
+    if seqovl > 0 && boundaries[0] < seqovl {
+        return None;
+    }
+
+    let segment_count = boundaries.len() + 1;
+    let mut outputs = Vec::with_capacity(segment_count);
+    for index in 0..segment_count {
+        let start = if index == 0 {
+            0
+        } else {
+            boundaries[index - 1].checked_sub(seqovl)?
+        };
+        let end = boundaries.get(index).copied().unwrap_or(payload.len());
+        let segment = payload.get(start..end)?;
+        let seq_offset = u32::try_from(start).ok()?;
+        let segment_flags = if index + 1 == segment_count {
+            flags
+        } else {
+            flags & !TCP_FLAG_PSH
+        };
+        let bytes = rebuild_tcp(
+            packet,
+            seq.wrapping_add(seq_offset),
+            segment_flags,
+            segment,
+            None,
+        )?;
+        outputs.push(rewritten(bytes, *packet.addr()));
+    }
+    if disorder {
+        outputs.reverse();
+    }
+
+    Some(TransformPlan {
+        original: PacketRecord::new(packet.bytes(), *packet.addr()),
+        outputs,
+        fake_packets: Vec::new(),
+        seq_delta: 0,
+    })
 }
 
 /// Пересобирает IPv4/TCP-пакет с новыми sequence, flags, payload и TTL.

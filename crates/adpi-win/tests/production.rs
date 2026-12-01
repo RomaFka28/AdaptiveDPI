@@ -2709,6 +2709,67 @@ strategy_candidates = ["tls_split", "tls_fake_sni"]
 }
 
 #[test]
+fn disorder_and_seqovl_map_into_runtime_profiles() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 16
+disorder = true
+seqovl = 8
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "cover.example"
+ttl = 3
+repeats = 2
+split_positions = ["sni"]
+disorder = true
+seqovl = 4
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+
+    let split = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_split"))
+        .expect("tls_split is built");
+    match &split.profile {
+        adpi_strategies::StrategyProfile::TlsRecordSplit(profile) => {
+            assert_eq!(profile.split_at(), 16);
+            assert!(profile.disorder());
+            assert_eq!(profile.seqovl(), 8);
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+
+    let fake = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_fake_sni"))
+        .expect("tls_fake_sni is built");
+    match &fake.profile {
+        adpi_strategies::StrategyProfile::FakeTls(profile) => {
+            assert_eq!(
+                profile.split_positions(),
+                &[adpi_strategies::TlsSplitPosition::Sni]
+            );
+            assert!(profile.disorder());
+            assert_eq!(profile.seqovl(), 4);
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+}
+
+#[test]
 fn explicit_fake_sni_maps_into_the_profile() {
     const STRATEGIES: &str = r#"version = 1
 
@@ -2798,6 +2859,18 @@ strategy_candidates = ["tls_fake_sni"]
             "tls_fake_sni",
             "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 0\n".to_owned(),
             FAKE_DOMAINS,
+            "split_offset",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nseqovl = 1\n".to_owned(),
+            FAKE_DOMAINS,
+            "seqovl",
+        ),
+        (
+            "tls_split",
+            "seqovl = 4\n".to_owned(),
+            DOMAINS,
             "split_offset",
         ),
     ];

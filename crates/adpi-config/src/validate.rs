@@ -369,6 +369,8 @@ const FAKE_TLS_MAX_SEQ_OFFSET: u64 = 65_535;
 const FAKE_TLS_MAX_ACK_OFFSET: i64 = 65_535;
 /// Mirrors TlsRecordSplitProfile::MAX_SPLIT_POSITIONS.
 const MAX_SPLIT_POSITIONS: usize = 8;
+/// Mirrors TlsRecordSplitProfile::MAX_SEQOVL.
+const MAX_SEQOVL: u64 = 1_024;
 /// Mirrors TlsSplitPosition::NAMES.
 const SPLIT_POSITION_NAMES: [&str; 3] = ["sni", "midsld", "endhost"];
 /// Upper bound on the rndsni rotation list. Eight names cover a repeat burst
@@ -432,6 +434,19 @@ const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[
         kind: ParameterKind::SplitPositionList,
         required: false,
     },
+    ParameterSpec {
+        name: "disorder",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "seqovl",
+        kind: ParameterKind::Integer {
+            min: 0,
+            max: MAX_SEQOVL,
+        },
+        required: false,
+    },
 ];
 
 const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
@@ -480,6 +495,19 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec {
         name: "split_positions",
         kind: ParameterKind::SplitPositionList,
+        required: false,
+    },
+    ParameterSpec {
+        name: "disorder",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "seqovl",
+        kind: ParameterKind::Integer {
+            min: 0,
+            max: MAX_SEQOVL,
+        },
         required: false,
     },
     ParameterSpec {
@@ -728,6 +756,25 @@ fn validate_cross_field_parameters(
             }
         }
         _ => {}
+    }
+
+    // Sequence overlap only makes sense when the real ClientHello is actually
+    // fragmented; a profile without a split would accept the parameter and
+    // then send a whole segment, silently dropping the configured overlap.
+    if matches!(strategy.id.as_str(), "tls_split" | "tls_fake_sni") {
+        let seqovl = strategy
+            .parameters
+            .get("seqovl")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(0);
+        if seqovl > 0 && !has("split_offset") && !has("split_positions") {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                parameter_field(index, "seqovl"),
+                "seqovl requires a real split (split_offset or split_positions); without one the ClientHello stays whole",
+            );
+        }
     }
 }
 

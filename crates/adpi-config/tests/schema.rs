@@ -711,6 +711,14 @@ fn invalid_strategy_parameter_types_and_ranges_are_rejected() {
             "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 0\n",
             "split_offset",
         ),
+        ("tls_split", "split_offset = 1\ndisorder = 1\n", "disorder"),
+        ("tls_split", "split_offset = 1\nseqovl = 1025\n", "seqovl"),
+        ("tls_split", "split_offset = 1\nseqovl = -1\n", "seqovl"),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 1\nseqovl = 1025\n",
+            "seqovl",
+        ),
     ];
 
     for (id, parameters, field) in cases {
@@ -1132,6 +1140,54 @@ ack_offset = -100
 }
 
 #[test]
+fn disorder_and_seqovl_validate_only_on_top_of_a_real_split() {
+    let strategies = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 16
+disorder = true
+seqovl = 16
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "example.org"
+ttl = 3
+repeats = 2
+split_positions = ["sni"]
+disorder = true
+seqovl = 8
+"#;
+    let bundle = parse(SERVICE, DOMAINS, strategies);
+    validate_bundle(&bundle).expect("disorder and seqovl with a real split must validate");
+
+    // The upper bound mirrors TlsRecordSplitProfile::MAX_SEQOVL; explicit zero
+    // means "no overlap" and is accepted.
+    let boundary = strategies.replace("seqovl = 16", "seqovl = 1024");
+    let bundle = parse(SERVICE, DOMAINS, &boundary);
+    validate_bundle(&bundle).expect("the 1024-byte overlap is accepted");
+
+    let no_overlap = strategies.replace("seqovl = 8", "seqovl = 0");
+    let bundle = parse(SERVICE, DOMAINS, &no_overlap);
+    validate_bundle(&bundle).expect("explicit zero disables the overlap");
+
+    let error = validate_strategy("http_host_split", "split_offset = 1\nseqovl = 1\n");
+    assert_issue(&error, ValidationCode::UnknownStrategyParameter, "seqovl");
+    let error = validate_strategy("http_host_split", "split_offset = 1\ndisorder = true\n");
+    assert_issue(&error, ValidationCode::UnknownStrategyParameter, "disorder");
+}
+
+#[test]
 fn invalid_semantic_split_and_fake_parameter_combinations_are_rejected() {
     let cases = [
         (
@@ -1184,6 +1240,11 @@ fn invalid_semantic_split_and_fake_parameter_combinations_are_rejected() {
             "tls_fake_sni",
             "fake_host = \"example.org\"\nttl = 3\nrndsni = []\n",
             "rndsni",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nseqovl = 1\n",
+            "seqovl",
         ),
         (
             "tls_fake_sni",

@@ -271,4 +271,68 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn desync_split_keeps_the_stream_consistent(
+        sni in sni_strategy(),
+        split_at in 1_usize..60,
+        seqovl in 0_usize..=64,
+        disorder in any::<bool>(),
+    ) {
+        let payload = client_hello(&sni);
+        let bytes = tcp_packet(&payload);
+        let addr = outbound_addr();
+        let profile = TlsRecordSplitProfile::new(split_at)
+            .expect("profile")
+            .with_desync(disorder, seqovl)
+            .expect("desync");
+        let strategy = Strategy::new(
+            StrategyId::new("tls_record_split"),
+            StrategyProfile::TlsRecordSplit(profile),
+        );
+
+        let plan = strategy.apply_bytes(&bytes, &addr);
+        if plan.is_fail_open() {
+            return Ok(());
+        }
+
+        let mut assembled: Vec<Option<u8>> = vec![None; payload.len()];
+        let mut segments = Vec::new();
+        for output in &plan.outputs {
+            assert_valid_checksums(&output.bytes);
+            let view = PacketView::parse(&output.bytes, &addr).expect("output parses");
+            let tcp = view.tcp().expect("tcp segment");
+            let offset = usize::try_from(tcp.header.seq.wrapping_sub(SEQ)).expect("offset");
+            let segment = view.tcp_payload().expect("tcp payload");
+            prop_assert!(offset + segment.len() <= payload.len());
+            for (index, byte) in segment.iter().enumerate() {
+                match assembled[offset + index] {
+                    Some(existing) => prop_assert_eq!(existing, *byte),
+                    None => assembled[offset + index] = Some(*byte),
+                }
+            }
+            segments.push((offset, segment.len()));
+        }
+
+        let reassembled: Vec<u8> = assembled
+            .into_iter()
+            .map(|byte| byte.expect("no gap in sequence order"))
+            .collect();
+        prop_assert_eq!(&reassembled, &payload);
+
+        if segments.len() > 1 {
+            let (first_start, _) = segments[0];
+            let (last_start, _) = segments[segments.len() - 1];
+            if first_start != last_start {
+                if disorder {
+                    prop_assert!(
+                        first_start > last_start,
+                        "disorder must reverse the send order"
+                    );
+                } else {
+                    prop_assert!(first_start < last_start);
+                }
+            }
+        }
+    }
 }

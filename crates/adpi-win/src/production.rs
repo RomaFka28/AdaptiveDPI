@@ -123,7 +123,9 @@ use adpi_core::{
     MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
 use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
-use adpi_strategies::{FakeTlsOptions, Strategy, TlsSplitPosition};
+use adpi_strategies::{
+    FakeTlsOptions, Strategy, StrategyProfile, TlsRecordSplitProfile, TlsSplitPosition,
+};
 
 use crate::divert::{
     AdapterStats, CloseOutcome, DivertError, WindowsPacketSink, WindowsPacketSource,
@@ -1680,18 +1682,7 @@ fn build_strategy_registry(configs: &[StrategyConfig]) -> Result<Vec<Strategy>, 
 /// Constructs one strategy from its profile parameters.
 fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
     match config.id.as_str() {
-        "tls_split" => {
-            let split_positions = split_positions_parameter(config, "split_positions")?;
-            if split_positions.is_empty() {
-                let offset = usize_parameter(config, "split_offset")?;
-                Strategy::tls_record_split(config.id.clone(), offset)
-                    .map_err(|error| profile_error(config, error))
-            } else {
-                reject_both_split_forms(config)?;
-                Strategy::tls_record_split_positions(config.id.clone(), split_positions)
-                    .map_err(|error| profile_error(config, error))
-            }
-        }
+        "tls_split" => build_tls_record_split_strategy(config),
         "http_host_split" => {
             let offset = usize_parameter(config, "split_offset")?;
             Strategy::tcp_split(config.id.clone(), offset)
@@ -1703,6 +1694,33 @@ fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
             "strategy {other} is enabled in strategies.toml but this build has no implementation for it"
         ))),
     }
+}
+
+/// Builds the TLS record split profile, including opt-in desync parameters.
+///
+/// `disorder` and `seqovl` map onto the profile so the builder rejects an
+/// invalid overlap exactly like validation does; defaults keep the emitted
+/// bytes identical to the earlier split.
+fn build_tls_record_split_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
+    let split_positions = split_positions_parameter(config, "split_positions")?;
+    let profile = if split_positions.is_empty() {
+        let offset = usize_parameter(config, "split_offset")?;
+        TlsRecordSplitProfile::new(offset)
+    } else {
+        reject_both_split_forms(config)?;
+        TlsRecordSplitProfile::with_positions(split_positions)
+    }
+    .map_err(|error| profile_error(config, error))?;
+    let profile = profile
+        .with_desync(
+            optional_boolean_parameter(config, "disorder")?,
+            seqovl_parameter(config)?,
+        )
+        .map_err(|error| profile_error(config, error))?;
+    Ok(Strategy::new(
+        config.id.clone(),
+        StrategyProfile::TlsRecordSplit(profile),
+    ))
 }
 
 /// Builds the fake TLS profile from every supported parameter.
@@ -1771,6 +1789,13 @@ fn build_fake_tls_strategy(config: &StrategyConfig) -> Result<Strategy, DataPath
             config.id
         ))
     })?;
+    let seqovl = seqovl_parameter(config)?;
+    if seqovl > 0 && split_at == 0 && split_positions.is_empty() {
+        return Err(policy_error(format!(
+            "strategy {} parameter seqovl requires split_offset or split_positions",
+            config.id
+        )));
+    }
 
     let options = FakeTlsOptions {
         sni: host,
@@ -1779,6 +1804,8 @@ fn build_fake_tls_strategy(config: &StrategyConfig) -> Result<Strategy, DataPath
         seq_offset,
         split_at,
         split_positions,
+        disorder: optional_boolean_parameter(config, "disorder")?,
+        seqovl,
         rnd: optional_boolean_parameter(config, "rnd")?,
         dupsid: optional_boolean_parameter(config, "dupsid")?,
         rndsni: domain_list_parameter(config, "rndsni")?,
@@ -1809,6 +1836,28 @@ fn profile_error(config: &StrategyConfig, error: adpi_strategies::ProfileError) 
 
 fn policy_error(message: impl Into<String>) -> DataPathError {
     DataPathError::Policy(message.into())
+}
+
+/// Reads `seqovl` and rejects values the profile cannot represent.
+///
+/// Zero means "no overlap" and is the default; the profile also rejects an
+/// overlap without a real split.
+fn seqovl_parameter(config: &StrategyConfig) -> Result<usize, DataPathError> {
+    let seqovl = optional_integer_parameter(config, "seqovl")?.unwrap_or(0);
+    let seqovl = usize::try_from(seqovl).map_err(|_| {
+        policy_error(format!(
+            "strategy {} parameter seqovl must not be negative",
+            config.id
+        ))
+    })?;
+    if seqovl > TlsRecordSplitProfile::MAX_SEQOVL {
+        return Err(policy_error(format!(
+            "strategy {} parameter seqovl must be between 0 and {}",
+            config.id,
+            TlsRecordSplitProfile::MAX_SEQOVL
+        )));
+    }
+    Ok(seqovl)
 }
 
 fn optional_boolean_parameter(config: &StrategyConfig, name: &str) -> Result<bool, DataPathError> {

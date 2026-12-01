@@ -54,6 +54,10 @@ pub enum ProfileError {
     SplitPositionsTooMany,
     /// Одновременно заданы числовое смещение и семантические позиции.
     SplitConflict,
+    /// Перекрытие sequence больше `TlsRecordSplitProfile::MAX_SEQOVL`.
+    SeqOvlTooLarge,
+    /// Перекрытие sequence задано без реального split.
+    SeqOvlWithoutSplit,
     /// `ack_offset` больше `FakeTlsProfile::MAX_ACK_OFFSET` по модулю.
     AckOffsetTooLarge,
 }
@@ -73,6 +77,10 @@ impl fmt::Display for ProfileError {
             Self::SplitPositionsEmpty => "split positions must not be empty",
             Self::SplitPositionsTooMany => "split positions are more than the profile maximum",
             Self::SplitConflict => "split offset and split positions are mutually exclusive",
+            Self::SeqOvlTooLarge => "sequence overlap is larger than the profile maximum",
+            Self::SeqOvlWithoutSplit => {
+                "sequence overlap requires a split offset or split positions"
+            }
             Self::AckOffsetTooLarge => "fake packet ACK offset is larger than the profile maximum",
         };
         f.write_str(message)
