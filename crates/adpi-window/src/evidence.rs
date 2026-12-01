@@ -5,6 +5,7 @@
 //! window renames it to `evidence.final.json` only after cleanup succeeded,
 //! so a pass artifact can never exist without a completed cleanup.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,10 @@ use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 /// Version 4 adds the post-cleanup residue observation (`cleanup`): a pass
 /// must prove the install record and both product roots are absent unless
 /// the uninstall report lists preserved files.
-pub const EVIDENCE_SCHEMA_VERSION: u32 = 4;
+/// Version 5 adds the post-cleanup AdaptiveDPI service observation and ties
+/// each preserved entry to the observed residue, so a preserved name can no
+/// longer excuse unexplained leftovers.
+pub const EVIDENCE_SCHEMA_VERSION: u32 = 5;
 
 /// Pending evidence file name.
 pub const EVIDENCE_PENDING_FILE: &str = "evidence.pending.json";
@@ -292,12 +296,13 @@ pub struct InstallReportSummary {
 
 /// Post-cleanup residue observation.
 ///
-/// Read read-only after uninstall/restore through the install-record port:
-/// the install record (`%ProgramData%\\AdaptiveDPI\\install.json`) and both
-/// product roots (`%ProgramFiles%\\AdaptiveDPI`, `%ProgramData%\\AdaptiveDPI`).
-/// A pass requires absence unless the uninstall report lists preserved
-/// files, which keep their owners alive by design.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Read read-only after uninstall/restore: the AdaptiveDPI service state, the
+/// install record (`%ProgramData%\\AdaptiveDPI\\install.json`) and both product
+/// roots (`%ProgramFiles%\\AdaptiveDPI`, `%ProgramData%\\AdaptiveDPI`).
+/// A pass requires the service to be absent and every piece of residue to be
+/// explained by the preserved files the uninstall report named; anything else
+/// fails closed (see [CleanupObservation::check]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CleanupObservation {
     /// True when the install record is still present after cleanup.
@@ -306,10 +311,130 @@ pub struct CleanupObservation {
     pub install_root_exists: bool,
     /// True when `%ProgramData%\\AdaptiveDPI` still exists after cleanup.
     pub data_root_exists: bool,
-    /// Foreign or modified files the uninstall report preserved.
-    /// Empty when the uninstall removed everything it owned.
+    /// AdaptiveDPI service state observed after cleanup.
+    ///
+    /// A pass requires [WindivertState::Absent]: `uninstall` removes the
+    /// service registration, so a `STOPPED` or `RUNNING` service means the
+    /// cleanup did not complete.
+    pub adpi_state: WindivertState,
+    /// Foreign or modified files the uninstall report preserved, relative to
+    /// the install root. Empty when the uninstall removed everything it owned.
     #[serde(default)]
     pub preserved_files: Vec<String>,
+}
+
+/// Maximum number of preserved entries a cleanup observation accepts.
+pub const MAX_CLEANUP_PRESERVED_FILES: usize = 64;
+
+/// Maximum length of one preserved path, in bytes.
+pub const MAX_CLEANUP_PRESERVED_PATH_BYTES: usize = 260;
+
+impl Default for CleanupObservation {
+    fn default() -> Self {
+        Self {
+            record_present: false,
+            install_root_exists: false,
+            data_root_exists: false,
+            adpi_state: WindivertState::Absent,
+            preserved_files: Vec::new(),
+        }
+    }
+}
+
+impl CleanupObservation {
+    /// Validates the observation as a consistent post-cleanup picture.
+    ///
+    /// A clean uninstall removes the service, the install record and both
+    /// product roots and preserves nothing. The CLI keeps the record, the
+    /// install root and the data root only when it preserved foreign or
+    /// modified payload files, so a non-empty list must explain **every**
+    /// observed piece of residue: each entry is a bounded path relative to the
+    /// install root, and the install root, the install record and the data
+    /// root must all be present. Anything else fails closed instead of letting
+    /// an unrelated preserved name excuse leftover residue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an ASCII message naming the rule that did not hold.
+    pub fn check(&self) -> Result<(), String> {
+        if self.adpi_state != WindivertState::Absent {
+            return Err(format!(
+                "the AdaptiveDPI service is '{}' after cleanup; expected absent",
+                self.adpi_state
+            ));
+        }
+        if self.preserved_files.len() > MAX_CLEANUP_PRESERVED_FILES {
+            return Err(format!(
+                "cleanup preserved_files lists {} entries; at most {MAX_CLEANUP_PRESERVED_FILES} are accepted",
+                self.preserved_files.len()
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for name in &self.preserved_files {
+            check_preserved_entry(name)?;
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(format!("cleanup preserved_files repeats '{name}'"));
+            }
+        }
+        if self.preserved_files.is_empty() {
+            if self.record_present || self.install_root_exists || self.data_root_exists {
+                return Err(
+                    "post-cleanup residue remains: the install record or a product root exists with no preserved files"
+                        .to_owned(),
+                );
+            }
+            return Ok(());
+        }
+        if !self.install_root_exists {
+            return Err(
+                "cleanup preserved_files are relative to the install root, but '%ProgramFiles%\\AdaptiveDPI' is absent"
+                    .to_owned(),
+            );
+        }
+        if !self.record_present {
+            return Err(
+                "cleanup preserved_files keep the install record, but no install record was observed"
+                    .to_owned(),
+            );
+        }
+        if !self.data_root_exists {
+            return Err(
+                "cleanup preserved_files keep the install record, but '%ProgramData%\\AdaptiveDPI' is absent"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Validates one preserved entry as a bounded, relative payload path.
+fn check_preserved_entry(name: &str) -> Result<(), String> {
+    if name.is_empty() || !is_ascii_text(name) {
+        return Err("cleanup preserved_files must be non-empty ASCII text".to_owned());
+    }
+    if name.len() > MAX_CLEANUP_PRESERVED_PATH_BYTES {
+        return Err(format!(
+            "cleanup preserved file '{name}' is longer than {MAX_CLEANUP_PRESERVED_PATH_BYTES} bytes"
+        ));
+    }
+    if name.contains(':') || name.starts_with('\\') || name.starts_with('/') {
+        return Err(format!(
+            "cleanup preserved file '{name}' is not a relative path"
+        ));
+    }
+    for component in name.split(['\\', '/']) {
+        if component.is_empty() {
+            return Err(format!(
+                "cleanup preserved file '{name}' has an empty path component"
+            ));
+        }
+        if component == "." || component == ".." {
+            return Err(format!(
+                "cleanup preserved file '{name}' has a traversal component"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Window-scoped evidence document.
@@ -1012,30 +1137,17 @@ impl Evidence {
                 "the restore record and the final journal step disagree",
             ));
         }
-        // Post-cleanup residue: the install record and both product roots
-        // must be gone unless the uninstall report preserved foreign or
-        // modified files. Preserved files keep their owners alive by design,
-        // so a non-empty preserved list explains residue; an empty list
-        // with any residue left behind fails the window.
+        // Post-cleanup residue: the service, the install record and both
+        // product roots must be gone unless the uninstall report preserved
+        // foreign or modified files, and every remaining piece of residue must
+        // be explained by those entries. `CleanupObservation::check` is the
+        // single gate used by the orchestrator and by this pass shape.
         let Some(cleanup) = &self.cleanup else {
             return Err(invalid(
                 "a passing window must carry the post-cleanup residue observation",
             ));
         };
-        for name in &cleanup.preserved_files {
-            if name.is_empty() || !is_ascii_text(name) {
-                return Err(invalid(
-                    "cleanup preserved_files must be non-empty ASCII text",
-                ));
-            }
-        }
-        if cleanup.preserved_files.is_empty()
-            && (cleanup.record_present || cleanup.install_root_exists || cleanup.data_root_exists)
-        {
-            return Err(invalid(
-                "post-cleanup residue remains: the install record or a product root exists with no preserved files",
-            ));
-        }
+        cleanup.check().map_err(invalid)?;
         Ok(())
     }
 
@@ -2683,6 +2795,7 @@ mod tests {
             record_present: true,
             install_root_exists: false,
             data_root_exists: false,
+            adpi_state: super::WindivertState::Absent,
             preserved_files: Vec::new(),
         });
         assert!(evidence
@@ -2690,15 +2803,130 @@ mod tests {
             .expect_err("residue")
             .message()
             .contains("residue remains"));
+    }
+
+    #[test]
+    fn pass_accepts_residue_that_every_preserved_entry_explains() {
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: true,
+            install_root_exists: true,
+            data_root_exists: true,
+            adpi_state: super::WindivertState::Absent,
+            preserved_files: vec!["WinDivert64.sys".to_owned(), "payload\\NOTICE".to_owned()],
+        });
+        assert!(evidence.validate().is_ok());
+    }
+
+    #[test]
+    fn pass_rejects_residue_a_preserved_entry_cannot_explain() {
+        // The install record alone with one relative preserved entry: no
+        // observed remaining root can host that entry, so the residue is
+        // unexplained.
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: true,
+            install_root_exists: false,
+            data_root_exists: false,
+            adpi_state: super::WindivertState::Absent,
+            preserved_files: vec!["WinDivert64.sys".to_owned()],
+        });
+        assert!(evidence
+            .validate()
+            .expect_err("unexplained record")
+            .message()
+            .contains("relative to the install root"));
+
+        // A preserved entry without the record the CLI keeps for it.
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: false,
+            install_root_exists: true,
+            data_root_exists: false,
+            adpi_state: super::WindivertState::Absent,
+            preserved_files: vec!["WinDivert64.sys".to_owned()],
+        });
+        assert!(evidence
+            .validate()
+            .expect_err("missing record")
+            .message()
+            .contains("no install record was observed"));
+
+        // Absolute, drive-qualified and traversal entries are not paths under
+        // a remaining product root.
+        for name in [
+            "C:\\payload\\WinDivert64.sys",
+            "\\payload\\WinDivert64.sys",
+            "/payload/WinDivert64.sys",
+            "payload/../WinDivert64.sys",
+            "payload//WinDivert64.sys",
+        ] {
+            let mut evidence = passing();
+            evidence.cleanup = Some(super::CleanupObservation {
+                record_present: true,
+                install_root_exists: true,
+                data_root_exists: true,
+                adpi_state: super::WindivertState::Absent,
+                preserved_files: vec![name.to_owned()],
+            });
+            assert!(
+                evidence.validate().is_err(),
+                "entry '{name}' must not explain residue"
+            );
+        }
+
+        // Repetition and an unbounded list are rejected as well.
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: true,
+            install_root_exists: true,
+            data_root_exists: true,
+            adpi_state: super::WindivertState::Absent,
+            preserved_files: vec!["WinDivert64.sys".to_owned(), "windivert64.sys".to_owned()],
+        });
+        assert!(evidence
+            .validate()
+            .expect_err("duplicate entry")
+            .message()
+            .contains("repeats"));
 
         let mut evidence = passing();
         evidence.cleanup = Some(super::CleanupObservation {
             record_present: true,
             install_root_exists: true,
             data_root_exists: true,
-            preserved_files: vec!["WinDivert64.sys".to_owned()],
+            adpi_state: super::WindivertState::Absent,
+            preserved_files: (0..=super::MAX_CLEANUP_PRESERVED_FILES)
+                .map(|index| format!("file-{index}.dll"))
+                .collect(),
         });
-        assert!(evidence.validate().is_ok());
+        assert!(evidence
+            .validate()
+            .expect_err("too many entries")
+            .message()
+            .contains("are accepted"));
+    }
+
+    #[test]
+    fn pass_rejects_a_registered_adaptive_dpi_service_after_cleanup() {
+        for state in [
+            super::WindivertState::Running,
+            super::WindivertState::NotRunning,
+        ] {
+            let mut evidence = passing();
+            evidence.cleanup = Some(super::CleanupObservation {
+                record_present: false,
+                install_root_exists: false,
+                data_root_exists: false,
+                adpi_state: state,
+                preserved_files: Vec::new(),
+            });
+            assert!(evidence
+                .validate()
+                .expect_err("service left registered")
+                .message()
+                .contains("expected absent"));
+        }
     }
 
     #[cfg(windows)]

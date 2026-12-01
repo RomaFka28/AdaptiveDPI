@@ -1392,21 +1392,21 @@ fn run_live_impl(
             );
         }
     }
-    // Post-cleanup residue observation (read-only, through the existing
-    // install-record port): the install record and both product roots must
-    // be absent unless the uninstall report listed preserved files. A read
-    // failure fails the window; residue with an empty preserved list fails
-    // it too. Preserved files keep their owners alive by design.
-    match observe_cleanup(ports.record, &preserved_files) {
+    // Post-cleanup residue observation (read-only): the AdaptiveDPI service,
+    // the install record and both product roots are re-read after
+    // uninstall/restore. Every observed piece of residue must be explained by
+    // the preserved files the uninstall report named; the service must be
+    // gone. A read failure fails the window, and so does any inconsistency —
+    // the failure carries the journal for the operator.
+    match observe_cleanup(ports.record, ports.adpi_state, &preserved_files) {
         Ok(observed) => {
-            if observed.preserved_files.is_empty()
-                && (observed.record_present
-                    || observed.install_root_exists
-                    || observed.data_root_exists)
-            {
+            if let Err(message) = observed.check() {
                 set_failure(
                     &mut failure,
-                    "post-cleanup residue remains: the install record or a product root exists with no preserved files",
+                    format!(
+                        "post-cleanup residue check failed: {message}; journal: {}",
+                        journal_summary(&transitions)
+                    ),
                 );
             }
             cleanup = Some(observed);
@@ -1414,7 +1414,10 @@ fn run_live_impl(
         Err(message) => {
             set_failure(
                 &mut failure,
-                format!("post-cleanup residue check failed: {message}"),
+                format!(
+                    "post-cleanup residue check failed: {message}; journal: {}",
+                    journal_summary(&transitions)
+                ),
             );
         }
     }
@@ -1977,13 +1980,16 @@ pub fn parse_uninstall_report(stdout: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// Reads the post-cleanup residue through the install-record port.
+/// Reads the post-cleanup residue and the AdaptiveDPI service state.
 ///
-/// Both the record and the two product roots are read read-only; nothing is
-/// created or deleted. The preserved list comes from the uninstall report
-/// and explains residue that is kept by design.
+/// The install record, both product roots and the service are read read-only
+/// through their ports; nothing is created or deleted. The preserved list
+/// comes from the uninstall report and explains residue that is kept by
+/// design. [CleanupObservation::check] decides whether the observation is a
+/// consistent post-cleanup picture.
 fn observe_cleanup(
     record: &dyn InstallRecordCheck,
+    adpi_state: &dyn StateReader,
     preserved_files: &[String],
 ) -> Result<CleanupObservation, String> {
     let record_present = record
@@ -1992,10 +1998,15 @@ fn observe_cleanup(
     let roots = record
         .inspect_roots()
         .map_err(|message| sanitize(&message))?;
+    let adpi_state = adpi_state
+        .read()
+        .map_err(|message| sanitize(&message))?
+        .state;
     Ok(CleanupObservation {
         record_present,
         install_root_exists: roots.install_root_exists,
         data_root_exists: roots.data_root_exists,
+        adpi_state,
         preserved_files: preserved_files.to_vec(),
     })
 }
@@ -6113,6 +6124,7 @@ mod tests {
         assert!(!cleanup.record_present);
         assert!(!cleanup.install_root_exists);
         assert!(!cleanup.data_root_exists);
+        assert_eq!(cleanup.adpi_state, WindivertState::Absent);
         assert!(cleanup.preserved_files.is_empty());
         assert!(outcome.final_path.is_some());
         let _ = fs::remove_dir_all(output);
@@ -6160,7 +6172,7 @@ mod tests {
 
     #[cfg(feature = "live-mode")]
     #[test]
-    fn post_cleanup_preserved_files_allow_residue() {
+    fn post_cleanup_preserved_files_explain_every_residue() {
         let output = output_dir();
         let spec = spec(output.clone());
         let cli = FakeCli::preserving(vec!["WinDivert64.sys".to_owned()]);
@@ -6190,7 +6202,119 @@ mod tests {
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
         let cleanup = outcome.evidence.cleanup.as_ref().expect("cleanup");
         assert_eq!(cleanup.preserved_files, vec!["WinDivert64.sys".to_owned()]);
+        assert!(cleanup.install_root_exists && cleanup.record_present);
+        assert!(cleanup.data_root_exists);
+        assert_eq!(cleanup.adpi_state, WindivertState::Absent);
         assert!(outcome.final_path.is_some());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_preserved_files_do_not_excuse_unexplained_residue() {
+        // A preserved name is not a wildcard: the install record alone, an
+        // absolute or traversal entry, and a missing record for a present
+        // entry all fail closed.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let cases: [(&str, Vec<String>, &dyn InstallRecordCheck); 3] = [
+            (
+                "record only",
+                vec!["WinDivert64.sys".to_owned()],
+                &WITH_RECORD,
+            ),
+            (
+                "absolute entry",
+                vec!["C:\\payload\\WinDivert64.sys".to_owned()],
+                &ResiduePresent,
+            ),
+            (
+                "traversal entry",
+                vec!["payload/../WinDivert64.sys".to_owned()],
+                &ResiduePresent,
+            ),
+        ];
+        for (label, preserved, record) in cases {
+            let cli = FakeCli::preserving(preserved);
+            let state = SequenceState::running(5);
+            let status = FakeStatus::attached(&spec);
+            let ports = Ports {
+                hasher: &hasher,
+                state: &state,
+                adpi_state: &ABSENT_STATE,
+                elevation: &elevation,
+                verifier: &verifier,
+                cli: &cli,
+                probe: &probe,
+                status: &status,
+                restore: &RESTORER,
+                record,
+                clock: &WALL_CLOCK,
+                staging: &staging,
+                controller: &STUB_CONTROLLER,
+            };
+            let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
+            assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{label} must fail");
+            let failure = outcome.evidence.failure.as_deref().expect("failure");
+            assert!(
+                failure.contains("post-cleanup residue check failed"),
+                "{label}: {failure}"
+            );
+            assert!(failure.contains("journal:"), "{label}: {failure}");
+            assert!(outcome.final_path.is_none(), "{label}");
+            let _ = fs::remove_dir_all(&output);
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_registered_service_fails_closed() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        // Preflight accepts the absent service; the post-cleanup re-read then
+        // sees a service that uninstall should have removed.
+        let adpi_state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::NotRunning),
+        ]);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &adpi_state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(
+            failure.contains("AdaptiveDPI service is 'not_running'"),
+            "{failure}"
+        );
+        assert!(failure.contains("expected absent"), "{failure}");
+        assert!(failure.contains("journal:"), "{failure}");
+        assert!(outcome.final_path.is_none());
         let _ = fs::remove_dir_all(output);
     }
 

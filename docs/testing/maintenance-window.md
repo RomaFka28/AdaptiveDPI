@@ -186,6 +186,14 @@ $svcHash = (Get-FileHash -Algorithm SHA256 -LiteralPath "<pkg>\adpi-service.exe"
 в репозиторий не добавляется. `hashes.json` защищает вместе со всем
 каталогом шаг §2.2 и прикладывает к журналу окна.
 
+Манифест разбирается строго: допустим только фиксированный набор ключей
+(`artifact`, `sha256`, `commit`, `cli_sha256`, `binary_sha256`, `branch`,
+`command`, `profile`, `features`, `target`, `rustc`, `target_dir`,
+`built_at_utc`), повтор ключа или незнакомое поле — отказ с exit 4 до
+любых побочных эффектов. Хеши и commit сравниваются только после
+успешного строгого разбора: манифест с частичным или двусмысленным
+содержимым не читается как аттестация.
+
 Хеш — свойство конкретного файла: пересборка (в том числе после правки
 кода или смены каталога сборки) даёт новый SHA-256. Перед окном и перед
 dry-run оператор перехеширует staged-файл (`Get-FileHash -Algorithm
@@ -536,8 +544,13 @@ exit 0 и опубликовал `evidence.dryrun.json` (`mode: dry-run`, не f
    5 переходов журнала с service `WinDivert`; restore action `none`/`start`/
    `stop`/`delete` (`delete` — только при базлайне `Absent` с проверенным путём
    образа) и финальное наблюдение равно pre-window; блок `cleanup` в evidence
-   показывает отсутствие install-записи и обоих корней продукта, либо
-   перечисляет сохранённые `preserved_files` из отчёта uninstall.
+   содержит `adpi_state: "absent"` — служба AdaptiveDPI перечитывается после
+   uninstall/restore, и `STOPPED`/`RUNNING` валит окно — и либо показывает
+   отсутствие install-записи и обоих корней продукта, либо объясняет остаток:
+   каждый элемент `preserved_files` — ограниченный относительный путь внутри
+   install root, непустой список допустим только вместе с install root,
+   install-записью и data root; любая другая комбинация — fail-closed с
+   журналом.
 7. **Стоп-условия** (немедленный rollback): любой exit кроме 0; нулевая
    дельта счётчиков; status не attached/running/applied или другой service;
    install/start/stop/uninstall вернул не тот документ; restore
@@ -570,7 +583,7 @@ filter id (если наблюдался), счётчики (`cli_commands` — 
 install-отчёт, оба status-сэмпла,
 каждую CLI-команду с exit code и потоками, probe-аргументы, пять
 переходов журнала с именем службы, restore-запись и блок `cleanup`
-(post-cleanup наблюдение: `record_present`, `install_root_exists`,
+(post-cleanup наблюдение: `adpi_state`, `record_present`, `install_root_exists`,
 `data_root_exists`, `preserved_files`). Журнал restore при
 отказе печатается в `failure` целиком. Рост `pipeline.packets` +
 `pipeline.direct` между сэмплами — необходимое, но не причинное условие:
@@ -712,13 +725,32 @@ window-created службы при базлайне `Absent` после пров
   операторское T1 фиксируется отдельно и сверяется с `finished_unix_ms`, но не
   приравнивается к нему; сетевые контрольные точки C0–C5 зафиксированы
   `ping`/HTTPS-проверками из §5.
-- Блок `cleanup` в `evidence.final.json`: при пустом `preserved_files`
-  `record_present`, `install_root_exists` и `data_root_exists` — false;
-  при непустом `preserved_files` остаток корней/записи допустим и объясняется
-  списком сохранённого. Проверка выполняется чтением через install-record
-  порт после uninstall/restore; ручная проверка — `sc.exe query AdaptiveDPI`
-  (служба не установлена) плюс отсутствие обоих корней продукта, если отчёт
-  uninstall не перечисляет сохранённые файлы.
+- Сайдкар `evidence.final.json.sha256` сверен с опубликованным файлом:
+  пересчитать SHA-256 `evidence.final.json` и сравнить с первой строкой
+  сайдкара (формат `sha256sum`: `<64 hex>  evidence.final.json`).
+  Несовпадение — стоп, pass-артефакт недействителен.
+
+  ```powershell
+  $final = "<output-dir>\<window-id>-<nonce>\evidence.final.json"
+  $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $final).Hash.ToLowerInvariant()
+  $sidecar = (Get-Content -LiteralPath "$final.sha256" -Raw).Trim()
+  if ($sidecar -ne "$hash  evidence.final.json") { throw "evidence sidecar mismatch" }
+  ```
+
+- Блок `cleanup` в `evidence.final.json`: `adpi_state` равен `absent`
+  (служба AdaptiveDPI перечитана после uninstall/restore; `STOPPED`/`RUNNING`
+  — fail, а не признак частичного успеха). При пустом `preserved_files`
+  `record_present`, `install_root_exists` и `data_root_exists` — false.
+  При непустом `preserved_files` каждый элемент — ограниченный относительный
+  путь внутри install root (не абсолютный, без диска, `..`, пустых компонентов
+  и повторов; не больше 64 записей и 260 байт на путь), и одновременно true
+  `record_present`, `install_root_exists` и `data_root_exists`: запись и
+  оба корня остаются только как объяснённое сохранение. Любая другая
+  комбинация — fail-closed, а не pass. Проверка выполняется чтением через
+  порты install-record и service state после uninstall/restore; ручная
+  проверка — `sc.exe query AdaptiveDPI` (служба не установлена) плюс
+  отсутствие обоих корней продукта, если отчёт uninstall не перечисляет
+  сохранённые файлы.
 - В отчёте отдельно перечислены выполненные, пропущенные и отложенные шаги.
 
 ## 8. Что окно доказывает и что нет

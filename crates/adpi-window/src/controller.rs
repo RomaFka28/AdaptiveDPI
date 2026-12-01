@@ -9,7 +9,12 @@
 //! The resulting identity travels in every evidence document and its
 //! binding, so a pass artifact always names the controller that produced it.
 
+use std::collections::BTreeSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
+
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::hash::FileHasher;
 use crate::spec::{COMMIT_HEX_LEN, HASH_HEX_LEN};
@@ -74,6 +79,129 @@ impl ControllerSource for ProductionController<'_> {
     }
 }
 
+/// Strictly parsed staging manifest.
+///
+/// The document is fixed by the runbook: the attested digests and commit plus
+/// the human-readable build record. Unknown keys are rejected, so a manifest
+/// cannot smuggle a second interpretation of the build; the required keys are
+/// checked for presence and type before any digest is compared.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StagedManifest {
+    /// SHA-256 of the controller executable.
+    sha256: String,
+    /// Reviewed commit the controller was built from.
+    commit: String,
+    /// SHA-256 of the staged `adpi-cli.exe`.
+    cli_sha256: String,
+    /// SHA-256 of the staged `adpi-service.exe`.
+    binary_sha256: String,
+    /// Staged artifact name.
+    #[serde(default)]
+    artifact: Option<String>,
+    /// Branch the controller was built from.
+    #[serde(default)]
+    branch: Option<String>,
+    /// Exact build command.
+    #[serde(default)]
+    command: Option<String>,
+    /// Cargo profile.
+    #[serde(default)]
+    profile: Option<String>,
+    /// Cargo features.
+    #[serde(default)]
+    features: Option<Vec<String>>,
+    /// Target triple.
+    #[serde(default)]
+    target: Option<String>,
+    /// `rustc --version` output.
+    #[serde(default)]
+    rustc: Option<String>,
+    /// `CARGO_TARGET_DIR` at build time.
+    #[serde(default)]
+    target_dir: Option<String>,
+    /// Build timestamp in UTC.
+    #[serde(default)]
+    built_at_utc: Option<String>,
+}
+
+impl StagedManifest {
+    /// Validates the descriptive build-record fields.
+    ///
+    /// None of them gates a decision, but each must be printable ASCII so the
+    /// manifest stays the operator-readable record the runbook describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an ASCII message naming a field that is not ASCII text.
+    fn check_descriptive_fields(&self) -> Result<(), String> {
+        for (label, value) in [
+            ("artifact", &self.artifact),
+            ("branch", &self.branch),
+            ("command", &self.command),
+            ("profile", &self.profile),
+            ("target", &self.target),
+            ("rustc", &self.rustc),
+            ("target_dir", &self.target_dir),
+            ("built_at_utc", &self.built_at_utc),
+        ] {
+            if let Some(text) = value {
+                if !is_ascii_text(text) {
+                    return Err(format!(
+                        "the controller manifest field '{label}' is not ASCII text"
+                    ));
+                }
+            }
+        }
+        if let Some(features) = &self.features {
+            if features.iter().any(|feature| !is_ascii_text(feature)) {
+                return Err("the controller manifest field 'features' is not ASCII text".to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rejects a manifest object that repeats a top-level key.
+///
+/// A derived struct silently keeps the last value of a repeated key, so a
+/// second `sha256` or `commit` could shadow the attested one. Strict parsing
+/// rejects the document instead of choosing an interpretation.
+struct UniqueManifestKeys;
+
+impl<'de> Deserialize<'de> for UniqueManifestKeys {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct KeysVisitor;
+
+        impl<'de> Visitor<'de> for KeysVisitor {
+            type Value = UniqueManifestKeys;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object with unique keys")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!("duplicate key '{key}'")));
+                    }
+                    map.next_value::<IgnoredAny>()?;
+                }
+                Ok(UniqueManifestKeys)
+            }
+        }
+
+        deserializer.deserialize_map(KeysVisitor)
+    }
+}
+
 /// Hashes the controller executable and verifies its staging manifest.
 ///
 /// The manifest must carry the executable SHA-256, the run commit and the
@@ -81,6 +209,9 @@ impl ControllerSource for ProductionController<'_> {
 /// for `adpi-service.exe`); the caller compares all three with the attested
 /// flags before any side effect. The manifest digest covers the whole file,
 /// so binding `manifest_sha256` into evidence binds the package hashes too.
+/// Parsing is strict: the document must be one JSON object from the fixed
+/// field set with no repeated keys, and every digest and commit is compared
+/// only after that parse succeeded.
 ///
 /// # Errors
 ///
@@ -123,26 +254,31 @@ pub fn read_controller_identity(
     })?;
     let manifest_text = String::from_utf8(manifest_bytes)
         .map_err(|_| "the controller manifest is not valid UTF-8".to_owned())?;
-    let value: serde_json::Value = serde_json::from_str(&manifest_text)
-        .map_err(|error| sanitize(&format!("the controller manifest is not JSON: {error}")))?;
-    let manifest_hash = value
-        .get("sha256")
-        .and_then(serde_json::Value::as_str)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "the controller manifest has no usable 'sha256' field".to_owned())?;
-    if !manifest_hash.eq_ignore_ascii_case(&sha256) {
+    // Strict parsing comes first: the document must be one JSON object with
+    // unique keys from the fixed field set. Only a manifest that parsed
+    // cleanly is compared with the running executable, so a malformed or
+    // ambiguous document can never be read as an attestation.
+    serde_json::from_str::<UniqueManifestKeys>(&manifest_text).map_err(|error| {
+        sanitize(&format!(
+            "the controller manifest is not a strict JSON object: {error}"
+        ))
+    })?;
+    let manifest: StagedManifest = serde_json::from_str(&manifest_text).map_err(|error| {
+        sanitize(&format!(
+            "the controller manifest is not a valid staged manifest: {error}"
+        ))
+    })?;
+    manifest
+        .check_descriptive_fields()
+        .map_err(|message| sanitize(&message))?;
+    if !manifest.sha256.eq_ignore_ascii_case(&sha256) {
         return Err(
             "the running controller does not match the staging manifest; refusing to run"
                 .to_owned(),
         );
     }
-    let manifest_commit = value
-        .get("commit")
-        .and_then(serde_json::Value::as_str)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "the controller manifest has no usable 'commit' field".to_owned())?;
     let manifest_commit = parse_hex_exact(
-        manifest_commit,
+        &manifest.commit,
         COMMIT_HEX_LEN / 2,
         "controller manifest commit",
     )
@@ -151,13 +287,8 @@ pub fn read_controller_identity(
             "controller manifest commit is not 40 hex: {message}"
         ))
     })?;
-    let manifest_cli = value
-        .get("cli_sha256")
-        .and_then(serde_json::Value::as_str)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "the controller manifest has no usable 'cli_sha256' field".to_owned())?;
     let manifest_cli = parse_hex_exact(
-        manifest_cli,
+        &manifest.cli_sha256,
         HASH_HEX_LEN / 2,
         "controller manifest cli_sha256",
     )
@@ -166,13 +297,8 @@ pub fn read_controller_identity(
             "controller manifest cli_sha256 is not SHA-256 hex: {message}"
         ))
     })?;
-    let manifest_binary = value
-        .get("binary_sha256")
-        .and_then(serde_json::Value::as_str)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| "the controller manifest has no usable 'binary_sha256' field".to_owned())?;
     let manifest_binary = parse_hex_exact(
-        manifest_binary,
+        &manifest.binary_sha256,
         HASH_HEX_LEN / 2,
         "controller manifest binary_sha256",
     )
@@ -351,12 +477,89 @@ mod tests {
             "{error}"
         );
         let manifest = dir.join("hashes.json");
+        // An incomplete document fails strict parsing before any digest is
+        // compared, so a partial manifest is never read as an attestation.
         std::fs::write(&manifest, r#"{"sha256": "zz"}"#).expect("manifest");
+        let error = read_controller_identity(&exe, &manifest, &hasher).expect_err("incomplete");
+        assert!(error.contains("not a valid staged manifest"), "{error}");
+        // A complete document with a wrong executable digest still fails.
+        let sha256 = hasher.sha256_file(&exe).expect("hash");
+        let manifest = write_package_manifest(
+            &dir,
+            &"aa".repeat(32),
+            "0123456789abcdef0123456789abcdef01234567",
+            &"cc".repeat(32),
+            &"dd".repeat(32),
+        );
         let error = read_controller_identity(&exe, &manifest, &hasher).expect_err("bad hash");
         assert!(
             error.contains("does not match the staging manifest"),
             "{error}"
         );
+        // A non-hex commit in an otherwise complete document is rejected too.
+        let manifest = write_package_manifest(
+            &dir,
+            &sha256,
+            "not-a-commit",
+            &"cc".repeat(32),
+            &"dd".repeat(32),
+        );
+        let error = read_controller_identity(&exe, &manifest, &hasher).expect_err("bad commit");
+        assert!(error.contains("40 hex"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_manifest_keys_are_rejected() {
+        let dir = tree();
+        let exe = dir.join("adpi-window.exe");
+        std::fs::write(&exe, b"fake controller").expect("exe");
+        let hasher = ScriptHasher;
+        let sha256 = hasher.sha256_file(&exe).expect("hash");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        // The second commit shadows the first in a non-strict parse; strict
+        // parsing refuses the document instead of choosing one.
+        let manifest = dir.join(super::CONTROLLER_MANIFEST_FILE);
+        std::fs::write(
+            &manifest,
+            format!(
+                r#"{{"sha256":"{sha256}","commit":"{commit}","commit":"{commit}","cli_sha256":"{cc}","binary_sha256":"{dd}"}}"#,
+                cc = "cc".repeat(32),
+                dd = "dd".repeat(32),
+            ),
+        )
+        .expect("manifest");
+        let error = read_controller_identity(&exe, &manifest, &hasher).expect_err("duplicate key");
+        assert!(error.contains("duplicate key"), "{error}");
+        assert!(error.contains("not a strict JSON object"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_manifest_fields_are_rejected() {
+        let dir = tree();
+        let exe = dir.join("adpi-window.exe");
+        std::fs::write(&exe, b"fake controller").expect("exe");
+        let hasher = ScriptHasher;
+        let sha256 = hasher.sha256_file(&exe).expect("hash");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let manifest = dir.join(super::CONTROLLER_MANIFEST_FILE);
+        std::fs::write(
+            &manifest,
+            serde_json::json!({
+                "artifact": "adpi-window.exe",
+                "sha256": sha256,
+                "commit": commit,
+                "cli_sha256": "cc".repeat(32),
+                "binary_sha256": "dd".repeat(32),
+                "unexpected": "field",
+            })
+            .to_string(),
+        )
+        .expect("manifest");
+        let error = read_controller_identity(&exe, &manifest, &hasher).expect_err("unknown field");
+        assert!(error.contains("unknown field"), "{error}");
+        assert!(error.contains("not a valid staged manifest"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
