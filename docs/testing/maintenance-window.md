@@ -162,10 +162,14 @@ debug assertions включены). Хеш документа НЕ пинитс�
 ```powershell
 $ctrl = "<staging>\adpi-window.exe"
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ctrl).Hash.ToLowerInvariant()
+$cliHash = (Get-FileHash -Algorithm SHA256 -LiteralPath "<pkg>\adpi-cli.exe").Hash.ToLowerInvariant()
+$svcHash = (Get-FileHash -Algorithm SHA256 -LiteralPath "<pkg>\adpi-service.exe").Hash.ToLowerInvariant()
 [ordered]@{
   artifact   = "adpi-window.exe"
   sha256     = $hash
   commit     = (git rev-parse HEAD)
+  cli_sha256 = $cliHash
+  binary_sha256 = $svcHash
   branch     = "feature/task-9-phase2"
   command    = "cargo build --release --locked --target x86_64-pc-windows-gnu --features live-mode -p adpi-window --bin adpi-window"
   profile    = "release"
@@ -211,11 +215,13 @@ exit 2 с сообщением, что это packaging-only binary.
 аргументов отказывает с exit 2. Запуск выполняется по полному staged-пути
 (`& "<staging>\adpi-window.exe"`) из корня чекаута — голое имя без пути не
 используется: его нет в `PATH`. Перед любыми побочными эффектами код хеширует
-запущенный exe, требует равенства с `sha256` из `<staging>\hashes.json` и требует
-`commit` манифеста равным `--commit` (reviewed commit); несовпадение даёт exit 4
+запущенный exe, требует равенства с `sha256` из `<staging>\hashes.json`, требует
+`commit` манифеста равным `--commit` (reviewed commit) и требует `cli_sha256`/`binary_sha256`
+манифеста равными `--cli-sha256`/`--binary-sha256`; несовпадение даёт exit 4
 до создания staging. В evidence и его binding записываются `controller_path`,
 `controller_sha256`, `controller_manifest_sha256` и `controller_manifest_commit`;
-manifest commit обязан равняться commit документа.
+manifest commit обязан равняться commit документа, а дайджест манифеста покрывает
+весь файл, поэтому он связывает и зафиксированные хеши пакета.
 
 Размещение пакета окна: каталог пакета собирается вне корней продукта —
 например `C:\Program Files\AdaptiveDPI-window\<id>` (строго не
@@ -529,7 +535,9 @@ exit 0 и опубликовал `evidence.dryrun.json` (`mode: dry-run`, не f
    install/start/stop/uninstall — exit 0 и контрактные документы;
    5 переходов журнала с service `WinDivert`; restore action `none`/`start`/
    `stop`/`delete` (`delete` — только при базлайне `Absent` с проверенным путём
-   образа) и финальное наблюдение равно pre-window.
+   образа) и финальное наблюдение равно pre-window; блок `cleanup` в evidence
+   показывает отсутствие install-записи и обоих корней продукта, либо
+   перечисляет сохранённые `preserved_files` из отчёта uninstall.
 7. **Стоп-условия** (немедленный rollback): любой exit кроме 0; нулевая
    дельта счётчиков; status не attached/running/applied или другой service;
    install/start/stop/uninstall вернул не тот документ; restore
@@ -543,7 +551,7 @@ exit 0 и опубликовал `evidence.dryrun.json` (`mode: dry-run`, не f
    окно падает с приложенным журналом; ручное восстановление — только по
    таблице §6, без безусловного `sc.exe start WinDivert`.
 9. **Восстановление zapret и VPN** подтверждённой командой; post-check §7;
-   T1 фиксируется как `finished_unix_ms` в evidence.
+   оператор фиксирует T1 UTC отдельно, `finished_unix_ms` — поле evidence.
 
 ### 3.3 Evidence
 
@@ -561,8 +569,13 @@ filter id (если наблюдался), счётчики (`cli_commands` — 
 и проваленный батч в счётчик не входят, но блокируют pass через outcome),
 install-отчёт, оба status-сэмпла,
 каждую CLI-команду с exit code и потоками, probe-аргументы, пять
-переходов журнала с именем службы и restore-запись. Журнал restore при
-отказе печатается в `failure` целиком.
+переходов журнала с именем службы, restore-запись и блок `cleanup`
+(post-cleanup наблюдение: `record_present`, `install_root_exists`,
+`data_root_exists`, `preserved_files`). Журнал restore при
+отказе печатается в `failure` целиком. Рост `pipeline.packets` +
+`pipeline.direct` между сэмплами — необходимое, но не причинное условие:
+дельта не доказывает, что трафик создал зонд; фоновый трафик между сэмплами
+тоже даёт рост.
 
 ### 3.4 Запрещено внутри окна
 
@@ -663,8 +676,10 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 7. Убедиться, что production-фильтр не изменён: `git diff --exit-code -- config/`
    не показывает изменений, а текущая строка фильтра совпадает с зафиксированной
    до окна (строка фиксируется в журнале окна до T0 вместе с `window_id`). Внутри окна `cargo test` и `cargo build` не запускаются.
-8. Записать T1 UTC (`finished_unix_ms`), сработавший порог и выполненные команды
-   в поле `failure` / отчёт окна.
+8. Записать операторское T1 UTC (наблюдаемое время оператора, рядом с `finished_unix_ms`
+   из evidence), сработавший порог и выполненные команды
+   в поле `failure` / отчёт окна. T1 оператора и `finished_unix_ms` — разные
+   величины: первое — часы оператора, второе — поле evidence.
 
 Во время rollback запрещено: удалять чужой драйвер WinDivert, пересоздавать
 исчезнувшую службу, перезагружать машину, менять DNS/маршруты/registry/firewall,
@@ -687,14 +702,23 @@ window-created службы при базлайне `Absent` после пров
   `active_processes_at_close` — 0, `total_processes` — ≥ 1.
 - Запись `restore` в `evidence.final.json`: action `none`/`start`/`stop`
   (чужой драйвер) или `delete` (базлайн `Absent`), `restore.after` равно
-  `transitions[pre_window]`, поле `failure` отсутствует.
+  `transitions[pre_window]`, поле `failure` равно null.
 - Поле `mode` в `evidence.final.json` — `live`; артефакты репетиции
   (`evidence.dryrun.json`, `mode: dry-run`) входом post-check не являются.
 - `ping` и HTTPS проходят, записано время.
 - `git status --short` — без изменений `config/` и без новых бинарных файлов.
-- В `evidence.final.json` есть `window_id`, `started_unix_ms`/T0,
-  `finished_unix_ms`/T1 и пять переходов `transitions` с service `WinDivert`;
-  сетевые контрольные точки C0–C5 зафиксированы `ping`/HTTPS-проверками из §5.
+- В `evidence.final.json` есть `window_id`, `started_unix_ms` (T0),
+  `finished_unix_ms` и пять переходов `transitions` с service `WinDivert`;
+  операторское T1 фиксируется отдельно и сверяется с `finished_unix_ms`, но не
+  приравнивается к нему; сетевые контрольные точки C0–C5 зафиксированы
+  `ping`/HTTPS-проверками из §5.
+- Блок `cleanup` в `evidence.final.json`: при пустом `preserved_files`
+  `record_present`, `install_root_exists` и `data_root_exists` — false;
+  при непустом `preserved_files` остаток корней/записи допустим и объясняется
+  списком сохранённого. Проверка выполняется чтением через install-record
+  порт после uninstall/restore; ручная проверка — `sc.exe query AdaptiveDPI`
+  (служба не установлена) плюс отсутствие обоих корней продукта, если отчёт
+  uninstall не перечисляет сохранённые файлы.
 - В отчёте отдельно перечислены выполненные, пропущенные и отложенные шаги.
 
 ## 8. Что окно доказывает и что нет
@@ -703,7 +727,8 @@ window-created службы при базлайне `Absent` после пров
 
 - реальный install/start/stop/uninstall через `adpi-cli` и их JSON-отчёты;
 - привязку конвейера (`pipeline=attached`, `state=running`, `applied=true`)
-  и рост `pipeline.packets`+`pipeline.direct` между сэмплами;
+  и рост `pipeline.packets`+`pipeline.direct` между сэмплами (рост необходим,
+  но не доказывает, что его создал зонд);
 - один реальный probe в job object без оставшихся процессов;
 - возврат WinDivert в журналированное состояние: чужой драйвер — start/stop
   без удаления чужих файлов; window-created служба при базлайне `Absent` —

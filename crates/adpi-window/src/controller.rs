@@ -32,6 +32,12 @@ pub struct ControllerIdentity {
     pub manifest_sha256: String,
     /// Commit recorded in the staging manifest; must equal the run commit.
     pub manifest_commit: String,
+    /// SHA-256 of `adpi-cli.exe` recorded in the staging manifest;
+    /// must equal `--cli-sha256` before install.
+    pub manifest_cli_sha256: String,
+    /// SHA-256 of `adpi-service.exe` recorded in the staging manifest;
+    /// must equal `--binary-sha256` before install.
+    pub manifest_binary_sha256: String,
 }
 
 /// Source of the controller identity for one run.
@@ -70,9 +76,11 @@ impl ControllerSource for ProductionController<'_> {
 
 /// Hashes the controller executable and verifies its staging manifest.
 ///
-/// The manifest must carry the executable SHA-256 and the run commit; the
-/// caller compares the commit with the attested (reviewed) commit before any
-/// side effect.
+/// The manifest must carry the executable SHA-256, the run commit and the
+/// staged package hashes (`cli_sha256` for `adpi-cli.exe`, `binary_sha256`
+/// for `adpi-service.exe`); the caller compares all three with the attested
+/// flags before any side effect. The manifest digest covers the whole file,
+/// so binding `manifest_sha256` into evidence binds the package hashes too.
 ///
 /// # Errors
 ///
@@ -143,6 +151,36 @@ pub fn read_controller_identity(
             "controller manifest commit is not 40 hex: {message}"
         ))
     })?;
+    let manifest_cli = value
+        .get("cli_sha256")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "the controller manifest has no usable 'cli_sha256' field".to_owned())?;
+    let manifest_cli = parse_hex_exact(
+        manifest_cli,
+        HASH_HEX_LEN / 2,
+        "controller manifest cli_sha256",
+    )
+    .map_err(|message| {
+        sanitize(&format!(
+            "controller manifest cli_sha256 is not SHA-256 hex: {message}"
+        ))
+    })?;
+    let manifest_binary = value
+        .get("binary_sha256")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "the controller manifest has no usable 'binary_sha256' field".to_owned())?;
+    let manifest_binary = parse_hex_exact(
+        manifest_binary,
+        HASH_HEX_LEN / 2,
+        "controller manifest binary_sha256",
+    )
+    .map_err(|message| {
+        sanitize(&format!(
+            "controller manifest binary_sha256 is not SHA-256 hex: {message}"
+        ))
+    })?;
     let path = display_path(exe);
     if !is_ascii_text(&path) || path.is_empty() {
         return Err("the controller executable path is not ASCII text".to_owned());
@@ -152,6 +190,8 @@ pub fn read_controller_identity(
         sha256: sha256.to_ascii_lowercase(),
         manifest_sha256: manifest_sha256.to_ascii_lowercase(),
         manifest_commit,
+        manifest_cli_sha256: manifest_cli,
+        manifest_binary_sha256: manifest_binary,
     })
 }
 
@@ -210,11 +250,27 @@ mod tests {
     }
 
     fn write_manifest(dir: &Path, sha256: &str, commit: &str) -> PathBuf {
+        write_package_manifest(dir, sha256, commit, &"cc".repeat(32), &"dd".repeat(32))
+    }
+
+    fn write_package_manifest(
+        dir: &Path,
+        sha256: &str,
+        commit: &str,
+        cli_sha256: &str,
+        binary_sha256: &str,
+    ) -> PathBuf {
         let manifest = dir.join(super::CONTROLLER_MANIFEST_FILE);
         std::fs::write(
             &manifest,
-            serde_json::json!({"artifact": "adpi-window.exe", "sha256": sha256, "commit": commit})
-                .to_string(),
+            serde_json::json!({
+                "artifact": "adpi-window.exe",
+                "sha256": sha256,
+                "commit": commit,
+                "cli_sha256": cli_sha256,
+                "binary_sha256": binary_sha256,
+            })
+            .to_string(),
         )
         .expect("manifest");
         manifest
@@ -232,6 +288,8 @@ mod tests {
         let identity = read_controller_identity(&exe, &manifest, &hasher).expect("identity");
         assert_eq!(identity.sha256, sha256);
         assert_eq!(identity.manifest_commit, commit);
+        assert_eq!(identity.manifest_cli_sha256, "cc".repeat(32));
+        assert_eq!(identity.manifest_binary_sha256, "dd".repeat(32));
         assert_eq!(
             identity.manifest_sha256,
             hasher.sha256_file(&manifest).expect("manifest hash")
@@ -256,6 +314,27 @@ mod tests {
             error.contains("does not match the staging manifest"),
             "{error}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_package_hashes_are_rejected() {
+        let dir = tree();
+        let exe = dir.join("adpi-window.exe");
+        std::fs::write(&exe, b"fake controller").expect("exe");
+        let hasher = ScriptHasher;
+        let sha256 = hasher.sha256_file(&exe).expect("hash");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let manifest = dir.join(super::CONTROLLER_MANIFEST_FILE);
+        std::fs::write(
+            &manifest,
+            serde_json::json!({"artifact": "adpi-window.exe", "sha256": sha256, "commit": commit})
+                .to_string(),
+        )
+        .expect("manifest");
+        let error =
+            read_controller_identity(&exe, &manifest, &hasher).expect_err("no package hashes");
+        assert!(error.contains("cli_sha256"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

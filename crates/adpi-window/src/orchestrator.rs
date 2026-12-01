@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
 use crate::controller::{ControllerIdentity, ControllerSource};
 use crate::evidence::{
-    CliCommandRecord, Counters, Evidence, EvidenceStore, InstallReportSummary, JournalStep,
-    Outcome, RunBinding, RunMode, StagingFactory, Transition, EVIDENCE_SCHEMA_VERSION,
+    CleanupObservation, CliCommandRecord, Counters, Evidence, EvidenceStore, InstallReportSummary,
+    JournalStep, Outcome, RunBinding, RunMode, StagingFactory, Transition, EVIDENCE_SCHEMA_VERSION,
 };
 use crate::hash::FileHasher;
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
@@ -804,6 +804,11 @@ pub fn run_live(
     ports: &Ports<'_>,
     nonce: &str,
 ) -> Result<LiveOutcome, LiveError> {
+    if spec.mode != crate::spec::Mode::Live {
+        return Err(LiveError::LiveDisabled(
+            "run_live requires --mode live".to_owned(),
+        ));
+    }
     run_live_impl(spec, ports, nonce, true, false)
 }
 
@@ -894,9 +899,10 @@ fn run_live_impl(
         )));
     }
     // The controller names itself before anything is staged: the executable
-    // hash must match the staged manifest and the manifest commit must equal
-    // the attested (reviewed) commit. A mismatch fails closed with no side
-    // effect and no residue.
+    // hash must match the staged manifest and the manifest commit plus the
+    // staged package hashes must equal the attested flags. A mismatch fails
+    // closed with no side effect and no residue. The manifest digest bound
+    // into evidence covers the whole file, so it binds the package hashes.
     let controller = ports.controller.identity().map_err(LiveError::Evidence)?;
     if controller.manifest_commit != spec.commit {
         return Err(LiveError::Evidence(format!(
@@ -904,6 +910,24 @@ fn run_live_impl(
             sanitize(&controller.manifest_commit),
             sanitize(&spec.commit)
         )));
+    }
+    if !controller
+        .manifest_cli_sha256
+        .eq_ignore_ascii_case(&spec.cli_sha256)
+    {
+        return Err(LiveError::Evidence(
+            "controller manifest cli_sha256 does not match --cli-sha256; refusing to install an unattested CLI"
+                .to_owned(),
+        ));
+    }
+    if !controller
+        .manifest_binary_sha256
+        .eq_ignore_ascii_case(&spec.binary_sha256)
+    {
+        return Err(LiveError::Evidence(
+            "controller manifest binary_sha256 does not match --binary-sha256; refusing to install an unattested service binary"
+                .to_owned(),
+        ));
     }
     // Read-only install-record proxy: only a missing record means no
     // installation existed before the window, so an uncertain (timed-out)
@@ -937,6 +961,8 @@ fn run_live_impl(
     let mut observed_config_version = spec.config_version.unwrap_or(0);
     let mut observed_filter_id: Option<String> = None;
     let mut restore_record: Option<RestoreOutcome> = None;
+    let mut preserved_files: Vec<String> = Vec::new();
+    let mut cleanup: Option<CleanupObservation> = None;
     // No pre-side-effect baseline block here: a clean machine (Absent baseline)
     // is a normal live path. Install must leave the driver untouched (checked at
     // after install); service start is what loads it, so after start requires
@@ -973,6 +999,7 @@ fn run_live_impl(
                 observed_config_version,
                 &observed_filter_id,
                 &restore_record,
+                &cleanup,
                 &controller,
                 false,
             ) {
@@ -998,6 +1025,7 @@ fn run_live_impl(
         observed_config_version,
         &observed_filter_id,
         &restore_record,
+        &cleanup,
         &controller,
         true,
     ) {
@@ -1312,11 +1340,14 @@ fn run_live_impl(
             &mut counters,
             &mut commands,
         ) {
-            Ok(outcome) => {
-                if let Err(message) = verify_uninstall_document(&outcome.stdout) {
+            Ok(outcome) => match parse_uninstall_report(&outcome.stdout) {
+                Ok(preserved) => {
+                    preserved_files = preserved;
+                }
+                Err(message) => {
                     set_failure(&mut failure, format!("uninstall report failed: {message}"));
                 }
-            }
+            },
             Err(step) => set_failure(&mut failure, format!("uninstall failed: {}", step.message)),
         }
     }
@@ -1361,6 +1392,32 @@ fn run_live_impl(
             );
         }
     }
+    // Post-cleanup residue observation (read-only, through the existing
+    // install-record port): the install record and both product roots must
+    // be absent unless the uninstall report listed preserved files. A read
+    // failure fails the window; residue with an empty preserved list fails
+    // it too. Preserved files keep their owners alive by design.
+    match observe_cleanup(ports.record, &preserved_files) {
+        Ok(observed) => {
+            if observed.preserved_files.is_empty()
+                && (observed.record_present
+                    || observed.install_root_exists
+                    || observed.data_root_exists)
+            {
+                set_failure(
+                    &mut failure,
+                    "post-cleanup residue remains: the install record or a product root exists with no preserved files",
+                );
+            }
+            cleanup = Some(observed);
+        }
+        Err(message) => {
+            set_failure(
+                &mut failure,
+                format!("post-cleanup residue check failed: {message}"),
+            );
+        }
+    }
     progress!("after restore");
 
     if !checkpoint_errors.is_empty() {
@@ -1395,6 +1452,7 @@ fn run_live_impl(
         observed_config_version,
         &observed_filter_id,
         &restore_record,
+        &cleanup,
         &controller,
     );
     let binding = RunBinding {
@@ -1452,6 +1510,7 @@ fn run_live_impl(
                 observed_config_version,
                 &observed_filter_id,
                 &restore_record,
+                &cleanup,
                 &controller,
             );
             evidence
@@ -1503,6 +1562,7 @@ fn build_evidence(
     config_version: u64,
     filter_id: &Option<String>,
     restore: &Option<RestoreOutcome>,
+    cleanup: &Option<CleanupObservation>,
     controller: &ControllerIdentity,
 ) -> Evidence {
     Evidence {
@@ -1536,6 +1596,7 @@ fn build_evidence(
         commands: commands.to_vec(),
         transitions: transitions.to_vec(),
         restore: restore.clone(),
+        cleanup: cleanup.clone(),
     }
 }
 
@@ -1565,6 +1626,7 @@ fn write_progress(
     config_version: u64,
     filter_id: &Option<String>,
     restore: &Option<RestoreOutcome>,
+    cleanup: &Option<CleanupObservation>,
     controller: &ControllerIdentity,
     first: bool,
 ) -> Result<(), LiveError> {
@@ -1588,6 +1650,7 @@ fn write_progress(
         config_version,
         filter_id,
         restore,
+        cleanup,
         controller,
     );
     if first {
@@ -1856,13 +1919,26 @@ pub fn verify_state_document(
 /// Verifies the uninstall report against the real CLI document shape.
 ///
 /// `adpi-cli uninstall --json` answers `{"status":"uninstalled",
-/// "install_root":...,"data_root":...}`; exit 0 with another document is a
-/// contract violation.
+/// "install_root":...,"data_root":...}` with an optional `preserved_files`
+/// array naming foreign or modified files left in place; exit 0 with another
+/// document is a contract violation.
 ///
 /// # Errors
 ///
 /// Returns an ASCII message naming the field that did not match.
 pub fn verify_uninstall_document(stdout: &str) -> Result<(), String> {
+    parse_uninstall_report(stdout).map(|_| ())
+}
+
+/// Parses the uninstall report, returning preserved files.
+///
+/// The `preserved_files` array is optional: absent means nothing was
+/// preserved. When present it must be an array of non-empty ASCII names.
+///
+/// # Errors
+///
+/// Returns an ASCII message naming the field that did not match.
+pub fn parse_uninstall_report(stdout: &str) -> Result<Vec<String>, String> {
     let value: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|error| format!("uninstall stdout is not JSON: {error}"))?;
     let field = |name: &str| {
@@ -1879,7 +1955,49 @@ pub fn verify_uninstall_document(stdout: &str) -> Result<(), String> {
             return Err(format!("uninstall stdout has no usable field '{name}'"));
         }
     }
-    Ok(())
+    match value.get("preserved_files") {
+        None => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => {
+            let mut preserved = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(name) if !name.is_empty() && crate::text::is_ascii_text(name) => {
+                        preserved.push(name.to_owned());
+                    }
+                    _ => {
+                        return Err(
+                            "uninstall stdout has no usable preserved_files entry".to_owned()
+                        );
+                    }
+                }
+            }
+            Ok(preserved)
+        }
+        Some(_) => Err("uninstall stdout has no usable preserved_files field".to_owned()),
+    }
+}
+
+/// Reads the post-cleanup residue through the install-record port.
+///
+/// Both the record and the two product roots are read read-only; nothing is
+/// created or deleted. The preserved list comes from the uninstall report
+/// and explains residue that is kept by design.
+fn observe_cleanup(
+    record: &dyn InstallRecordCheck,
+    preserved_files: &[String],
+) -> Result<CleanupObservation, String> {
+    let record_present = record
+        .is_installed()
+        .map_err(|message| sanitize(&message))?;
+    let roots = record
+        .inspect_roots()
+        .map_err(|message| sanitize(&message))?;
+    Ok(CleanupObservation {
+        record_present,
+        install_root_exists: roots.install_root_exists,
+        data_root_exists: roots.data_root_exists,
+        preserved_files: preserved_files.to_vec(),
+    })
 }
 
 /// One-line description of a service observation for failure messages.
@@ -2362,6 +2480,8 @@ mod tests {
                 sha256: HASH.to_owned(),
                 manifest_sha256: OTHER_HASH.to_owned(),
                 manifest_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                manifest_cli_sha256: HASH.to_owned(),
+                manifest_binary_sha256: HASH.to_owned(),
             })
         }
     }
@@ -2437,6 +2557,8 @@ mod tests {
                 sha256: HASH.to_owned(),
                 manifest_sha256: OTHER_HASH.to_owned(),
                 manifest_commit: "ffffffffffffffffffffffffffffffffffffffff".to_owned(),
+                manifest_cli_sha256: HASH.to_owned(),
+                manifest_binary_sha256: HASH.to_owned(),
             })
         }
     }
@@ -2449,6 +2571,7 @@ mod tests {
         corrupt_install: bool,
         already_installed: bool,
         ok_but_already_installed: bool,
+        uninstall_preserved: Vec<String>,
     }
 
     #[cfg(feature = "live-mode")]
@@ -2468,6 +2591,7 @@ mod tests {
                 corrupt_install: false,
                 already_installed: false,
                 ok_but_already_installed: false,
+                uninstall_preserved: Vec::new(),
             }
         }
 
@@ -2479,6 +2603,7 @@ mod tests {
                 corrupt_install: false,
                 already_installed: false,
                 ok_but_already_installed: false,
+                uninstall_preserved: Vec::new(),
             }
         }
 
@@ -2490,6 +2615,7 @@ mod tests {
                 corrupt_install: false,
                 already_installed: false,
                 ok_but_already_installed: false,
+                uninstall_preserved: Vec::new(),
             }
         }
 
@@ -2501,6 +2627,7 @@ mod tests {
                 corrupt_install: true,
                 already_installed: false,
                 ok_but_already_installed: false,
+                uninstall_preserved: Vec::new(),
             }
         }
 
@@ -2512,6 +2639,7 @@ mod tests {
                 corrupt_install: false,
                 already_installed: true,
                 ok_but_already_installed: false,
+                uninstall_preserved: Vec::new(),
             }
         }
 
@@ -2523,6 +2651,19 @@ mod tests {
                 corrupt_install: false,
                 already_installed: false,
                 ok_but_already_installed: true,
+                uninstall_preserved: Vec::new(),
+            }
+        }
+
+        fn preserving(preserved: Vec<String>) -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                fail_at: None,
+                timeout_at: None,
+                corrupt_install: false,
+                already_installed: false,
+                ok_but_already_installed: false,
+                uninstall_preserved: preserved,
             }
         }
 
@@ -2585,8 +2726,18 @@ mod tests {
                 CliStep::Start => "{\"status\":\"ok\",\"state\":\"running\"}".to_owned(),
                 CliStep::Stop => "{\"status\":\"ok\",\"state\":\"stopped\"}".to_owned(),
                 CliStep::Uninstall => {
-                    "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\"}"
-                        .to_owned()
+                    if self.uninstall_preserved.is_empty() {
+                        "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\"}"
+                            .to_owned()
+                    } else {
+                        serde_json::json!({
+                            "status": "uninstalled",
+                            "install_root": "C:/x",
+                            "data_root": "C:/y",
+                            "preserved_files": self.uninstall_preserved,
+                        })
+                        .to_string()
+                    }
                 }
                 CliStep::Status => String::new(),
             };
@@ -5875,6 +6026,306 @@ mod tests {
             ),
             " (already_installed)"
         );
+    }
+
+    #[cfg(feature = "live-mode")]
+    struct ResiduePresent;
+
+    #[cfg(feature = "live-mode")]
+    impl InstallRecordCheck for ResiduePresent {
+        fn is_installed(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        fn inspect_roots(&self) -> Result<InstallRoots, String> {
+            Ok(InstallRoots {
+                install_root_exists: true,
+                data_root_exists: true,
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    struct WrongCliController;
+
+    #[cfg(feature = "live-mode")]
+    impl ControllerSource for WrongCliController {
+        fn identity(&self) -> Result<ControllerIdentity, String> {
+            Ok(ControllerIdentity {
+                path: r"C:\Staging\adpi-window.exe".to_owned(),
+                sha256: HASH.to_owned(),
+                manifest_sha256: OTHER_HASH.to_owned(),
+                manifest_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                manifest_cli_sha256: OTHER_HASH.to_owned(),
+                manifest_binary_sha256: HASH.to_owned(),
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    struct WrongBinaryController;
+
+    #[cfg(feature = "live-mode")]
+    impl ControllerSource for WrongBinaryController {
+        fn identity(&self) -> Result<ControllerIdentity, String> {
+            Ok(ControllerIdentity {
+                path: r"C:\Staging\adpi-window.exe".to_owned(),
+                sha256: HASH.to_owned(),
+                manifest_sha256: OTHER_HASH.to_owned(),
+                manifest_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                manifest_cli_sha256: HASH.to_owned(),
+                manifest_binary_sha256: OTHER_HASH.to_owned(),
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_residue_absent_is_observed_and_passes() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        let cleanup = outcome.evidence.cleanup.as_ref().expect("cleanup");
+        assert!(!cleanup.record_present);
+        assert!(!cleanup.install_root_exists);
+        assert!(!cleanup.data_root_exists);
+        assert!(cleanup.preserved_files.is_empty());
+        assert!(outcome.final_path.is_some());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_residue_present_fails_closed() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &ResiduePresent,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("residue"), "{failure}");
+        let cleanup = outcome.evidence.cleanup.as_ref().expect("cleanup");
+        assert!(cleanup.record_present);
+        assert!(cleanup.install_root_exists);
+        assert!(cleanup.preserved_files.is_empty());
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_preserved_files_allow_residue() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::preserving(vec!["WinDivert64.sys".to_owned()]);
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &ResiduePresent,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        let cleanup = outcome.evidence.cleanup.as_ref().expect("cleanup");
+        assert_eq!(cleanup.preserved_files, vec!["WinDivert64.sys".to_owned()]);
+        assert!(outcome.final_path.is_some());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn package_manifest_cli_mismatch_fails_before_any_side_effect() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(1);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let controller = WrongCliController;
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &controller,
+        };
+        let error = run_live(&spec, &ports, NONCE).expect_err("cli mismatch");
+        assert!(matches!(error, LiveError::Evidence(_)), "{error:?}");
+        assert!(error.to_string().contains("cli_sha256"), "{error}");
+        assert!(!output.exists());
+        assert!(cli.calls().is_empty());
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn package_manifest_binary_mismatch_fails_before_any_side_effect() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(1);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let controller = WrongBinaryController;
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &controller,
+        };
+        let error = run_live(&spec, &ports, NONCE).expect_err("binary mismatch");
+        assert!(matches!(error, LiveError::Evidence(_)), "{error:?}");
+        assert!(error.to_string().contains("binary_sha256"), "{error}");
+        assert!(!output.exists());
+        assert!(cli.calls().is_empty());
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn run_live_rejects_a_non_live_mode() {
+        let output = output_dir();
+        let mut dry_spec = spec(output.clone());
+        dry_spec.mode = Mode::DryRun;
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(1);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&dry_spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let error = run_live(&dry_spec, &ports, NONCE).expect_err("mode");
+        assert!(matches!(error, LiveError::LiveDisabled(_)), "{error:?}");
+        assert!(cli.calls().is_empty());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn uninstall_report_preserved_files_are_parsed() {
+        assert_eq!(
+            super::parse_uninstall_report(
+                "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\"}"
+            )
+            .expect("no preserved"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            super::parse_uninstall_report(
+                "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"preserved_files\":[\"WinDivert64.sys\"]}"
+            )
+            .expect("preserved"),
+            vec!["WinDivert64.sys".to_owned()]
+        );
+        assert!(super::parse_uninstall_report(
+            "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"preserved_files\":[\"\"]}"
+        )
+        .is_err());
+        assert!(super::parse_uninstall_report(
+            "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\"}"
+        )
+        .is_err());
     }
 
     #[cfg(feature = "live-mode")]

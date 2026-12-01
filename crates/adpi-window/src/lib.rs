@@ -79,10 +79,11 @@ pub use elevation::TokenElevation;
 #[cfg(windows)]
 pub use evidence::ProtectedStaging;
 pub use evidence::{
-    CliCommandRecord, Counters, Evidence, EvidenceError, EvidenceStore, InstallReportSummary,
-    JournalStep, Outcome, RunBinding, RunMode, StagingFactory, Transition, CLI_COMMAND_SEQUENCE,
-    EVIDENCE_DRYRUN_DIGEST_FILE, EVIDENCE_DRYRUN_FILE, EVIDENCE_FINAL_DIGEST_FILE,
-    EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE, EVIDENCE_SCHEMA_VERSION, STATUS_COMMAND_STEP,
+    CleanupObservation, CliCommandRecord, Counters, Evidence, EvidenceError, EvidenceStore,
+    InstallReportSummary, JournalStep, Outcome, RunBinding, RunMode, StagingFactory, Transition,
+    CLI_COMMAND_SEQUENCE, EVIDENCE_DRYRUN_DIGEST_FILE, EVIDENCE_DRYRUN_FILE,
+    EVIDENCE_FINAL_DIGEST_FILE, EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE,
+    EVIDENCE_SCHEMA_VERSION, STATUS_COMMAND_STEP,
 };
 pub use hash::FileHasher;
 #[cfg(windows)]
@@ -96,9 +97,9 @@ pub use orchestrator::ProductionInstallRecord;
 #[cfg(windows)]
 pub use orchestrator::ProductionVerifier;
 pub use orchestrator::{
-    parse_install_report, preflight_document, run_live, run_preflight, validated_install_paths,
-    verify_state_document, verify_uninstall_document, ElevationCheck, InstallPaths,
-    InstallRecordCheck, InstallRoots, LiveError, LiveOutcome, Ports, PreflightError,
+    parse_install_report, parse_uninstall_report, preflight_document, run_live, run_preflight,
+    validated_install_paths, verify_state_document, verify_uninstall_document, ElevationCheck,
+    InstallPaths, InstallRecordCheck, InstallRoots, LiveError, LiveOutcome, Ports, PreflightError,
     PreflightReport, TimeSource, VerifierCheck, WallClock,
 };
 pub use probe::{ProbeReport, ProbeRequest, ProbeRunner};

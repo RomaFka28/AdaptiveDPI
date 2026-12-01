@@ -263,10 +263,12 @@ impl VerifierCheck for DryRunVerifier {
     }
 }
 
-/// Rehearsed controller identity: the manifest commit follows the run
-/// spec so the attestation gate passes without a staged manifest.
+/// Rehearsed controller identity: the manifest follows the run spec so
+/// the attestation gate passes without a staged manifest.
 struct DryRunController {
     commit: String,
+    cli_sha256: String,
+    binary_sha256: String,
 }
 
 impl ControllerSource for DryRunController {
@@ -276,6 +278,8 @@ impl ControllerSource for DryRunController {
             sha256: "aa".repeat(32),
             manifest_sha256: "bb".repeat(32),
             manifest_commit: self.commit.clone(),
+            manifest_cli_sha256: self.cli_sha256.clone(),
+            manifest_binary_sha256: self.binary_sha256.clone(),
         })
     }
 }
@@ -316,6 +320,8 @@ pub fn run(spec: &WindowSpec, nonce: &str) -> Result<LiveOutcome, LiveError> {
     let staging = DryRunStaging;
     let controller = DryRunController {
         commit: spec.commit.clone(),
+        cli_sha256: spec.cli_sha256.clone(),
+        binary_sha256: spec.binary_sha256.clone(),
     };
     let adpi_reader = FixedState(ServiceObservation::new(WindivertState::Absent));
     let ports = Ports {

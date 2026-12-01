@@ -31,7 +31,10 @@ use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 /// carried live evidence (the binary rejected live at parse time).
 /// Version 3 adds the window mode: a dry-run rehearsal publishes a distinct
 /// dry-run artifact and can never validate as a live pass.
-pub const EVIDENCE_SCHEMA_VERSION: u32 = 3;
+/// Version 4 adds the post-cleanup residue observation (`cleanup`): a pass
+/// must prove the install record and both product roots are absent unless
+/// the uninstall report lists preserved files.
+pub const EVIDENCE_SCHEMA_VERSION: u32 = 4;
 
 /// Pending evidence file name.
 pub const EVIDENCE_PENDING_FILE: &str = "evidence.pending.json";
@@ -287,6 +290,28 @@ pub struct InstallReportSummary {
     pub state: String,
 }
 
+/// Post-cleanup residue observation.
+///
+/// Read read-only after uninstall/restore through the install-record port:
+/// the install record (`%ProgramData%\\AdaptiveDPI\\install.json`) and both
+/// product roots (`%ProgramFiles%\\AdaptiveDPI`, `%ProgramData%\\AdaptiveDPI`).
+/// A pass requires absence unless the uninstall report lists preserved
+/// files, which keep their owners alive by design.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupObservation {
+    /// True when the install record is still present after cleanup.
+    pub record_present: bool,
+    /// True when `%ProgramFiles%\\AdaptiveDPI` still exists after cleanup.
+    pub install_root_exists: bool,
+    /// True when `%ProgramData%\\AdaptiveDPI` still exists after cleanup.
+    pub data_root_exists: bool,
+    /// Foreign or modified files the uninstall report preserved.
+    /// Empty when the uninstall removed everything it owned.
+    #[serde(default)]
+    pub preserved_files: Vec<String>,
+}
+
 /// Window-scoped evidence document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -359,6 +384,11 @@ pub struct Evidence {
     /// cleanup, what it did, and the final observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestoreOutcome>,
+    /// Post-cleanup residue observation: install record plus both product
+    /// roots, with the preserved files the uninstall report named.
+    /// Required for a pass; a fail before cleanup may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<CleanupObservation>,
 }
 
 /// Run inputs evidence must be bound to.
@@ -980,6 +1010,30 @@ impl Evidence {
         if restore.after.state != restored.windivert || !final_config_agrees {
             return Err(invalid(
                 "the restore record and the final journal step disagree",
+            ));
+        }
+        // Post-cleanup residue: the install record and both product roots
+        // must be gone unless the uninstall report preserved foreign or
+        // modified files. Preserved files keep their owners alive by design,
+        // so a non-empty preserved list explains residue; an empty list
+        // with any residue left behind fails the window.
+        let Some(cleanup) = &self.cleanup else {
+            return Err(invalid(
+                "a passing window must carry the post-cleanup residue observation",
+            ));
+        };
+        for name in &cleanup.preserved_files {
+            if name.is_empty() || !is_ascii_text(name) {
+                return Err(invalid(
+                    "cleanup preserved_files must be non-empty ASCII text",
+                ));
+            }
+        }
+        if cleanup.preserved_files.is_empty()
+            && (cleanup.record_present || cleanup.install_root_exists || cleanup.data_root_exists)
+        {
+            return Err(invalid(
+                "post-cleanup residue remains: the install record or a product root exists with no preserved files",
             ));
         }
         Ok(())
@@ -1631,6 +1685,7 @@ mod tests {
             commands: commands(),
             transitions: transitions(),
             restore: Some(passing_restore()),
+            cleanup: Some(super::CleanupObservation::default()),
         }
     }
 
@@ -2611,6 +2666,39 @@ mod tests {
         assert!(super::validate_staging_name("a/b").is_err());
         assert!(super::validate_staging_name("..").is_err());
         assert!(super::validate_staging_name("safe-name_1").is_ok());
+    }
+
+    #[test]
+    fn pass_requires_the_post_cleanup_residue_observation() {
+        let mut evidence = passing();
+        evidence.cleanup = None;
+        assert!(evidence
+            .validate()
+            .expect_err("missing cleanup")
+            .message()
+            .contains("post-cleanup residue observation"));
+
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: true,
+            install_root_exists: false,
+            data_root_exists: false,
+            preserved_files: Vec::new(),
+        });
+        assert!(evidence
+            .validate()
+            .expect_err("residue")
+            .message()
+            .contains("residue remains"));
+
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: true,
+            install_root_exists: true,
+            data_root_exists: true,
+            preserved_files: vec!["WinDivert64.sys".to_owned()],
+        });
+        assert!(evidence.validate().is_ok());
     }
 
     #[cfg(windows)]

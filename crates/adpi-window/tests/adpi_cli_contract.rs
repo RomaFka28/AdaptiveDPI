@@ -6,6 +6,10 @@
 //! so a non-elevated call deterministically answers `admin_required` with
 //! exit 1 and empty stdout. An elevated token or a present service skips
 //! the lifecycle checks with a message instead of touching a real service.
+//! Limitation: an elevated CI runner therefore exercises only the
+//! elevation probe and the canned success shapes below, not the live
+//! `admin_required` refusal; the non-skipping `elevation_port_is_readable`
+//! test keeps the contract file green without hiding the skip.
 //! The checks pin the contract the live window relies on (exit codes 0/1/2,
 //! one JSON document on stdout for success, one JSON error document on
 //! stderr for `--json` failures) so a change in the CLI is caught before a
@@ -218,4 +222,16 @@ fn real_adpi_cli_lifecycle_documents_are_parsed() {
         r#"{"status":"uninstalled","install_root":"C:/Program Files/AdaptiveDPI","data_root":"C:/ProgramData/AdaptiveDPI"}"#,
     )
     .expect("uninstall shape");
+}
+
+/// The elevation port never self-skips: it reports a real boolean on any
+/// runner, elevated or not, so an elevated CI worker still exercises the
+/// read-only probe even when the lifecycle refusals above skip.
+#[cfg(windows)]
+#[test]
+fn elevation_port_is_readable_on_any_runner() {
+    let elevated = TokenElevation
+        .is_elevated()
+        .expect("the elevation probe must stay readable");
+    eprintln!("elevation probe reports elevated={elevated}");
 }
