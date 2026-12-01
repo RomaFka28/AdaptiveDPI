@@ -20,10 +20,18 @@ fn adpi_cli() -> Option<PathBuf> {
         let path = PathBuf::from(path);
         return path.is_file().then_some(path);
     }
+    // Cargo may run the integration test from a build-script output
+    // directory below the profile directory, so walk a bounded number of
+    // ancestors looking for the sibling CLI binary instead of assuming a
+    // fixed depth.
     let test_exe = std::env::current_exe().ok()?;
-    let profile_dir = test_exe.parent()?.parent()?;
-    let candidate = profile_dir.join("adpi-cli.exe");
-    candidate.is_file().then_some(candidate)
+    for ancestor in test_exe.ancestors().skip(1).take(8) {
+        let candidate = ancestor.join("adpi-cli.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn run(cli: &PathBuf, args: &[&str]) -> std::process::Output {
@@ -36,6 +44,7 @@ fn real_adpi_cli_exit_codes_and_documents_are_parsed() {
         eprintln!("skip: build adpi-cli or set ADPI_WINDOW_REAL_CLI to run this contract test");
         return;
     };
+    eprintln!("using real adpi-cli: {}", cli.display());
 
     // help: exit 0, usage on stdout, no stderr.
     let output = run(&cli, &["--help"]);
