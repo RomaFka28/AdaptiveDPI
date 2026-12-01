@@ -12,6 +12,16 @@ udp = false
 quic = false
 ports = [80, 443]
 
+# Захват QUIC выключен. Включение требует одновременно udp = true,
+# quic = true и секции [quic]; неполная комбинация отклоняется валидацией.
+# [quic]
+# enabled = true
+#
+# [quic.fake]
+# fake_host = "example.org"
+# ttl = 3
+# repeats = 1
+
 [queue]
 capacity = 4096
 batch_size = 64

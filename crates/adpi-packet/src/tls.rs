@@ -118,6 +118,25 @@ pub fn extract_sni(payload: &[u8]) -> Result<&str, TlsError> {
     core::str::from_utf8(host).map_err(|_| TlsError::Malformed)
 }
 
+/// Extracts SNI from a bare TLS handshake message without a record header.
+///
+/// QUIC CRYPTO frames carry TLS handshake messages directly (RFC 9001, section
+/// 4.1.1), so the record parser cannot be used: the payload starts with the
+/// handshake type and a three-byte length. Offsets are relative to `message`.
+///
+/// # Errors
+///
+/// The same errors as [`extract_sni`]: the message is not a ClientHello
+/// (`NotClientHello`), truncated (`Truncated`), structurally inconsistent
+/// (`Malformed`) or carries no host name (`NoServerName`).
+pub fn extract_sni_from_handshake(message: &[u8]) -> Result<&str, TlsError> {
+    let (offset, len, _) = parse_client_hello_message(message, 0)?;
+    let host = message
+        .get(offset..offset + len)
+        .ok_or(TlsError::Truncated)?;
+    core::str::from_utf8(host).map_err(|_| TlsError::Malformed)
+}
+
 /// Возвращает объявленную длину одной TLS-записи ClientHello.
 ///
 /// В отличие от [`extract_sni`], функция принимает непрерывный префикс записи:
@@ -183,28 +202,46 @@ fn parse_client_hello_fields(payload: &[u8]) -> Result<(usize, usize, ClientHell
         return Err(TlsError::Malformed);
     }
     let record_body = record.take(record_len)?;
+    let (host_offset, host_len, mut info) =
+        parse_client_hello_message(record_body, RECORD_HEADER_LEN)?;
+    // Keep the historical meaning for the TCP path: the declared record length
+    // including its five-byte header, even if the record has trailing bytes
+    // after the ClientHello message.
+    info.record_len = RECORD_HEADER_LEN + record_len;
+    Ok((host_offset, host_len, info))
+}
 
-    let mut handshake = Cursor::new(record_body);
+/// Разбирает одно bare handshake-сообщение ClientHello.
+///
+/// `base` — смещение начала сообщения в исходном payload. Для TLS-записи это
+/// длина заголовка записи; для сообщения без record-заголовка, как в QUIC
+/// CRYPTO (RFC 9001, раздел 4.1.1), это ноль. Общая функция держит offsets и
+/// длины согласованными для обоих форматов.
+fn parse_client_hello_message(
+    message: &[u8],
+    base: usize,
+) -> Result<(usize, usize, ClientHelloInfo), TlsError> {
+    let mut handshake = Cursor::new(message);
     if handshake.u8()? != HANDSHAKE_CLIENT_HELLO {
         return Err(TlsError::NotClientHello);
     }
     let message_len = handshake.u24()?;
     let body = handshake.take(message_len)?;
 
-    // The handshake body starts after the record header and the handshake type
-    // plus three-byte length, both counted from the beginning of the payload.
-    const BODY_OFFSET: usize = RECORD_HEADER_LEN + HANDSHAKE_HEADER_LEN;
+    let body_offset = base
+        .checked_add(HANDSHAKE_HEADER_LEN)
+        .ok_or(TlsError::Truncated)?;
 
     let mut hello = Cursor::new(body);
     hello.skip(2)?; // legacy_version
-    let client_random_offset = BODY_OFFSET + hello.position();
+    let client_random_offset = body_offset + hello.position();
     hello.skip(CLIENT_RANDOM_LEN)?;
 
     let session_id_len = usize::from(hello.u8()?);
     if session_id_len > MAX_SESSION_ID_LEN {
         return Err(TlsError::Malformed);
     }
-    let session_id_offset = BODY_OFFSET + hello.position();
+    let session_id_offset = body_offset + hello.position();
     hello.skip(session_id_len)?;
 
     let cipher_suites_len = usize::from(hello.u16()?);
@@ -225,7 +262,7 @@ fn parse_client_hello_fields(payload: &[u8]) -> Result<(usize, usize, ClientHell
     }
 
     let extensions_len = usize::from(hello.u16()?);
-    let extensions_offset = BODY_OFFSET + hello.position();
+    let extensions_offset = body_offset + hello.position();
     let extensions = hello.take(extensions_len)?;
 
     let (host_relative, host_name_len) = parse_extensions_for_host(extensions)?;
@@ -239,7 +276,7 @@ fn parse_client_hello_fields(payload: &[u8]) -> Result<(usize, usize, ClientHell
             client_random_offset,
             session_id_offset,
             session_id_len,
-            record_len: RECORD_HEADER_LEN + record_len,
+            record_len: body_offset + body.len(),
         },
     ))
 }
@@ -450,6 +487,23 @@ mod tests {
         );
         record.extend_from_slice(&handshake);
         record
+    }
+
+    #[test]
+    fn extract_sni_from_handshake_accepts_a_bare_client_hello() {
+        let record = synthetic_client_hello("discord.com", &[]);
+        let message = &record[RECORD_HEADER_LEN..];
+        assert_eq!(
+            extract_sni_from_handshake(message),
+            Ok("discord.com"),
+            "QUIC CRYPTO carries the handshake message without a record header"
+        );
+        assert_eq!(
+            extract_sni_from_handshake(&record),
+            Err(TlsError::NotClientHello),
+            "a record-framed payload is not a bare handshake message"
+        );
+        assert_eq!(extract_sni_from_handshake(&[]), Err(TlsError::Truncated));
     }
 
     #[test]

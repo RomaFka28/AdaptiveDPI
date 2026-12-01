@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use adpi_config::{
-    migrate_service_toml, validate_bundle, ConfigBundle, ConfigError, ConfigWarning, RuleAction,
-    StartMode, UpdateMode, UpdateSource, ValidationCode, ValidationError, SCHEMA_VERSION,
+    migrate_service_toml, quic_capture_enabled, validate_bundle, ConfigBundle, ConfigError,
+    ConfigWarning, RuleAction, StartMode, UpdateMode, UpdateSource, ValidationCode,
+    ValidationError, SCHEMA_VERSION,
 };
 use adpi_model::DomainName;
 
@@ -93,6 +94,28 @@ fn bundle_with_service(service: &str) -> ConfigBundle {
     parse(service, DOMAINS, STRATEGIES)
 }
 
+/// Turns both opt-in filter switches on in the base fixture.
+fn quic_filters() -> String {
+    SERVICE
+        .replace("udp = false", "udp = true")
+        .replace("quic = false", "quic = true")
+}
+
+/// Adds the opt-in quic section with the given fake parameters.
+fn with_quic_section(service: &str, ttl: u32, repeats: u32, host: &str) -> String {
+    service.replace(
+        "[queue]",
+        &format!(
+            "[quic]\nenabled = true\n\n[quic.fake]\nfake_host = \"{host}\"\nttl = {ttl}\nrepeats = {repeats}\n\n[queue]"
+        ),
+    )
+}
+
+/// Returns the base fixture with both switches and a complete quic section.
+fn valid_quic_service() -> String {
+    with_quic_section(&quic_filters(), 3, 2, "example.org")
+}
+
 fn assert_issue(error: &ValidationError, code: ValidationCode, field_fragment: &str) {
     assert!(
         error
@@ -139,6 +162,8 @@ fn default_service_config_is_safe() {
     assert!(!service.filter.ipv6);
     assert!(!service.filter.udp);
     assert!(!service.filter.quic);
+    assert!(!service.quic.enabled);
+    assert!(service.quic.fake.is_none());
     assert_eq!(service.filter.ports, vec![80, 443]);
 
     let default_bundle = ConfigBundle {
@@ -158,6 +183,8 @@ fn default_service_config_is_safe() {
     assert!(!parsed.filter.ipv6);
     assert!(!parsed.filter.udp);
     assert!(!parsed.filter.quic);
+    assert!(!parsed.quic.enabled);
+    assert!(parsed.quic.fake.is_none());
     assert_eq!(parsed.filter.ports, vec![80, 443]);
 }
 
@@ -375,8 +402,6 @@ fn unsafe_mvp_settings_are_rejected() {
         ("ipv4 = true", "ipv4 = false"),
         ("tcp = true", "tcp = false"),
         ("ipv6 = false", "ipv6 = true"),
-        ("udp = false", "udp = true"),
-        ("quic = false", "quic = true"),
     ];
     for (from, to) in transport_cases {
         let service = SERVICE.replace(from, to);
@@ -410,6 +435,89 @@ fn unsafe_mvp_settings_are_rejected() {
     let service = SERVICE.replace("mode = \"automatic\"", "mode = \"manual\"");
     let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
     assert_issue(&error, ValidationCode::UnsafeUpdatePolicy, "limits.updates");
+}
+
+#[test]
+fn quic_capture_requires_both_switches_and_the_opt_in_section() {
+    let udp_only = SERVICE.replace("udp = false", "udp = true");
+    let quic_only = SERVICE.replace("quic = false", "quic = true");
+    let switches_without_section = quic_filters();
+    let section_without_switches = with_quic_section(SERVICE, 3, 1, "example.org");
+
+    for (service, field) in [
+        (udp_only, "service.filter"),
+        (quic_only, "service.filter"),
+        (switches_without_section, "service.quic.enabled"),
+        (section_without_switches, "service.filter"),
+    ] {
+        let bundle = bundle_with_service(&service);
+        let error = validate_bundle(&bundle).unwrap_err();
+        assert_issue(&error, ValidationCode::InvalidFilter, field);
+        assert!(
+            !quic_capture_enabled(&bundle.service),
+            "an inconsistent opt-in must not enable capture"
+        );
+    }
+}
+
+#[test]
+fn valid_quic_opt_in_parses_and_validates() {
+    let bundle = bundle_with_service(&valid_quic_service());
+    validate_bundle(&bundle).expect("a complete opt-in is valid");
+    assert!(
+        quic_capture_enabled(&bundle.service),
+        "a complete opt-in satisfies the shared predicate"
+    );
+
+    assert!(bundle.service.filter.udp);
+    assert!(bundle.service.filter.quic);
+    assert!(bundle.service.quic.enabled);
+    let fake = bundle.service.quic.fake.as_ref().expect("fake section");
+    assert_eq!(fake.fake_host, "example.org");
+    assert_eq!(fake.ttl, 3);
+    assert_eq!(fake.repeats, 2);
+
+    let defaults = SERVICE.replace(
+        "[queue]",
+        "[quic]\nenabled = false\n\n[quic.fake]\nfake_host = \"example.org\"\n\n[queue]",
+    );
+    let bundle = bundle_with_service(&defaults);
+    validate_bundle(&bundle).expect("a disabled section with defaults is inert and valid");
+    let fake = bundle.service.quic.fake.as_ref().expect("fake section");
+    assert_eq!(fake.ttl, 3);
+    assert_eq!(fake.repeats, 1);
+}
+
+#[test]
+fn quic_fake_parameters_are_range_checked() {
+    for (ttl, repeats, host, field) in [
+        (0, 1, "example.org", "service.quic.fake.ttl"),
+        (9, 1, "example.org", "service.quic.fake.ttl"),
+        (3, 0, "example.org", "service.quic.fake.repeats"),
+        (3, 9, "example.org", "service.quic.fake.repeats"),
+        (3, 1, "not a domain", "service.quic.fake.fake_host"),
+    ] {
+        let service = with_quic_section(&quic_filters(), ttl, repeats, host);
+        let bundle = bundle_with_service(&service);
+        let error = validate_bundle(&bundle).unwrap_err();
+        assert_issue(&error, ValidationCode::InvalidQuicConfig, field);
+        assert!(!quic_capture_enabled(&bundle.service));
+    }
+
+    let missing = quic_filters().replace("[queue]", "[quic]\nenabled = true\n\n[queue]");
+    let error = validate_bundle(&bundle_with_service(&missing)).unwrap_err();
+    assert_issue(
+        &error,
+        ValidationCode::InvalidQuicConfig,
+        "service.quic.fake",
+    );
+}
+
+#[test]
+fn quic_opt_in_still_rejects_ipv6() {
+    let service = valid_quic_service().replace("ipv6 = false", "ipv6 = true");
+    let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
+    assert_issue(&error, ValidationCode::UnsafeTransport, "service.filter");
 }
 
 #[test]

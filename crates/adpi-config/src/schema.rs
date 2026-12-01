@@ -40,6 +40,9 @@ pub struct ServiceConfig {
     /// Packet capture filter.
     #[serde(default)]
     pub filter: FilterConfig,
+    /// Opt-in UDP/QUIC capture and fake Initial settings.
+    #[serde(default)]
+    pub quic: QuicConfig,
     /// Capture queue sizing.
     #[serde(default)]
     pub queue: QueueConfig,
@@ -56,6 +59,7 @@ impl Default for ServiceConfig {
         Self {
             version: SCHEMA_VERSION,
             filter: FilterConfig::default(),
+            quic: QuicConfig::default(),
             queue: QueueConfig::default(),
             limits: LimitsConfig::default(),
             breaker: BreakerConfig::default(),
@@ -97,6 +101,74 @@ impl Default for FilterConfig {
             ports: MVP_TCP_PORTS.to_vec(),
         }
     }
+}
+
+/// Opt-in UDP/QUIC capture and fake Initial settings.
+///
+/// The section is absent from the shipped document, so UDP stays direct. Both
+/// filter switches and this section must agree before capture is enabled; no
+/// combination turns QUIC on by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicConfig {
+    /// Whether the UDP/QUIC branch participates in capture and transformation.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Fake Initial parameters; required when enabled is true.
+    #[serde(default)]
+    pub fake: Option<QuicFakeConfig>,
+}
+
+/// Fake QUIC Initial parameters from the opt-in quic section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicFakeConfig {
+    /// Decoy server name placed in the fake ClientHello.
+    pub fake_host: String,
+    /// TTL of every fake datagram, 1..=8.
+    #[serde(default = "default_quic_ttl")]
+    pub ttl: u32,
+    /// Number of identical fake copies, 1..=8.
+    #[serde(default = "default_quic_repeats")]
+    pub repeats: u32,
+}
+
+/// Default TTL of a fake QUIC Initial.
+fn default_quic_ttl() -> u32 {
+    3
+}
+
+/// Default number of fake QUIC Initial copies.
+fn default_quic_repeats() -> u32 {
+    1
+}
+
+/// Maximum accepted TTL of a fake QUIC Initial.
+pub const QUIC_FAKE_MAX_TTL: u32 = 8;
+
+/// Maximum accepted number of fake QUIC Initial copies.
+pub const QUIC_FAKE_MAX_REPEATS: u32 = 8;
+
+/// Returns true only when QUIC capture, transformation and the fake profile are
+/// all fully enabled.
+///
+/// This is the single predicate shared by the WinDivert filter builder and the
+/// runtime policy builder. It requires IPv4, both transport switches and a
+/// complete fake section with a parseable host and in-range TTL and repeat
+/// count, so no partial configuration widens capture or leaves capture on
+/// while the pipeline has no QUIC settings.
+#[must_use]
+pub fn quic_capture_enabled(service: &ServiceConfig) -> bool {
+    let filter = &service.filter;
+    if !service.quic.enabled || !filter.ipv4 || filter.ipv6 || !filter.udp || !filter.quic {
+        return false;
+    }
+    let Some(fake) = service.quic.fake.as_ref() else {
+        return false;
+    };
+    DomainName::parse(&fake.fake_host).is_ok()
+        && (1..=QUIC_FAKE_MAX_TTL).contains(&fake.ttl)
+        && (1..=QUIC_FAKE_MAX_REPEATS).contains(&fake.repeats)
 }
 
 /// Bounded capture queue configuration.

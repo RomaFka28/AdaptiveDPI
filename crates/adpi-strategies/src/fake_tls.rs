@@ -559,7 +559,7 @@ fn copy_seed(packet: &PacketView<'_>, copy: u8) -> u64 {
 /// Xorshift переводит ноль в ноль, поэтому нулевой seed (например, после xor
 /// в copy_seed или fake_md5_digest) заменяется ненулевой константой: иначе
 /// random и MD5 digest были бы полностью нулевыми.
-fn expand_random(mut state: u64) -> [u8; 32] {
+pub(crate) fn expand_random(mut state: u64) -> [u8; 32] {
     if state == 0 {
         state = 0x9e37_79b9_7f4a_7c15;
     }
