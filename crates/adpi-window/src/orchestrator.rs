@@ -20,7 +20,7 @@ use crate::hash::FileHasher;
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
 use crate::spec::{check_use_path, revalidate_use_path, WindowSpec, LIVE_DISABLED_MESSAGE};
 use crate::state::{
-    RestoreOutcome, ServiceObservation, StateReader, StateRestorer, WindivertState,
+    RestoreAction, RestoreOutcome, ServiceObservation, StateReader, StateRestorer, WindivertState,
 };
 use crate::status::{
     StatusAttempt, StatusSampler, StatusSnapshot, STATUS_SERVICE_NAME, STATUS_STATE_RUNNING,
@@ -1480,9 +1480,45 @@ fn run_live_impl(
     // The WinDivert driver must be unloaded before uninstall deletes its SYS.
     // Restoring the pre-window state first stops and, for an Absent baseline,
     // deletes the window-created service; the post-cleanup restore below then
-    // observes the journaled state. Errors are folded in there.
-    if let Ok(outcome) = ports.restore.restore(&preflight.windivert) {
-        restore_record = Some(outcome);
+    // observes the journaled state. A refused or failed unload is folded into
+    // the failure so a later no-op observation cannot mask it.
+    match ports.restore.restore(&preflight.windivert) {
+        Ok(outcome) => {
+            if !matches!(outcome.action, RestoreAction::None) {
+                let mut record = outcome;
+                record.error = record.error.as_deref().map(sanitize);
+                if !record.matches_baseline(&preflight.windivert) {
+                    let explanation = record
+                        .error
+                        .as_deref()
+                        .unwrap_or("restore did not reach the journaled state")
+                        .to_owned();
+                    set_failure(
+                        &mut failure,
+                        format!(
+                            "WinDivert cleanup restore action '{}' did not return the journaled observation ({}); {}; journal: {}; the driver may still be loaded",
+                            record.action.as_str(),
+                            describe_observation(&record.after),
+                            explanation,
+                            journal_summary(&transitions)
+                        ),
+                    );
+                }
+                // Keep the mutation the cleanup made: the post-uninstall
+                // restore that observes the baseline must not erase it.
+                restore_record = Some(record);
+            }
+        }
+        Err(message) => {
+            set_failure(
+                &mut failure,
+                format!(
+                    "WinDivert cleanup restore failed: {}; journal: {}; the driver may still be loaded",
+                    sanitize(&message),
+                    journal_summary(&transitions)
+                ),
+            );
+        }
     }
 
     // Never uninstall a pre-existing installation. Rollback is limited to an
@@ -1535,7 +1571,11 @@ fn run_live_impl(
                     ),
                 );
             }
-            restore_record = Some(outcome);
+            let mut record = outcome;
+            record.error = record.error.as_deref().map(sanitize);
+            if restore_record.is_none() {
+                restore_record = Some(record);
+            }
         }
         Err(message) => {
             set_failure(
@@ -2733,6 +2773,21 @@ mod tests {
     impl StateRestorer for DeletingRestorer {
         fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
             assert_eq!(baseline.state, WindivertState::Absent);
+            // Production deletes on the first (pre-uninstall) call and then
+            // observes the journaled baseline; a second Delete would hide a
+            // record that failed to survive the post-uninstall observation.
+            let first =
+                DELETING_RESTORER_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            if !first {
+                return Ok(RestoreOutcome {
+                    service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                    action: RestoreAction::None,
+                    before: baseline.clone(),
+                    after: baseline.clone(),
+                    attempts: 0,
+                    error: None,
+                });
+            }
             Ok(RestoreOutcome {
                 service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
                 action: RestoreAction::Delete,
@@ -2750,7 +2805,44 @@ mod tests {
     }
 
     #[cfg(feature = "live-mode")]
+    static DELETING_RESTORER_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(feature = "live-mode")]
     const DELETING_RESTORER: DeletingRestorer = DeletingRestorer;
+
+    /// Restorer whose first (pre-uninstall) call fails to unload the driver and
+    /// whose second observes the journaled baseline: the failure must survive
+    /// into the outcome instead of being erased by the later no-op.
+    #[cfg(feature = "live-mode")]
+    struct CleanupFailingRestorer;
+
+    #[cfg(feature = "live-mode")]
+    impl StateRestorer for CleanupFailingRestorer {
+        fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+            assert_eq!(baseline.state, WindivertState::Absent);
+            let first =
+                CLEANUP_FAILING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            if first {
+                return Err("service control manager refused to stop the driver".to_owned());
+            }
+            Ok(RestoreOutcome {
+                service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                action: RestoreAction::None,
+                before: baseline.clone(),
+                after: baseline.clone(),
+                attempts: 0,
+                error: None,
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    static CLEANUP_FAILING_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(feature = "live-mode")]
+    const CLEANUP_FAILING_RESTORER: CleanupFailingRestorer = CleanupFailingRestorer;
 
     /// Controller source whose manifest names a different commit than the
     /// attested one: the window must refuse before any side effect.
@@ -4526,6 +4618,52 @@ mod tests {
         let restore = outcome.evidence.restore.as_ref().expect("restore record");
         assert_eq!(restore.action, RestoreAction::Delete);
         assert_eq!(outcome.evidence.controller_manifest_commit, spec.commit);
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn pre_uninstall_restore_failure_is_not_erased_by_the_post_cleanup_noop() {
+        // The pre-uninstall restore is the one that unloads the driver. If it
+        // fails and the post-cleanup observation then sees the baseline, the
+        // window must still fail rather than publish a pass.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &CLEANUP_FAILING_RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().unwrap_or_default();
+        assert!(
+            failure.contains("WinDivert cleanup restore failed"),
+            "unexpected failure: {failure}"
+        );
         let _ = fs::remove_dir_all(output);
     }
 

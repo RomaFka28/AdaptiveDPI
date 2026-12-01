@@ -9,11 +9,13 @@ pub fn is_ascii_text(value: &str) -> bool {
     value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
 }
 
-/// Replaces every non-ASCII or control character with `?`.
+/// Replaces every non-ASCII or control character with `?`, and line breaks
+/// or tabs with a single space.
 ///
 /// Diagnostics and evidence must stay readable in a plain console and in a
 /// parser that assumes ASCII; the original value is never needed for a
-/// decision.
+/// decision. Whitespace becomes a space rather than `?` so a captured JSON
+/// document that ends with a newline stays parseable.
 #[must_use]
 pub fn sanitize(value: &str) -> String {
     value
@@ -124,5 +126,13 @@ mod tests {
         assert_eq!(sanitize("caf\u{e9}\n\t"), "caf?  ");
         assert!(is_ascii_text("plain"));
         assert!(!is_ascii_text("caf\u{e9}"));
+    }
+
+    #[test]
+    fn sanitize_keeps_a_newline_terminated_json_document_parseable() {
+        let cleaned = sanitize("{\"status\":\"installed\"}\r\n");
+        assert_eq!(cleaned, "{\"status\":\"installed\"}  ");
+        let parsed: serde_json::Value = serde_json::from_str(cleaned.trim()).expect("json");
+        assert_eq!(parsed["status"], "installed");
     }
 }
