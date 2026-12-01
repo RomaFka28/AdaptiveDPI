@@ -176,12 +176,13 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
     let Some(payload) = build_client_hello(profile.sni(), random) else {
         return TransformPlan::direct_view(packet);
     };
-    // The fake is placed entirely behind the current segment, in the range the
-    // peer has already acknowledged. A receiver discards it as an old duplicate
-    // without buffering it, so it can never become stream data even after the
-    // client uploads past that offset; the on-path equipment still parses its
-    // ClientHello. Placing it in front of the data (an in-window "hole") would
-    // be queued by the peer and overwrite real bytes later in the connection.
+    // The fake is placed entirely below the current segment, so its end stays
+    // below the receiver's RCV.NXT: a compliant peer treats it as an old
+    // duplicate, acknowledges current data and does not buffer it. On a fresh
+    // connection those sequence numbers were never sent, so the safety comes
+    // from the old-duplicate check, not from an acknowledged range. The on-path
+    // equipment still parses the ClientHello. Placing the fake in front of the
+    // data (an in-window hole) would be queued and could replace real bytes.
     let Ok(payload_len) = u32::try_from(payload.len()) else {
         return TransformPlan::direct_view(packet);
     };

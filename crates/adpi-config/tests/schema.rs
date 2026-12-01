@@ -566,6 +566,15 @@ fn domains_for(id: &str) -> String {
     )
 }
 
+fn validate_strategy_warnings(id: &str, parameters: &str) -> Vec<ConfigWarning> {
+    let domains = domains_for(id);
+    let strategies = single_strategy(id, parameters);
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, &strategies)
+        .unwrap_or_else(|error| panic!("fixture for {id} should parse: {error}"));
+    validate_bundle(&bundle)
+        .unwrap_or_else(|error| panic!("fixture for {id} should validate: {error}"))
+}
+
 fn validate_strategy(id: &str, parameters: &str) -> ValidationError {
     let domains = domains_for(id);
     let strategies = single_strategy(id, parameters);
@@ -639,12 +648,45 @@ fn invalid_strategy_parameter_types_and_ranges_are_rejected() {
             "ttl",
         ),
         ("http_host_split", "split_offset = 70000\n", "split_offset"),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrepeats = 0\n",
+            "repeats",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrepeats = 9\n",
+            "repeats",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nseq_offset = 65536\n",
+            "seq_offset",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 0\n",
+            "split_offset",
+        ),
     ];
 
     for (id, parameters, field) in cases {
         let error = validate_strategy(id, parameters);
         assert_issue(&error, ValidationCode::InvalidStrategyParameter, field);
     }
+}
+
+#[test]
+fn oversized_split_offset_for_fake_tls_warns_only_about_the_split() {
+    let parameters = "fake_host = \"example.org\"\nttl = 3\nrepeats = 6\nseq_offset = 1000\nsplit_offset = 2000\n";
+    let warnings = validate_strategy_warnings("tls_fake_sni", parameters);
+    assert!(
+        warnings.iter().any(
+            |warning| warning.code == "strategy.split_offset_above_typical_mtu"
+                && warning.message.contains("only the split is inert")
+        ),
+        "unexpected warnings: {warnings:?}"
+    );
 }
 
 #[test]
