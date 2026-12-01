@@ -373,17 +373,17 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
     // The real ClientHello is parsed only when dupsid needs its session id.
     // Without this parameter the fake path must stay byte-identical even for a
     // structurally valid ClientHello that carries no server_name extension.
+    // If the offsets are unavailable (no server_name, malformed extension
+    // block), dupsid falls back to an empty session id instead of dropping the
+    // whole plan: an empty session id is valid, and the fakes stay useful.
     let session_id = if profile.dupsid() {
-        let Ok(info) = client_hello_info(payload) else {
-            return TransformPlan::direct_view(packet);
-        };
-        let Some(end) = info.session_id_offset.checked_add(info.session_id_len) else {
-            return TransformPlan::direct_view(packet);
-        };
-        let Some(session_id) = payload.get(info.session_id_offset..end) else {
-            return TransformPlan::direct_view(packet);
-        };
-        session_id
+        client_hello_info(payload)
+            .ok()
+            .and_then(|info| {
+                let end = info.session_id_offset.checked_add(info.session_id_len)?;
+                payload.get(info.session_id_offset..end)
+            })
+            .unwrap_or(&[])
     } else {
         &[]
     };
@@ -423,7 +423,11 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         } else {
             None
         };
-        let options = fake_tcp_options(packet, profile, copy);
+        let options = match fake_tcp_options(packet, profile, copy) {
+            FakeTcpOptions::Unchanged => None,
+            FakeTcpOptions::Replace(options) => Some(options),
+            FakeTcpOptions::Unrepresentable => return TransformPlan::direct_view(packet),
+        };
         let overrides = TcpOverrides {
             ttl: Some(profile.ttl()),
             ack,
@@ -514,7 +518,14 @@ fn copy_seed(packet: &PacketView<'_>, copy: u8) -> u64 {
 }
 
 /// Разворачивает 64-битное состояние в 32 байта.
+///
+/// Xorshift переводит ноль в ноль, поэтому нулевой seed (например, после xor
+/// в copy_seed или fake_md5_digest) заменяется ненулевой константой: иначе
+/// random и MD5 digest были бы полностью нулевыми.
 fn expand_random(mut state: u64) -> [u8; 32] {
+    if state == 0 {
+        state = 0x9e37_79b9_7f4a_7c15;
+    }
     let mut random = [0_u8; 32];
     for chunk in random.chunks_exact_mut(8) {
         state ^= state >> 12;
@@ -562,24 +573,50 @@ fn build_client_hello(sni: &DomainName, random: [u8; 32], session_id: &[u8]) -> 
     Some(record)
 }
 
-/// Возвращает опции TCP для подделки или None, когда их менять не нужно.
+/// Результат построения TCP-опций подделки.
+enum FakeTcpOptions {
+    /// Оставить захваченную область опций без изменений.
+    Unchanged,
+    /// Заменить область опций этими выровненными байтами.
+    Replace(Vec<u8>),
+    /// `tcp_md5` запрошен, но MD5 option не помещается даже после снятия
+    /// хвостового NOP-паддинга: fake-путь обязан уйти в Direct, а не молча
+    /// отбросить параметр.
+    Unrepresentable,
+}
+
+/// Отсутствие области опций: для `tcp_md5` это невыполнимое требование.
+fn missing_md5_options(profile: &FakeTlsProfile) -> FakeTcpOptions {
+    if profile.tcp_md5() {
+        FakeTcpOptions::Unrepresentable
+    } else {
+        FakeTcpOptions::Unchanged
+    }
+}
+
+/// Возвращает опции TCP для подделки.
 ///
 /// Вызывается только при включённом `tcp_md5` или `tcp_ts_up`. При
 /// выключенных параметрах (и при отсутствии timestamp) заголовок копируется
-/// побайтово, как раньше.
-fn fake_tcp_options(
-    packet: &PacketView<'_>,
-    profile: &FakeTlsProfile,
-    copy: u8,
-) -> Option<Vec<u8>> {
+/// побайтово, как раньше. Если `tcp_md5` запрошен, но опция не помещается в
+/// 40-байтовую область, результат — [FakeTcpOptions::Unrepresentable].
+fn fake_tcp_options(packet: &PacketView<'_>, profile: &FakeTlsProfile, copy: u8) -> FakeTcpOptions {
     if !profile.tcp_md5() && !profile.tcp_ts_up() {
-        return None;
+        return FakeTcpOptions::Unchanged;
     }
-    let tcp = packet.tcp()?;
+    let Some(tcp) = packet.tcp() else {
+        return missing_md5_options(profile);
+    };
     let tcp_start = usize::from(packet.ipv4().header_len);
-    let options_start = tcp_start.checked_add(TCP_MIN_HEADER_LEN)?;
-    let options_end = tcp_start.checked_add(usize::from(tcp.header.header_len))?;
-    let original = packet.bytes().get(options_start..options_end)?;
+    let Some(options_start) = tcp_start.checked_add(TCP_MIN_HEADER_LEN) else {
+        return missing_md5_options(profile);
+    };
+    let Some(options_end) = tcp_start.checked_add(usize::from(tcp.header.header_len)) else {
+        return missing_md5_options(profile);
+    };
+    let Some(original) = packet.bytes().get(options_start..options_end) else {
+        return missing_md5_options(profile);
+    };
 
     let mut options = original.to_vec();
     let mut changed = false;
@@ -593,12 +630,17 @@ fn fake_tcp_options(
     }
     if profile.tcp_md5() {
         let digest = fake_md5_digest(packet, copy);
-        if let Some(appended) = append_md5_option(&options, digest) {
-            options = appended;
-            changed = true;
-        }
+        let Some(appended) = append_md5_option(&options, digest) else {
+            return FakeTcpOptions::Unrepresentable;
+        };
+        options = appended;
+        changed = true;
     }
-    changed.then_some(options)
+    if changed {
+        FakeTcpOptions::Replace(options)
+    } else {
+        FakeTcpOptions::Unchanged
+    }
 }
 
 /// Переносит timestamp option в первую позицию, сохраняя остальные опции.
@@ -624,9 +666,14 @@ fn move_timestamp_first(options: &[u8]) -> Option<Vec<u8>> {
 
 /// Добавляет TCP MD5 option и выравнивает область опций.
 ///
-/// Возвращает None, если опция не помещается в 40-байтовую область.
+/// Сначала снимает хвостовой NOP-паддинг: это чистая заглушка, и без неё MD5
+/// option помещается в уже заполненную область. Если места всё равно нет,
+/// возвращает None — вызывающий обязан уйти в Direct, а не отбросить параметр.
 fn append_md5_option(options: &[u8], digest: [u8; 16]) -> Option<Vec<u8>> {
     let mut extended = logical_options(options)?.to_vec();
+    while extended.last() == Some(&TCP_OPTION_NOP) {
+        extended.pop();
+    }
     extended.push(TCP_OPTION_MD5);
     extended.push(18);
     extended.extend_from_slice(&digest);
@@ -707,4 +754,19 @@ fn fake_md5_digest(packet: &PacketView<'_>, copy: u8) -> [u8; 16] {
     let mut digest = [0_u8; 16];
     digest.copy_from_slice(&random[..16]);
     digest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forced_zero_seed_never_expands_to_zero_bytes() {
+        let random = expand_random(0);
+        assert_ne!(random, [0_u8; 32]);
+        assert!(
+            random.iter().any(|byte| *byte != 0),
+            "zero seed must not produce an all-zero random"
+        );
+    }
 }

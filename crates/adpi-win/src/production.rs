@@ -100,7 +100,7 @@
 //! loader, adapter and source/sink pair. The crate never opens a real handle in
 //! unit tests and never loads a vendor DLL there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
@@ -1668,13 +1668,22 @@ fn build_fake_tls_strategy(config: &StrategyConfig) -> Result<Strategy, DataPath
     };
     let split_positions = split_positions_parameter(config, "split_positions")?;
     let split_at = if split_positions.is_empty() {
-        let split_at = optional_integer_parameter(config, "split_offset")?.unwrap_or(0);
-        usize::try_from(split_at).map_err(|_| {
-            policy_error(format!(
-                "strategy {} parameter split_offset does not fit the platform size",
-                config.id
-            ))
-        })?
+        match optional_integer_parameter(config, "split_offset")? {
+            Some(0) => {
+                return Err(policy_error(format!(
+                    "strategy {} parameter split_offset must be between 1 and {} when present",
+                    config.id,
+                    adpi_strategies::TlsRecordSplitProfile::MAX_SPLIT_AT
+                )));
+            }
+            Some(split_at) => usize::try_from(split_at).map_err(|_| {
+                policy_error(format!(
+                    "strategy {} parameter split_offset does not fit the platform size",
+                    config.id
+                ))
+            })?,
+            None => 0,
+        }
     } else {
         reject_both_split_forms(config)?;
         0
@@ -1788,6 +1797,9 @@ fn optional_domain_parameter(
     })
 }
 
+/// Mirrors the validator's rndsni bound.
+const MAX_RNDSNI_NAMES: usize = 8;
+
 fn domain_list_parameter(
     config: &StrategyConfig,
     name: &str,
@@ -1801,6 +1813,19 @@ fn domain_list_parameter(
             config.id
         )));
     };
+    if items.is_empty() {
+        return Err(policy_error(format!(
+            "strategy {} parameter {name} must contain at least one domain",
+            config.id
+        )));
+    }
+    if items.len() > MAX_RNDSNI_NAMES {
+        return Err(policy_error(format!(
+            "strategy {} parameter {name} accepts at most {MAX_RNDSNI_NAMES} domains, found {}",
+            config.id,
+            items.len()
+        )));
+    }
     let mut domains = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let Some(text) = item.as_str() else {
@@ -1840,6 +1865,7 @@ fn split_positions_parameter(
         )));
     }
     let mut positions = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
     for (index, item) in items.iter().enumerate() {
         let Some(text) = item.as_str() else {
             return Err(policy_error(format!(
@@ -1853,6 +1879,12 @@ fn split_positions_parameter(
                 config.id
             )));
         };
+        if !seen.insert(text) {
+            return Err(policy_error(format!(
+                "strategy {} parameter {name}[{index}] repeats split position {text}",
+                config.id
+            )));
+        }
         positions.push(position);
     }
     Ok(positions)

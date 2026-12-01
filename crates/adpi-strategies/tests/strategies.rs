@@ -1495,6 +1495,79 @@ fn tcp_md5_appends_a_padded_deterministic_option() {
 }
 
 #[test]
+fn tcp_md5_trims_trailing_nop_padding_to_fit() {
+    // MSS (4) + timestamp (10) + 26 NOPs = the full 40-byte option area.
+    let mut options = vec![
+        0x02, 0x04, 0x05, 0xb4, 0x08, 0x0a, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02,
+    ];
+    options.extend(std::iter::repeat_n(0x01, 26));
+    assert_eq!(options.len(), 40);
+    let payload = client_hello("youtube.com");
+    let bytes = tcp_packet_with_options(&payload, SEQ, TCP_PSH_ACK, &[], &options);
+
+    let mut fake_opts = fake_options("decoy.example");
+    fake_opts.tcp_md5 = true;
+    let plan = fake_tls_with_options(fake_opts).apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(plan.fake_packets.len(), 1);
+    let fake_options = tcp_options_of(&plan.fake_packets[0].bytes);
+    assert_eq!(fake_options.len(), 32);
+    assert_eq!(
+        &fake_options[..14],
+        &options[..14],
+        "logical options survive trimming"
+    );
+    assert_eq!(fake_options[14], 19, "MD5 option kind");
+    assert_eq!(fake_options[15], 18, "MD5 option length");
+    assert_valid_checksums(&plan.fake_packets[0].bytes);
+}
+
+#[test]
+fn tcp_md5_that_does_not_fit_fails_closed_to_direct() {
+    // Ten MSS options fill the option area with no trailing NOP padding left
+    // to trim, so an 18-byte MD5 option cannot be added.
+    let mut options = Vec::new();
+    for _ in 0..10 {
+        options.extend_from_slice(&[0x02, 0x04, 0x05, 0xb4]);
+    }
+    assert_eq!(options.len(), 40);
+    let payload = client_hello("youtube.com");
+    let bytes = tcp_packet_with_options(&payload, SEQ, TCP_PSH_ACK, &[], &options);
+
+    let mut fake_opts = fake_options("decoy.example");
+    fake_opts.tcp_md5 = true;
+    fake_opts.repeats = 2;
+    let plan = fake_tls_with_options(fake_opts).apply_bytes(&bytes, &outbound_addr());
+
+    assert!(
+        plan.is_fail_open(),
+        "a requested tcp_md5 that cannot fit must not be silently omitted"
+    );
+    assert!(plan.fake_packets.is_empty());
+}
+
+#[test]
+fn dupsid_without_sni_keeps_the_fakes_with_an_empty_session_id() {
+    // A structurally valid ClientHello without server_name has no offset
+    // information for dupsid; the safe fallback is an empty session id, not
+    // dropping the synthetic copies.
+    let bytes = tcp_packet(&client_hello_without_sni());
+    let mut fake_opts = fake_options("decoy.example");
+    fake_opts.dupsid = true;
+    fake_opts.repeats = 2;
+
+    let plan = fake_tls_with_options(fake_opts).apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.outputs[0].bytes, bytes);
+    assert_eq!(plan.fake_packets.len(), 2);
+    for payload in fake_payloads(&plan) {
+        let info = client_hello_info(&payload).expect("fake ClientHello parses");
+        assert_eq!(info.session_id_len, 0);
+    }
+}
+
+#[test]
 fn tcp_ts_up_moves_the_timestamp_to_the_first_position() {
     // MSS (4) + timestamp (10) + EOL (1) + NOP (1).
     const OPTIONS: [u8; 16] = [

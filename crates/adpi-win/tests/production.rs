@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use adpi_config::ConfigBundle;
+use adpi_config::{validate_bundle, ConfigBundle};
 use adpi_core::{PacketSink, PacketSource};
 use adpi_model::{DomainName, PacketRecord};
 use adpi_win::divert::{AdapterStats, CloseOutcome, DivertError, WinDivertBinding};
@@ -2538,4 +2538,66 @@ split_positions = ["sni"]
         message.contains("split_offset") && message.contains("split_positions"),
         "the error must name both forms: {message}"
     );
+}
+
+#[test]
+fn unvalidated_fake_and_split_parameters_fail_closed_in_the_builder() {
+    const FAKE_DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni"]
+"#;
+    let nine_domains = (0..9)
+        .map(|index| format!("\"host-{index}.example\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cases = [
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrndsni = []\n".to_owned(),
+            FAKE_DOMAINS,
+            "rndsni",
+        ),
+        (
+            "tls_fake_sni",
+            format!("fake_host = \"example.org\"\nttl = 3\nrndsni = [{nine_domains}]\n"),
+            FAKE_DOMAINS,
+            "rndsni",
+        ),
+        (
+            "tls_split",
+            "split_positions = [\"sni\", \"sni\"]\n".to_owned(),
+            DOMAINS,
+            "split_positions",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 0\n".to_owned(),
+            FAKE_DOMAINS,
+            "split_offset",
+        ),
+    ];
+
+    for (id, parameters, domains, field) in cases {
+        let strategies = format!(
+            "version = 1\n\n[[strategies]]\nid = \"{id}\"\nenabled = true\nrisk = \"medium\"\ncost = 20\n\n[strategies.parameters]\n{parameters}"
+        );
+        let bundle = ConfigBundle::from_toml_strs("version = 1\n", domains, &strategies)
+            .expect("the unvalidated fixture still parses");
+        assert!(
+            validate_bundle(&bundle).is_err(),
+            "{id} with {field} must fail validation"
+        );
+        let error = build_runtime_policy(&bundle)
+            .expect_err("the builder must mirror validation instead of normalizing");
+        let DataPathError::Policy(message) = error else {
+            panic!("expected a policy error for {field}");
+        };
+        assert!(
+            message.contains(field),
+            "the builder error must name {field}: {message}"
+        );
+    }
 }
