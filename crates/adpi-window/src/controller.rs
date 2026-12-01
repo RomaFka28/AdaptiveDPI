@@ -26,6 +26,24 @@ use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 /// re-hashes both files at use time and refuses on any mismatch.
 pub const CONTROLLER_MANIFEST_FILE: &str = "hashes.json";
 
+/// Cargo profile the live controller must be built with.
+///
+/// A debug controller carries debug assertions and a different code shape, so
+/// the staged build record must name the release profile the runbook builds.
+pub const CONTROLLER_PROFILE: &str = "release";
+
+/// Cargo feature that gates the live parse path.
+///
+/// `--features live-mode` plus debug assertions is the single supported live
+/// build; a manifest without the feature describes a packaging-only binary.
+pub const CONTROLLER_LIVE_FEATURE: &str = "live-mode";
+
+/// Cargo target the live controller must be built for.
+///
+/// The window and its lifecycle contract are verified on the GNU target; an
+/// MSVC build speaks a different runtime and is not the reviewed artifact.
+pub const CONTROLLER_TARGET: &str = "x86_64-pc-windows-gnu";
+
 /// Provenance of the controller executable that ran the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControllerIdentity {
@@ -105,15 +123,12 @@ struct StagedManifest {
     /// Exact build command.
     #[serde(default)]
     command: Option<String>,
-    /// Cargo profile.
-    #[serde(default)]
-    profile: Option<String>,
-    /// Cargo features.
-    #[serde(default)]
-    features: Option<Vec<String>>,
-    /// Target triple.
-    #[serde(default)]
-    target: Option<String>,
+    /// Cargo profile; must be [`CONTROLLER_PROFILE`].
+    profile: String,
+    /// Cargo features; must contain [`CONTROLLER_LIVE_FEATURE`].
+    features: Vec<String>,
+    /// Target triple; must be [`CONTROLLER_TARGET`].
+    target: String,
     /// `rustc --version` output.
     #[serde(default)]
     rustc: Option<String>,
@@ -139,8 +154,6 @@ impl StagedManifest {
             ("artifact", &self.artifact),
             ("branch", &self.branch),
             ("command", &self.command),
-            ("profile", &self.profile),
-            ("target", &self.target),
             ("rustc", &self.rustc),
             ("target_dir", &self.target_dir),
             ("built_at_utc", &self.built_at_utc),
@@ -153,10 +166,61 @@ impl StagedManifest {
                 }
             }
         }
-        if let Some(features) = &self.features {
-            if features.iter().any(|feature| !is_ascii_text(feature)) {
-                return Err("the controller manifest field 'features' is not ASCII text".to_owned());
+        for (label, text) in [
+            ("profile", self.profile.as_str()),
+            ("target", self.target.as_str()),
+        ] {
+            if !is_ascii_text(text) {
+                return Err(format!(
+                    "the controller manifest field '{label}' is not ASCII text"
+                ));
             }
+        }
+        if self.features.iter().any(|feature| !is_ascii_text(feature)) {
+            return Err("the controller manifest field 'features' is not ASCII text".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Enforces the single supported live build record.
+    ///
+    /// A matching `sha256` alone only proves which bytes run, not what they
+    /// were built from: a debug or wrong-target binary with a matching
+    /// manifest would otherwise pass. The three gating fields are required by
+    /// the strict parse ([`StagedManifest`]) and checked here, so a staging
+    /// manifest cannot describe anything but the reviewed release + live-mode
+    /// + GNU build.
+    ///
+    /// # Errors
+    ///
+    /// Returns an ASCII message naming the build-record field that does not
+    /// match the supported live build.
+    fn check_build_identity(&self) -> Result<(), String> {
+        if self.profile != CONTROLLER_PROFILE {
+            return Err(format!(
+                "the controller manifest profile '{}' is not a '{CONTROLLER_PROFILE}' build; refusing to run a non-release controller",
+                sanitize(&self.profile)
+            ));
+        }
+        if !self
+            .features
+            .iter()
+            .any(|feature| feature == CONTROLLER_LIVE_FEATURE)
+        {
+            return Err(format!(
+                "the controller manifest features [{}] do not include '{CONTROLLER_LIVE_FEATURE}'; the staged controller must be the live-window build",
+                self.features
+                    .iter()
+                    .map(|feature| sanitize(feature))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if self.target != CONTROLLER_TARGET {
+            return Err(format!(
+                "the controller manifest target '{}' is not '{CONTROLLER_TARGET}'; refusing to run a controller built for another target",
+                sanitize(&self.target)
+            ));
         }
         Ok(())
     }
@@ -211,7 +275,10 @@ impl<'de> Deserialize<'de> for UniqueManifestKeys {
 /// so binding `manifest_sha256` into evidence binds the package hashes too.
 /// Parsing is strict: the document must be one JSON object from the fixed
 /// field set with no repeated keys, and every digest and commit is compared
-/// only after that parse succeeded.
+/// only after that parse succeeded. The build record is gated too: a
+/// matching digest for a debug, packaging-only (no `live-mode`) or
+/// wrong-target binary is refused, so the manifest cannot attest a different
+/// build than the one the runbook supports.
 ///
 /// # Errors
 ///
@@ -270,6 +337,9 @@ pub fn read_controller_identity(
     })?;
     manifest
         .check_descriptive_fields()
+        .map_err(|message| sanitize(&message))?;
+    manifest
+        .check_build_identity()
         .map_err(|message| sanitize(&message))?;
     if !manifest.sha256.eq_ignore_ascii_case(&sha256) {
         return Err(
@@ -376,30 +446,32 @@ mod tests {
     }
 
     fn write_manifest(dir: &Path, sha256: &str, commit: &str) -> PathBuf {
-        write_package_manifest(dir, sha256, commit, &"cc".repeat(32), &"dd".repeat(32))
+        write_package_manifest(dir, sha256, commit)
     }
 
-    fn write_package_manifest(
-        dir: &Path,
-        sha256: &str,
-        commit: &str,
-        cli_sha256: &str,
-        binary_sha256: &str,
-    ) -> PathBuf {
-        let manifest = dir.join(super::CONTROLLER_MANIFEST_FILE);
-        std::fs::write(
-            &manifest,
-            serde_json::json!({
-                "artifact": "adpi-window.exe",
-                "sha256": sha256,
-                "commit": commit,
-                "cli_sha256": cli_sha256,
-                "binary_sha256": binary_sha256,
-            })
-            .to_string(),
-        )
-        .expect("manifest");
-        manifest
+    /// A staging manifest carrying the supported release + live-mode + GNU
+    /// build record, as the runbook writes it.
+    fn build_record(sha256: &str, commit: &str) -> serde_json::Value {
+        serde_json::json!({
+            "artifact": "adpi-window.exe",
+            "sha256": sha256,
+            "commit": commit,
+            "cli_sha256": "cc".repeat(32),
+            "binary_sha256": "dd".repeat(32),
+            "profile": super::CONTROLLER_PROFILE,
+            "features": [super::CONTROLLER_LIVE_FEATURE],
+            "target": super::CONTROLLER_TARGET,
+        })
+    }
+
+    fn write_manifest_value(dir: &Path, manifest: serde_json::Value) -> PathBuf {
+        let path = dir.join(super::CONTROLLER_MANIFEST_FILE);
+        std::fs::write(&path, manifest.to_string()).expect("manifest");
+        path
+    }
+
+    fn write_package_manifest(dir: &Path, sha256: &str, commit: &str) -> PathBuf {
+        write_manifest_value(dir, build_record(sha256, commit))
     }
 
     #[test]
@@ -488,8 +560,6 @@ mod tests {
             &dir,
             &"aa".repeat(32),
             "0123456789abcdef0123456789abcdef01234567",
-            &"cc".repeat(32),
-            &"dd".repeat(32),
         );
         let error = read_controller_identity(&exe, &manifest, &hasher).expect_err("bad hash");
         assert!(
@@ -497,15 +567,60 @@ mod tests {
             "{error}"
         );
         // A non-hex commit in an otherwise complete document is rejected too.
-        let manifest = write_package_manifest(
-            &dir,
-            &sha256,
-            "not-a-commit",
-            &"cc".repeat(32),
-            &"dd".repeat(32),
-        );
+        let manifest = write_package_manifest(&dir, &sha256, "not-a-commit");
         let error = read_controller_identity(&exe, &manifest, &hasher).expect_err("bad commit");
         assert!(error.contains("40 hex"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_record_must_be_release_live_gnu() {
+        let dir = tree();
+        let exe = dir.join("adpi-window.exe");
+        std::fs::write(&exe, b"fake controller").expect("exe");
+        let hasher = ScriptHasher;
+        let sha256 = hasher.sha256_file(&exe).expect("hash");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+
+        // The unmodified build record resolves; each mutation is refused
+        // before any digest is compared.
+        let manifest = write_manifest_value(&dir, build_record(&sha256, commit));
+        read_controller_identity(&exe, &manifest, &hasher).expect("supported build record");
+
+        let mut debug = build_record(&sha256, commit);
+        debug["profile"] = serde_json::json!("debug");
+        let manifest = write_manifest_value(&dir, debug);
+        let error = read_controller_identity(&exe, &manifest, &hasher)
+            .expect_err("a debug controller must be refused");
+        assert!(error.contains("not a 'release' build"), "{error}");
+
+        let mut wrong_target = build_record(&sha256, commit);
+        wrong_target["target"] = serde_json::json!("x86_64-pc-windows-msvc");
+        let manifest = write_manifest_value(&dir, wrong_target);
+        let error = read_controller_identity(&exe, &manifest, &hasher)
+            .expect_err("a wrong-target controller must be refused");
+        assert!(error.contains("x86_64-pc-windows-gnu"), "{error}");
+
+        let mut no_live = build_record(&sha256, commit);
+        no_live["features"] = serde_json::json!(["other"]);
+        let manifest = write_manifest_value(&dir, no_live);
+        let error = read_controller_identity(&exe, &manifest, &hasher)
+            .expect_err("a packaging-only controller must be refused");
+        assert!(error.contains("live-mode"), "{error}");
+
+        // The gating fields are required, not optional: a manifest that omits
+        // one fails strict parsing instead of skipping the check.
+        for field in ["profile", "features", "target"] {
+            let mut missing = build_record(&sha256, commit);
+            missing.as_object_mut().expect("object").remove(field);
+            let manifest = write_manifest_value(&dir, missing);
+            let error = read_controller_identity(&exe, &manifest, &hasher)
+                .expect_err("a manifest without the build record must fail");
+            assert!(
+                error.contains("not a valid staged manifest"),
+                "{field}: {error}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

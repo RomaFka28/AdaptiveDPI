@@ -521,25 +521,52 @@ fn read_config(
 /// True when a registered SCM image path names exactly the window
 /// install-root SYS.
 ///
-/// The comparison is ASCII case-insensitive with unified separators and
-/// strips one layer of surrounding quotes plus the `\??\` NT prefix the
-/// SCM may report. A path with trailing arguments, an empty path or any
-/// other spelling fails closed: the delete path refuses instead of guessing.
+/// The comparison canonicalizes the spellings the same file can legitimately
+/// be registered with, then compares ASCII case-insensitively with unified
+/// separators. A path with trailing arguments, an empty path, a relative
+/// path, a different file or any other spelling fails closed: the delete path
+/// refuses instead of guessing.
 fn image_path_matches_window_sys(image_path: &str, window_sys: &Path) -> bool {
+    let Some(current) = canonical_image_path(image_path) else {
+        return false;
+    };
+    let normalize = |value: &str| value.to_ascii_lowercase().replace('/', "\\");
+    normalize(&current) == normalize(&window_sys.to_string_lossy())
+}
+
+/// Extracts the executable path from one SCM image-path spelling.
+///
+/// Accepted spellings are the ones the SCM and the service configuration can
+/// produce for the same file: an optional pair of surrounding quotes, the NT
+/// prefixes `\??\` and `\DosDevices\`, the Win32 verbatim prefix `\\?\`, `/`
+/// instead of `\`, and any case. Prefixes may be nested. An empty value or
+/// one without a drive letter cannot name the file and returns None; anything
+/// after the path (such as trailing arguments) keeps its bytes, so the later
+/// comparison never matches. Short (8.3) names are deliberately not expanded:
+/// the installer registers the long install-root path, so an 8.3 spelling is a
+/// different registration and must not be deleted.
+fn canonical_image_path(image_path: &str) -> Option<String> {
     let mut current = image_path.trim();
     if current.len() >= 2 && current.starts_with('"') && current.ends_with('"') {
         current = &current[1..current.len() - 1];
     }
-    let current = current.trim();
-    let current = current
-        .strip_prefix(r"\\??\")
-        .or_else(|| current.strip_prefix(r"\??\"))
-        .unwrap_or(current);
-    if current.is_empty() {
-        return false;
+    let mut current = current.trim();
+    loop {
+        let stripped = [r"\\??\", r"\??\", r"\\?\", r"\DosDevices\"]
+            .iter()
+            .find_map(|prefix| current.strip_prefix(prefix));
+        match stripped {
+            Some(rest) => current = rest,
+            None => break,
+        }
     }
-    let normalize = |value: &str| value.to_ascii_lowercase().replace('/', "\\");
-    normalize(current) == normalize(&window_sys.to_string_lossy())
+    let current = current.trim();
+    // A drive-letter path is required: an NT-only or relative value cannot
+    // name the install-root file the installer registered.
+    if current.as_bytes().get(1) != Some(&b':') {
+        return None;
+    }
+    Some(current.to_owned())
 }
 
 fn map_state(state: u32) -> Result<WindivertState, String> {
@@ -640,13 +667,17 @@ mod tests {
     #[test]
     fn window_sys_match_is_exact_and_fail_closed() {
         let expected = PathBuf::from(r"C:\Program Files\AdaptiveDPI\WinDivert64.sys");
-        // Exact, quoted, NT-prefixed and case/separator variants match: the
-        // SCM reports the same file in any of these spellings.
+        // Every spelling the SCM can report for the same file matches:
+        // unquoted, quoted, NT-prefixed (`\??\`, `\\??\`, `\DosDevices\`), the
+        // Win32 verbatim prefix (`\\?\`), mixed case and forward slashes.
         for image in [
             r"C:\Program Files\AdaptiveDPI\WinDivert64.sys",
             r#""C:\Program Files\AdaptiveDPI\WinDivert64.sys""#,
             r"\??\C:\Program Files\AdaptiveDPI\WinDivert64.sys",
             r"\\??\C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r"\DosDevices\C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r"\\?\C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r#""\??\C:\Program Files\AdaptiveDPI\WinDivert64.sys""#,
             r"c:\program files\adaptiveDPI\windivert64.SYS",
             "C:/Program Files/AdaptiveDPI/WinDivert64.sys",
         ] {
@@ -655,11 +686,15 @@ mod tests {
                 "should match: {image}"
             );
         }
-        // Anything else refuses: a foreign directory, trailing arguments, an
-        // empty path or a different file must never be deleted.
+        // Anything else refuses: a foreign directory, a nested copy, trailing
+        // arguments, a relative path, an 8.3 alias, an empty path or a
+        // different file must never be deleted.
         for image in [
             r"C:\Users\Roman\Desktop\zapret-discord-youtube-1.10.4\bin\WinDivert64.sys",
+            r"C:\Program Files\AdaptiveDPI\payload\WinDivert64.sys",
             r"C:\Program Files\AdaptiveDPI\WinDivert64.sys --quiet",
+            r"Program Files\AdaptiveDPI\WinDivert64.sys",
+            r"C:\PROGRA~1\AdaptiveDPI\WinDivert64.sys",
             r"C:\Program Files\AdaptiveDPI\WinDivert32.sys",
             r"C:\Program Files\AdaptiveDPI",
             "",

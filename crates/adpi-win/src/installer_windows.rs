@@ -34,6 +34,16 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+// The WinDivert payload names are part of the cross-platform install contract;
+// they are defined in [crate::installer] and re-exported here so every existing
+// `installer_windows::WINDIVERT_*` path keeps working.
+pub use crate::installer::{
+    windivert_data_root_file_names, windivert_install_root_file_names,
+    WINDIVERT_DATA_ROOT_FILE_NAMES, WINDIVERT_DLL_FILE, WINDIVERT_INSTALL_ROOT_FILE_NAMES,
+    WINDIVERT_LICENSE_FILE, WINDIVERT_NOTICE_FILE, WINDIVERT_RECORD_FILE,
+    WINDIVERT_SOURCE_OFFER_FILE, WINDIVERT_SYS_FILE,
+};
+
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INVALID_OWNER,
     ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS,
@@ -1111,21 +1121,6 @@ impl Drop for KeyGuard {
 pub const WINDIVERT_TRUST_ANCHOR_JSON: &str =
     include_str!("../../../installer/windivert-trust.json");
 
-/// User-mode WinDivert DLL copied into the install root.
-pub const WINDIVERT_DLL_FILE: &str = "WinDivert.dll";
-
-/// x64 WinDivert driver copied into the install root.
-pub const WINDIVERT_SYS_FILE: &str = "WinDivert64.sys";
-
-/// LGPL licence document copied into the install root.
-pub const WINDIVERT_LICENSE_FILE: &str = "LICENSE";
-
-/// Upstream notice document copied into the install root.
-pub const WINDIVERT_NOTICE_FILE: &str = "WinDivert-NOTICE.txt";
-
-/// LGPL written-offer document copied into the install root.
-pub const WINDIVERT_SOURCE_OFFER_FILE: &str = "WinDivert-SOURCE-OFFER.txt";
-
 /// Authored notice staged into the install root and copied by the installer.
 ///
 /// The official archive does not contain this file, so it is committed here
@@ -1136,38 +1131,11 @@ pub const WINDIVERT_NOTICE_TEXT: &str = include_str!("../../../installer/WinDive
 pub const WINDIVERT_SOURCE_OFFER_TEXT: &str =
     include_str!("../../../installer/WinDivert-SOURCE-OFFER.txt");
 
-/// Install record for the WinDivert files, stored in the data root.
-pub const WINDIVERT_RECORD_FILE: &str = "windivert.json";
-
 /// Schema version understood by [read_windivert_record].
 pub const WINDIVERT_RECORD_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum accepted size of the WinDivert install record.
 pub const WINDIVERT_RECORD_MAX_BYTES: u64 = 16 * 1024;
-
-/// Names of the package files copied into the install root.
-pub const WINDIVERT_INSTALL_ROOT_FILE_NAMES: [&str; 5] = [
-    WINDIVERT_DLL_FILE,
-    WINDIVERT_SYS_FILE,
-    WINDIVERT_LICENSE_FILE,
-    WINDIVERT_NOTICE_FILE,
-    WINDIVERT_SOURCE_OFFER_FILE,
-];
-
-/// Names this installer may add to the data root.
-pub const WINDIVERT_DATA_ROOT_FILE_NAMES: [&str; 1] = [WINDIVERT_RECORD_FILE];
-
-/// Returns the install-root entries owned by the WinDivert install.
-#[must_use]
-pub const fn windivert_install_root_file_names() -> &'static [&'static str] {
-    &WINDIVERT_INSTALL_ROOT_FILE_NAMES
-}
-
-/// Returns the data-root entries owned by the WinDivert install record.
-#[must_use]
-pub const fn windivert_data_root_file_names() -> &'static [&'static str] {
-    &WINDIVERT_DATA_ROOT_FILE_NAMES
-}
 
 /// Pinned x64 part of the WinDivert trust anchor.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

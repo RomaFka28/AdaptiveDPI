@@ -53,6 +53,52 @@ pub const MAX_INSTALL_ID_BYTES: usize = 64;
 /// Configuration documents copied into the data root.
 pub const CONFIG_FILES: [&str; 3] = [SERVICE_FILE, DOMAINS_FILE, STRATEGIES_FILE];
 
+/// User-mode WinDivert DLL copied into the install root.
+///
+/// The WinDivert payload is optional, but its file names are part of the
+/// install-root contract shared with the window's cleanup gate, so the names
+/// live in this cross-platform module instead of the Windows host.
+pub const WINDIVERT_DLL_FILE: &str = "WinDivert.dll";
+
+/// x64 WinDivert driver copied into the install root.
+pub const WINDIVERT_SYS_FILE: &str = "WinDivert64.sys";
+
+/// LGPL licence document copied into the install root.
+pub const WINDIVERT_LICENSE_FILE: &str = "LICENSE";
+
+/// Upstream notice document copied into the install root.
+pub const WINDIVERT_NOTICE_FILE: &str = "WinDivert-NOTICE.txt";
+
+/// LGPL written-offer document copied into the install root.
+pub const WINDIVERT_SOURCE_OFFER_FILE: &str = "WinDivert-SOURCE-OFFER.txt";
+
+/// Install record for the WinDivert files, stored in the data root.
+pub const WINDIVERT_RECORD_FILE: &str = "windivert.json";
+
+/// Names of the package files copied into the install root.
+pub const WINDIVERT_INSTALL_ROOT_FILE_NAMES: [&str; 5] = [
+    WINDIVERT_DLL_FILE,
+    WINDIVERT_SYS_FILE,
+    WINDIVERT_LICENSE_FILE,
+    WINDIVERT_NOTICE_FILE,
+    WINDIVERT_SOURCE_OFFER_FILE,
+];
+
+/// Names this installer may add to the data root.
+pub const WINDIVERT_DATA_ROOT_FILE_NAMES: [&str; 1] = [WINDIVERT_RECORD_FILE];
+
+/// Returns the install-root entries owned by the WinDivert install.
+#[must_use]
+pub const fn windivert_install_root_file_names() -> &'static [&'static str] {
+    &WINDIVERT_INSTALL_ROOT_FILE_NAMES
+}
+
+/// Returns the data-root entries owned by the WinDivert install record.
+#[must_use]
+pub const fn windivert_data_root_file_names() -> &'static [&'static str] {
+    &WINDIVERT_DATA_ROOT_FILE_NAMES
+}
+
 /// Directory with the rolling audit log below the data root.
 const LOG_DIRECTORY: &str = "logs";
 

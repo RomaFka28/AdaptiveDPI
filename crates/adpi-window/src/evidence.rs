@@ -298,7 +298,27 @@ pub struct InstallReportSummary {
     /// Data root reported by the CLI.
     pub data_root: String,
     /// Service state reported by the CLI.
+    ///
+    /// Only [`INSTALL_REPORT_ALLOWED_STATES`] can pass; the install command
+    /// registers a demand-start service and must not start it.
     pub state: String,
+}
+
+/// Service states an install report may name.
+///
+/// `adpi-cli install` registers a demand-start service and does not start it,
+/// so the contract pins `stopped`; `installed` is accepted as a compatibility
+/// spelling of the same post-install state. A report that says `running` (or
+/// anything else) means the command did more than install or speaks a
+/// different contract, so the parser and the pass gate both refuse it.
+pub const INSTALL_REPORT_ALLOWED_STATES: [&str; 2] = ["stopped", "installed"];
+
+/// True when `state` is an allowlisted post-install service state.
+#[must_use]
+pub fn install_report_state_allowed(state: &str) -> bool {
+    INSTALL_REPORT_ALLOWED_STATES
+        .iter()
+        .any(|allowed| state.eq_ignore_ascii_case(allowed))
 }
 
 /// Post-cleanup residue observation.
@@ -351,7 +371,12 @@ pub const MAX_CLEANUP_PRESERVED_PATH_BYTES: usize = 260;
 /// when foreign files are preserved: the CLI keeps `install.json` as the
 /// ownership evidence a later retry needs, and the WinDivert payload keeps
 /// `windivert.json` for the same reason. Any other data-root entry fails.
-pub const KNOWN_DATA_ROOT_RESIDUE: [&str; 2] = ["install.json", "windivert.json"];
+/// Both names come from the installer constants, so a rename there cannot
+/// silently diverge from this gate.
+pub const KNOWN_DATA_ROOT_RESIDUE: [&str; 2] = [
+    adpi_win::installer::INSTALL_RECORD_FILE,
+    adpi_win::installer::WINDIVERT_RECORD_FILE,
+];
 
 /// Maximum number of observed residual entries accepted under one root.
 pub const MAX_CLEANUP_RESIDUE_ENTRIES: usize = 1024;
@@ -515,7 +540,7 @@ impl CleanupObservation {
                 ));
             }
         }
-        if !data.contains(&normalize_residue("install.json")) {
+        if !data.contains(&normalize_residue(adpi_win::installer::INSTALL_RECORD_FILE)) {
             return Err(
                 "cleanup preserved_files keep the install record, but 'install.json' was not observed under the data root"
                     .to_owned(),
@@ -532,23 +557,33 @@ fn normalize_residue(name: &str) -> String {
     name.replace('\\', "/").to_ascii_lowercase()
 }
 
-/// Names the installer owns in the install root, mirrored from the installer's
-/// product-owned name set. A preserved foreign file may never claim one of
-/// them: that would excuse the product's own binaries, configuration and
-/// records as residue and hide an incomplete uninstall.
+/// True when any path component of `name` is a product-owned install-root
+/// name.
+///
+/// The installer writes a flat install root, but residue is a path, not a
+/// single file name: checking only the top level would let
+/// `subdir\adpi-service.exe` (or a preserved directory holding the product's
+/// own payload) excuse a product file as "foreign" residue and hide an
+/// incomplete uninstall. Every component is therefore compared
+/// case-insensitively against the installer's owned set, which is built from
+/// the same constants the installer and the WinDivert copy use.
 fn is_product_owned_install_name(name: &str) -> bool {
-    let top_level = name.split(['\\', '/']).next().unwrap_or(name);
-    [
-        adpi_win::installer::SERVICE_BINARY_FILE,
-        adpi_win::installer::CONFIG_FILES[0],
-        adpi_win::installer::CONFIG_FILES[1],
-        adpi_win::installer::CONFIG_FILES[2],
-        adpi_win::installer::OWNER_SID_FILE,
-        adpi_win::installer::INSTALL_RECORD_FILE,
-        "windivert.json",
-    ]
-    .iter()
-    .any(|owned| top_level.eq_ignore_ascii_case(owned))
+    name.split(['\\', '/']).any(is_product_owned_component)
+}
+
+/// True when one path component names a file the installer owns.
+fn is_product_owned_component(component: &str) -> bool {
+    let matches = |owned: &str| component.eq_ignore_ascii_case(owned);
+    matches(adpi_win::installer::SERVICE_BINARY_FILE)
+        || matches(adpi_win::installer::OWNER_SID_FILE)
+        || matches(adpi_win::installer::INSTALL_RECORD_FILE)
+        || matches(adpi_win::installer::WINDIVERT_RECORD_FILE)
+        || adpi_win::installer::CONFIG_FILES
+            .iter()
+            .any(|file| matches(file))
+        || adpi_win::installer::WINDIVERT_INSTALL_ROOT_FILE_NAMES
+            .iter()
+            .any(|file| matches(file))
 }
 
 /// True when `a` is a directory entry explaining `b` (or vice versa): a
@@ -1130,6 +1165,16 @@ impl Evidence {
                 )));
             }
         }
+        // Install registers the service without starting it: any other state
+        // (in particular `running`) means the install did more than the
+        // contract, so the pass is refused instead of being explained away.
+        if !install_report_state_allowed(&install.state) {
+            return Err(invalid(format!(
+                "install state '{}' is not an allowlisted post-install state ({})",
+                sanitize(&install.state),
+                INSTALL_REPORT_ALLOWED_STATES.join(", ")
+            )));
+        }
         // One rule for every baseline: install never creates the driver
         // service (the orchestrator fails the window when after_install
         // differs from the baseline), so install cannot produce Running on
@@ -1255,6 +1300,30 @@ impl Evidence {
         }
         let baseline = &self.transitions[0];
         let restored = &self.transitions[sequence.len() - 1];
+        // Install must leave the driver untouched: the after-install
+        // observation equals the pre-window baseline (state, start type, raw
+        // start type and image path). The orchestrator fails a window on any
+        // difference; this gate repeats the rule so an edited or foreign
+        // evidence document cannot hide a driver change behind a green
+        // status pass.
+        let after_install = &self.transitions[1];
+        if after_install.windivert != baseline.windivert
+            || !after_install
+                .observation()
+                .config_matches(&baseline.observation())
+        {
+            return Err(invalid(format!(
+                "WinDivert changed during install: after_install is '{}' ({} / '{}'), baseline '{}' ({} / '{}')",
+                after_install.windivert,
+                after_install
+                    .start_type
+                    .map_or("unknown", ServiceStartType::as_str),
+                after_install.image_path.as_deref().unwrap_or("absent"),
+                baseline.windivert,
+                baseline.start_type.map_or("unknown", ServiceStartType::as_str),
+                baseline.image_path.as_deref().unwrap_or("absent"),
+            )));
+        }
         if baseline.windivert != restored.windivert {
             return Err(invalid(format!(
                 "WinDivert state was '{}' before the window and '{}' after restore",
@@ -1962,7 +2031,7 @@ mod tests {
         super::InstallReportSummary {
             install_root: "C:/ProgramData/AdaptiveDPI".to_owned(),
             data_root: "C:/Program Files/AdaptiveDPI".to_owned(),
-            state: "running".to_owned(),
+            state: "stopped".to_owned(),
         }
     }
 
@@ -2271,6 +2340,54 @@ mod tests {
             .expect_err("restore mismatch")
             .message()
             .contains("before the window"));
+    }
+
+    #[test]
+    fn pass_requires_install_to_leave_the_driver_and_service_alone() {
+        // The install contract pins a registered but stopped service; a
+        // report that claims it is running means the command did more than
+        // install and cannot back a pass.
+        let mut evidence = passing();
+        evidence.install.as_mut().expect("install").state = "running".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("running install state")
+            .message()
+            .contains("allowlisted post-install state"));
+
+        // `installed` is the accepted compatibility spelling of the same
+        // post-install state.
+        let mut evidence = passing();
+        evidence.install.as_mut().expect("install").state = "installed".to_owned();
+        evidence
+            .validate()
+            .expect("the installed spelling must still pass");
+
+        // Install must not change the driver: the after-install observation
+        // equals the pre-window baseline.
+        let mut evidence = passing();
+        evidence.transitions[1].windivert = WindivertState::NotRunning;
+        assert!(evidence
+            .validate()
+            .expect_err("driver stopped during install")
+            .message()
+            .contains("changed during install"));
+
+        let mut evidence = passing();
+        evidence.transitions[1].image_path = Some(r"C:\Foreign\WinDivert64.sys".to_owned());
+        assert!(evidence
+            .validate()
+            .expect_err("driver image changed during install")
+            .message()
+            .contains("changed during install"));
+
+        let mut evidence = passing();
+        evidence.transitions[1].raw_start_type = Some(2);
+        assert!(evidence
+            .validate()
+            .expect_err("driver start type changed during install")
+            .message()
+            .contains("changed during install"));
     }
 
     #[test]
@@ -2915,7 +3032,10 @@ mod tests {
             .contains("service config changed"));
 
         let mut evidence = passing();
+        // The whole journal moves to the foreign driver except the restored
+        // step, so only the baseline/restore comparison can fail.
         evidence.transitions[0].start_type = Some(ServiceStartType::Manual);
+        evidence.transitions[1].start_type = Some(ServiceStartType::Manual);
         evidence.transitions[4].start_type = Some(ServiceStartType::Manual);
         evidence.transitions[4].image_path = Some("C:\\drivers\\foreign.sys".to_owned());
         assert!(evidence
@@ -2925,6 +3045,7 @@ mod tests {
             .contains("service config changed"));
 
         evidence.transitions[0].image_path = evidence.transitions[4].image_path.clone();
+        evidence.transitions[1].image_path = evidence.transitions[4].image_path.clone();
         let restore = evidence.restore.as_mut().expect("restore");
         restore.before.start_type = ServiceStartType::Manual;
         restore.after.start_type = ServiceStartType::Manual;
@@ -2936,8 +3057,10 @@ mod tests {
         // agrees: two unknown start types never match each other blindly.
         let mut evidence = passing();
         evidence.transitions[0].raw_start_type = Some(7);
+        evidence.transitions[1].raw_start_type = Some(7);
         evidence.transitions[4].raw_start_type = Some(7);
         evidence.transitions[0].start_type = Some(ServiceStartType::Unknown);
+        evidence.transitions[1].start_type = Some(ServiceStartType::Unknown);
         evidence.transitions[4].start_type = Some(ServiceStartType::Unknown);
         let restore = evidence.restore.as_mut().expect("restore");
         restore.before.raw_start_type = Some(7);
@@ -3013,9 +3136,9 @@ mod tests {
             install_root_exists: true,
             data_root_exists: true,
             adpi_state: super::WindivertState::Absent,
-            preserved_files: vec!["WinDivert64.sys".to_owned(), "payload\\NOTICE".to_owned()],
+            preserved_files: vec!["foreign.dll".to_owned(), "payload\\NOTICE".to_owned()],
             install_entries: vec![
-                "WinDivert64.sys".to_owned(),
+                "foreign.dll".to_owned(),
                 "payload\\NOTICE".to_owned(),
                 "payload".to_owned(),
             ],
@@ -3034,6 +3157,11 @@ mod tests {
             "owner.sid",
             "install.json",
             "windivert.json",
+            "WinDivert.dll",
+            "WinDivert64.sys",
+            "LICENSE",
+            "WinDivert-NOTICE.txt",
+            "WinDivert-SOURCE-OFFER.txt",
         ] {
             // Case must not smuggle a product-owned top-level name through.
             for spelling in [name.to_owned(), name.to_uppercase()] {
@@ -3053,6 +3181,37 @@ mod tests {
                     "{spelling}: {error:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn product_owned_names_are_rejected_in_any_path_component() {
+        // The install root is flat, but residue is a path: a nested spelling
+        // must not smuggle a product file through as "foreign" residue.
+        for name in [
+            "sub\\adpi-service.exe",
+            "payload/WinDivert64.sys",
+            "payload\\WINDIVERT.DLL",
+            "deep/nested/dir/install.json",
+            "payload/WinDivert-NOTICE.TXT",
+        ] {
+            let mut evidence = passing();
+            evidence.cleanup = Some(super::CleanupObservation {
+                record_present: true,
+                install_root_exists: true,
+                data_root_exists: true,
+                adpi_state: super::WindivertState::Absent,
+                preserved_files: vec![name.to_owned()],
+                install_entries: vec![name.to_owned()],
+                data_entries: vec!["install.json".to_owned()],
+            });
+            let error = evidence
+                .validate()
+                .expect_err(&format!("nested product-owned residue: {name}"));
+            assert!(
+                error.message().contains("product-owned install-root name"),
+                "{name}: {error:?}"
+            );
         }
     }
 
@@ -3093,7 +3252,7 @@ mod tests {
             install_root_exists: false,
             data_root_exists: false,
             adpi_state: super::WindivertState::Absent,
-            preserved_files: vec!["WinDivert64.sys".to_owned()],
+            preserved_files: vec!["foreign.dll".to_owned()],
             install_entries: Vec::new(),
             data_entries: Vec::new(),
         });
@@ -3110,7 +3269,7 @@ mod tests {
             install_root_exists: true,
             data_root_exists: false,
             adpi_state: super::WindivertState::Absent,
-            preserved_files: vec!["WinDivert64.sys".to_owned()],
+            preserved_files: vec!["foreign.dll".to_owned()],
             install_entries: Vec::new(),
             data_entries: Vec::new(),
         });
@@ -3123,11 +3282,11 @@ mod tests {
         // Absolute, drive-qualified and traversal entries are not paths under
         // a remaining product root.
         for name in [
-            "C:\\payload\\WinDivert64.sys",
-            "\\payload\\WinDivert64.sys",
-            "/payload/WinDivert64.sys",
-            "payload/../WinDivert64.sys",
-            "payload//WinDivert64.sys",
+            "C:\\payload\\foreign.dll",
+            "\\payload\\foreign.dll",
+            "/payload/foreign.dll",
+            "payload/../foreign.dll",
+            "payload//foreign.dll",
         ] {
             let mut evidence = passing();
             evidence.cleanup = Some(super::CleanupObservation {
@@ -3152,7 +3311,7 @@ mod tests {
             install_root_exists: true,
             data_root_exists: true,
             adpi_state: super::WindivertState::Absent,
-            preserved_files: vec!["WinDivert64.sys".to_owned(), "windivert64.sys".to_owned()],
+            preserved_files: vec!["foreign.dll".to_owned(), "FOREIGN.DLL".to_owned()],
             install_entries: Vec::new(),
             data_entries: Vec::new(),
         });
@@ -3191,8 +3350,8 @@ mod tests {
             install_root_exists: true,
             data_root_exists: true,
             adpi_state: super::WindivertState::Absent,
-            preserved_files: vec!["WinDivert64.sys".to_owned()],
-            install_entries: vec!["WinDivert64.sys".to_owned()],
+            preserved_files: vec!["foreign.dll".to_owned()],
+            install_entries: vec!["foreign.dll".to_owned()],
             data_entries: vec!["install.json".to_owned(), "windivert.json".to_owned()],
         });
         assert!(evidence.validate().is_ok());
@@ -3205,8 +3364,8 @@ mod tests {
             install_root_exists: true,
             data_root_exists: true,
             adpi_state: super::WindivertState::Absent,
-            preserved_files: vec!["WinDivert64.sys".to_owned()],
-            install_entries: vec!["WinDivert64.sys".to_owned(), "extra.dll".to_owned()],
+            preserved_files: vec!["foreign.dll".to_owned()],
+            install_entries: vec!["foreign.dll".to_owned(), "extra.dll".to_owned()],
             data_entries: vec!["install.json".to_owned()],
         });
         assert!(evidence
@@ -3223,8 +3382,8 @@ mod tests {
             install_root_exists: true,
             data_root_exists: true,
             adpi_state: super::WindivertState::Absent,
-            preserved_files: vec!["WinDivert64.sys".to_owned(), "other.dll".to_owned()],
-            install_entries: vec!["WinDivert64.sys".to_owned()],
+            preserved_files: vec!["foreign.dll".to_owned(), "other.dll".to_owned()],
+            install_entries: vec!["foreign.dll".to_owned()],
             data_entries: vec!["install.json".to_owned()],
         });
         assert!(evidence
@@ -3240,8 +3399,8 @@ mod tests {
             install_root_exists: true,
             data_root_exists: true,
             adpi_state: super::WindivertState::Absent,
-            preserved_files: vec!["WinDivert64.sys".to_owned()],
-            install_entries: vec!["WinDivert64.sys".to_owned()],
+            preserved_files: vec!["foreign.dll".to_owned()],
+            install_entries: vec!["foreign.dll".to_owned()],
             data_entries: vec!["install.json".to_owned(), "extra.log".to_owned()],
         });
         assert!(evidence

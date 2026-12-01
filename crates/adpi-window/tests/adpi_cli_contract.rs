@@ -5,11 +5,20 @@
 //! lifecycle command checks elevation before any SCM or filesystem effect,
 //! so a non-elevated call deterministically answers `admin_required` with
 //! exit 1 and empty stdout. An elevated token or a present service skips
-//! the lifecycle checks with a message instead of touching a real service.
-//! Limitation: an elevated CI runner therefore exercises only the
-//! elevation probe and the canned success shapes below, not the live
-//! `admin_required` refusal; the non-skipping `elevation_port_is_readable`
-//! test keeps the contract file green without hiding the skip.
+//! the lifecycle checks with an explicit message instead of touching a real
+//! service.
+//!
+//! CI coverage limitation (explicit, not hidden): hosted runners start
+//! elevated, so this file cannot exercise the real binary's end-to-end
+//! refusal there. What CI does cover without elevation is the refusal
+//! *document* contract - exit 1, empty stdout, one JSON error document with
+//! `code: admin_required` for install/start/stop/uninstall - in the adpi-cli
+//! unit test `lifecycle_refusals_keep_the_error_document_contract`, which
+//! injects the administrative refusal through the production command seam.
+//! This file adds the real-binary check on a non-elevated runner. On a
+//! runner that must be non-elevated set
+//! `ADPI_CONTRACT_REQUIRE_UNELEVATED=1`: the skip then becomes a hard
+//! failure, so a de-elevation regression cannot pass as a green skip.
 //! The checks pin the contract the live window relies on (exit codes 0/1/2,
 //! one JSON document on stdout for success, one JSON error document on
 //! stderr for `--json` failures) so a change in the CLI is caught before a
@@ -132,14 +141,21 @@ fn real_adpi_cli_exit_codes_and_documents_are_parsed() {
     );
 }
 
+/// Environment flag that turns the elevated-token skip into a failure.
+///
+/// Set it on a runner that is supposed to be de-elevated; the test then
+/// proves the real CLI refusal instead of silently skipping.
+const REQUIRE_UNELEVATED_ENV: &str = "ADPI_CONTRACT_REQUIRE_UNELEVATED";
+
 /// Non-destructive lifecycle-document checks against the real `adpi-cli`.
 ///
 /// Runs only on a non-elevated token with no installed `AdaptiveDPI`
 /// service (checked read-only via `sc.exe query`): every lifecycle command
 /// refuses a non-admin caller with `admin_required` before any side effect.
-/// An elevated token or a present service skips with a message. Refusals
-/// are parsed by the same production parsers the window uses, and the
-/// documented success shapes are pinned against canned documents.
+/// An elevated token or a present service skips with an explicit message;
+/// with `ADPI_CONTRACT_REQUIRE_UNELEVATED=1` the elevated case fails instead.
+/// Refusals are parsed by the same production parsers the window uses, and
+/// the documented success shapes are pinned against canned documents.
 #[cfg(windows)]
 #[test]
 fn real_adpi_cli_lifecycle_documents_are_parsed() {
@@ -153,7 +169,19 @@ fn real_adpi_cli_lifecycle_documents_are_parsed() {
     match TokenElevation.is_elevated() {
         Ok(false) => {}
         Ok(true) => {
-            eprintln!("skip lifecycle: an elevated token could mutate a real service");
+            let required = std::env::var_os(REQUIRE_UNELEVATED_ENV)
+                .is_some_and(|value| !value.is_empty() && value != "0");
+            assert!(
+                !required,
+                "the real lifecycle refusal needs a non-elevated token, but {REQUIRE_UNELEVATED_ENV} \
+                 requires this runner to be de-elevated; run the test from a standard user shell"
+            );
+            eprintln!(
+                "skip lifecycle: an elevated token could mutate a real service; the refusal document \
+                 contract is covered without elevation by adpi-cli's \
+                 lifecycle_refusals_keep_the_error_document_contract (set {REQUIRE_UNELEVATED_ENV}=1 \
+                 to fail instead of skipping)"
+            );
             return;
         }
         Err(error) => panic!("the elevation probe must stay readable: {error}"),

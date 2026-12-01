@@ -405,9 +405,87 @@ where
 mod tests {
     use std::ffi::OsString;
 
-    use adpi_win::ServiceControlError;
+    use adpi_win::{
+        InstallOptions, InstallReport, ServiceControlError, ServiceState, UninstallReport,
+    };
 
-    use super::required_env_dir;
+    use super::{required_env_dir, run_service_command, ServiceCommandRunner};
+    use crate::{Cli, CliCommand, ExitCode};
+
+    /// Runner that refuses every lifecycle command exactly like a non-elevated
+    /// production runner does before any SCM or filesystem effect.
+    struct RefusingRunner;
+
+    impl ServiceCommandRunner for RefusingRunner {
+        fn install(&self, _options: InstallOptions) -> Result<InstallReport, ServiceControlError> {
+            Err(ServiceControlError::AdminRequired)
+        }
+
+        fn start(&self) -> Result<ServiceState, ServiceControlError> {
+            Err(ServiceControlError::AdminRequired)
+        }
+
+        fn stop(&self) -> Result<ServiceState, ServiceControlError> {
+            Err(ServiceControlError::AdminRequired)
+        }
+
+        fn uninstall(
+            &self,
+            _options: InstallOptions,
+        ) -> Result<UninstallReport, ServiceControlError> {
+            Err(ServiceControlError::AdminRequired)
+        }
+    }
+
+    /// The lifecycle refusal contract without elevation.
+    ///
+    /// CI runners are usually elevated, so the real `adpi-cli` binary cannot
+    /// be asked to refuse there without risking a real install. This test
+    /// injects the administrative refusal through the same command seam the
+    /// production runner uses and pins the document contract the window and
+    /// the contract test rely on: exit 1, empty stdout, one JSON error
+    /// document on stderr with `code: admin_required`.
+    #[test]
+    fn lifecycle_refusals_keep_the_error_document_contract() {
+        for command in [
+            CliCommand::Install,
+            CliCommand::Start,
+            CliCommand::Stop,
+            CliCommand::Uninstall,
+        ] {
+            let cli = Cli {
+                command: command.clone(),
+                json: true,
+                local: false,
+            };
+            let result = run_service_command(&cli, &RefusingRunner);
+            assert_eq!(
+                result.code,
+                ExitCode::Runtime,
+                "a refused {command:?} must be a runtime error"
+            );
+            assert!(
+                result.stdout.is_empty(),
+                "a refused {command:?} must keep stdout empty: {:?}",
+                result.stdout
+            );
+            let document: serde_json::Value = serde_json::from_str(result.stderr.trim())
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "a refused {command:?} must print one JSON document: {error}: {:?}",
+                        result.stderr
+                    )
+                });
+            assert_eq!(document["status"], "error", "{command:?}");
+            assert_eq!(document["code"], "admin_required", "{command:?}");
+            assert!(
+                document["message"]
+                    .as_str()
+                    .is_some_and(|message| message.is_ascii() && !message.is_empty()),
+                "{command:?}: {document}"
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]

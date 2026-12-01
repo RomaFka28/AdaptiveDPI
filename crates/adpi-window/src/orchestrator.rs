@@ -12,8 +12,9 @@ use std::path::PathBuf;
 use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
 use crate::controller::{ControllerIdentity, ControllerSource};
 use crate::evidence::{
-    CleanupObservation, CliCommandRecord, Counters, Evidence, EvidenceStore, InstallReportSummary,
-    JournalStep, Outcome, RunBinding, RunMode, StagingFactory, Transition, EVIDENCE_SCHEMA_VERSION,
+    install_report_state_allowed, CleanupObservation, CliCommandRecord, Counters, Evidence,
+    EvidenceStore, InstallReportSummary, JournalStep, Outcome, RunBinding, RunMode, StagingFactory,
+    Transition, EVIDENCE_SCHEMA_VERSION,
 };
 use crate::hash::FileHasher;
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
@@ -24,7 +25,7 @@ use crate::state::{
 use crate::status::{
     StatusAttempt, StatusSampler, StatusSnapshot, STATUS_SERVICE_NAME, STATUS_STATE_RUNNING,
 };
-use crate::text::{display_path, parse_hex_exact, sanitize, unix_now_ms};
+use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize, unix_now_ms};
 use adpi_config::{validate_bundle, ConfigBundle};
 
 /// Ports used by the orchestrator.
@@ -2282,17 +2283,33 @@ pub fn parse_install_report(stdout: &str) -> Result<InstallReportSummary, String
         return Err("install stdout does not report status installed".to_owned());
     }
     let field = |name: &str| {
-        value
+        let text = value
             .get(name)
             .and_then(serde_json::Value::as_str)
             .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| format!("install stdout has no usable field '{name}'"))
+            .ok_or_else(|| format!("install stdout has no usable field '{name}'"))?;
+        if !is_ascii_text(text) {
+            return Err(format!("install stdout field '{name}' is not ASCII text"));
+        }
+        Ok(text.to_owned())
     };
+    let install_root = field("install_root")?;
+    let data_root = field("data_root")?;
+    let state = field("state")?;
+    // The install contract pins a registered but stopped service; any other
+    // state means the command did more than install (or speaks a different
+    // contract), so the report is refused instead of being carried into
+    // evidence as an excuse for a running service.
+    if !install_report_state_allowed(&state) {
+        return Err(format!(
+            "install stdout reports state '{}', but install must leave the service stopped or installed",
+            sanitize(&state)
+        ));
+    }
     Ok(InstallReportSummary {
-        install_root: field("install_root")?,
-        data_root: field("data_root")?,
-        state: field("state")?,
+        install_root,
+        data_root,
+        state,
     })
 }
 
@@ -2756,7 +2773,7 @@ mod tests {
         "{\"status\":\"error\",\"code\":\"already_installed\",\"message\":\"service already installed\"}";
 
     const INSTALL_JSON: &str =
-        "{\"status\":\"installed\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"state\":\"running\"}";
+        "{\"status\":\"installed\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"state\":\"stopped\"}";
 
     #[cfg(feature = "live-mode")]
     impl FakeCli {
@@ -3990,7 +4007,7 @@ mod tests {
         let install = outcome.evidence.install.as_ref().expect("install report");
         assert_eq!(install.install_root, "C:/x");
         assert_eq!(install.data_root, "C:/y");
-        assert_eq!(install.state, "running");
+        assert_eq!(install.state, "stopped");
         let before = outcome.evidence.status_before.as_ref().expect("before");
         let after = outcome.evidence.status_after.as_ref().expect("after");
         assert!(before.is_attached() && after.is_attached());
@@ -5863,6 +5880,39 @@ mod tests {
         assert!(super::parse_install_report("not json").is_err());
         assert!(super::parse_install_report("{\"status\":\"error\"}").is_err());
         assert!(super::parse_install_report(INSTALL_JSON).is_ok());
+        // The install contract pins a stopped service: a report that claims
+        // the service is running (or names any other state) is not an install
+        // report this window may carry into evidence.
+        for state in ["running", "start_pending", "paused", ""] {
+            let document = serde_json::json!({
+                "status": "installed",
+                "install_root": "C:/x",
+                "data_root": "C:/y",
+                "state": state,
+            })
+            .to_string();
+            assert!(
+                super::parse_install_report(&document).is_err(),
+                "state {state:?} must be refused"
+            );
+        }
+        for state in ["stopped", "installed", "STOPPED"] {
+            let document = serde_json::json!({
+                "status": "installed",
+                "install_root": "C:/x",
+                "data_root": "C:/y",
+                "state": state,
+            })
+            .to_string();
+            assert!(
+                super::parse_install_report(&document).is_ok(),
+                "state {state:?} must be accepted"
+            );
+        }
+        assert!(super::parse_install_report(
+            "{\"status\":\"installed\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"state\":\"caf\u{e9}\"}"
+        )
+        .is_err());
     }
 
     #[cfg(feature = "live-mode")]
@@ -6280,7 +6330,7 @@ mod tests {
 
         fn residual_entries(&self) -> Result<ResidualEntries, String> {
             Ok(ResidualEntries {
-                install_entries: vec!["WinDivert64.sys".to_owned()],
+                install_entries: vec!["foreign.dll".to_owned()],
                 data_entries: vec!["install.json".to_owned()],
             })
         }
@@ -6432,7 +6482,7 @@ mod tests {
     fn post_cleanup_preserved_files_explain_every_residue() {
         let output = output_dir();
         let spec = spec(output.clone());
-        let cli = FakeCli::preserving(vec!["WinDivert64.sys".to_owned()]);
+        let cli = FakeCli::preserving(vec!["foreign.dll".to_owned()]);
         let probe = clean_probe();
         let hasher = FixedHasher(HASH);
         let state = SequenceState::running(5);
@@ -6458,7 +6508,7 @@ mod tests {
         let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
         let cleanup = outcome.evidence.cleanup.as_ref().expect("cleanup");
-        assert_eq!(cleanup.preserved_files, vec!["WinDivert64.sys".to_owned()]);
+        assert_eq!(cleanup.preserved_files, vec!["foreign.dll".to_owned()]);
         assert!(cleanup.install_root_exists && cleanup.record_present);
         assert!(cleanup.data_root_exists);
         assert_eq!(cleanup.adpi_state, WindivertState::Absent);
@@ -6480,19 +6530,15 @@ mod tests {
         let staging = PlainStaging;
         let verifier = AcceptVerifier;
         let cases: [(&str, Vec<String>, &dyn InstallRecordCheck); 3] = [
-            (
-                "record only",
-                vec!["WinDivert64.sys".to_owned()],
-                &WITH_RECORD,
-            ),
+            ("record only", vec!["foreign.dll".to_owned()], &WITH_RECORD),
             (
                 "absolute entry",
-                vec!["C:\\payload\\WinDivert64.sys".to_owned()],
+                vec!["C:\\payload\\foreign.dll".to_owned()],
                 &ResiduePresent,
             ),
             (
                 "traversal entry",
-                vec!["payload/../WinDivert64.sys".to_owned()],
+                vec!["payload/../foreign.dll".to_owned()],
                 &ResiduePresent,
             ),
         ];
@@ -6542,10 +6588,10 @@ mod tests {
         let verifier = AcceptVerifier;
         let status = FakeStatus::attached(&spec1);
         let record = ResidueEntriesPresent {
-            install_entries: vec!["WinDivert64.sys".to_owned(), "extra.dll".to_owned()],
+            install_entries: vec!["foreign.dll".to_owned(), "extra.dll".to_owned()],
             data_entries: vec!["install.json".to_owned()],
         };
-        let cli = FakeCli::preserving(vec!["WinDivert64.sys".to_owned()]);
+        let cli = FakeCli::preserving(vec!["foreign.dll".to_owned()]);
         let state = SequenceState::running(5);
         let ports = Ports {
             hasher: &hasher,
@@ -6574,10 +6620,10 @@ mod tests {
         let output2 = output_dir();
         let spec2 = spec(output2.clone());
         let record2 = ResidueEntriesPresent {
-            install_entries: vec!["WinDivert64.sys".to_owned()],
+            install_entries: vec!["foreign.dll".to_owned()],
             data_entries: vec!["install.json".to_owned()],
         };
-        let cli2 = FakeCli::preserving(vec!["WinDivert64.sys".to_owned(), "other.dll".to_owned()]);
+        let cli2 = FakeCli::preserving(vec!["foreign.dll".to_owned(), "other.dll".to_owned()]);
         let state2 = SequenceState::running(5);
         let status2 = FakeStatus::attached(&spec2);
         let ports2 = Ports {
