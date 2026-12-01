@@ -6,7 +6,6 @@
 //! are read with `QueryServiceStatusEx` plus `QueryServiceConfigW` on the
 //! same already-open service handle.
 
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
@@ -108,12 +107,12 @@ impl StateReader for ScmStateReader {
             ));
         }
         let state = map_state(status.dwCurrentState)?;
-        let (start_type, image_path, raw_start_types) = read_config(service.0, &self.service_name)?;
+        let (start_type, image_path, raw_start_type) = read_config(service.0, &self.service_name)?;
         Ok(ServiceObservation {
             state,
             start_type,
             image_path: Some(image_path),
-            raw_start_types,
+            raw_start_type,
         })
     }
 }
@@ -309,7 +308,7 @@ impl ScmRestorer {
 fn read_config(
     service: *mut c_void,
     name: &str,
-) -> Result<(ServiceStartType, String, BTreeMap<String, u32>), String> {
+) -> Result<(ServiceStartType, String, Option<u32>), String> {
     let mut needed = 0u32;
     // SAFETY: a null buffer with size zero is the documented size query.
     let ok = unsafe { QueryServiceConfigW(service, null_mut(), 0, &mut needed) };
@@ -345,10 +344,7 @@ fn read_config(
     // SAFETY: the query succeeded and initialised the structure at `pointer`.
     let config = unsafe { &*pointer };
     let start_type = ServiceStartType::from_raw(config.dwStartType);
-    let mut raw_start_types = BTreeMap::new();
-    if start_type == ServiceStartType::Unknown {
-        raw_start_types.insert("dwStartType".to_owned(), config.dwStartType);
-    }
+    let raw_start_type = Some(config.dwStartType);
     // SAFETY: the pointer belongs to the query buffer and is NUL-terminated
     // by the SCM; the bounded copy stays inside MAX_IMAGE_PATH_WIDE.
     let image_path = if config.lpBinaryPathName.is_null() {
@@ -356,7 +352,7 @@ fn read_config(
     } else {
         unsafe { wide_string(config.lpBinaryPathName) }
     };
-    Ok((start_type, sanitize(&image_path), raw_start_types))
+    Ok((start_type, sanitize(&image_path), raw_start_type))
 }
 
 fn map_state(state: u32) -> Result<WindivertState, String> {

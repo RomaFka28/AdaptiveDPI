@@ -1747,7 +1747,11 @@ fn verify_status_sample(sample: &StatusSnapshot, spec: &WindowSpec, label: &str)
 /// # Errors
 ///
 /// Returns an ASCII message naming the field that did not match.
-fn verify_state_document(stdout: &str, step: CliStep, expected_state: &str) -> Result<(), String> {
+pub fn verify_state_document(
+    stdout: &str,
+    step: CliStep,
+    expected_state: &str,
+) -> Result<(), String> {
     let value: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|error| format!("{step} stdout is not JSON: {error}"))?;
     let field = |name: &str| {
@@ -1778,7 +1782,7 @@ fn verify_state_document(stdout: &str, step: CliStep, expected_state: &str) -> R
 /// # Errors
 ///
 /// Returns an ASCII message naming the field that did not match.
-fn verify_uninstall_document(stdout: &str) -> Result<(), String> {
+pub fn verify_uninstall_document(stdout: &str) -> Result<(), String> {
     let value: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|error| format!("uninstall stdout is not JSON: {error}"))?;
     let field = |name: &str| {
@@ -1821,9 +1825,15 @@ fn journal_summary(transitions: &[Transition]) -> String {
                 "{}={} ({}{})",
                 entry.step.as_str(),
                 entry.windivert,
-                entry
-                    .start_type
-                    .map_or_else(|| "unknown".to_owned(), |start| start.as_str().to_owned()),
+                entry.start_type.map_or_else(
+                    || "unknown".to_owned(),
+                    |start| match entry.raw_start_type {
+                        Some(raw) if start == crate::state::ServiceStartType::Unknown => {
+                            format!("unknown({raw})")
+                        }
+                        _ => start.as_str().to_owned(),
+                    }
+                ),
                 entry
                     .image_path
                     .as_deref()
@@ -1846,7 +1856,7 @@ fn dry_run_preflight(clock: &dyn TimeSource) -> PreflightReport {
             state: WindivertState::Running,
             start_type: crate::state::ServiceStartType::System,
             image_path: Some("C:\\Windows\\System32\\drivers\\WinDivert64.sys".to_owned()),
-            raw_start_types: std::collections::BTreeMap::new(),
+            raw_start_type: Some(1),
         },
         pre_existing_install: false,
         output_dir_exists: false,
@@ -1915,7 +1925,7 @@ fn cli_error_code_suffix(stderr: &str) -> String {
 ///
 /// Returns a precise ASCII message when the stdout is not the expected
 /// install JSON document.
-fn parse_install_report(stdout: &str) -> Result<InstallReportSummary, String> {
+pub fn parse_install_report(stdout: &str) -> Result<InstallReportSummary, String> {
     let value: serde_json::Value = serde_json::from_str(stdout)
         .map_err(|error| format!("install stdout is not JSON: {error}"))?;
     if value.get("status").and_then(serde_json::Value::as_str) != Some("installed") {
@@ -2142,7 +2152,7 @@ mod tests {
                 image_path: Some(
                     "C:\\\\Windows\\\\System32\\\\drivers\\\\WinDivert64.sys".to_owned(),
                 ),
-                raw_start_types: std::collections::BTreeMap::new(),
+                raw_start_type: Some(1),
             })
         }
     }

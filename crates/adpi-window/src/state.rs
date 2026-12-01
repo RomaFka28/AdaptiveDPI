@@ -1,6 +1,5 @@
 //! WinDivert service state and the read-only reader port.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -106,9 +105,11 @@ pub struct ServiceObservation {
     pub start_type: ServiceStartType,
     /// SCM image path, or `None` for an absent/unreadable service.
     pub image_path: Option<String>,
-    /// Raw start-type values seen by the reader, for unknown SCM values.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub raw_start_types: BTreeMap<String, u32>,
+    /// Raw `dwStartType` value seen by the reader, or `None` when no config
+    /// was available. Unknown SCM values stay distinguishable here instead
+    /// of collapsing into `Unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_start_type: Option<u32>,
 }
 
 impl ServiceObservation {
@@ -119,14 +120,18 @@ impl ServiceObservation {
             state,
             start_type: ServiceStartType::Unknown,
             image_path: None,
-            raw_start_types: BTreeMap::new(),
+            raw_start_type: None,
         }
     }
 
-    /// True when the start type and image path match another observation.
+    /// True when the start type, raw start-type value and image path match
+    /// another observation. Raw values are compared so two unknown SCM
+    /// start types never match each other blindly.
     #[must_use]
     pub fn config_matches(&self, other: &Self) -> bool {
-        self.start_type == other.start_type && self.image_path == other.image_path
+        self.start_type == other.start_type
+            && self.raw_start_type == other.raw_start_type
+            && self.image_path == other.image_path
     }
 }
 
@@ -249,6 +254,26 @@ mod tests {
         right.image_path = left.image_path.clone();
         assert!(left.config_matches(&right));
         left.start_type = ServiceStartType::Manual;
+        assert!(!left.config_matches(&right));
+    }
+
+    #[test]
+    fn config_compares_raw_start_type_values() {
+        let mut left = ServiceObservation {
+            state: WindivertState::Running,
+            start_type: ServiceStartType::Unknown,
+            image_path: None,
+            raw_start_type: Some(7),
+        };
+        let mut right = left.clone();
+        assert!(left.config_matches(&right));
+        // Two unknown start types with different raw values must not match:
+        // the journal would otherwise claim an unchanged foreign driver.
+        right.raw_start_type = Some(9);
+        assert!(!left.config_matches(&right));
+        right.raw_start_type = left.raw_start_type;
+        assert!(left.config_matches(&right));
+        left.raw_start_type = None;
         assert!(!left.config_matches(&right));
     }
 }

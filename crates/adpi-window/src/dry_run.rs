@@ -41,7 +41,7 @@ fn baseline() -> ServiceObservation {
         state: WindivertState::Running,
         start_type: ServiceStartType::System,
         image_path: Some("C:\\Windows\\System32\\drivers\\WinDivert64.sys".to_owned()),
-        raw_start_types: std::collections::BTreeMap::new(),
+        raw_start_type: Some(1),
     }
 }
 

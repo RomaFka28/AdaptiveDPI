@@ -1,19 +1,31 @@
 //! Read-only contract checks against the real `adpi-cli` binary.
 //!
-//! Only `--help` and `status` run here: no install/start/stop/uninstall,
-//! no service, no driver, no elevation and no network. The checks pin the
-//! contract the live window relies on (exit codes 0/1/2, one JSON document on
-//! stdout for success, one JSON error document on stderr for `--json`
-//! failures) so a change in the CLI is caught before a maintenance window.
+//! The lifecycle commands run only when they cannot mutate anything: a
+//! non-elevated token with no installed `AdaptiveDPI` service. Every
+//! lifecycle command checks elevation before any SCM or filesystem effect,
+//! so a non-elevated call deterministically answers `admin_required` with
+//! exit 1 and empty stdout. An elevated token or a present service skips
+//! the lifecycle checks with a message instead of touching a real service.
+//! The checks pin the contract the live window relies on (exit codes 0/1/2,
+//! one JSON document on stdout for success, one JSON error document on
+//! stderr for `--json` failures) so a change in the CLI is caught before a
+//! maintenance window.
 //!
 //! The binary is discovered from `ADPI_WINDOW_REAL_CLI` or as the sibling of
-//! this test executable in the Cargo profile directory. When it is absent the
-//! test prints a skip line; it never builds or downloads anything.
+//! this test executable in the Cargo profile directory. On Windows a missing
+//! binary is a hard failure: the window cannot be verified against a CLI it
+//! cannot see. The test never builds or downloads anything itself.
 
 use std::path::PathBuf;
 use std::process::Command;
 
 use adpi_window::{parse_cli_error_document, parse_status_document};
+
+#[cfg(windows)]
+use adpi_window::{
+    parse_install_report, verify_state_document, verify_uninstall_document, CliStep,
+    ElevationCheck, TokenElevation,
+};
 
 fn adpi_cli() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("ADPI_WINDOW_REAL_CLI") {
@@ -40,8 +52,15 @@ fn run(cli: &PathBuf, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn real_adpi_cli_exit_codes_and_documents_are_parsed() {
+    #[cfg(windows)]
+    let cli = adpi_cli().unwrap_or_else(|| {
+        panic!(
+            "real adpi-cli.exe not found: build it first with `cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu` and re-run this test, or set ADPI_WINDOW_REAL_CLI to its absolute path; this contract test never builds or downloads anything itself"
+        )
+    });
+    #[cfg(not(windows))]
     let Some(cli) = adpi_cli() else {
-        eprintln!("skip: build adpi-cli or set ADPI_WINDOW_REAL_CLI to run this contract test");
+        eprintln!("skip: set ADPI_WINDOW_REAL_CLI to run this contract test off Windows");
         return;
     };
     eprintln!("using real adpi-cli: {}", cli.display());
@@ -107,4 +126,96 @@ fn real_adpi_cli_exit_codes_and_documents_are_parsed() {
             .code,
         "usage"
     );
+}
+
+/// Non-destructive lifecycle-document checks against the real `adpi-cli`.
+///
+/// Runs only on a non-elevated token with no installed `AdaptiveDPI`
+/// service (checked read-only via `sc.exe query`): every lifecycle command
+/// refuses a non-admin caller with `admin_required` before any side effect.
+/// An elevated token or a present service skips with a message. Refusals
+/// are parsed by the same production parsers the window uses, and the
+/// documented success shapes are pinned against canned documents.
+#[cfg(windows)]
+#[test]
+fn real_adpi_cli_lifecycle_documents_are_parsed() {
+    let cli = adpi_cli().unwrap_or_else(|| {
+        panic!(
+            "real adpi-cli.exe not found: build it first with `cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu` and re-run this test, or set ADPI_WINDOW_REAL_CLI to its absolute path; this contract test never builds or downloads anything itself"
+        )
+    });
+    eprintln!("using real adpi-cli: {}", cli.display());
+
+    match TokenElevation.is_elevated() {
+        Ok(false) => {}
+        Ok(true) => {
+            eprintln!("skip lifecycle: an elevated token could mutate a real service");
+            return;
+        }
+        Err(error) => panic!("the elevation probe must stay readable: {error}"),
+    }
+    let present = Command::new("sc.exe")
+        .args(["query", "AdaptiveDPI"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if present {
+        eprintln!("skip lifecycle: an AdaptiveDPI service is registered; refusing to touch it");
+        return;
+    }
+
+    for step in ["install", "start", "stop", "uninstall"] {
+        let output = run(&cli, &[step, "--json"]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "a non-elevated {step} must be a runtime refusal, got stdout {:?} stderr {:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "a refused {step} must keep stdout empty: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+        let document = parse_cli_error_document(&stderr).unwrap_or_else(|| {
+            panic!("a refused {step} must print one JSON error document: {stderr:?}")
+        });
+        assert_eq!(document.status, "error");
+        assert_eq!(document.code, "admin_required", "non-elevated {step}");
+        assert!(document.message.is_ascii(), "{:?}", document.message);
+    }
+
+    // The fail-closed window parsers reject the empty stdout of a refusal.
+    let refused_stdout = String::new();
+    assert!(parse_install_report(&refused_stdout).is_err());
+    assert!(verify_state_document(&refused_stdout, CliStep::Start, "running").is_err());
+    assert!(verify_state_document(&refused_stdout, CliStep::Stop, "stopped").is_err());
+    assert!(verify_uninstall_document(&refused_stdout).is_err());
+
+    // The documented success shapes keep parsing through the same parsers.
+    let report = parse_install_report(
+        r#"{"status":"installed","install_root":"C:/Program Files/AdaptiveDPI","data_root":"C:/ProgramData/AdaptiveDPI","state":"stopped"}"#,
+    )
+    .expect("installed shape");
+    assert_eq!(report.install_root, "C:/Program Files/AdaptiveDPI");
+    assert_eq!(report.data_root, "C:/ProgramData/AdaptiveDPI");
+    assert_eq!(report.state, "stopped");
+    verify_state_document(
+        r#"{"status":"ok","state":"running"}"#,
+        CliStep::Start,
+        "running",
+    )
+    .expect("start shape");
+    verify_state_document(
+        r#"{"status":"ok","state":"stopped"}"#,
+        CliStep::Stop,
+        "stopped",
+    )
+    .expect("stop shape");
+    verify_uninstall_document(
+        r#"{"status":"uninstalled","install_root":"C:/Program Files/AdaptiveDPI","data_root":"C:/ProgramData/AdaptiveDPI"}"#,
+    )
+    .expect("uninstall shape");
 }

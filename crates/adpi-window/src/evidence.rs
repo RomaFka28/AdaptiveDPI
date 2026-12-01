@@ -111,6 +111,10 @@ pub struct Transition {
     /// SCM start type observed with `QueryServiceConfigW`, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_type: Option<ServiceStartType>,
+    /// Raw `dwStartType` observed with `QueryServiceConfigW`, when available.
+    /// Unknown start types stay distinguishable across journal round-trips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_start_type: Option<u32>,
     /// SCM image path observed with `QueryServiceConfigW`, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_path: Option<String>,
@@ -126,6 +130,7 @@ impl Transition {
             windivert,
             unix_ms,
             start_type: None,
+            raw_start_type: None,
             image_path: None,
         }
     }
@@ -143,6 +148,7 @@ impl Transition {
             windivert: observed.state,
             unix_ms,
             start_type: Some(observed.start_type),
+            raw_start_type: observed.raw_start_type,
             image_path: observed.image_path.clone(),
         }
     }
@@ -151,14 +157,15 @@ impl Transition {
     ///
     /// The journal keeps the start type optional for entries written from an
     /// absent service; an absent baseline compares as `Unknown`, matching the
-    /// production SCM reader.
+    /// production SCM reader. The raw start-type value round-trips so the
+    /// restore comparison never collapses two unknown values together.
     #[must_use]
     pub fn observation(&self) -> ServiceObservation {
         ServiceObservation {
             state: self.windivert,
             start_type: self.start_type.unwrap_or(ServiceStartType::Unknown),
             image_path: self.image_path.clone(),
-            raw_start_types: std::collections::BTreeMap::new(),
+            raw_start_type: self.raw_start_type,
         }
     }
 }
@@ -684,6 +691,12 @@ impl Evidence {
                         entry.step.as_str()
                     )));
                 }
+                if entry.raw_start_type.is_none() {
+                    return Err(invalid(format!(
+                        "{} must record the WinDivert raw start type",
+                        entry.step.as_str()
+                    )));
+                }
                 if entry
                     .image_path
                     .as_deref()
@@ -771,7 +784,9 @@ impl Evidence {
                 baseline.windivert, restored.windivert
             )));
         }
-        if baseline.start_type != restored.start_type || baseline.image_path != restored.image_path
+        if baseline.start_type != restored.start_type
+            || baseline.raw_start_type != restored.raw_start_type
+            || baseline.image_path != restored.image_path
         {
             return Err(invalid(format!(
                 "WinDivert service config changed: start type '{}' -> '{}', image path '{}' -> '{}'",
@@ -825,6 +840,7 @@ impl Evidence {
         }
         let final_config_agrees = restored.windivert == WindivertState::Absent
             || (Some(restore.after.start_type) == restored.start_type
+                && restore.after.raw_start_type == restored.raw_start_type
                 && restore.after.image_path == restored.image_path);
         if restore.after.state != restored.windivert || !final_config_agrees {
             return Err(invalid(
@@ -1261,7 +1277,7 @@ mod tests {
             state: WindivertState::Running,
             start_type: ServiceStartType::System,
             image_path: Some("C:\\Windows\\System32\\drivers\\WinDivert64.sys".to_owned()),
-            raw_start_types: std::collections::BTreeMap::new(),
+            raw_start_type: Some(1),
         }
     }
 
@@ -1715,6 +1731,18 @@ mod tests {
                 message.contains("must record the WinDivert image path"),
                 "{message}"
             );
+
+            let mut evidence = passing();
+            evidence.transitions[index].raw_start_type = None;
+            let message = evidence
+                .validate()
+                .expect_err("missing raw start type")
+                .message()
+                .to_owned();
+            assert!(
+                message.contains("must record the WinDivert raw start type"),
+                "{message}"
+            );
         }
     }
 
@@ -1728,6 +1756,7 @@ mod tests {
         for index in [0, 1, 4] {
             evidence.transitions[index].windivert = WindivertState::Absent;
             evidence.transitions[index].start_type = None;
+            evidence.transitions[index].raw_start_type = None;
             evidence.transitions[index].image_path = None;
         }
         let absent = ServiceObservation::new(WindivertState::Absent);
@@ -1768,6 +1797,7 @@ mod tests {
         for index in [0, 1, 2, 4] {
             evidence.transitions[index].windivert = WindivertState::Absent;
             evidence.transitions[index].start_type = None;
+            evidence.transitions[index].raw_start_type = None;
             evidence.transitions[index].image_path = None;
         }
         let message = evidence
@@ -2080,6 +2110,24 @@ mod tests {
         restore.after.image_path = evidence.transitions[4].image_path.clone();
         restore.before.image_path = restore.after.image_path.clone();
         assert!(evidence.validate().is_ok());
+
+        // A raw value change alone must fail even when the mapped enum
+        // agrees: two unknown start types never match each other blindly.
+        let mut evidence = passing();
+        evidence.transitions[0].raw_start_type = Some(7);
+        evidence.transitions[4].raw_start_type = Some(7);
+        evidence.transitions[0].start_type = Some(ServiceStartType::Unknown);
+        evidence.transitions[4].start_type = Some(ServiceStartType::Unknown);
+        let restore = evidence.restore.as_mut().expect("restore");
+        restore.before.raw_start_type = Some(7);
+        restore.after.raw_start_type = Some(9);
+        restore.before.start_type = ServiceStartType::Unknown;
+        restore.after.start_type = ServiceStartType::Unknown;
+        assert!(evidence
+            .validate()
+            .expect_err("raw start type changed")
+            .message()
+            .contains("restore left the service"));
     }
 
     #[test]

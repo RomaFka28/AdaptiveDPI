@@ -149,23 +149,42 @@ assertions, checksum не ослабляется). Бинарь дополнит
 `ADPI_WINDOW_ALLOW_LIVE=1` и остаётся non-default: ни один поставляемый
 пакет эту сборку не содержит.
 
-Контроллер этой ветки (release, `x86_64-pc-windows-gnu`, debug assertions
-включены), SHA-256:
+Контроллер собирается строго командой выше (release, `x86_64-pc-windows-gnu`,
+debug assertions включены). Хеш документа НЕ пинится: SHA-256 зависит от
+каталога сборки и окружения и не воспроизводится между машинами.
+Единственный доверенный артефакт — staged-файл в защищённом каталоге окна.
 
-```text
-b618aaf4cf552771c1ebc93d1fc2e655b3ff1fcb4f6e1cb229620f6a9efd0cb8
+При стейджинге оператор записывает рядом с контроллером `hashes.json`
+(пути и сборка — без абсолютных путей конкретного оператора, только форма):
+
+```powershell
+$ctrl = "<staging>\adpi-window.exe"
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ctrl).Hash.ToLowerInvariant()
+[ordered]@{
+  artifact   = "adpi-window.exe"
+  sha256     = $hash
+  commit     = (git rev-parse HEAD)
+  branch     = "feature/task-9-phase2"
+  command    = "cargo build --release --locked --features live-mode -p adpi-window --bin adpi-window"
+  profile    = "release"
+  features   = @("live-mode")
+  target     = "x86_64-pc-windows-gnu"
+  rustc      = (rustc --version)
+  target_dir = $env:CARGO_TARGET_DIR
+  built_at_utc = (Get-Date -AsUTC -Format o)
+} | ConvertTo-Json | Set-Content -LiteralPath "<staging>\hashes.json" -Encoding ASCII
 ```
 
-Путь сборки на машине окна:
-`$env:CARGO_TARGET_DIR\x86_64-pc-windows-gnu\release\adpi-window.exe`.
+`<staging>` — защищённый каталог окна (например
+`C:\Program Files\AdaptiveDPI-window\<id>`, см. §2.2); сам бинарь
+в репозиторий не добавляется. `hashes.json` защищает вместе со всем
+каталогом шаг §2.2 и прикладывает к журналу окна.
 
-Исходный коммит контроллера: `1dec8b2` (ветка `feature/task-9-phase2`).
-Сам бинарь в репозиторий не добавляется: он собирается и упаковывается в
-защищённый каталог (§2.2).
 Хеш — свойство конкретного файла: пересборка (в том числе после правки
-кода или смены каталога сборки) даёт новый SHA-256. Перед окном оператор
-вычисляет `Get-FileHash -Algorithm SHA256` фактического файла, сверяет с
-записью в журнале и запускает именно этот файл; несовпадение — стоп.
+кода или смены каталога сборки) даёт новый SHA-256. Перед окном и перед
+dry-run оператор перехеширует staged-файл (`Get-FileHash -Algorithm
+SHA256`), сверяет с `hashes.json` и с записью в журнале и запускает
+именно этот файл; несовпадение — стоп.
 
 Безопасная проверка возможностей без драйвера:
 
@@ -187,8 +206,8 @@ exit 2 с сообщением, что это packaging-only binary.
 Бинарь запускается из discoverable checkout: корень репозитория ищется по
 рабочему каталогу и по пути исполняемого файла; вне чекаута разбор
 аргументов отказывает с exit 2. В журнал записываются путь к контроллеру,
-его SHA-256 (сверенный с записью выше), путь к `adpi-cli.exe`, его SHA-256
-и commit из манифеста пакета.
+его SHA-256 (сверенный с `<staging>\hashes.json`), путь к `adpi-cli.exe`,
+его SHA-256 и commit из манифеста пакета.
 
 Размещение пакета окна: каталог пакета собирается вне корней продукта —
 например `C:\Program Files\AdaptiveDPI-window\<id>` (строго не
@@ -273,10 +292,9 @@ adpi-window --mode preflight `
 
 Защита пакета обязательна для обоих видов сборки — и командой из §2.1, и
 `scripts/release.ps1` (он копирует верификатор в dist, но ACL наследуются от
-родителя). Штатный путь — `live\run-window.ps1`: он автоматически собирает
-пакет под `C:\Program Files\AdaptiveDPI-window`, сверяет SHA-256 каждого
-артефакта и применяет защищённый DACL. Пакет, собранный вручную, защищается
-теми же шагами явно, из elevated-оболочки.
+родителя). Отдельного wrapper-скрипта в репозитории нет (`live\run-window.ps1`
+не поставляется): стейджинг выполняется вручную шагами ниже из
+elevated-оболочки — они и есть ручной эквивалент.
 
 Создать каталог пакета строго под `C:\Program Files\AdaptiveDPI-window\<id>`
 (не `%ProgramFiles%\AdaptiveDPI` и не `%ProgramData%\AdaptiveDPI`, см. §2.1;
@@ -289,8 +307,7 @@ adpi-window --mode preflight `
 каталог шаг ниже).
 
 Затем, из elevated-оболочки, снять наследование и оставить запись только
-у SYSTEM и Administrators — ровно та же команда, что выполняет
-`live\run-window.ps1` при автоматическом стейджинге:
+у SYSTEM и Administrators:
 
 ```powershell
 icacls "<package dir>" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" /T /C
@@ -405,7 +422,7 @@ dry-run; они не трогают драйвер, SCM и сеть.
 
 - [ ] Два чистых ревью фазы 2 приложены к журналу окна.
 - [ ] Владелец присутствует, окно ≤ 30 минут, `window_id` назначен.
-- [ ] Контроллер собран по §2.1.2, его SHA-256 сверен с записью в журнале.
+- [ ] Контроллер собран по §2.1.2, его SHA-256 сверен с `<staging>\hashes.json` и с записью в журнале.
 - [ ] `--mode dry-run` на этом же контроллере завершился exit 0 и
       опубликовал `evidence.final.json`.
 - [ ] Preflight по §2.2 пройден (на этой машине — 2026-12-01T00:11:29Z,
@@ -443,7 +460,7 @@ dry-run; они не трогают драйвер, SCM и сеть.
      --probe-arg --proto --probe-arg =https --probe-arg --max-time `
      --probe-arg 15 --probe-arg https://www.gstatic.com/generate_204 `
      --probe-timeout-ms 30000 `
-     --windivert-verifier <pkg>\scripts\verify-windivert-package.ps1 `
+     --windivert-verifier <pkg>\verify-windivert-package.ps1 `
      --windivert-verifier-root <pkg> `
      --cli <pkg>\adpi-cli.exe --cli-sha256 <64 hex> `
      --command-timeout-ms 120000

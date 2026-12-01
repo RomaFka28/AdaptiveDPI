@@ -445,10 +445,16 @@ mod tests {
         .to_string()
     }
 
+    /// Real `adpi-cli status --json` output captured from a live service on
+    /// 2026-11-30 (live-evidence minimal-window log, attached pipeline,
+    /// running state, config version 1). The pipe name carries a redacted
+    /// machine SID; the parser ignores that field, so every asserted value
+    /// below is byte-exact from the captured document.
+    const REAL_STATUS_FIXTURE: &str = include_str!("../tests/fixtures/real-status-20261130.json");
+
     #[test]
     fn parses_a_document_captured_from_the_real_cli_status_shape() {
-        let snapshot =
-            parse_status_document(&real_status_stdout("attached", 7)).expect("real shape");
+        let snapshot = parse_status_document(REAL_STATUS_FIXTURE).expect("real shape");
         assert_eq!(snapshot.service, STATUS_SERVICE_NAME);
         assert_eq!(snapshot.service, "AdaptiveDPI");
         assert_eq!(snapshot.state, "running");
@@ -456,17 +462,17 @@ mod tests {
         assert!(snapshot.applied);
         assert!(snapshot.is_attached());
         assert!(snapshot.is_ready());
-        assert_eq!(snapshot.config_version, 7);
-        assert_eq!(snapshot.success, 10);
-        assert_eq!(snapshot.failure, 1);
-        assert_eq!(snapshot.fail_open, 2);
-        assert_eq!(snapshot.queue_drops, 3);
+        assert_eq!(snapshot.config_version, 1);
+        assert_eq!(snapshot.success, 0);
+        assert_eq!(snapshot.failure, 0);
+        assert_eq!(snapshot.fail_open, 0);
+        assert_eq!(snapshot.queue_drops, 0);
         assert_eq!(snapshot.strategy_switches, 0);
         assert_eq!(snapshot.counter("pipeline.direct"), 9);
         // Untouched counters are absent from the real document and read as
         // zero instead of failing the parse.
         assert_eq!(snapshot.counter("pipeline.injected"), 0);
-        assert_eq!(snapshot.counter("pipeline.packets"), 11);
+        assert_eq!(snapshot.counter("pipeline.packets"), 9);
         assert_eq!(snapshot.counter("missing"), 0);
     }
 

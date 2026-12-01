@@ -88,8 +88,9 @@ pub use orchestrator::ProductionInstallRecord;
 #[cfg(windows)]
 pub use orchestrator::ProductionVerifier;
 pub use orchestrator::{
-    preflight_document, run_live, run_preflight, validated_install_paths, ElevationCheck,
-    InstallPaths, InstallRecordCheck, InstallRoots, LiveError, LiveOutcome, Ports, PreflightError,
+    parse_install_report, preflight_document, run_live, run_preflight, validated_install_paths,
+    verify_state_document, verify_uninstall_document, ElevationCheck, InstallPaths,
+    InstallRecordCheck, InstallRoots, LiveError, LiveOutcome, Ports, PreflightError,
     PreflightReport, TimeSource, VerifierCheck, WallClock,
 };
 pub use probe::{ProbeReport, ProbeRequest, ProbeRunner};
