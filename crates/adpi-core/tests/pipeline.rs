@@ -8,20 +8,20 @@ use std::time::Duration;
 
 use adpi_core::pipeline::{
     Pipeline, PipelineConfig, PipelineError, PipelineStep, SinkDelivery, METRIC_CLOCK_ERRORS,
-    METRIC_DIRECT, METRIC_FAIL_OPEN, METRIC_FAIL_OPEN_FAILED, METRIC_FAIL_OPEN_POLICY_PANIC,
-    METRIC_FAIL_OPEN_REASSEMBLED, METRIC_FAIL_OPEN_SINK, METRIC_FAIL_OPEN_TRANSFORM,
-    METRIC_FLOW_OVERFLOW, METRIC_FLOW_REUSE, METRIC_HANDSHAKE_OVERFLOW, METRIC_INJECTED,
-    METRIC_REASSEMBLY_ABANDONED, METRIC_SINK_ERRORS, METRIC_SINK_PANICS, METRIC_STICKY_DIRECT,
-    METRIC_TIME_BUDGET_EXCEEDED, METRIC_UNKNOWN_STRATEGY, REASON_POLICY_PANIC,
-    REASON_STRATEGY_APPLIED, REASON_STRATEGY_APPLIED_REASSEMBLED, REASON_TRANSFORM_FAIL_OPEN,
-    REASON_TRANSFORM_SINK_ERROR, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
-    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX,
+    METRIC_DIRECT, METRIC_FAIL_OPEN, METRIC_FAIL_OPEN_FAILED, METRIC_FAIL_OPEN_POLICY_KEY_MISMATCH,
+    METRIC_FAIL_OPEN_POLICY_PANIC, METRIC_FAIL_OPEN_REASSEMBLED, METRIC_FAIL_OPEN_SINK,
+    METRIC_FAIL_OPEN_TRANSFORM, METRIC_FLOW_OVERFLOW, METRIC_FLOW_REUSE, METRIC_HANDSHAKE_OVERFLOW,
+    METRIC_INJECTED, METRIC_REASSEMBLY_ABANDONED, METRIC_SINK_ERRORS, METRIC_SINK_PANICS,
+    METRIC_STICKY_DIRECT, METRIC_TIME_BUDGET_EXCEEDED, METRIC_UNKNOWN_STRATEGY,
+    REASON_POLICY_KEY_MISMATCH, REASON_POLICY_PANIC, REASON_STRATEGY_APPLIED,
+    REASON_STRATEGY_APPLIED_REASSEMBLED, REASON_TRANSFORM_FAIL_OPEN, REASON_TRANSFORM_SINK_ERROR,
+    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX,
 };
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
 use adpi_core::traits::{Clock, Controller, DomainResolver, IpFlowDecision, PacketSink};
 use adpi_core::{
-    ADAPTER_FAIL_OPEN_METRIC, MAX_FLOW_CAPACITY, MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL,
+    RuleKey, ADAPTER_FAIL_OPEN_METRIC, MAX_FLOW_CAPACITY, MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL,
 };
 use adpi_model::{
     AuditEvent, Decision, DomainName, FlowKey, PacketAddr, PacketRecord, Protocol, StrategyId,
@@ -43,11 +43,13 @@ struct TestController {
     require_domain: bool,
     allowed: Option<DomainName>,
     ip: Option<(Ipv4Addr, Decision)>,
+    mismatch: Option<(Ipv4Addr, Decision)>,
     panic_ip: bool,
     decides: Cell<usize>,
     ip_decides: Cell<usize>,
     completes: Cell<usize>,
     events: RefCell<Vec<AuditEvent>>,
+    outcomes: RefCell<Vec<RuleKey>>,
 }
 
 impl TestController {
@@ -81,6 +83,12 @@ impl TestController {
         self
     }
 
+    /// Returns an IPv4 decision for another address than the requested one.
+    fn ip_mismatch(mut self, returned: Ipv4Addr, strategy: impl Into<String>) -> Self {
+        self.mismatch = Some((returned, Decision::Apply(StrategyId::new(strategy))));
+        self
+    }
+
     /// Panics inside the IPv4 decision seam.
     fn ip_panic(mut self) -> Self {
         self.panic_ip = true;
@@ -110,6 +118,10 @@ impl TestController {
             .filter_map(|event| event.reason.clone())
             .collect()
     }
+
+    fn outcomes(&self) -> std::cell::Ref<'_, Vec<RuleKey>> {
+        self.outcomes.borrow()
+    }
 }
 
 impl Default for TestController {
@@ -119,11 +131,13 @@ impl Default for TestController {
             require_domain: false,
             allowed: None,
             ip: None,
+            mismatch: None,
             panic_ip: false,
             decides: Cell::new(0),
             ip_decides: Cell::new(0),
             completes: Cell::new(0),
             events: RefCell::new(Vec::new()),
+            outcomes: RefCell::new(Vec::new()),
         }
     }
 }
@@ -154,14 +168,27 @@ impl Controller for TestController {
         if self.panic_ip {
             panic!("test-only IPv4 policy panic");
         }
+        if let Some((returned, decision)) = &self.mismatch {
+            return Some(IpFlowDecision::new(*returned, decision.clone()));
+        }
         let (expected, decision) = self.ip.as_ref()?;
         if *expected != ip {
             return None;
         }
-        Some(IpFlowDecision {
-            key: adpi_core::RuleKey::ipv4(ip),
-            decision: decision.clone(),
-        })
+        Some(IpFlowDecision::new(ip, decision.clone()))
+    }
+
+    fn record_outcome_for_key_with_probe(
+        &mut self,
+        _flow: &FlowKey,
+        key: &RuleKey,
+        _strategy: &StrategyId,
+        _outcome: adpi_core::traits::HandshakeOutcome,
+        _latency: Duration,
+        _now: Duration,
+        _ownership: adpi_core::traits::FlowProbeOwnership,
+    ) {
+        self.outcomes.borrow_mut().push(key.clone());
     }
 
     fn observe(&self, event: &AuditEvent) {
@@ -3570,5 +3597,50 @@ fn a_panicking_ip_policy_fails_open_with_full_cleanup() {
             .count(),
         1,
         "the IP panic path must record a policy_panic decision"
+    );
+}
+
+#[test]
+fn a_mismatched_ip_decision_key_fails_open_without_outcome() {
+    let other: Ipv4Addr = "203.0.113.7".parse().expect("IPv4");
+    let syn = generate::tcp_packet(80, 0, 0x02, b"");
+    let input = generate::tcp_packet(80, 1, 0x18, b"GET / HTTP/1.1\r\n\r\n");
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn.clone(), input.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::always(Decision::Direct).ip_mismatch(other, "split"));
+
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(syn.clone())
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(input.clone()),
+        "a decision for another address must forward the original"
+    );
+    assert_eq!(pipeline.sink().sent(), &[syn, input]);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_POLICY_KEY_MISMATCH), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+    assert_eq!(pipeline.controller().ip_decisions(), 1);
+    assert_eq!(
+        pipeline.controller().completes(),
+        1,
+        "the mismatched-key path must release the flow pin"
+    );
+    assert!(
+        pipeline.controller().outcomes().is_empty(),
+        "no outcome may be recorded with a key that does not match the destination"
+    );
+    assert_eq!(
+        pipeline.controller().reasons(),
+        vec![REASON_POLICY_KEY_MISMATCH.to_owned()]
     );
 }

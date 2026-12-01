@@ -144,16 +144,40 @@ pub struct FlowProbeOwnership {
 
 /// Решение для потока, у которого известен только IPv4 назначения.
 ///
-/// `key` — [`RuleKey::Ipv4`], отдельный вариант ключа состояния. Клиентский
-/// SNI или Host, который выглядит как `ip-<address>`, остаётся
-/// [`RuleKey::Domain`] и не делит с правилом по адресу оценки, breaker'ы,
-/// текущую стратегию или pin.
+/// Ключ состояния всегда [`RuleKey::Ipv4`]: он создаётся конструктором из
+/// адреса и не может быть подменён доменным ключом кастомным контроллером.
+/// Pipeline дополнительно сверяет ключ с адресом назначения и при
+/// несовпадении уходит в fail-open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IpFlowDecision {
-    /// Стабильный ключ состояния селектора для этого IPv4.
-    pub key: RuleKey,
+    key: RuleKey,
     /// Решение селектора по CIDR-правилам.
     pub decision: Decision,
+}
+
+impl IpFlowDecision {
+    /// Создаёт решение для адреса `ip`; ключ всегда [`RuleKey::Ipv4(ip)`].
+    #[must_use]
+    pub fn new(ip: Ipv4Addr, decision: Decision) -> Self {
+        Self {
+            key: RuleKey::Ipv4(ip),
+            decision,
+        }
+    }
+
+    /// Возвращает ключ состояния селектора (всегда [`RuleKey::Ipv4`]).
+    #[must_use]
+    pub fn key(&self) -> &RuleKey {
+        &self.key
+    }
+
+    /// Возвращает адрес, для которого построено решение.
+    #[must_use]
+    pub fn ipv4(&self) -> Ipv4Addr {
+        self.key
+            .as_ipv4()
+            .expect("IpFlowDecision key is always IPv4")
+    }
 }
 
 /// Политика превращает поток и его домен в решение.

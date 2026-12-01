@@ -334,6 +334,8 @@ pub const REASON_STRATEGY_PROBE: &str = "strategy_probe";
 pub const REASON_STRATEGY_PROBE_REASSEMBLED: &str = "strategy_probe_reassembled_tail";
 /// Причина аудита: policy controller запаниковал.
 pub const REASON_POLICY_PANIC: &str = "policy_panic";
+/// Причина аудита: IP-решение policy относится к другому адресу.
+pub const REASON_POLICY_KEY_MISMATCH: &str = "policy_key_mismatch";
 /// Причина аудита: стратегия преобразования запаниковала.
 pub const REASON_TRANSFORM_PANIC: &str = "transform_panic";
 /// Счётчик ошибок источника.
@@ -390,6 +392,8 @@ pub const METRIC_FAIL_OPEN_REASSEMBLED: &str = "pipeline.fail_open.reassembled";
 pub const METRIC_REASSEMBLY_ABANDONED: &str = "pipeline.reassembly.abandoned";
 /// Fail-open из-за паники policy controller.
 pub const METRIC_FAIL_OPEN_POLICY_PANIC: &str = "pipeline.fail_open.policy_panic";
+/// Fail-open из-за IP-решения policy с ключом другого адреса.
+pub const METRIC_FAIL_OPEN_POLICY_KEY_MISMATCH: &str = "pipeline.fail_open.policy_key_mismatch";
 /// Fail-open из-за паники стратегии преобразования.
 pub const METRIC_FAIL_OPEN_TRANSFORM_PANIC: &str = "pipeline.fail_open.transform_panic";
 /// Fail-open попытка, в которой оригинал не удалось доставить.
@@ -1227,8 +1231,23 @@ where
                 (domain, rule_key, None)
             }
             (None, Some(ip_decision)) => {
-                let domain = ip_decision.key.display_domain();
-                (domain, ip_decision.key.clone(), Some(ip_decision.decision))
+                // The key type is private and the constructor pins it to IPv4,
+                // but a custom controller can still name a different address.
+                // Never trust the returned key for state or audit: a mismatch
+                // is a policy contract violation and must fail open.
+                let destination = RuleKey::ipv4(view.ipv4().dst);
+                if ip_decision.key() != &destination {
+                    let domain = destination.display_domain();
+                    return self.fail_open_direct(
+                        &key,
+                        &domain,
+                        None,
+                        REASON_POLICY_KEY_MISMATCH,
+                        packet,
+                    );
+                }
+                let domain = destination.display_domain();
+                (domain, destination, Some(ip_decision.decision))
             }
             (None, None) => return self.forward(packet),
         };
@@ -1600,6 +1619,7 @@ where
             REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED
             | REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX => METRIC_FAIL_OPEN_REASSEMBLED,
             REASON_POLICY_PANIC => METRIC_FAIL_OPEN_POLICY_PANIC,
+            REASON_POLICY_KEY_MISMATCH => METRIC_FAIL_OPEN_POLICY_KEY_MISMATCH,
             REASON_TRANSFORM_PANIC => METRIC_FAIL_OPEN_TRANSFORM_PANIC,
             _ => return,
         };
