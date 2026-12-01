@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
-    canonical_domain_pattern, ConfigBundle, ConfigError, ConfigStore, FileConfigStore, RuleAction,
+    canonical_domain_pattern, quic_capture_enabled, ConfigBundle, ConfigError, ConfigStore,
+    ConfigWarning, FileConfigStore, FilterConfig, RuleAction, ServiceConfig,
 };
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
@@ -933,6 +934,30 @@ fn data_path_fatal(status: &dyn DataPathStatus) -> bool {
 }
 
 /// Реализация `App` для сервисного процесса.
+/// Capture settings that are baked into the WinDivert filter when it opens.
+///
+/// The adapter builds its filter once, so a config apply can publish a new
+/// policy but cannot rebuild capture. Comparing this signature with the
+/// candidate tells the operator when only a service restart takes effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CaptureFilterSignature {
+    filter: FilterConfig,
+    quic: bool,
+}
+
+impl CaptureFilterSignature {
+    fn of(service: &ServiceConfig) -> Self {
+        Self {
+            filter: service.filter.clone(),
+            quic: quic_capture_enabled(service),
+        }
+    }
+}
+
+/// Warning code for a config apply that changed the capture filter.
+pub const CAPTURE_FILTER_RESTART_REQUIRED: &str = "capture.restart_required";
+
+/// Service state that backs one attached data path and the IPC surface.
 pub struct ServiceApp {
     host: Mutex<ServiceHost<LocalControl>>,
     data_path: Mutex<Option<AttachedDataPath>>,
@@ -947,6 +972,8 @@ pub struct ServiceApp {
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
     domains: Mutex<BTreeSet<String>>,
     config_store: Option<Arc<FileConfigStore>>,
+    /// Capture settings the open adapter was started with, when one is attached.
+    opened_capture: Mutex<Option<CaptureFilterSignature>>,
     log: Mutex<VecDeque<String>>,
     log_dir: Option<PathBuf>,
     shutdown: ShutdownSignal,
@@ -968,6 +995,7 @@ impl ServiceApp {
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
             config_store: None,
+            opened_capture: Mutex::new(None),
             log: Mutex::new(VecDeque::new()),
             log_dir: None,
             shutdown: ShutdownSignal::new(),
@@ -1027,6 +1055,7 @@ impl ServiceApp {
         }
         let snapshot_version = self.current_store_version();
         status.set_policy_snapshot_version(snapshot_version);
+        *lock(&self.opened_capture) = None;
         let old = {
             let mut guard = lock(&self.data_path);
             if guard
@@ -1095,6 +1124,10 @@ impl ServiceApp {
         }
         let status = owner.status();
         status.set_policy_snapshot_version(snapshot_version);
+        *lock(&self.opened_capture) = self
+            .config_store
+            .as_ref()
+            .map(|store| CaptureFilterSignature::of(&store.current().service));
         let old = {
             let mut guard = lock(&self.data_path);
             if guard
@@ -1864,6 +1897,13 @@ impl App for ServiceApp {
                 #[cfg(windows)]
                 let runtime_policy = adpi_win::build_runtime_policy(&candidate)
                     .map_err(|failure| error("invalid_config", failure.to_string()))?;
+                // Capture is rebuilt only when the data path opens. The store
+                // still advances, but the operator must know that UDP/QUIC or
+                // port changes stay dormant until the service restarts.
+                let candidate_capture = CaptureFilterSignature::of(&candidate.service);
+                let restart_required = lock(&self.opened_capture)
+                    .as_ref()
+                    .is_some_and(|opened| *opened != candidate_capture);
                 let report = store.apply(candidate).map_err(|failure| match failure {
                     ConfigError::Io { .. } => error(
                         "config_unreadable",
@@ -1964,13 +2004,20 @@ impl App for ServiceApp {
                     && installed_this_version
                     && store_version == Some(new_version)
                     && !self.maintenance_active();
+                let mut warnings = report.warnings;
+                if restart_required {
+                    warnings.push(ConfigWarning::new(
+                        CAPTURE_FILTER_RESTART_REQUIRED,
+                        "capture filter settings changed; restart the service so the WinDivert filter is rebuilt",
+                    ));
+                }
                 let mut response = json!({
                     "scope": "control_plane",
                     "pipeline_attached": pipeline_attached,
                     "old_version": report.old_version.get(),
                     "new_version": new_version,
                     "store_version": store_version,
-                    "warnings": report.warnings,
+                    "warnings": warnings,
                     "applied": applied,
                 });
                 if let Some(version) = snapshot.snapshot_version {

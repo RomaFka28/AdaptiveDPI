@@ -41,7 +41,11 @@ pub struct ServiceConfig {
     #[serde(default)]
     pub filter: FilterConfig,
     /// Opt-in UDP/QUIC capture and fake Initial settings.
-    #[serde(default)]
+    ///
+    /// A default section is omitted from persisted snapshots so a build
+    /// without QUIC support can still read a snapshot written here, which
+    /// keeps rollback to a pre-QUIC binary possible.
+    #[serde(default, skip_serializing_if = "quic_is_default")]
     pub quic: QuicConfig,
     /// Capture queue sizing.
     #[serde(default)]
@@ -65,6 +69,11 @@ impl Default for ServiceConfig {
             breaker: BreakerConfig::default(),
         }
     }
+}
+
+/// Returns true when the QUIC section holds no operator settings.
+fn quic_is_default(quic: &QuicConfig) -> bool {
+    !quic.enabled && quic.fake.is_none()
 }
 
 /// Packet capture filter.

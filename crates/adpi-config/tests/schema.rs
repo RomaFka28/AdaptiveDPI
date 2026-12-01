@@ -644,6 +644,37 @@ fn constructed_bundles_can_be_canonicalized() {
 }
 
 #[test]
+fn a_default_quic_section_is_omitted_from_persisted_snapshots() {
+    let service = adpi_config::ServiceConfig::default();
+    let text = toml::to_string(&service).expect("the service document serializes");
+    assert!(
+        !text.contains("[quic]"),
+        "a default QUIC section must not break rollback to a pre-QUIC build: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("a persisted service document round-trips");
+    assert_eq!(parsed, service);
+
+    let mut enabled = service.clone();
+    enabled.filter.udp = true;
+    enabled.filter.quic = true;
+    enabled.quic.enabled = true;
+    enabled.quic.fake = Some(adpi_config::QuicFakeConfig {
+        fake_host: "www.google.com".to_owned(),
+        ttl: 3,
+        repeats: 1,
+    });
+    let text = toml::to_string(&enabled).expect("an enabled QUIC section serializes");
+    assert!(
+        text.contains("[quic]"),
+        "an operator-enabled section is persisted: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("the enabled document round-trips");
+    assert_eq!(parsed, enabled);
+}
+
+#[test]
 fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     let bundle =
         ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
