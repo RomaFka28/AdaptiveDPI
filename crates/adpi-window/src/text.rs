@@ -21,6 +21,11 @@ pub fn sanitize(value: &str) -> String {
         .map(|character| {
             if character.is_ascii_graphic() || character == ' ' {
                 character
+            } else if matches!(character, '\n' | '\r' | '\t') {
+                // Keep command output single-line without corrupting JSON
+                // documents that end with a newline: whitespace becomes a
+                // space instead of a replacement character.
+                ' '
             } else {
                 '?'
             }
@@ -116,7 +121,7 @@ mod tests {
     #[test]
     fn sanitize_keeps_ascii_and_replaces_everything_else() {
         assert_eq!(sanitize("ok / text"), "ok / text");
-        assert_eq!(sanitize("caf\u{e9}\n\t"), "caf???");
+        assert_eq!(sanitize("caf\u{e9}\n\t"), "caf?  ");
         assert!(is_ascii_text("plain"));
         assert!(!is_ascii_text("caf\u{e9}"));
     }
