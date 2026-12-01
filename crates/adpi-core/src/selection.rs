@@ -1569,10 +1569,12 @@ impl SelectorController {
             return None;
         }
         let key = RuleKey::ipv4(ip);
-        *self
+        let mut last_now = self
             .last_now
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last_now = Some(last_now.map_or(now, |previous| previous.max(now)));
+        drop(last_now);
         let adaptive = self.runtime.auto_switch();
         let decision = self
             .selector
@@ -1580,7 +1582,7 @@ impl SelectorController {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .decide_key_adaptive(flow, &key, candidates, now, adaptive);
         self.publish_selection_status(false);
-        Some(IpFlowDecision { key, decision })
+        Some(IpFlowDecision::new(ip, decision))
     }
 }
 

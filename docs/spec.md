@@ -177,7 +177,7 @@ WinDivert по умолчанию удаляет перехваченный па
 - `pipeline.fail_open.sink` — sink не принял результат;
 - `pipeline.fail_open.reassembled` — packet-level fail-open для конкретного пакета с доменом, полученным пересборкой, когда преобразование недоступно;
 - `pipeline.reassembly.abandoned` — flow-level счётчик незавершённых/брошенных пересборок без packet decision; каждая пересборка учитывается один раз при TTL, shutdown или reuse и не входит в `pipeline.fail_open` или `adapter.fail_open`;
-- `pipeline.fail_open.policy_panic`, `pipeline.fail_open.transform_panic` — запаниковал policy controller или стратегия;
+- `pipeline.fail_open.policy_panic`, `pipeline.fail_open.policy_key_mismatch`, `pipeline.fail_open.transform_panic` — запаниковал policy controller, IP-решение относится к другому адресу или запаниковала стратегия;
 - `pipeline.fail_open.failed` — попытка fail-open, в которой оригинал не удалось доставить;
 - `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open.
 

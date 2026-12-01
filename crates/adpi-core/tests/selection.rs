@@ -2783,10 +2783,10 @@ fn selector_controller_decides_an_ipv4_flow_with_a_synthetic_key() {
         )
         .expect("the /32 rule matches");
     assert_eq!(
-        first.key,
-        RuleKey::Ipv4("203.0.113.7".parse().expect("IPv4"))
+        first.key(),
+        &RuleKey::Ipv4("203.0.113.7".parse().expect("IPv4"))
     );
-    assert_eq!(first.key.display_domain().as_str(), "ip-203.0.113.7");
+    assert_eq!(first.key().display_domain().as_str(), "ip-203.0.113.7");
     assert_eq!(first.decision, Decision::Apply(strategy("host")));
     assert_eq!(
         controller
@@ -2883,7 +2883,7 @@ fn an_ip_shaped_domain_and_ipv4_rule_never_share_state() {
     let ip_decision = controller
         .decide_ip(&flow(381), ip, Duration::ZERO)
         .expect("the CIDR rule matches");
-    assert_eq!(ip_decision.key, RuleKey::Ipv4(ip));
+    assert_eq!(ip_decision.key(), &RuleKey::Ipv4(ip));
     assert_eq!(ip_decision.decision, Decision::Apply(strategy("cidr")));
 
     let domain_state = controller.domain_state(&ip_shaped).expect("domain state");
@@ -2927,4 +2927,51 @@ fn an_ip_shaped_domain_and_ipv4_rule_never_share_state() {
     assert_eq!(rows.len(), 2, "both states stay visible in status");
     assert!(rows.iter().any(|row| row.ipv4 == Some(ip)));
     assert!(rows.iter().any(|row| row.ipv4.is_none()));
+}
+
+#[test]
+fn an_earlier_ip_decision_does_not_rewind_the_controller_clock() {
+    let ip: Ipv4Addr = "203.0.113.7".parse().expect("IPv4");
+    let mut index = RuleIndex::default();
+    index.insert_ipv4(
+        Ipv4Cidr::parse("203.0.113.0/24").expect("canonical CIDR"),
+        vec![strategy("cidr")],
+    );
+    let mut exact = BTreeMap::new();
+    exact.insert(domain("first.example"), vec![strategy("domain")]);
+    exact.insert(domain("second.example"), vec![strategy("domain")]);
+    let mut controller = SelectorController::with_rules(
+        SelectionPolicy::default(),
+        RuleCandidates::new(exact, index),
+    );
+
+    assert_eq!(
+        controller.decide_at(
+            &flow(390),
+            Some(&domain("first.example")),
+            Duration::from_secs(10)
+        ),
+        Decision::Apply(strategy("domain"))
+    );
+
+    // This call is older than the previous decision. It must still apply the
+    // IP rule, but it must not move the controller clock backwards.
+    let ip_decision = controller
+        .decide_ip(&flow(391), ip, Duration::from_secs(5))
+        .expect("the CIDR rule matches");
+    assert_eq!(ip_decision.decision, Decision::Apply(strategy("cidr")));
+    assert_eq!(ip_decision.key(), &RuleKey::Ipv4(ip));
+
+    assert_eq!(
+        controller.decide(&flow(392), Some(&domain("second.example"))),
+        Decision::Apply(strategy("domain"))
+    );
+    let state = controller
+        .domain_state(&domain("second.example"))
+        .expect("the compatible decide created state");
+    assert_eq!(
+        state.last_seen(),
+        Duration::from_secs(10),
+        "decide() must use the monotonic controller clock, not the earlier IP time"
+    );
 }
