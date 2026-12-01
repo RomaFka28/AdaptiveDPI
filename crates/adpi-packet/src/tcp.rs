@@ -108,3 +108,92 @@ pub(crate) fn parse_tcp(segment: &[u8]) -> Result<TcpSegment<'_>, ParseError> {
         payload: &segment[header_len..],
     })
 }
+
+/// TCP option kind for the maximum segment size (RFC 9293).
+pub const TCP_OPTION_MSS: u8 = 2;
+
+/// TCP option kind «end of option list».
+const TCP_OPTION_EOL: u8 = 0;
+
+/// TCP option kind «no operation», also used as padding.
+const TCP_OPTION_NOP: u8 = 1;
+
+/// Reads the MSS option (kind 2, length 4) from a raw TCP option area.
+///
+/// NOP bytes and padding are skipped and EOL ends the list. A malformed length
+/// (below 2, not 4 for MSS, or past the end of the area) makes the whole area
+/// untrusted and returns None instead of guessing; the caller then keeps the
+/// default MSS. The function never panics and never indexes out of bounds.
+#[must_use]
+pub fn mss_option(options: &[u8]) -> Option<u16> {
+    let mut offset = 0_usize;
+    let mut mss = None;
+    while offset < options.len() {
+        match options[offset] {
+            TCP_OPTION_EOL => return mss,
+            TCP_OPTION_NOP => offset += 1,
+            TCP_OPTION_MSS => {
+                let length = *options.get(offset + 1)?;
+                let end = offset.checked_add(4)?;
+                if length != 4 || end > options.len() {
+                    return None;
+                }
+                if mss.is_none() {
+                    mss = Some(u16::from_be_bytes([
+                        options[offset + 2],
+                        options[offset + 3],
+                    ]));
+                }
+                offset = end;
+            }
+            _ => {
+                let length = usize::from(*options.get(offset + 1)?);
+                let end = offset.checked_add(length)?;
+                if length < 2 || end > options.len() {
+                    return None;
+                }
+                offset = end;
+            }
+        }
+    }
+    mss
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_well_formed_mss_option_is_read() {
+        assert_eq!(mss_option(&[2, 4, 0x05, 0xb4]), Some(1460));
+        assert_eq!(mss_option(&[2, 4, 0x00, 0x64]), Some(100));
+    }
+
+    #[test]
+    fn nop_padding_and_eol_are_handled() {
+        assert_eq!(mss_option(&[1, 1, 2, 4, 0x05, 0xb4, 1, 1]), Some(1460));
+        assert_eq!(mss_option(&[1, 2, 4, 0x05, 0xb4]), Some(1460));
+        assert_eq!(mss_option(&[0, 0, 0, 0]), None, "EOL before any MSS");
+        assert_eq!(mss_option(&[1, 1, 1, 0]), None, "padding only");
+    }
+
+    #[test]
+    fn a_missing_option_returns_none() {
+        assert_eq!(mss_option(&[]), None);
+        assert_eq!(mss_option(&[4, 2]), None, "another option kind");
+    }
+
+    #[test]
+    fn a_malformed_option_area_returns_none() {
+        assert_eq!(mss_option(&[2]), None, "truncated option header");
+        assert_eq!(mss_option(&[2, 3, 0, 0]), None, "MSS length is not 4");
+        assert_eq!(mss_option(&[2, 4, 0x05]), None, "truncated MSS value");
+        assert_eq!(mss_option(&[2, 0]), None, "zero length");
+        assert_eq!(mss_option(&[4, 9, 0, 0, 0]), None, "option past the area");
+        assert_eq!(
+            mss_option(&[2, 4, 0x05, 0xb4, 4, 1]),
+            None,
+            "a malformed option after a valid MSS invalidates the area"
+        );
+    }
+}

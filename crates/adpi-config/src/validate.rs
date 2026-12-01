@@ -283,6 +283,15 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             50_000,
         );
     }
+    if limits.max_data_packets > 4_096 {
+        push_threshold(
+            issues,
+            "service.limits.max_data_packets",
+            limits.max_data_packets,
+            0,
+            4_096,
+        );
+    }
 
     let breaker = &service.breaker;
     if !(1..=20).contains(&breaker.failures) {

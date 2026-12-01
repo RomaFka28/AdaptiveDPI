@@ -34,6 +34,9 @@ max_switches_per_domain_per_hour = 6
 max_probes_per_domain_per_hour = 12
 min_dwell_seconds = 60
 handshake_budget_micros = 5000
+# Максимум клиентских TCP-сегментов с данными на поток, после которого
+# решённый поток идёт direct без классификации. 0 — без ограничения.
+max_data_packets = 0
 
 # Обновления только из GitHub Releases с проверкой целостности и откатом.
 [limits.updates]

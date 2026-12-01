@@ -125,6 +125,74 @@ fn parse_error(bytes: &[u8]) -> Option<ParseError> {
     parse(bytes).err()
 }
 
+/// Builds a TCP SYN from the fixed endpoints with the given TCP option area.
+fn syn_with_tcp_options(options: &[u8]) -> Vec<u8> {
+    assert_eq!(options.len() % 4, 0, "TCP options are 32-bit aligned");
+    let tcp_header_len = 20 + options.len();
+    let total_len = 20 + tcp_header_len;
+    let mut packet = vec![0_u8; total_len];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(
+        &u16::try_from(total_len)
+            .expect("test packet fits")
+            .to_be_bytes(),
+    );
+    packet[4..6].copy_from_slice(&0x1234_u16.to_be_bytes());
+    packet[6..8].copy_from_slice(&0x4000_u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 6;
+    packet[12..16].copy_from_slice(&SRC_IP.octets());
+    packet[16..20].copy_from_slice(&DST_IP.octets());
+    packet[20..22].copy_from_slice(&51_515_u16.to_be_bytes());
+    packet[22..24].copy_from_slice(&443_u16.to_be_bytes());
+    packet[24..28].copy_from_slice(&0x1122_3344_u32.to_be_bytes());
+    packet[32] = u8::try_from(tcp_header_len / 4).expect("TCP data offset fits") << 4;
+    packet[33] = 0x02;
+    packet[34..36].copy_from_slice(&0xffff_u16.to_be_bytes());
+    packet[40..].copy_from_slice(options);
+    fix_ipv4_checksum(&mut packet).expect("IPv4 checksum");
+    fix_tcp_checksum(&mut packet).expect("TCP checksum");
+    packet
+}
+
+#[test]
+fn syn_mss_option_is_exposed() {
+    let packet = syn_with_tcp_options(&[2, 4, 0x05, 0xb4]);
+    assert_eq!(parse(&packet).expect("SYN parses").tcp_mss(), Some(1460));
+
+    let padded = syn_with_tcp_options(&[1, 1, 2, 4, 0x00, 0x64, 1, 1]);
+    assert_eq!(
+        parse(&padded).expect("padded SYN parses").tcp_mss(),
+        Some(100)
+    );
+}
+
+#[test]
+fn only_syn_segments_report_an_mss() {
+    assert_eq!(
+        parse(&TCP_OPTIONS)
+            .expect("options packet parses")
+            .tcp_mss(),
+        None,
+        "an ACK must not be read as a SYN-ACK"
+    );
+    assert_eq!(
+        parse(&TCP_SYN).expect("SYN parses").tcp_mss(),
+        None,
+        "a SYN without options has no MSS"
+    );
+}
+
+#[test]
+fn a_malformed_mss_option_area_returns_none() {
+    let packet = syn_with_tcp_options(&[2, 3, 0, 0]);
+    assert_eq!(
+        parse(&packet).expect("packet parses").tcp_mss(),
+        None,
+        "MSS with a length other than four is not trusted"
+    );
+}
+
 #[test]
 fn minimal_tcp_syn_is_parsed() {
     let view = parse(&TCP_SYN).expect("a well-formed IPv4/TCP packet parses");

@@ -46,6 +46,12 @@ pub struct QuicPipelineConfig {
     /// Domains whose decrypted QUIC SNI may trigger the fake.
     pub allowlist: RuleCandidates,
 }
+/// Жёсткий предел осмотра потока после первого пакета.
+///
+/// Значение ограничивает конфигурируемый `max_data_packets`: даже конфиг,
+/// обошедший валидацию, не может отложить решение по потоку дальше этого
+/// числа клиентских сегментов с данными.
+pub const MAX_DATA_PACKETS: u32 = 4_096;
 
 /// Настройки одного pure pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +70,13 @@ pub struct PipelineConfig {
     pub handshake_capacity: usize,
     /// Бюджет только классификации; transform/sink измеряются адаптером отдельно.
     pub handshake_budget: Duration,
+    /// Максимум клиентских TCP-сегментов с данными на поток.
+    ///
+    /// После этого числа пакетов уже решённый поток уходит direct без
+    /// классификации, resolver и стратегии: долгая загрузка не платит за
+    /// разбор каждого сегмента. Ноль означает «без ограничения» и сохраняет
+    /// прежнее поведение; значение ограничено [`MAX_DATA_PACKETS`].
+    pub max_data_packets: u32,
     /// Проверенные стратегии, доступные для выбора controller.
     pub strategies: Vec<Strategy>,
     /// Opt-in UDP/QUIC handling, disabled by default.
@@ -81,6 +94,7 @@ impl Default for PipelineConfig {
             flow_ttl: Duration::from_secs(120),
             handshake_capacity: DEFAULT_HANDSHAKE_CAPACITY,
             handshake_budget: Duration::from_millis(5),
+            max_data_packets: 0,
             strategies: vec![Strategy::direct()],
             quic: None,
         }
@@ -104,6 +118,7 @@ impl PipelineConfig {
     pub fn sanitized(mut self) -> Self {
         self.flow_capacity = self.flow_capacity.min(MAX_FLOW_CAPACITY);
         self.handshake_capacity = self.handshake_capacity.min(MAX_HANDSHAKE_CAPACITY);
+        self.max_data_packets = self.max_data_packets.min(MAX_DATA_PACKETS);
         self.flow_ttl = self.flow_ttl.max(MIN_FLOW_TTL);
         self
     }
