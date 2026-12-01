@@ -29,7 +29,9 @@ use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 /// Version 2 adds the journaled service name in every transition, the
 /// observed-configuration binding and the restore record. Version 1 never
 /// carried live evidence (the binary rejected live at parse time).
-pub const EVIDENCE_SCHEMA_VERSION: u32 = 2;
+/// Version 3 adds the window mode: a dry-run rehearsal publishes a distinct
+/// dry-run artifact and can never validate as a live pass.
+pub const EVIDENCE_SCHEMA_VERSION: u32 = 3;
 
 /// Pending evidence file name.
 pub const EVIDENCE_PENDING_FILE: &str = "evidence.pending.json";
@@ -39,6 +41,12 @@ pub const EVIDENCE_FINAL_FILE: &str = "evidence.final.json";
 
 /// SHA-256 sidecar written only after the final rename succeeds.
 pub const EVIDENCE_FINAL_DIGEST_FILE: &str = "evidence.final.json.sha256";
+
+/// Dry-run evidence file name: a rehearsal publishes here, never as final.
+pub const EVIDENCE_DRYRUN_FILE: &str = "evidence.dryrun.json";
+
+/// SHA-256 sidecar written only after the dry-run rename succeeds.
+pub const EVIDENCE_DRYRUN_DIGEST_FILE: &str = "evidence.dryrun.json.sha256";
 
 /// The only lifecycle CLI command steps, in the order a window may invoke them.
 pub const CLI_COMMAND_SEQUENCE: [&str; 4] = ["install", "start", "stop", "uninstall"];
@@ -191,6 +199,31 @@ impl Outcome {
     }
 }
 
+/// Window mode the evidence was produced in.
+///
+/// A dry-run rehearsal drives the same sequence against in-process fakes but
+/// never touches elevation, SCM, driver or network; its artifact must never
+/// be presentable as a live pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    /// Owner-present live window.
+    Live,
+    /// Test-only rehearsal against fakes.
+    DryRun,
+}
+
+impl RunMode {
+    /// Stable text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::DryRun => "dry-run",
+        }
+    }
+}
+
 /// Real counters observed during the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -260,6 +293,9 @@ pub struct InstallReportSummary {
 pub struct Evidence {
     /// Schema version.
     pub schema_version: u32,
+    /// Window mode: only live evidence can validate as a pass, and only
+    /// live evidence is ever published as final.
+    pub mode: RunMode,
     /// Operator-supplied window id.
     pub window_id: String,
     /// Per-run nonce.
@@ -328,6 +364,8 @@ pub struct Evidence {
 /// Run inputs evidence must be bound to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunBinding<'a> {
+    /// Window mode the run executed in.
+    pub mode: RunMode,
     /// Operator-supplied window identifier.
     pub window_id: &'a str,
     /// Per-run nonce.
@@ -359,7 +397,13 @@ pub struct RunBinding<'a> {
 }
 
 impl Evidence {
-    /// Checks schema, binding values, invariants and pass/fail rules.
+    /// Checks schema, invariants and pass/fail rules.
+    ///
+    /// The pass shape holds for both modes: a rehearsal must satisfy every
+    /// structural pass rule to be publishable as a dry-run artifact.
+    /// Liveness is not decided here: `validate_bound` refuses a mode
+    /// mismatch with the run, `publish_pass` accepts only live evidence and
+    /// `publish_dryrun` accepts only rehearsals.
     ///
     /// # Errors
     ///
@@ -475,7 +519,7 @@ impl Evidence {
             return Err(invalid("transition journal is empty"));
         }
         match self.outcome {
-            Outcome::Pass => self.validate_pass(),
+            Outcome::Pass => self.validate_pass_shape(),
             Outcome::Fail => self.validate_fail(),
         }
     }
@@ -492,6 +536,9 @@ impl Evidence {
     /// violation.
     pub fn validate_bound(&self, binding: &RunBinding<'_>) -> Result<(), EvidenceError> {
         self.validate()?;
+        if self.mode != binding.mode {
+            return Err(invalid("evidence mode does not match the run"));
+        }
         if self.window_id != binding.window_id {
             return Err(invalid("evidence window_id does not match the run"));
         }
@@ -637,7 +684,11 @@ impl Evidence {
         Ok(())
     }
 
-    fn validate_pass(&self) -> Result<(), EvidenceError> {
+    /// Structural pass rules shared by live windows and rehearsals.
+    ///
+    /// A dry-run document satisfies this exactly like a live one; only the
+    /// publish gates and the run binding decide which artifact it may become.
+    fn validate_pass_shape(&self) -> Result<(), EvidenceError> {
         if self.failure.is_some() {
             return Err(invalid("a passing window must not carry a failure"));
         }
@@ -1137,6 +1188,12 @@ impl EvidenceStore {
         self.staging.join(EVIDENCE_FINAL_FILE)
     }
 
+    /// Dry-run evidence path: the only published artifact of a rehearsal.
+    #[must_use]
+    pub fn dryrun_path(&self) -> PathBuf {
+        self.staging.join(EVIDENCE_DRYRUN_FILE)
+    }
+
     /// Writes pending evidence with `create_new`.
     ///
     /// # Errors
@@ -1248,6 +1305,11 @@ impl EvidenceStore {
                 "pending evidence is stale or unreadable and cannot be published as final: cannot parse: {error}"
             ))
         })?;
+        if evidence.mode != RunMode::Live {
+            return Err(invalid(
+                "refusing to publish dry-run evidence as final; a rehearsal publishes only a dry-run artifact",
+            ));
+        }
         evidence.validate_bound(binding)?;
         if evidence.outcome != Outcome::Pass {
             return Err(invalid("refusing to publish failed evidence as final"));
@@ -1292,6 +1354,105 @@ impl EvidenceStore {
         })?;
         Ok(final_path)
     }
+
+    /// Writes the SHA-256 digest sidecar and then renames validated passing
+    /// rehearsal evidence from pending to the dry-run artifact.
+    ///
+    /// Only evidence produced in dry-run mode publishes here: a live-mode
+    /// document is refused even when it validates, so a rehearsal artifact
+    /// can never be mistaken for a live pass. The digest-before-rename
+    /// ordering gives the same crash guarantee as the final publish: an
+    /// observable dry-run file always implies its sidecar.
+    ///
+    /// # Errors
+    ///
+    /// Returns [EvidenceError] when pending is missing or torn, carries a
+    /// live mode or a failed outcome, belongs to another run, the dry-run
+    /// artifact already exists, or the digest cannot be hashed or written.
+    pub fn publish_dryrun(
+        &self,
+        binding: &RunBinding<'_>,
+        hasher: &dyn FileHasher,
+    ) -> Result<PathBuf, EvidenceError> {
+        let dryrun_path = self.dryrun_path();
+        if fs::symlink_metadata(&dryrun_path).is_ok() {
+            return Err(invalid(format!(
+                "refusing to overwrite existing dry-run evidence '{}'",
+                display_path(&dryrun_path)
+            )));
+        }
+        let digest_path = self.staging.join(EVIDENCE_DRYRUN_DIGEST_FILE);
+        if fs::symlink_metadata(&digest_path).is_ok() {
+            return Err(invalid(format!(
+                "refusing to overwrite existing dry-run evidence digest '{}'",
+                display_path(&digest_path)
+            )));
+        }
+        let pending = self.pending_path();
+        let bytes = fs::read(&pending).map_err(|error| {
+            invalid(format!(
+                "pending evidence is stale or unreadable and cannot be published as dry-run: cannot read '{}': {error}",
+                display_path(&pending)
+            ))
+        })?;
+        let evidence: Evidence = serde_json::from_slice(&bytes).map_err(|error| {
+            invalid(format!(
+                "pending evidence is stale or unreadable and cannot be published as dry-run: cannot parse: {error}"
+            ))
+        })?;
+        if evidence.mode != RunMode::DryRun {
+            return Err(invalid(
+                "refusing to publish live evidence as a dry-run artifact",
+            ));
+        }
+        evidence.validate_bound(binding)?;
+        if evidence.outcome != Outcome::Pass {
+            return Err(invalid("refusing to publish failed evidence as dry-run"));
+        }
+        if evidence.window_id != self.window_id || evidence.nonce != self.nonce {
+            return Err(invalid(
+                "pending evidence does not belong to this window and nonce",
+            ));
+        }
+        let digest = hasher
+            .sha256_file(&pending)
+            .map_err(|error| invalid(format!("cannot hash published evidence: {error}")))?;
+        if digest.len() != HASH_HEX_LEN || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid("published evidence digest is not SHA-256 hex"));
+        }
+        let mut sidecar = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&digest_path)
+            .map_err(|error| {
+                invalid(format!(
+                    "cannot create evidence digest '{}': {error}",
+                    display_path(&digest_path)
+                ))
+            })?;
+        let line = format!(
+            "{}  {}\n",
+            digest.to_ascii_lowercase(),
+            EVIDENCE_DRYRUN_FILE
+        );
+        sidecar
+            .write_all(line.as_bytes())
+            .and_then(|()| sidecar.sync_all())
+            .map_err(|error| {
+                invalid(format!(
+                    "cannot write evidence digest '{}': {error}",
+                    display_path(&digest_path)
+                ))
+            })?;
+        drop(sidecar);
+        fs::rename(&pending, &dryrun_path).map_err(|error| {
+            invalid(format!(
+                "cannot publish '{}': {error}",
+                display_path(&dryrun_path)
+            ))
+        })?;
+        Ok(dryrun_path)
+    }
 }
 
 #[cfg(test)]
@@ -1303,8 +1464,8 @@ mod tests {
 
     use super::{
         CliCommandRecord, Counters, Evidence, EvidenceStore, JournalStep, Outcome, RestoreAction,
-        RestoreOutcome, StagingFactory, Transition, CLI_COMMAND_SEQUENCE,
-        EVIDENCE_FINAL_DIGEST_FILE,
+        RestoreOutcome, RunMode, StagingFactory, Transition, CLI_COMMAND_SEQUENCE,
+        EVIDENCE_DRYRUN_DIGEST_FILE, EVIDENCE_DRYRUN_FILE, EVIDENCE_FINAL_DIGEST_FILE,
     };
     use crate::hash::FileHasher;
     use crate::state::{
@@ -1444,6 +1605,7 @@ mod tests {
     fn passing() -> Evidence {
         Evidence {
             schema_version: super::EVIDENCE_SCHEMA_VERSION,
+            mode: RunMode::Live,
             window_id: "window-1".to_owned(),
             nonce: NONCE.to_owned(),
             commit: COMMIT.to_owned(),
@@ -1516,6 +1678,7 @@ mod tests {
 
     fn binding<'a>(args: &'a [String]) -> super::RunBinding<'a> {
         super::RunBinding {
+            mode: RunMode::Live,
             window_id: "window-1",
             nonce: NONCE,
             config_version: 3,
@@ -1557,6 +1720,7 @@ mod tests {
         assert!(passing().validate_bound(&binding(&probe_args())).is_ok());
 
         for mutate in [
+            "mode",
             "window",
             "nonce",
             "config_version",
@@ -1588,6 +1752,10 @@ mod tests {
         ] {
             let mut evidence = passing();
             let needle = match mutate {
+                "mode" => {
+                    evidence.mode = RunMode::DryRun;
+                    "evidence mode does not match the run"
+                }
                 "window" => {
                     evidence.window_id = "window-2".to_owned();
                     "window_id"
@@ -2149,6 +2317,97 @@ mod tests {
         assert!(!store.final_path().exists());
         let text = fs::read_to_string(store.pending_path()).expect("read");
         assert!(text.is_ascii());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dry_run_evidence_never_validates_or_publishes_as_final() {
+        let mut rehearsal = passing();
+        rehearsal.mode = RunMode::DryRun;
+        // The pass shape holds structurally (a rehearsal must satisfy every
+        // structural rule to be publishable at all), but the run binding
+        // refuses to treat it as a live run.
+        rehearsal
+            .validate()
+            .expect("rehearsal keeps the pass shape");
+        let args = probe_args();
+        let binding = binding(&args);
+        assert!(
+            rehearsal
+                .validate_bound(&binding)
+                .expect_err("mode")
+                .message()
+                .contains("evidence mode does not match the run"),
+            "a dry-run document must never bind as a live run"
+        );
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&rehearsal).expect("pending");
+        let error = store
+            .publish_pass(&binding, &FixedHasher(HASH))
+            .expect_err("rehearsal must never publish as final");
+        assert!(
+            error.message().contains("dry-run evidence as final"),
+            "{}",
+            error.message()
+        );
+        assert!(store.pending_path().exists());
+        assert!(!store.final_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dryrun_publish_round_trip_writes_a_distinct_artifact() {
+        let mut rehearsal = passing();
+        rehearsal.mode = RunMode::DryRun;
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&rehearsal).expect("pending");
+        let args = probe_args();
+        let mut dryrun = binding(&args);
+        dryrun.mode = RunMode::DryRun;
+        let published = store
+            .publish_dryrun(&dryrun, &FixedHasher(HASH))
+            .expect("publish rehearsal");
+        assert_eq!(
+            published.file_name().expect("name").to_string_lossy(),
+            EVIDENCE_DRYRUN_FILE
+        );
+        assert!(published.exists());
+        assert!(!store.pending_path().exists());
+        assert!(!store.final_path().exists());
+        let digest =
+            fs::read_to_string(store.staging.join(EVIDENCE_DRYRUN_DIGEST_FILE)).expect("sidecar");
+        assert!(digest.trim_end().ends_with(EVIDENCE_DRYRUN_FILE));
+        let reparsed: Evidence =
+            serde_json::from_slice(&fs::read(&published).expect("read")).expect("parse");
+        assert_eq!(reparsed.mode, RunMode::DryRun);
+        reparsed
+            .validate_bound(&dryrun)
+            .expect("rehearsal stays bound");
+        let live = binding(&args);
+        assert!(
+            reparsed.validate_bound(&live).is_err(),
+            "a rehearsal must never bind as a live run"
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        let root = temp_root();
+        let store = EvidenceStore::open(&root, "window-1", NONCE, &PlainStaging).expect("store");
+        store.write_pending(&passing()).expect("pending");
+        let args = probe_args();
+        let mut dryrun = binding(&args);
+        dryrun.mode = RunMode::DryRun;
+        let error = store
+            .publish_dryrun(&dryrun, &FixedHasher(HASH))
+            .expect_err("live evidence must never publish as dry-run");
+        assert!(
+            error
+                .message()
+                .contains("live evidence as a dry-run artifact"),
+            "{}",
+            error.message()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -11,7 +11,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use adpi_window::{Evidence, Outcome};
+use adpi_window::{
+    Evidence, Outcome, RunMode, EVIDENCE_DRYRUN_DIGEST_FILE, EVIDENCE_DRYRUN_FILE,
+    EVIDENCE_FINAL_DIGEST_FILE, EVIDENCE_FINAL_FILE,
+};
 use serde_json::Value;
 
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -24,7 +27,7 @@ fn temp_root() -> PathBuf {
     ))
 }
 
-fn find_final(root: &Path) -> Option<PathBuf> {
+fn find_file(root: &Path, name: &str) -> Option<PathBuf> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = std::fs::read_dir(&dir).ok()?;
@@ -32,10 +35,7 @@ fn find_final(root: &Path) -> Option<PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path
-                .file_name()
-                .is_some_and(|name| name == "evidence.final.json")
-            {
+            } else if path.file_name().is_some_and(|file| file == name) {
                 return Some(path);
             }
         }
@@ -106,10 +106,15 @@ stderr: {stderr}"
     assert_eq!(summary["config_version"], 7);
     assert_eq!(summary["restore_action"], "start");
 
-    let final_path = find_final(&output).expect("final evidence");
+    let dryrun_path = find_file(&output, EVIDENCE_DRYRUN_FILE).expect("dry-run evidence");
+    assert!(
+        find_file(&output, EVIDENCE_FINAL_FILE).is_none(),
+        "a rehearsal must never publish final evidence"
+    );
     let evidence: Evidence =
-        serde_json::from_slice(&std::fs::read(&final_path).expect("read evidence"))
+        serde_json::from_slice(&std::fs::read(&dryrun_path).expect("read evidence"))
             .expect("parse evidence");
+    assert_eq!(evidence.mode, RunMode::DryRun);
     assert_eq!(evidence.outcome, Outcome::Pass);
     assert_eq!(
         evidence.schema_version,
@@ -157,12 +162,13 @@ stderr: {stderr}"
             >= 2
     );
     // The rehearsal produced a passing artifact only after cleanup; the
-    // pending checkpoint is renamed, not left behind.
-    assert!(!final_path
-        .parent()
-        .expect("staging")
-        .join("evidence.pending.json")
-        .exists());
+    // pending checkpoint is renamed, not left behind. The dry-run digest
+    // sidecar accompanies the artifact, exactly like the final sidecar.
+    let staging = dryrun_path.parent().expect("staging");
+    assert!(!staging.join("evidence.pending.json").exists());
+    assert!(staging.join(EVIDENCE_DRYRUN_DIGEST_FILE).exists());
+    assert!(!staging.join(EVIDENCE_FINAL_FILE).exists());
+    assert!(!staging.join(EVIDENCE_FINAL_DIGEST_FILE).exists());
     let _ = std::fs::remove_dir_all(&root);
 }
 

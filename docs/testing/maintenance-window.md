@@ -141,7 +141,7 @@ elevation и любых вызовов. Это же поведение у люб
 
 ```powershell
 $env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = 'true'
-cargo build --release --locked --features live-mode -p adpi-window --bin adpi-window
+cargo build --release --locked --target x86_64-pc-windows-gnu --features live-mode -p adpi-window --bin adpi-window
 Remove-Item Env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS
 ```
 
@@ -167,7 +167,7 @@ $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ctrl).Hash.ToLowerInvarian
   sha256     = $hash
   commit     = (git rev-parse HEAD)
   branch     = "feature/task-9-phase2"
-  command    = "cargo build --release --locked --features live-mode -p adpi-window --bin adpi-window"
+  command    = "cargo build --release --locked --target x86_64-pc-windows-gnu --features live-mode -p adpi-window --bin adpi-window"
   profile    = "release"
   features   = @("live-mode")
   target     = "x86_64-pc-windows-gnu"
@@ -200,7 +200,7 @@ Remove-Item Env:ADPI_WINDOW_ALLOW_LIVE
 Dry-run проходит всю последовательность на встроенных фейках и собственном
 probe-helper (job object), включая журнал, restore и публикацию evidence;
 elevation, SCM, драйвер и сеть не затрагиваются. Успешный dry-run с
-`evidence.final.json` — предусловие живого окна.
+`evidence.dryrun.json` (`mode: dry-run`, не final) — предусловие живого окна.
 
 Гейт поведением: `--mode live` без `ADPI_WINDOW_ALLOW_LIVE=1` в этой сборке
 даёт exit 2 с требованием opt-in; в preflight-сборке тот же вызов даёт
@@ -394,8 +394,9 @@ trust anchor (`TrustAnchor`), незащищённое расположение 
 любых побочных эффектов) и `4` (окно выполнено, но outcome=fail).
 Аттестация контроллера (хеш exe против манифеста, commit манифеста против
 `--commit`) также даёт `4`, но до создания staging и любых побочных эффектов.
-Pass публикует `evidence.final.json`; fail оставляет только
-`evidence.pending.json` и никогда не публикует pass-артефакт.
+Live-pass публикует `evidence.final.json` (`mode: live`); dry-run публикует
+`evidence.dryrun.json` (`mode: dry-run`) и никогда не создаёт final; fail
+оставляет только `evidence.pending.json` и никогда не публикует pass-артефакт.
 
 Значение готовности (`ready=true`) требует одновременно: каталог
 `--output-dir` НЕ существует (preflight ничего не создаёт), запись
@@ -459,7 +460,7 @@ dry-run; они не трогают драйвер, SCM и сеть.
       (commit манифеста равен reviewed commit; код перепроверяет оба условия
       с exit 4 при расхождении).
 - [ ] `--mode dry-run` на этом же контроллере (тот же полный путь) завершился
-exit 0 и опубликовал `evidence.final.json`.
+exit 0 и опубликовал `evidence.dryrun.json` (`mode: dry-run`, не final).
 - [ ] Свежий preflight по §2.2 против merged HEAD пройден, запись сохранена
       (`preflight.json` + `preflight.exit` вне репозитория); прогон 2026-12-01
       допуском не является.
@@ -520,7 +521,7 @@ exit 0 и опубликовал `evidence.final.json`.
    по журналу и базлайну (§6, таблица): чужой драйвер — start/stop, window-created
    служба при базлайне `Absent` — verified delete после проверки пути образа;
    публикация evidence.
-6. **Pass-критерии** (все одновременно): exit 0; `evidence.final.json`;
+6. **Pass-критерии** (все одновременно): exit 0; `evidence.final.json` с `mode: live`;
    `status_before`/`status_after` — service `AdaptiveDPI`, pipeline
    `attached`, state `running`, applied `true`, одинаковая наблюдаемая
    версия конфигурации; сумма `pipeline.packets` + `pipeline.direct`
@@ -546,9 +547,13 @@ exit 0 и опубликовал `evidence.final.json`.
 
 ### 3.3 Evidence
 
-Каталог: `<output-dir>\<window-id>-<nonce>\`. Pass — `evidence.final.json`
-+ `evidence.final.json.sha256`; fail — только `evidence.pending.json`.
-Документ содержит nonce, commit, хеши, `controller_path`/`controller_sha256`/
+Каталог: `<output-dir>\<window-id>-<nonce>\`. Live-pass — `evidence.final.json`
++ `evidence.final.json.sha256` строго с `mode: live`; fail — только
+`evidence.pending.json`. Репетиция (`--mode dry-run`) при успехе публикует
+`evidence.dryrun.json` + `evidence.dryrun.json.sha256` с `mode: dry-run` и
+никогда не создаёт `evidence.final.json`: валидатор отвергает dry-run-документ
+как pass и отказывает в публикации dry-run как final (и наоборот).
+Документ содержит mode, nonce, commit, хеши, `controller_path`/`controller_sha256`/
 `controller_manifest_sha256`/`controller_manifest_commit` (commit манифеста обязан
 равняться commit документа), наблюдаемую версию конфигурации,
 filter id (если наблюдался), счётчики (`cli_commands` — все попытки, `cli_failures` —
@@ -649,3 +654,65 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
    служба при базлайне `Absent` удаляется только после проверки пути образа.
 3. Убедиться, что probe не оставил процессов: в `evidence.pending.json`
    `counters.probe_exit_code` — 0, `probe_timed_out` — false,
+   `active_processes_at_close` — 0, `total_processes` — ≥ 1. Ненулевые
+   остатки — незавершённый rollback: окно уже выполнило kill-on-close;
+   новых ручных kill вне окна не требуется, факт фиксируется в поле `failure`.
+4. Выполнить `<RESTORE_COMMAND>` для zapret.
+5. `sc.exe query <ZAPRET_SERVICE>` — компонент снова работает.
+6. `ping -n 4 1.1.1.1` и HTTPS-проверка — сеть восстановлена.
+7. Убедиться, что production-фильтр не изменён: `git diff --exit-code -- config/`
+   не показывает изменений, а текущая строка фильтра совпадает с зафиксированной
+   до окна (строка фиксируется в журнале окна до T0 вместе с `window_id`). Внутри окна `cargo test` и `cargo build` не запускаются.
+8. Записать T1 UTC (`finished_unix_ms`), сработавший порог и выполненные команды
+   в поле `failure` / отчёт окна.
+
+Во время rollback запрещено: удалять чужой драйвер WinDivert, пересоздавать
+исчезнувшую службу, перезагружать машину, менять DNS/маршруты/registry/firewall,
+отключать Defender или Secure Boot, удалять конфигурацию zapret. Удаление
+window-created службы при базлайне `Absent` после проверки пути образа — часть
+процедуры выше, а не запрещённое действие.
+
+## 7. Post-check
+
+- `sc.exe query AdaptiveDPI` — `STOPPED`, автозапуск не включён.
+- `sc.exe query WinDivert` — состояние, тип запуска и путь образа совпадают
+  с `transitions[pre_window]` (для базлайна `Absent` служба отсутствует,
+  что совпадает с `transitions[restore]` и записью `restore`).
+- Probe не оставил процессов — по полям `evidence.final.json` (`counters`):
+  `probe_exit_code` равен 0, `probe_timed_out` — false,
+  `active_processes_at_close` — 0, `total_processes` — ≥ 1.
+- Запись `restore` в `evidence.final.json`: action `none`/`start`/`stop`
+  (чужой драйвер) или `delete` (базлайн `Absent`), `restore.after` равно
+  `transitions[pre_window]`, поле `failure` отсутствует.
+- Поле `mode` в `evidence.final.json` — `live`; артефакты репетиции
+  (`evidence.dryrun.json`, `mode: dry-run`) входом post-check не являются.
+- `ping` и HTTPS проходят, записано время.
+- `git status --short` — без изменений `config/` и без новых бинарных файлов.
+- В `evidence.final.json` есть `window_id`, `started_unix_ms`/T0,
+  `finished_unix_ms`/T1 и пять переходов `transitions` с service `WinDivert`;
+  сетевые контрольные точки C0–C5 зафиксированы `ping`/HTTPS-проверками из §5.
+- В отчёте отдельно перечислены выполненные, пропущенные и отложенные шаги.
+
+## 8. Что окно доказывает и что нет
+
+Живое окно проверяет:
+
+- реальный install/start/stop/uninstall через `adpi-cli` и их JSON-отчёты;
+- привязку конвейера (`pipeline=attached`, `state=running`, `applied=true`)
+  и рост `pipeline.packets`+`pipeline.direct` между сэмплами;
+- один реальный probe в job object без оставшихся процессов;
+- возврат WinDivert в журналированное состояние: чужой драйвер — start/stop
+  без удаления чужих файлов; window-created служба при базлайне `Absent` —
+  stop+delete после проверки пути образа;
+- pass-артефакт только после завершённой очистки.
+
+Окно не доказывает:
+
+- обход конкретного DPI у провайдера;
+- корректность на пользовательском трафике;
+- отсутствие BSOD при длительной нагрузке (для этого нужен реальный soak;
+  mock synthetic accounting его не заменяет).
+
+Browser A/B не заменяет packet-level проверки. Если окно не согласовано,
+выполняется только mock synthetic accounting; driver-level performance/soak gate
+остаётся открытым.

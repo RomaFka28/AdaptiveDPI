@@ -106,6 +106,10 @@ jobs:
         run: cargo test -p adpi-window --features live-mode --test grandchild_containment --locked
       - name: Run feature-gated CLI contract tests
         run: cargo test -p adpi-window --features live-mode --test cli_contract --locked
+      - name: Run live-mode dry-run rehearsal test
+        run: cargo test -p adpi-window --features live-mode --test dry_run --locked
+      - name: Run feature-gated CLI lifecycle contract tests
+        run: cargo test -p adpi-window --features live-mode --test adpi_cli_contract --locked
       - name: Reject live-mode in a release build
         shell: pwsh
         run: |

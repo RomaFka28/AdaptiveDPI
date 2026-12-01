@@ -16,7 +16,8 @@
 //!    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, a bounded wait and job-accounting
 //!    verification;
 //! 6. restore of the journaled foreign WinDivert service (start/stop only) and
-//!    pending evidence that is renamed to final only after successful cleanup.
+//!    pending evidence that is renamed to final (live) or to the dry-run
+//!    artifact (rehearsal) only after successful cleanup.
 //!
 //! The live parse path exists only in the live-window build: the
 //! `live-mode` feature plus debug assertions (see
@@ -77,9 +78,9 @@ pub use elevation::TokenElevation;
 pub use evidence::ProtectedStaging;
 pub use evidence::{
     CliCommandRecord, Counters, Evidence, EvidenceError, EvidenceStore, InstallReportSummary,
-    JournalStep, Outcome, RunBinding, StagingFactory, Transition, CLI_COMMAND_SEQUENCE,
-    EVIDENCE_FINAL_DIGEST_FILE, EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE,
-    EVIDENCE_SCHEMA_VERSION, STATUS_COMMAND_STEP,
+    JournalStep, Outcome, RunBinding, RunMode, StagingFactory, Transition, CLI_COMMAND_SEQUENCE,
+    EVIDENCE_DRYRUN_DIGEST_FILE, EVIDENCE_DRYRUN_FILE, EVIDENCE_FINAL_DIGEST_FILE,
+    EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE, EVIDENCE_SCHEMA_VERSION, STATUS_COMMAND_STEP,
 };
 pub use hash::FileHasher;
 #[cfg(windows)]

@@ -13,7 +13,7 @@ use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
 use crate::controller::{ControllerIdentity, ControllerSource};
 use crate::evidence::{
     CliCommandRecord, Counters, Evidence, EvidenceStore, InstallReportSummary, JournalStep,
-    Outcome, RunBinding, StagingFactory, Transition, EVIDENCE_SCHEMA_VERSION,
+    Outcome, RunBinding, RunMode, StagingFactory, Transition, EVIDENCE_SCHEMA_VERSION,
 };
 use crate::hash::FileHasher;
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
@@ -541,7 +541,9 @@ pub struct LiveOutcome {
     pub staging_dir: PathBuf,
     /// Always present pending path.
     pub pending_path: PathBuf,
-    /// Final path, present only for a pass after successful cleanup.
+    /// Published artifact path, present only for a pass after successful
+    /// cleanup: the final file for a live window, the dry-run file for a
+    /// rehearsal.
     pub final_path: Option<PathBuf>,
 }
 
@@ -855,6 +857,13 @@ fn run_live_impl(
         return Err(LiveError::LiveDisabled(LIVE_DISABLED_MESSAGE.to_owned()));
     }
     parse_hex_exact(nonce, 16, "nonce").map_err(LiveError::Evidence)?;
+    // A rehearsal runs the same sequence but publishes a distinct dry-run
+    // artifact; only a live window can publish final evidence.
+    let mode = if dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Live
+    };
 
     // Dry-run never asks for elevation, hashes a real input or reads the SCM:
     // the injected ports carry the rehearsal. The live path keeps every check.
@@ -950,6 +959,7 @@ fn run_live_impl(
                 &store,
                 spec,
                 nonce,
+                mode,
                 started_unix_ms,
                 ports.clock,
                 $label,
@@ -974,6 +984,7 @@ fn run_live_impl(
         &store,
         spec,
         nonce,
+        mode,
         started_unix_ms,
         ports.clock,
         "before the first side effect",
@@ -1370,6 +1381,7 @@ fn run_live_impl(
     let mut evidence = build_evidence(
         spec,
         nonce,
+        mode,
         started_unix_ms,
         ports.clock,
         outcome,
@@ -1386,6 +1398,7 @@ fn run_live_impl(
         &controller,
     );
     let binding = RunBinding {
+        mode,
         window_id: &spec.window_id,
         nonce,
         config_version: observed_config_version,
@@ -1425,6 +1438,7 @@ fn run_live_impl(
             evidence = build_evidence(
                 spec,
                 nonce,
+                mode,
                 started_unix_ms,
                 ports.clock,
                 outcome,
@@ -1447,11 +1461,19 @@ fn run_live_impl(
         }
     };
     let final_path = if outcome == Outcome::Pass {
-        Some(
-            store
-                .publish_pass(&binding, ports.hasher)
-                .map_err(|error| LiveError::Evidence(error.to_string()))?,
-        )
+        if dry_run {
+            Some(
+                store
+                    .publish_dryrun(&binding, ports.hasher)
+                    .map_err(|error| LiveError::Evidence(error.to_string()))?,
+            )
+        } else {
+            Some(
+                store
+                    .publish_pass(&binding, ports.hasher)
+                    .map_err(|error| LiveError::Evidence(error.to_string()))?,
+            )
+        }
     } else {
         None
     };
@@ -1467,6 +1489,7 @@ fn run_live_impl(
 fn build_evidence(
     spec: &WindowSpec,
     nonce: &str,
+    mode: RunMode,
     started_unix_ms: u64,
     clock: &dyn TimeSource,
     outcome: Outcome,
@@ -1484,6 +1507,7 @@ fn build_evidence(
 ) -> Evidence {
     Evidence {
         schema_version: EVIDENCE_SCHEMA_VERSION,
+        mode,
         window_id: spec.window_id.clone(),
         nonce: nonce.to_owned(),
         commit: spec.commit.clone(),
@@ -1521,12 +1545,13 @@ fn build_evidence(
 /// The first checkpoint uses `create_new` so a reused staging tree fails
 /// closed instead of overwriting prior evidence; later checkpoints rewrite
 /// the same file. The pending file is never a pass signal: only the final
-/// rename publishes.
+/// rename (live) or the dry-run rename (rehearsal) publishes.
 #[allow(clippy::too_many_arguments)]
 fn write_progress(
     store: &EvidenceStore,
     spec: &WindowSpec,
     nonce: &str,
+    mode: RunMode,
     started_unix_ms: u64,
     clock: &dyn TimeSource,
     label: &str,
@@ -1549,6 +1574,7 @@ fn write_progress(
     let evidence = build_evidence(
         spec,
         nonce,
+        mode,
         started_unix_ms,
         clock,
         Outcome::Fail,

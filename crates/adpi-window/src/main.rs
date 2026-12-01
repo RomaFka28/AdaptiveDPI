@@ -71,16 +71,18 @@ packaging-only build rejecting live/dry-run, or no discoverable repository
 checkout), 3 (preflight read, hash or path error; untrusted verifier or
 protected root; official ZIP anchor mismatch; unprotected probe location;
 invalid install config or source), 5 (live elevation) and 4 (failed window).
-A pass publishes evidence.final.json; a failed window leaves the pending
-document only.
+A live pass publishes evidence.final.json (mode live); a dry-run pass
+publishes evidence.dryrun.json (mode dry-run), never as final; a failed
+window leaves the pending document only.
 
 All paths must be absolute, ASCII and outside the repository. The output
 directory must not exist; it is created exclusively with a protected DACL.
 The live mode
-does not build anything and never runs Cargo. Dry-run writes the same evidence
-but uses in-process fakes: it is a rehearsal, not a driver test. The probe runs in a Windows job
-object with kill-on-close; pending evidence is published as final only after
-successful cleanup. The probe must live in an admin-protected location
+does not build anything and never runs Cargo. Dry-run writes the same
+pending evidence but publishes a distinct dry-run artifact, never final,
+and uses in-process fakes: it is a rehearsal, not a driver test. The probe
+runs in a Windows job object with kill-on-close; pending evidence is
+published only after successful cleanup. The probe must live in an admin-protected location
 (owner SYSTEM/Administrators/TrustedInstaller, no operator write ACE, e.g.
 C:/Windows/System32/curl.exe) with every ancestor protected the same way;
 a user-writable probe is rejected before any side effect.
