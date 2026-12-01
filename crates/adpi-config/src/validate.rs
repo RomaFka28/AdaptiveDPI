@@ -4,14 +4,14 @@
 //! versions, unsafe MVP settings, out-of-range thresholds, an empty allowlist
 //! and domain rules that reference unknown or disabled strategies.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use adpi_model::DomainName;
 
 use crate::schema::{
-    valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig, UpdateMode,
-    UpdateSource, MVP_TCP_PORTS, SCHEMA_VERSION,
+    valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig,
+    StrategyStep, UpdateMode, UpdateSource, MVP_TCP_PORTS, SCHEMA_VERSION,
 };
 use crate::{ConfigWarning, RuleAction, StartMode};
 
@@ -52,6 +52,9 @@ pub enum ValidationCode {
     UnknownStrategyParameter,
     /// A parameter has the wrong type, an invalid value or a value out of range.
     InvalidStrategyParameter,
+    /// The typed `steps` list has an invalid shape (empty, unknown or duplicate
+    /// kind, or mixed with legacy flat parameters).
+    InvalidStrategySteps,
 }
 
 /// One rejected property of a candidate configuration.
@@ -338,20 +341,271 @@ fn validate_strategies(
             );
         }
         if valid_strategy_id(strategy.id.as_str()) {
-            match parameter_specs(strategy.id.as_str()) {
-                Some(specs) => validate_parameters(index, strategy, specs, issues, warnings),
-                None => {
-                    let mut message = format!(
-                        "strategy id {} has no registered parameter schema",
-                        strategy.id
-                    );
-                    if let Some(hint) = retired_strategy_hint(strategy.id.as_str()) {
-                        message.push_str(": ");
-                        message.push_str(hint);
+            if strategy.steps.is_some() {
+                validate_strategy_steps(index, strategy, issues, warnings);
+            } else {
+                match parameter_specs(strategy.id.as_str()) {
+                    Some(specs) => validate_parameters(index, strategy, specs, issues, warnings),
+                    None => {
+                        let mut message = format!(
+                            "strategy id {} has no registered parameter schema",
+                            strategy.id
+                        );
+                        if let Some(hint) = retired_strategy_hint(strategy.id.as_str()) {
+                            message.push_str(": ");
+                            message.push_str(hint);
+                        }
+                        push(issues, ValidationCode::UnknownStrategyId, field, message);
                     }
-                    push(issues, ValidationCode::UnknownStrategyId, field, message);
                 }
             }
+        }
+    }
+}
+
+/// Validates a composed profile expressed as typed steps.
+///
+/// A present list must contain one or two steps: at most one `fake` and at most
+/// one `split`, in any order. It cannot be combined with the legacy flat
+/// parameter table, because the two spellings would otherwise disagree about
+/// which parameters are active. Every step parameter is checked against that
+/// step's own schema, so fake parameters on the split step (and vice versa) are
+/// rejected instead of silently ignored.
+fn validate_strategy_steps(
+    index: usize,
+    strategy: &StrategyConfig,
+    issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let steps = strategy.steps.as_deref().unwrap_or_default();
+    if !strategy.parameters.is_empty() {
+        push(
+            issues,
+            ValidationCode::InvalidStrategySteps,
+            format!("strategies[{index}].parameters"),
+            format!(
+                "strategy {} mixes typed steps with legacy [strategies.parameters]; keep only one form",
+                strategy.id
+            ),
+        );
+    }
+    if steps.is_empty() {
+        push(
+            issues,
+            ValidationCode::InvalidStrategySteps,
+            format!("strategies[{index}].steps"),
+            format!(
+                "strategy {} declares an empty steps list; add a fake step, a split step or both",
+                strategy.id
+            ),
+        );
+        return;
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut fake_parameters: Option<&BTreeMap<String, toml::Value>> = None;
+    let mut has_split = false;
+    for (step_index, step) in steps.iter().enumerate() {
+        let kind_field = format!("strategies[{index}].steps[{step_index}].kind");
+        let Some(specs) = step_parameter_specs(step.kind.as_str()) else {
+            push(
+                issues,
+                ValidationCode::InvalidStrategySteps,
+                kind_field,
+                format!(
+                    "unknown step kind {:?}; expected a fake or a split step",
+                    step.kind
+                ),
+            );
+            continue;
+        };
+        if !seen.insert(step.kind.as_str()) {
+            push(
+                issues,
+                ValidationCode::InvalidStrategySteps,
+                kind_field,
+                format!(
+                    "step kind {} is declared more than once; at most one of each kind is allowed",
+                    step.kind
+                ),
+            );
+            continue;
+        }
+        if step.kind == "fake" {
+            fake_parameters = Some(&step.parameters);
+        } else {
+            has_split = true;
+        }
+        validate_step_parameters(index, step_index, strategy, step, specs, issues, warnings);
+    }
+
+    // The decoy alone only helps the first packets; without a split step the
+    // real ClientHello stays whole and a reassembling DPI keeps its SNI.
+    if !has_split {
+        if let Some(parameters) = fake_parameters {
+            let repeats = parameters
+                .get("repeats")
+                .and_then(toml::Value::as_integer)
+                .unwrap_or(1);
+            let seq_offset = parameters
+                .get("seq_offset")
+                .and_then(toml::Value::as_integer)
+                .unwrap_or(0);
+            if repeats > 1 || seq_offset > 0 {
+                warnings.push(ConfigWarning::new(
+                    "strategy.fake_tls_without_split",
+                    format!(
+                        "strategy {} enables repeats/seq_offset without a split step; the real ClientHello stays whole, so a reassembling DPI still reads its SNI",
+                        strategy.id
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_step_parameters(
+    index: usize,
+    step_index: usize,
+    strategy: &StrategyConfig,
+    step: &StrategyStep,
+    specs: &[ParameterSpec],
+    issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let prefix = format!("strategies[{index}].steps[{step_index}]");
+    for (name, value) in &step.parameters {
+        if contains_non_finite(value) {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                format!("{prefix}.{name}"),
+                format!("parameter {name} must be a finite value"),
+            );
+        }
+        if !specs.iter().any(|spec| spec.name == name) {
+            let expected: Vec<&str> = specs.iter().map(|spec| spec.name).collect();
+            push(
+                issues,
+                ValidationCode::UnknownStrategyParameter,
+                format!("{prefix}.{name}"),
+                format!(
+                    "parameter {name} is not supported by the {} step of strategy {}; expected {}",
+                    step.kind,
+                    strategy.id,
+                    expected.join(", ")
+                ),
+            );
+        }
+    }
+
+    validate_step_cross_fields(index, step_index, strategy, step, issues);
+
+    // Only split offsets need the MTU advisory; a fake step has no split.
+    let offset_kind = if step.kind == "split" {
+        "tls_split"
+    } else {
+        "tls_fake_sni"
+    };
+    for spec in specs {
+        match step.parameters.get(spec.name) {
+            None if spec.required => push(
+                issues,
+                ValidationCode::MissingStrategyParameter,
+                format!("{prefix}.{}", spec.name),
+                format!(
+                    "required parameter {} is missing for the {} step of strategy {}",
+                    spec.name, step.kind, strategy.id
+                ),
+            ),
+            None => {}
+            Some(value) => validate_parameter_value(
+                format!("{prefix}.{}", spec.name),
+                strategy.id.as_str(),
+                offset_kind,
+                spec,
+                value,
+                issues,
+                warnings,
+            ),
+        }
+    }
+}
+
+/// Applies rules that span more than one parameter of the same step.
+fn validate_step_cross_fields(
+    index: usize,
+    step_index: usize,
+    strategy: &StrategyConfig,
+    step: &StrategyStep,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let prefix = format!("strategies[{index}].steps[{step_index}]");
+    let has = |name: &str| step.parameters.contains_key(name);
+    match step.kind.as_str() {
+        "fake" if strategy.enabled => match (has("fake_host"), has("sni")) {
+            (false, false) => push(
+                issues,
+                ValidationCode::MissingStrategyParameter,
+                format!("{prefix}.fake_host"),
+                format!(
+                    "the fake step of strategy {} requires exactly one of fake_host or sni",
+                    strategy.id
+                ),
+            ),
+            (true, true) => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                format!("{prefix}.sni"),
+                "fake_host and sni are mutually exclusive; keep only one fake SNI source",
+            ),
+            _ => {}
+        },
+        "split" => {
+            let both = has("split_offset") && has("split_positions");
+            if both {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    format!("{prefix}.split_positions"),
+                    "split_offset and split_positions are mutually exclusive; keep only one split form",
+                );
+            } else if !has("split_offset") && !has("split_positions") {
+                push(
+                    issues,
+                    ValidationCode::MissingStrategyParameter,
+                    format!("{prefix}.split_offset"),
+                    format!(
+                        "the split step of strategy {} requires either split_offset or split_positions",
+                        strategy.id
+                    ),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    if has("sni") && has("rndsni") {
+        push(
+            issues,
+            ValidationCode::InvalidStrategyParameter,
+            format!("{prefix}.rndsni"),
+            "sni and rndsni are mutually exclusive; rndsni already supplies every fake name",
+        );
+    }
+    if step.kind == "split" {
+        let seqovl = step
+            .parameters
+            .get("seqovl")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(0);
+        if seqovl > 0 && !has("split_offset") && !has("split_positions") {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                format!("{prefix}.seqovl"),
+                "seqovl requires a real split (split_offset or split_positions); without one the ClientHello stays whole",
+            );
         }
     }
 }
@@ -556,6 +810,103 @@ const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
     required: true,
 }];
 
+/// Parameters accepted by one typed `fake` step.
+///
+/// The legacy `tls_fake_sni` profile may also carry split parameters; in a
+/// composed profile those belong to the `split` step, so they are reported as
+/// unknown here instead of silently disabling a parameter.
+const FAKE_STEP_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "fake_host",
+        kind: ParameterKind::Domain,
+        required: false,
+    },
+    ParameterSpec {
+        name: "sni",
+        kind: ParameterKind::Domain,
+        required: false,
+    },
+    ParameterSpec {
+        name: "ttl",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_TTL,
+        },
+        required: true,
+    },
+    ParameterSpec {
+        name: "repeats",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_REPEATS,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "seq_offset",
+        kind: ParameterKind::Integer {
+            min: 0,
+            max: FAKE_TLS_MAX_SEQ_OFFSET,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "rnd",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "dupsid",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "rndsni",
+        kind: ParameterKind::DomainList {
+            max: MAX_RNDSNI_NAMES,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_md5",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_ts_up",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "ack_offset",
+        kind: ParameterKind::SignedInteger {
+            min: -FAKE_TLS_MAX_ACK_OFFSET,
+            max: FAKE_TLS_MAX_ACK_OFFSET,
+        },
+        required: false,
+    },
+];
+
+/// Returns the parameter schema of one typed step kind.
+fn step_parameter_specs(kind: &str) -> Option<&'static [ParameterSpec]> {
+    match kind {
+        "fake" => Some(FAKE_STEP_PARAMETERS),
+        // A split step carries exactly the TLS record split parameters,
+        // including the M5 disorder/seqovl pair.
+        "split" => Some(TLS_SPLIT_PARAMETERS),
+        _ => None,
+    }
+}
+
+/// Returns the parameter names accepted by one typed strategy step kind.
+///
+/// The runtime builder uses the same list as validation, so a step parameter
+/// unknown to the validator is also rejected before it can be ignored.
+#[must_use]
+pub fn strategy_step_parameter_names(kind: &str) -> Option<Vec<&'static str>> {
+    step_parameter_specs(kind).map(|specs| specs.iter().map(|spec| spec.name).collect())
+}
+
 /// Registry of profiles implemented by the adpi-strategies crate.
 ///
 /// An id outside this list fails validation instead of being accepted and then
@@ -682,7 +1033,15 @@ fn validate_parameters(
             ),
             None => {}
             Some(value) => {
-                validate_parameter_value(index, strategy, spec, value, issues, warnings);
+                validate_parameter_value(
+                    parameter_field(index, spec.name),
+                    strategy.id.as_str(),
+                    strategy.id.as_str(),
+                    spec,
+                    value,
+                    issues,
+                    warnings,
+                );
             }
         }
     }
@@ -779,14 +1138,14 @@ fn validate_cross_field_parameters(
 }
 
 fn validate_parameter_value(
-    index: usize,
-    strategy: &StrategyConfig,
+    field: String,
+    strategy_id: &str,
+    offset_kind: &str,
     spec: &ParameterSpec,
     value: &toml::Value,
     issues: &mut Vec<ValidationIssue>,
     warnings: &mut Vec<ConfigWarning>,
 ) {
-    let field = parameter_field(index, spec.name);
     match &spec.kind {
         ParameterKind::Integer { min, max } => match value {
             toml::Value::Integer(number) => {
@@ -804,10 +1163,10 @@ fn validate_parameter_value(
                     );
                 } else if spec.name == "split_offset"
                     && u64::try_from(*number)
-                        .is_ok_and(|offset| offset > typical_split_offset_max(strategy.id.as_str()))
+                        .is_ok_and(|offset| offset > typical_split_offset_max(offset_kind))
                 {
-                    let limit = typical_split_offset_max(strategy.id.as_str());
-                    let effect = if strategy.id.as_str() == "tls_fake_sni" {
+                    let limit = typical_split_offset_max(offset_kind);
+                    let effect = if offset_kind == "tls_fake_sni" {
                         "on ordinary paths only the split is inert; the fake ClientHello copies are still emitted"
                     } else {
                         "on ordinary paths the offset is inert and the strategy falls back to direct"
@@ -815,8 +1174,7 @@ fn validate_parameter_value(
                     warnings.push(ConfigWarning::new(
                         "strategy.split_offset_above_typical_mtu",
                         format!(
-                            "strategy {} split_offset {number} exceeds the {limit}-byte limit for one ordinary 1500-byte MTU payload; {effect}",
-                            strategy.id
+                            "strategy {strategy_id} split_offset {number} exceeds the {limit}-byte limit for one ordinary 1500-byte MTU payload; {effect}"
                         ),
                     ));
                 }

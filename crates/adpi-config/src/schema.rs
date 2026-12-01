@@ -322,6 +322,12 @@ pub enum RuleAction {
     Exclude,
 }
 
+/// Parameter table of a legacy strategy profile or of one typed step.
+///
+/// Exposed so the runtime builder can share the same reader code for flat
+/// profiles and steps without depending on the `toml` crate directly.
+pub type StrategyParameters = BTreeMap<String, toml::Value>;
+
 /// One strategy profile from strategies.toml.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -336,6 +342,30 @@ pub struct StrategyConfig {
     pub cost: u32,
     /// Strategy-specific parameters passed to its transform.
     #[serde(default)]
+    pub parameters: BTreeMap<String, toml::Value>,
+    /// Typed steps of a composed profile.
+    ///
+    /// Absent for a legacy flat profile. A present list must not be empty and
+    /// cannot be combined with `parameters`; validation owns the step shape and
+    /// parameter rules so every typo is reported with the same diagnostics as a
+    /// flat profile. A legacy profile serializes without the key at all, so a
+    /// persisted snapshot stays byte-compatible with the earlier format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<StrategyStep>>,
+}
+
+/// One typed step of a composed strategy profile.
+///
+/// `kind` selects the step implementation (`fake` or `split`). Every other key
+/// belongs to that step; unknown keys are kept here so validation can report
+/// them instead of the parser rejecting the document before the field name is
+/// known.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrategyStep {
+    /// Step kind: `fake` or `split`.
+    pub kind: String,
+    /// Parameters of this step only.
+    #[serde(flatten)]
     pub parameters: BTreeMap<String, toml::Value>,
 }
 

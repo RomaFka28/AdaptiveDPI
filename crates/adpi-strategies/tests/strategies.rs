@@ -6,8 +6,8 @@ use adpi_packet::{
     tcp_checksum, PacketView, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
 use adpi_strategies::{
-    FakeTlsOptions, FakeTlsProfile, OutPacketKind, ProfileError, Strategy, StrategyProfile,
-    TcpSplitProfile, TlsRecordSplitProfile, TlsSplitPosition, TransformPlan,
+    CompositeProfile, FakeTlsOptions, FakeTlsProfile, OutPacketKind, ProfileError, Strategy,
+    StrategyProfile, TcpSplitProfile, TlsRecordSplitProfile, TlsSplitPosition, TransformPlan,
 };
 
 const SRC_IP: [u8; 4] = [203, 0, 113, 10];
@@ -2072,4 +2072,192 @@ fn desync_profiles_reject_invalid_parameters() {
     let profile = FakeTlsProfile::with_split(domain, 3, 1, 0, 1).expect("split profile");
     assert!(!profile.disorder());
     assert_eq!(profile.seqovl(), 0);
+}
+
+/// Собирает композицию из проверенных шагов.
+fn composite_strategy(
+    fake: Option<FakeTlsProfile>,
+    split: Option<TlsRecordSplitProfile>,
+) -> Strategy {
+    Strategy::new(
+        StrategyId::new("composite"),
+        StrategyProfile::Composite(
+            CompositeProfile::new(fake, split).expect("valid composite profile"),
+        ),
+    )
+}
+
+/// Fake-параметры шага без реального split.
+fn composite_fake_profile(sni: &str) -> FakeTlsProfile {
+    FakeTlsProfile::with_options(FakeTlsOptions {
+        sni: DomainName::parse(sni).expect("domain"),
+        ttl: 8,
+        repeats: 6,
+        seq_offset: 1000,
+        split_at: 0,
+        split_positions: Vec::new(),
+        disorder: false,
+        seqovl: 0,
+        rnd: true,
+        dupsid: true,
+        rndsni: vec![
+            DomainName::parse("a.example").expect("domain"),
+            DomainName::parse("b.example").expect("domain"),
+        ],
+        tcp_md5: true,
+        tcp_ts_up: true,
+        ack_offset: -5,
+    })
+    .expect("valid fake step")
+}
+
+#[test]
+fn composite_fake_and_split_is_byte_identical_to_tls_fake_sni() {
+    let flat = fake_tls_with_options(FakeTlsOptions {
+        sni: DomainName::parse("www.google.com").expect("domain"),
+        ttl: 8,
+        repeats: 6,
+        seq_offset: 1000,
+        split_at: 0,
+        split_positions: vec![TlsSplitPosition::MidSld],
+        disorder: true,
+        seqovl: 16,
+        rnd: true,
+        dupsid: true,
+        rndsni: vec![
+            DomainName::parse("a.example").expect("domain"),
+            DomainName::parse("b.example").expect("domain"),
+        ],
+        tcp_md5: true,
+        tcp_ts_up: true,
+        ack_offset: -5,
+    });
+    let split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MidSld])
+        .expect("pos")
+        .with_desync(true, 16)
+        .expect("desync");
+    let composite = composite_strategy(Some(composite_fake_profile("www.google.com")), Some(split));
+
+    let bytes = tcp_packet(&client_hello("discord.com"));
+    let addr = outbound_addr();
+    let expected = flat.apply_bytes(&bytes, &addr);
+    let actual = composite.apply_bytes(&bytes, &addr);
+
+    assert_eq!(
+        actual, expected,
+        "the composite must build the identical transform plan"
+    );
+    assert_eq!(
+        actual.fake_packets.len(),
+        6,
+        "fakes come from the fake step"
+    );
+    assert_eq!(actual.outputs.len(), 2, "outputs come from the split step");
+    assert_eq!(composite.chain(), vec!["fake", "split"]);
+}
+
+#[test]
+fn composite_split_only_matches_the_flat_split() {
+    let bytes = tcp_packet(&client_hello("discord.com"));
+    let addr = outbound_addr();
+    let profiles = [
+        TlsRecordSplitProfile::new(1).expect("numeric"),
+        TlsRecordSplitProfile::with_positions(vec![
+            TlsSplitPosition::Sni,
+            TlsSplitPosition::EndHost,
+        ])
+        .expect("positions")
+        .with_desync(true, 8)
+        .expect("desync"),
+    ];
+
+    for profile in profiles {
+        let flat = Strategy::new(
+            StrategyId::new("tls_split"),
+            StrategyProfile::TlsRecordSplit(profile.clone()),
+        );
+        let composite = composite_strategy(None, Some(profile));
+        assert_eq!(
+            composite.apply_bytes(&bytes, &addr),
+            flat.apply_bytes(&bytes, &addr)
+        );
+        assert_eq!(composite.chain(), vec!["split"]);
+    }
+}
+
+#[test]
+fn composite_fake_only_matches_the_flat_fake() {
+    let flat = fake_tls_with_options(FakeTlsOptions {
+        sni: DomainName::parse("www.google.com").expect("domain"),
+        ttl: 8,
+        repeats: 6,
+        seq_offset: 1000,
+        split_at: 0,
+        split_positions: Vec::new(),
+        disorder: false,
+        seqovl: 0,
+        rnd: true,
+        dupsid: true,
+        rndsni: vec![
+            DomainName::parse("a.example").expect("domain"),
+            DomainName::parse("b.example").expect("domain"),
+        ],
+        tcp_md5: true,
+        tcp_ts_up: true,
+        ack_offset: -5,
+    });
+    let composite = composite_strategy(Some(composite_fake_profile("www.google.com")), None);
+
+    let bytes = tcp_packet(&client_hello("discord.com"));
+    let addr = outbound_addr();
+    let expected = flat.apply_bytes(&bytes, &addr);
+    let actual = composite.apply_bytes(&bytes, &addr);
+
+    assert_eq!(actual, expected);
+    assert_eq!(actual.fake_packets.len(), 6);
+    assert_eq!(actual.outputs.len(), 1);
+    assert_eq!(actual.outputs[0].kind, OutPacketKind::Original);
+    assert_eq!(composite.chain(), vec!["fake"]);
+}
+
+#[test]
+fn composite_fails_open_without_dropping_the_original() {
+    let split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MidSld]).expect("pos");
+    let composite = composite_strategy(Some(composite_fake_profile("www.google.com")), Some(split));
+    let addr = outbound_addr();
+
+    let malformed = [0x45_u8, 0x00, 0x00, 0x40];
+    for bytes in [&malformed[..], &[][..]] {
+        let plan = composite.apply_bytes(bytes, &addr);
+        assert!(plan.is_fail_open(), "malformed input must fail open");
+        assert_eq!(plan.outputs[0].bytes, bytes);
+        assert_eq!(plan.original.bytes, bytes);
+    }
+
+    let http = tcp_packet(b"GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n");
+    assert!(composite.apply_bytes(&http, &addr).is_fail_open());
+
+    let payload = client_hello("discord.com");
+    let control = tcp_packet_with(&payload, SEQ, TCP_FLAG_SYN | TCP_FLAG_ACK);
+    let plan = composite.apply_bytes(&control, &addr);
+    assert!(plan.is_fail_open(), "control flags must fail open");
+    assert_eq!(plan.outputs[0].bytes, control);
+
+    let impostor_addr = addr.with_impostor(true);
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &impostor_addr).expect("packet");
+    assert!(composite.apply(&view).is_fail_open());
+}
+
+#[test]
+fn composite_profile_rejects_empty_and_fake_with_split() {
+    let domain = DomainName::parse("example.com").expect("domain");
+    assert!(CompositeProfile::new(None, None).is_err());
+
+    let fake_with_split = FakeTlsProfile::with_split(domain.clone(), 3, 1, 0, 1).expect("profile");
+    assert!(CompositeProfile::new(Some(fake_with_split), None).is_err());
+
+    let fake = FakeTlsProfile::new(domain, 3).expect("profile");
+    let split = TlsRecordSplitProfile::new(1).expect("profile");
+    assert!(CompositeProfile::new(Some(fake), Some(split)).is_ok());
 }

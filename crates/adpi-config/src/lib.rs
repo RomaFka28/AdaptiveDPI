@@ -22,13 +22,17 @@ pub use migrate::migrate_service_toml;
 pub use schema::{
     canonical_domain_pattern, canonical_rule_pattern, BreakerConfig, ConfigBundle, DomainRule,
     DomainsFile, FilterConfig, LimitsConfig, QueueConfig, RiskLevel, RuleAction, ServiceConfig,
-    StartMode, StrategiesFile, StrategyConfig, UpdateMode, UpdatePolicy, UpdateSource,
-    DOMAINS_FILE, MVP_TCP_PORTS, SCHEMA_VERSION, SERVICE_FILE, STRATEGIES_FILE,
+    StartMode, StrategiesFile, StrategyConfig, StrategyParameters, StrategyStep, UpdateMode,
+    UpdatePolicy, UpdateSource, DOMAINS_FILE, MVP_TCP_PORTS, SCHEMA_VERSION, SERVICE_FILE,
+    STRATEGIES_FILE,
 };
 pub use store::{
     ConfigStore, FileConfigStore, ReloadReport, SystemClock, ACTIVE_FILE_NAME, LOCK_FILE_NAME,
 };
-pub use validate::{validate_bundle, ValidationCode, ValidationError, ValidationIssue};
+pub use validate::{
+    strategy_step_parameter_names, validate_bundle, ValidationCode, ValidationError,
+    ValidationIssue,
+};
 
 /// Result type used by configuration loading, validation and persistence.
 pub type ConfigResult<T> = Result<T, ConfigError>;

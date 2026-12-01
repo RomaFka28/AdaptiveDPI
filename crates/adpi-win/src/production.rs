@@ -111,7 +111,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use adpi_config::{
-    ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig, SystemClock,
+    ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig, StrategyStep, SystemClock,
 };
 use adpi_core::rules::{DomainExclusion, RuleCandidates, RuleIndex};
 use adpi_core::selection::{
@@ -124,7 +124,8 @@ use adpi_core::{
 };
 use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 use adpi_strategies::{
-    FakeTlsOptions, Strategy, StrategyProfile, TlsRecordSplitProfile, TlsSplitPosition,
+    CompositeProfile, FakeTlsOptions, FakeTlsProfile, Strategy, StrategyProfile,
+    TlsRecordSplitProfile, TlsSplitPosition,
 };
 
 use crate::divert::{
@@ -1679,20 +1680,223 @@ fn build_strategy_registry(configs: &[StrategyConfig]) -> Result<Vec<Strategy>, 
     Ok(strategies)
 }
 
-/// Constructs one strategy from its profile parameters.
+/// Constructs one strategy from its flat parameters or typed steps.
 fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
+    if config.steps.is_some() {
+        return build_composite_strategy(config);
+    }
+    let params = ParameterSet::strategy(config);
     match config.id.as_str() {
-        "tls_split" => build_tls_record_split_strategy(config),
+        "tls_split" => build_tls_record_split_strategy(&params, config.id.clone()),
         "http_host_split" => {
-            let offset = usize_parameter(config, "split_offset")?;
+            let offset = usize_parameter(&params, "split_offset")?;
             Strategy::tcp_split(config.id.clone(), offset)
-                .map_err(|error| profile_error(config, error))
+                .map_err(|error| profile_error(&params.owner, error))
         }
-        "tls_fake_sni" => build_fake_tls_strategy(config),
+        "tls_fake_sni" => build_fake_tls_strategy(&params, config.id.clone()),
         "direct" => Ok(Strategy::direct()),
         other => Err(policy_error(format!(
             "strategy {other} is enabled in strategies.toml but this build has no implementation for it"
         ))),
+    }
+}
+
+/// Builds a composed profile from its typed steps.
+///
+/// This mirrors validation exactly: a steps list cannot be empty, cannot be
+/// combined with legacy parameters, cannot repeat a step kind, and only names
+/// parameters of the step that owns them. The builder runs on its own so a
+/// caller that skipped validation still gets a clear policy error instead of a
+/// silently ignored parameter.
+fn build_composite_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
+    if !config.parameters.is_empty() {
+        return Err(policy_error(format!(
+            "strategy {} mixes typed steps with legacy [strategies.parameters]; keep only one form",
+            config.id
+        )));
+    }
+    let steps = config.steps.as_deref().unwrap_or_default();
+    if steps.is_empty() {
+        return Err(policy_error(format!(
+            "strategy {} declares an empty steps list; add a fake step, a split step or both",
+            config.id
+        )));
+    }
+
+    let mut fake: Option<FakeTlsProfile> = None;
+    let mut split: Option<TlsRecordSplitProfile> = None;
+    for (index, step) in steps.iter().enumerate() {
+        let params = ParameterSet::step(config, step, index);
+        reject_unknown_step_parameters(&params, step.kind.as_str())?;
+        match step.kind.as_str() {
+            "fake" => {
+                if fake.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                fake = Some(build_fake_step(&params)?);
+            }
+            "split" => {
+                if split.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                split = Some(build_split_step(&params)?);
+            }
+            other => {
+                return Err(policy_error(format!(
+                    "{} has unknown step kind {other:?}; expected fake or split",
+                    params.owner
+                )));
+            }
+        }
+    }
+
+    let profile = CompositeProfile::new(fake, split)
+        .map_err(|error| profile_error(&format!("strategy {}", config.id), error))?;
+    Ok(Strategy::new(
+        config.id.clone(),
+        StrategyProfile::Composite(profile),
+    ))
+}
+
+fn duplicate_step(params: &ParameterSet<'_>) -> DataPathError {
+    policy_error(format!(
+        "{} repeats a step kind; at most one of each kind is allowed",
+        params.owner
+    ))
+}
+
+/// Rejects a step parameter that belongs to the other step or does not exist.
+///
+/// The allowed names come from the configuration validator, so the builder and
+/// validation reject the same set from one list.
+fn reject_unknown_step_parameters(
+    params: &ParameterSet<'_>,
+    kind: &str,
+) -> Result<(), DataPathError> {
+    let Some(allowed) = adpi_config::strategy_step_parameter_names(kind) else {
+        return Err(policy_error(format!(
+            "{} has unknown step kind {kind:?}; expected fake or split",
+            params.owner
+        )));
+    };
+    for name in params.parameters.keys() {
+        if !allowed.contains(&name.as_str()) {
+            return Err(policy_error(format!(
+                "{} parameter {name} is not supported by a {kind} step; expected {}",
+                params.owner,
+                allowed.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Builds the fake step. Split parameters are rejected before this function
+/// runs; the constructed profile therefore has no real split.
+fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfile, DataPathError> {
+    reject_fake_sni_conflicts(params)?;
+    let host = match optional_domain_parameter(params, "sni")? {
+        Some(sni) => sni,
+        None => domain_parameter(params, "fake_host")?,
+    };
+    let repeats = optional_integer_parameter(params, "repeats")?.unwrap_or(1);
+    let repeats = u8::try_from(repeats).map_err(|_| {
+        policy_error(format!(
+            "{} parameter repeats does not fit a byte",
+            params.owner
+        ))
+    })?;
+    let seq_offset = optional_integer_parameter(params, "seq_offset")?.unwrap_or(0);
+    let seq_offset = u32::try_from(seq_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter seq_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let ack_offset = optional_signed_integer_parameter(params, "ack_offset")?.unwrap_or(0);
+    let ack_offset = i32::try_from(ack_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter ack_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    FakeTlsProfile::with_options(FakeTlsOptions {
+        sni: host,
+        ttl: u8_parameter(params, "ttl")?,
+        repeats,
+        seq_offset,
+        split_at: 0,
+        split_positions: Vec::new(),
+        disorder: false,
+        seqovl: 0,
+        rnd: optional_boolean_parameter(params, "rnd")?,
+        dupsid: optional_boolean_parameter(params, "dupsid")?,
+        rndsni: domain_list_parameter(params, "rndsni")?,
+        tcp_md5: optional_boolean_parameter(params, "tcp_md5")?,
+        tcp_ts_up: optional_boolean_parameter(params, "tcp_ts_up")?,
+        ack_offset,
+    })
+    .map_err(|error| profile_error(&params.owner, error))
+}
+
+/// Builds the split step, including the M5 disorder/seqovl pair.
+fn build_split_step(params: &ParameterSet<'_>) -> Result<TlsRecordSplitProfile, DataPathError> {
+    let split_positions = split_positions_parameter(params, "split_positions")?;
+    let profile = if split_positions.is_empty() {
+        let offset = usize_parameter(params, "split_offset")?;
+        TlsRecordSplitProfile::new(offset)
+    } else {
+        reject_both_split_forms(params)?;
+        TlsRecordSplitProfile::with_positions(split_positions)
+    }
+    .map_err(|error| profile_error(&params.owner, error))?;
+    profile
+        .with_desync(
+            optional_boolean_parameter(params, "disorder")?,
+            seqovl_parameter(params)?,
+        )
+        .map_err(|error| profile_error(&params.owner, error))
+}
+
+fn reject_fake_sni_conflicts(params: &ParameterSet<'_>) -> Result<(), DataPathError> {
+    if params.parameters.contains_key("fake_host") && params.parameters.contains_key("sni") {
+        return Err(policy_error(format!(
+            "{} sets both fake_host and sni; keep exactly one",
+            params.owner
+        )));
+    }
+    if params.parameters.contains_key("sni") && params.parameters.contains_key("rndsni") {
+        return Err(policy_error(format!(
+            "{} sets both sni and rndsni; keep exactly one fake SNI source",
+            params.owner
+        )));
+    }
+    Ok(())
+}
+
+/// Parameter map plus the owner label used in operator-facing errors.
+///
+/// Legacy profiles read [StrategyConfig::parameters]; a composed profile reads
+/// one step's parameters. Both paths share these readers so validation and the
+/// runtime cannot drift apart.
+struct ParameterSet<'a> {
+    owner: String,
+    parameters: &'a adpi_config::StrategyParameters,
+}
+
+impl<'a> ParameterSet<'a> {
+    fn strategy(config: &'a StrategyConfig) -> Self {
+        Self {
+            owner: format!("strategy {}", config.id),
+            parameters: &config.parameters,
+        }
+    }
+
+    fn step(config: &StrategyConfig, step: &'a StrategyStep, index: usize) -> Self {
+        Self {
+            owner: format!("strategy {} step {index} ({})", config.id, step.kind),
+            parameters: &step.parameters,
+        }
     }
 }
 
@@ -1701,26 +1905,12 @@ fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
 /// `disorder` and `seqovl` map onto the profile so the builder rejects an
 /// invalid overlap exactly like validation does; defaults keep the emitted
 /// bytes identical to the earlier split.
-fn build_tls_record_split_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
-    let split_positions = split_positions_parameter(config, "split_positions")?;
-    let profile = if split_positions.is_empty() {
-        let offset = usize_parameter(config, "split_offset")?;
-        TlsRecordSplitProfile::new(offset)
-    } else {
-        reject_both_split_forms(config)?;
-        TlsRecordSplitProfile::with_positions(split_positions)
-    }
-    .map_err(|error| profile_error(config, error))?;
-    let profile = profile
-        .with_desync(
-            optional_boolean_parameter(config, "disorder")?,
-            seqovl_parameter(config)?,
-        )
-        .map_err(|error| profile_error(config, error))?;
-    Ok(Strategy::new(
-        config.id.clone(),
-        StrategyProfile::TlsRecordSplit(profile),
-    ))
+fn build_tls_record_split_strategy(
+    params: &ParameterSet<'_>,
+    id: StrategyId,
+) -> Result<Strategy, DataPathError> {
+    let profile = build_split_step(params)?;
+    Ok(Strategy::new(id, StrategyProfile::TlsRecordSplit(profile)))
 }
 
 /// Builds the fake TLS profile from every supported parameter.
@@ -1729,109 +1919,101 @@ fn build_tls_record_split_strategy(config: &StrategyConfig) -> Result<Strategy, 
 /// when semantic positions are present. The caller supplies an already
 /// validated bundle, and the mapping below fails closed instead of silently
 /// dropping a parameter this build cannot honour.
-fn build_fake_tls_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
-    if config.parameters.contains_key("fake_host") && config.parameters.contains_key("sni") {
-        return Err(policy_error(format!(
-            "strategy {} sets both fake_host and sni; keep exactly one",
-            config.id
-        )));
-    }
-    if config.parameters.contains_key("sni") && config.parameters.contains_key("rndsni") {
-        return Err(policy_error(format!(
-            "strategy {} sets both sni and rndsni; keep exactly one fake SNI source",
-            config.id
-        )));
-    }
-    let host = match optional_domain_parameter(config, "sni")? {
+fn build_fake_tls_strategy(
+    params: &ParameterSet<'_>,
+    id: StrategyId,
+) -> Result<Strategy, DataPathError> {
+    reject_fake_sni_conflicts(params)?;
+    let host = match optional_domain_parameter(params, "sni")? {
         Some(sni) => sni,
-        None => domain_parameter(config, "fake_host")?,
+        None => domain_parameter(params, "fake_host")?,
     };
-    let split_positions = split_positions_parameter(config, "split_positions")?;
+    let split_positions = split_positions_parameter(params, "split_positions")?;
     let split_at = if split_positions.is_empty() {
-        match optional_integer_parameter(config, "split_offset")? {
+        match optional_integer_parameter(params, "split_offset")? {
             Some(0) => {
                 return Err(policy_error(format!(
-                    "strategy {} parameter split_offset must be between 1 and {} when present",
-                    config.id,
+                    "{} parameter split_offset must be between 1 and {} when present",
+                    params.owner,
                     adpi_strategies::TlsRecordSplitProfile::MAX_SPLIT_AT
                 )));
             }
             Some(split_at) => usize::try_from(split_at).map_err(|_| {
                 policy_error(format!(
-                    "strategy {} parameter split_offset does not fit the platform size",
-                    config.id
+                    "{} parameter split_offset does not fit the platform size",
+                    params.owner
                 ))
             })?,
             None => 0,
         }
     } else {
-        reject_both_split_forms(config)?;
+        reject_both_split_forms(params)?;
         0
     };
-    let repeats = optional_integer_parameter(config, "repeats")?.unwrap_or(1);
-    let seq_offset = optional_integer_parameter(config, "seq_offset")?.unwrap_or(0);
+    let repeats = optional_integer_parameter(params, "repeats")?.unwrap_or(1);
+    let seq_offset = optional_integer_parameter(params, "seq_offset")?.unwrap_or(0);
     let repeats = u8::try_from(repeats).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter repeats does not fit a byte",
-            config.id
+            "{} parameter repeats does not fit a byte",
+            params.owner
         ))
     })?;
     let seq_offset = u32::try_from(seq_offset).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter seq_offset does not fit 32 bits",
-            config.id
+            "{} parameter seq_offset does not fit 32 bits",
+            params.owner
         ))
     })?;
-    let ack_offset = optional_signed_integer_parameter(config, "ack_offset")?.unwrap_or(0);
+    let ack_offset = optional_signed_integer_parameter(params, "ack_offset")?.unwrap_or(0);
     let ack_offset = i32::try_from(ack_offset).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter ack_offset does not fit 32 bits",
-            config.id
+            "{} parameter ack_offset does not fit 32 bits",
+            params.owner
         ))
     })?;
-    let seqovl = seqovl_parameter(config)?;
+    let seqovl = seqovl_parameter(params)?;
     if seqovl > 0 && split_at == 0 && split_positions.is_empty() {
         return Err(policy_error(format!(
-            "strategy {} parameter seqovl requires split_offset or split_positions",
-            config.id
+            "{} parameter seqovl requires split_offset or split_positions",
+            params.owner
         )));
     }
 
     let options = FakeTlsOptions {
         sni: host,
-        ttl: u8_parameter(config, "ttl")?,
+        ttl: u8_parameter(params, "ttl")?,
         repeats,
         seq_offset,
         split_at,
         split_positions,
-        disorder: optional_boolean_parameter(config, "disorder")?,
+        disorder: optional_boolean_parameter(params, "disorder")?,
         seqovl,
-        rnd: optional_boolean_parameter(config, "rnd")?,
-        dupsid: optional_boolean_parameter(config, "dupsid")?,
-        rndsni: domain_list_parameter(config, "rndsni")?,
-        tcp_md5: optional_boolean_parameter(config, "tcp_md5")?,
-        tcp_ts_up: optional_boolean_parameter(config, "tcp_ts_up")?,
+        rnd: optional_boolean_parameter(params, "rnd")?,
+        dupsid: optional_boolean_parameter(params, "dupsid")?,
+        rndsni: domain_list_parameter(params, "rndsni")?,
+        tcp_md5: optional_boolean_parameter(params, "tcp_md5")?,
+        tcp_ts_up: optional_boolean_parameter(params, "tcp_ts_up")?,
         ack_offset,
     };
-    Strategy::fake_tls_with_options(config.id.clone(), options)
-        .map_err(|error| profile_error(config, error))
+    Strategy::fake_tls_with_options(id, options)
+        .map_err(|error| profile_error(&params.owner, error))
 }
 
 /// Rejects a profile that names both split forms before either is used.
-fn reject_both_split_forms(config: &StrategyConfig) -> Result<(), DataPathError> {
-    if config.parameters.contains_key("split_offset")
-        && config.parameters.contains_key("split_positions")
+fn reject_both_split_forms(params: &ParameterSet<'_>) -> Result<(), DataPathError> {
+    if params.parameters.contains_key("split_offset")
+        && params.parameters.contains_key("split_positions")
     {
         return Err(policy_error(format!(
-            "strategy {} sets both split_offset and split_positions; keep exactly one",
-            config.id
+            "{} sets both split_offset and split_positions; keep exactly one",
+            params.owner
         )));
     }
     Ok(())
 }
 
-fn profile_error(config: &StrategyConfig, error: adpi_strategies::ProfileError) -> DataPathError {
-    policy_error(format!("strategy {} is invalid: {error}", config.id))
+fn profile_error(owner: &str, error: adpi_strategies::ProfileError) -> DataPathError {
+    policy_error(format!("{owner} is invalid: {error}"))
 }
 
 fn policy_error(message: impl Into<String>) -> DataPathError {
@@ -1842,68 +2024,71 @@ fn policy_error(message: impl Into<String>) -> DataPathError {
 ///
 /// Zero means "no overlap" and is the default; the profile also rejects an
 /// overlap without a real split.
-fn seqovl_parameter(config: &StrategyConfig) -> Result<usize, DataPathError> {
-    let seqovl = optional_integer_parameter(config, "seqovl")?.unwrap_or(0);
+fn seqovl_parameter(params: &ParameterSet<'_>) -> Result<usize, DataPathError> {
+    let seqovl = optional_integer_parameter(params, "seqovl")?.unwrap_or(0);
     let seqovl = usize::try_from(seqovl).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter seqovl must not be negative",
-            config.id
+            "{} parameter seqovl must not be negative",
+            params.owner
         ))
     })?;
     if seqovl > TlsRecordSplitProfile::MAX_SEQOVL {
         return Err(policy_error(format!(
-            "strategy {} parameter seqovl must be between 0 and {}",
-            config.id,
+            "{} parameter seqovl must be between 0 and {}",
+            params.owner,
             TlsRecordSplitProfile::MAX_SEQOVL
         )));
     }
     Ok(seqovl)
 }
 
-fn optional_boolean_parameter(config: &StrategyConfig, name: &str) -> Result<bool, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+fn optional_boolean_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<bool, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
         return Ok(false);
     };
     value.as_bool().ok_or_else(|| {
         policy_error(format!(
-            "strategy {} parameter {name} must be a boolean",
-            config.id
+            "{} parameter {name} must be a boolean",
+            params.owner
         ))
     })
 }
 
 fn optional_signed_integer_parameter(
-    config: &StrategyConfig,
+    params: &ParameterSet<'_>,
     name: &str,
 ) -> Result<Option<i64>, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+    let Some(value) = params.parameters.get(name) else {
         return Ok(None);
     };
     value.as_integer().map(Some).ok_or_else(|| {
         policy_error(format!(
-            "strategy {} parameter {name} must be an integer",
-            config.id
+            "{} parameter {name} must be an integer",
+            params.owner
         ))
     })
 }
 
 fn optional_domain_parameter(
-    config: &StrategyConfig,
+    params: &ParameterSet<'_>,
     name: &str,
 ) -> Result<Option<DomainName>, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+    let Some(value) = params.parameters.get(name) else {
         return Ok(None);
     };
     let Some(text) = value.as_str() else {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must be a domain string",
-            config.id
+            "{} parameter {name} must be a domain string",
+            params.owner
         )));
     };
     DomainName::parse(text).map(Some).map_err(|error| {
         policy_error(format!(
-            "strategy {} parameter {name} is not a valid domain: {error}",
-            config.id
+            "{} parameter {name} is not a valid domain: {error}",
+            params.owner
         ))
     })
 }
@@ -1912,28 +2097,28 @@ fn optional_domain_parameter(
 const MAX_RNDSNI_NAMES: usize = 8;
 
 fn domain_list_parameter(
-    config: &StrategyConfig,
+    params: &ParameterSet<'_>,
     name: &str,
 ) -> Result<Vec<DomainName>, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+    let Some(value) = params.parameters.get(name) else {
         return Ok(Vec::new());
     };
     let Some(items) = value.as_array() else {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must be an array of domains",
-            config.id
+            "{} parameter {name} must be an array of domains",
+            params.owner
         )));
     };
     if items.is_empty() {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must contain at least one domain",
-            config.id
+            "{} parameter {name} must contain at least one domain",
+            params.owner
         )));
     }
     if items.len() > MAX_RNDSNI_NAMES {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} accepts at most {MAX_RNDSNI_NAMES} domains, found {}",
-            config.id,
+            "{} parameter {name} accepts at most {MAX_RNDSNI_NAMES} domains, found {}",
+            params.owner,
             items.len()
         )));
     }
@@ -1941,14 +2126,14 @@ fn domain_list_parameter(
     for (index, item) in items.iter().enumerate() {
         let Some(text) = item.as_str() else {
             return Err(policy_error(format!(
-                "strategy {} parameter {name}[{index}] must be a domain string",
-                config.id
+                "{} parameter {name}[{index}] must be a domain string",
+                params.owner
             )));
         };
         let domain = DomainName::parse(text).map_err(|error| {
             policy_error(format!(
-                "strategy {} parameter {name}[{index}] is not a valid domain: {error}",
-                config.id
+                "{} parameter {name}[{index}] is not a valid domain: {error}",
+                params.owner
             ))
         })?;
         domains.push(domain);
@@ -1957,22 +2142,22 @@ fn domain_list_parameter(
 }
 
 fn split_positions_parameter(
-    config: &StrategyConfig,
+    params: &ParameterSet<'_>,
     name: &str,
 ) -> Result<Vec<TlsSplitPosition>, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+    let Some(value) = params.parameters.get(name) else {
         return Ok(Vec::new());
     };
     let Some(items) = value.as_array() else {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must be an array of split position names",
-            config.id
+            "{} parameter {name} must be an array of split position names",
+            params.owner
         )));
     };
     if items.is_empty() {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must list at least one split position",
-            config.id
+            "{} parameter {name} must list at least one split position",
+            params.owner
         )));
     }
     let mut positions = Vec::with_capacity(items.len());
@@ -1980,20 +2165,20 @@ fn split_positions_parameter(
     for (index, item) in items.iter().enumerate() {
         let Some(text) = item.as_str() else {
             return Err(policy_error(format!(
-                "strategy {} parameter {name}[{index}] must be a split position string",
-                config.id
+                "{} parameter {name}[{index}] must be a split position string",
+                params.owner
             )));
         };
         let Some(position) = TlsSplitPosition::from_name(text) else {
             return Err(policy_error(format!(
-                "strategy {} parameter {name}[{index}] has unknown split position {text:?}",
-                config.id
+                "{} parameter {name}[{index}] has unknown split position {text:?}",
+                params.owner
             )));
         };
         if !seen.insert(text) {
             return Err(policy_error(format!(
-                "strategy {} parameter {name}[{index}] repeats split position {text}",
-                config.id
+                "{} parameter {name}[{index}] repeats split position {text}",
+                params.owner
             )));
         }
         positions.push(position);
@@ -2002,85 +2187,85 @@ fn split_positions_parameter(
 }
 
 fn optional_integer_parameter(
-    config: &StrategyConfig,
+    params: &ParameterSet<'_>,
     name: &str,
 ) -> Result<Option<u64>, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+    let Some(value) = params.parameters.get(name) else {
         return Ok(None);
     };
     let Some(number) = value.as_integer() else {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must be an integer",
-            config.id
+            "{} parameter {name} must be an integer",
+            params.owner
         )));
     };
     let number = u64::try_from(number).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter {name} must not be negative",
-            config.id
+            "{} parameter {name} must not be negative",
+            params.owner
         ))
     })?;
     Ok(Some(number))
 }
 
-fn integer_parameter(config: &StrategyConfig, name: &str) -> Result<u64, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+fn integer_parameter(params: &ParameterSet<'_>, name: &str) -> Result<u64, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
         return Err(policy_error(format!(
-            "strategy {} is missing the required parameter {name}",
-            config.id
+            "{} is missing the required parameter {name}",
+            params.owner
         )));
     };
     let Some(number) = value.as_integer() else {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must be an integer",
-            config.id
+            "{} parameter {name} must be an integer",
+            params.owner
         )));
     };
     u64::try_from(number).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter {name} must not be negative",
-            config.id
+            "{} parameter {name} must not be negative",
+            params.owner
         ))
     })
 }
 
-fn usize_parameter(config: &StrategyConfig, name: &str) -> Result<usize, DataPathError> {
-    let value = integer_parameter(config, name)?;
+fn usize_parameter(params: &ParameterSet<'_>, name: &str) -> Result<usize, DataPathError> {
+    let value = integer_parameter(params, name)?;
     usize::try_from(value).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter {name} does not fit the platform size",
-            config.id
+            "{} parameter {name} does not fit the platform size",
+            params.owner
         ))
     })
 }
 
-fn u8_parameter(config: &StrategyConfig, name: &str) -> Result<u8, DataPathError> {
-    let value = integer_parameter(config, name)?;
+fn u8_parameter(params: &ParameterSet<'_>, name: &str) -> Result<u8, DataPathError> {
+    let value = integer_parameter(params, name)?;
     u8::try_from(value).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter {name} is larger than 255",
-            config.id
+            "{} parameter {name} is larger than 255",
+            params.owner
         ))
     })
 }
 
-fn domain_parameter(config: &StrategyConfig, name: &str) -> Result<DomainName, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+fn domain_parameter(params: &ParameterSet<'_>, name: &str) -> Result<DomainName, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
         return Err(policy_error(format!(
-            "strategy {} is missing the required parameter {name}",
-            config.id
+            "{} is missing the required parameter {name}",
+            params.owner
         )));
     };
     let Some(text) = value.as_str() else {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must be a domain string",
-            config.id
+            "{} parameter {name} must be a domain string",
+            params.owner
         )));
     };
     DomainName::parse(text).map_err(|error| {
         policy_error(format!(
-            "strategy {} parameter {name} is not a valid domain: {error}",
-            config.id
+            "{} parameter {name} is not a valid domain: {error}",
+            params.owner
         ))
     })
 }
