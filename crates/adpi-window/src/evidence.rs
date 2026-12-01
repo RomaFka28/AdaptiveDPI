@@ -42,7 +42,10 @@ use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 /// `data_entries`): a pass requires the observed install set to equal the
 /// preserved set and the observed data set to be a subset of the known
 /// data-root artifacts, with every preserved entry observed on disk.
-pub const EVIDENCE_SCHEMA_VERSION: u32 = 6;
+/// Version 7 makes `config_version` optional until a status sample is
+/// accepted, rejects product-owned names in preserved residue and lets a
+/// preserved directory explain its whole observed subtree.
+pub const EVIDENCE_SCHEMA_VERSION: u32 = 7;
 
 /// Pending evidence file name.
 pub const EVIDENCE_PENDING_FILE: &str = "evidence.pending.json";
@@ -398,6 +401,11 @@ impl CleanupObservation {
         let mut seen = BTreeSet::new();
         for name in &self.preserved_files {
             check_preserved_entry(name)?;
+            if is_product_owned_install_name(name) {
+                return Err(format!(
+                    "cleanup preserved file '{name}' is a product-owned install-root name"
+                ));
+            }
             if !seen.insert(normalize_residue(name)) {
                 return Err(format!("cleanup preserved_files repeats '{name}'"));
             }
@@ -412,6 +420,11 @@ impl CleanupObservation {
         let mut seen_install = BTreeSet::new();
         for name in &self.install_entries {
             check_residue_entry("cleanup install_entries", name)?;
+            if is_product_owned_install_name(name) {
+                return Err(format!(
+                    "cleanup install residue '{name}' is a product-owned install-root name"
+                ));
+            }
             if !seen_install.insert(normalize_residue(name)) {
                 return Err(format!("cleanup install_entries repeats '{name}'"));
             }
@@ -476,20 +489,14 @@ impl CleanupObservation {
             .map(|name| normalize_residue(name))
             .collect();
         for observed in &install {
-            if preserved.contains(observed) {
-                continue;
-            }
-            let is_parent = preserved
-                .iter()
-                .any(|name| name.starts_with(&format!("{observed}/")));
-            if !is_parent {
+            if !preserved.iter().any(|name| residue_covers(name, observed)) {
                 return Err(format!(
                     "post-cleanup install residue '{observed}' is not in preserved_files"
                 ));
             }
         }
         for name in &preserved {
-            if !install.contains(name) {
+            if !install.iter().any(|entry| residue_covers(name, entry)) {
                 return Err(format!(
                     "cleanup preserved file '{name}' was not observed under the install root"
                 ));
@@ -523,6 +530,32 @@ impl CleanupObservation {
 /// rejects empty components, so no collapsing is done here.
 fn normalize_residue(name: &str) -> String {
     name.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// Names the installer owns in the install root, mirrored from the installer's
+/// product-owned name set. A preserved foreign file may never claim one of
+/// them: that would excuse the product's own binaries, configuration and
+/// records as residue and hide an incomplete uninstall.
+fn is_product_owned_install_name(name: &str) -> bool {
+    let top_level = name.split(['\\', '/']).next().unwrap_or(name);
+    [
+        adpi_win::installer::SERVICE_BINARY_FILE,
+        adpi_win::installer::CONFIG_FILES[0],
+        adpi_win::installer::CONFIG_FILES[1],
+        adpi_win::installer::CONFIG_FILES[2],
+        adpi_win::installer::OWNER_SID_FILE,
+        adpi_win::installer::INSTALL_RECORD_FILE,
+        "windivert.json",
+    ]
+    .iter()
+    .any(|owned| top_level.eq_ignore_ascii_case(owned))
+}
+
+/// True when `a` is a directory entry explaining `b` (or vice versa): a
+/// preserved directory accounts for every observed entry below it, and a
+/// preserved file inside a directory accounts for the observed directory.
+fn residue_covers(a: &str, b: &str) -> bool {
+    a == b || b.starts_with(&format!("{a}/")) || a.starts_with(&format!("{b}/"))
 }
 
 /// Validates one preserved entry as a bounded, relative payload path.
@@ -633,9 +666,11 @@ pub struct Evidence {
     /// (the attested, reviewed commit).
     pub controller_manifest_commit: String,
     /// Configuration version **observed** in `adpi-cli status --json`.
-    /// Operator input never gates a pass: `--config-version` is an optional
-    /// expectation only, and a disagreement fails the window.
-    pub config_version: u64,
+    /// Absent until a status sample is accepted: an operator
+    /// `--config-version` is only an expectation and is never recorded as an
+    /// observation. A pass must bind the observed value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<u64>,
     /// Filter id **observed** in the status document, when the service
     /// reports one. The shipped document carries none (the live status shape
     /// has no filter id), so this is absent rather than an operator-supplied
@@ -685,8 +720,9 @@ pub struct RunBinding<'a> {
     pub window_id: &'a str,
     /// Per-run nonce.
     pub nonce: &'a str,
-    /// Configuration version observed in the accepted status document.
-    pub config_version: u64,
+    /// Configuration version observed in the accepted status document,
+    /// absent when no sample was accepted.
+    pub config_version: Option<u64>,
     /// Filter id observed in the accepted status document, when reported.
     pub filter_id: Option<&'a str>,
     /// Arguments handed to the probe.
@@ -1166,10 +1202,12 @@ impl Evidence {
             if !sample.applied {
                 return Err(invalid(format!("{label} must report applied=true")));
             }
-            if sample.config_version != self.config_version {
+            if Some(sample.config_version) != self.config_version {
                 return Err(invalid(format!(
                     "{label} config version {} does not match the run ({})",
-                    sample.config_version, self.config_version
+                    sample.config_version,
+                    self.config_version
+                        .map_or_else(|| "absent".to_owned(), |version| version.to_string())
                 )));
             }
             if sample.service != STATUS_SERVICE_NAME {
@@ -1943,7 +1981,7 @@ mod tests {
             controller_sha256: OTHER_HASH.to_owned(),
             controller_manifest_sha256: HASH.to_owned(),
             controller_manifest_commit: COMMIT.to_owned(),
-            config_version: 3,
+            config_version: Some(3),
             filter_id: Some("filter-1".to_owned()),
             probe_args: probe_args(),
             outcome: Outcome::Pass,
@@ -2008,7 +2046,7 @@ mod tests {
             mode: RunMode::Live,
             window_id: "window-1",
             nonce: NONCE,
-            config_version: 3,
+            config_version: Some(3),
             filter_id: Some("filter-1"),
             probe_args: args,
             commit: COMMIT,
@@ -2092,7 +2130,7 @@ mod tests {
                     "nonce"
                 }
                 "config_version" => {
-                    evidence.config_version = 4;
+                    evidence.config_version = Some(4);
                     "config version"
                 }
                 "filter_id" => {
@@ -2984,6 +3022,64 @@ mod tests {
             data_entries: vec!["install.json".to_owned(), "windivert.json".to_owned()],
         });
         assert!(evidence.validate().is_ok());
+    }
+
+    #[test]
+    fn product_owned_install_names_cannot_be_preserved() {
+        for name in [
+            "adpi-service.exe",
+            "service.toml",
+            "domains.toml",
+            "strategies.toml",
+            "owner.sid",
+            "install.json",
+            "windivert.json",
+        ] {
+            // Case must not smuggle a product-owned top-level name through.
+            for spelling in [name.to_owned(), name.to_uppercase()] {
+                let mut evidence = passing();
+                evidence.cleanup = Some(super::CleanupObservation {
+                    record_present: true,
+                    install_root_exists: true,
+                    data_root_exists: true,
+                    adpi_state: super::WindivertState::Absent,
+                    preserved_files: vec![spelling.clone()],
+                    install_entries: vec![spelling.clone()],
+                    data_entries: vec!["install.json".to_owned()],
+                });
+                let error = evidence.validate().expect_err("product-owned residue");
+                assert!(
+                    error.message().contains("product-owned install-root name"),
+                    "{spelling}: {error:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_preserved_directory_explains_its_observed_subtree() {
+        let mut evidence = passing();
+        evidence.cleanup = Some(super::CleanupObservation {
+            record_present: true,
+            install_root_exists: true,
+            data_root_exists: true,
+            adpi_state: super::WindivertState::Absent,
+            preserved_files: vec!["payload".to_owned()],
+            install_entries: vec!["payload/NOTICE".to_owned(), "payload/lib.dll".to_owned()],
+            data_entries: vec!["install.json".to_owned()],
+        });
+        assert!(evidence.validate().is_ok(), "{:?}", evidence.validate());
+    }
+
+    #[test]
+    fn a_pass_cannot_claim_an_absent_observed_config_version() {
+        let mut evidence = passing();
+        evidence.config_version = None;
+        assert!(evidence
+            .validate()
+            .expect_err("config version must be observed")
+            .message()
+            .contains("config version"));
     }
 
     #[test]

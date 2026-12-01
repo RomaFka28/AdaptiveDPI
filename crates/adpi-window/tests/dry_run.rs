@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use adpi_window::{
-    Evidence, Outcome, RunMode, EVIDENCE_DRYRUN_DIGEST_FILE, EVIDENCE_DRYRUN_FILE,
+    Evidence, FileHasher, Outcome, RunMode, EVIDENCE_DRYRUN_DIGEST_FILE, EVIDENCE_DRYRUN_FILE,
     EVIDENCE_FINAL_DIGEST_FILE, EVIDENCE_FINAL_FILE,
 };
 use serde_json::Value;
@@ -120,7 +120,7 @@ stderr: {stderr}"
         evidence.schema_version,
         adpi_window::EVIDENCE_SCHEMA_VERSION
     );
-    assert_eq!(evidence.config_version, 7);
+    assert_eq!(evidence.config_version, Some(7));
     assert_eq!(evidence.filter_id, None);
     assert_eq!(evidence.counters.probe_exit_code, Some(0));
     assert!(evidence.counters.total_processes >= 1);
@@ -138,10 +138,18 @@ stderr: {stderr}"
     );
     let restore = evidence.restore.as_ref().expect("restore record");
     assert_eq!(restore.action, adpi_window::RestoreAction::Start);
-    // The rehearsed controller identity is bound into the evidence and its
-    // binding: the manifest commit equals the attested run commit.
-    assert!(!evidence.controller_path.is_empty());
+    // The rehearsal names the real running controller and hashes the same
+    // executable bytes. Its manifest fields are placeholders: no staged
+    // manifest or package pin is attested by a dry run.
+    assert!(evidence.controller_path.ends_with("adpi-window.exe"));
     assert!(evidence.controller_path.is_ascii());
+    let controller = PathBuf::from(env!("CARGO_BIN_EXE_adpi-window"));
+    assert_eq!(
+        evidence.controller_sha256,
+        adpi_window::CngHasher
+            .sha256_file(&controller)
+            .expect("controller hash")
+    );
     assert_eq!(evidence.controller_sha256.len(), 64);
     assert_eq!(evidence.controller_manifest_sha256.len(), 64);
     assert_eq!(evidence.controller_manifest_commit, "01".repeat(20));

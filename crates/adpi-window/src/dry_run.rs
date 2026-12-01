@@ -17,7 +17,7 @@ use std::time::Duration;
 use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
 use crate::controller::{ControllerIdentity, ControllerSource};
 use crate::evidence::{EvidenceError, StagingFactory};
-use crate::hash::CngHasher;
+use crate::hash::{CngHasher, FileHasher};
 use crate::orchestrator::{
     run_dry_run, ElevationCheck, InstallRecordCheck, InstallRoots, LiveError, LiveOutcome, Ports,
     ResidualEntries, VerifierCheck, WallClock,
@@ -28,6 +28,7 @@ use crate::state::{
     RestoreAction, RestoreOutcome, ServiceObservation, ServiceStartType, StateReader,
     StateRestorer, WindivertState, WINDIVERT_SERVICE_NAME,
 };
+use crate::text::{display_path, is_ascii_text};
 
 /// Status configuration version used when the operator supplied no
 /// expectation; the optional `--config-version` wins so the observed binding
@@ -263,9 +264,14 @@ impl VerifierCheck for DryRunVerifier {
     }
 }
 
-/// Rehearsed controller identity: the manifest follows the run spec so
-/// the attestation gate passes without a staged manifest.
+/// Rehearsed controller identity. The executable path and SHA-256 are the
+/// real running binary, but there is no staged `hashes.json` manifest in a
+/// dry run: the manifest digest stays a placeholder and the package hashes
+/// follow the run spec, so the attestation gate is only rehearsed. Evidence
+/// must not be read as proof of a real manifest or real package pins.
 struct DryRunController {
+    path: String,
+    sha256: String,
     commit: String,
     cli_sha256: String,
     binary_sha256: String,
@@ -274,8 +280,8 @@ struct DryRunController {
 impl ControllerSource for DryRunController {
     fn identity(&self) -> Result<ControllerIdentity, String> {
         Ok(ControllerIdentity {
-            path: r"C:\Staging\adpi-window.exe".to_owned(),
-            sha256: "aa".repeat(32),
+            path: self.path.clone(),
+            sha256: self.sha256.clone(),
             manifest_sha256: "bb".repeat(32),
             manifest_commit: self.commit.clone(),
             manifest_cli_sha256: self.cli_sha256.clone(),
@@ -322,7 +328,21 @@ pub fn run(spec: &WindowSpec, nonce: &str) -> Result<LiveOutcome, LiveError> {
     let hasher = CngHasher;
     let clock = WallClock;
     let staging = DryRunStaging;
+    let executable = std::env::current_exe().map_err(|error| {
+        LiveError::Evidence(format!("cannot locate the dry-run controller: {error}"))
+    })?;
+    let path = display_path(&executable);
+    if !is_ascii_text(&path) || path.is_empty() {
+        return Err(LiveError::Evidence(
+            "the dry-run controller executable path is not ASCII text".to_owned(),
+        ));
+    }
+    let sha256 = CngHasher.sha256_file(&executable).map_err(|error| {
+        LiveError::Evidence(format!("cannot hash the dry-run controller: {error}"))
+    })?;
     let controller = DryRunController {
+        path,
+        sha256,
         commit: spec.commit.clone(),
         cli_sha256: spec.cli_sha256.clone(),
         binary_sha256: spec.binary_sha256.clone(),

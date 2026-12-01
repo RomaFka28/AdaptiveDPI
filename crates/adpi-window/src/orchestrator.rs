@@ -1096,10 +1096,10 @@ fn run_live_impl(
     let mut start_timed_out = false;
     let mut status_before: Option<StatusSnapshot> = None;
     let mut status_after: Option<StatusSnapshot> = None;
-    // Observed values, bound into evidence instead of operator inputs. The
-    // configuration version is required from the accepted status document;
-    // the filter id is bound only when the document reports one.
-    let mut observed_config_version = spec.config_version.unwrap_or(0);
+    // Observed values, bound into evidence instead of operator inputs. Both
+    // stay absent until a status sample is accepted: an operator expectation
+    // is a gate, never a substitute observation.
+    let mut observed_config_version: Option<u64> = None;
     let mut observed_filter_id: Option<String> = None;
     let mut restore_record: Option<RestoreOutcome> = None;
     let mut preserved_files: Vec<String> = Vec::new();
@@ -1350,7 +1350,7 @@ fn run_live_impl(
                 record_status_attempts(&mut commands, &mut counters, status_attempts, true);
                 match verify_status_sample(&poll.document, spec, "status before probe") {
                     None => {
-                        observed_config_version = poll.document.config_version;
+                        observed_config_version = Some(poll.document.config_version);
                         observed_filter_id = poll.document.filter_id.clone();
                         status_before = Some(poll.document);
                     }
@@ -1408,14 +1408,16 @@ fn run_live_impl(
                 record_status_attempts(&mut commands, &mut counters, status_attempts, true);
                 match verify_status_sample(&document, spec, "status after probe") {
                     None => {
-                        if document.config_version != observed_config_version {
-                            set_failure(
-                                &mut failure,
-                                format!(
-                                    "status after probe reports config version {} but the accepted before sample reported {}",
-                                    document.config_version, observed_config_version
-                                ),
-                            );
+                        if let Some(expected) = observed_config_version {
+                            if document.config_version != expected {
+                                set_failure(
+                                    &mut failure,
+                                    format!(
+                                        "status after probe reports config version {} but the accepted before sample reported {}",
+                                        document.config_version, expected
+                                    ),
+                                );
+                            }
                         }
                         if document.filter_id != observed_filter_id {
                             set_failure(
@@ -1440,7 +1442,8 @@ fn run_live_impl(
     }
     progress!("after status after probe");
 
-    if started_service || start_timed_out {
+    let stop_attempted = started_service || start_timed_out;
+    if stop_attempted {
         match run_cli(
             ports.cli,
             CliStep::Stop,
@@ -1457,17 +1460,20 @@ fn run_live_impl(
             }
             Err(step) => set_failure(&mut failure, format!("stop failed: {}", step.message)),
         }
+        // An after_stop transition is only an observation of a stop that
+        // actually ran. A window that never reached start has no stop to
+        // journal, so it must not invent a post-stop driver state.
+        read_state(
+            ports.state,
+            JournalStep::AfterStop,
+            "after stop",
+            false,
+            last_ms(&transitions),
+            ports.clock,
+            &mut transitions,
+            &mut failure,
+        );
     }
-    read_state(
-        ports.state,
-        JournalStep::AfterStop,
-        "after stop",
-        false,
-        last_ms(&transitions),
-        ports.clock,
-        &mut transitions,
-        &mut failure,
-    );
     progress!("after stop");
 
     // Never uninstall a pre-existing installation. Rollback is limited to an
@@ -1565,14 +1571,10 @@ fn run_live_impl(
     progress!("after restore");
 
     if !checkpoint_errors.is_empty() {
-        let message = format!("checkpoint writes failed: {}", checkpoint_errors.join("; "));
-        match failure.as_mut() {
-            Some(existing) => {
-                existing.push_str("; ");
-                existing.push_str(&message);
-            }
-            None => failure = Some(sanitize(&message)),
-        }
+        set_failure(
+            &mut failure,
+            format!("checkpoint writes failed: {}", checkpoint_errors.join("; ")),
+        );
     }
     let mut outcome = if failure.is_none() {
         Outcome::Pass
@@ -1628,14 +1630,7 @@ fn run_live_impl(
     let pending_path = match store.overwrite_pending(&evidence) {
         Ok(path) => path,
         Err(error) => {
-            let message = sanitize(&format!("final checkpoint: {error}"));
-            match failure.as_mut() {
-                Some(existing) => {
-                    existing.push_str("; ");
-                    existing.push_str(&message);
-                }
-                None => failure = Some(message),
-            }
+            set_failure(&mut failure, format!("final checkpoint: {error}"));
             outcome = Outcome::Fail;
             evidence = build_evidence(
                 spec,
@@ -1703,7 +1698,7 @@ fn build_evidence(
     status_after: &Option<StatusSnapshot>,
     commands: &[CliCommandRecord],
     transitions: &[Transition],
-    config_version: u64,
+    config_version: Option<u64>,
     filter_id: &Option<String>,
     restore: &Option<RestoreOutcome>,
     cleanup: &Option<CleanupObservation>,
@@ -1767,7 +1762,7 @@ fn write_progress(
     status_after: &Option<StatusSnapshot>,
     commands: &[CliCommandRecord],
     transitions: &[Transition],
-    config_version: u64,
+    config_version: Option<u64>,
     filter_id: &Option<String>,
     restore: &Option<RestoreOutcome>,
     cleanup: &Option<CleanupObservation>,
@@ -2353,14 +2348,23 @@ fn read_state(
     }
     Some(observed)
 }
+/// Appends one failure to the window's explanation. Earlier steps gate later
+/// ones with `failure.is_none()`, but cleanup (stop, uninstall, WinDivert
+/// restore and the residue read) always runs: a restore refusal or unexpected
+/// residue must never be hidden behind an earlier probe/CLI failure.
 fn set_failure(failure: &mut Option<String>, message: impl Into<String>) {
-    if failure.is_none() {
-        let message = sanitize(&message.into());
-        *failure = Some(if message.is_empty() {
-            "unspecified failure".to_owned()
-        } else {
-            message
-        });
+    let sanitized = sanitize(&message.into());
+    let message = if sanitized.is_empty() {
+        "unspecified failure".to_owned()
+    } else {
+        sanitized
+    };
+    match failure {
+        Some(existing) => {
+            existing.push_str("; ");
+            existing.push_str(&message);
+        }
+        None => *failure = Some(message),
     }
 }
 
@@ -3990,8 +3994,8 @@ mod tests {
         let before = outcome.evidence.status_before.as_ref().expect("before");
         let after = outcome.evidence.status_after.as_ref().expect("after");
         assert!(before.is_attached() && after.is_attached());
-        assert_eq!(before.config_version, outcome.evidence.config_version);
-        assert_eq!(after.config_version, outcome.evidence.config_version);
+        assert_eq!(Some(before.config_version), outcome.evidence.config_version);
+        assert_eq!(Some(after.config_version), outcome.evidence.config_version);
         assert_eq!(after.success, 10);
         assert_eq!(after.queue_drops, 1);
         assert!(outcome.staging_dir.exists());
@@ -5360,6 +5364,63 @@ mod tests {
 
     #[cfg(feature = "live-mode")]
     #[test]
+    fn probe_failure_and_restore_refusal_are_both_reported() {
+        // Cleanup always runs after a failed probe. A restore refusal must
+        // not be masked by the earlier failure: the operator needs both the
+        // probe result and the WinDivert journal to recover safely.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = FakeProbe(ProbeReport {
+            exit_code: Some(1),
+            timed_out: false,
+            killed: false,
+            leftover_processes_terminated: 0,
+            active_processes_at_close: 0,
+            total_processes: 1,
+            wall_ms: 20,
+        });
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::NotRunning),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &REFUSING_RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("probe exited with code 1"), "{failure}");
+        assert!(
+            failure.contains("did not return the journaled observation"),
+            "{failure}"
+        );
+        assert!(failure.contains("; "), "failures must be joined: {failure}");
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
     fn inputs_are_rehashed_before_first_use() {
         let output = output_dir();
         let spec = spec(output.clone());
@@ -6052,7 +6113,7 @@ mod tests {
         };
         let outcome = run_live(&window_spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
-        assert_eq!(outcome.evidence.config_version, 9);
+        assert_eq!(outcome.evidence.config_version, Some(9));
         assert_eq!(outcome.evidence.filter_id, None);
         let _ = fs::remove_dir_all(output);
 

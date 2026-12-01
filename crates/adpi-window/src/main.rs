@@ -309,7 +309,11 @@ fn map_live_error(error: LiveError) -> CliFailure {
 mod tests {
     use std::process::ExitCode;
 
-    use super::{map_live_error, preflight_exit_code, run, EXIT_NOT_READY, EXIT_USAGE};
+    use super::{map_live_error, preflight_exit_code, EXIT_NOT_READY, EXIT_USAGE};
+    // `run` is only exercised by the packaging-only rejection test below.
+    // A live-mode build accepts --mode live, so that test must not run there.
+    #[cfg(not(feature = "live-mode"))]
+    use super::run;
     use adpi_window::{
         preflight_document, run_preflight, ElevationCheck, FileHasher, InstallRecordCheck,
         InstallRoots, Mode, PreflightReport, ResidualEntries, ServiceObservation, StateReader,
@@ -496,6 +500,7 @@ mod tests {
     /// precise phase-2 message. The debug-only opt-in variable is absent
     /// here, so this is the release behavior too: no install, start,
     /// status, probe, stop or uninstall call can occur.
+    #[cfg(not(feature = "live-mode"))]
     #[test]
     fn live_is_rejected_before_any_side_effect() {
         let dir =

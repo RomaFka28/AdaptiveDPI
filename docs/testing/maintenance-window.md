@@ -213,6 +213,15 @@ Dry-run проходит всю последовательность на вст
 probe-helper (job object), включая журнал, restore и публикацию evidence;
 elevation, SCM, драйвер и сеть не затрагиваются. Успешный dry-run с
 `evidence.dryrun.json` (`mode: dry-run`, не final) — предусловие живого окна.
+
+Dry-run связывает в evidence реальные путь и SHA-256 запущенного `current_exe`,
+но настоящего staged-манифеста `hashes.json` в репетиции нет: дайджест
+манифеста — фиктивный заполнитель, а хеши CLI и бинарника в манифесте
+повторяют аргументы запуска. Проверки пина в dry-run лишь репетируются
+структурно и **не доказывают** подлинность staged-пакета, commit манифеста
+или совпадение пакетных хешей; эти проверки выполняются только живым окном
+по §2.1/§2.2. `evidence.dryrun.json` поэтому не является аттестацией бинаря
+и не заменяет свежий preflight против merged HEAD.
 Dry-run и live используют два разных свежих `--output-dir`: dry-run пишет в
 `<fresh-dry-run>`, live — в другой `<fresh-live>`; дерево dry-run никогда не
 переиспользуется для live (повторный `--output-dir` отклоняется staging
@@ -588,8 +597,28 @@ install-отчёт, оба status-сэмпла,
 каждую CLI-команду с exit code и потоками, probe-аргументы, пять
 переходов журнала с именем службы, restore-запись и блок `cleanup`
 (post-cleanup наблюдение: `adpi_state`, `record_present`, `install_root_exists`,
-`data_root_exists`, `preserved_files`). Журнал restore при
-отказе печатается в `failure` целиком. Рост `pipeline.packets` +
+`data_root_exists`, `preserved_files`, а также наблюдаемые списки
+`install_entries` и `data_entries`). Журнал restore при
+отказе печатается в `failure` целиком; все накопленные причины
+(сбой шага, отказ restore, остаток после очистки) соединяются в `failure`
+через `; ` и ни одна не затирает другую.
+
+`install_entries` — наблюдённые после uninstall записи под install root
+(относительные пути, включая каталоги); `data_entries` — наблюдённые записи
+под data root. Правила сверки (единый гейт `CleanupObservation::check`, он же
+используется pass-shape): пустой `preserved_files` требует false у всех трёх
+флагов и пустых обоих списков; непустой `preserved_files` требует true у
+`record_present`, `install_root_exists`, `data_root_exists`, чтобы каждый
+элемент `install_entries` объяснялся сохранённым элементом (ровно, как
+подчиненный запись сохранённого каталога или как родительский каталог
+сохранённого файла), каждый сохранённый элемент был виден под
+install root, а `data_entries` был подмножеством `{install.json,
+windivert.json}` и содержал `install.json`. Сохранённый каталог объясняет
+всё своё поддерево. Имя верхнего уровня, принадлежащее продукту
+(`adpi-service.exe`, `service.toml`, `domains.toml`, `strategies.toml`,
+`owner.sid`, `install.json`, `windivert.json`, без учёта регистра), не может
+быть сохранено как чужой файл или наблюдено как остаток: отчёт uninstall,
+называющий такой файл, даёт fail-closed. Рост `pipeline.packets` +
 `pipeline.direct` между сэмплами — необходимое, но не причинное условие:
 дельта не доказывает, что трафик создал зонд; фоновый трафик между сэмплами
 тоже даёт рост.
@@ -744,17 +773,25 @@ window-created службы при базлайне `Absent` после пров
 - Блок `cleanup` в `evidence.final.json`: `adpi_state` равен `absent`
   (служба AdaptiveDPI перечитана после uninstall/restore; `STOPPED`/`RUNNING`
   — fail, а не признак частичного успеха). При пустом `preserved_files`
-  `record_present`, `install_root_exists` и `data_root_exists` — false.
+  `record_present`, `install_root_exists` и `data_root_exists` — false, а
+  списки `install_entries` и `data_entries` пусты.
   При непустом `preserved_files` каждый элемент — ограниченный относительный
   путь внутри install root (не абсолютный, без диска, `..`, пустых компонентов
   и повторов; не больше 64 записей и 260 байт на путь), и одновременно true
   `record_present`, `install_root_exists` и `data_root_exists`: запись и
-  оба корня остаются только как объяснённое сохранение. Любая другая
-  комбинация — fail-closed, а не pass. Проверка выполняется чтением через
-  порты install-record и service state после uninstall/restore; ручная
-  проверка — `sc.exe query AdaptiveDPI` (служба не установлена) плюс
-  отсутствие обоих корней продукта, если отчёт uninstall не перечисляет
-  сохранённые файлы.
+  оба корня остаются только как объяснённое сохранение. Имя верхнего уровня
+  продукта (`adpi-service.exe`, три TOML, `owner.sid`, `install.json`,
+  `windivert.json`, без учёта регистра) сохранённым или изменённым чужим файлом
+  не считается — такой отчёт fail-closed. Список `install_entries` обязан
+  совпадать с `preserved_files` как множество: сохранённый каталог объясняет
+  всё своё поддерево, а сохранённый вложенный файл — родительский каталог.
+  Список `data_entries` — подмножество `{install.json, windivert.json}`,
+  обязательно содержащее `install.json`; любые другие записи data root —
+  fail-closed. Любая другая комбинация — fail-closed, а не pass. Проверка
+  выполняется чтением через порты install-record и service state после
+  uninstall/restore; ручная проверка — `sc.exe query AdaptiveDPI` (служба не
+  установлена) плюс отсутствие обоих корней продукта, если отчёт uninstall не
+  перечисляет сохранённые файлы.
 - В отчёте отдельно перечислены выполненные, пропущенные и отложенные шаги.
 
 ## 8. Что окно доказывает и что нет
