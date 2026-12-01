@@ -136,6 +136,7 @@ jobs:
           if (-not (Select-String -Path live-mode-release.log -Pattern 'live-mode is a test-only feature' -Quiet)) {
             throw 'release --features live-mode must fail with the packaging compile_error! message'
           }
+          $global:LASTEXITCODE = 0
           Write-Output 'release --features live-mode rejected as expected (exit 101)'
 
   build-gnu:
