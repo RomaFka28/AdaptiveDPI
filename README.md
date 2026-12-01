@@ -1,6 +1,6 @@
 # AdaptiveDPI
 
-Служба Windows, которая перехватывает исходящий TCP-трафик через WinDivert и обходит DPI-блокировки по SNI на уровне пакетов — без VPN, прокси и сторонних серверов.
+Служба Windows, которая перехватывает исходящий TCP-трафик (и, по желанию, UDP/443 для QUIC) через WinDivert и обходит DPI-блокировки по SNI на уровне пакетов — без VPN, прокси и сторонних серверов.
 
 Репозиторий содержит рабочий data path, службу под LocalSystem, CLI, версионированную конфигурацию, детерминированные тесты и контролируемое live-окно с evidence. Релизный канал намеренно заблокирован: сборка не подписана, публикация запрещена.
 
@@ -9,7 +9,8 @@
 - **Data path**: реализован и проверен в живом окне — install → start → attached → преобразование трафика → probe → stop → uninstall.
 - **Обход DPI**: подтверждён на тестовом провайдере для `discord.com`, `www.youtube.com` и `x.com` (HTTP 200 через фильтр).
 - **Release**: BLOCKED. Пакет unsigned, release public key не запинен, `adpi-cli update` отключён.
-- **Ограничения**: только IPv4 TCP 80/443; селектор понимает точные имена доменов; поддерживаемые стратегии — `tls_split`, `tls_fake_sni` (с повторами, сдвигом sequence и split реального ClientHello), `http_host_split`.
+- **Вехи M0–M7**: безопасный uninstall с выгрузкой драйвера, стратегии v2 (семантические позиции сплита, модификаторы фейка, fooling), ограниченный активный подбор, суффиксные и IPv4 CIDR-правила, multidisorder и seqovl, композиция шагов, отсечение по числу пакетов и MSS-сегментация.
+- **Ограничения**: IPv4; TCP 80/443 по умолчанию, UDP/443 (QUIC) — опциональный контур; поддерживаемые стратегии — `tls_split`, `tls_fake_sni` (с повторами, сдвигом sequence, модификаторами фейка, fooling и split реального ClientHello), `http_host_split` и композиция `steps`.
 
 Проверенный результат на тестовом ISP (штатный конфиг, фильтр активен):
 
@@ -96,21 +97,54 @@ $env:ADPI_WINDIVERT_VERIFIER = 'C:\path\to\package\verify-windivert-package.ps1'
 
 Три файла в `%ProgramData%\AdaptiveDPI`:
 
-- `service.toml` — фильтр (IPv4/IPv6, TCP/UDP, порты), очередь, лимиты, breaker.
-- `domains.toml` — правила доменов. Шаблон — точное имя; `*.suffix` селектор не представляет и оставляет direct. Исключения важнее разрешений.
+- `service.toml` — фильтр (IPv4/IPv6, TCP/UDP, порты), очередь, лимиты, breaker, опциональная секция `[quic]`.
+- `domains.toml` — правила доменов: точное имя, `*.suffix` и IPv4 CIDR. Неподдерживаемые шаблоны попадают в `skipped_rules` и остаются direct. Исключения важнее разрешений.
 - `strategies.toml` — каталог стратегий и их параметры.
 
-Параметры `tls_fake_sni`:
+Параметры `tls_fake_sni` (плоская форма):
 
 | Параметр | Смысл |
 |----------|-------|
-| `fake_host` | SNI поддельного ClientHello |
+| `fake_host` / `sni` | SNI поддельного ClientHello (явный `sni` важнее `fake_host`) |
 | `ttl` | TTL подделки (1..8). Низкий TTL не даёт ей дойти до сервера |
 | `repeats` | число копий (1..8) |
 | `seq_offset` | на сколько байт назад от начала сегмента поставить подделку (0..65535) |
 | `split_offset` | дополнительно разрезать настоящий ClientHello (1..16384) |
+| `split_positions` | семантические позиции сплита: `sni`, `midsld`, `endhost` (до 8, взаимоисключимо с `split_offset`) |
+| `disorder`, `seqovl` | отправка фрагментов не по порядку и перекрытие sequence (только вместе со split) |
+| `dupsid`, `rndsni`, `rnd` | модификаторы фейка: копия session id, ротация SNI, случайные поля |
+| `tcp_md5`, `tcp_ts_up`, `ack_offset` | fooling: опция TCP-MD5, поднятый timestamp, сдвиг ACK |
 
-Изменения применяются горячо:
+Профиль можно выразить композицией шагов вместо одного enum:
+
+```toml
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 8
+repeats = 6
+seq_offset = 1000
+
+[[strategies.steps]]
+kind = "split"
+split_offset = 1
+```
+
+Лимит `[limits] max_data_packets` (по умолчанию 0 — выключено) прекращает
+инспекцию «осевшего» потока после N клиентских пакетов с данными: дальнейшие
+пакеты идут direct без классификации и преобразования. Включать только после
+живой проверки, что обход не теряется.
+
+Изменения политики применяются горячо, но фильтр WinDivert и длина очереди
+собираются при открытии адаптера: если меняются `[filter]`, полный opt-in QUIC
+или `[queue].capacity`, `config apply` вернёт warning
+`capture.restart_required` и потребуется перезапуск службы.
 
 ```powershell
 .\adpi-cli.exe config validate .\config
@@ -127,10 +161,11 @@ $env:ADPI_WINDIVERT_VERIFIER = 'C:\path\to\package\verify-windivert-package.ps1'
 
 ## Ограничения
 
-- UDP/QUIC не фильтруется: браузерный YouTube может идти по UDP/443 мимо службы.
-- Селектор поддерживает только точные домены; поддомены перечисляются вручную.
+- UDP/443 (QUIC) по умолчанию не фильтруется. Контур включается только полной секцией `[quic]` и флагами `udp`/`quic`; оригинальная датаграмма никогда не мутируется, добавляется только fake Initial. Фильтр собирается при открытии адаптера, поэтому включение или выключение требует перезапуска службы (`capture.restart_required`).
+- Селектор понимает точные имена, `*.suffix` и IPv4 CIDR; остальные шаблоны остаются direct и видны в `skipped_rules`.
 - `tls_fake_sni` рассчитан на первый ClientHello потока в одном сегменте. Если ClientHello собран из нескольких сегментов (например, с post-quantum key share), эта стратегия уходит direct; пересобранный хвост может разрезать `tcp_split`, но без подделки SNI.
-- `adpi-cli uninstall` падает, если драйвер WinDivert загружен (Win32 error 5); в live-панели драйвер останавливается перед удалением.
+- `adpi-cli uninstall` останавливает и удаляет принадлежащую продукту службу драйвера WinDivert перед удалением файлов; чужой драйвер (например, от zapret) не трогается.
+- Активный подбор и смена стратегий выполняются только при явно включённом `auto_switch`; по умолчанию выключены.
 - Task 16 (release key/custody) и Task 17 (публикация) остаются заблокированными.
 
 ## Документация
@@ -139,7 +174,7 @@ $env:ADPI_WINDIVERT_VERIFIER = 'C:\path\to\package\verify-windivert-package.ps1'
 - [Решения](docs/decisions.md) и [ADR по WinDivert](docs/adr/0001-windivert-binding.md)
 - [Безопасность](docs/security-review.md), [rollback](docs/rollback.md), [recovery](docs/config-recovery.md)
 - [Live runbook](docs/testing/live-runbook.md) и [окно обслуживания](docs/testing/maintenance-window.md)
-- [Backlog](docs/backlog.md): активный подбор стратегий, UDP/QUIC, IP-наборы, стратегии v2
+- [Backlog](docs/backlog.md): что закрыто в M0–M7 и что осталось за рамками
 
 ## Лицензия
 

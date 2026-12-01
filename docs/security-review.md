@@ -41,7 +41,9 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 ## Fail-open и границы мутации
 
 - Неизвестный домен, malformed packet, IP-литерал и исключённый трафик идут direct.
-- MVP изменяет только IPv4 TCP 80/443; UDP, QUIC, IPv6 и игровой трафик не изменяются.
+- По умолчанию изменяется только IPv4 TCP 80/443. Опциональный QUIC-контур (полный opt-in) не мутирует UDP: он отправляет отдельный синтетический fake Initial и оставляет оригинальную датаграмму байт-в-байт. IPv6 и игровой трафик не изменяются.
+- Фильтр WinDivert и длина очереди фиксируются при открытии адаптера; apply, меняющий capture, предупреждает `capture.restart_required`, но не расширяет захват молча.
+- Ограниченный активный подбор работает только на реальных новых потоках, имеет бюджет попыток и по умолчанию выключен.
 - Ошибка парсинга, стратегии, controller или sink не должна ронять соединение; паника учитывается в fail-open metrics/audit.
 - `pipeline.direct` считает только успешно доставленные direct-пакеты; `pipeline.fail_open` считает попытки, `pipeline.fail_open.failed` — неудачный fallback.
 - Непрерывный TLS ClientHello может быть преобразован только TCP split последнего фрагмента; `split_at` отсчитывается от начала ClientHello и должен попадать внутрь tail. Успех отмечается `strategy_applied_reassembled_tail`.

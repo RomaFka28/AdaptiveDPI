@@ -39,11 +39,11 @@ AdaptiveDPI работает как выборочный DPI-менеджер:
 ## 4. MVP scope
 
 - Windows 10/11 x64.
-- Только IPv4 TCP 80/443. UDP, QUIC и IPv6 в MVP исключены.
+- IPv4; TCP 80/443 по умолчанию. UDP/443 (QUIC) — опциональный контур, включается только полным opt-in; IPv6 исключён.
 - Служба demand start, без автозапуска.
 - Пользовательский интерфейс — CLI без tray/GUI.
 - TLS ClientHello SNI и HTTP/1.1 Host.
-- Фиксированный набор из 3–4 стратегий.
+- Стратегии из конфигурации: `tls_split`, `tls_fake_sni`, `http_host_split` и типизированная композиция шагов.
 - Domain rule engine, исключения, flow table.
 - Fail-open при ошибках и остановке сервиса.
 - Локальный CLI и Windows-служба.
@@ -57,7 +57,7 @@ AdaptiveDPI работает как выборочный DPI-менеджер:
 - VPN, TUN, удалённые proxy и шифрование всего трафика.
 - Обход IP-блокировок.
 - Расшифровка TLS и подмена сертификатов.
-- UDP, QUIC и IPv6 в MVP. Парсер UDP используется только для распознавания и exclusion-тестов; мутации UDP запрещены.
+- Произвольный UDP и IPv6. Парсер UDP используется для распознавания; мутации UDP не выполняются: opt-in QUIC-контур добавляет отдельный fake Initial, а оригинальная датаграмма всегда остаётся неизменной.
 - Per-process правила на сетевом слое WinDivert.
 - Самообучение и ML в MVP.
 - macOS, Linux и Android как пользовательские платформы.
@@ -69,7 +69,7 @@ AdaptiveDPI работает как выборочный DPI-менеджер:
 ### 6.1 Workspace
 
 - adpi-model — идентификаторы, домены, flow key, события.
-- adpi-packet — парсинг IP/TCP/UDP/DNS/TLS/HTTP и преобразование только IP/TCP. UDP не мутируется.
+- adpi-packet — парсинг IP/TCP/UDP/DNS/TLS/HTTP и преобразование только IP/TCP. UDP не мутируется: QUIC-контур отправляет синтетический fake Initial, оригинал не меняется.
 - adpi-core — классификация, политика, scoring, breaker, controller.
 - adpi-strategies — чистые стратегии преобразования пакетов.
 - adpi-config — версионированная конфигурация и atomic apply.
@@ -154,6 +154,8 @@ WinDivert по умолчанию удаляет перехваченный па
 - домен не находится в quarantine;
 - глобальный breaker разрешает работу.
 
+Ограниченный активный подбор выполняет только реальные новые потоки: у кандидатов есть бюджет попыток и таймаут на домен, проигравшие уходят в quarantine, а причина последней смены видна в status. Конвергенция ограничена числом попыток; при выключенном auto_switch поведение остаётся прежним.
+
 После серии отказов стратегия временно отключается. При глобальной деградации все домены переводятся в direct.
 
 ## 8. Метрики
@@ -164,7 +166,7 @@ WinDivert по умолчанию удаляет перехваченный па
 - прирост handshake latency p50 ≤5 ms, p95 ≤20 ms;
 - fail-open ≤500 ms после остановки процесса;
 - неизвестный трафик — 0 изменённых пакетов;
-- UDP — 0 изменённых пакетов в MVP;
+- UDP — 0 изменённых пакетов; при opt-in QUIC добавляется fake Initial, оригинал не меняется;
 - не более 6 переключений на домен в час;
 - cooldown не менее 60 секунд;
 - 0 BSOD в soak-тесте.
@@ -179,7 +181,10 @@ WinDivert по умолчанию удаляет перехваченный па
 - `pipeline.reassembly.abandoned` — flow-level счётчик незавершённых/брошенных пересборок без packet decision; каждая пересборка учитывается один раз при TTL, shutdown или reuse и не входит в `pipeline.fail_open` или `adapter.fail_open`;
 - `pipeline.fail_open.policy_panic`, `pipeline.fail_open.policy_key_mismatch`, `pipeline.fail_open.transform_panic` — запаниковал policy controller, IP-решение относится к другому адресу или запаниковала стратегия;
 - `pipeline.fail_open.failed` — попытка fail-open, в которой оригинал не удалось доставить;
-- `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open.
+- `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open;
+- `pipeline.fast_direct` — пакеты «осевшего» потока после лимита `max_data_packets`, доставленные без классификации и преобразования;
+- `pipeline.fail_open.segmentation` — план не удалось уложить в MSS потока, пакет ушёл direct;
+- `pipeline.udp.captured`, `pipeline.udp.initial`, `pipeline.udp.transformed`, `pipeline.udp.fake_sent`, `pipeline.udp.fail_open` — opt-in QUIC-контур: захват, распознанный Initial, пары fake+оригинал, отправленные фейки и датаграммы, ушедшие direct.
 
 Аудит-записи получают `timestamp_ms` из wall clock. Значение `0` — существующий
 sentinel «время неизвестно»: pipeline пишет его, когда clock паникует, вместо
@@ -193,7 +198,7 @@ sentinel «время неизвестно»: pipeline пишет его, ког
 - Property-тест подтверждает fail-open для всех классов ошибок.
 - Mock/replay матрица покрывает IPv4, SNI, Host, malformed packet, retransmission, duplicate и out-of-order.
 - В согласованном WinDivert-окне синтетическая проверка подтверждает, что остановка сервиса и падение адаптера не оставляют сеть без связи.
-- UDP и игровые порты не изменяются.
+- Игровые порты и UDP вне opt-in QUIC не изменяются.
 - Конфигурация валидируется до активации и откатывается атомарно.
 - Сервис и named pipe проходят SCM/ACL тесты в согласованном окне.
 - WinDivert не загружается на hosted CI и не загружается на основной машине вне явно согласованного окна.
@@ -218,7 +223,7 @@ Browser-проверка подтверждает только доступно�
 - IP-блокировки не обходятся.
 - ECH может скрыть SNI.
 - DoH и DNS-подмена осложняют классификацию.
-- QUIC требует отдельного UDP-контура.
+- QUIC-контур опционален: включается только полным opt-in и требует перезапуска службы, потому что фильтр WinDivert собирается при открытии адаптера.
 - Сигналы RST/retrans/timeout косвенные и могут давать ложные срабатывания.
 - Для одного непрерывного TLS ClientHello разрешён TCP split только последнего фрагмента. `split_at` остаётся относительным к началу ClientHello и должен находиться внутри последнего фрагмента; уже отправленный префикс не переписывается и не отправляется повторно. Успешный tail split отмечается аудитом `strategy_applied_reassembled_tail`.
 - Перестановки, повторы, перекрытия, gaps, несколько TLS-записей, HTTP-пересборка, неподдерживаемые стратегии и split point вне последнего фрагмента уходят direct. Для пакета с известным доменом это packet-level `pipeline.fail_open.reassembled`; split point в уже отправленном префиксе имеет причину `transform_unavailable_reassembled_prefix`.

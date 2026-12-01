@@ -14,6 +14,9 @@ ports = [80, 443]
 
 # Захват QUIC выключен. Включение требует одновременно udp = true,
 # quic = true и секции [quic]; неполная комбинация отклоняется валидацией.
+# Фильтр WinDivert строится при открытии адаптера, поэтому после включения
+# или выключения config apply вернёт warning capture.restart_required и
+# попросит перезапустить службу.
 # [quic]
 # enabled = true
 #
@@ -23,6 +26,8 @@ ports = [80, 443]
 # repeats = 1
 
 [queue]
+# Длина очереди WinDivert фиксируется при открытии адаптера: изменение
+# capacity тоже требует перезапуска службы (capture.restart_required).
 capacity = 4096
 batch_size = 64
 max_wait_micros = 2000
