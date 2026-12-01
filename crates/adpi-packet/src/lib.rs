@@ -18,6 +18,7 @@
 pub mod checksum;
 pub mod http;
 pub mod ip;
+pub mod quic_crypto;
 pub mod tcp;
 pub mod tls;
 pub mod udp;
