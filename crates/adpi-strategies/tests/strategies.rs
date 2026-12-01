@@ -486,6 +486,45 @@ fn fake_tls_keeps_original_and_adds_impostor() {
 }
 
 #[test]
+fn fake_tls_with_seq_offset_repeats_and_keeps_ttl() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+
+    let strategy = Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_fooling(
+                DomainName::parse("www.google.com").expect("domain"),
+                3,
+                6,
+                1000,
+            )
+            .expect("profile"),
+        ),
+    );
+    let plan = strategy.apply(&view);
+
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.fake_packets.len(), 6);
+    for fake in &plan.fake_packets {
+        assert_eq!(fake.kind, OutPacketKind::Fake);
+        assert!(fake.impostor);
+        assert_valid_checksums(&fake.bytes);
+        assert_eq!(
+            fake.bytes[8],
+            view.ipv4().ttl,
+            "an out-of-window fake keeps the original TTL"
+        );
+        let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+        assert_eq!(
+            fake_view.tcp().expect("tcp").header.seq,
+            SEQ.wrapping_add(1000)
+        );
+    }
+}
+
+#[test]
 fn fake_tls_preserves_ip_and_tcp_options() {
     let payload = client_hello("youtube.com");
     // ACK-only input proves the fake forces PSH|ACK instead of copying the

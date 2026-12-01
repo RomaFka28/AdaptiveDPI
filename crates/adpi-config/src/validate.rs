@@ -355,6 +355,8 @@ fn validate_strategies(
 const TLS_RECORD_SPLIT_MAX: u64 = 16_384;
 const TCP_SPLIT_MAX: u64 = 65_495;
 const FAKE_TLS_MAX_TTL: u64 = 8;
+const FAKE_TLS_MAX_REPEATS: u64 = 8;
+const FAKE_TLS_MAX_SEQ_OFFSET: u64 = 65_535;
 /// Split offsets above the payload of one ordinary 1500-byte IPv4 frame are
 /// accepted, because a large ClientHello or HTTP head can exceed it, but on
 /// normal paths the profile never sees that much data and falls back to direct.
@@ -413,6 +415,22 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
             max: FAKE_TLS_MAX_TTL,
         },
         required: true,
+    },
+    ParameterSpec {
+        name: "repeats",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_REPEATS,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "seq_offset",
+        kind: ParameterKind::Integer {
+            min: 0,
+            max: FAKE_TLS_MAX_SEQ_OFFSET,
+        },
+        required: false,
     },
 ];
 

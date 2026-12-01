@@ -1631,7 +1631,21 @@ fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
         "tls_fake_sni" => {
             let host = domain_parameter(config, "fake_host")?;
             let ttl = u8_parameter(config, "ttl")?;
-            Strategy::fake_tls(config.id.clone(), host, ttl)
+            let repeats = optional_integer_parameter(config, "repeats")?.unwrap_or(1);
+            let seq_offset = optional_integer_parameter(config, "seq_offset")?.unwrap_or(0);
+            let repeats = u8::try_from(repeats).map_err(|_| {
+                policy_error(format!(
+                    "strategy {} parameter repeats does not fit a byte",
+                    config.id
+                ))
+            })?;
+            let seq_offset = u32::try_from(seq_offset).map_err(|_| {
+                policy_error(format!(
+                    "strategy {} parameter seq_offset does not fit 32 bits",
+                    config.id
+                ))
+            })?;
+            Strategy::fake_tls_with_fooling(config.id.clone(), host, ttl, repeats, seq_offset)
                 .map_err(|error| profile_error(config, error))
         }
         "direct" => Ok(Strategy::direct()),
@@ -1647,6 +1661,28 @@ fn profile_error(config: &StrategyConfig, error: adpi_strategies::ProfileError) 
 
 fn policy_error(message: impl Into<String>) -> DataPathError {
     DataPathError::Policy(message.into())
+}
+
+fn optional_integer_parameter(
+    config: &StrategyConfig,
+    name: &str,
+) -> Result<Option<u64>, DataPathError> {
+    let Some(value) = config.parameters.get(name) else {
+        return Ok(None);
+    };
+    let Some(number) = value.as_integer() else {
+        return Err(policy_error(format!(
+            "strategy {} parameter {name} must be an integer",
+            config.id
+        )));
+    };
+    let number = u64::try_from(number).map_err(|_| {
+        policy_error(format!(
+            "strategy {} parameter {name} must not be negative",
+            config.id
+        ))
+    })?;
+    Ok(Some(number))
 }
 
 fn integer_parameter(config: &StrategyConfig, name: &str) -> Result<u64, DataPathError> {

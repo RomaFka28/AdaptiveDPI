@@ -40,6 +40,12 @@ pub enum ProfileError {
     ZeroTtl,
     /// TTL поддельного пакета больше `FakeTlsProfile::MAX_TTL`.
     TtlTooLarge,
+    /// Число копий поддельного сегмента равно нулю.
+    ZeroRepeats,
+    /// Число копий больше `FakeTlsProfile::MAX_REPEATS`.
+    RepeatsTooLarge,
+    /// Сдвиг sequence больше `FakeTlsProfile::MAX_SEQ_OFFSET`.
+    SeqOffsetTooLarge,
 }
 
 impl fmt::Display for ProfileError {
@@ -49,6 +55,11 @@ impl fmt::Display for ProfileError {
             Self::SplitTooLarge => "split offset is larger than the profile maximum",
             Self::ZeroTtl => "fake packet TTL must be greater than zero",
             Self::TtlTooLarge => "fake packet TTL is larger than the profile maximum",
+            Self::ZeroRepeats => "fake packet repeats must be greater than zero",
+            Self::RepeatsTooLarge => "fake packet repeats are larger than the profile maximum",
+            Self::SeqOffsetTooLarge => {
+                "fake packet sequence offset is larger than the profile maximum"
+            }
         };
         f.write_str(message)
     }
@@ -125,9 +136,24 @@ impl Strategy {
         sni: adpi_model::DomainName,
         ttl: u8,
     ) -> Result<Self, ProfileError> {
+        Self::fake_tls_with_fooling(id, sni, ttl, 1, 0)
+    }
+
+    /// Создаёт стратегию fake TLS с повторами и сдвигом sequence.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку профиля для недопустимых TTL, повторов или сдвига.
+    pub fn fake_tls_with_fooling(
+        id: StrategyId,
+        sni: adpi_model::DomainName,
+        ttl: u8,
+        repeats: u8,
+        seq_offset: u32,
+    ) -> Result<Self, ProfileError> {
         Ok(Self::new(
             id,
-            StrategyProfile::FakeTls(FakeTlsProfile::new(sni, ttl)?),
+            StrategyProfile::FakeTls(FakeTlsProfile::with_fooling(sni, ttl, repeats, seq_offset)?),
         ))
     }
 

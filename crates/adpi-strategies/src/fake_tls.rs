@@ -16,6 +16,8 @@ use crate::ProfileError;
 pub struct FakeTlsProfile {
     sni: DomainName,
     ttl: u8,
+    repeats: u8,
+    seq_offset: u32,
 }
 
 impl FakeTlsProfile {
@@ -34,6 +36,19 @@ impl FakeTlsProfile {
     /// сервер в типичной сети.
     pub const MAX_TTL: u8 = 8;
 
+    /// Сколько копий поддельного сегмента отправить.
+    ///
+    /// Одна копия теряется при перегрузке или фильтрации; промежуточное
+    /// оборудование должно увидеть подделку до настоящего ClientHello.
+    pub const MAX_REPEATS: u8 = 8;
+
+    /// Максимальный сдвиг sequence у поддельного сегмента.
+    ///
+    /// Ненулевой сдвиг делает сегмент недействительным для сервера (вне окна
+    /// приёма), поэтому подделка не ломает handshake и может идти с обычным
+    /// TTL. Так работает fooling «badseq».
+    pub const MAX_SEQ_OFFSET: u32 = 65_535;
+
     /// Создаёт профиль с явным TTL.
     ///
     /// # Errors
@@ -41,13 +56,42 @@ impl FakeTlsProfile {
     /// Возвращает `ProfileError::ZeroTtl` для нуля и
     /// `ProfileError::TtlTooLarge` выше `MAX_TTL`.
     pub fn new(sni: DomainName, ttl: u8) -> Result<Self, ProfileError> {
+        Self::with_fooling(sni, ttl, 1, 0)
+    }
+
+    /// Создаёт профиль с повторами и сдвигом sequence.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку для нулевого или слишком большого TTL, нулевого или
+    /// слишком большого числа повторов и сдвига sequence выше предела.
+    pub fn with_fooling(
+        sni: DomainName,
+        ttl: u8,
+        repeats: u8,
+        seq_offset: u32,
+    ) -> Result<Self, ProfileError> {
         if ttl == 0 {
             return Err(ProfileError::ZeroTtl);
         }
         if ttl > Self::MAX_TTL {
             return Err(ProfileError::TtlTooLarge);
         }
-        Ok(Self { sni, ttl })
+        if repeats == 0 {
+            return Err(ProfileError::ZeroRepeats);
+        }
+        if repeats > Self::MAX_REPEATS {
+            return Err(ProfileError::RepeatsTooLarge);
+        }
+        if seq_offset > Self::MAX_SEQ_OFFSET {
+            return Err(ProfileError::SeqOffsetTooLarge);
+        }
+        Ok(Self {
+            sni,
+            ttl,
+            repeats,
+            seq_offset,
+        })
     }
 
     /// Создаёт профиль с `DEFAULT_TTL`.
@@ -56,6 +100,8 @@ impl FakeTlsProfile {
         Self {
             sni,
             ttl: Self::DEFAULT_TTL,
+            repeats: 1,
+            seq_offset: 0,
         }
     }
 
@@ -69,6 +115,18 @@ impl FakeTlsProfile {
     #[must_use]
     pub const fn ttl(&self) -> u8 {
         self.ttl
+    }
+
+    /// Возвращает число копий поддельного сегмента.
+    #[must_use]
+    pub const fn repeats(&self) -> u8 {
+        self.repeats
+    }
+
+    /// Возвращает сдвиг sequence поддельного сегмента.
+    #[must_use]
+    pub const fn seq_offset(&self) -> u32 {
+        self.seq_offset
     }
 }
 
@@ -87,19 +145,26 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
     let Some(payload) = build_client_hello(profile.sni(), random) else {
         return TransformPlan::direct_view(packet);
     };
-    let Some(bytes) = plan::rebuild_tcp(
-        packet,
-        tcp.header.seq,
-        TCP_FLAG_PSH | TCP_FLAG_ACK,
-        &payload,
-        Some(profile.ttl()),
-    ) else {
+    // A non-zero offset puts the synthetic segment outside the server's
+    // receive window, so it is dropped as a duplicate while the on-path
+    // equipment still parses its ClientHello. Such a segment is harmless at
+    // full TTL; the TTL trick is only needed when the sequence is unchanged.
+    let seq = tcp.header.seq.wrapping_add(profile.seq_offset());
+    let ttl = if profile.seq_offset() == 0 {
+        Some(profile.ttl())
+    } else {
+        None
+    };
+    let Some(bytes) = plan::rebuild_tcp(packet, seq, TCP_FLAG_PSH | TCP_FLAG_ACK, &payload, ttl)
+    else {
         return TransformPlan::direct_view(packet);
     };
 
     let mut plan = TransformPlan::direct_view(packet);
-    plan.fake_packets
-        .push(plan::fake(bytes, packet.addr().with_impostor(true)));
+    for _ in 0..profile.repeats() {
+        plan.fake_packets
+            .push(plan::fake(bytes.clone(), packet.addr().with_impostor(true)));
+    }
     plan
 }
 
