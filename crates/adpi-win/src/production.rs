@@ -285,8 +285,8 @@ pub struct RuntimePolicy {
     /// None keeps every UDP datagram direct. The allowlist is the same compiled
     /// rule set as the TCP selector, so enabling QUIC never invents a second
     /// allowlist. The pipeline consumes the copy in [PipelineConfig::quic], so
-    /// this field mirrors it for diagnostics and status; both are built from
-    /// the same value.
+    /// this field mirrors it for diagnostics only and is not published in the
+    /// status snapshot; both are built from the same value.
     pub quic: Option<QuicPipelineConfig>,
 }
 
