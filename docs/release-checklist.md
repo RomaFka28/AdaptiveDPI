@@ -6,6 +6,13 @@
 
 ## Текущий статус
 
+На 2026-12-01 согласованное live-окно выполнено (live-20261201200724, кандидат
+3c74a12): install/start/attached/stop/uninstall. Обход SNI проверен отдельно
+ручной переустановкой на 7f02527 (HTTP 200 для discord.com, www.youtube.com,
+x.com через curl). Пакет текущего коммита orchestrator-ом не прогонялся.
+Открыты: soak, аварийный stop/kill, cross-user ACL, браузерный baseline,
+release key и публикация.
+
 Task 8: **VERIFIER IMPLEMENTED / LIVE GATE BLOCKED**. Trust anchor зафиксирован,
 fail-closed verifier локального пакета и 36 детерминированных тестов зелёные.
 Реальный архив 2.2.2-A проверен локально с подготовленным install root (exit 0,
@@ -53,7 +60,7 @@ staging до первой записи в install/data root или service, за
 - [ ] Fail-open подтверждён на stop/kill/overflow/invalid config.
 - [ ] Soak/performance отчёт принят.
 
-Все пункты BLOCKED: реальное окно ещё не выполнялось.
+Окно обслуживания выполнено (см. «Текущий статус»); fail-open на stop/kill и soak/performance по-прежнему BLOCKED.
 
 ## Packaging / manifest
 
@@ -116,9 +123,9 @@ protected main и сборка релиза в CI по тегу.
       PARTIAL / BLOCKED: control-plane install/uninstall и WinDivert-часть
       (проверка ZIP, копирование DLL/SYS/LICENSE/NOTICE/SOURCE-OFFER,
       windivert.json, loader self-test, откат) реализованы и покрыты
-      детерминированными тестами. Реальная admin-установка/удаление на Windows
-      не выполнялась, loopback self-test и официальный downloader остаются
-      за release gate.
+      детерминированными тестами. Реальная admin-установка и удаление выполнены
+      (live-20261201200724); loopback self-test и официальный downloader
+      остаются за release gate.
 - [ ] Installer скачивает официальный WinDivert только с официального сайта.
       BLOCKED: загрузчика нет; verifier Task 8 подключён к installer в Task 15
       для локального ZIP, но сетевой загрузки нет.
@@ -136,7 +143,7 @@ protected main и сборка релиза в CI по тегу.
       installer/WinDivert-NOTICE.txt и installer/WinDivert-SOURCE-OFFER.txt:
       они встраиваются в бинарник, stage-ятся в защищённый install root,
       проверяются verifier-ом и копируются вместе с LICENSE. Реальная
-      admin-установка не выполнялась.
+      admin-установка выполнена 2026-12-01 (live-20261201200724).
 - [x] Fail-closed verifier локального WinDivert-пакета реализован и покрыт
       fixture-тестами без драйвера: package SHA-256/size, version, DLL/SYS
       SHA-256/size, Authenticode SYS и thumbprint издателя, отсутствие или

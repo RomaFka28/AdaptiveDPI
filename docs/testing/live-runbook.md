@@ -4,6 +4,8 @@
 выполнить browser A/B, не сохраняя пользовательские данные. Реальный WinDivert
 описан отдельно в [maintenance-window.md](maintenance-window.md).
 
+> **Состояние на 2026-12-01.** Утверждения ниже описывают состояние до согласованного окна. Live-окно live-20261201200724 выполнено на кандидате 3c74a12 (install/start/attached/stop/uninstall); обход SNI проверен отдельно на 7f02527 (HTTP 200 для discord.com, www.youtube.com, x.com через curl). Открыты: soak, аварийный stop/kill, cross-user ACL, браузерный baseline, release key и публикация.
+
 ## Текущий статус
 
 Дата фиксации: 2026-11-29.

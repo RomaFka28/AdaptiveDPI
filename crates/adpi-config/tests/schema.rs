@@ -545,9 +545,12 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
         .iter()
         .find(|strategy| strategy.id.as_str() == "tls_fake_sni")
         .expect("the shipped configuration keeps the fake TLS strategy");
-    assert!(
-        fake.parameters.contains_key("split_offset"),
-        "the shipped fake TLS profile must split the real ClientHello"
+    assert_eq!(
+        fake.parameters
+            .get("split_offset")
+            .and_then(toml::Value::as_integer),
+        Some(1),
+        "the shipped fake TLS profile splits right after the record header"
     );
     assert_eq!(
         fake.parameters

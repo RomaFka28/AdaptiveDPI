@@ -1,5 +1,7 @@
 # Control plane: команды, проверки и откат
 
+> **Состояние на 2026-12-01.** Утверждения ниже описывают состояние до согласованного окна. Live-окно live-20261201200724 выполнено на кандидате 3c74a12 (install/start/attached/stop/uninstall); обход SNI проверен отдельно на 7f02527 (HTTP 200 для discord.com, www.youtube.com, x.com через curl). Открыты: soak, аварийный stop/kill, cross-user ACL, браузерный baseline, release key и публикация.
+
 Дата фиксации: 2026-11-29. Статус: portable-пакет — **unsigned development
 build**; install/start/stop/uninstall и config apply реализованы и покрыты
 тестами, но реальные SCM-действия на этой машине не выполнялись (нужно

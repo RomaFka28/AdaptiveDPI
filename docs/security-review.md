@@ -3,13 +3,16 @@
 Дата: 2026-11-29
 Статус: **PARTIAL / BLOCKED — это не release approval**.
 
-> **Обновление 2026-12-01.** Аудит ниже относится к коду 4f02e18. На текущем
-> кандидате под контролем владельца выполнено live-окно: install, start,
-> attached, реальное преобразование, probe, stop, uninstall; подтверждён обход
-> SNI для discord.com, www.youtube.com и x.com. Evidence хранится машинно-
-> локально в каталоге проекта, который не входит в репозиторий. Release gate
-> остаётся BLOCKED: пакет unsigned, release public key не запинен, публикация
-> запрещена.
+> **Обновление 2026-12-01.** Аудит ниже относится к коду 4f02e18.
+> Согласованное live-окно live-20261201200724 выполнено на кандидате 3c74a12:
+> install, start, status attached, синтетический probe окна (gstatic, вне
+> allowlist), stop, uninstall. Отдельно, ручной переустановкой пакета на
+> 7f02527, проверен обход: HTTP 200 для discord.com, www.youtube.com и x.com
+> (curl через фильтр; браузерный baseline не снимался). Пакет текущего коммита
+> orchestrator-ом не прогонялся. Evidence — машинно-локально, вне репозитория.
+> Закрыты только строки, которые это обновление называет закрытыми; остальное
+> (soak, аварийный stop/kill, cross-user ACL, browser A/B, release key,
+> публикация) открыто. Release gate остаётся BLOCKED.
 Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-open pipeline, replay/mock soak, IPC protocol v2, Windows SCM/named-pipe/ACL code, CLI, doctor/privacy/audit, updater и release-gate scripts.
 Метод: независимые task reviews, scoped re-reviews, статический анализ диффов, Rust/PowerShell tests и GNU build evidence. На момент аудита (4f02e18) реальные WinDivert, установленная служба, cross-user ACL и браузерный baseline не проверялись; live-окно выполнено позже, см. обновление выше.
 
@@ -75,19 +78,19 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 
 ## Release gates
 
-Статус в таблице ниже — **на момент аудита 4f02e18**. Live-окно 2026-12-01 закрыло часть строк (см. обновление выше); всё, что не названо в обновлении, по-прежнему открыто.
+Статус в таблице ниже — **на момент аудита 4f02e18**, кроме строк, которые обновление 2026-12-01 явно называет закрытыми. Остальное по-прежнему открыто.
 
 | Gate | Статус | Что отсутствует |
 |---|---|---|
-| Production WinDivert loader + pipeline composition | PARTIAL | loader, trust checks, service wiring, packet-thread close/join и status реализованы и покрыты mock-тестами; driver-level window выполнен (live-окно 2026-12-01); soak и stop/kill остаются BLOCKED |
-| Config apply / probe | PARTIAL / BLOCKED | config apply атомарно публикует и устанавливает новый policy snapshot; status различает config.version и установленный pipeline_version; probe остаётся unavailable |
-| Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка выполнена (live-окно 2026-12-01); LocalSystem/cross-user проверка не выполнялась |
+| Production WinDivert loader + pipeline composition | PARTIAL | loader, trust checks, service wiring, packet-thread close/join и status реализованы и покрыты mock-тестами; driver-level window выполнен (live-20261201200724, кандидат 3c74a12); soak и аварийный stop/kill-тест (C4) остаются BLOCKED |
+| Config apply / probe | PARTIAL / BLOCKED | config apply атомарно публикует и устанавливает новый policy snapshot; status различает config.version и установленный pipeline_version; синтетический probe окна выполнен, а IPC-команда probe по-прежнему возвращает probe_unavailable |
+| Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка и удаление выполнены (live-20261201200724, кандидат 3c74a12); LocalSystem/cross-user проверка не выполнялась |
 | Cross-user ACL | BLOCKED | второй пользователь и установленная LocalSystem-служба |
-| Browser baseline / A/B | PARTIAL | обход подтверждён HTTP 200 для discord.com, www.youtube.com и x.com; A/B-baseline в браузере не снимался |
+| Browser baseline / A/B | PARTIAL | обход подтверждён HTTP 200 через curl для discord.com, www.youtube.com и x.com; браузерная проверка и A/B-baseline не выполнялись |
 | Driver soak/performance | BLOCKED | p50/p95, throughput, CPU, memory, queue drops, stop/kill/overflow |
 | Release signature | BLOCKED | pinned release key и подключение verifier к release.ps1/dispatch отсутствуют; transport и verifier подготовлены |
 | HTTPS release transport | BLOCKED | production client с pinned policy |
-| Installer / WinDivert trust | PARTIAL / BLOCKED | Task 15 подключил Task 8 verifier к installer: принимается только локальный ZIP с package_sha256_verified=true, проверяются DLL/SYS, подпись и publisher thumbprint, копируются LICENSE и авторские WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt, пишется windivert.json, loader self-test и откат покрыты тестами. BLOCKED: официальный downloader, реальная admin-установка/удаление, loopback self-test и release-доставка verifier/assets |
+| Installer / WinDivert trust | PARTIAL / BLOCKED | Task 15 подключил Task 8 verifier к installer: принимается только локальный ZIP с package_sha256_verified=true, проверяются DLL/SYS, подпись и publisher thumbprint, копируются LICENSE и авторские WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt, пишется windivert.json, loader self-test и откат покрыты тестами. BLOCKED: официальный downloader, loopback self-test и release-доставка verifier/assets; реальная admin-установка и удаление выполнены (live-20261201200724) |
 | Publication | DISABLED | release.ps1 -Publish всегда отклоняется |
 
 ### WinDivert package pins
