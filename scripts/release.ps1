@@ -10,7 +10,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ($Publish) {
-    throw 'Publication is disabled until the owner approves the tag, signing policy, installer gates and the remaining release checklist items.'
+    throw 'Publication is disabled until the owner approves the tag, signing policy, installer/downloader and the remaining release checklist items.'
 }
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -194,8 +194,11 @@ if (Test-Path -LiteralPath $dist) {
 $buildStdout = Join-Path ([System.IO.Path]::GetTempPath()) "adpi-release-build-$PID.out"
 $buildStderr = Join-Path ([System.IO.Path]::GetTempPath()) "adpi-release-build-$PID.err"
 $cargo = (Get-Command cargo -ErrorAction Stop).Source
+# Build only the two packaged crates by name. A later workspace member
+# (for example the adpi-window test orchestrator) must not silently join the
+# release artifact set just because it was added to the workspace manifest.
 $cargoArguments = @(
-    'build', '--release', '--workspace', '--locked',
+    'build', '--release', '-p', 'adpi-cli', '-p', 'adpi-service', '--locked',
     '--target', $target, '--message-format=json'
 )
 try {
@@ -258,9 +261,13 @@ if ($stale.Count -gt 0) {
     throw ("Stale build output $(($stale.Name) -join ', ') exists in $releaseDir but was not produced by this build; " +
         'remove it (cargo clean) and rebuild instead of packaging an old executable')
 }
+# Anything outside the two packaged names (for example adpi-window.exe left
+# by a prior release-profile workspace build) is ignored with a warning: the
+# packaged set comes only from $expectedBinaries, and stale copies of the
+# packaged names themselves still fail hard above.
 $unexpected = @($onDisk | Where-Object { $allowedBinaries -cnotcontains $_.Name })
-if ($unexpected.Count -gt 0) {
-    throw "Unexpected release binaries: $(($unexpected.Name) -join ', ')"
+foreach ($name in @($unexpected | ForEach-Object { $_.Name } | Sort-Object -Unique)) {
+    Write-Warning "Ignoring non-packaged executable in release dir: $name (only $($allowedBinaries -join ', ') are packaged; remove it or run cargo clean)"
 }
 $binaries = @($expectedBinaries | ForEach-Object { Get-Item -LiteralPath (Join-Path $releaseDir $_) })
 
@@ -271,6 +278,16 @@ foreach ($name in $configNames) {
         throw "Missing release config: $name"
     }
 }
+
+# The prebuilt CLI install and adpi-window preflight both require the Task 8
+# verifier script beside the CLI. Ship it as a manifest asset so a packaged
+# directory is self-contained: an operator must not have to hand-copy it into
+# a protected location.
+$verifierSource = Join-Path $root 'scripts/verify-windivert-package.ps1'
+if (-not (Test-Path -LiteralPath $verifierSource -PathType Leaf)) {
+    throw "Missing WinDivert verifier script: $verifierSource"
+}
+$verifierName = 'verify-windivert-package.ps1'
 
 # Validate the configs with the release binary before anything is packaged.
 $configCheck = Invoke-Cli @('config', 'validate', $configSource)
@@ -299,9 +316,10 @@ try {
     foreach ($name in $configNames) {
         Copy-Item -LiteralPath (Join-Path $configSource $name) -Destination (Join-Path $dist $name)
     }
+    Copy-Item -LiteralPath $verifierSource -Destination (Join-Path $dist $verifierName)
 
     $binaryNames = @($binaries | ForEach-Object { $_.Name })
-    $assetNames = @((@($binaryNames) + @($configNames)) | Sort-Object -Unique)
+    $assetNames = @((@($binaryNames) + @($configNames) + @($verifierName)) | Sort-Object -Unique)
 
     $records = @()
     $checksums = [ordered]@{}
@@ -330,6 +348,8 @@ try {
     # assets, checksums, attestation } with deny_unknown_fields. Asset names are
     # flat, so configs travel as service.toml/domains.toml/strategies.toml.
     # release.json does not list itself; the updater downloads it by name.
+    # verify-windivert-package.ps1 is an installable support script, not a
+    # driver: the updater classifies that exact name as a verifier asset.
     $manifest = [ordered]@{
         version = $Version
         channel = $channel
@@ -353,12 +373,12 @@ try {
     $blockedLines = @(
         "AdaptiveDPI $Version release candidate. Publication is disabled.",
         'UNSIGNED: release.json carries the placeholder attestation signature; no release key exists and no signature is verified anywhere.',
-        'BLOCKED: installer is not implemented.',
-        'Assets: executable names are limited to adpi-cli.exe (required) and adpi-service.exe; the set is whatever the current cargo build reports, plus service.toml, domains.toml and strategies.toml.',
-        'BLOCKED: WinDivert publisher and package hash trust anchor is not pinned.',
-        'BLOCKED: LGPL notice and source offer for WinDivert are not shipped.',
+        'BLOCKED: official WinDivert package downloader is not implemented; installation accepts only a local ZIP supplied through ADPI_WINDIVERT_PACKAGE.',
+        'BLOCKED: release signing and publication are not enabled: no pinned release public key exists and publication stays disabled.',
+        'Assets: the release build is limited to -p adpi-cli -p adpi-service; executable names are limited to adpi-cli.exe (required) and adpi-service.exe, and the set is whatever the current cargo build reports, plus service.toml, domains.toml, strategies.toml and verify-windivert-package.ps1.',
+        'BLOCKED: real admin install/uninstall and live driver gates have not run on a real service.',
+        'BLOCKED: loopback self-test, queue overflow and runtime/soak gates have not run.',
         'BLOCKED: HTTPS release transport and production attestation trust are FailClosedTrust stubs.',
-        'BLOCKED: real WinDivert/service/pipe/runtime gates have not run.',
         'See docs/security-review.md and docs/release-checklist.md.'
     )
     [System.IO.File]::WriteAllText(
@@ -386,4 +406,4 @@ catch {
 }
 
 Write-Output "Prepared unsigned release assets in $dist"
-Write-Output 'Publication remains disabled until the signature, installer, WinDivert trust anchor, licence notices and runtime gates are approved.'
+Write-Output 'Publication remains disabled until signing, the official downloader, admin/live/loopback/runtime gates and the remaining checklist items are approved.'

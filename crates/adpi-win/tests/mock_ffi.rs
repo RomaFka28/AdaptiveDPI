@@ -440,6 +440,21 @@ fn capture_address(timestamp: i64, extra_flags: u32) -> Address {
     }
 }
 
+/// Адрес захваченного пакета: сетевой слой, входящий.
+fn inbound_address(timestamp: i64) -> Address {
+    Address {
+        timestamp,
+        flags: 0,
+        reserved2: 0,
+        body: AddressBody {
+            network: DataNetwork {
+                if_idx: 7,
+                sub_if_idx: 0,
+            },
+        },
+    }
+}
+
 fn sends(events: &[Event]) -> Vec<SentPacket> {
     events
         .iter()
@@ -663,6 +678,83 @@ fn impostor_and_loopback_packets_are_reinjected_direct() {
 }
 
 #[test]
+fn inbound_packets_reach_the_pipeline_without_adapter_direct_send() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"\x16\x03\x03\x00\x00");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((packet.clone(), inbound_address(21)));
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let captured = source.recv().expect("recv").expect("inbound packet");
+
+    assert_eq!(captured.bytes, packet);
+    assert_eq!(captured.addr.direction, PacketDirection::Inbound);
+    let stats = source.stats();
+    assert_eq!(stats.captured, 1);
+    assert_eq!(
+        stats.direct, 0,
+        "inbound evidence must go through the pipeline and the same handle, not an adapter-direct send"
+    );
+
+    let mut sink = source.sink();
+    PacketSink::send(&mut sink, &captured).expect("send");
+    let state = mock();
+    let sent = sends(&state.events);
+    assert_eq!(
+        sent.len(),
+        1,
+        "the pipeline reinjects the inbound packet once"
+    );
+    assert_eq!(sent[0].bytes, packet);
+    assert!(!sent[0].outbound);
+    assert_eq!(sent[0].if_idx, 7);
+}
+
+#[test]
+fn close_reinjects_an_in_flight_inbound_packet_instead_of_dropping_it() {
+    let _serial = reset();
+    let packet = tcp_packet(443, b"\x16\x03\x03\x00\x00");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((packet.clone(), inbound_address(31)));
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let captured = source.recv().expect("recv").expect("inbound packet");
+    assert_eq!(captured.bytes, packet);
+    assert_eq!(captured.addr.direction, PacketDirection::Inbound);
+
+    // The packet is still in flight: the pipeline has not sent it yet. Close
+    // must reinject the loss-tracking copy instead of dropping it.
+    source.close();
+
+    let stats = source.stats();
+    assert_eq!(stats.captured, 1);
+    assert_eq!(stats.sent, 0);
+    assert_eq!(
+        stats.reinjected_on_close, 1,
+        "an in-flight inbound packet must be reinjected on close"
+    );
+    assert_eq!(stats.lost_after_close, 0);
+
+    let state = mock();
+    let sent = sends(&state.events);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].bytes, packet);
+    assert!(!sent[0].outbound);
+}
+
+#[test]
 fn queue_limit_reinjects_the_overflow_packet_direct() {
     let _serial = reset();
     let first = tcp_packet(443, b"first");
@@ -776,6 +868,61 @@ fn overflow_direct_is_not_a_queue_drop_with_opt_in_metrics() {
         counter.queue_drops(),
         0,
         "a packet reinjected direct after the queue limit is not lost"
+    );
+}
+
+#[test]
+fn a_failed_overflow_direct_send_counts_one_queue_drop() {
+    let _serial = reset();
+    let first = tcp_packet(443, b"first");
+    let second = tcp_packet(443, b"second");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((first.clone(), capture_address(1, 0)));
+        state
+            .plan
+            .recv_queue
+            .push_back((second.clone(), capture_address(2, 0)));
+        // The overflow packet is reinjected direct, but the driver rejects it.
+        // The packet is already removed from the ordinary path, so this is a
+        // real loss and must not disappear silently.
+        state.plan.send_failures = 1;
+    }
+
+    let mut config = ServiceConfig::default();
+    config.queue.capacity = 1;
+    let counter = Arc::new(CountingMetrics::default());
+    let mut source =
+        WindowsPacketSource::open_with_metrics(mock_binding(), &config, counter.clone())
+            .expect("open");
+
+    let held = source.recv().expect("recv").expect("first packet");
+    assert_eq!(held.bytes, first);
+    assert_eq!(
+        source.recv(),
+        Err(DivertError::Recv {
+            code: DEFAULT_FAIL_CODE
+        })
+    );
+
+    let stats = source.stats();
+    assert_eq!(stats.captured, 2);
+    assert_eq!(
+        stats.direct, 0,
+        "a rejected direct send is not a delivered direct packet"
+    );
+    assert_eq!(stats.sent, 0, "the direct send was rejected");
+    assert_eq!(
+        stats.lost_after_close, 1,
+        "the failed direct send is a loss"
+    );
+    assert_eq!(
+        counter.queue_drops(),
+        1,
+        "a failed direct overflow send must be counted as a queue drop"
     );
 }
 

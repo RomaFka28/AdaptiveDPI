@@ -1,5 +1,7 @@
 # Интеграционный чек-лист финальной ветки
 
+> **Состояние на 2026-12-01.** Утверждения ниже описывают состояние до согласованного окна. Live-окно live-20261201200724 выполнено на кандидате 3c74a12 (install/start/attached/stop/uninstall); обход SNI проверен отдельно на 7f02527 (HTTP 200 для discord.com, www.youtube.com, x.com через curl). Открыты: soak, аварийный stop/kill, cross-user ACL, браузерный baseline, release key и публикация.
+
 Короткий список для сборки main после Task 2–7. Проверяет тот же контроллер;
 ветка документации не делает merge, push и PR.
 
@@ -28,9 +30,13 @@
       [live runbook](testing/live-runbook.md) и
       [security review](security-review.md) описывают реальные
       install/start/stop/uninstall и config apply, а не unavailable-заглушки.
-- [ ] Ни один документ не утверждает, что install/uninstall/config apply не
-      реализованы; отсутствие WinDivert-части установщика, packet pipeline и
-      updater при этом остаётся явно BLOCKED.
+- [ ] Ни один документ не утверждает, что install/uninstall/config apply,
+      WinDivert-часть установщика и packet pipeline не реализованы: они
+      реализованы и покрыты mock-тестами. BLOCKED остаются updater (dispatch
+      не подключён, release public key не закреплён) и live-окно с реальным
+      драйвером; официальный downloader, подпись релиза/transport, loopback
+      self-test, cross-user ACL, browser baseline и soak перечислены в
+      [release-checklist](release-checklist.md) и [security-review](security-review.md).
 - [ ] Maintenance-window различает локальную проверку CLI до IPC и отказ службы
       для кандидата, дошедшего до IPC; `active.toml` описан как
       last-known-good, который позволяет службе стартовать при испорченных
@@ -40,11 +46,16 @@
 - [ ] Ссылки из пакетного README открываются из распакованного ZIP (документы
       `docs/` в ZIP не входят); абсолютные URL указывают на aggregate-ветку
       `feature/control-plane-mvp`, а не на `main`.
-- [ ] Явно сохранены блокировки: WinDivert/packet pipeline не подключены,
-      `status` даёт `pipeline=not_attached`, `windivert=not_loaded`,
-      `applied=false`; updater, подпись и публикация релиза заблокированы.
-- [ ] Driver-level окно, browser baseline, реальный soak/performance и live
-      SCM-действия помечены NOT RUN до подтверждения владельцем.
+- [ ] Явно сохранены блокировки: production data path собирается и
+      запускается службой; реальный WinDivert-прогон выполнен в окне
+      live-20261201200724 (кандидат 3c74a12), на текущем коммите не повторялся;
+      `status` даёт `pipeline=attached`/`windivert=loaded` только после
+      успешного старта, иначе `not_attached`/`not_loaded`. `applied` учитывает
+      версию snapshot и skipped rules; updater, подпись и публикация релиза
+      заблокированы.
+- [ ] Driver-level окно и live SCM-действия выполнены (live-20261201200724);
+      browser baseline, реальный soak/performance и аварийный stop/kill
+      остаются NOT RUN до отдельного подтверждения владельцем.
 
 ## Границы и финальный обзор
 

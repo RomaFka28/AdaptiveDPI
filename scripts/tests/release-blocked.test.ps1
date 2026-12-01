@@ -19,9 +19,11 @@ It then fails when
     compiler-artifact messages;
   * the blocked notice claims that the service binary is not a build target or
     that only the CLI and configs ship;
-  * one of the still-open gates (publication, unsigned attestation, installer,
-    trust anchor, LGPL, HTTPS transport, runtime gates) disappears from the
-    notice.
+  * the notice repeats stale claims that the installer is missing, WinDivert
+    installer wiring is pending, or the LGPL notice/source offer is not shipped;
+  * one of the still-open gates (publication, unsigned attestation, official
+    downloader, signing/publication, admin/live driver, loopback/runtime, HTTPS
+    transport) disappears from the notice.
 
 No build and no release are performed; only the shipped script is inspected.
 #>
@@ -130,6 +132,15 @@ Assert-Case 'config assets are the three flat names' {
     Assert-True ($configNames.Count -eq $expected.Count) "expected 3 config assets, found: $($configNames -join ', ')"
 }
 
+Assert-Case 'release build names only the two packaged crates' {
+    $cargoArguments = (Get-Assignment 'cargoArguments').Extent.Text
+    Assert-True ($cargoArguments -match "'-p',\s*'adpi-cli'") 'the release build must explicitly select adpi-cli'
+    Assert-True ($cargoArguments -match "'-p',\s*'adpi-service'") 'the release build must explicitly select adpi-service'
+    Assert-True ($cargoArguments -notmatch '--workspace') 'a new workspace member must not silently enter the release build'
+    Assert-True (-not ($allowedBinaries -ccontains 'adpi-window.exe')) 'adpi-window is a test orchestrator, not a release artifact'
+    Assert-True (-not ($allowedBinaries -ccontains 'adpi-window-grandchild.exe')) 'the grandchild helper is a test-only artifact'
+}
+
 Assert-Case 'asset set comes from cargo compiler-artifact messages' {
     Assert-True ($sourceText -match '--message-format=json') 'release.ps1 must build with --message-format=json'
     Assert-True ($sourceText -match "reason -cne 'compiler-artifact'") 'release.ps1 must filter compiler-artifact messages'
@@ -166,23 +177,49 @@ Assert-Case 'blocked notice names both permitted executables' {
     }
 }
 
+Assert-Case 'blocked notice drops the stale installer and licence claims' {
+    $staleClaims = @(
+        'installer is not implemented',
+        'installer wiring is pending',
+        'source offer for WinDivert are not shipped',
+        'LGPL notice and source offer for WinDivert are not shipped'
+    )
+    foreach ($claim in $staleClaims) {
+        Assert-True (-not ($blockedText -match [regex]::Escape($claim))) "blocked notice still repeats the stale claim '$claim': $blockedText"
+    }
+}
+
 Assert-Case 'blocked notice keeps every open gate' {
     $gates = [ordered]@{
         'publication disabled' = 'Publication is disabled'
         'unsigned attestation' = 'UNSIGNED'
-        'installer' = 'installer is not implemented'
+        'official downloader' = 'official WinDivert package downloader is not implemented'
+        'release signing' = 'release signing and publication are not enabled'
+        'admin/live driver' = 'real admin install/uninstall and live driver gates have not run'
+        'loopback/runtime' = 'loopback self-test, queue overflow and runtime/soak gates have not run'
         'signature verification' = 'signature'
-        'trust anchor' = 'trust anchor'
-        'LGPL notice' = 'LGPL'
         'HTTPS transport' = 'HTTPS'
-        'runtime gates' = 'runtime gates'
     }
     foreach ($gate in $gates.Keys) {
         Assert-True ($blockedText -match [regex]::Escape($gates[$gate])) "blocked notice must keep the $gate gate"
     }
-    # installer, trust anchor, LGPL, HTTPS transport and runtime gates.
+    # downloader, signing/publication, admin/live, loopback/runtime, HTTPS.
     $blockedCount = @($blockedLines | Where-Object { $_ -match '^BLOCKED:' }).Count
     Assert-True ($blockedCount -ge 5) "expected at least 5 BLOCKED lines, found $blockedCount"
+}
+
+Assert-Case 'the WinDivert verifier script is a packaged manifest asset' {
+    Assert-True ($sourceText -match 'verify-windivert-package\.ps1') 'release.ps1 must name the verifier script'
+    Assert-True ($sourceText -match '\$verifierName') 'the verifier name must be used in the asset set'
+    Assert-True ($sourceText -match 'Copy-Item -LiteralPath \$verifierSource') 'release.ps1 must copy the verifier into the package'
+    Assert-True ($blockedText -match 'verify-windivert-package\.ps1') 'the blocked notice must describe the verifier asset'
+}
+
+Assert-Case 'non-packaged executables warn instead of failing the build' {
+    Assert-True ($sourceText -notmatch 'Unexpected release binaries') 'non-packaged executables (for example adpi-window.exe from a prior workspace build) must not fail packaging'
+    Assert-True ($sourceText -match 'Write-Warning') 'non-packaged executables left in the release dir must warn'
+    Assert-True ($sourceText -match 'Ignoring non-packaged executable') 'the warning must name the ignored executable'
+    Assert-True ($sourceText -match 'Stale build output') 'stale copies of the packaged names must still fail hard'
 }
 
 Write-Output "release blocked-notice tests: $($script:passed) passed, $($script:failed) failed"

@@ -19,15 +19,25 @@
 #[path = "../fixtures/generate.rs"]
 mod generate;
 
+use std::cell::RefCell;
 use std::convert::Infallible;
 use std::time::Duration;
 
-use adpi_core::testing::{
-    run_replay, run_replay_with_source, run_replay_with_source_and_sink, FakePacketSink,
-    FakePacketSource, ReplayContext, ReplayDisposition, ReplayHandler, ReplayScenario, REPLAY_TICK,
+use adpi_core::pipeline::{
+    Pipeline, PipelineConfig, PipelineStep, METRIC_FAIL_OPEN, METRIC_FAIL_OPEN_REASSEMBLED,
+    METRIC_INJECTED, METRIC_REASSEMBLY_ABANDONED, REASON_STRATEGY_APPLIED,
+    REASON_STRATEGY_APPLIED_REASSEMBLED, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
+    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX,
 };
-use adpi_core::PacketSource;
-use adpi_model::PacketRecord;
+use adpi_core::resolver::InMemoryResolver;
+use adpi_core::testing::{
+    run_replay, run_replay_with_source, run_replay_with_source_and_sink, FakeClock, FakeMetrics,
+    FakePacketSink, FakePacketSource, ReplayContext, ReplayDisposition, ReplayHandler,
+    ReplayScenario, REPLAY_TICK,
+};
+use adpi_core::{Controller, PacketSource, ADAPTER_FAIL_OPEN_METRIC};
+use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, PacketRecord, StrategyId};
+use adpi_strategies::Strategy;
 
 /// Handler that treats the allowlist as configuration and mutates matches.
 struct StandInPipeline {
@@ -214,6 +224,150 @@ impl PacketSource for PerpetualSource {
     }
 }
 
+struct MeasurementController {
+    strategy: StrategyId,
+    allowed: DomainName,
+    events: RefCell<Vec<AuditEvent>>,
+}
+
+impl Controller for MeasurementController {
+    fn decide(&self, _flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
+        if domain == Some(&self.allowed) {
+            Decision::Apply(self.strategy.clone())
+        } else {
+            Decision::Direct
+        }
+    }
+
+    fn observe(&self, event: &AuditEvent) {
+        self.events.borrow_mut().push(event.clone());
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ScenarioMeasurement {
+    input_packets: u64,
+    input_handshake_flows: u64,
+    input_handshake_packets: u64,
+    reassembled_flows: u64,
+    transformed_flows: u64,
+    reassembled_tail_transformed_flows: u64,
+    direct_unsupported_flows: u64,
+    abandonment_count: u64,
+    injected: u64,
+    fail_open_reassembled: u64,
+    fail_open: u64,
+    adapter_fail_open: u64,
+}
+
+impl ScenarioMeasurement {
+    fn add(&mut self, other: &Self) {
+        self.input_packets += other.input_packets;
+        self.input_handshake_flows += other.input_handshake_flows;
+        self.input_handshake_packets += other.input_handshake_packets;
+        self.reassembled_flows += other.reassembled_flows;
+        self.transformed_flows += other.transformed_flows;
+        self.reassembled_tail_transformed_flows += other.reassembled_tail_transformed_flows;
+        self.direct_unsupported_flows += other.direct_unsupported_flows;
+        self.abandonment_count += other.abandonment_count;
+        self.injected += other.injected;
+        self.fail_open_reassembled += other.fail_open_reassembled;
+        self.fail_open += other.fail_open;
+        self.adapter_fail_open += other.adapter_fail_open;
+    }
+}
+
+fn measure_real_pipeline(
+    name: &str,
+    packets: &[PacketRecord],
+    strategy: Strategy,
+    handshake_flows: u64,
+    handshake_packets: u64,
+) -> ScenarioMeasurement {
+    let metrics = FakeMetrics::new();
+    let controller = MeasurementController {
+        strategy: strategy.id.clone(),
+        allowed: DomainName::parse(generate::ALLOWED_HOST).unwrap(),
+        events: RefCell::new(Vec::new()),
+    };
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(packets.iter().cloned()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(controller);
+
+    loop {
+        match pipeline.run_next().expect("real pipeline replay packet") {
+            PipelineStep::Shutdown => break,
+            PipelineStep::Forwarded(_) | PipelineStep::Injected(_) => {}
+        }
+    }
+
+    let events = pipeline.controller().events.borrow();
+    let tail_transformed = events
+        .iter()
+        .filter(|event| event.reason.as_deref() == Some(REASON_STRATEGY_APPLIED_REASSEMBLED))
+        .count() as u64;
+    let direct_unsupported = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.reason.as_deref(),
+                Some(
+                    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED
+                        | REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX
+                )
+            )
+        })
+        .count() as u64;
+    let transformed = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.reason.as_deref(),
+                Some(REASON_STRATEGY_APPLIED | REASON_STRATEGY_APPLIED_REASSEMBLED)
+            )
+        })
+        .count() as u64;
+    let measurement = ScenarioMeasurement {
+        input_packets: packets.len() as u64,
+        input_handshake_flows: handshake_flows,
+        input_handshake_packets: handshake_packets,
+        reassembled_flows: tail_transformed + direct_unsupported,
+        transformed_flows: transformed,
+        reassembled_tail_transformed_flows: tail_transformed,
+        direct_unsupported_flows: direct_unsupported,
+        abandonment_count: metrics.counter(METRIC_REASSEMBLY_ABANDONED),
+        injected: metrics.counter(METRIC_INJECTED),
+        fail_open_reassembled: metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED),
+        fail_open: metrics.counter(METRIC_FAIL_OPEN),
+        adapter_fail_open: metrics.counter(ADAPTER_FAIL_OPEN_METRIC),
+    };
+    println!(
+        "{name}: input_packets={} input_handshake_flows={} input_handshake_packets={} reassembled_flows={} transformed_flows={} reassembled_tail_transformed_flows={} direct_unsupported_flows={} abandonment_count={} pipeline.injected={} pipeline.fail_open.reassembled={} pipeline.fail_open={} adapter.fail_open={}",
+        measurement.input_packets,
+        measurement.input_handshake_flows,
+        measurement.input_handshake_packets,
+        measurement.reassembled_flows,
+        measurement.transformed_flows,
+        measurement.reassembled_tail_transformed_flows,
+        measurement.direct_unsupported_flows,
+        measurement.abandonment_count,
+        measurement.injected,
+        measurement.fail_open_reassembled,
+        measurement.fail_open,
+        measurement.adapter_fail_open
+    );
+    measurement
+}
+
 #[test]
 fn unknown_domain_passes_without_mutation() {
     let original = generate::http_get(generate::UNKNOWN_HOST, 1);
@@ -384,6 +538,194 @@ fn segmented_client_hello_is_forwarded_without_reassembly() {
     assert_eq!(report.dropped, 0);
     assert_eq!(report.emitted, count);
     assert!(report.expectations_met(&scenario));
+}
+
+#[test]
+fn real_pipeline_replay_measurement() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 0, 0x02, b"");
+    let split = || Strategy::tcp_split(StrategyId::new("split"), 5).unwrap();
+    let segmented_split = || Strategy::tcp_split(StrategyId::new("split"), 55).unwrap();
+    let mut measurements = Vec::new();
+
+    let mut full = vec![syn.clone()];
+    full.push(generate::tls_client_hello(generate::ALLOWED_HOST, 1));
+    let full_packets = full.len() as u64;
+    measurements.push(measure_real_pipeline(
+        "full_tls_allowed",
+        &full,
+        split(),
+        1,
+        full_packets,
+    ));
+
+    let contiguous = generate::tcp_segments(&hello, generate::HTTPS_PORT, 1, 25);
+    let mut contiguous_packets = vec![syn.clone()];
+    contiguous_packets.extend(contiguous);
+    let contiguous_count = contiguous_packets.len() as u64;
+    measurements.push(measure_real_pipeline(
+        "contiguous_segmented_tls_allowed",
+        &contiguous_packets,
+        segmented_split(),
+        1,
+        contiguous_count,
+    ));
+
+    let parts = generate::tcp_segments(&hello, generate::HTTPS_PORT, 1, 20);
+    let mut out_of_order = vec![syn.clone(), parts[0].clone(), parts[2].clone()];
+    out_of_order.push(parts[1].clone());
+    out_of_order.push(parts[3].clone());
+    let out_of_order_count = out_of_order.len() as u64;
+    measurements.push(measure_real_pipeline(
+        "out_of_order_segmented_tls_allowed",
+        &out_of_order,
+        segmented_split(),
+        1,
+        out_of_order_count,
+    ));
+
+    let duplicate_parts = generate::tcp_segments(&hello, generate::HTTPS_PORT, 1, 25);
+    let mut duplicate = vec![
+        syn.clone(),
+        duplicate_parts[0].clone(),
+        duplicate_parts[0].clone(),
+    ];
+    duplicate.extend(duplicate_parts[1..].iter().cloned());
+    let duplicate_count = duplicate.len() as u64;
+    measurements.push(measure_real_pipeline(
+        "duplicate_segmented_tls_allowed",
+        &duplicate,
+        segmented_split(),
+        1,
+        duplicate_count,
+    ));
+
+    let overlap = vec![
+        syn.clone(),
+        generate::tcp_packet(generate::HTTPS_PORT, 1, 0x18, &hello[..20]),
+        generate::tcp_packet(generate::HTTPS_PORT, 16, 0x18, &hello[15..40]),
+        generate::tcp_packet(generate::HTTPS_PORT, 41, 0x18, &hello[40..]),
+    ];
+    let overlap_count = overlap.len() as u64;
+    measurements.push(measure_real_pipeline(
+        "overlapping_segmented_tls_allowed",
+        &overlap,
+        segmented_split(),
+        1,
+        overlap_count,
+    ));
+
+    let truncated = generate::tcp_segments(&hello[..hello.len() - 1], generate::HTTPS_PORT, 1, 25);
+    let mut truncated_packets = vec![syn.clone()];
+    truncated_packets.extend(truncated);
+    let truncated_count = truncated_packets.len() as u64;
+    measurements.push(measure_real_pipeline(
+        "truncated_segmented_tls_allowed",
+        &truncated_packets,
+        segmented_split(),
+        1,
+        truncated_count,
+    ));
+
+    let mut trailing_payload = hello.clone();
+    trailing_payload.extend_from_slice(&[0x17, 0x03, 0x03, 0, 0]);
+    let trailing =
+        generate::tcp_segments(&trailing_payload, generate::HTTPS_PORT, 1, hello.len() - 1);
+    let mut trailing_packets = vec![syn.clone()];
+    trailing_packets.extend(trailing);
+    let trailing_count = trailing_packets.len() as u64;
+    measurements.push(measure_real_pipeline(
+        "trailing_record_segmented_tls_allowed",
+        &trailing_packets,
+        segmented_split(),
+        1,
+        trailing_count,
+    ));
+
+    let mut unsupported_packets = vec![syn.clone()];
+    unsupported_packets.extend(generate::tcp_segments(&hello, generate::HTTPS_PORT, 1, 25));
+    let unsupported_count = unsupported_packets.len() as u64;
+    measurements.push(measure_real_pipeline(
+        "unsupported_strategy_segmented_tls_allowed",
+        &unsupported_packets,
+        Strategy::tls_record_split(StrategyId::new("tls-split"), 5).unwrap(),
+        1,
+        unsupported_count,
+    ));
+
+    let mut unknown = vec![syn.clone()];
+    unknown.push(generate::tls_client_hello(generate::UNKNOWN_HOST, 1));
+    let unknown_count = unknown.len() as u64;
+    measurements.push(measure_real_pipeline(
+        "unknown_tls_direct",
+        &unknown,
+        split(),
+        1,
+        unknown_count,
+    ));
+
+    measurements.push(measure_real_pipeline(
+        "malformed_control",
+        &[generate::not_ip()],
+        split(),
+        0,
+        0,
+    ));
+    measurements.push(measure_real_pipeline(
+        "udp_control",
+        &[generate::udp_dns()],
+        split(),
+        0,
+        0,
+    ));
+
+    assert_eq!(measurements[1].reassembled_tail_transformed_flows, 1);
+    assert_eq!(measurements[5].abandonment_count, 1);
+    let total = measurements
+        .iter()
+        .fold(ScenarioMeasurement::default(), |mut total, item| {
+            total.add(item);
+            total
+        });
+    assert_eq!(total.input_packets, 35);
+    assert_eq!(total.input_handshake_flows, 9);
+    assert_eq!(total.input_handshake_packets, 33);
+    assert_eq!(total.reassembled_flows, 6);
+    assert_eq!(total.transformed_flows, 2);
+    assert_eq!(total.reassembled_tail_transformed_flows, 1);
+    assert_eq!(total.direct_unsupported_flows, 5);
+    assert_eq!(total.abandonment_count, 1);
+    assert_eq!(total.injected, 2);
+    assert_eq!(total.fail_open_reassembled, 5);
+    assert_eq!(total.fail_open, 5);
+    assert_eq!(total.adapter_fail_open, 5);
+
+    println!(
+        "total: input_packets={} input_handshake_flows={} input_handshake_packets={} reassembled_flows={} transformed_flows={} reassembled_tail_transformed_flows={} direct_unsupported_flows={} abandonment_count={} pipeline.injected={} pipeline.fail_open.reassembled={} pipeline.fail_open={} adapter.fail_open={}",
+        total.input_packets,
+        total.input_handshake_flows,
+        total.input_handshake_packets,
+        total.reassembled_flows,
+        total.transformed_flows,
+        total.reassembled_tail_transformed_flows,
+        total.direct_unsupported_flows,
+        total.abandonment_count,
+        total.injected,
+        total.fail_open_reassembled,
+        total.fail_open,
+        total.adapter_fail_open
+    );
+    println!(
+        "ratios: inert_handshake_rate={}/{} tail_transform_rate={}/{} abandonment_rate={}/{} transform_rate={}/{}",
+        total.direct_unsupported_flows,
+        total.reassembled_flows,
+        total.reassembled_tail_transformed_flows,
+        total.reassembled_flows,
+        total.abandonment_count,
+        total.input_handshake_flows,
+        total.transformed_flows,
+        total.input_handshake_flows
+    );
 }
 
 #[test]

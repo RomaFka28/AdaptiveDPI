@@ -220,9 +220,25 @@ pub trait Lifecycle {
     fn pause(&mut self) -> Result<(), String>;
     /// Выключает maintenance direct mode.
     fn resume(&mut self) -> Result<(), String>;
+    /// Вызывается после успешной публикации Running в SCM.
+    ///
+    /// Lifecycle использует hook, чтобы отличить подтверждённый Running от
+    /// простого возврата `start`: ошибка публикации статуса остаётся
+    /// startup-сбоем, а не runtime-сбоем.
+    fn running(&mut self) {}
     /// Возвращает true, если IPC запросил остановку.
     fn shutdown_requested(&self) -> bool {
         false
+    }
+
+    /// Возвращает ненулевой SCM exit code, если stop/shutdown завершился
+    /// терминальным data-path сбоем, а не recoverable ошибкой.
+    ///
+    /// `LifecycleDriver` публикует `Stopped(code)` вместо возврата к
+    /// предыдущему Running/Paused, но всё равно возвращает ошибку, чтобы
+    /// сервисный процесс завершился с ненулевым кодом.
+    fn terminal_stop_code(&self) -> Option<u32> {
+        None
     }
 }
 
@@ -308,7 +324,17 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             return Err(ServiceRunError::Lifecycle(message));
         }
         self.state = RuntimeState::Running;
-        self.report(RuntimeStatus::running())
+        if let Err(error) = self.report(RuntimeStatus::running()) {
+            // Lifecycle::start already started the data path and IPC. Clean up
+            // before returning the original status error; the Stopped report is
+            // best-effort and must not replace the cause.
+            self.state = RuntimeState::Stopped;
+            let _ = self.lifecycle.stop();
+            let _ = self.report(RuntimeStatus::stopped(1));
+            return Err(error);
+        }
+        self.lifecycle.running();
+        Ok(())
     }
 
     /// Обрабатывает control event.
@@ -329,6 +355,11 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             return Ok(());
         }
         if let Err(message) = self.lifecycle.stop() {
+            if let Some(code) = self.lifecycle.terminal_stop_code() {
+                self.state = RuntimeState::Stopped;
+                self.report(RuntimeStatus::stopped(code))?;
+                return Err(ServiceRunError::Lifecycle(message));
+            }
             let _ = self.report_current();
             return Err(ServiceRunError::Lifecycle(message));
         }
@@ -364,6 +395,11 @@ impl<R: StatusReporter, L: Lifecycle> LifecycleDriver<R, L> {
             self.lifecycle.stop()
         };
         if let Err(message) = result {
+            if let Some(code) = self.lifecycle.terminal_stop_code() {
+                self.state = RuntimeState::Stopped;
+                self.report(RuntimeStatus::stopped(code))?;
+                return Err(ServiceRunError::Lifecycle(message));
+            }
             self.state = previous;
             let _ = self.report_current();
             return Err(ServiceRunError::Lifecycle(message));

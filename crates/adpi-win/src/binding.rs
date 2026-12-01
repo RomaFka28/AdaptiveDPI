@@ -11,10 +11,10 @@
 //!   is a compile-time ABI statement only: no import library is consulted and
 //!   no `WinDivert.dll` is opened by this crate or by its tests, so test
 //!   binaries link and run without any vendor binary. Run-time resolution of
-//!   these exports does not exist yet: a production loader based on
-//!   `LoadLibraryW`/`GetProcAddress` is still missing, and GNU link
-//!   validation, dynamic loading and the live driver window are Task 14 (see
-//!   `docs/adr/0001-windivert-binding.md`).
+//!   these exports lives in `crate::windivert_loader`, which loads
+//!   `WinDivert.dll` with `LoadLibraryExW` and fills the table with
+//!   `GetProcAddress`; GNU link validation and the live driver window are
+//!   Task 14 (see `docs/adr/0001-windivert-binding.md`).
 //! * It does not translate errors. A failing WinDivert call sets the calling
 //!   thread's Win32 last-error slot and returns `FALSE`; `GetLastError` from
 //!   `kernel32` reads that slot. The declaration lives here so the adapter can
@@ -23,8 +23,7 @@
 //!   it.
 //! * It does not open a handle, install or start the driver, or call any
 //!   WinDivert function. The `extern` block is a signature catalogue; the
-//!   function-pointer aliases are the entry point for the production loader
-//!   that Task 14 still has to add.
+//!   function-pointer aliases are filled by `crate::windivert_loader`.
 //!
 //! # Unsafe invariants the caller must uphold
 //!

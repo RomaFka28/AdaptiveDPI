@@ -62,3 +62,7 @@ Desktop.ini
 *.trace
 *.profraw
 *.profdata
+
+# Machine-local live tooling and agent plan documents
+/live/
+/docs/superpowers/

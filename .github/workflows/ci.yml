@@ -79,6 +79,66 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --all-targets --locked --target x86_64-pc-windows-gnu
 
+  # The demoted live path is never executed here: these tests parse and
+  # exercise the orchestrator against fakes and harmless child processes,
+  # with no driver, SCM mutation, admin token or network access.
+  live-mode-tests:
+    name: live-mode (test-only feature)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install MinGW linker
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+      - name: Put MinGW on PATH
+        shell: pwsh
+        run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+      - name: Run live-mode library tests
+        run: cargo test -p adpi-window --features live-mode --lib --locked
+      # The grandchild helper is gated by live-mode, so the containment
+      # regression it powers has to run in this job to keep its coverage.
+      - name: Run gated job-object containment tests
+        run: cargo test -p adpi-window --features live-mode --test grandchild_containment --locked
+      # Both CLI contract tests find adpi-cli.exe next to their test
+      # executable. A clean runner has no such binary, so build the CLI for
+      # the same target the tests use (pinned in .cargo/config.toml) before
+      # either contract test executes.
+      - name: Build real adpi-cli for the contract tests
+        run: cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu
+      - name: Run feature-gated CLI contract tests
+        run: cargo test -p adpi-window --features live-mode --test cli_contract --locked
+      - name: Run live-mode dry-run rehearsal test
+        run: cargo test -p adpi-window --features live-mode --test dry_run --locked
+      # Hosted runners are elevated, so this test's real-CLI admin_required
+      # refusal self-skips with an explicit message. The refusal document
+      # contract is still covered on every run without elevation by the
+      # adpi-cli unit test lifecycle_refusals_keep_the_error_document_contract;
+      # set ADPI_CONTRACT_REQUIRE_UNELEVATED=1 on a de-elevated runner to turn
+      # the skip into a failure.
+      - name: Run feature-gated CLI lifecycle contract tests
+        run: cargo test -p adpi-window --features live-mode --test adpi_cli_contract --locked
+      - name: Reject live-mode in a release build
+        shell: pwsh
+        run: |
+          cargo check -p adpi-window --release --features live-mode --locked 2>&1 | Tee-Object -FilePath live-mode-release.log
+          $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            throw 'release --features live-mode unexpectedly succeeded'
+          }
+          if ($code -ne 101) {
+            throw "release --features live-mode failed with exit $code; expected the compile_error! rejection (101)"
+          }
+          if (-not (Select-String -Path live-mode-release.log -Pattern 'live-mode is a test-only feature' -Quiet)) {
+            throw 'release --features live-mode must fail with the packaging compile_error! message'
+          }
+          $global:LASTEXITCODE = 0
+          Write-Output 'release --features live-mode rejected as expected (exit 101)'
+
   build-gnu:
     name: build (x86_64-pc-windows-gnu)
     runs-on: windows-latest

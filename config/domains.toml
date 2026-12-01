@@ -1,29 +1,83 @@
 # AdaptiveDPI — правила доменов.
 # Домен вне allowlist и исключённый трафик остаются direct.
+# Селектор сравнивает точные имена: суффиксные правила "*.suffix" он не
+# представляет (они попадают в skipped_rules и остаются direct), поэтому
+# нужные поддомены перечислены явно. У доменов обхода tls_fake_sni стоит
+# первым кандидатом (начальная стратегия — первый элемент списка); у
+# github.com правила остались на tls_split.
 version = 1
 
 [[rules]]
 pattern = "discord.com"
 action = "allow"
-strategy_candidates = ["tls_split", "tls_fake_sni"]
-exclusions = ["cdn.discordapp.com", "gateway.discord.gg"]
+strategy_candidates = ["tls_fake_sni", "tls_split"]
+
+[[rules]]
+pattern = "gateway.discord.gg"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_split"]
+
+[[rules]]
+pattern = "cdn.discordapp.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_split"]
+
+[[rules]]
+pattern = "media.discordapp.net"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_split"]
 
 [[rules]]
 pattern = "youtube.com"
 action = "allow"
-strategy_candidates = ["tls_split", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_split"]
+
+[[rules]]
+pattern = "www.youtube.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_split"]
+
+[[rules]]
+pattern = "m.youtube.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_split"]
+
+[[rules]]
+pattern = "i.ytimg.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_split"]
+
+[[rules]]
+pattern = "yt3.ggpht.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_split"]
 
 [[rules]]
 pattern = "x.com"
 action = "allow"
-strategy_candidates = ["tls_split", "tls_fake_sni"]
+strategy_candidates = ["tls_fake_sni", "tls_split"]
+
+[[rules]]
+pattern = "www.x.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_split"]
+
+[[rules]]
+pattern = "api.x.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_split"]
+
+[[rules]]
+pattern = "pbs.twimg.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni", "tls_split"]
 
 [[rules]]
 pattern = "github.com"
 action = "allow"
 strategy_candidates = ["tls_split", "http_host_split"]
-exclusions = ["objects.githubusercontent.com"]
 
 [[rules]]
-pattern = "*.doubleclick.net"
-action = "exclude"
+pattern = "objects.githubusercontent.com"
+action = "allow"
+strategy_candidates = ["tls_split", "http_host_split"]

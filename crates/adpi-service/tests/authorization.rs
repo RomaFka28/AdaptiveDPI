@@ -21,6 +21,7 @@ fn mutating() -> Vec<Command> {
         Command::Domains(DomainCommand::Remove("example.com".to_owned())),
         Command::Pause,
         Command::Resume,
+        Command::AutoSwitch { enabled: true },
         Command::Shutdown,
     ]
 }
@@ -146,6 +147,7 @@ mod identity_policy {
             Command::Domains(DomainCommand::Remove("example.com".to_owned())),
             Command::Pause,
             Command::Resume,
+            Command::AutoSwitch { enabled: false },
             Command::Shutdown,
         ]
     }

@@ -1,14 +1,20 @@
 //! Узкий фильтр WinDivert, собранный из `ServiceConfig`.
 //!
-//! MVP перехватывает только исходящий IPv4 TCP 80/443 (порты берутся из
-//! конфигурации). Фильтр никогда не расширяется сверх того, что разрешает
-//! конфигурация, и всегда исключает loopback и impostor-пакеты: такие пакеты
-//! должны идти direct, а не попадать в pipeline.
+//! MVP обрабатывает исходящий IPv4 TCP 80/443 (порты берутся из конфигурации),
+//! а входящие пакеты этих портов нужны только как observer-свидетельство
+//! handshake: ServerHello или RST. Поэтому один handle ловит объединение
+//! `outbound and tcp.DstPort` и `inbound and tcp.SrcPort`; отдельный handle
+//! для входящего трафика не открывается.
 //!
-//! `outbound` сужает захват до пакетов, которые pipeline действительно
-//! обрабатывает: входящий пакет адаптер всё равно вернул бы в сеть без
-//! обработки, но WinDivert сначала изъял бы его из обычного пути. Это не
-//! меняет, какие пакеты трансформируются, и уменьшает поверхность перехвата.
+//! Фильтр никогда не расширяется сверх того, что разрешает конфигурация, и
+//! всегда исключает loopback и impostor-пакеты: такие пакеты должны идти
+//! direct, а не попадать в pipeline. Входящие пакеты не трансформируются и не
+//! привязываются к flow: pipeline возвращает их в сеть байт-в-байт сразу, а
+//! разбор нужен только для исхода handshake. Адаптер хранит копию в pending
+//! только для reinject при close, если отправка ещё не подтверждена.
+//!
+//! UDP/QUIC остаются исходящими: это сохранение существующего exclusion-
+//! поведения, а не расширение захвата на входящий UDP.
 //!
 //! Фильтр не полагается на то, что конфигурация уже прошла `validate_bundle`:
 //! `build_filter` принимает любое значение и в вырожденном случае строит
@@ -32,11 +38,11 @@ const MATCH_NOTHING: &str = "ip and ipv6";
 /// Правила:
 ///
 /// * семейство адресов берётся из `filter.ipv4`/`filter.ipv6`;
-/// * транспортные ветви — `filter.tcp` с портами, `filter.udp` и
-///   `filter.quic` (UDP/443);
-/// * `outbound`, `!loopback` и `!impostor` добавляются всегда:
-///   только исходящий пакет может быть трансформирован, остальные уходят
-///   direct;
+/// * TCP-ветвь — объединение `outbound and tcp.DstPort` и
+///   `inbound and tcp.SrcPort` по одним и тем же портам конфигурации;
+/// * UDP и QUIC остаются `outbound`, чтобы не расширять захват на входящий
+///   UDP;
+/// * `!loopback` и `!impostor` добавляются всегда;
 /// * вырожденная конфигурация даёт фильтр, который не совпадает ни с одним
 ///   пакетом; пустой список TCP-портов тоже считается вырожденным и никогда
 ///   не расширяется до «весь TCP».
@@ -58,10 +64,10 @@ pub fn build_filter(config: &ServiceConfig) -> String {
         transports.push(tcp_clause(&filter.ports));
     }
     if filter.udp {
-        transports.push("udp".to_owned());
+        transports.push("udp and outbound".to_owned());
     }
     if filter.quic {
-        transports.push("udp and udp.DstPort == 443".to_owned());
+        transports.push("udp and udp.DstPort == 443 and outbound".to_owned());
     }
 
     clauses.push(if families.is_empty() {
@@ -75,7 +81,6 @@ pub fn build_filter(config: &ServiceConfig) -> String {
         group(&transports)
     });
 
-    clauses.push("outbound".to_owned());
     clauses.push("!loopback".to_owned());
     clauses.push("!impostor".to_owned());
     clauses.join(" and ")
@@ -103,10 +108,13 @@ fn group<S: AsRef<str>>(terms: &[S]) -> String {
     format!("({})", branches.join(" or "))
 }
 
-/// Строит ветвь TCP: порт назначения из конфигурации, без дублей.
+/// Строит TCP-ветвь: исходящий DstPort плюс входящий SrcPort.
 ///
 /// Пустой список портов не означает «любой TCP-порт»: такая ветвь вернула бы
 /// весь TCP в обход конфигурации, поэтому она вырождается в противоречие.
+///
+/// Входящая ветвь нужна только observer'у handshake; она не разрешает
+/// трансформацию входящего пакета и не создаёт pin.
 fn tcp_clause(ports: &[u16]) -> String {
     let mut unique: Vec<u16> = Vec::with_capacity(ports.len());
     for port in ports {
@@ -120,13 +128,23 @@ fn tcp_clause(ports: &[u16]) -> String {
 
     match unique.as_slice() {
         [] => MATCH_NOTHING.to_owned(),
-        [port] => format!("tcp and tcp.DstPort == {port}"),
+        [port] => format!(
+            "tcp and ((outbound and tcp.DstPort == {port}) or (inbound and tcp.SrcPort == {port}))"
+        ),
         many => {
-            let branches: Vec<String> = many
+            let outbound: Vec<String> = many
                 .iter()
                 .map(|port| format!("tcp.DstPort == {port}"))
                 .collect();
-            format!("tcp and ({})", branches.join(" or "))
+            let inbound: Vec<String> = many
+                .iter()
+                .map(|port| format!("tcp.SrcPort == {port}"))
+                .collect();
+            format!(
+                "tcp and ((outbound and ({})) or (inbound and ({})))",
+                outbound.join(" or "),
+                inbound.join(" or ")
+            )
         }
     }
 }

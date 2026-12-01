@@ -86,6 +86,60 @@ pub trait ConfigStore {
     fn current_version(&self) -> ConfigVersion;
 }
 
+/// Наблюдённый исход TLS handshake.
+///
+/// Значение — сигнал качества для controller'а, а не замена EWMA-оценке,
+/// Wilson lower bound, dwell/hysteresis, quarantine и глобальному breaker'у.
+/// Pipeline публикует исход ровно один раз на handshake и снимает pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HandshakeOutcome {
+    /// Входящий ServerHello коррелирован с исходящим ClientHello.
+    Success,
+    /// Входящий RST коррелирован с ожидающим ответа ClientHello.
+    Reset,
+    /// Pin истёк по TTL, не увидев ServerHello или RST.
+    Timeout,
+    /// ClientHello повторно отправлен после исчерпания ограниченного бюджета
+    /// ретрансмиссий и без ответа.
+    Retransmit,
+}
+
+impl HandshakeOutcome {
+    /// Возвращает true только для [`HandshakeOutcome::Success`].
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Success)
+    }
+
+    /// Возвращает true для исходов, которые controller учитывает как отказ.
+    #[must_use]
+    pub const fn is_failure(self) -> bool {
+        !self.is_success()
+    }
+}
+
+/// Identifies one concrete domain-probe reservation.
+///
+/// The generation makes an outcome idempotent: expiry already records one
+/// breaker failure, and a late outcome carrying an older token must not record
+/// a second one or remove a newer probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeToken {
+    /// Monotonic probe generation within the domain state.
+    pub generation: u64,
+    /// Absolute probe deadline.
+    pub deadline: Duration,
+}
+
+/// Probe ownership captured while a handshake pin is still alive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowProbeOwnership {
+    /// The concrete domain-probe token, when the flow owned one.
+    pub domain_probe: Option<ProbeToken>,
+    /// The flow was executing the global half-open probe.
+    pub global_probe: bool,
+}
+
 /// Политика превращает поток и его домен в решение.
 pub trait Controller {
     /// Совместимый вход без явного времени.
@@ -134,5 +188,52 @@ pub trait Controller {
         _latency: Duration,
         _now: Duration,
     ) {
+    }
+
+    /// Учитывает наблюдённый исход handshake вместе с его доказательством.
+    ///
+    /// Pipeline вызывает метод ровно один раз на handshake. Реализация по
+    /// умолчанию намеренно ничего не делает: до Task 12 автоматическое
+    /// переключение стратегий выключено, и наблюдение не должно незаметно
+    /// включать адаптацию. Task 12 переопределяет метод, проверяет
+    /// `auto_switch` и только затем передаёт исход в record_success или
+    /// record_failure.
+    fn record_outcome(
+        &mut self,
+        _flow: &FlowKey,
+        _domain: &DomainName,
+        _strategy: &adpi_model::StrategyId,
+        _outcome: HandshakeOutcome,
+        _latency: Duration,
+        _now: Duration,
+    ) {
+    }
+
+    /// Returns probe ownership for a pinned flow.
+    ///
+    /// The pipeline captures this when it creates the pending handshake. A pin
+    /// can expire before a Timeout outcome is published, and losing that
+    /// ownership would make a planned domain probe look like global
+    /// degradation.
+    fn flow_probe_ownership(&self, _flow: &FlowKey) -> FlowProbeOwnership {
+        FlowProbeOwnership::default()
+    }
+
+    /// Records a handshake outcome with the probe ownership captured earlier.
+    ///
+    /// Default implementation preserves compatibility with controllers that do
+    /// not distinguish domain and global probes.
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_with_probe(
+        &mut self,
+        flow: &FlowKey,
+        domain: &DomainName,
+        strategy: &adpi_model::StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        _ownership: FlowProbeOwnership,
+    ) {
+        self.record_outcome(flow, domain, strategy, outcome, latency, now);
     }
 }

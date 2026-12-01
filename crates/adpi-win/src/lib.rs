@@ -5,14 +5,21 @@
 //! the address/checksum translation and the fail-open adapter that implements
 //! the core `PacketSource` and `PacketSink` ports.
 //!
-//! Three layers are kept apart. The `binding` module only declares the ABI at
+//! Four layers are kept apart. The `binding` module only declares the ABI at
 //! compile time and has no `#[link]` attribute. The adapter calls through a
-//! [`WinDivertBinding`] table, which tests fill with mocks and which the
-//! service layer would fill from a production loader. That loader
-//! (`LoadLibraryW`/`GetProcAddress`) does not exist yet: it is Task 14.
-//! So nothing in this crate imports a WinDivert symbol, opens `WinDivert.dll` or
-//! loads the driver at run time. Test binaries link without `WinDivert.lib` or
-//! `WinDivert.dll`. See `docs/adr/0001-windivert-binding.md`.
+//! [`WinDivertBinding`] table, which tests fill with mocks. The
+//! `windivert_loader` module is the only place that loads a module at run time:
+//! it validates the installer-provided install root, resolves the table with
+//! `LoadLibraryExW`/`GetProcAddress` and owns the module reference. Because the
+//! table is `Copy` and the loader's Drop calls `FreeLibrary`, its accessor is
+//! `unsafe`: the caller promises every use of the table ends before the loader
+//! is dropped, and the composition root keeps the loader alive for the adapter.
+//! So no WinDivert symbol is imported through the linker and there is no
+//! `#[link]` attribute anywhere in the crate. No
+//! test loads WinDivert either: the loader tests use a synthetic fixture DLL
+//! whose stubs are never called, and no driver is installed or started. Test
+//! binaries link without `WinDivert.lib` or `WinDivert.dll`. See
+//! `docs/adr/0001-windivert-binding.md`.
 //!
 //! Service installation and start/stop sit behind the pure [`Scm`] port in
 //! `service_manager`: that module makes no Win32 call, so its tests drive a fake
@@ -49,13 +56,23 @@ pub mod metrics;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod owner_file;
+pub mod policy_types;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod production;
 #[cfg(windows)]
 pub mod service;
 pub mod service_manager;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod service_manager_windows;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod update_support;
 pub mod watchdog;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod windivert_loader;
 
 pub use addr::{from_packet_addr, to_packet_addr};
 pub use audit::{
@@ -70,7 +87,9 @@ pub use divert::{
     AdapterStats, CloseOutcome, DivertError, WinDivertBinding, WindowsPacketSink,
     WindowsPacketSource, CLOSE_WAIT_TIMEOUT,
 };
-pub use dns_cache::{DnsCache, DEFAULT_TTL_MS};
+pub use dns_cache::{
+    DnsCache, SharedDnsCache, DEFAULT_CAPACITY, DEFAULT_TTL_MS, MAX_OBSERVATION_TTL_MS,
+};
 pub use doctor::{
     run as run_doctor, CheckStatus, ConfigCheck, ConfigObservation, ConfigProblem, ConflictReport,
     DoctorProbes, DoctorReport, DoctorVerdict, DriverCheck, FailOpenCheck, ServiceCheck,
@@ -94,9 +113,10 @@ pub use installer_windows::WindowsInstallerHost;
 #[cfg(windows)]
 pub use ipc_server::{IpcServerError, PipeServer, PipeStats, WindowsPipeClient};
 pub use metrics::{
-    LatencySnapshot, LocalMetrics, MetricsSnapshot, CLOSE_TIMEOUT_METRIC, FAILURE_METRIC,
-    FAIL_OPEN_METRIC, LATENCY_METRIC, LOST_PACKET_METRIC, MAX_LATENCY_SAMPLES, QUEUE_DROP_METRIC,
-    SHUTDOWN_FAILURE_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC, TELEMETRY_ENABLED,
+    LatencySnapshot, LocalMetrics, MetricsEvidence, MetricsSnapshot, CLOSE_TIMEOUT_METRIC,
+    FAILURE_METRIC, FAIL_OPEN_METRIC, LATENCY_METRIC, LOST_PACKET_METRIC, MAX_LATENCY_SAMPLES,
+    QUEUE_DROP_METRIC, SHUTDOWN_FAILURE_METRIC, STRATEGY_SWITCH_METRIC, SUCCESS_METRIC,
+    TELEMETRY_ENABLED,
 };
 
 /// Порт метрик, который реализует [`LocalMetrics`].
@@ -106,8 +126,26 @@ pub use metrics::{
 pub use adpi_core::Metrics;
 #[cfg(windows)]
 pub use owner_file::{OwnerFileError, OwnerFilePolicy};
+pub use policy_types::PolicySnapshot;
+#[cfg(windows)]
+pub use production::{
+    build_runtime_policy, start, start_with_factory, AdapterHandle, DataPath, DataPathConfig,
+    DataPathControl, DataPathError, DataPathFactory, DataPathLoader, OpenedAdapter,
+    RecoverableSourceError, RuntimePolicy, WindowsDataPathFactory, HANDSHAKE_PRUNE_INTERVAL,
+    PACKET_THREAD_NAME,
+};
 pub use service_manager::{
     Scm, ServiceControl, ServiceControlError, ServiceState, SERVICE_POLL_INTERVAL,
     SERVICE_WAIT_TIMEOUT,
 };
+#[cfg(windows)]
+pub use update_support::{
+    https_get, verify_p256_sha256_hex, HttpsResponse, UpdateSupportError, HTTPS_TOTAL_DEADLINE,
+    MAX_HTTPS_BODY_BYTES, P256_PUBLIC_KEY_BYTES, P256_SIGNATURE_BYTES,
+};
 pub use watchdog::{Watchdog, DEFAULT_FAILURE_LIMIT};
+#[cfg(windows)]
+pub use windivert_loader::{
+    load_from_install_root, verify_file_version, LoadedWinDivert, LoaderError, DLL_FILE_NAME,
+    DRIVER_FILE_NAME, SUPPORTED_WINDIVERT_MAJOR,
+};

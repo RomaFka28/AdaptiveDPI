@@ -90,9 +90,21 @@ dependencies = [
  "adpi-ipc",
  "adpi-model",
  "adpi-packet",
+ "adpi-strategies",
  "serde",
  "serde_json",
  "windows-service",
+ "windows-sys",
+]
+
+[[package]]
+name = "adpi-window"
+version = "0.1.0"
+dependencies = [
+ "adpi-config",
+ "adpi-win",
+ "serde",
+ "serde_json",
  "windows-sys",
 ]
 

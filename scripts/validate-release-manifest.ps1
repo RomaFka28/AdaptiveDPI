@@ -66,7 +66,8 @@ $AllowedAssetNames = @(
     'adpi-service.exe',
     'service.toml',
     'domains.toml',
-    'strategies.toml'
+    'strategies.toml',
+    'verify-windivert-package.ps1'
 )
 $ManifestKeys = @('version', 'channel', 'assets', 'checksums', 'attestation')
 $AssetKeys = @('name', 'url', 'size')

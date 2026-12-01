@@ -6,11 +6,32 @@
 
 ## Текущий статус
 
-Task 16: **PARTIAL / BLOCKED**. Подготовка unsigned-манифеста реализована и
-проверяется; control-plane install/start/stop/uninstall существуют, но
-production-installer с WinDivert, подпись релиза, HTTPS transport, production
-trust, WinDivert trust anchor, LGPL-поставка и реальные runtime gates не
-реализованы.
+На 2026-12-01 согласованное live-окно выполнено (live-20261201200724, кандидат
+3c74a12): install/start/attached/stop/uninstall. Обход SNI проверен отдельно
+ручной переустановкой на 7f02527 (HTTP 200 для discord.com, www.youtube.com,
+x.com через curl). Пакет текущего коммита orchestrator-ом не прогонялся.
+Открыты: soak, аварийный stop/kill, cross-user ACL, браузерный baseline,
+release key и публикация.
+
+Task 8: **VERIFIER IMPLEMENTED / LIVE GATE BLOCKED**. Trust anchor зафиксирован,
+fail-closed verifier локального пакета и 36 детерминированных тестов зелёные.
+Реальный архив 2.2.2-A проверен локально с подготовленным install root (exit 0,
+JSON в evidence); установка и загрузка драйвера выполнены в окне
+live-20261201200724 (кандидат 3c74a12).
+
+Task 16: **PARTIAL / BLOCKED**. P-256 verifier (ECDSA P-256/SHA-256) и
+ограниченный WinHTTP transport с одним проверенным redirect на
+objects.githubusercontent.com подготовлены и покрыты тестами; подготовка
+unsigned-манифеста реализована и проверяется; control-plane
+install/start/stop/uninstall существуют. Production installer подключает
+локальный Task 8 verifier: официальный ZIP полностью проверяется в protected
+staging до первой записи в install/data root или service, затем immutable-пакет
+ставится без загрузки драйвера. Update dispatch намеренно не подключён,
+`PINNED_RELEASE_PUBLIC_KEY` равен `None`, поэтому production-обновления и
+публикация остаются заблокированными до реального release public key, custody
+приватного ключа и процедуры подписи, а также owner approval. Downloader,
+подпись релиза, production trust, LGPL release-поставка, реальный admin/live gate
+и loopback self-test остаются заблокированы.
 
 ## Code / CI
 
@@ -30,6 +51,7 @@ trust, WinDivert trust anchor, LGPL-поставка и реальные runtime
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-provenance.test.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-blocked.test.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/rollback-restore.test.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/windivert-trust.test.ps1
 
 ## Live / driver
 
@@ -39,7 +61,7 @@ trust, WinDivert trust anchor, LGPL-поставка и реальные runtime
 - [ ] Fail-open подтверждён на stop/kill/overflow/invalid config.
 - [ ] Soak/performance отчёт принят.
 
-Все пункты BLOCKED: реальное окно ещё не выполнялось.
+Окно обслуживания выполнено (см. «Текущий статус»); fail-open на stop/kill и soak/performance по-прежнему BLOCKED.
 
 ## Packaging / manifest
 
@@ -58,7 +80,9 @@ trust, WinDivert trust anchor, LGPL-поставка и реальные runtime
       adpi-service.exe от старой сборки, отклоняется, а не упаковывается.
       Исполняемые имена ограничены adpi-cli.exe (обязателен) и adpi-service.exe,
       набор берётся из compiler-artifact сообщений cargo; к нему добавляются
-      service.toml, domains.toml и strategies.toml.
+      service.toml, domains.toml и strategies.toml, а также
+      scripts/verify-windivert-package.ps1 как flat asset (verify-windivert-package.ps1
+      в release.json/checksums.txt/attestation и в allowlist validate-release-manifest.ps1).
 - [ ] release.json собран и проверен валидатором.
 - [ ] docs/release-notes.md заполнен под эту версию, а не оставлен шаблоном:
       версия, дата, commit/tag, изменения, проверки, известные ограничения;
@@ -79,15 +103,16 @@ trust, WinDivert trust anchor, LGPL-поставка и реальные runtime
 protected main и сборка релиза в CI по тегу.
 
 - [ ] release.json подписан и проверен криптографическим verifier.
-      BLOCKED: ключа, pinned release key и verifier нет. -RequireSigned — это
-      fail-closed gate, а не проверка подписи: он намеренно отклоняет любой
-      манифест, включая placeholder, и не может быть пройден до появления
-      verifier. Shape-валидация (пункт «release.json собран и проверен
-      валидатором» выше) подпись не заменяет и не должна её изображать.
+      BLOCKED: pinned release key отсутствует, а P-256 verifier ещё не подключён к
+      release.ps1. -RequireSigned — это fail-closed gate, а не проверка подписи:
+      он намеренно отклоняет любой манифест, включая placeholder, и не может быть
+      пройден до появления pinned key и signing procedure. Shape-валидация
+      (пункт «release.json собран и проверен валидатором» выше) подпись не
+      заменяет и не должна её изображать.
 
 ## Updater contract
 
-- [ ] Asset contract имеет единственного producer — Task 16 `scripts/release.ps1`: flat-имена (`adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`, `strategies.toml`), оба бинарника из cargo `compiler-artifact`, `size` = длина упакованного файла (> 0).
+- [ ] Asset contract имеет единственного producer — Task 16 `scripts/release.ps1`: flat-имена (`adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml`, `strategies.toml`, `verify-windivert-package.ps1`), оба бинарника из cargo `compiler-artifact`, `size` = длина упакованного файла (> 0); verifier-скрипт — единственный не-бинарный, не-TOML asset, включён в `release.json`, `checksums.txt` и attestation.
 - [ ] Updater не дублирует packaging: он только валидирует контракт и устанавливает уже упакованные assets, включая замену `adpi-cli.exe` и `adpi-service.exe`.
 - [ ] Service не заменяется файлами, пока SCM не подтвердил остановку; ошибка опроса или неэффективный stop завершаются fail-closed.
 - [ ] Самообновление `adpi-cli.exe`: running image переименовывается в уникальный `.old`; если Windows не даёт переименовать — `SelfUpdateRequiresRestart` до изменения файлов.
@@ -96,26 +121,70 @@ protected main и сборка релиза в CI по тегу.
 ## Installer / licence / supply chain
 
 - [ ] Production installer (служба + WinDivert) реализован и протестирован.
-      BLOCKED: control-plane install/uninstall реализованы и покрыты
-      детерминированными тестами, но WinDivert-части нет, а реальная установка
-      на Windows не выполнялась.
+      PARTIAL / BLOCKED: control-plane install/uninstall и WinDivert-часть
+      (проверка ZIP, копирование DLL/SYS/LICENSE/NOTICE/SOURCE-OFFER,
+      windivert.json, loader self-test, откат) реализованы и покрыты
+      детерминированными тестами. Реальная admin-установка и удаление выполнены
+      (live-20261201200724); loopback self-test и официальный downloader
+      остаются за release gate.
 - [ ] Installer скачивает официальный WinDivert только с официального сайта.
-      BLOCKED: нет загрузчика и проверки пакета.
-- [ ] Pinned publisher thumbprint и SHA-256 официального WinDivert-пакета.
-      BLOCKED: trust anchor не зафиксирован.
-- [ ] LGPL notice и source offer для WinDivert поставляются.
-      BLOCKED: notice/source offer отсутствуют.
+      BLOCKED: загрузчика нет; verifier Task 8 подключён к installer в Task 15
+      для локального ZIP, но сетевой загрузки нет.
+- [x] Pinned publisher thumbprint, версия и SHA-256 официального WinDivert-пакета
+      зафиксированы в installer/windivert-trust.json и проверяются
+      scripts/verify-windivert-package.ps1 (Task 8). Все исходные значения
+      владельца сохранены; добавлены только имена source-offer/notice и
+      allowlist WinDivert32.sys, присутствующего в архиве, но не устанавливаемого.
+      Реальный архив WinDivert-2.2.2-A.zip проверен 2026-11-29: size 405137,
+      sha256 63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15,
+      ok=true, SYS Authenticode Valid, thumbprint
+      043589F75FCE2795E7F2CC3E526D46784D5DDAB3, source-offer и notice найдены
+      в подготовленном install root. Драйвер не загружался и не устанавливался.
+      Task 15 подключил verifier к installer и добавил авторские
+      installer/WinDivert-NOTICE.txt и installer/WinDivert-SOURCE-OFFER.txt:
+      они встраиваются в бинарник, stage-ятся в защищённый install root,
+      проверяются verifier-ом и копируются вместе с LICENSE. Реальная
+      admin-установка выполнена 2026-12-01 (live-20261201200724).
+- [x] Fail-closed verifier локального WinDivert-пакета реализован и покрыт
+      fixture-тестами без драйвера: package SHA-256/size, version, DLL/SYS
+      SHA-256/size, Authenticode SYS и thumbprint издателя, отсутствие или
+      неожиданные DLL/SYS, LGPL license и source-offer/notice, а также
+      traversal, absolute и duplicate ZIP-записи. Verifier не исполняет файлы
+      пакета и не выводит их содержимое. Повторная проверка (fix commit):
+      один элемент allowed_extra_binary_names, UTF-8 без BOM, выбор x64-копий
+      в архиве с x86/x64 деревьями.
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windivert-package.ps1 -PackagePath <zip> -TrustAnchorPath installer/windivert-trust.json [-InstallRoot <directory>]
+
+    Для установки допускается только архив с package_sha256_verified = true.
+    Каталог отклоняется по умолчанию; -AllowUnverifiedDirectory — только
+    диагностический режим с package_type = "unverified-directory" и
+    package_sha256_verified = false, installer обязан его отклонять. Поле
+    files[].relative_path задаёт точный путь, который installer должен
+    скопировать из проверенного архива.
+    Отложено (Minor M1): в directory-режиме allowlist исполняемых расширений
+    шире .dll/.sys не реализован; режим не применяется для установки.
+- [x] LGPL notice и source offer для WinDivert поставляются.
+      Task 15: авторские installer/WinDivert-NOTICE.txt и
+      installer/WinDivert-SOURCE-OFFER.txt встроены в бинарник, stage-ятся в
+      защищённый временный install root, проверяются verifier-ом с -InstallRoot
+      и копируются в реальный install root с записью SHA-256/размера в
+      windivert.json. Release-доставка этих assets остаётся за release gate.
 - [ ] Self-test failure откатывает previous version на реальной установке.
       BLOCKED: реальный update/rollback не выполнялся.
 - [ ] WinDivert не обновляется auto-updater.
-- [ ] Uninstall не удаляет WinDivert/zapret и не меняет routes/DNS.
+- [x] Uninstall удаляет только записанные WinDivert-файлы, сверяя их с
+      anchor, и сохраняет чужие/изменённые файлы в preserved_files; zapret,
+      routes и DNS не меняются.
 - [ ] MIT для собственного кода; в git нет DLL/SYS/LIB/exe/log/secret/temp files.
 
 ## Updates
 
 - [ ] Checksum/attestation verification проходит в реальном клиенте.
-      BLOCKED: production AttestationTrust — FailClosedTrust, HTTPS transport не
-      подключён, поэтому ни один релиз не принимается.
+      BLOCKED: P-256 verifier и WinHTTP transport подготовлены, но update dispatch
+      не подключён и `PINNED_RELEASE_PUBLIC_KEY` равен `None`, поэтому ни один
+      релиз не принимается; нужен реальный public key, custody/signing и owner
+      approval.
 - [ ] Отзыв опубликованного релиза выполнен по одной политике.
       В GitHub нет состояния withdrawn: отзыв — это ручное удаление релиза или
       перевод в draft/pre-release, после чего отдельно проверяется, что релиз не

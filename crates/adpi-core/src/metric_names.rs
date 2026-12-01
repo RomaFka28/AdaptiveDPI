@@ -11,15 +11,22 @@
 
 /// Successful handshake completions.
 ///
-/// Counted once per reported outcome by `Pipeline::record_success`.
+/// Counted once per reported outcome by the bounded observer
+/// (`Pipeline::finish_pending_handshake` -> `HandshakeOutcome::Success`) and
+/// by the manual `Pipeline::record_success` compatibility path.
 pub const HANDSHAKE_SUCCESS_METRIC: &str = "handshake.success";
 
 /// Failed handshake completions.
 ///
-/// Counted once per reported outcome by `Pipeline::record_failure`.
+/// Counted once per reported outcome by the bounded observer
+/// (`Pipeline::finish_pending_handshake` for Reset, Timeout and Retransmit)
+/// and by the manual `Pipeline::record_failure` compatibility path.
 pub const HANDSHAKE_FAILURE_METRIC: &str = "handshake.failure";
 
 /// Handshake latency observations, one per reported outcome.
+///
+/// Written by `Pipeline::finish_pending_handshake` after the outcome counter,
+/// and by the manual record_success/record_failure compatibility path.
 pub const HANDSHAKE_LATENCY_METRIC: &str = "handshake.latency";
 
 /// Fail-open events in which the original packet was actually delivered.
@@ -38,7 +45,9 @@ pub const STRATEGY_SWITCH_METRIC: &str = "strategy.switches";
 
 /// Packets that were truly lost by the adapter queue.
 ///
-/// A packet returned by the driver after the handle closed and a pending packet
-/// whose reinjection on close failed are losses. Queue overflow that is
-/// reinjected direct is not a drop.
+/// A packet returned by the driver after the handle closed, a pending packet
+/// whose reinjection on close failed, and an unsuccessful direct send of an
+/// overflow/impostor/loopback packet are losses: it was already removed from
+/// the driver and cannot be returned. A successful overflow-direct send is not
+/// a drop.
 pub const ADAPTER_QUEUE_DROP_METRIC: &str = "adapter.queue_drops";

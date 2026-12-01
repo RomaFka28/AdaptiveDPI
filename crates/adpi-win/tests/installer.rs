@@ -14,9 +14,10 @@ const FILE_SHARE_READ: u32 = 0x0000_0001;
 
 use adpi_win::installer::{
     install_record_temporary_path, read_install_record, write_install_record, InstallOptions,
-    InstallRecord, Installer, InstallerHost, INSTALL_RECORD_FILE, INSTALL_RECORD_SCHEMA_VERSION,
-    MAX_INSTALL_ID_BYTES, OWNER_SID_FILE, SERVICE_BINARY_FILE,
+    InstallRecord, Installer, InstallerHost, WindivertRemoval, INSTALL_RECORD_FILE,
+    INSTALL_RECORD_SCHEMA_VERSION, MAX_INSTALL_ID_BYTES, OWNER_SID_FILE, SERVICE_BINARY_FILE,
 };
+use adpi_win::installer_windows::reap_stale_staging_roots;
 use adpi_win::{Scm, ServiceControlError, ServiceState};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -194,6 +195,10 @@ struct FakeHost {
     registered: Arc<Mutex<Option<RegisteredSource>>>,
     register_mode: RegisterMode,
     record_conflict: RecordConflict,
+    preserved: Arc<Mutex<Vec<String>>>,
+    apply_preserved: Arc<Mutex<Option<Vec<String>>>>,
+    preflight_failure: Arc<Mutex<Option<ServiceControlError>>>,
+    prepare_failure: Arc<Mutex<Option<ServiceControlError>>>,
 }
 
 const TEST_USER_SID: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -209,7 +214,35 @@ impl FakeHost {
             registered: Arc::new(Mutex::new(None)),
             register_mode: RegisterMode::Complete,
             record_conflict: RecordConflict::None,
+            preserved: Arc::new(Mutex::new(Vec::new())),
+            apply_preserved: Arc::new(Mutex::new(None)),
+            preflight_failure: Arc::new(Mutex::new(None)),
+            prepare_failure: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn set_preserved(&self, names: &[&str]) {
+        *self.preserved.lock().expect("preserved lock") =
+            names.iter().map(|name| (*name).to_owned()).collect();
+    }
+
+    fn set_apply_preserved(&self, names: &[&str]) {
+        *self.apply_preserved.lock().expect("apply preserved lock") =
+            Some(names.iter().map(|name| (*name).to_owned()).collect());
+    }
+
+    fn fail_prepare(&self, message: &str) {
+        *self.prepare_failure.lock().expect("prepare lock") =
+            Some(ServiceControlError::Io(message.to_owned()));
+    }
+
+    fn fail_preflight(&self, message: &str) {
+        *self.preflight_failure.lock().expect("preflight lock") =
+            Some(ServiceControlError::InstallRecord(message.to_owned()));
+    }
+
+    fn clear_preflight(&self) {
+        *self.preflight_failure.lock().expect("preflight lock") = None;
     }
 
     fn with_record_conflict(mut self) -> Self {
@@ -362,6 +395,59 @@ impl InstallerHost for FakeHost {
                 ))
             }
         }
+    }
+
+    fn prepare_windivert(&self, _staging_parent: &Path) -> Result<(), ServiceControlError> {
+        if let Some(error) = self.prepare_failure.lock().expect("prepare lock").take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn reap_stale_staging(
+        &self,
+        data_root: &Path,
+        staging_parent: &Path,
+    ) -> Result<(), ServiceControlError> {
+        self.log("reap_stale_staging");
+        reap_stale_staging_roots(data_root, staging_parent)
+    }
+
+    fn preflight_windivert(
+        &self,
+        _install_root: &Path,
+        _data_root: &Path,
+    ) -> Result<WindivertRemoval, ServiceControlError> {
+        self.log("preflight_windivert");
+        if let Some(error) = self
+            .preflight_failure
+            .lock()
+            .expect("preflight lock")
+            .take()
+        {
+            return Err(error);
+        }
+        Ok(WindivertRemoval {
+            removed: Vec::new(),
+            preserved: self.preserved.lock().expect("preserved lock").clone(),
+        })
+    }
+
+    fn uninstall_windivert(
+        &self,
+        _install_root: &Path,
+        _data_root: &Path,
+    ) -> Result<WindivertRemoval, ServiceControlError> {
+        let preserved = self
+            .apply_preserved
+            .lock()
+            .expect("apply preserved lock")
+            .clone()
+            .unwrap_or_else(|| self.preserved.lock().expect("preserved lock").clone());
+        Ok(WindivertRemoval {
+            removed: Vec::new(),
+            preserved,
+        })
     }
 
     fn unregister_event_log(
@@ -1257,6 +1343,370 @@ fn rollback_keeps_the_original_error_when_cleanup_fails() {
     assert!(
         !fixture.install_root().exists(),
         "files are still removed when Event Log cleanup fails"
+    );
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_preserves_foreign_install_root_entries_and_stops_the_service() {
+    let fixture = Fixture::new("uninstall-foreign-install-root");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    std::fs::write(fixture.install_root().join("Foreign.dll"), b"foreign DLL")
+        .expect("foreign DLL");
+    std::fs::write(
+        fixture.install_root().join("Foreign-NOTICE.txt"),
+        b"foreign document",
+    )
+    .expect("foreign document");
+    host.set_preserved(&["Foreign.dll", "Foreign-NOTICE.txt"]);
+    host.clear_calls();
+
+    let report = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("foreign entries do not abort uninstall");
+
+    assert_eq!(
+        report.preserved_files,
+        vec!["Foreign.dll".to_owned(), "Foreign-NOTICE.txt".to_owned()]
+    );
+    assert_eq!(
+        std::fs::read(fixture.install_root().join("Foreign.dll")).expect("foreign DLL survives"),
+        b"foreign DLL"
+    );
+    assert_eq!(
+        std::fs::read(fixture.install_root().join("Foreign-NOTICE.txt"))
+            .expect("foreign document survives"),
+        b"foreign document"
+    );
+    assert!(!fixture.install_root().join(SERVICE_BINARY_FILE).exists());
+    assert!(
+        fixture.data_root().join(INSTALL_RECORD_FILE).is_file(),
+        "a preserved payload keeps the record needed for a retry"
+    );
+    assert!(!host.event_log_registered());
+    let calls = host.calls();
+    let preflight = calls
+        .iter()
+        .position(|call| call == "preflight_windivert")
+        .expect("preflight is recorded");
+    let delete = calls
+        .iter()
+        .position(|call| call == "delete")
+        .expect("delete is recorded");
+    assert!(
+        preflight < delete,
+        "the plan is known before deletion: {calls:?}"
+    );
+}
+
+#[test]
+fn a_corrupt_windivert_record_blocks_before_service_or_event_log_deletion() {
+    let fixture = Fixture::new("corrupt-windivert-preflight");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    host.clear_calls();
+    host.fail_preflight("windivert.json is corrupt");
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a corrupt WinDivert record must fail the preflight");
+
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    let calls = host.calls();
+    assert!(!calls.iter().any(|call| call == "delete"), "{calls:?}");
+    assert!(
+        !calls.iter().any(|call| call == "unregister_event_log"),
+        "{calls:?}"
+    );
+    assert!(fixture.install_root().join(SERVICE_BINARY_FILE).is_file());
+    assert!(fixture.data_root().join(INSTALL_RECORD_FILE).is_file());
+    assert!(host.event_log_registered());
+
+    host.clear_preflight();
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the repaired record makes the uninstall retryable");
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_accepts_a_case_only_service_binary_rename() {
+    let fixture = Fixture::new("case-only-service-binary");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    let binary = fixture.install_root().join(SERVICE_BINARY_FILE);
+    let upper = fixture
+        .install_root()
+        .join(SERVICE_BINARY_FILE.to_ascii_uppercase());
+    std::fs::rename(&binary, &upper).expect("case-only rename");
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the case-only service binary belongs to this install");
+
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_accepts_a_case_only_log_directory_rename() {
+    let fixture = Fixture::new("case-only-logs");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    std::fs::create_dir(fixture.data_root().join("LOGS")).expect("case-only logs directory");
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the case-only log directory belongs to this install");
+
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+const TEST_STAGE_MARKER: &str = ".adpi-windivert-stage.json";
+const TEST_STAGE_LOCK: &str = ".adpi-windivert-stage.lock";
+
+fn mark_stage_owned(stage: &Path) {
+    std::fs::write(
+        stage.join(TEST_STAGE_MARKER),
+        format!(
+            "AdaptiveDPI WinDivert staging v2\npid={}\nnonce=1\n",
+            std::process::id()
+        ),
+    )
+    .expect("ownership marker");
+    std::fs::write(stage.join(TEST_STAGE_LOCK), b"").expect("stage lock");
+}
+
+fn write_stage_documents(stage: &Path) {
+    let root = stage.join("install-root");
+    std::fs::create_dir(&root).expect("stage install root");
+    std::fs::write(
+        root.join(adpi_win::installer_windows::WINDIVERT_NOTICE_FILE),
+        adpi_win::installer_windows::WINDIVERT_NOTICE_TEXT,
+    )
+    .expect("stage notice");
+    std::fs::write(
+        root.join(adpi_win::installer_windows::WINDIVERT_SOURCE_OFFER_FILE),
+        adpi_win::installer_windows::WINDIVERT_SOURCE_OFFER_TEXT,
+    )
+    .expect("stage source offer");
+}
+
+#[test]
+fn a_stale_stage_without_install_record_reaches_the_missing_record_error() {
+    let fixture = Fixture::new("stale-stage-missing-record");
+    let data_root = fixture.data_root();
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    std::fs::create_dir_all(stage.join("package")).expect("stale stage");
+    std::fs::write(stage.join("package.zip"), b"stale").expect("stale archive");
+    mark_stage_owned(&stage);
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("the missing install record is still reported");
+
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    assert!(!stage.exists(), "the known stale stage is reaped");
+}
+
+#[test]
+fn a_stale_stage_with_a_corrupt_record_is_reaped_before_record_validation() {
+    let fixture = Fixture::new("stale-stage-corrupt-record");
+    let data_root = fixture.data_root();
+    std::fs::create_dir_all(&data_root).expect("data root");
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    std::fs::create_dir_all(&stage).expect("stale stage");
+    write_stage_documents(&stage);
+    mark_stage_owned(&stage);
+    std::fs::write(data_root.join(INSTALL_RECORD_FILE), b"not json").expect("corrupt record");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("the corrupt install record is still reported");
+
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    assert!(!stage.exists(), "the known stale stage is reaped");
+    assert!(data_root.join(INSTALL_RECORD_FILE).is_file());
+}
+
+#[test]
+fn a_nested_verifier_temp_inside_a_stale_stage_is_reaped() {
+    let fixture = Fixture::new("nested-verify-temp");
+    let data_root = fixture.data_root();
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    let verifier_temp = stage.join("adpi-windivert-verify-stale");
+    std::fs::create_dir_all(&verifier_temp).expect("verifier temp");
+    std::fs::write(verifier_temp.join("WinDivert.dll"), b"fixture").expect("temp file");
+    mark_stage_owned(&stage);
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    let _ = Installer::new(&host).uninstall(&fixture.options());
+    assert!(
+        !stage.exists(),
+        "the nested verifier temp is part of the owned stage"
+    );
+}
+
+#[test]
+fn an_unknown_data_root_entry_survives_stale_stage_reaping() {
+    let fixture = Fixture::new("stale-stage-foreign");
+    let data_root = fixture.data_root();
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    std::fs::create_dir_all(&stage).expect("stale stage");
+    mark_stage_owned(&stage);
+    std::fs::write(data_root.join("Foreign.txt"), b"not ours").expect("foreign file");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    let _ = Installer::new(&host).uninstall(&fixture.options());
+    assert!(!data_root.join("adpi-windivert-stage-stale").exists());
+    assert_eq!(
+        std::fs::read(data_root.join("Foreign.txt")).expect("foreign survives"),
+        b"not ours"
+    );
+}
+
+#[test]
+fn a_rejected_windivert_package_leaves_final_roots_and_service_untouched() {
+    let fixture = Fixture::new("prepare-rejected");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    host.fail_prepare("package signature mismatch");
+
+    let error = Installer::new(&host)
+        .install(&fixture.options())
+        .expect_err("a rejected package must fail before final writes");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+    assert!(!fixture.install_root().join(SERVICE_BINARY_FILE).exists());
+    let calls = host.calls();
+    assert!(
+        !calls.iter().any(|call| call.starts_with("create:")
+            || call.starts_with("prepare_")
+            || call.starts_with("write_owner_sid")
+            || call.starts_with("register_event_log:")
+            || call == "stop"
+            || call == "delete"),
+        "a rejected package must not touch final state: {calls:?}"
+    );
+}
+
+#[test]
+fn install_reaps_a_stale_stage_in_the_staging_parent() {
+    let fixture = Fixture::new("install-stale-stage");
+    let staging_parent = fixture.options().program_data_dir;
+    let stage = staging_parent.join("adpi-windivert-stage-stale");
+    std::fs::create_dir_all(stage.join("package")).expect("stale stage");
+    std::fs::write(stage.join("package.zip"), b"stale").expect("stale archive");
+    mark_stage_owned(&stage);
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    Installer::new(&host)
+        .install(&fixture.options())
+        .expect("a known stale stage does not block install");
+
+    assert!(!stage.exists(), "the stale stage is reaped");
+    assert!(fixture.install_root().join(SERVICE_BINARY_FILE).is_file());
+    assert!(fixture.data_root().join(INSTALL_RECORD_FILE).is_file());
+}
+
+#[test]
+fn install_refuses_unknown_stale_stage_content_without_deleting_it() {
+    let fixture = Fixture::new("install-stale-unknown");
+    let data_root = fixture.data_root();
+    let stage = data_root.join("adpi-windivert-stage-stale");
+    std::fs::create_dir_all(&stage).expect("stale stage");
+    std::fs::write(stage.join("Foreign.txt"), b"not ours").expect("foreign file");
+    mark_stage_owned(&stage);
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    let error = Installer::new(&host)
+        .install(&fixture.options())
+        .expect_err("the existing data root still blocks a fresh install");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert_eq!(
+        std::fs::read(stage.join("Foreign.txt")).expect("foreign file survives"),
+        b"not ours"
+    );
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().join(INSTALL_RECORD_FILE).exists());
+}
+
+#[test]
+fn install_continues_when_the_staging_parent_has_a_foreign_stage() {
+    let fixture = Fixture::new("install-foreign-parent-stage");
+    let foreign = fixture
+        .options()
+        .program_data_dir
+        .join("adpi-windivert-stage-foreign");
+    std::fs::create_dir_all(&foreign).expect("foreign stage");
+    std::fs::write(foreign.join("Foreign.txt"), b"not ours").expect("foreign file");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+
+    Installer::new(&host)
+        .install(&fixture.options())
+        .expect("a foreign stage in the staging parent is skipped");
+
+    assert_eq!(
+        std::fs::read(foreign.join("Foreign.txt")).expect("foreign file survives"),
+        b"not ours"
+    );
+    assert!(fixture.install_root().join(SERVICE_BINARY_FILE).is_file());
+    assert!(fixture.data_root().join(INSTALL_RECORD_FILE).is_file());
+}
+
+#[test]
+fn a_file_that_becomes_foreign_after_preflight_is_reported_and_retained() {
+    let fixture = Fixture::new("preserved-diverges-up");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    host.set_preserved(&[]);
+    host.set_apply_preserved(&["Foreign.dll"]);
+    host.clear_calls();
+
+    let report = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("uninstall reports the file preserved during apply");
+
+    assert_eq!(report.preserved_files, vec!["Foreign.dll".to_owned()]);
+    assert!(
+        fixture.data_root().join(INSTALL_RECORD_FILE).is_file(),
+        "a preserved payload keeps the record for a retry"
+    );
+}
+
+#[test]
+fn a_file_that_disappears_after_preflight_is_not_reported_as_preserved() {
+    let fixture = Fixture::new("preserved-diverges-down");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    host.set_preserved(&["Foreign.dll"]);
+    host.set_apply_preserved(&[]);
+    host.clear_calls();
+
+    let report = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("uninstall reports the actual apply result");
+
+    assert!(
+        report.preserved_files.is_empty(),
+        "preflight must not resurrect a vanished preserved file: {:?}",
+        report.preserved_files
     );
     assert!(!fixture.data_root().exists());
 }

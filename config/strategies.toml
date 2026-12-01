@@ -4,8 +4,20 @@
 # - tls_split: смещение от payload TLS-записи после 5-байтового record header;
 #   сегмент делится на границе 5 + split_offset.
 # - http_host_split: смещение от начала TCP payload.
-# split_offset — верхняя граница: если она не меньше фактической длины
-# ClientHello/HTTP head, стратегия возвращает direct (преобразование inert).
+# split_offset — верхняя граница: для tls_split и http_host_split, если она
+# не меньше фактической длины ClientHello/HTTP head, стратегия возвращает
+# direct (преобразование inert). У tls_fake_sni в этом случае инертным
+# становится только split, а подделки всё равно отправляются.
+# tls_fake_sni: fake_host — SNI поддельного ClientHello; ttl — TTL подделки
+# (1..8); repeats — сколько копий отправить (1..8); seq_offset — на сколько
+# байт назад от начала сегмента поставить подделку (0..65535): конец подделки
+# остаётся ниже RCV.NXT получателя, поэтому он отвечает ACK на текущие данные
+# и не буферизует её; split_offset — дополнительно разрезать настоящий
+# ClientHello (1..16384; отсутствует — не резать). Каждая копия подделки —
+# старый дубль и может вызвать ACK; split меняет только фрагментацию
+# настоящего сегмента и эти ACK не подавляет. Подделка рассчитана на первый
+# ClientHello потока (сегмент начинается с ISN+1); пересобранный из нескольких
+# сегментов ClientHello стратегия не преобразует и уходит direct.
 # Реестр принимает только реализованные профили: tls_split, tls_fake_sni,
 # http_host_split. Параметр repeat не реализован и отклоняется, как и стратегия
 # tls_disorder из предыдущего alpha-снимка; диагностика объясняет, как
@@ -28,8 +40,11 @@ risk = "medium"
 cost = 20
 
 [strategies.parameters]
-fake_host = "example.org"
-ttl = 3
+fake_host = "www.google.com"
+ttl = 8
+repeats = 6
+seq_offset = 1000
+split_offset = 1
 
 [[strategies]]
 id = "http_host_split"

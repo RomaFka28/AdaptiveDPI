@@ -89,13 +89,15 @@ fn install_and_uninstall_plans_do_not_touch_foreign_components() {
     let install = ServiceInstallPlan;
     assert_eq!(install.service_name(), "AdaptiveDPI");
     assert!(install.demand_start());
-    assert!(!install.installs_windivert());
+    assert!(install.installs_windivert());
+    assert!(!install.installs_windivert_by_default());
     assert!(!install.render().contains("not implemented"));
     assert!(install.render().contains("portable package"));
 
     let uninstall = ServiceUninstallPlan;
     assert_eq!(uninstall.service_name(), "AdaptiveDPI");
-    assert!(!uninstall.removes_windivert());
+    assert!(uninstall.removes_windivert());
+    assert!(!uninstall.removes_foreign_windivert());
     assert!(!uninstall.removes_zapret());
     assert!(!uninstall.removes_routes());
     assert!(!uninstall.removes_dns());
@@ -666,6 +668,123 @@ fn non_doctor_commands_render_operator_text_unless_json_is_requested() {
 }
 
 #[test]
+fn auto_switch_is_an_explicit_enable_or_disable_command() {
+    let enable = parse(["adpi", "auto-switch", "enable"]).unwrap();
+    assert_eq!(enable.command, CliCommand::AutoSwitch { enabled: true });
+    assert_eq!(
+        enable.to_request().unwrap().command,
+        Command::AutoSwitch { enabled: true }
+    );
+
+    let disable = parse(["adpi", "auto-switch", "disable"]).unwrap();
+    assert_eq!(
+        disable.to_request().unwrap().command,
+        Command::AutoSwitch { enabled: false }
+    );
+
+    assert!(parse(["adpi", "auto-switch"]).is_err());
+    assert!(parse(["adpi", "auto-switch", "on"]).is_err());
+    assert!(parse(["adpi", "auto-switch", "enable", "extra"]).is_err());
+}
+
+#[test]
+fn status_renders_active_strategy_and_last_switch_reason() {
+    let cli = parse(["adpi", "status"]).unwrap();
+    let mut transport = FixedReplyTransport::success(serde_json::json!({
+        "service": "AdaptiveDPI",
+        "state": "running",
+        "selection": {
+            "auto_switch": true,
+            "domains": [{
+                "domain": "example.com",
+                "active_strategy": "tls_split",
+                "last_switch_reason": "sustained_advantage",
+                "switches": 2
+            }]
+        }
+    }));
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(
+        result.stdout.contains("selection: auto_switch=true"),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result.stdout.contains(
+            "example.com: strategy=tls_split last_switch_reason=sustained_advantage switches=2"
+        ),
+        "{}",
+        result.stdout
+    );
+}
+
+#[test]
+fn status_text_reports_fatal_pipeline_version_config_and_maintenance_scope() {
+    let cli = parse(["adpi", "status"]).unwrap();
+    let mut transport = FixedReplyTransport::success(serde_json::json!({
+        "service": "AdaptiveDPI",
+        "version": "0.1.0",
+        "state": "running",
+        "paused": false,
+        "uptime_secs": 12,
+        "domains": 2,
+        "ipc_requests": 3,
+        "windivert": "loaded",
+        "pipeline": "attached",
+        "applied": true,
+        "fatal": false,
+        "pipeline_version": 4,
+        "skipped_rules": ["*.wild.example"],
+        "config": { "storage": "file", "version": 7 },
+        "maintenance_scope": "scm",
+        "selection": { "auto_switch": false, "domains": [] }
+    }));
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    for expected in [
+        "fatal: false",
+        "pipeline_version: 4",
+        "skipped_rules: [\"*.wild.example\"]",
+        "config: storage=file version=7",
+        "maintenance_scope: scm",
+    ] {
+        assert!(
+            result.stdout.contains(expected),
+            "text status must include {expected:?}: {}",
+            result.stdout
+        );
+    }
+}
+
+#[test]
+fn auto_switch_text_output_reports_the_gate() {
+    let cli = parse(["adpi", "auto-switch", "enable"]).unwrap();
+    let mut transport = FixedReplyTransport::success(serde_json::json!({
+        "auto_switch": true,
+        "selection": { "auto_switch": true, "domains": [] }
+    }));
+
+    let result = run_with_streams(&cli, &mut transport);
+
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(
+        result.stdout.contains("auto_switch: true"),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        result.stdout.contains("selection: auto_switch=true"),
+        "{}",
+        result.stdout
+    );
+}
+
+#[test]
 fn domains_list_renders_a_domain_table() {
     let cli = parse(["adpi", "domains", "add", "*.wild.example"]).unwrap();
     let mut transport = FixedReplyTransport::success(serde_json::json!({
@@ -858,22 +977,35 @@ fn update_check_wording_distinguishes_a_check_from_an_install() {
     assert_eq!(check.code, ExitCode::Runtime);
     assert!(check.stderr.contains("--check"), "{}", check.stderr);
     assert!(
-        check.stderr.contains("pinned release transport"),
-        "{}",
+        check.stderr.contains("P-256 verifier"),
+        "the prepared verifier is named: {}",
         check.stderr
     );
-
     assert!(
-        !check.stderr.contains("verifier"),
-        "a check needs no verifier: {}",
+        check
+            .stderr
+            .contains("no production release public key is pinned"),
+        "the real blocking condition is named: {}",
         check.stderr
     );
 
+    // Check-only also verifies the attestation, so it now depends on the
+    // verifier; the blocking condition is the missing production pin.
     let install = run_with_streams(&parse(["adpi", "update"]).unwrap(), &mut closed_transport());
     assert_eq!(install.code, ExitCode::Runtime);
     assert!(!install.stderr.contains("--check"), "{}", install.stderr);
-    assert!(install.stderr.contains("pinned release transport"));
-    assert!(install.stderr.contains("verifier"), "{}", install.stderr);
+    assert!(
+        install.stderr.contains("P-256 verifier"),
+        "{}",
+        install.stderr
+    );
+    assert!(
+        install
+            .stderr
+            .contains("no production release public key is pinned"),
+        "{}",
+        install.stderr
+    );
 }
 
 struct MissingArtifactRunner;
@@ -929,10 +1061,15 @@ fn process_exit_codes_follow_the_documented_contract() {
 
     let help = run(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("exit codes"), "{help_text}");
     assert!(
-        String::from_utf8_lossy(&help.stdout).contains("exit codes"),
-        "{}",
-        String::from_utf8_lossy(&help.stdout)
+        help_text.contains("production data path attaches the packet pipeline"),
+        "composition help must describe the attached production pipeline: {help_text}"
+    );
+    assert!(
+        help_text.contains("control_only") && help_text.contains("not_attached"),
+        "composition help must name the control-only and standalone exceptions: {help_text}"
     );
     assert!(help.stderr.is_empty());
 
@@ -960,7 +1097,8 @@ fn process_exit_codes_follow_the_documented_contract() {
     assert_eq!(update.status.code(), Some(1));
     assert!(update.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&update.stderr).contains("pinned release transport"),
+        String::from_utf8_lossy(&update.stderr)
+            .contains("no production release public key is pinned"),
         "{}",
         String::from_utf8_lossy(&update.stderr)
     );

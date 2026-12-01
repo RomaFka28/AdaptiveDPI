@@ -134,6 +134,15 @@ impl Breaker {
         self.state
     }
 
+    /// Заменяет пороги, сохраняя состояние, окно отказов и пробу.
+    ///
+    /// Configuration apply не должен ни сбрасывать подтверждённую
+    /// деградацию, ни выдавать открытый breaker за здоровый. Новые пороги
+    /// применяются к следующим наблюдениям; уже записанные отказы остаются.
+    pub(crate) fn set_config(&mut self, config: BreakerConfig) {
+        self.config = config;
+    }
+
     /// Возвращает время последнего изменения состояния.
     #[must_use]
     pub const fn last_change(&self) -> Duration {
@@ -325,6 +334,16 @@ impl SwitchBudget {
     #[must_use]
     pub const fn window(&self) -> Duration {
         self.window
+    }
+
+    /// Заменяет лимит и окно, сохраняя записанные переключения.
+    ///
+    /// History остаётся прежней: уже случившиеся switches не должны
+    /// исчезнуть или обнулиться из-за config apply. Count/window читаются
+    /// по новым значениям.
+    pub(crate) fn set_config(&mut self, max: u32, window: Duration) {
+        self.max = max;
+        self.window = window;
     }
 
     /// Возвращает число переключений в окне на момент now.

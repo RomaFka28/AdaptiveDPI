@@ -2,8 +2,19 @@
 
 Дата: 2026-11-29
 Статус: **PARTIAL / BLOCKED — это не release approval**.
+
+> **Обновление 2026-12-01.** Аудит ниже относится к коду 4f02e18.
+> Согласованное live-окно live-20261201200724 выполнено на кандидате 3c74a12:
+> install, start, status attached, синтетический probe окна (gstatic, вне
+> allowlist), stop, uninstall. Отдельно, ручной переустановкой пакета на
+> 7f02527, проверен обход: HTTP 200 для discord.com, www.youtube.com и x.com
+> (curl через фильтр; браузерный baseline не снимался). Пакет текущего коммита
+> orchestrator-ом не прогонялся. Evidence — машинно-локально, вне репозитория.
+> Закрыты только строки, которые это обновление называет закрытыми; остальное
+> (soak, аварийный stop/kill, cross-user ACL, browser A/B, release key,
+> публикация) открыто. Release gate остаётся BLOCKED.
 Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-open pipeline, replay/mock soak, IPC protocol v2, Windows SCM/named-pipe/ACL code, CLI, doctor/privacy/audit, updater и release-gate scripts.
-Метод: независимые task reviews, scoped re-reviews, статический анализ диффов, Rust/PowerShell tests и GNU build evidence. Реальные WinDivert, установленная служба, cross-user ACL и браузерный baseline не проверялись.
+Метод: независимые task reviews, scoped re-reviews, статический анализ диффов, Rust/PowerShell tests и GNU build evidence. На момент аудита (4f02e18) реальные WinDivert, установленная служба, cross-user ACL и браузерный baseline не проверялись; live-окно выполнено позже, см. обновление выше.
 
 > Итоговая интеграция: `integration/final-audit`. Reviewed code — `4f02e18` после закрытия Minor M1 (лишние ACE в pipe/owner file). Whole-branch review: **Approved**, Critical/Important нет. Объединённое evidence: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --all-targets --locked` (907 passed, 0 failed, 3 ignored live-gates), `cargo build --workspace --all-targets --locked --target x86_64-pc-windows-gnu`, offline `cargo metadata`, release-script self-tests (23 shape checks, 14 provenance, 7 blocked-notice, 13 rollback) и `git diff --check`. Этот docs-коммит добавляет GitHub housekeeping и не меняет runtime-код.
 
@@ -16,14 +27,15 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 | Strategy transforms | implemented + tests | bounds, sequence, checksum, options, control-segment guard, fake TTL cap |
 | Adaptive selector | implemented + tests | scoring, hysteresis, breaker, single-flight probe, pin ownership/TTL, stale-score eviction |
 | Fail-open pipeline | implemented + tests | unknown/malformed direct, one-send fallback, panic accounting, sticky/reused-flow reset |
-| WinDivert ABI/adapter | compile-only + mock | ABI layout/signature tests, mock FFI order, queue, pending reinject, shutdown/timeout accounting |
+| WinDivert ABI/adapter (аудит 4f02e18) | compile-only + mock | ABI layout/signature tests, mock FFI order, queue, pending reinject, shutdown/timeout accounting |
+| Production WinDivert loader + composition (аудит 4f02e18) | implemented, mock-only | trust-root/version guard, loader -> adapter -> pipeline order, packet-thread close/join, sticky fatal state, service attach and honest status; real driver not loaded |
 | IPC protocol | implemented + tests | version, request_id, frame/value limits, unknown/invalid command, canonical SID |
 | Named pipe server/client | implemented + tests | protected DACL, impersonation, owner verification, trusted service object owners, reaping, shutdown ack |
 | Service lifecycle | implemented + tests | StartPending before fallible startup, Running before IPC, stop/shutdown/pause/resume state machine |
 | CLI | implemented + tests | exit codes, stdout/stderr, JSON errors, doctor verdict/schema, 15 s response budget, real named-pipe round-trip |
 | Doctor / privacy / audit | implemented + tests | read-only probes, redacted audit, rolling log, byte-bounded log-tail, Event Log ID/UTC contracts |
 | Updater | implemented, fail-closed | manifest/checksum/attestation shape, staging isolation, install lock, SCM stop barrier contract, self-image handling, rollback evidence |
-| Metrics producers | implemented + tests | canonical handshake/fail-open/switch/queue-loss names, panic-safe pipeline accounting, opt-in adapter metrics, LocalMetrics snapshot; driver_composition=false until production wiring |
+| Metrics producers | implemented + tests | canonical handshake/fail-open/switch/queue-loss names, panic-safe pipeline accounting, opt-in adapter metrics, LocalMetrics snapshot; driver_composition=true only while a data path is attached, with distinct stopped/failed scopes |
 | Release scripts | implemented, unsigned | flat assets, compiler-artifact packaging, provenance preflight, manifest validator, rollback script, publication disabled |
 
 ## Fail-open и границы мутации
@@ -32,7 +44,8 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 - MVP изменяет только IPv4 TCP 80/443; UDP, QUIC, IPv6 и игровой трафик не изменяются.
 - Ошибка парсинга, стратегии, controller или sink не должна ронять соединение; паника учитывается в fail-open metrics/audit.
 - `pipeline.direct` считает только успешно доставленные direct-пакеты; `pipeline.fail_open` считает попытки, `pipeline.fail_open.failed` — неудачный fallback.
-- Пересобранный handshake классифицируется, но не преобразуется: `transform_unavailable_reassembled`. Это явное ограничение MVP.
+- Непрерывный TLS ClientHello может быть преобразован только TCP split последнего фрагмента; `split_at` отсчитывается от начала ClientHello и должен попадать внутрь tail. Успех отмечается `strategy_applied_reassembled_tail`.
+- Небезопасные пересобранные формы с известным доменом уходят direct с packet-level `pipeline.fail_open.reassembled`; split point в отправленном префиксе — `transform_unavailable_reassembled_prefix`. Незавершённые пересборки без packet decision считаются отдельно flow-level `pipeline.reassembly.abandoned` и не увеличивают parent/adapter fail-open счётчики.
 - Мутации состояния службы доступны только администратору; повышение прав выполняет пользователь.
 
 ## IPC / ACL / service identity
@@ -42,6 +55,7 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 - Сервисные и широкие групповые SID запрещены как настроенный `owner.sid`.
 - DACL защищён от наследования и содержит ровно владельца и Administrators; число ACE обязано совпадать с числом allow-ACE, лишняя запись любого типа отклоняется, маски побайтно не сравниваются.
 - Объектный owner pipe может быть ожидаемым пользователем, SYSTEM, LocalService, NetworkService или Administrators; точный DACL обязателен. Это нужно для LocalSystem-службы и не требует SeRestorePrivilege.
+- status отдаёт `config.version` (текущий FileConfigStore) и `pipeline_version` (версия снимка, который packet thread установил в RuntimePolicy); `applied=true` только при их совпадении, открытом data path, пустом `skipped_rules` и отсутствии maintenance/paused. Config apply публикует policy, version и skipped_rules атомарно и сообщает `applied=true` только после установки snapshot; невалидный кандидат не меняет активный snapshot.
 - Реальная LocalSystem/cross-user проверка остаётся runtime gate.
 
 ## Update / supply chain
@@ -64,18 +78,37 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 
 ## Release gates
 
+Статус в таблице ниже — **на момент аудита 4f02e18**, кроме строк, которые обновление 2026-12-01 явно называет закрытыми. Остальное по-прежнему открыто.
+
 | Gate | Статус | Что отсутствует |
 |---|---|---|
-| Production WinDivert loader + pipeline composition | BLOCKED | загрузчик, trust anchor, service wiring, реальный драйверный прогон |
-| Config apply / probe | PARTIAL / BLOCKED | config apply применяет FileConfigStore в control-plane (applied=false); probe и связка с pipeline отсутствуют |
-| Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка и LocalSystem/cross-user проверка не выполнялись |
+| Production WinDivert loader + pipeline composition | PARTIAL | loader, trust checks, service wiring, packet-thread close/join и status реализованы и покрыты mock-тестами; driver-level window выполнен (live-20261201200724, кандидат 3c74a12); soak и аварийный stop/kill-тест (C4) остаются BLOCKED |
+| Config apply / probe | PARTIAL / BLOCKED | config apply атомарно публикует и устанавливает новый policy snapshot; status различает config.version и установленный pipeline_version; синтетический probe окна выполнен, а IPC-команда probe по-прежнему возвращает probe_unavailable |
+| Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка и удаление выполнены (live-20261201200724, кандидат 3c74a12); LocalSystem/cross-user проверка не выполнялась |
 | Cross-user ACL | BLOCKED | второй пользователь и установленная LocalSystem-служба |
-| Browser baseline / A/B | BLOCKED | Discord/YouTube/X/GitHub evidence |
+| Browser baseline / A/B | PARTIAL | обход подтверждён HTTP 200 через curl для discord.com, www.youtube.com и x.com; браузерная проверка и A/B-baseline не выполнялись |
 | Driver soak/performance | BLOCKED | p50/p95, throughput, CPU, memory, queue drops, stop/kill/overflow |
-| Release signature | BLOCKED | pinned key и криптографический verifier |
+| Release signature | BLOCKED | pinned release key и подключение verifier к release.ps1/dispatch отсутствуют; transport и verifier подготовлены |
 | HTTPS release transport | BLOCKED | production client с pinned policy |
-| Installer / WinDivert trust | BLOCKED | control-plane installer есть; WinDivert-часть, publisher thumbprint, SHA-256, LGPL notice/source offer отсутствуют |
+| Installer / WinDivert trust | PARTIAL / BLOCKED | Task 15 подключил Task 8 verifier к installer: принимается только локальный ZIP с package_sha256_verified=true, проверяются DLL/SYS, подпись и publisher thumbprint, копируются LICENSE и авторские WinDivert-NOTICE.txt / WinDivert-SOURCE-OFFER.txt, пишется windivert.json, loader self-test и откат покрыты тестами. BLOCKED: официальный downloader, loopback self-test и release-доставка verifier/assets; реальная admin-установка и удаление выполнены (live-20261201200724) |
 | Publication | DISABLED | release.ps1 -Publish всегда отклоняется |
+
+### WinDivert package pins
+
+- Архив: pinned SHA-256 и size; распаковка только из immutable-копии.
+- `WinDivert.dll`: pinned SHA-256/size и `authenticode = NotSigned` —
+  официальный user-mode DLL не подписан, поэтому доверие держится на
+  SHA-256/size и pinned архиве.
+- `WinDivert64.sys`: pinned SHA-256/size, `authenticode = Valid`,
+  publisher thumbprint и file version; publisher subject только
+  информационный.
+- `LICENSE`: pinned SHA-256/size и точное имя (как DLL/SYS, сверяется с
+  anchor).
+- `WinDivert-NOTICE.txt` и `WinDivert-SOURCE-OFFER.txt`: авторские документы.
+  При установке они проверяются по текущему embedded-тексту, но для уже
+  существующей записи uninstall использует только hash/size из
+  `windivert.json`; ревизия текста не делает старую запись несовместимой, а
+  подменённый установленный файл сохраняется.
 
 ## Остаточные риски
 

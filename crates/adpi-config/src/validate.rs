@@ -227,7 +227,7 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             issues,
             ValidationCode::UnsafeAutoSwitch,
             "service.limits.auto_switch",
-            "automatic strategy switching is disabled until a separate command enables it",
+            "automatic strategy switching is enabled only by an explicit admin 'auto-switch enable' command, never by configuration",
         );
     }
     if limits.updates.mode != UpdateMode::Automatic
@@ -240,21 +240,21 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             "updates must be automatic and sourced from GitHub Releases",
         );
     }
-    if !(1..=60).contains(&limits.max_switches_per_domain_per_hour) {
+    if !(1..=6).contains(&limits.max_switches_per_domain_per_hour) {
         push_threshold(
             issues,
             "service.limits.max_switches_per_domain_per_hour",
             limits.max_switches_per_domain_per_hour,
             1,
-            60,
+            6,
         );
     }
-    if !(10..=3_600).contains(&limits.min_dwell_seconds) {
+    if !(60..=3_600).contains(&limits.min_dwell_seconds) {
         push_threshold(
             issues,
             "service.limits.min_dwell_seconds",
             limits.min_dwell_seconds,
-            10,
+            60,
             3_600,
         );
     }
@@ -281,12 +281,12 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             600,
         );
     }
-    if !(1..=3_600).contains(&breaker.cooldown_seconds) {
+    if !(60..=3_600).contains(&breaker.cooldown_seconds) {
         push_threshold(
             issues,
             "service.breaker.cooldown_seconds",
             breaker.cooldown_seconds,
-            1,
+            60,
             3_600,
         );
     }
@@ -355,6 +355,8 @@ fn validate_strategies(
 const TLS_RECORD_SPLIT_MAX: u64 = 16_384;
 const TCP_SPLIT_MAX: u64 = 65_495;
 const FAKE_TLS_MAX_TTL: u64 = 8;
+const FAKE_TLS_MAX_REPEATS: u64 = 8;
+const FAKE_TLS_MAX_SEQ_OFFSET: u64 = 65_535;
 /// Split offsets above the payload of one ordinary 1500-byte IPv4 frame are
 /// accepted, because a large ClientHello or HTTP head can exceed it, but on
 /// normal paths the profile never sees that much data and falls back to direct.
@@ -370,10 +372,11 @@ const TLS_SPLIT_OFFSET_USEFUL_MAX: u64 = 1_442;
 /// Returns the documented `split_offset` boundary for one ordinary
 /// 1500-byte IPv4 frame; offsets above it are reported as possibly inert.
 ///
-/// `tls_split` subtracts the record header and its required tail; the other
-/// split profiles count from the TCP payload and use the payload boundary.
+/// `tls_split` and `tls_fake_sni` subtract the record header and its required
+/// tail; `http_host_split` counts from the TCP payload and uses the payload
+/// boundary.
 fn typical_split_offset_max(id: &str) -> u64 {
-    if id == "tls_split" {
+    if id == "tls_split" || id == "tls_fake_sni" {
         TLS_SPLIT_OFFSET_USEFUL_MAX
     } else {
         TYPICAL_SPLIT_OFFSET_MAX
@@ -413,6 +416,30 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
             max: FAKE_TLS_MAX_TTL,
         },
         required: true,
+    },
+    ParameterSpec {
+        name: "repeats",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_REPEATS,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "seq_offset",
+        kind: ParameterKind::Integer {
+            min: 0,
+            max: FAKE_TLS_MAX_SEQ_OFFSET,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "split_offset",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: TLS_RECORD_SPLIT_MAX,
+        },
+        required: false,
     },
 ];
 
@@ -510,6 +537,30 @@ fn validate_parameters(
         }
     }
 
+    if strategy.id.as_str() == "tls_fake_sni" {
+        // The decoy alone only helps the first packets; without a split the
+        // real ClientHello stays whole and a reassembling DPI keeps its SNI.
+        let repeats = strategy
+            .parameters
+            .get("repeats")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(1);
+        let seq_offset = strategy
+            .parameters
+            .get("seq_offset")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(0);
+        if (repeats > 1 || seq_offset > 0) && !strategy.parameters.contains_key("split_offset") {
+            warnings.push(ConfigWarning::new(
+                "strategy.fake_tls_without_split",
+                format!(
+                    "strategy {} enables repeats/seq_offset without split_offset; the real ClientHello stays whole, so a reassembling DPI still reads its SNI",
+                    strategy.id
+                ),
+            ));
+        }
+    }
+
     for spec in specs {
         match strategy.parameters.get(spec.name) {
             None if spec.required => push(
@@ -558,10 +609,15 @@ fn validate_parameter_value(
                         .is_ok_and(|offset| offset > typical_split_offset_max(strategy.id.as_str()))
                 {
                     let limit = typical_split_offset_max(strategy.id.as_str());
+                    let effect = if strategy.id.as_str() == "tls_fake_sni" {
+                        "on ordinary paths only the split is inert; the fake ClientHello copies are still emitted"
+                    } else {
+                        "on ordinary paths the offset is inert and the strategy falls back to direct"
+                    };
                     warnings.push(ConfigWarning::new(
                         "strategy.split_offset_above_typical_mtu",
                         format!(
-                            "strategy {} split_offset {number} exceeds the {limit}-byte limit for one ordinary 1500-byte MTU payload; on ordinary paths the offset is inert and the strategy falls back to direct",
+                            "strategy {} split_offset {number} exceeds the {limit}-byte limit for one ordinary 1500-byte MTU payload; {effect}",
                             strategy.id
                         ),
                     ));

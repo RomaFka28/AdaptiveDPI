@@ -1,13 +1,18 @@
 # Control plane: команды, проверки и откат
 
+**Обновление 2026-12-01.** Окно live-20261201200724 выполнено на кандидате 3c74a12: install/start/attached/stop/uninstall и загрузка WinDivert. «Не выполнялись» ниже относится к состоянию до окна. На текущем коммите повторного окна не было; открыты soak, аварийный stop/kill, cross-user ACL, browser A/B, release key и публикация.
+
 Дата фиксации: 2026-11-29. Статус: portable-пакет — **unsigned development
 build**; install/start/stop/uninstall и config apply реализованы и покрыты
-тестами, но реальные SCM-действия на этой машине не выполнялись (нужно
-подтверждение владельца); WinDivert и live-прогон — **NOT RUN / BLOCKED**.
+тестами; реальные SCM-действия и загрузка WinDivert выполнены в окне
+live-20261201200724 (кандидат 3c74a12), на текущем коммите повторно не
+прогонялись. Browser A/B, soak и stop/kill — **NOT RUN / BLOCKED**.
 
 Документ описывает, какие команды управления сейчас существуют и что они
-реально делают. Он не обещает сетевого эффекта: packet pipeline в сборку не
-входит.
+реально делают. Production data path входит в службу: при наличии
+WinDivert.dll/WinDivert64.sys рядом с `adpi-service.exe` status показывает
+`pipeline=attached`, иначе старт службы завершается ошибкой. Driver-level
+прогон выполнен в окне live-20261201200724.
 
 ## 1. Границы control plane
 
@@ -47,16 +52,16 @@ SCM; `uninstall` читает `install.json` и записанные пути, �
 | Действие | Команда | Результат в текущей сборке |
 |---|---|---|
 | help | `.\adpi-cli.exe --help` | exit 0, печатает реализованные и отложенные команды |
-| install | `.\adpi-cli.exe install` | требует администратора; копирует только свои файлы в `%ProgramFiles%\AdaptiveDPI` и `%ProgramData%\AdaptiveDPI`, регистрирует demand-start службу (LocalSystem), пишет `owner.sid`, Event Log source и `install.json`; exit 0, `state: stopped`. Ошибки exit 1: `admin_required`, `already_installed`, `invalid_config`, `io`, `scm` |
+| install | `.\adpi-cli.exe install` | требует администратора; копирует свои файлы в `%ProgramFiles%\AdaptiveDPI` и `%ProgramData%\AdaptiveDPI`, регистрирует demand-start службу (LocalSystem), пишет `owner.sid`, Event Log source и `install.json`; exit 0, `state: stopped`. С `ADPI_WINDIVERT_PACKAGE` (абсолютный ZIP) дополнительно проверяет пакет через Task 8 verifier, ставит WinDivert в install root и выполняет loader self-test. Ошибки exit 1: `admin_required`, `already_installed`, `invalid_config`, `io`, `scm` |
 | start | `.\adpi-cli.exe start` | локальный SCM, требует администратора; ждёт `running`, exit 0, `service state: running`. Без установки — `not_installed`; из `paused` — `invalid_state` с подсказкой `adpi resume`; при таймауте — `start_timeout` |
-| status | `.\adpi-cli.exe status` | нужен работающий сервис и доверенный owner SID; без него `transport_closed` (`IPC transport is closed`), exit 1. В ответе честно указаны `applied=false`, `pipeline=not_attached`, `windivert=not_loaded` и `config` с `storage=file` и версией |
+| status | `.\adpi-cli.exe status` | нужен работающий сервис и доверенный owner SID; без него `transport_closed` (`IPC transport is closed`), exit 1. При успешном старте data path ответ содержит `pipeline=attached`, `windivert=loaded`, `driver_composition=true`; `applied=true` только при совпадении `config.version` и `pipeline_version`, пустом списке skipped rules и отсутствии maintenance/paused. Без data path остаются `pipeline=not_attached`, `windivert=not_loaded` |
 | doctor (локально) | `.\adpi-cli.exe doctor --local` | read-only пробы без сервиса; exit 0 только при `healthy`. Не подтверждает fail-open и загруженный драйвер |
 | doctor (сервис) | `.\adpi-cli.exe doctor` | получает `DoctorReport` по IPC; exit 0 только при `healthy`, при любом другом вердикте 1 |
 | config validate | `.\adpi-cli.exe config validate .` | локальная схема и семантика трёх TOML; exit 0, предупреждения миграции в stderr |
-| config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML; служба применяет кандидат через FileConfigStore и возвращает `scope=control_plane`, `old_version`, `new_version`, `warnings`, `applied=false`. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Неверный кандидат сохраняет активный снимок и даёт `invalid_config` |
+| config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML; служба применяет кандидат через FileConfigStore, атомарно публикует новый policy snapshot и возвращает `scope=control_plane`, `pipeline_attached`, `old_version`, `new_version`, `warnings`; `applied=true` только после установки snapshot packet thread. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Неверный кандидат сохраняет активный снимок и даёт `invalid_config`; `policy_apply_failed` после записи store означает, что store уже новая, а pipeline сохранил прежнюю policy |
 | stop (SCM) | `.\adpi-cli.exe stop` | локальный SCM, требует администратора; ждёт `stopped`, exit 0, `service state: stopped`. `sc.exe stop AdaptiveDPI` — альтернатива; `shutdown` остаётся терминальной IPC-командой администратора |
-| uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером установки и только записанные файлы; exit 0, `service uninstalled` и пути. Без `install.json` — `install_record`. WinDivert/zapret/routes/DNS не трогаются |
-| update | `.\adpi-cli.exe update --check` | exit 1, `update_unavailable`: pinned release transport и verifier не подключены |
+| uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером установки, записанные файлы AdaptiveDPI и WinDivert-файлы из `windivert.json`: DLL/SYS/LICENSE сверяются с pinned anchor, авторские NOTICE/SOURCE-OFFER — с hash/size записи; чужие/изменённые файлы сохраняются в `preserved_files`. Без `install.json` — `install_record`. Zapret/routes/DNS не трогаются |
+| update | `.\adpi-cli.exe update --check` | exit 1, `update_unavailable`: update dispatch не подключён, `PINNED_RELEASE_PUBLIC_KEY` равен `None` (transport и verifier подготовлены) |
 
 Схема `DoctorReport` одинакова для `doctor --local` и IPC-пути: `service`,
 `driver`, `config`, `conflicts`, `fail_open`; CLI добавляет `verdict`. Поля
@@ -95,18 +100,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 Локальные IPC/ACL-тесты и mock/replay описаны в
 [live-runbook.md](live-runbook.md). Они не заменяют SCM и реальный драйвер.
 
-## 4. Ограничение: packet pipeline отсутствует
+## 4. Ограничение: live driver window
 
-Production-композиция WinDivert loader → pipeline → служба не собрана. В ответе
-`status` это видно как `pipeline=not_attached`, `windivert=not_loaded` и
-`applied=false`. Схема `DoctorReport` другая: `service`, `driver`, `config`,
-`conflicts`, `fail_open` плюс добавленный CLI `verdict`; полей `pipeline` и
-`windivert` в ней нет. Состояние драйвера отражает проверка `driver`, а
-непроверенный fail-open — `fail_open`. `config apply` теперь применяет
-configuration store, но честно оставляет `applied=false`: это не сетевой эффект.
-`probe` возвращает явный `unavailable`, а не «успех». Поэтому portable-пакет
-пригоден только для проверки control plane и распространения конфигурации; он не
-меняет трафик.
+Production-композиция WinDivert loader → pipeline → служба собрана и
+запускается службой из `adpi-service.exe`; для старта рядом должны лежать
+`WinDivert.dll` и `WinDivert64.sys`. При успешном старте `status` показывает
+`pipeline=attached`, `windivert=loaded`, `driver_composition=true`; без
+прикреплённого data path — `not_attached`/`not_loaded`. Схема `DoctorReport`
+другая: `service`, `driver`, `config`, `conflicts`, `fail_open` плюс добавленный
+CLI `verdict`; полей `pipeline` и `windivert` в ней нет. Состояние драйвера
+отражает проверка `driver`, а непроверенный fail-open — `fail_open`.
+`config apply` заменяет активный policy snapshot; `applied` становится true только
+после того, как packet thread установил его. Привязанные потоки доигрывают
+старую стратегию, новые потоки используют новые кандидаты. `probe` возвращает
+явный `unavailable`, пока не подключён live per-domain probe. Driver-level
+прогон выполнен в окне live-20261201200724; soak, аварийный stop/kill и
+browser A/B остаются NOT RUN / BLOCKED.
 
 ## 5. Безопасный live-test порядок
 
@@ -117,7 +126,8 @@ configuration store, но честно оставляет `applied=false`: эт�
    `checksums.txt`, mock/replay-тесты. Ни драйвера, ни сети, ни SCM.
 3. **Approval.** Без подписанного владельцем окна из
    [maintenance-window.md](maintenance-window.md) шаги 4–8 не выполняются;
-   их статус `NOT RUN`.
+   окно live-20261201200724 прошло эти шаги на кандидате 3c74a12, на текущем
+   коммите они `NOT RUN`.
 4. **В окне:** зафиксировать T0, выполнить подтверждённую владельцем команду
    паузы zapret, повторить сетевой контроль, затем (только по отдельному
    разрешению владельца) `adpi-cli.exe install` из каталога пакета,
@@ -142,7 +152,11 @@ packet-level корректность.
 - **Portable-пакет до install:** удалить каталог `AdaptiveDPI` и ZIP.
   Системного состояния пакет не создаёт.
 - **После install:** `adpi-cli.exe uninstall` удалит только записанную установку,
-  её Event Log source и файлы. WinDivert, zapret, маршруты и DNS не трогаются.
+  её Event Log source и только те записанные WinDivert-файлы, чьи SHA-256/size
+  совпадают: DLL/SYS/LICENSE — с trust anchor, авторские NOTICE/SOURCE-OFFER —
+  с hash/size записи. Чужие или подменённые WinDivert-файлы, zapret, маршруты и
+  DNS сохраняются. Если какие-то записанные файлы сохранены, `install.json` и
+  `windivert.json` остаются для повторной попытки.
 - **Обновление (updater пока заблокирован):**
   `scripts/rollback-restore.ps1 -DryRun`, затем восстановление по
   [docs/rollback.md](../rollback.md) с явными `-BackupVersion` и

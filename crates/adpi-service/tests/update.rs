@@ -64,6 +64,23 @@ impl FakeTransport {
         self
     }
 
+    /// Routes a response with an explicit status instead of 200 OK.
+    fn route_status(
+        mut self,
+        url: impl Into<String>,
+        status: u16,
+        body: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.routes.insert(
+            url.into(),
+            HttpResponse {
+                status,
+                body: body.into(),
+            },
+        );
+        self
+    }
+
     fn downloaded(&self) -> Vec<&str> {
         self.requests
             .iter()
@@ -402,6 +419,12 @@ fn driver_and_foreign_asset_names_are_rejected() {
         );
     }
 
+    // The exact verifier script name is a support asset; other WinDivert
+    // names remain installer-only.
+    assert_eq!(
+        classify_asset("verify-windivert-package.ps1").unwrap(),
+        AssetKind::VerifierScript
+    );
     assert_eq!(
         classify_asset("adpi-service.exe").unwrap(),
         AssetKind::ServiceExecutable
@@ -520,6 +543,111 @@ fn asset_url_outside_github_is_rejected() {
         matches!(&error, UpdateError::AssetUrlRejected { .. }),
         "unexpected error: {error}"
     );
+}
+
+#[test]
+fn non_success_manifest_statuses_fail_closed_without_staging() {
+    for status in [301u16, 302, 404, 500] {
+        let version = "0.2.0";
+        let fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+        let transport = FakeTransport::new()
+            .route(INDEX_URL, fixture.index.clone())
+            .route_status(
+                manifest_url(version),
+                status,
+                b"<html>not a manifest</html>",
+            );
+        let staging = temp_dir(&format!("manifest-status-{status}"));
+        let mut client = ReleaseClient::new(transport);
+
+        let error = client.latest_stable().unwrap_err();
+
+        assert!(
+            matches!(&error, UpdateError::HttpStatus { status: seen, .. } if *seen == status),
+            "unexpected error for {status}: {error}"
+        );
+        assert!(
+            client.transport().downloaded().is_empty(),
+            "no asset may be requested after HTTP {status}"
+        );
+        assert!(is_empty_dir(&staging), "nothing may be staged");
+        let _ = fs::remove_dir_all(staging);
+    }
+}
+
+#[test]
+fn redirect_for_an_asset_is_not_followed_by_the_release_client() {
+    for status in [301u16, 302, 307] {
+        let version = "0.2.0";
+        let fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+        let asset = asset_url(version, "adpi-service.exe");
+        let transport = transport_for(&fixture, version).route_status(
+            &asset,
+            status,
+            b"https://objects.githubusercontent.com/x",
+        );
+        let staging = temp_dir(&format!("asset-status-{status}"));
+        let mut client = ReleaseClient::new(transport);
+
+        let error = metadata_or_stage_error(&mut client, &staging);
+
+        assert!(
+            matches!(&error, UpdateError::HttpStatus { status: seen, .. } if *seen == status),
+            "unexpected error for {status}: {error}"
+        );
+        assert_eq!(
+            client.transport().downloaded(),
+            vec![asset.as_str()],
+            "the release client must not follow a transport redirect"
+        );
+        assert!(is_empty_dir(&staging), "nothing may be staged");
+        let _ = fs::remove_dir_all(staging);
+    }
+}
+
+#[test]
+fn oversized_manifest_is_rejected_without_staging() {
+    let version = "0.2.0";
+    let fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+    let oversized = vec![b' '; 256 * 1024 + 1];
+    let transport = FakeTransport::new()
+        .route(INDEX_URL, fixture.index.clone())
+        .route(manifest_url(version), oversized);
+    let staging = temp_dir("manifest-oversized");
+    let mut client = ReleaseClient::new(transport);
+
+    let error = client.latest_stable().unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::ResponseTooLarge { limit, .. } if *limit == 256 * 1024),
+        "unexpected error: {error}"
+    );
+    assert!(client.transport().downloaded().is_empty());
+    assert!(is_empty_dir(&staging));
+    let _ = fs::remove_dir_all(staging);
+}
+
+#[test]
+fn oversized_asset_body_is_rejected_without_staging() {
+    let version = "0.2.0";
+    let fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+    let asset = asset_url(version, "adpi-service.exe");
+    let transport =
+        transport_for(&fixture, version).route(&asset, vec![b'x'; 32 * 1024 * 1024 + 1]);
+    let staging = temp_dir("asset-oversized");
+    let mut client = ReleaseClient::new(transport);
+    let metadata = client.latest_stable().unwrap();
+
+    let error = client
+        .stage(&metadata, &staging, &TestTrust::default())
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::ResponseTooLarge { limit, .. } if *limit == 32 * 1024 * 1024),
+        "unexpected error: {error}"
+    );
+    assert!(is_empty_dir(&staging), "nothing may be staged");
+    let _ = fs::remove_dir_all(staging);
 }
 
 #[test]

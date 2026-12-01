@@ -221,11 +221,18 @@ fn fake_tls(sni: &str, ttl: u8) -> Strategy {
 }
 
 fn all_strategies() -> Vec<Strategy> {
+    let domain = DomainName::parse("www.google.com").expect("domain");
     vec![
         direct(),
         tls_record_split(10),
         tcp_split(7),
         fake_tls("decoy.example", FakeTlsProfile::DEFAULT_TTL),
+        Strategy::new(
+            StrategyId::new("fake_tls"),
+            StrategyProfile::FakeTls(
+                FakeTlsProfile::with_split(domain, 8, 6, 1000, 1).expect("shipped profile"),
+            ),
+        ),
     ]
 }
 
@@ -472,7 +479,13 @@ fn fake_tls_keeps_original_and_adds_impostor() {
     assert_valid_checksums(&fake.bytes);
 
     let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
-    assert_eq!(fake_view.tcp().expect("tcp").header.seq, SEQ);
+    let fake_len =
+        u32::try_from(fake_view.tcp_payload().expect("payload").len()).expect("payload fits");
+    assert_eq!(
+        fake_view.tcp().expect("tcp").header.seq,
+        SEQ.wrapping_sub(fake_len + 1),
+        "the fake ends immediately before the current segment"
+    );
     assert_eq!(fake_view.tcp().expect("tcp").header.src_port, SRC_PORT);
     assert_eq!(fake_view.tcp().expect("tcp").header.dst_port, DST_PORT);
     let fake_payload = fake_view.tcp_payload().expect("tcp payload");
@@ -482,6 +495,176 @@ fn fake_tls_keeps_original_and_adds_impostor() {
             .windows(b"decoy.example".len())
             .any(|window| window == b"decoy.example"),
         "fake ClientHello must carry the configured SNI"
+    );
+}
+
+#[test]
+fn fake_tls_with_seq_offset_places_the_fake_behind_the_data() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+
+    let strategy = Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_fooling(
+                DomainName::parse("www.google.com").expect("domain"),
+                3,
+                6,
+                1000,
+            )
+            .expect("profile"),
+        ),
+    );
+    let plan = strategy.apply(&view);
+
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.fake_packets.len(), 6);
+    for fake in &plan.fake_packets {
+        assert_eq!(fake.kind, OutPacketKind::Fake);
+        assert!(fake.impostor);
+        assert_valid_checksums(&fake.bytes);
+        assert_eq!(
+            fake.bytes[8], 3,
+            "the fake uses the configured TTL when placed behind the data"
+        );
+        let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+        let fake_len = u32::try_from(fake_view.tcp_payload().expect("payload").len())
+            .expect("payload length fits");
+        assert_eq!(
+            fake_view.tcp().expect("tcp").header.seq,
+            SEQ.wrapping_sub(fake_len + 1 + 1000),
+            "the fake ends before the current segment starts"
+        );
+    }
+}
+
+#[test]
+fn fake_tls_sequence_offset_wraps_near_the_start_of_the_space() {
+    let payload = client_hello("discord.com");
+    let start = 0x0000_0010_u32;
+    let bytes = tcp_packet_with_options(
+        &payload,
+        start,
+        TCP_FLAG_ACK,
+        &IP_NOP_OPTIONS,
+        &TCP_TIMESTAMP_OPTIONS,
+    );
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    let strategy = Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_fooling(
+                DomainName::parse("www.google.com").expect("domain"),
+                8,
+                2,
+                100,
+            )
+            .expect("profile"),
+        ),
+    );
+
+    let plan = strategy.apply(&view);
+
+    let fake = &plan.fake_packets[0];
+    let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+    let fake_len =
+        u32::try_from(fake_view.tcp_payload().expect("payload").len()).expect("payload fits");
+    assert_eq!(
+        fake_view.tcp().expect("tcp").header.seq,
+        start.wrapping_sub(fake_len + 1 + 100),
+        "the offset wraps below the start of the sequence space"
+    );
+}
+
+#[test]
+fn fake_tls_repeats_without_split_emit_only_fakes() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    let strategy = Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_fooling(
+                DomainName::parse("www.google.com").expect("domain"),
+                8,
+                3,
+                0,
+            )
+            .expect("profile"),
+        ),
+    );
+
+    let plan = strategy.apply(&view);
+
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.outputs[0].bytes, bytes);
+    assert_eq!(plan.fake_packets.len(), 3);
+}
+
+#[test]
+fn fake_tls_inert_split_still_emits_the_fakes() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    let strategy = Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_split(
+                DomainName::parse("www.google.com").expect("domain"),
+                8,
+                3,
+                0,
+                16000,
+            )
+            .expect("profile"),
+        ),
+    );
+
+    let plan = strategy.apply(&view);
+
+    assert_eq!(
+        plan.outputs.len(),
+        1,
+        "an offset above the record leaves the real segment intact"
+    );
+    assert_eq!(plan.fake_packets.len(), 3);
+}
+
+#[test]
+fn fake_tls_with_split_fragments_the_real_client_hello() {
+    let payload = client_hello("www.youtube.com");
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+
+    let strategy = Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_split(
+                DomainName::parse("www.google.com").expect("domain"),
+                8,
+                6,
+                1000,
+                1,
+            )
+            .expect("profile"),
+        ),
+    );
+    let plan = strategy.apply(&view);
+
+    assert_eq!(plan.fake_packets.len(), 6);
+    assert_eq!(plan.outputs.len(), 2);
+    assert_valid_checksums(&plan.outputs[0].bytes);
+    assert_valid_checksums(&plan.outputs[1].bytes);
+    let first = PacketView::parse(&plan.outputs[0].bytes, &plan.outputs[0].address)
+        .expect("first output parses");
+    let second = PacketView::parse(&plan.outputs[1].bytes, &plan.outputs[1].address)
+        .expect("second output parses");
+    assert_eq!(first.tcp().expect("tcp").header.seq, SEQ);
+    assert_eq!(
+        second.tcp().expect("tcp").header.seq,
+        SEQ.wrapping_add(6),
+        "the split lands after the five-byte record header and one byte"
     );
 }
 
@@ -538,12 +721,17 @@ fn fake_tls_preserves_ip_and_tcp_options() {
         &TCP_TIMESTAMP_OPTIONS,
         "TCP option bytes must survive the fake rebuild"
     );
-    assert_eq!(fake_tcp.header.seq, SEQ);
     assert_eq!(
         fake_tcp.header.flags, TCP_PSH_ACK,
         "fake flags must be forced to PSH|ACK, not copied from the ACK-only input"
     );
     let fake_payload = fake_view.tcp_payload().expect("fake payload");
+    let fake_len = u32::try_from(fake_payload.len()).expect("payload fits");
+    assert_eq!(
+        fake_view.tcp().expect("tcp").header.seq,
+        SEQ.wrapping_sub(fake_len + 1),
+        "the fake ends immediately before the current segment"
+    );
     assert_eq!(
         usize::from(fake_view.ipv4().total_len),
         24 + 32 + fake_payload.len(),
@@ -828,6 +1016,38 @@ fn profile_constructors_reject_invalid_parameters() {
     let domain = DomainName::parse("example.com").expect("domain");
     assert!(FakeTlsProfile::new(domain.clone(), 0).is_err());
     assert!(FakeTlsProfile::new(domain.clone(), FakeTlsProfile::MAX_TTL + 1).is_err());
+    assert!(FakeTlsProfile::with_fooling(domain.clone(), 3, 0, 0).is_err());
+    assert!(
+        FakeTlsProfile::with_fooling(domain.clone(), 3, FakeTlsProfile::MAX_REPEATS + 1, 0)
+            .is_err()
+    );
+    assert!(
+        FakeTlsProfile::with_fooling(domain.clone(), 3, 1, FakeTlsProfile::MAX_SEQ_OFFSET + 1)
+            .is_err()
+    );
+    assert!(FakeTlsProfile::with_split(
+        domain.clone(),
+        3,
+        1,
+        0,
+        TlsRecordSplitProfile::MAX_SPLIT_AT + 1
+    )
+    .is_err());
+    assert!(FakeTlsProfile::with_fooling(
+        domain.clone(),
+        3,
+        FakeTlsProfile::MAX_REPEATS,
+        FakeTlsProfile::MAX_SEQ_OFFSET
+    )
+    .is_ok());
+    assert!(FakeTlsProfile::with_split(
+        domain.clone(),
+        3,
+        1,
+        0,
+        TlsRecordSplitProfile::MAX_SPLIT_AT
+    )
+    .is_ok());
     assert_eq!(
         FakeTlsProfile::new(domain, FakeTlsProfile::DEFAULT_TTL)
             .expect("valid profile")

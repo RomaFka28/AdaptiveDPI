@@ -1,5 +1,6 @@
-//! Fake TLS: отправляет синтетический ClientHello как impostor-пакет, не
-//! меняя реальный TCP-поток.
+//! Fake TLS: отправляет синтетический ClientHello как impostor-пакет.
+//! Сами подделки в TCP-поток не попадают; при ненулевом `split_at` профиль
+//! дополнительно фрагментирует настоящий ClientHello.
 
 use adpi_model::DomainName;
 use adpi_packet::{PacketView, TCP_FLAG_ACK, TCP_FLAG_PSH};
@@ -16,6 +17,9 @@ use crate::ProfileError;
 pub struct FakeTlsProfile {
     sni: DomainName,
     ttl: u8,
+    repeats: u8,
+    seq_offset: u32,
+    split_at: usize,
 }
 
 impl FakeTlsProfile {
@@ -27,12 +31,30 @@ impl FakeTlsProfile {
 
     /// Максимальный допустимый TTL поддельного пакета.
     ///
-    /// Ограничение — safety control: fake-пакет переиспользует sequence
-    /// number исходного ClientHello, поэтому при слишком большом TTL он может
-    /// дойти до сервера раньше реального пакета и сломать handshake. Восьми
-    /// хопов достаточно, чтобы fake увидело промежуточное оборудование, но не
-    /// сервер в типичной сети.
+    /// Подделка лежит ниже текущего сегмента, поэтому поток она не портит при
+    /// любом TTL. Но каждый экземпляр, дошедший до сервера, — старый дубль, и
+    /// сервер отвечает на него ACK. Восьми хопов достаточно, чтобы подделку
+    /// увидело промежуточное оборудование, и при этом она обычно не доходит
+    /// до сервера.
     pub const MAX_TTL: u8 = 8;
+
+    /// Сколько копий поддельного сегмента отправить.
+    ///
+    /// Одна копия теряется при перегрузке или фильтрации; промежуточное
+    /// оборудование должно увидеть подделку до настоящего ClientHello.
+    /// Каждая копия для получателя — старый дубль или сегмент вне окна, и он
+    /// отвечает на неё ACK; серия одинаковых копий может вызвать лишний
+    /// fast retransmit настоящего ClientHello. Это ожидаемая цена техники, а
+    /// не свойство, которое отменяет split.
+    pub const MAX_REPEATS: u8 = 8;
+
+    /// Максимальный сдвиг назад от начала текущего сегмента.
+    ///
+    /// Подделка ставится целиком позади данных, ниже RCV.NXT получателя:
+    /// он отбрасывает её как старый дубль и не буферизует, поэтому она не
+    /// может стать данными потока даже после того, как клиент отправит больше
+    /// байт. Так работает fooling «badseq».
+    pub const MAX_SEQ_OFFSET: u32 = 65_535;
 
     /// Создаёт профиль с явным TTL.
     ///
@@ -41,13 +63,64 @@ impl FakeTlsProfile {
     /// Возвращает `ProfileError::ZeroTtl` для нуля и
     /// `ProfileError::TtlTooLarge` выше `MAX_TTL`.
     pub fn new(sni: DomainName, ttl: u8) -> Result<Self, ProfileError> {
+        Self::with_fooling(sni, ttl, 1, 0)
+    }
+
+    /// Создаёт профиль с повторами и сдвигом sequence.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку для нулевого или слишком большого TTL, нулевого или
+    /// слишком большого числа повторов и сдвига sequence выше предела.
+    pub fn with_fooling(
+        sni: DomainName,
+        ttl: u8,
+        repeats: u8,
+        seq_offset: u32,
+    ) -> Result<Self, ProfileError> {
+        Self::with_split(sni, ttl, repeats, seq_offset, 0)
+    }
+
+    /// Создаёт профиль с повторами, сдвигом sequence и разделением реального
+    /// ClientHello (fake + split).
+    ///
+    /// `split_at` = 0 означает, что реальный сегмент уходит целиком.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку для недопустимых TTL, повторов, сдвига и смещения.
+    pub fn with_split(
+        sni: DomainName,
+        ttl: u8,
+        repeats: u8,
+        seq_offset: u32,
+        split_at: usize,
+    ) -> Result<Self, ProfileError> {
         if ttl == 0 {
             return Err(ProfileError::ZeroTtl);
         }
         if ttl > Self::MAX_TTL {
             return Err(ProfileError::TtlTooLarge);
         }
-        Ok(Self { sni, ttl })
+        if repeats == 0 {
+            return Err(ProfileError::ZeroRepeats);
+        }
+        if repeats > Self::MAX_REPEATS {
+            return Err(ProfileError::RepeatsTooLarge);
+        }
+        if seq_offset > Self::MAX_SEQ_OFFSET {
+            return Err(ProfileError::SeqOffsetTooLarge);
+        }
+        if split_at > crate::tls_record_split::TlsRecordSplitProfile::MAX_SPLIT_AT {
+            return Err(ProfileError::SplitTooLarge);
+        }
+        Ok(Self {
+            sni,
+            ttl,
+            repeats,
+            seq_offset,
+            split_at,
+        })
     }
 
     /// Создаёт профиль с `DEFAULT_TTL`.
@@ -56,6 +129,9 @@ impl FakeTlsProfile {
         Self {
             sni,
             ttl: Self::DEFAULT_TTL,
+            repeats: 1,
+            seq_offset: 0,
+            split_at: 0,
         }
     }
 
@@ -69,6 +145,24 @@ impl FakeTlsProfile {
     #[must_use]
     pub const fn ttl(&self) -> u8 {
         self.ttl
+    }
+
+    /// Возвращает число копий поддельного сегмента.
+    #[must_use]
+    pub const fn repeats(&self) -> u8 {
+        self.repeats
+    }
+
+    /// Возвращает дополнительный сдвиг назад от начала сегмента.
+    #[must_use]
+    pub const fn seq_offset(&self) -> u32 {
+        self.seq_offset
+    }
+
+    /// Возвращает смещение разделения реального ClientHello (0 — не делить).
+    #[must_use]
+    pub const fn split_at(&self) -> usize {
+        self.split_at
     }
 }
 
@@ -87,9 +181,28 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
     let Some(payload) = build_client_hello(profile.sni(), random) else {
         return TransformPlan::direct_view(packet);
     };
+    // The fake ends below the current segment, so a compliant peer either sees
+    // an old duplicate (end at or below RCV.NXT) or a segment far outside the
+    // window; both are discarded and never buffered. On a fresh connection
+    // those sequence numbers were never sent, so safety comes from that check,
+    // not from an acknowledged range. Under u32 wrap the subtraction wraps,
+    // but TCP serial arithmetic still orders the result behind RCV.NXT (the
+    // distance stays far below 2^31 for seq_offset <= 65535), so the peer drops
+    // it as an old duplicate. The on-path equipment still parses
+    // the ClientHello. The guarantee covers the first ClientHello of a flow; a
+    // later ClientHello sent while earlier data is still unacknowledged is not
+    // covered by it. Placing the fake in front of the data (an in-window hole)
+    // would be queued and could replace real bytes.
+    let Ok(payload_len) = u32::try_from(payload.len()) else {
+        return TransformPlan::direct_view(packet);
+    };
+    let behind = payload_len
+        .wrapping_add(1)
+        .wrapping_add(profile.seq_offset());
+    let seq = tcp.header.seq.wrapping_sub(behind);
     let Some(bytes) = plan::rebuild_tcp(
         packet,
-        tcp.header.seq,
+        seq,
         TCP_FLAG_PSH | TCP_FLAG_ACK,
         &payload,
         Some(profile.ttl()),
@@ -97,9 +210,21 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         return TransformPlan::direct_view(packet);
     };
 
-    let mut plan = TransformPlan::direct_view(packet);
-    plan.fake_packets
-        .push(plan::fake(bytes, packet.addr().with_impostor(true)));
+    // fake,fakedsplit: the decoy is useful only when the real ClientHello is
+    // also fragmented; some DPI reassembles the flow and would otherwise see
+    // the blocked SNI unchanged.
+    let mut plan = if profile.split_at() == 0 {
+        TransformPlan::direct_view(packet)
+    } else {
+        match crate::tls_record_split::TlsRecordSplitProfile::new(profile.split_at()) {
+            Ok(split) => crate::tls_record_split::apply(&split, packet),
+            Err(_) => TransformPlan::direct_view(packet),
+        }
+    };
+    for _ in 0..profile.repeats() {
+        plan.fake_packets
+            .push(plan::fake(bytes.clone(), packet.addr().with_impostor(true)));
+    }
     plan
 }
 

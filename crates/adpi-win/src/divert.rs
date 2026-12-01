@@ -8,8 +8,11 @@
 //! WinDivert удаляет перехваченный пакет из обычного пути, поэтому забыть про
 //! пакет означает потерять трафик. Адаптер соблюдает четыре правила:
 //!
-//! * impostor, loopback и входящие пакеты не отдаются в pipeline, а сразу
-//!   возвращаются в сеть;
+//! * impostor и loopback не отдаются в pipeline, а сразу возвращаются в сеть;
+//!   входящие TCP 80/443 отдаются в pipeline только как observer-свидетельство
+//!   handshake и немедленно возвращаются в сеть теми же байтами, без pin. Их
+//!   копия в pending — только loss tracking для reinject при close, не
+//!   observation-очередь;
 //! * пакет, который не помещается в ограниченную очередь in-flight, тоже
 //!   уходит direct;
 //! * ошибка `send` возвращает исходный пакет (`send_with_fallback`) и не
@@ -21,9 +24,12 @@
 //!
 //! `open` не публикует метрики. `open_with_metrics` — opt-in путь для
 //! production-композиции: в общий sink уходит только `adapter.queue_drops`, и
-//! только для настоящих потерь (пакет, возвращённый драйвером после close, и
-//! неудачная переинжекция очереди при close). Пакет, вытесненный из очереди и
-//! отправленный direct, не считается потерей.
+//! только для настоящих потерь. Потеря — пакет, возвращённый драйвером после
+//! close, неудачная переинжекция очереди при close и неудачная direct-отправка
+//! вытесненного, impostor- или loopback-пакета: он уже изъят у драйвера и
+//! вернуть его нечем. Очередь, потерянная из-за close-timeout, тоже считается:
+//! каждая запись, которую уже нельзя переинжектировать, — настоящая потеря.
+//! Успешная direct-отправка вытесненного пакета потерей не считается.
 //!
 //! Мьютекс состояния **не** удерживается во время блокирующего
 //! `WinDivertRecv`: `close` из другого потока сначала вызывает
@@ -68,13 +74,14 @@
 
 use std::ffi::CString;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use adpi_config::ServiceConfig;
 use adpi_core::metric_names::ADAPTER_QUEUE_DROP_METRIC;
 use adpi_core::{Metrics, PacketSink, PacketSource};
-use adpi_model::{PacketAddr, PacketDirection, PacketRecord};
+use adpi_model::{PacketAddr, PacketRecord};
 
 use crate::addr;
 use crate::binding::{
@@ -289,9 +296,11 @@ pub struct AdapterStats {
     pub reinjected_on_close: u64,
     /// Пакеты, которые не удалось вернуть в сеть.
     ///
-    /// Сюда попадают пакеты, пришедшие после закрытия handle, и очередь,
+    /// Сюда попадают пакеты, пришедшие после закрытия handle, очередь,
     /// которая осталась не переинжектированной, когда закрытие сдалось по
-    /// [`CLOSE_WAIT_TIMEOUT`]. Потеря учитывается здесь, а не исчезает молча.
+    /// [`CLOSE_WAIT_TIMEOUT`], и overflow-direct пакет, который драйвер
+    /// отклонил при немедленной отправке. Потеря учитывается здесь, а не
+    /// исчезает молча.
     pub lost_after_close: u64,
     /// `WinDivertShutdown` вернул FALSE: recv мог не проснуться.
     pub shutdown_failures: u64,
@@ -338,11 +347,12 @@ impl AdapterStats {
 
 /// Таблица функций WinDivert, которую внедряет вызывающий код.
 ///
-/// Заполнять её будет production-загрузчик (`LoadLibraryW`/`GetProcAddress`)
-/// в сервисном слое; сейчас его нет — это Task 14, поэтому таблицу собирают
-/// только mock'и. Крейт объявляет только сигнатуры и никогда не ссылается на
-/// символы WinDivert, поэтому тестовые бинарники линкуются без
-/// `WinDivert.lib` и без `WinDivert.dll`.
+/// Runtime-разрешение символов живёт в `crate::windivert_loader`: он загружает
+/// `WinDivert.dll` через `LoadLibraryExW`, заполняет таблицу через
+/// `GetProcAddress` и остаётся владельцем модуля. Адаптер получает таблицу от
+/// вызывающего кода и сам ничего не загружает. Крейт объявляет только
+/// сигнатуры и не содержит `#[link]`, поэтому тестовые бинарники линкуются
+/// без `WinDivert.lib` и без `WinDivert.dll`.
 #[derive(Clone, Copy)]
 pub struct WinDivertBinding {
     /// `WinDivertOpen`.
@@ -449,9 +459,24 @@ struct Shared {
     /// Сигнал о смене `recv_in_flight`/`closing`: будит `close`, который ждёт
     /// возврата recv из FFI, и второй `close`, который ждёт первый.
     settled: Condvar,
+    /// Закрытие хоть раз сдалось по таймауту.
+    ///
+    /// В отличие от транзиентного `Channel::close_failed`, который снимается,
+    /// когда recv всё-таки вернулся и довершил закрытие, этот флаг не
+    /// сбрасывается никогда. Композиция обязана видеть отказ даже тогда, когда
+    /// следующий `try_close` уже отвечает `AlreadyClosed`.
+    sticky_close_failure: AtomicBool,
 }
 
 impl Shared {
+    fn mark_close_failed_sticky(&self) {
+        self.sticky_close_failure.store(true, Ordering::SeqCst);
+    }
+
+    fn close_failed_sticky(&self) -> bool {
+        self.sticky_close_failure.load(Ordering::SeqCst)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Channel> {
         self.inner
             .lock()
@@ -531,6 +556,7 @@ impl Shared {
                     return CloseOutcome::AlreadyClosed;
                 }
                 if channel.close_failed {
+                    self.mark_close_failed_sticky();
                     return CloseOutcome::Failed;
                 }
                 if !channel.closing {
@@ -573,10 +599,12 @@ impl Shared {
                 // и не удерживается в памяти.
                 let lost = u64::try_from(channel.pending.len()).unwrap_or(u64::MAX);
                 channel.stats.lost_after_close += lost;
+                count_lost_packets(&channel, lost);
                 channel.pending.clear();
                 channel.stats.close_timeouts += 1;
                 channel.closing = false;
                 channel.close_failed = true;
+                self.mark_close_failed_sticky();
                 self.settled.notify_all();
                 return CloseOutcome::Failed;
             }
@@ -638,7 +666,9 @@ impl WindowsPacketSource {
     ///
     /// Opt-in путь: обычный `open` остаётся без приёмника, поэтому
     /// существующие вызовы и тесты не меняются. В metrics уходит только
-    /// `adapter.queue_drops`; overflow-direct потерей не считается.
+    /// `adapter.queue_drops`: неудачная direct-отправка вытесненного,
+    /// impostor- или loopback-пакета — настоящая потеря, а успешная
+    /// overflow-direct — нет.
     ///
     /// # Errors
     ///
@@ -663,6 +693,7 @@ impl WindowsPacketSource {
             shared: Arc::new(Shared {
                 inner: Mutex::new(channel),
                 settled: Condvar::new(),
+                sticky_close_failure: AtomicBool::new(false),
             }),
             buffer: vec![0; RECV_BUFFER_LEN],
             filter,
@@ -717,6 +748,15 @@ impl WindowsPacketSource {
     #[must_use]
     pub fn close_failed(&self) -> bool {
         self.shared.lock().close_failed
+    }
+
+    /// Возвращает `true`, если закрытие хоть раз сдалось по таймауту.
+    ///
+    /// Флаг липкий: возврат recv и последующее успешное закрытие его не
+    /// сбрасывают, поэтому композиция не примет `AlreadyClosed` за норму.
+    #[must_use]
+    pub fn close_failed_sticky(&self) -> bool {
+        self.shared.close_failed_sticky()
     }
 
     /// Возвращает счётчики адаптера.
@@ -808,6 +848,14 @@ impl WindowsPacketSink {
     #[must_use]
     pub fn close_failed(&self) -> bool {
         self.shared.lock().close_failed
+    }
+
+    /// Возвращает `true`, если закрытие хоть раз сдалось по таймауту.
+    ///
+    /// Флаг липкий и не сбрасывается возвратом recv или последующим закрытием.
+    #[must_use]
+    pub fn close_failed_sticky(&self) -> bool {
+        self.shared.close_failed_sticky()
     }
 
     /// Возвращает счётчики адаптера.
@@ -991,16 +1039,28 @@ enum Absorbed {
 /// Публикует одну настоящую потерю пакета в opt-in metrics.
 ///
 /// Вызывается только там, где пакет уже изъят у драйвера и не может быть
-/// доставлен. Overflow-direct сюда не относится: он пытается вернуть пакет в
-/// сеть и не является потерей очереди.
+/// доставлен: возврат после close, неудачная переинжекция при close и
+/// неудачная direct-отправка вытесненного/impostor/loopback пакета. Успешная
+/// overflow-direct пытается вернуть пакет в сеть и потерей не является.
 fn count_lost_packet(channel: &Channel) {
+    count_lost_packets(channel, 1);
+}
+
+/// Публикует несколько настоящих потерь одним обращением к sink.
+///
+/// Нужен для close-timeout: вся очередь, которая уже не может быть
+/// переинжектирована, учитывается одним вызовом, а не молча очищается.
+fn count_lost_packets(channel: &Channel, count: u64) {
+    if count == 0 {
+        return;
+    }
     let Some(metrics) = &channel.metrics else {
         return;
     };
     // Метрики — внешний порт: паника sinks не должна разворачивать recv/close
     // и оставлять мьютекс состояния отравленным на середине учёта пакета.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        metrics.increment(ADAPTER_QUEUE_DROP_METRIC, 1);
+        metrics.increment(ADAPTER_QUEUE_DROP_METRIC, count);
     }));
 }
 
@@ -1052,20 +1112,33 @@ fn absorb_recv(
         return Absorbed::Done(Ok(None));
     }
 
-    let direct = channel.pending.len() >= channel.capacity
-        || packet.addr.impostor
-        || packet.addr.loopback
-        || packet.addr.direction != PacketDirection::Outbound;
+    let direct =
+        channel.pending.len() >= channel.capacity || packet.addr.impostor || packet.addr.loopback;
 
     if !direct {
+        // Inbound TCP 80/443 reaches the pipeline only as handshake evidence.
+        // The pipeline forwards the same bytes direct on this turn, so observer
+        // work cannot gate reinjection. The clone in pending is loss tracking,
+        // not an observation queue: it is removed by the exact-match send and
+        // is reinjected if close happens while the packet is still in flight.
+        // Overflow and impostor/loopback packets stay on the immediate
+        // adapter-direct path above, even when they arrive inbound. Outbound and
+        // inbound share this path; direction only changes the send address.
         channel.pending.push(packet.clone());
         return Absorbed::Done(Ok(Some(packet)));
     }
 
-    channel.stats.direct += 1;
-    // Пакет уже изъят из обычного пути, поэтому вернуть его нужно даже ценой
-    // игнорирования ошибки: потерю пакета здесь не исправить.
-    let _ = send_one(channel, &packet);
+    // Пакет уже изъят из обычного пути, поэтому вернуть его нужно немедленно.
+    // Только успешная отправка считается direct-доставкой. Если драйвер
+    // отклонил direct-отправку, исправить это нечем, но потеря не должна
+    // остаться незамеченной: она попадает в stats и в opt-in
+    // adapter.queue_drops. Успешный overflow-direct потерей не считается.
+    if send_one(channel, &packet).is_ok() {
+        channel.stats.direct += 1;
+    } else {
+        channel.stats.lost_after_close += 1;
+        count_lost_packet(channel);
+    }
     if std::mem::take(&mut channel.close_requested) {
         // Сторож сработал на direct-отправке в потоке recv: FFI уже вернулся,
         // поэтому закрытие идёт на месте, без общего барьера (он бы ждал сам
@@ -1495,9 +1568,48 @@ mod tests {
     }
 
     #[test]
-    fn an_overflow_direct_reinject_is_not_a_queue_drop() {
+    fn a_close_timeout_counts_every_pending_packet_as_a_queue_drop() {
         let counter = Arc::new(CountingMetrics::default());
         let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
+        let mut channel = channel_with(Some(metrics), false, false);
+        // A recv that never leaves the driver: close gives up after the
+        // fail-open budget while the pending queue is still unreturned.
+        channel.recv_in_flight = true;
+        for _ in 0..3 {
+            channel
+                .pending
+                .push(PacketRecord::new(vec![0x45; 20], PacketAddr::outbound()));
+        }
+        let shared = Shared {
+            inner: Mutex::new(channel),
+            settled: Condvar::new(),
+            sticky_close_failure: AtomicBool::new(false),
+        };
+
+        let started = Instant::now();
+        assert_eq!(shared.close_shared(), CloseOutcome::Failed);
+        assert!(
+            started.elapsed() >= CLOSE_WAIT_TIMEOUT,
+            "close must exhaust the fail-open budget before giving up"
+        );
+
+        let channel = shared.lock();
+        assert_eq!(channel.stats.lost_after_close, 3);
+        assert_eq!(channel.stats.close_timeouts, 1);
+        assert_eq!(
+            counter.queue_drops(),
+            3,
+            "every pending packet lost to the close timeout is a real loss"
+        );
+        assert!(channel.pending.is_empty(), "the lost queue is not retained");
+    }
+
+    #[test]
+    fn an_overflow_direct_without_a_live_handle_is_counted_as_a_loss() {
+        let counter = Arc::new(CountingMetrics::default());
+        let metrics: Arc<dyn Metrics + Send + Sync> = counter.clone();
+        // handle 0 makes the direct send fail: the packet is already out of the
+        // driver path, so the failure is a real loss, not a silent drop.
         let mut channel = channel_with(Some(metrics), false, false);
         channel.capacity = 1;
         channel
@@ -1514,11 +1626,12 @@ mod tests {
         );
 
         assert!(matches!(absorbed, Absorbed::Again));
-        assert_eq!(channel.stats.direct, 1);
+        assert_eq!(channel.stats.direct, 0);
+        assert_eq!(channel.stats.lost_after_close, 1);
         assert_eq!(
             counter.queue_drops(),
-            0,
-            "overflow direct is a reinjection attempt, not a lost queue entry"
+            1,
+            "a failed overflow-direct send is not a successful reinjection"
         );
     }
 

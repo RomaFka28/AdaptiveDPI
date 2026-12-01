@@ -7,12 +7,19 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Dev-only ECDSA P-256 signing helper for the Task 16 dry run. It is never
+# enabled by a production build: only adpi-cli's dev-dependencies request it,
+# and every release path is built without dev-dependencies.
+test-signer = []
+
 [dependencies]
 adpi-config.workspace = true
 adpi-core.workspace = true
 adpi-ipc = { path = "../adpi-ipc" }
 adpi-model.workspace = true
 adpi-packet.workspace = true
+adpi-strategies.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
@@ -21,23 +28,35 @@ serde_json.workspace = true
 windows-service = "0.8.1"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Security_WinTrust",
+    "Win32_Networking_WinHttp",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_EventLog",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Services",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
 ] }
 
 [dev-dependencies]
 serde_json.workspace = true
+
+# Task 10 live harness. The source lives at the repository root so the pure
+# matrix types stay shared with adpi-core's live_site_matrix target. The live
+# tests inside are #[ignore] and env-gated; a default run opens no socket.
+[[test]]
+name = "site_matrix"
+path = "../../tests/live/site_matrix.rs"
 
 [lints]
 workspace = true

@@ -210,6 +210,11 @@ pub enum CliCommand {
     Pause,
     /// Выйти из maintenance direct mode.
     Resume,
+    /// Явно включить или выключить автоматические смены стратегий.
+    AutoSwitch {
+        /// True включает автоматическую адаптацию.
+        enabled: bool,
+    },
     /// Проверить стратегию домена.
     Probe(String),
     /// Последние строки лога.
@@ -298,6 +303,12 @@ where
         }
         "pause" if rest.is_empty() => CliCommand::Pause,
         "resume" if rest.is_empty() => CliCommand::Resume,
+        "auto-switch" if rest.len() == 1 && rest[0] == "enable" => {
+            CliCommand::AutoSwitch { enabled: true }
+        }
+        "auto-switch" if rest.len() == 1 && rest[0] == "disable" => {
+            CliCommand::AutoSwitch { enabled: false }
+        }
         "probe" if rest.len() == 1 => CliCommand::Probe(validate_exact_domain(&rest[0])?),
         "log-tail" if rest.len() <= 1 => {
             let lines = match rest.first() {
@@ -432,6 +443,8 @@ pub fn render_help() -> String {
   domains remove <domain>    installed service rejects mutations (use config apply)
   pause
   resume
+  auto-switch enable         explicit admin gate: record handshake outcomes
+  auto-switch disable        stop adaptive switching without changing config
   probe <domain>             IPC; unavailable in this build (probe_unavailable)
   log-tail [lines]
   shutdown
@@ -446,20 +459,24 @@ Service management (local; no IPC):
 
 Elevation:
   Mutating commands (install, start, stop, uninstall, config apply,
-  domains add/remove, pause, resume, shutdown) require administrator rights.
+  domains add/remove, pause, resume, auto-switch enable/disable, shutdown)
+  require administrator rights.
   IPC mutating commands also require the IPC client to be a member of Administrators.
   Owning the pipe is not enough: a non-admin owner stays read-only and
   receives access_denied. Read-only commands: status, doctor,
   config validate, domains list, probe, log-tail.
 
 Service composition:
-  This build does not attach the packet pipeline. The installed service uses
-  FileConfigStore: domains add/remove are rejected with config_store_authoritative.
+  The production data path attaches the packet pipeline when the install root
+  contains WinDivert.dll and WinDivert64.sys. Control-only diagnostics and a
+  standalone service without those files keep pipeline=control_only or
+  not_attached. The installed service uses FileConfigStore: domains add/remove
+  are rejected with config_store_authoritative.
   Edit the TOML configs and run config apply; probe returns probe_unavailable.
 
 Not implemented in this build:
-  update --check             needs a pinned release transport
-  update                     needs a pinned release transport and verifier
+  update --check             blocked: update dispatch is unwired and no release key is pinned
+  update                     blocked: update dispatch is unwired and no release key is pinned
 
 Output: results go to stdout and errors or config warnings go to stderr.
 Doctor reports stay on stdout for every verdict. JSON errors keep their code:
@@ -486,6 +503,7 @@ impl Cli {
             }
             CliCommand::Pause => Command::Pause,
             CliCommand::Resume => Command::Resume,
+            CliCommand::AutoSwitch { enabled } => Command::AutoSwitch { enabled: *enabled },
             CliCommand::Probe(domain) => Command::Probe(domain.clone()),
             CliCommand::LogTail(lines) => Command::LogTail { lines: *lines },
             CliCommand::Shutdown => Command::Shutdown,
@@ -561,9 +579,9 @@ pub fn run_with_streams_timeout(
     }
     if let CliCommand::Update { check } = &cli.command {
         let message = if *check {
-            "update --check needs a pinned release transport; this build ships no pinned transport"
+            "update --check is blocked: the P-256 verifier and WinHTTP transport are prepared, but the update dispatch is intentionally unwired and no production release public key is pinned"
         } else {
-            "update needs a pinned release transport and verifier; this build ships neither"
+            "update is blocked: the P-256 verifier and WinHTTP transport are prepared, but the update dispatch is intentionally unwired and no production release public key is pinned"
         };
         return RunResult::failed(
             ExitCode::Runtime,
@@ -818,10 +836,69 @@ fn render_status(value: &Value, text: &mut String) {
         "windivert",
         "pipeline",
         "applied",
+        "fatal",
+        "pipeline_version",
+        "skipped_rules",
+        "maintenance_scope",
     ] {
         if let Some(field) = value.get(key) {
             push_field(text, key, field);
         }
+    }
+    render_config(value, text);
+    render_selection(value, text);
+}
+
+/// Рендерит config store/version одной строкой, не печатая сырой JSON.
+fn render_config(value: &Value, text: &mut String) {
+    let Some(config) = value.get("config").filter(|config| config.is_object()) else {
+        return;
+    };
+    let storage = config
+        .get("storage")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    match config.get("version").and_then(Value::as_u64) {
+        Some(version) => {
+            text.push_str(&format!("config: storage={storage} version={version}\n"));
+        }
+        None => text.push_str(&format!("config: storage={storage}\n")),
+    }
+}
+
+/// Рендерит активную стратегию и причину последней смены по доменам.
+fn render_selection(value: &Value, text: &mut String) {
+    let Some(selection) = value
+        .get("selection")
+        .filter(|selection| selection.is_object())
+    else {
+        return;
+    };
+    let auto_switch = selection
+        .get("auto_switch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    text.push_str(&format!("selection: auto_switch={auto_switch}\n"));
+    let Some(domains) = selection.get("domains").and_then(Value::as_array) else {
+        return;
+    };
+    for domain in domains {
+        let name = domain
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let active = domain
+            .get("active_strategy")
+            .and_then(Value::as_str)
+            .unwrap_or("direct");
+        let reason = domain
+            .get("last_switch_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("none");
+        let switches = domain.get("switches").and_then(Value::as_u64).unwrap_or(0);
+        text.push_str(&format!(
+            "  {name}: strategy={active} last_switch_reason={reason} switches={switches}\n"
+        ));
     }
 }
 
@@ -862,6 +939,12 @@ fn render_text(command: &CliCommand, value: &Value) -> String {
     match command {
         CliCommand::Status | CliCommand::Pause | CliCommand::Resume => {
             render_status(value, &mut text);
+        }
+        CliCommand::AutoSwitch { .. } => {
+            if let Some(enabled) = value.get("auto_switch").and_then(Value::as_bool) {
+                text.push_str(&format!("auto_switch: {enabled}\n"));
+            }
+            render_selection(value, &mut text);
         }
         CliCommand::DomainsList | CliCommand::DomainsAdd(_) | CliCommand::DomainsRemove(_) => {
             render_domains(value, &mut text);
@@ -907,16 +990,25 @@ impl ServiceInstallPlan {
         true
     }
 
-    /// Установщик не трогает WinDivert.
+    /// Установщик поддерживает opt-in установку WinDivert из проверенного ZIP.
+    ///
+    /// Автоматически WinDivert не устанавливается: нужен явный
+    /// `ADPI_WINDIVERT_PACKAGE`.
     #[must_use]
     pub const fn installs_windivert(&self) -> bool {
+        true
+    }
+
+    /// По умолчанию WinDivert не трогается.
+    #[must_use]
+    pub const fn installs_windivert_by_default(&self) -> bool {
         false
     }
 
     /// Человекочитаемое описание безопасного плана.
     #[must_use]
     pub const fn render(&self) -> &'static str {
-        "install plan: AdaptiveDPI from the portable package; demand start; WinDivert unchanged"
+        "install plan: AdaptiveDPI from the portable package; demand start; WinDivert only from an opt-in verified ZIP"
     }
 
     /// Возвращает канонический локальный endpoint для SID владельца.
@@ -942,9 +1034,16 @@ impl ServiceUninstallPlan {
         "AdaptiveDPI"
     }
 
-    /// Не удалять чужой WinDivert.
+    /// Удаляет только записанные этой установкой WinDivert-файлы; чужие
+    /// сохраняются.
     #[must_use]
     pub const fn removes_windivert(&self) -> bool {
+        true
+    }
+
+    /// Чужие WinDivert-компоненты не удаляются.
+    #[must_use]
+    pub const fn removes_foreign_windivert(&self) -> bool {
         false
     }
 
@@ -969,6 +1068,6 @@ impl ServiceUninstallPlan {
     /// Человекочитаемое описание безопасного плана.
     #[must_use]
     pub const fn render(&self) -> &'static str {
-        "uninstall plan: recorded AdaptiveDPI installation only; WinDivert/zapret/routes/DNS unchanged"
+        "uninstall plan: recorded AdaptiveDPI installation and recorded WinDivert files only; zapret/routes/DNS unchanged"
     }
 }

@@ -384,6 +384,16 @@ fn unsafe_mvp_settings_are_rejected() {
         ValidationCode::UnsafeAutoSwitch,
         "limits.auto_switch",
     );
+    let message = error
+        .issues()
+        .iter()
+        .find(|issue| issue.code() == ValidationCode::UnsafeAutoSwitch)
+        .map(|issue| issue.message())
+        .unwrap_or_default();
+    assert!(
+        message.contains("auto-switch enable"),
+        "the config gate must name the explicit admin command: {message}"
+    );
 
     let service = SERVICE.replace("mode = \"automatic\"", "mode = \"manual\"");
     let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
@@ -494,7 +504,13 @@ fn constructed_bundles_can_be_canonicalized() {
 fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     let bundle =
         ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
-    validate_bundle(&bundle).expect("shipped config validates");
+    let warnings = validate_bundle(&bundle).expect("shipped config validates");
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.code == "strategy.fake_tls_without_split"),
+        "the shipped fake TLS profile must carry a split: {warnings:?}"
+    );
 
     let service = &bundle.service;
     assert_eq!(service.version, SCHEMA_VERSION);
@@ -523,6 +539,31 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     }
     assert!(bundle.strategies.len() >= 3);
     assert!(bundle.strategies.iter().all(|strategy| strategy.enabled));
+
+    let fake = bundle
+        .strategies
+        .iter()
+        .find(|strategy| strategy.id.as_str() == "tls_fake_sni")
+        .expect("the shipped configuration keeps the fake TLS strategy");
+    assert_eq!(
+        fake.parameters
+            .get("split_offset")
+            .and_then(toml::Value::as_integer),
+        Some(1),
+        "the shipped fake TLS profile splits right after the record header"
+    );
+    assert_eq!(
+        fake.parameters
+            .get("repeats")
+            .and_then(toml::Value::as_integer),
+        Some(6)
+    );
+    assert_eq!(
+        fake.parameters
+            .get("seq_offset")
+            .and_then(toml::Value::as_integer),
+        Some(1000)
+    );
 }
 
 #[test]
@@ -554,6 +595,15 @@ fn domains_for(id: &str) -> String {
     format!(
         "version = 1\n\n[[rules]]\npattern = \"discord.com\"\naction = \"allow\"\nstrategy_candidates = [\"{id}\"]\n"
     )
+}
+
+fn validate_strategy_warnings(id: &str, parameters: &str) -> Vec<ConfigWarning> {
+    let domains = domains_for(id);
+    let strategies = single_strategy(id, parameters);
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, &strategies)
+        .unwrap_or_else(|error| panic!("fixture for {id} should parse: {error}"));
+    validate_bundle(&bundle)
+        .unwrap_or_else(|error| panic!("fixture for {id} should validate: {error}"))
 }
 
 fn validate_strategy(id: &str, parameters: &str) -> ValidationError {
@@ -629,12 +679,66 @@ fn invalid_strategy_parameter_types_and_ranges_are_rejected() {
             "ttl",
         ),
         ("http_host_split", "split_offset = 70000\n", "split_offset"),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrepeats = 0\n",
+            "repeats",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrepeats = 9\n",
+            "repeats",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nseq_offset = 65536\n",
+            "seq_offset",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 0\n",
+            "split_offset",
+        ),
     ];
 
     for (id, parameters, field) in cases {
         let error = validate_strategy(id, parameters);
         assert_issue(&error, ValidationCode::InvalidStrategyParameter, field);
     }
+}
+
+#[test]
+fn fake_tls_without_split_warns_about_a_whole_client_hello() {
+    let parameters = "fake_host = \"example.org\"\nttl = 8\nrepeats = 6\nseq_offset = 1000\n";
+    let warnings = validate_strategy_warnings("tls_fake_sni", parameters);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.code == "strategy.fake_tls_without_split"),
+        "unexpected warnings: {warnings:?}"
+    );
+}
+
+#[test]
+fn oversized_split_offset_for_fake_tls_warns_only_about_the_split() {
+    // The shipped profile pairs repeats with split_offset, so the missing-split
+    // warning must stay silent here.
+
+    let parameters = "fake_host = \"example.org\"\nttl = 3\nrepeats = 6\nseq_offset = 1000\nsplit_offset = 2000\n";
+    let warnings = validate_strategy_warnings("tls_fake_sni", parameters);
+    assert!(
+        warnings.iter().any(
+            |warning| warning.code == "strategy.split_offset_above_typical_mtu"
+                && warning.message.contains("only the split is inert")
+        ),
+        "unexpected warnings: {warnings:?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.code == "strategy.fake_tls_without_split"),
+        "a configured split must not trigger the missing-split warning: {warnings:?}"
+    );
 }
 
 #[test]
@@ -932,4 +1036,34 @@ fn legacy_parse_diagnostic_removes_the_injected_version_line() {
         }
         other => panic!("expected a parse error, got {other}"),
     }
+}
+
+#[test]
+fn selector_safety_bounds_are_enforced() {
+    for (from, to, field) in [
+        (
+            "max_switches_per_domain_per_hour = 6",
+            "max_switches_per_domain_per_hour = 7",
+            "limits.max_switches_per_domain_per_hour",
+        ),
+        (
+            "min_dwell_seconds = 60",
+            "min_dwell_seconds = 59",
+            "limits.min_dwell_seconds",
+        ),
+        (
+            "cooldown_seconds = 60",
+            "cooldown_seconds = 59",
+            "service.breaker.cooldown_seconds",
+        ),
+    ] {
+        let service = SERVICE.replace(from, to);
+        let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
+        assert_issue(&error, ValidationCode::ThresholdOutOfRange, field);
+    }
+
+    assert!(
+        validate_bundle(&bundle_with_service(SERVICE)).is_ok(),
+        "the boundary values 6 switches, 60 s dwell and 60 s cooldown are valid"
+    );
 }

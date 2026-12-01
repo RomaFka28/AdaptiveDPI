@@ -118,7 +118,7 @@ WinDivert по умолчанию удаляет перехваченный па
 
 Канал: \\.\pipe\AdaptiveDPI.<SID>.
 
-Протокол: length-prefixed JSON, version, request_id. Команды: status, doctor, config validate/apply, domains add/remove, pause/resume, probe, log-tail, shutdown. ACL ограничивает доступ владельцем и Administrators; владелец в DACL обязан быть пользовательским SID (групповые SID, включая BUILTIN Users/Power Users, отклоняются). Клиент проверяет DACL и объектный owner подключённого канала, чтобы каноническое имя нельзя было подменить.
+Протокол: length-prefixed JSON, version, request_id. Команды: status, doctor, config validate/apply, domains add/remove, pause/resume, auto-switch enable/disable, probe, log-tail, shutdown. ACL ограничивает доступ владельцем и Administrators; владелец в DACL обязан быть пользовательским SID (групповые SID, включая BUILTIN Users/Power Users, отклоняются). Клиент проверяет DACL и объектный owner подключённого канала, чтобы каноническое имя нельзя было подменить.
 
 Владелец в DACL и объектный владелец pipe — разные поля security descriptor. DACL защищён от наследования и содержит ровно две allow-ACE: пользовательский SID и Administrators. Объектный owner наследуется от токена создателя: под LocalSystem это SYSTEM (S-1-5-18), под LocalService/NetworkService — S-1-5-19/S-1-5-20, у процесса администратора — Administrators (S-1-5-32-544). Клиент принимает ожидаемый пользовательский SID и только этот доверенный набор сервисных владельцев; чужие пользователи, группы и виртуальные сервисные SID (S-1-5-80-*) отклоняются.
 
@@ -128,9 +128,9 @@ WinDivert по умолчанию удаляет перехваченный па
 
 Служба переводит ServiceHost в Running до старта IPC-потока и только затем сообщает SCM Running; pause/resume выполняются через SCM control loop, поэтому состояние SCM и состояние сервиса не расходятся.
 
-Мутирующие команды (config apply, domains add/remove, pause, resume, shutdown) требуют членства в Administrators и возвращают access_denied остальным. Владение каналом не даёт права менять состояние: неадминистратор-владелец остаётся read-only.
+Мутирующие команды (config apply, domains add/remove, pause, resume, auto-switch enable/disable, shutdown) требуют членства в Administrators и возвращают access_denied остальным. Владение каналом не даёт права менять состояние: неадминистратор-владелец остаётся read-only.
 
-В этой сборке packet pipeline не подключён. Установленная служба открывает FileConfigStore до привязки pipe: config apply проверяет и применяет TOML-кандидат в control-plane-снимок, но отвечает applied=false, потому что трафик не меняется; domains add/remove отклоняются кодом config_store_authoritative, а probe возвращает probe_unavailable. Ответ storage=memory_only относится только к автономному приложению без FileConfigStore.
+Служба открывает FileConfigStore, затем запускает production data path до публикации SCM Running, если install root содержит WinDivert.dll и WinDivert64.sys; если файлов нет, старт службы завершается ошибкой. При успешном старте status отдаёт windivert=loaded, pipeline=attached и driver_composition=true; без прикреплённого data path значения остаются not_loaded/not_attached. Status различает config.version (текущая версия FileConfigStore) и pipeline_version (версия снимка, который packet thread установил в RuntimePolicy); applied=true только когда версии совпадают, data path открыт, skipped_rules пуст и сервис не находится в paused/maintenance. Правила, которые snapshot не смог представить (например wildcard allow), перечислены в status/domains как skipped_rules и остаются direct. Config apply проверяет кандидат, строит RuntimePolicy до записи в store и публикует policy, version и skipped_rules одной атомарной заменой; ответ содержит scope=control_plane, pipeline_attached и applied=true только после того, как packet thread установил новый snapshot. Уже привязанные потоки доигрывают свою стратегию до завершения handshake, новые потоки используют новые кандидаты. Если packet thread заблокирован в recv, snapshot остаётся опубликованным и pending: status продолжает показывать последний установленный pipeline_version, а applied=false до первого пакета. Невалидный кандидат не меняет активные policy, version и status. Если публикация отклонена уже после записи store, ответ policy_apply_failed означает, что store содержит новую версию, control-plane domain view обновлён из неё, а pipeline сохранил прежнюю policy; повторный идентичный кандидат не создаёт новую версию и не публикуется заново. Автоматическое переключение стратегий включается только явной административной командой auto-switch enable (IPC {"auto-switch":{"enabled":true}}); config apply и service.limits.auto_switch этого не делают. Пока гейт выключен, handshake-исходы не записываются, а решение остаётся на текущей явно выбранной стратегии; выключение не сбрасывает накопленные оценки и не меняет policy snapshot. При фатальном или остановленном data path команда отклоняется кодом auto_switch_unavailable/auto_switch_failed. Domains add/remove по-прежнему отклоняются кодом config_store_authoritative; probe возвращает probe_unavailable, пока не подключён live per-domain probe. Ответ storage=memory_only относится только к автономному приложению без FileConfigStore. Согласованное окно выполнено 2026-12-01 (live-20261201200724, кандидат 3c74a12): install, start, attached, probe окна, stop, uninstall. Обход проверен отдельно ручной переустановкой на 7f02527 (HTTP 200 для discord.com, www.youtube.com, x.com). Soak, аварийный stop/kill (C4) и браузерный baseline остаются BLOCKED.
 
 ## 7. Автовыбор стратегии
 
@@ -143,6 +143,8 @@ WinDivert по умолчанию удаляет перехваченный па
 - consecutive failures;
 - last_switch и cooldown;
 - состояние breaker.
+
+Адаптивные смены и запись handshake-исходов выполняются только при явно включённом администратором гейте auto_switch; выключенный гейт оставляет текущую стратегию, выбранную политикой, и не использует накопленные оценки для смены.
 
 Смена выполняется только для нового потока и только если:
 
@@ -173,7 +175,8 @@ WinDivert по умолчанию удаляет перехваченный па
 - `pipeline.fail_open` — попытки fail-open (преобразование не удалось, недоступно или внутренний этап запаниковал); входит в `pipeline.direct` только когда fallback реально доставлен;
 - `pipeline.fail_open.transform` — стратегия вернула неизменённый пакет;
 - `pipeline.fail_open.sink` — sink не принял результат;
-- `pipeline.fail_open.reassembled` — домен получен пересборкой, преобразование недоступно;
+- `pipeline.fail_open.reassembled` — packet-level fail-open для конкретного пакета с доменом, полученным пересборкой, когда преобразование недоступно;
+- `pipeline.reassembly.abandoned` — flow-level счётчик незавершённых/брошенных пересборок без packet decision; каждая пересборка учитывается один раз при TTL, shutdown или reuse и не входит в `pipeline.fail_open` или `adapter.fail_open`;
 - `pipeline.fail_open.policy_panic`, `pipeline.fail_open.transform_panic` — запаниковал policy controller или стратегия;
 - `pipeline.fail_open.failed` — попытка fail-open, в которой оригинал не удалось доставить;
 - `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open.
@@ -205,7 +208,7 @@ sentinel «время неизвестно»: pipeline пишет его, ког
 - сравнение с AdaptiveDPI в mock/replay режиме;
 - проверка, что неизвестные домены и UDP не изменяются на синтетических пакетах.
 
-SCM и named pipe остаются runtime gate: реальный запуск под LocalSystem и подключение второго пользователя/администратора на живой системе не выполнялись. Тесты проверяют DACL реального канала и доверенный объектный owner, включая синтетический SYSTEM-owner поверх реального набора ACE и реальный DACL с лишней deny-ACE, но не объект, созданный службой под LocalSystem.
+SCM и named pipe остаются runtime gate: реальный запуск под LocalSystem выполнен в окне live-20261201200724, подключение второго пользователя/администратора на живой системе не выполнялось. Тесты проверяют DACL реального канала и доверенный объектный owner, включая синтетический SYSTEM-owner поверх реального набора ACE и реальный DACL с лишней deny-ACE, но не объект, созданный службой под LocalSystem.
 
 Browser-проверка подтверждает только доступность сайта. Она не доказывает fail-open, корректность фильтра, отсутствие BSOD и работу SCM.
 
@@ -217,7 +220,9 @@ Browser-проверка подтверждает только доступно�
 - DoH и DNS-подмена осложняют классификацию.
 - QUIC требует отдельного UDP-контура.
 - Сигналы RST/retrans/timeout косвенные и могут давать ложные срабатывания.
-- Пересборка TCP-сегментов служит только классификации. Все MVP-стратегии требуют полного TLS ClientHello или HTTP request head в одном захваченном сегменте: поток, домен которого получен пересборкой, уходит direct с причиной `transform_unavailable_reassembled` и счётчиком `pipeline.fail_open.reassembled`. Преобразование пересобранного handshake не реализовано.
+- Для одного непрерывного TLS ClientHello разрешён TCP split только последнего фрагмента. `split_at` остаётся относительным к началу ClientHello и должен находиться внутри последнего фрагмента; уже отправленный префикс не переписывается и не отправляется повторно. Успешный tail split отмечается аудитом `strategy_applied_reassembled_tail`.
+- Перестановки, повторы, перекрытия, gaps, несколько TLS-записей, HTTP-пересборка, неподдерживаемые стратегии и split point вне последнего фрагмента уходят direct. Для пакета с известным доменом это packet-level `pipeline.fail_open.reassembled`; split point в уже отправленном префиксе имеет причину `transform_unavailable_reassembled_prefix`.
+- Незавершённая или брошенная пересборка без packet decision учитывается flow-level `pipeline.reassembly.abandoned`, но не увеличивает `pipeline.fail_open`, `pipeline.fail_open.reassembled` или `adapter.fail_open`. Production packet loop должен периодически вызывать `prune_pending_handshakes`; это интеграционное требование Task 7.
 - Драйвер требует Administrator, совместимости с AV, Secure Boot и корректной подписи.
 
 ## 11. Открытые решения перед публичным релизом
