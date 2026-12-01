@@ -30,11 +30,11 @@ impl FakeTlsProfile {
 
     /// Максимальный допустимый TTL поддельного пакета.
     ///
-    /// Ограничение — safety control: fake-пакет переиспользует sequence
-    /// number исходного ClientHello, поэтому при слишком большом TTL он может
-    /// дойти до сервера раньше реального пакета и сломать handshake. Восьми
-    /// хопов достаточно, чтобы fake увидело промежуточное оборудование, но не
-    /// сервер в типичной сети.
+    /// Подделка лежит ниже текущего сегмента, поэтому поток она не портит при
+    /// любом TTL. Но каждый экземпляр, дошедший до сервера, — старый дубль, и
+    /// сервер отвечает на него ACK. Восьми хопов достаточно, чтобы подделку
+    /// увидело промежуточное оборудование, и при этом она обычно не доходит
+    /// до сервера.
     pub const MAX_TTL: u8 = 8;
 
     /// Сколько копий поддельного сегмента отправить.
@@ -188,8 +188,10 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
     // the ISN is smaller than the offset the fake lands about 2^32 - behind
     // ahead of RCV.NXT, which is still outside any legal window (at most 1 GB)
     // because seq_offset <= 65535 << 2^31. The on-path equipment still parses
-    // the ClientHello. Placing the fake in front of the data (an in-window
-    // hole) would be queued and could replace real bytes.
+    // the ClientHello. The guarantee covers the first ClientHello of a flow; a
+    // later ClientHello sent while earlier data is still unacknowledged is not
+    // covered by it. Placing the fake in front of the data (an in-window hole)
+    // would be queued and could replace real bytes.
     let Ok(payload_len) = u32::try_from(payload.len()) else {
         return TransformPlan::direct_view(packet);
     };

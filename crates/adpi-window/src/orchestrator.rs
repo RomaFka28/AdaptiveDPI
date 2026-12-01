@@ -1481,30 +1481,33 @@ fn run_live_impl(
     // Restoring the pre-window state first stops and, for an Absent baseline,
     // deletes the window-created service; the post-cleanup restore below then
     // observes the journaled state. A refused or failed unload is folded into
-    // the failure so a later no-op observation cannot mask it.
-    match ports.restore.restore(&preflight.windivert) {
-        Ok(outcome) => {
-            if !matches!(outcome.action, RestoreAction::None) {
-                let mut record = outcome;
-                record.error = record.error.as_deref().map(sanitize);
-                // A restorer may report Failed (or carry an error) while the
-                // observation happens to equal the baseline; that still is not
-                // a clean restore and must fail the window here, not later in
-                // evidence validation.
-                let failed_action = matches!(
-                    record.action,
-                    RestoreAction::Refused | RestoreAction::Failed
-                );
-                if failed_action
-                    || record.error.is_some()
-                    || !record.matches_baseline(&preflight.windivert)
-                {
-                    let explanation = record
-                        .error
-                        .as_deref()
-                        .unwrap_or("restore did not reach the journaled state")
-                        .to_owned();
-                    set_failure(
+    // the failure so a later no-op observation cannot mask it. A window that
+    // never installed or started the service cannot have loaded the driver, so
+    // it must not touch the service state at all.
+    if install_applied || install_uncertain || started_service {
+        match ports.restore.restore(&preflight.windivert) {
+            Ok(outcome) => {
+                if !matches!(outcome.action, RestoreAction::None) {
+                    let mut record = outcome;
+                    record.error = record.error.as_deref().map(sanitize);
+                    // A restorer may report Failed (or carry an error) while the
+                    // observation happens to equal the baseline; that still is not
+                    // a clean restore and must fail the window here, not later in
+                    // evidence validation.
+                    let failed_action = matches!(
+                        record.action,
+                        RestoreAction::Refused | RestoreAction::Failed
+                    );
+                    if failed_action
+                        || record.error.is_some()
+                        || !record.matches_baseline(&preflight.windivert)
+                    {
+                        let explanation = record
+                            .error
+                            .as_deref()
+                            .unwrap_or("restore did not reach the journaled state")
+                            .to_owned();
+                        set_failure(
                         &mut failure,
                         format!(
                             "WinDivert cleanup restore action '{}' did not return the journaled observation ({}); {}; journal: {}; the driver may still be loaded",
@@ -1514,14 +1517,14 @@ fn run_live_impl(
                             journal_summary(&transitions)
                         ),
                     );
+                    }
+                    // Keep the mutation the cleanup made: the post-uninstall
+                    // restore that observes the baseline must not erase it.
+                    restore_record = Some(record);
                 }
-                // Keep the mutation the cleanup made: the post-uninstall
-                // restore that observes the baseline must not erase it.
-                restore_record = Some(record);
             }
-        }
-        Err(message) => {
-            set_failure(
+            Err(message) => {
+                set_failure(
                 &mut failure,
                 format!(
                     "WinDivert cleanup restore failed: {}; journal: {}; the driver may still be loaded",
@@ -1529,6 +1532,7 @@ fn run_live_impl(
                     journal_summary(&transitions)
                 ),
             );
+            }
         }
     }
 
@@ -1636,12 +1640,6 @@ fn run_live_impl(
             format!("checkpoint writes failed: {}", checkpoint_errors.join("; ")),
         );
     }
-    // Evidence strings must stay ASCII: SCM errors carry localized text.
-    let mut failure = failure.map(|text| sanitize(&text));
-    if let Some(record) = restore_record.as_mut() {
-        record.error = record.error.as_deref().map(sanitize);
-    }
-
     let mut outcome = if failure.is_none() {
         Outcome::Pass
     } else {
