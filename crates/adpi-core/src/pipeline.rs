@@ -1663,8 +1663,9 @@ where
     /// наблюдению: незавершённая пересборка ClientHello и ожидаемое
     /// TLS-свидетельство ServerHello/RST требуют прежней ветки. HTTP-pin
     /// ничего не наблюдает (`observes == false`), поэтому он быстрый путь не
-    /// блокирует. Любое недостающее состояние оставляет пакет на обычном пути:
-    /// лимит никогда не отменяет fail-open и не меняет байты.
+    /// блокирует, но его last_seen освежается как в обычной ветке. Любое
+    /// недостающее состояние оставляет пакет на обычном пути: лимит никогда
+    /// не отменяет fail-open и не меняет байты.
     fn cutoff_allows_fast_direct(
         &mut self,
         key: &FlowKey,
@@ -1691,10 +1692,17 @@ where
         if !settled || entry.has_pending_handshake() {
             return false;
         }
-        !self
-            .pending_handshakes
-            .get(key)
-            .is_some_and(|pending| pending.observes)
+        match self.pending_handshakes.get_mut(key) {
+            None => true,
+            Some(pending) if pending.observes => false,
+            Some(pending) => {
+                // HTTP-pin ничего не наблюдает, но его liveness остаётся
+                // частью прежней бухгалтерии: освежаем last_seen, чтобы TTL
+                // не истекал раньше, чем поток закончит передачу.
+                pending.last_seen = now;
+                true
+            }
+        }
     }
 
     /// Отправляет direct после паники policy/transform или недоступного

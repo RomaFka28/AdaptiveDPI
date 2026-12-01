@@ -31,6 +31,7 @@ mod generate;
 #[derive(Default)]
 struct CutoffController {
     decides: Cell<usize>,
+    completes: Cell<usize>,
     outcomes: RefCell<Vec<HandshakeOutcome>>,
 }
 
@@ -41,6 +42,10 @@ impl CutoffController {
 
     fn outcomes(&self) -> std::cell::Ref<'_, Vec<HandshakeOutcome>> {
         self.outcomes.borrow()
+    }
+
+    fn completes(&self) -> usize {
+        self.completes.get()
     }
 }
 
@@ -64,6 +69,10 @@ impl Controller for CutoffController {
         _now: Duration,
     ) {
         self.outcomes.borrow_mut().push(outcome);
+    }
+
+    fn complete_flow(&mut self, _flow: &FlowKey) {
+        self.completes.set(self.completes.get() + 1);
     }
 
     fn observe(&self, _event: &AuditEvent) {}
@@ -479,5 +488,39 @@ fn a_pending_reassembly_never_takes_the_fast_path() {
         metrics.counter(METRIC_FAST_DIRECT),
         0,
         "an open reassembly needs every segment, so the cutoff must not skip it"
+    );
+}
+
+#[test]
+fn the_fast_path_keeps_the_http_pin_alive() {
+    let clock = FakeClock::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            max_data_packets: 1,
+            flow_ttl: Duration::from_secs(10),
+            ..config(1)
+        },
+        FakePacketSource::new([syn(generate::HTTP_PORT, 0), http_head(1), http_data(100)]),
+        FakePacketSink::new(),
+        clock.clone(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(CutoffController::default());
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("HTTP head");
+    clock.advance_ms(6_000);
+    pipeline.run_next().expect("data segment on the fast path");
+    assert_eq!(pipeline.controller().completes(), 0);
+
+    // Without refreshing last_seen on the fast path the pin would look stale
+    // at 12 s and the explicit prune would release it mid-download.
+    clock.advance_ms(6_000);
+    pipeline.prune_pending_handshakes();
+    assert_eq!(
+        pipeline.controller().completes(),
+        0,
+        "an active fast-path flow must keep its HTTP pin alive"
     );
 }
