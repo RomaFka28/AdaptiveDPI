@@ -1,0 +1,9 @@
+﻿cargo :     Checking adpi-win v0.1.0 (C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\task-9-phase2\crates\adpi-win)
+строка:3 знак:1
++ cargo clippy -p adpi-window --all-targets --features live-mode --lock ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Checking ad...rates\adpi-win):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    Checking adpi-window v0.1.0 (C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\task-9-phase2\crates\adpi-window)
+    Finished `dev` profile [unoptimized] target(s) in 4.52s

@@ -10,18 +10,22 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
+use crate::controller::{ControllerIdentity, ControllerSource};
 use crate::evidence::{
-    CliCommandRecord, Counters, Evidence, EvidenceStore, InstallReportSummary, JournalStep,
-    Outcome, RunBinding, StagingFactory, Transition, EVIDENCE_SCHEMA_VERSION,
+    install_report_state_allowed, CleanupObservation, CliCommandRecord, Counters, Evidence,
+    EvidenceStore, InstallReportSummary, JournalStep, Outcome, RunBinding, RunMode, StagingFactory,
+    Transition, EVIDENCE_SCHEMA_VERSION,
 };
 use crate::hash::FileHasher;
 use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
 use crate::spec::{check_use_path, revalidate_use_path, WindowSpec, LIVE_DISABLED_MESSAGE};
-use crate::state::{ServiceObservation, StateReader, WindivertState};
+use crate::state::{
+    RestoreOutcome, ServiceObservation, StateReader, StateRestorer, WindivertState,
+};
 use crate::status::{
     StatusAttempt, StatusSampler, StatusSnapshot, STATUS_SERVICE_NAME, STATUS_STATE_RUNNING,
 };
-use crate::text::{display_path, parse_hex_exact, sanitize, unix_now_ms};
+use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize, unix_now_ms};
 use adpi_config::{validate_bundle, ConfigBundle};
 
 /// Ports used by the orchestrator.
@@ -42,6 +46,12 @@ pub struct Ports<'a> {
     pub probe: &'a dyn ProbeRunner,
     /// Pipeline status sampler (`adpi-cli status --json`).
     pub status: &'a dyn StatusSampler,
+    /// Foreign WinDivert restore after cleanup (start/stop, plus a verified
+    /// delete of a window-created service when the baseline is `Absent`).
+    pub restore: &'a dyn StateRestorer,
+    /// Controller identity resolved before any side effect and bound into
+    /// every evidence document.
+    pub controller: &'a dyn ControllerSource,
     /// Read-only pre-existing install record and product-root check.
     pub record: &'a dyn InstallRecordCheck,
     /// Clock used for journal timestamps; injected so a clock step is testable.
@@ -166,6 +176,27 @@ pub trait InstallRecordCheck {
     ///
     /// Returns an ASCII message when a root cannot be inspected.
     fn inspect_roots(&self) -> Result<InstallRoots, String>;
+
+    /// Lists residual entries under both product roots without creating or
+    /// changing anything.
+    ///
+    /// The post-cleanup gate reconciles this list with the preserved files
+    /// the uninstall report named: a tampered report cannot leave managed
+    /// files behind and still pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an ASCII message when either root cannot be listed.
+    fn residual_entries(&self) -> Result<ResidualEntries, String>;
+}
+
+/// Read-only residual entries observed under both product roots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResidualEntries {
+    /// Entries under `%ProgramFiles%\\AdaptiveDPI`, relative to that root.
+    pub install_entries: Vec<String>,
+    /// Entries under `%ProgramData%\\AdaptiveDPI`, relative to that root.
+    pub data_entries: Vec<String>,
 }
 
 /// Read-only view of the two product roots the CLI install uses.
@@ -226,6 +257,126 @@ impl InstallRecordCheck for ProductionInstallRecord {
             data_root_exists: exists(&program_data)?,
         })
     }
+
+    fn residual_entries(&self) -> Result<ResidualEntries, String> {
+        let base = |name: &str| -> Result<PathBuf, String> {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("{name} is not set; the product root cannot be located"))
+        };
+        let program_files = base("ProgramFiles")?.join(adpi_win::installer::PRODUCT_NAME);
+        let program_data = base("ProgramData")?.join(adpi_win::installer::PRODUCT_NAME);
+        Ok(ResidualEntries {
+            install_entries: collect_residue_entries(&program_files)?,
+            data_entries: collect_residue_entries(&program_data)?,
+        })
+    }
+}
+
+/// Lists residual entries under one product root, read-only.
+///
+/// Returns relative paths with `\\` separators, files and directories
+/// alike so an extra empty directory cannot hide. A missing root yields no
+/// entries; any other inspection failure fails closed.
+#[cfg(windows)]
+fn collect_residue_entries(root: &std::path::Path) -> Result<Vec<String>, String> {
+    const MAX_ENTRIES: usize = 1024;
+    const MAX_DEPTH: usize = 32;
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(sanitize(&format!(
+                "the product root {} cannot be listed: {error}",
+                root.display()
+            )));
+        }
+        Ok(metadata) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    || !metadata.is_dir()
+                {
+                    return Err(sanitize(&format!(
+                        "the product root {} is not a directory",
+                        root.display()
+                    )));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if !metadata.is_dir() {
+                    return Err(sanitize(&format!(
+                        "the product root {} is not a directory",
+                        root.display()
+                    )));
+                }
+            }
+        }
+    }
+    let mut entries: Vec<String> = Vec::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Err(sanitize(&format!(
+                "the product root {} is too deep to list",
+                root.display()
+            )));
+        }
+        let read = fs::read_dir(&dir).map_err(|error| {
+            sanitize(&format!(
+                "the product root {} cannot be listed: {error}",
+                root.display()
+            ))
+        })?;
+        for entry in read {
+            let entry = entry.map_err(|error| {
+                sanitize(&format!(
+                    "the product root {} cannot be listed: {error}",
+                    root.display()
+                ))
+            })?;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                return Err(sanitize(&format!(
+                    "the product root {} contains an entry with a non-Unicode name",
+                    root.display()
+                )));
+            };
+            let relative = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}\\{name}")
+            };
+            entries.push(relative.clone());
+            if entries.len() > MAX_ENTRIES {
+                return Err(sanitize(&format!(
+                    "the product root {} holds too many entries to reconcile",
+                    root.display()
+                )));
+            }
+            let metadata = fs::symlink_metadata(entry.path()).map_err(|error| {
+                sanitize(&format!(
+                    "the product root {} cannot be inspected: {error}",
+                    root.display()
+                ))
+            })?;
+            #[cfg(windows)]
+            let is_dir = {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            };
+            #[cfg(not(windows))]
+            let is_dir = metadata.is_dir() && !metadata.is_symlink();
+            if is_dir {
+                stack.push((entry.path(), relative, depth + 1));
+            }
+        }
+    }
+    entries.sort();
+    Ok(entries)
 }
 
 /// Elevation check port.
@@ -512,6 +663,17 @@ impl fmt::Display for LiveError {
 
 impl std::error::Error for LiveError {}
 
+impl LiveError {
+    /// True when preflight ran but the machine is not ready for a window.
+    ///
+    /// The CLI maps this to exit 6 (`not ready`), distinct from exit 3 for
+    /// preflight read/hash/path failures.
+    #[must_use]
+    pub const fn is_not_ready(&self) -> bool {
+        matches!(self, Self::Preflight(PreflightError::NotReady(_)))
+    }
+}
+
 /// Result of one completed live window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveOutcome {
@@ -521,7 +683,9 @@ pub struct LiveOutcome {
     pub staging_dir: PathBuf,
     /// Always present pending path.
     pub pending_path: PathBuf,
-    /// Final path, present only for a pass after successful cleanup.
+    /// Published artifact path, present only for a pass after successful
+    /// cleanup: the final file for a live window, the dry-run file for a
+    /// rehearsal.
     pub final_path: Option<PathBuf>,
 }
 
@@ -723,6 +887,7 @@ pub fn preflight_document(spec: &WindowSpec, report: &PreflightReport) -> serde_
         "commit": spec.commit,
         "windivert": report.windivert.state.as_str(),
         "windivert_start_type": report.windivert.start_type.as_str(),
+        "windivert_raw_start_type": report.windivert.raw_start_type,
         "windivert_image_path": report.windivert.image_path.as_deref(),
         "adpi_service": report.adpi_service.as_str(),
         "pre_existing_install": report.pre_existing_install,
@@ -781,7 +946,37 @@ pub fn run_live(
     ports: &Ports<'_>,
     nonce: &str,
 ) -> Result<LiveOutcome, LiveError> {
-    run_live_impl(spec, ports, nonce, true)
+    if spec.mode != crate::spec::Mode::Live {
+        return Err(LiveError::LiveDisabled(
+            "run_live requires --mode live".to_owned(),
+        ));
+    }
+    run_live_impl(spec, ports, nonce, true, false)
+}
+
+/// Rehearses the complete live sequence against in-process fakes.
+///
+/// Dry-run uses the same staging, journal, status parsing, probe containment
+/// and evidence validation as `run_live`, but skips hashing, elevation, the
+/// SCM state reader and the real CLI: the injected ports answer instead. It is
+/// a test-only mode of a live-window build and never touches a driver.
+///
+/// # Errors
+///
+/// Returns [LiveError] for a non-dry-run spec, a disabled build or unwritable
+/// staging/evidence.
+#[cfg(feature = "live-mode")]
+pub fn run_dry_run(
+    spec: &WindowSpec,
+    ports: &Ports<'_>,
+    nonce: &str,
+) -> Result<LiveOutcome, LiveError> {
+    if !spec.is_dry_run() {
+        return Err(LiveError::LiveDisabled(
+            "run_dry_run requires --mode dry-run".to_owned(),
+        ));
+    }
+    run_live_impl(spec, ports, nonce, false, true)
 }
 
 /// Internal entry for failure-injection tests that deliberately simulate a
@@ -795,7 +990,7 @@ pub(crate) fn run_live_for_test(
     ports: &Ports<'_>,
     nonce: &str,
 ) -> Result<LiveOutcome, LiveError> {
-    run_live_impl(spec, ports, nonce, false)
+    run_live_impl(spec, ports, nonce, false, false)
 }
 
 fn run_live_impl(
@@ -803,34 +998,78 @@ fn run_live_impl(
     ports: &Ports<'_>,
     nonce: &str,
     require_ready: bool,
+    dry_run: bool,
 ) -> Result<LiveOutcome, LiveError> {
     if !crate::spec::live_opt_in_available() {
         return Err(LiveError::LiveDisabled(LIVE_DISABLED_MESSAGE.to_owned()));
     }
     parse_hex_exact(nonce, 16, "nonce").map_err(LiveError::Evidence)?;
+    // A rehearsal runs the same sequence but publishes a distinct dry-run
+    // artifact; only a live window can publish final evidence.
+    let mode = if dry_run {
+        RunMode::DryRun
+    } else {
+        RunMode::Live
+    };
 
-    let elevated = ports
-        .elevation
-        .is_elevated()
-        .map_err(|message| LiveError::Elevation(sanitize(&message)))?;
-    if !elevated {
-        return Err(LiveError::ElevationRequired);
-    }
-
-    let preflight = run_preflight(
-        spec,
-        ports.hasher,
-        ports.state,
-        ports.adpi_state,
-        ports.elevation,
-        ports.verifier,
-        ports.record,
-    )
-    .map_err(LiveError::Preflight)?;
+    // Dry-run never asks for elevation, hashes a real input or reads the SCM:
+    // the injected ports carry the rehearsal. The live path keeps every check.
+    let preflight = if dry_run {
+        dry_run_preflight(ports.clock)
+    } else {
+        let elevated = ports
+            .elevation
+            .is_elevated()
+            .map_err(|message| LiveError::Elevation(sanitize(&message)))?;
+        if !elevated {
+            return Err(LiveError::ElevationRequired);
+        }
+        run_preflight(
+            spec,
+            ports.hasher,
+            ports.state,
+            ports.adpi_state,
+            ports.elevation,
+            ports.verifier,
+            ports.record,
+        )
+        .map_err(LiveError::Preflight)?
+    };
     if require_ready && !preflight.ready {
         return Err(LiveError::Preflight(PreflightError::NotReady(
             preflight.not_ready_reason.clone().unwrap_or_default(),
         )));
+    }
+    // The controller names itself before anything is staged: the executable
+    // hash must match the staged manifest and the manifest commit plus the
+    // staged package hashes must equal the attested flags. A mismatch fails
+    // closed with no side effect and no residue. The manifest digest bound
+    // into evidence covers the whole file, so it binds the package hashes.
+    let controller = ports.controller.identity().map_err(LiveError::Evidence)?;
+    if controller.manifest_commit != spec.commit {
+        return Err(LiveError::Evidence(format!(
+            "controller manifest commit '{}' does not match the reviewed commit '{}'",
+            sanitize(&controller.manifest_commit),
+            sanitize(&spec.commit)
+        )));
+    }
+    if !controller
+        .manifest_cli_sha256
+        .eq_ignore_ascii_case(&spec.cli_sha256)
+    {
+        return Err(LiveError::Evidence(
+            "controller manifest cli_sha256 does not match --cli-sha256; refusing to install an unattested CLI"
+                .to_owned(),
+        ));
+    }
+    if !controller
+        .manifest_binary_sha256
+        .eq_ignore_ascii_case(&spec.binary_sha256)
+    {
+        return Err(LiveError::Evidence(
+            "controller manifest binary_sha256 does not match --binary-sha256; refusing to install an unattested service binary"
+                .to_owned(),
+        ));
     }
     // Read-only install-record proxy: only a missing record means no
     // installation existed before the window, so an uncertain (timed-out)
@@ -858,6 +1097,14 @@ fn run_live_impl(
     let mut start_timed_out = false;
     let mut status_before: Option<StatusSnapshot> = None;
     let mut status_after: Option<StatusSnapshot> = None;
+    // Observed values, bound into evidence instead of operator inputs. Both
+    // stay absent until a status sample is accepted: an operator expectation
+    // is a gate, never a substitute observation.
+    let mut observed_config_version: Option<u64> = None;
+    let mut observed_filter_id: Option<String> = None;
+    let mut restore_record: Option<RestoreOutcome> = None;
+    let mut preserved_files: Vec<String> = Vec::new();
+    let mut cleanup: Option<CleanupObservation> = None;
     // No pre-side-effect baseline block here: a clean machine (Absent baseline)
     // is a normal live path. Install must leave the driver untouched (checked at
     // after install); service start is what loads it, so after start requires
@@ -880,6 +1127,7 @@ fn run_live_impl(
                 &store,
                 spec,
                 nonce,
+                mode,
                 started_unix_ms,
                 ports.clock,
                 $label,
@@ -890,6 +1138,11 @@ fn run_live_impl(
                 &status_after,
                 &commands,
                 &transitions,
+                observed_config_version,
+                &observed_filter_id,
+                &restore_record,
+                &cleanup,
+                &controller,
                 false,
             ) {
                 checkpoint_errors.push(format!("checkpoint '{}': {error}", $label));
@@ -900,6 +1153,7 @@ fn run_live_impl(
         &store,
         spec,
         nonce,
+        mode,
         started_unix_ms,
         ports.clock,
         "before the first side effect",
@@ -910,6 +1164,11 @@ fn run_live_impl(
         &status_after,
         &commands,
         &transitions,
+        observed_config_version,
+        &observed_filter_id,
+        &restore_record,
+        &cleanup,
+        &controller,
         true,
     ) {
         // Fatal: a window with an unwritable journal must not install, start
@@ -933,27 +1192,29 @@ fn run_live_impl(
     // swap in the milliseconds between a re-hash and the subsequent
     // open/spawn is still not re-detected; no filesystem check can close that
     // window, so it stays a documented residual risk.
-    if let Err(error) = verify_hash(ports.hasher, &spec.cli, &spec.cli_sha256, "CLI binary") {
-        set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
-    }
-    if failure.is_none() {
-        if let Err(error) = verify_hash(
-            ports.hasher,
-            &spec.binary,
-            &spec.binary_sha256,
-            "candidate binary",
-        ) {
+    if !dry_run {
+        if let Err(error) = verify_hash(ports.hasher, &spec.cli, &spec.cli_sha256, "CLI binary") {
             set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
         }
-    }
-    if failure.is_none() {
-        if let Err(error) = verify_hash(
-            ports.hasher,
-            &spec.windivert_zip,
-            &spec.windivert_zip_sha256,
-            "WinDivert ZIP",
-        ) {
-            set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
+        if failure.is_none() {
+            if let Err(error) = verify_hash(
+                ports.hasher,
+                &spec.binary,
+                &spec.binary_sha256,
+                "candidate binary",
+            ) {
+                set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
+            }
+        }
+        if failure.is_none() {
+            if let Err(error) = verify_hash(
+                ports.hasher,
+                &spec.windivert_zip,
+                &spec.windivert_zip_sha256,
+                "WinDivert ZIP",
+            ) {
+                set_failure(&mut failure, format!("pre-use hash check failed: {error}"));
+            }
         }
     }
 
@@ -1046,7 +1307,16 @@ fn run_live_impl(
             &mut counters,
             &mut commands,
         ) {
-            Ok(_) => started_service = true,
+            Ok(outcome) => {
+                // The service may be running even when its report is wrong,
+                // so cleanup is still required: mark it started first.
+                started_service = true;
+                if let Err(message) =
+                    verify_state_document(&outcome.stdout, CliStep::Start, "running")
+                {
+                    set_failure(&mut failure, format!("start report failed: {message}"));
+                }
+            }
             Err(step) => {
                 start_timed_out = step.timed_out;
                 set_failure(&mut failure, format!("start failed: {}", step.message));
@@ -1080,7 +1350,11 @@ fn run_live_impl(
             Ok(poll) => {
                 record_status_attempts(&mut commands, &mut counters, status_attempts, true);
                 match verify_status_sample(&poll.document, spec, "status before probe") {
-                    None => status_before = Some(poll.document),
+                    None => {
+                        observed_config_version = Some(poll.document.config_version);
+                        observed_filter_id = poll.document.filter_id.clone();
+                        status_before = Some(poll.document);
+                    }
                     Some(message) => set_failure(&mut failure, message),
                 }
             }
@@ -1097,7 +1371,7 @@ fn run_live_impl(
     // The status poll can take the whole command timeout. Hashing the probe
     // at the top of the window would leave that long gap for a swap, so the
     // pin is checked again here, immediately before the spawn consumes it.
-    if started_service && failure.is_none() {
+    if started_service && failure.is_none() && !dry_run {
         if let Err(error) = verify_hash(
             ports.hasher,
             &spec.probe,
@@ -1134,7 +1408,27 @@ fn run_live_impl(
             Ok(document) => {
                 record_status_attempts(&mut commands, &mut counters, status_attempts, true);
                 match verify_status_sample(&document, spec, "status after probe") {
-                    None => status_after = Some(document),
+                    None => {
+                        if let Some(expected) = observed_config_version {
+                            if document.config_version != expected {
+                                set_failure(
+                                    &mut failure,
+                                    format!(
+                                        "status after probe reports config version {} but the accepted before sample reported {}",
+                                        document.config_version, expected
+                                    ),
+                                );
+                            }
+                        }
+                        if document.filter_id != observed_filter_id {
+                            set_failure(
+                                &mut failure,
+                                "status after probe reports a different filter id than the accepted before sample"
+                                    .to_owned(),
+                            );
+                        }
+                        status_after = Some(document);
+                    }
                     Some(message) => set_failure(&mut failure, message),
                 }
             }
@@ -1149,67 +1443,128 @@ fn run_live_impl(
     }
     progress!("after status after probe");
 
-    if started_service || start_timed_out {
-        if let Err(step) = run_cli(
+    let stop_attempted = started_service || start_timed_out;
+    if stop_attempted {
+        match run_cli(
             ports.cli,
             CliStep::Stop,
             spec.command_timeout,
             &mut counters,
             &mut commands,
         ) {
-            set_failure(&mut failure, format!("stop failed: {}", step.message));
+            Ok(outcome) => {
+                if let Err(message) =
+                    verify_state_document(&outcome.stdout, CliStep::Stop, "stopped")
+                {
+                    set_failure(&mut failure, format!("stop report failed: {message}"));
+                }
+            }
+            Err(step) => set_failure(&mut failure, format!("stop failed: {}", step.message)),
         }
+        // An after_stop transition is only an observation of a stop that
+        // actually ran. A window that never reached start has no stop to
+        // journal, so it must not invent a post-stop driver state.
+        read_state(
+            ports.state,
+            JournalStep::AfterStop,
+            "after stop",
+            false,
+            last_ms(&transitions),
+            ports.clock,
+            &mut transitions,
+            &mut failure,
+        );
     }
-    read_state(
-        ports.state,
-        JournalStep::AfterStop,
-        "after stop",
-        false,
-        last_ms(&transitions),
-        ports.clock,
-        &mut transitions,
-        &mut failure,
-    );
     progress!("after stop");
 
     // Never uninstall a pre-existing installation. Rollback is limited to an
     // install this window applied (including exit-0 with an unparsable
     // report) or an uncertain one with no install record on disk.
     if install_applied || install_uncertain {
-        if let Err(step) = run_cli(
+        match run_cli(
             ports.cli,
             CliStep::Uninstall,
             spec.command_timeout,
             &mut counters,
             &mut commands,
         ) {
-            set_failure(&mut failure, format!("uninstall failed: {}", step.message));
+            Ok(outcome) => match parse_uninstall_report(&outcome.stdout) {
+                Ok(preserved) => {
+                    preserved_files = preserved;
+                }
+                Err(message) => {
+                    set_failure(&mut failure, format!("uninstall report failed: {message}"));
+                }
+            },
+            Err(step) => set_failure(&mut failure, format!("uninstall failed: {}", step.message)),
         }
     }
-    let restored = read_state(
-        ports.state,
-        JournalStep::Restore,
-        "restore",
-        false,
-        last_ms(&transitions),
-        ports.clock,
-        &mut transitions,
-        &mut failure,
-    );
-    if let Some(observed) = restored {
-        if observed.state != preflight.windivert.state
-            || !observed.config_matches(&preflight.windivert)
-        {
+    // Restore the foreign WinDivert service to the pre-window journal. The
+    // restorer may only start or stop the journaled service; a changed or
+    // removed foreign driver is reported as a refusal and fails the window
+    // with the full journal instead of being rewritten.
+    match ports.restore.restore(&preflight.windivert) {
+        Ok(outcome) => {
+            transitions.push(Transition::from_observation(
+                JournalStep::Restore,
+                &outcome.after,
+                monotonic_next_at(ports.clock, last_ms(&transitions)),
+            ));
+            if !outcome.matches_baseline(&preflight.windivert) {
+                let explanation = outcome
+                    .error
+                    .as_deref()
+                    .map(sanitize)
+                    .unwrap_or_else(|| "restore did not reach the journaled state".to_owned());
+                set_failure(
+                    &mut failure,
+                    format!(
+                        "WinDivert restore action '{}' did not return the journaled observation ({}); {}; journal: {}; manual restore is required",
+                        outcome.action.as_str(),
+                        describe_observation(&outcome.after),
+                        explanation,
+                        journal_summary(&transitions)
+                    ),
+                );
+            }
+            restore_record = Some(outcome);
+        }
+        Err(message) => {
             set_failure(
                 &mut failure,
                 format!(
-                    "WinDivert was '{}' ({} / '{}') before the window and '{}' ({} / '{}') after restore; manual restore is required",
-                    preflight.windivert.state,
-                    preflight.windivert.start_type,
-                    preflight.windivert.image_path.as_deref().unwrap_or("absent"),
-                    observed.state,
-                    observed.start_type,
-                    observed.image_path.as_deref().unwrap_or("absent")
+                    "WinDivert restore could not read the service: {}; journal: {}; manual restore is required",
+                    sanitize(&message),
+                    journal_summary(&transitions)
+                ),
+            );
+        }
+    }
+    // Post-cleanup residue observation (read-only): the AdaptiveDPI service,
+    // the install record and both product roots are re-read after
+    // uninstall/restore. Every observed piece of residue must be explained by
+    // the preserved files the uninstall report named; the service must be
+    // gone. A read failure fails the window, and so does any inconsistency —
+    // the failure carries the journal for the operator.
+    match observe_cleanup(ports.record, ports.adpi_state, &preserved_files) {
+        Ok(observed) => {
+            if let Err(message) = observed.check() {
+                set_failure(
+                    &mut failure,
+                    format!(
+                        "post-cleanup residue check failed: {message}; journal: {}",
+                        journal_summary(&transitions)
+                    ),
+                );
+            }
+            cleanup = Some(observed);
+        }
+        Err(message) => {
+            set_failure(
+                &mut failure,
+                format!(
+                    "post-cleanup residue check failed: {message}; journal: {}",
+                    journal_summary(&transitions)
                 ),
             );
         }
@@ -1217,14 +1572,10 @@ fn run_live_impl(
     progress!("after restore");
 
     if !checkpoint_errors.is_empty() {
-        let message = format!("checkpoint writes failed: {}", checkpoint_errors.join("; "));
-        match failure.as_mut() {
-            Some(existing) => {
-                existing.push_str("; ");
-                existing.push_str(&message);
-            }
-            None => failure = Some(sanitize(&message)),
-        }
+        set_failure(
+            &mut failure,
+            format!("checkpoint writes failed: {}", checkpoint_errors.join("; ")),
+        );
     }
     let mut outcome = if failure.is_none() {
         Outcome::Pass
@@ -1234,6 +1585,7 @@ fn run_live_impl(
     let mut evidence = build_evidence(
         spec,
         nonce,
+        mode,
         started_unix_ms,
         ports.clock,
         outcome,
@@ -1244,18 +1596,28 @@ fn run_live_impl(
         &status_after,
         &commands,
         &transitions,
+        observed_config_version,
+        &observed_filter_id,
+        &restore_record,
+        &cleanup,
+        &controller,
     );
     let binding = RunBinding {
+        mode,
         window_id: &spec.window_id,
         nonce,
-        config_version: spec.config_version,
-        filter_id: &spec.filter_id,
+        config_version: observed_config_version,
+        filter_id: observed_filter_id.as_deref(),
         probe_args: &spec.probe_args,
         commit: &spec.commit,
         binary_sha256: &spec.binary_sha256,
         cli_sha256: &spec.cli_sha256,
         probe_sha256: &spec.probe_sha256,
         windivert_zip_sha256: &spec.windivert_zip_sha256,
+        controller_path: &controller.path,
+        controller_sha256: &controller.sha256,
+        controller_manifest_sha256: &controller.manifest_sha256,
+        controller_manifest_commit: &controller.manifest_commit,
     };
     evidence
         .validate_bound(&binding)
@@ -1269,18 +1631,12 @@ fn run_live_impl(
     let pending_path = match store.overwrite_pending(&evidence) {
         Ok(path) => path,
         Err(error) => {
-            let message = sanitize(&format!("final checkpoint: {error}"));
-            match failure.as_mut() {
-                Some(existing) => {
-                    existing.push_str("; ");
-                    existing.push_str(&message);
-                }
-                None => failure = Some(message),
-            }
+            set_failure(&mut failure, format!("final checkpoint: {error}"));
             outcome = Outcome::Fail;
             evidence = build_evidence(
                 spec,
                 nonce,
+                mode,
                 started_unix_ms,
                 ports.clock,
                 outcome,
@@ -1291,6 +1647,11 @@ fn run_live_impl(
                 &status_after,
                 &commands,
                 &transitions,
+                observed_config_version,
+                &observed_filter_id,
+                &restore_record,
+                &cleanup,
+                &controller,
             );
             evidence
                 .validate_bound(&binding)
@@ -1299,11 +1660,19 @@ fn run_live_impl(
         }
     };
     let final_path = if outcome == Outcome::Pass {
-        Some(
-            store
-                .publish_pass(&binding, ports.hasher)
-                .map_err(|error| LiveError::Evidence(error.to_string()))?,
-        )
+        if dry_run {
+            Some(
+                store
+                    .publish_dryrun(&binding, ports.hasher)
+                    .map_err(|error| LiveError::Evidence(error.to_string()))?,
+            )
+        } else {
+            Some(
+                store
+                    .publish_pass(&binding, ports.hasher)
+                    .map_err(|error| LiveError::Evidence(error.to_string()))?,
+            )
+        }
     } else {
         None
     };
@@ -1319,6 +1688,7 @@ fn run_live_impl(
 fn build_evidence(
     spec: &WindowSpec,
     nonce: &str,
+    mode: RunMode,
     started_unix_ms: u64,
     clock: &dyn TimeSource,
     outcome: Outcome,
@@ -1329,9 +1699,15 @@ fn build_evidence(
     status_after: &Option<StatusSnapshot>,
     commands: &[CliCommandRecord],
     transitions: &[Transition],
+    config_version: Option<u64>,
+    filter_id: &Option<String>,
+    restore: &Option<RestoreOutcome>,
+    cleanup: &Option<CleanupObservation>,
+    controller: &ControllerIdentity,
 ) -> Evidence {
     Evidence {
         schema_version: EVIDENCE_SCHEMA_VERSION,
+        mode,
         window_id: spec.window_id.clone(),
         nonce: nonce.to_owned(),
         commit: spec.commit.clone(),
@@ -1339,8 +1715,12 @@ fn build_evidence(
         cli_sha256: spec.cli_sha256.clone(),
         probe_sha256: spec.probe_sha256.clone(),
         windivert_zip_sha256: spec.windivert_zip_sha256.clone(),
-        config_version: spec.config_version,
-        filter_id: spec.filter_id.clone(),
+        controller_path: controller.path.clone(),
+        controller_sha256: controller.sha256.clone(),
+        controller_manifest_sha256: controller.manifest_sha256.clone(),
+        controller_manifest_commit: controller.manifest_commit.clone(),
+        config_version,
+        filter_id: filter_id.clone(),
         probe_args: spec.probe_args.clone(),
         outcome,
         failure,
@@ -1355,6 +1735,8 @@ fn build_evidence(
         status_after: status_after.clone(),
         commands: commands.to_vec(),
         transitions: transitions.to_vec(),
+        restore: restore.clone(),
+        cleanup: cleanup.clone(),
     }
 }
 
@@ -1364,12 +1746,13 @@ fn build_evidence(
 /// The first checkpoint uses `create_new` so a reused staging tree fails
 /// closed instead of overwriting prior evidence; later checkpoints rewrite
 /// the same file. The pending file is never a pass signal: only the final
-/// rename publishes.
+/// rename (live) or the dry-run rename (rehearsal) publishes.
 #[allow(clippy::too_many_arguments)]
 fn write_progress(
     store: &EvidenceStore,
     spec: &WindowSpec,
     nonce: &str,
+    mode: RunMode,
     started_unix_ms: u64,
     clock: &dyn TimeSource,
     label: &str,
@@ -1380,6 +1763,11 @@ fn write_progress(
     status_after: &Option<StatusSnapshot>,
     commands: &[CliCommandRecord],
     transitions: &[Transition],
+    config_version: Option<u64>,
+    filter_id: &Option<String>,
+    restore: &Option<RestoreOutcome>,
+    cleanup: &Option<CleanupObservation>,
+    controller: &ControllerIdentity,
     first: bool,
 ) -> Result<(), LiveError> {
     let text = failure
@@ -1388,6 +1776,7 @@ fn write_progress(
     let evidence = build_evidence(
         spec,
         nonce,
+        mode,
         started_unix_ms,
         clock,
         Outcome::Fail,
@@ -1398,6 +1787,11 @@ fn write_progress(
         status_after,
         commands,
         transitions,
+        config_version,
+        filter_id,
+        restore,
+        cleanup,
+        controller,
     );
     if first {
         store
@@ -1502,7 +1896,11 @@ fn run_cli(
                 outcome.stderr.clone(),
             );
             Err(StepFailure {
-                message: sanitize(&format!("exit code {}", outcome.exit_code)),
+                message: sanitize(&format!(
+                    "exit code {}{}",
+                    outcome.exit_code,
+                    cli_error_code_suffix(&outcome.stderr)
+                )),
                 timed_out: false,
                 exit_code: Some(outcome.exit_code),
                 wall_ms: outcome.wall_ms,
@@ -1531,8 +1929,9 @@ fn cli_failure_text(error: &CliError) -> StepFailure {
         .exit_code
         .map(|code| format!(" (exit code {code})"))
         .unwrap_or_default();
+    let document = cli_error_code_suffix(&error.stderr);
     StepFailure {
-        message: sanitize(&format!("{}{code}{suffix}", error.message)),
+        message: sanitize(&format!("{}{code}{document}{suffix}", error.message)),
         timed_out: error.timed_out,
         exit_code: error.exit_code,
         wall_ms: error.wall_ms,
@@ -1558,8 +1957,10 @@ enum InstallStatus {
 /// alone can come from a foreign driver; only a ready document (attached,
 /// running, applied) that agrees on the service name and the config version
 /// proves this window's pipeline.
-/// (The real document carries no binary path and no filter id, so there is
-/// no live gate on either; the filter id stays bound in evidence only.)
+/// (The real document carries no binary path, so there is no live gate on
+/// it. The filter id stays bound in evidence only when the document reports
+/// one, but an operator expectation is never silently ignored: expecting a
+/// filter id the document does not report fails the window.)
 ///
 /// Returns None when the sample is accepted, or the failure message.
 fn verify_status_sample(sample: &StatusSnapshot, spec: &WindowSpec, label: &str) -> Option<String> {
@@ -1569,11 +1970,35 @@ fn verify_status_sample(sample: &StatusSnapshot, spec: &WindowSpec, label: &str)
             sanitize(&sample.service)
         ));
     }
-    if sample.config_version != spec.config_version {
-        return Some(format!(
-            "{label} config version {} does not match the run input {}",
-            sample.config_version, spec.config_version
-        ));
+    // The observed configuration version is bound into evidence. An operator
+    // --config-version is an optional expectation only; a disagreement fails
+    // closed instead of being silently ignored.
+    if let Some(expected) = spec.config_version {
+        if sample.config_version != expected {
+            return Some(format!(
+                "{label} config version {} does not match the operator expectation {}",
+                sample.config_version, expected
+            ));
+        }
+    }
+    if let Some(expected) = spec.filter_id.as_deref() {
+        match sample.filter_id.as_deref() {
+            Some(observed) if observed == expected => {}
+            Some(observed) => {
+                return Some(format!(
+                    "{label} filter id '{}' does not match the operator expectation '{}'",
+                    sanitize(observed),
+                    sanitize(expected)
+                ));
+            }
+            None => {
+                return Some(format!(
+                    "{label} reports no filter id but the operator expects '{}'; \
+                     an expectation without an observed value fails closed",
+                    sanitize(expected)
+                ));
+            }
+        }
     }
     if !sample.is_attached() {
         return Some(format!(
@@ -1593,6 +2018,207 @@ fn verify_status_sample(sample: &StatusSnapshot, spec: &WindowSpec, label: &str)
         ));
     }
     None
+}
+
+/// Verifies one start/stop report against the real CLI document shape.
+///
+/// `adpi-cli start --json` answers `{"status":"ok","state":"running"}` and
+/// `stop --json` answers `{"status":"ok","state":"stopped"}`. Exit 0 with a
+/// different document is a contract violation and fails the window even
+/// though SCM may have changed; cleanup still runs.
+///
+/// # Errors
+///
+/// Returns an ASCII message naming the field that did not match.
+pub fn verify_state_document(
+    stdout: &str,
+    step: CliStep,
+    expected_state: &str,
+) -> Result<(), String> {
+    let value: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|error| format!("{step} stdout is not JSON: {error}"))?;
+    let field = |name: &str| {
+        value
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+    };
+    if field("status") != Some("ok") {
+        return Err(format!("{step} stdout does not report status ok"));
+    }
+    match field("state") {
+        Some(state) if state == expected_state => Ok(()),
+        Some(state) => Err(format!(
+            "{step} stdout reports state '{}'; expected '{expected_state}'",
+            sanitize(state)
+        )),
+        None => Err(format!("{step} stdout has no usable state field")),
+    }
+}
+
+/// Verifies the uninstall report against the real CLI document shape.
+///
+/// `adpi-cli uninstall --json` answers `{"status":"uninstalled",
+/// "install_root":...,"data_root":...}` with an optional `preserved_files`
+/// array naming foreign or modified files left in place; exit 0 with another
+/// document is a contract violation.
+///
+/// # Errors
+///
+/// Returns an ASCII message naming the field that did not match.
+pub fn verify_uninstall_document(stdout: &str) -> Result<(), String> {
+    parse_uninstall_report(stdout).map(|_| ())
+}
+
+/// Parses the uninstall report, returning preserved files.
+///
+/// The `preserved_files` array is optional: absent means nothing was
+/// preserved. When present it must be an array of non-empty ASCII names.
+///
+/// # Errors
+///
+/// Returns an ASCII message naming the field that did not match.
+pub fn parse_uninstall_report(stdout: &str) -> Result<Vec<String>, String> {
+    let value: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|error| format!("uninstall stdout is not JSON: {error}"))?;
+    let field = |name: &str| {
+        value
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+    };
+    if field("status") != Some("uninstalled") {
+        return Err("uninstall stdout does not report status uninstalled".to_owned());
+    }
+    for name in ["install_root", "data_root"] {
+        if field(name).is_none() {
+            return Err(format!("uninstall stdout has no usable field '{name}'"));
+        }
+    }
+    match value.get("preserved_files") {
+        None => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => {
+            let mut preserved = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(name) if !name.is_empty() && crate::text::is_ascii_text(name) => {
+                        preserved.push(name.to_owned());
+                    }
+                    _ => {
+                        return Err(
+                            "uninstall stdout has no usable preserved_files entry".to_owned()
+                        );
+                    }
+                }
+            }
+            Ok(preserved)
+        }
+        Some(_) => Err("uninstall stdout has no usable preserved_files field".to_owned()),
+    }
+}
+
+/// Reads the post-cleanup residue and the AdaptiveDPI service state.
+///
+/// The install record, both product roots and the service are read read-only
+/// through their ports; nothing is created or deleted. The preserved list
+/// comes from the uninstall report and explains residue that is kept by
+/// design. [CleanupObservation::check] decides whether the observation is a
+/// consistent post-cleanup picture.
+fn observe_cleanup(
+    record: &dyn InstallRecordCheck,
+    adpi_state: &dyn StateReader,
+    preserved_files: &[String],
+) -> Result<CleanupObservation, String> {
+    let record_present = record
+        .is_installed()
+        .map_err(|message| sanitize(&message))?;
+    let roots = record
+        .inspect_roots()
+        .map_err(|message| sanitize(&message))?;
+    let adpi_state = adpi_state
+        .read()
+        .map_err(|message| sanitize(&message))?
+        .state;
+    let residue = record
+        .residual_entries()
+        .map_err(|message| sanitize(&message))?;
+    Ok(CleanupObservation {
+        record_present,
+        install_root_exists: roots.install_root_exists,
+        data_root_exists: roots.data_root_exists,
+        adpi_state,
+        preserved_files: preserved_files.to_vec(),
+        install_entries: residue.install_entries,
+        data_entries: residue.data_entries,
+    })
+}
+
+/// One-line description of a service observation for failure messages.
+fn describe_observation(observed: &ServiceObservation) -> String {
+    format!(
+        "'{}' ({} / '{}')",
+        observed.state,
+        observed.start_type,
+        observed.image_path.as_deref().unwrap_or("absent")
+    )
+}
+
+/// Renders the transition journal as one ASCII line for a failure message.
+///
+/// Attached to every restore failure: the operator sees the pre-window
+/// baseline, each observed transition and the final state in one place, even
+/// when the restorer refused to touch a changed foreign driver.
+fn journal_summary(transitions: &[Transition]) -> String {
+    transitions
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}={} ({}{})",
+                entry.step.as_str(),
+                entry.windivert,
+                entry.start_type.map_or_else(
+                    || "unknown".to_owned(),
+                    |start| match entry.raw_start_type {
+                        Some(raw) if start == crate::state::ServiceStartType::Unknown => {
+                            format!("unknown({raw})")
+                        }
+                        _ => start.as_str().to_owned(),
+                    }
+                ),
+                entry
+                    .image_path
+                    .as_deref()
+                    .map(|path| format!(",{path}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Synthetic preflight report for a dry run.
+///
+/// The rehearsal must exercise the journal and the restore gate without an
+/// SCM read: this report stands in for a machine whose foreign WinDivert
+/// driver is running from the system driver directory.
+fn dry_run_preflight(clock: &dyn TimeSource) -> PreflightReport {
+    PreflightReport {
+        windivert: ServiceObservation {
+            state: WindivertState::Running,
+            start_type: crate::state::ServiceStartType::System,
+            image_path: Some("C:\\Windows\\System32\\drivers\\WinDivert64.sys".to_owned()),
+            raw_start_type: Some(1),
+        },
+        pre_existing_install: false,
+        output_dir_exists: false,
+        install_root_exists: false,
+        data_root_exists: false,
+        adpi_service: WindivertState::Absent,
+        elevated: true,
+        ready: true,
+        not_ready_reason: None,
+        observed_unix_ms: clock.unix_ms(),
+    }
 }
 
 /// Classifies the install command output from both streams.
@@ -1622,11 +2248,26 @@ fn is_already_installed(stdout: &str, stderr: &str) -> bool {
 
 /// Returns true when one stream is an already-installed JSON document.
 fn is_already_installed_doc(text: &str) -> bool {
+    // The real CLI writes the machine-readable error document to stderr; the
+    // legacy `status` spelling is still accepted for older producers.
+    if let Some(document) = crate::cli::parse_cli_error_document(text) {
+        return document.code == "already_installed";
+    }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return false;
     };
     value.get("code").and_then(serde_json::Value::as_str) == Some("already_installed")
         || value.get("status").and_then(serde_json::Value::as_str) == Some("already_installed")
+}
+
+/// Returns ` (code)` when a failed CLI stream carries an error document.
+///
+/// The window never gates on the message text, but surfacing the stable
+/// `code` makes an evidence failure explain itself without dumping a stream.
+fn cli_error_code_suffix(stderr: &str) -> String {
+    crate::cli::parse_cli_error_document(stderr)
+        .map(|document| format!(" ({})", sanitize(&document.code)))
+        .unwrap_or_default()
 }
 
 /// Parses the install command stdout into the evidence-bound report.
@@ -1635,24 +2276,40 @@ fn is_already_installed_doc(text: &str) -> bool {
 ///
 /// Returns a precise ASCII message when the stdout is not the expected
 /// install JSON document.
-fn parse_install_report(stdout: &str) -> Result<InstallReportSummary, String> {
+pub fn parse_install_report(stdout: &str) -> Result<InstallReportSummary, String> {
     let value: serde_json::Value = serde_json::from_str(stdout)
         .map_err(|error| format!("install stdout is not JSON: {error}"))?;
     if value.get("status").and_then(serde_json::Value::as_str) != Some("installed") {
         return Err("install stdout does not report status installed".to_owned());
     }
     let field = |name: &str| {
-        value
+        let text = value
             .get(name)
             .and_then(serde_json::Value::as_str)
             .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| format!("install stdout has no usable field '{name}'"))
+            .ok_or_else(|| format!("install stdout has no usable field '{name}'"))?;
+        if !is_ascii_text(text) {
+            return Err(format!("install stdout field '{name}' is not ASCII text"));
+        }
+        Ok(text.to_owned())
     };
+    let install_root = field("install_root")?;
+    let data_root = field("data_root")?;
+    let state = field("state")?;
+    // The install contract pins a registered but stopped service; any other
+    // state means the command did more than install (or speaks a different
+    // contract), so the report is refused instead of being carried into
+    // evidence as an excuse for a running service.
+    if !install_report_state_allowed(&state) {
+        return Err(format!(
+            "install stdout reports state '{}', but install must leave the service stopped or installed",
+            sanitize(&state)
+        ));
+    }
     Ok(InstallReportSummary {
-        install_root: field("install_root")?,
-        data_root: field("data_root")?,
-        state: field("state")?,
+        install_root,
+        data_root,
+        state,
     })
 }
 
@@ -1708,14 +2365,23 @@ fn read_state(
     }
     Some(observed)
 }
+/// Appends one failure to the window's explanation. Earlier steps gate later
+/// ones with `failure.is_none()`, but cleanup (stop, uninstall, WinDivert
+/// restore and the residue read) always runs: a restore refusal or unexpected
+/// residue must never be hidden behind an earlier probe/CLI failure.
 fn set_failure(failure: &mut Option<String>, message: impl Into<String>) {
-    if failure.is_none() {
-        let message = sanitize(&message.into());
-        *failure = Some(if message.is_empty() {
-            "unspecified failure".to_owned()
-        } else {
-            message
-        });
+    let sanitized = sanitize(&message.into());
+    let message = if sanitized.is_empty() {
+        "unspecified failure".to_owned()
+    } else {
+        sanitized
+    };
+    match failure {
+        Some(existing) => {
+            existing.push_str("; ");
+            existing.push_str(&message);
+        }
+        None => *failure = Some(message),
     }
 }
 
@@ -1772,11 +2438,13 @@ mod tests {
     #[cfg(feature = "live-mode")]
     use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
     #[cfg(feature = "live-mode")]
+    use crate::controller::{ControllerIdentity, ControllerSource};
+    #[cfg(feature = "live-mode")]
     use crate::evidence::{Outcome, StagingFactory, EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE};
     use crate::hash::FileHasher;
     use crate::orchestrator::{
         preflight_document, run_preflight, validated_install_paths, ElevationCheck,
-        InstallRecordCheck, InstallRoots, PreflightError, VerifierCheck,
+        InstallRecordCheck, InstallRoots, PreflightError, ResidualEntries, VerifierCheck,
     };
     #[cfg(feature = "live-mode")]
     use crate::orchestrator::{run_live, run_live_for_test, LiveError, Ports};
@@ -1785,6 +2453,8 @@ mod tests {
     #[cfg(feature = "live-mode")]
     use crate::probe::{ProbeReport, ProbeRequest, ProbeRunner};
     use crate::spec::{Mode, WindowSpec};
+    #[cfg(feature = "live-mode")]
+    use crate::state::{RestoreAction, RestoreOutcome, StateRestorer};
     use crate::state::{ServiceObservation, StateReader, WindivertState};
     #[cfg(feature = "live-mode")]
     use crate::status::{
@@ -1860,7 +2530,7 @@ mod tests {
                 image_path: Some(
                     "C:\\\\Windows\\\\System32\\\\drivers\\\\WinDivert64.sys".to_owned(),
                 ),
-                raw_start_types: std::collections::BTreeMap::new(),
+                raw_start_type: Some(1),
             })
         }
     }
@@ -1904,6 +2574,10 @@ mod tests {
         fn inspect_roots(&self) -> Result<InstallRoots, String> {
             Ok(InstallRoots::default())
         }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Ok(ResidualEntries::default())
+        }
     }
 
     struct FailingRecord;
@@ -1915,6 +2589,10 @@ mod tests {
 
         fn inspect_roots(&self) -> Result<InstallRoots, String> {
             Err("the product root cannot be inspected".to_owned())
+        }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Err("the product root cannot be listed".to_owned())
         }
     }
 
@@ -1930,6 +2608,10 @@ mod tests {
         fn inspect_roots(&self) -> Result<InstallRoots, String> {
             Ok(self.0)
         }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Ok(ResidualEntries::default())
+        }
     }
 
     struct FailingRoots;
@@ -1942,12 +2624,138 @@ mod tests {
         fn inspect_roots(&self) -> Result<InstallRoots, String> {
             Err("the product root cannot be inspected".to_owned())
         }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Err("the product root cannot be listed".to_owned())
+        }
     }
 
     const NO_RECORD: FakeRecord = FakeRecord(false);
     const WITH_RECORD: FakeRecord = FakeRecord(true);
     #[cfg(feature = "live-mode")]
     const WALL_CLOCK: WallClock = WallClock;
+
+    /// Restorer that reports the service already matching the journal.
+    ///
+    /// Most transition tests inject an unchanged baseline; the restore gate is
+    /// covered by its own doubles below.
+    #[cfg(feature = "live-mode")]
+    struct NoopRestorer;
+
+    #[cfg(feature = "live-mode")]
+    impl StateRestorer for NoopRestorer {
+        fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+            Ok(RestoreOutcome {
+                service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                action: RestoreAction::None,
+                before: baseline.clone(),
+                after: baseline.clone(),
+                attempts: 0,
+                error: None,
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    const RESTORER: NoopRestorer = NoopRestorer;
+
+    /// Controller source that reports the staged test identity.
+    ///
+    /// The manifest commit equals the `spec()` commit so the attestation
+    /// gate passes; mismatch cases use their own doubles below.
+    #[cfg(feature = "live-mode")]
+    struct StubController;
+
+    #[cfg(feature = "live-mode")]
+    impl ControllerSource for StubController {
+        fn identity(&self) -> Result<ControllerIdentity, String> {
+            Ok(ControllerIdentity {
+                path: r"C:\Staging\adpi-window.exe".to_owned(),
+                sha256: HASH.to_owned(),
+                manifest_sha256: OTHER_HASH.to_owned(),
+                manifest_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                manifest_cli_sha256: HASH.to_owned(),
+                manifest_binary_sha256: HASH.to_owned(),
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    const STUB_CONTROLLER: StubController = StubController;
+
+    /// Restorer that refuses because the foreign service no longer matches
+    /// the journal (the phase-2 foreign-state mismatch case).
+    #[cfg(feature = "live-mode")]
+    struct RefusingRestorer;
+
+    #[cfg(feature = "live-mode")]
+    impl StateRestorer for RefusingRestorer {
+        fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+            let mut stopped = baseline.clone();
+            stopped.state = WindivertState::NotRunning;
+            let after = ServiceObservation::new(WindivertState::Absent);
+            Ok(RestoreOutcome {
+                service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                action: RestoreAction::Refused,
+                before: stopped,
+                after,
+                attempts: 0,
+                error: Some("the journaled service is no longer registered".to_owned()),
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    const REFUSING_RESTORER: RefusingRestorer = RefusingRestorer;
+
+    /// Restorer that verified-deletes a window-created service for an Absent
+    /// baseline, mirroring the production `ScmRestorer` delete path: the
+    /// pre-window journal is Absent, the window-created service is present
+    /// before cleanup and gone after it.
+    #[cfg(feature = "live-mode")]
+    struct DeletingRestorer;
+
+    #[cfg(feature = "live-mode")]
+    impl StateRestorer for DeletingRestorer {
+        fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+            assert_eq!(baseline.state, WindivertState::Absent);
+            Ok(RestoreOutcome {
+                service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                action: RestoreAction::Delete,
+                before: ServiceObservation {
+                    state: WindivertState::Running,
+                    start_type: crate::state::ServiceStartType::Manual,
+                    image_path: Some(r"C:\Program Files\AdaptiveDPI\WinDivert64.sys".to_owned()),
+                    raw_start_type: Some(3),
+                },
+                after: baseline.clone(),
+                attempts: 1,
+                error: None,
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    const DELETING_RESTORER: DeletingRestorer = DeletingRestorer;
+
+    /// Controller source whose manifest names a different commit than the
+    /// attested one: the window must refuse before any side effect.
+    #[cfg(feature = "live-mode")]
+    struct WrongCommitController;
+
+    #[cfg(feature = "live-mode")]
+    impl ControllerSource for WrongCommitController {
+        fn identity(&self) -> Result<ControllerIdentity, String> {
+            Ok(ControllerIdentity {
+                path: r"C:\Staging\adpi-window.exe".to_owned(),
+                sha256: HASH.to_owned(),
+                manifest_sha256: OTHER_HASH.to_owned(),
+                manifest_commit: "ffffffffffffffffffffffffffffffffffffffff".to_owned(),
+                manifest_cli_sha256: HASH.to_owned(),
+                manifest_binary_sha256: HASH.to_owned(),
+            })
+        }
+    }
 
     #[cfg(feature = "live-mode")]
     struct FakeCli {
@@ -1957,6 +2765,7 @@ mod tests {
         corrupt_install: bool,
         already_installed: bool,
         ok_but_already_installed: bool,
+        uninstall_preserved: Vec<String>,
     }
 
     #[cfg(feature = "live-mode")]
@@ -1964,7 +2773,7 @@ mod tests {
         "{\"status\":\"error\",\"code\":\"already_installed\",\"message\":\"service already installed\"}";
 
     const INSTALL_JSON: &str =
-        "{\"status\":\"installed\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"state\":\"running\"}";
+        "{\"status\":\"installed\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"state\":\"stopped\"}";
 
     #[cfg(feature = "live-mode")]
     impl FakeCli {
@@ -1976,6 +2785,7 @@ mod tests {
                 corrupt_install: false,
                 already_installed: false,
                 ok_but_already_installed: false,
+                uninstall_preserved: Vec::new(),
             }
         }
 
@@ -1987,6 +2797,7 @@ mod tests {
                 corrupt_install: false,
                 already_installed: false,
                 ok_but_already_installed: false,
+                uninstall_preserved: Vec::new(),
             }
         }
 
@@ -1998,6 +2809,7 @@ mod tests {
                 corrupt_install: false,
                 already_installed: false,
                 ok_but_already_installed: false,
+                uninstall_preserved: Vec::new(),
             }
         }
 
@@ -2009,6 +2821,7 @@ mod tests {
                 corrupt_install: true,
                 already_installed: false,
                 ok_but_already_installed: false,
+                uninstall_preserved: Vec::new(),
             }
         }
 
@@ -2020,6 +2833,7 @@ mod tests {
                 corrupt_install: false,
                 already_installed: true,
                 ok_but_already_installed: false,
+                uninstall_preserved: Vec::new(),
             }
         }
 
@@ -2031,6 +2845,19 @@ mod tests {
                 corrupt_install: false,
                 already_installed: false,
                 ok_but_already_installed: true,
+                uninstall_preserved: Vec::new(),
+            }
+        }
+
+        fn preserving(preserved: Vec<String>) -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                fail_at: None,
+                timeout_at: None,
+                corrupt_install: false,
+                already_installed: false,
+                ok_but_already_installed: false,
+                uninstall_preserved: preserved,
             }
         }
 
@@ -2078,10 +2905,8 @@ mod tests {
                     stderr: ALREADY_INSTALLED_JSON.to_owned(),
                 });
             }
-            Ok(CliOutcome {
-                exit_code: 0,
-                wall_ms: 1,
-                stdout: if step == CliStep::Install {
+            let stdout = match step {
+                CliStep::Install => {
                     if self.corrupt_install {
                         "not json".to_owned()
                     } else if self.ok_but_already_installed {
@@ -2089,9 +2914,31 @@ mod tests {
                     } else {
                         INSTALL_JSON.to_owned()
                     }
-                } else {
-                    String::new()
-                },
+                }
+                // The real CLI answers each lifecycle command with one
+                // machine-readable document; the fake follows that contract.
+                CliStep::Start => "{\"status\":\"ok\",\"state\":\"running\"}".to_owned(),
+                CliStep::Stop => "{\"status\":\"ok\",\"state\":\"stopped\"}".to_owned(),
+                CliStep::Uninstall => {
+                    if self.uninstall_preserved.is_empty() {
+                        "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\"}"
+                            .to_owned()
+                    } else {
+                        serde_json::json!({
+                            "status": "uninstalled",
+                            "install_root": "C:/x",
+                            "data_root": "C:/y",
+                            "preserved_files": self.uninstall_preserved,
+                        })
+                        .to_string()
+                    }
+                }
+                CliStep::Status => String::new(),
+            };
+            Ok(CliOutcome {
+                exit_code: 0,
+                wall_ms: 1,
+                stdout,
                 stderr: String::new(),
             })
         }
@@ -2272,7 +3119,8 @@ mod tests {
             state: "running".to_owned(),
             pipeline: "attached".to_owned(),
             applied: true,
-            config_version: spec.config_version,
+            config_version: spec.config_version.unwrap_or(0),
+            filter_id: spec.filter_id.clone(),
             success: 10,
             failure: 1,
             fail_open: 0,
@@ -2542,8 +3390,8 @@ mod tests {
             cli: inputs.join("adpi-cli.exe"),
             cli_sha256: HASH.to_owned(),
             command_timeout: Duration::from_secs(30),
-            config_version: 4,
-            filter_id: "filter-4".to_owned(),
+            config_version: Some(4),
+            filter_id: Some("filter-4".to_owned()),
             nonce: Some(NONCE.to_owned()),
         }
     }
@@ -3080,9 +3928,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("elevation");
         assert_eq!(error, LiveError::ElevationRequired);
@@ -3112,9 +3962,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -3155,12 +4007,12 @@ mod tests {
         let install = outcome.evidence.install.as_ref().expect("install report");
         assert_eq!(install.install_root, "C:/x");
         assert_eq!(install.data_root, "C:/y");
-        assert_eq!(install.state, "running");
+        assert_eq!(install.state, "stopped");
         let before = outcome.evidence.status_before.as_ref().expect("before");
         let after = outcome.evidence.status_after.as_ref().expect("after");
         assert!(before.is_attached() && after.is_attached());
-        assert_eq!(before.config_version, spec.config_version);
-        assert_eq!(after.config_version, spec.config_version);
+        assert_eq!(Some(before.config_version), outcome.evidence.config_version);
+        assert_eq!(Some(after.config_version), outcome.evidence.config_version);
         assert_eq!(after.success, 10);
         assert_eq!(after.queue_drops, 1);
         assert!(outcome.staging_dir.exists());
@@ -3198,9 +4050,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &clock,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -3278,9 +4132,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("initial checkpoint must be fatal");
         assert!(matches!(error, LiveError::Evidence(_)), "{error:?}");
@@ -3319,9 +4175,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live must finish cleanup");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3372,9 +4230,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live must finish cleanup");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3484,9 +4344,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         let labels = cli.labels.borrow();
@@ -3557,9 +4419,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -3596,6 +4460,159 @@ mod tests {
 
     #[cfg(feature = "live-mode")]
     #[test]
+    fn absent_baseline_with_a_verified_delete_passes() {
+        // A clean machine whose window-created service was verified and
+        // deleted: the journal runs Absent -> Absent -> Running -> Absent ->
+        // Absent and the restore record carries the Delete action.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &DELETING_RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        assert!(outcome.final_path.as_ref().expect("final").exists());
+        assert_eq!(
+            outcome.evidence.transitions[0].windivert,
+            WindivertState::Absent
+        );
+        assert_eq!(
+            outcome.evidence.transitions[2].windivert,
+            WindivertState::Running
+        );
+        assert_eq!(
+            outcome.evidence.transitions[4].windivert,
+            WindivertState::Absent
+        );
+        let restore = outcome.evidence.restore.as_ref().expect("restore record");
+        assert_eq!(restore.action, RestoreAction::Delete);
+        assert_eq!(outcome.evidence.controller_manifest_commit, spec.commit);
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn controller_manifest_commit_mismatch_fails_before_any_side_effect() {
+        // The manifest commit must equal the attested commit: a foreign
+        // manifest refuses before staging, hashing or any CLI call.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        // Preflight must succeed so the run reaches the controller
+        // attestation; the mismatch then refuses before any staging.
+        let state = SequenceState::running(1);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let controller = WrongCommitController;
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &controller,
+        };
+        let error = run_live(&spec, &ports, NONCE).expect_err("foreign manifest");
+        assert!(
+            matches!(error, LiveError::Evidence(_)),
+            "unexpected {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("does not match the reviewed commit"),
+            "{error}"
+        );
+        assert!(!output.exists(), "no staging may be created");
+        assert!(cli.calls().is_empty());
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn filter_id_expectation_without_an_observed_value_fails_closed() {
+        // The shipped status document carries no filter id: an operator
+        // expectation must fail the window, never pass silently.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let mut before = matching_doc(&spec);
+        before.filter_id = None;
+        before.counters.insert("pipeline.direct".to_owned(), 9);
+        before.counters.insert("pipeline.packets".to_owned(), 11);
+        let mut after = before.clone();
+        after.counters.insert("pipeline.direct".to_owned(), 14);
+        after.counters.insert("pipeline.packets".to_owned(), 12);
+        let status = FakeStatus::scripted(vec![Ok(before)], vec![Ok(after)]);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.expect("failure message");
+        assert!(
+            failure.contains("reports no filter id"),
+            "unexpected failure: {failure}"
+        );
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
     fn foreign_running_baseline_passes_when_unchanged() {
         // A foreign Running baseline must be returned to Running: install
         // never touches the driver service, so after_install stays Running.
@@ -3624,9 +4641,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -3661,9 +4680,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3705,9 +4726,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3744,9 +4767,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3791,9 +4816,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3836,9 +4863,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3878,9 +4907,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3916,9 +4947,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &WITH_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3959,9 +4992,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4031,9 +5066,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -4101,9 +5138,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -4175,9 +5214,11 @@ mod tests {
                 cli: &cli,
                 probe: &probe,
                 status: &status,
+                restore: &RESTORER,
                 record: &NO_RECORD,
                 clock: &WALL_CLOCK,
                 staging: &staging,
+                controller: &STUB_CONTROLLER,
             };
             let outcome = run_live(&spec, &ports, NONCE).expect("live");
             assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{label}");
@@ -4210,9 +5251,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4257,9 +5300,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4318,9 +5363,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4329,6 +5376,63 @@ mod tests {
         assert!(failure.contains("probe exited with code 1"), "{failure}");
         assert!(outcome.evidence.status_before.is_some());
         assert!(outcome.evidence.status_after.is_none());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn probe_failure_and_restore_refusal_are_both_reported() {
+        // Cleanup always runs after a failed probe. A restore refusal must
+        // not be masked by the earlier failure: the operator needs both the
+        // probe result and the WinDivert journal to recover safely.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = FakeProbe(ProbeReport {
+            exit_code: Some(1),
+            timed_out: false,
+            killed: false,
+            leftover_processes_terminated: 0,
+            active_processes_at_close: 0,
+            total_processes: 1,
+            wall_ms: 20,
+        });
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::NotRunning),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &REFUSING_RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("probe exited with code 1"), "{failure}");
+        assert!(
+            failure.contains("did not return the journaled observation"),
+            "{failure}"
+        );
+        assert!(failure.contains("; "), "failures must be joined: {failure}");
+        assert!(outcome.final_path.is_none());
         let _ = fs::remove_dir_all(output);
     }
 
@@ -4356,9 +5460,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4396,9 +5502,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4439,9 +5547,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4482,9 +5592,11 @@ mod tests {
                 cli: &cli,
                 probe: &probe,
                 status: &status,
+                restore: &RESTORER,
                 record: &NO_RECORD,
                 clock: &WALL_CLOCK,
                 staging: &staging,
+                controller: &STUB_CONTROLLER,
             };
             let outcome = run_live(&spec, &ports, NONCE).expect("live");
             assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{field}");
@@ -4681,9 +5793,11 @@ mod tests {
                 cli: &cli,
                 probe: &probe,
                 status: &status,
+                restore: &RESTORER,
                 record: &NO_RECORD,
                 clock: &WALL_CLOCK,
                 staging: &staging,
+                controller: &STUB_CONTROLLER,
             };
             let outcome = run_live(&spec, &ports, NONCE).expect("live");
             assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{baseline}");
@@ -4727,9 +5841,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4764,6 +5880,39 @@ mod tests {
         assert!(super::parse_install_report("not json").is_err());
         assert!(super::parse_install_report("{\"status\":\"error\"}").is_err());
         assert!(super::parse_install_report(INSTALL_JSON).is_ok());
+        // The install contract pins a stopped service: a report that claims
+        // the service is running (or names any other state) is not an install
+        // report this window may carry into evidence.
+        for state in ["running", "start_pending", "paused", ""] {
+            let document = serde_json::json!({
+                "status": "installed",
+                "install_root": "C:/x",
+                "data_root": "C:/y",
+                "state": state,
+            })
+            .to_string();
+            assert!(
+                super::parse_install_report(&document).is_err(),
+                "state {state:?} must be refused"
+            );
+        }
+        for state in ["stopped", "installed", "STOPPED"] {
+            let document = serde_json::json!({
+                "status": "installed",
+                "install_root": "C:/x",
+                "data_root": "C:/y",
+                "state": state,
+            })
+            .to_string();
+            assert!(
+                super::parse_install_report(&document).is_ok(),
+                "state {state:?} must be accepted"
+            );
+        }
+        assert!(super::parse_install_report(
+            "{\"status\":\"installed\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"state\":\"caf\u{e9}\"}"
+        )
+        .is_err());
     }
 
     #[cfg(feature = "live-mode")]
@@ -4788,9 +5937,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4836,9 +5987,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4861,7 +6014,6 @@ mod tests {
             Ok(WindivertState::Running),
             Ok(WindivertState::Running),
             Ok(WindivertState::Running),
-            Ok(WindivertState::Absent),
         ]);
         let hasher = FixedHasher(HASH);
         let elevation = FakeElevation(true);
@@ -4877,18 +6029,21 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &REFUSING_RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
-        assert!(outcome
-            .evidence
-            .failure
-            .as_deref()
-            .expect("failure")
-            .contains("before the window"));
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(
+            failure.contains("did not return the journaled observation"),
+            "{failure}"
+        );
+        assert!(failure.contains("journal: pre_window=running"), "{failure}");
+        assert!(failure.contains("restore=absent"), "{failure}");
         assert!(!outcome.staging_dir.join(EVIDENCE_FINAL_FILE).exists());
         let _ = fs::remove_dir_all(output);
     }
@@ -4915,9 +6070,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         let evidence_path = outcome.final_path.as_ref().expect("final evidence");
@@ -4952,9 +6109,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("existing output");
         assert!(matches!(
@@ -4964,6 +6123,711 @@ mod tests {
         assert!(error.to_string().contains("output directory"));
         assert!(cli.calls().is_empty());
         let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn observed_config_version_is_bound_and_operator_expectation_is_gated() {
+        // No operator expectation: the accepted status document supplies the
+        // evidence binding and the window passes.
+        let output = output_dir();
+        let mut window_spec = spec(output.clone());
+        window_spec.config_version = None;
+        window_spec.filter_id = None;
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let mut document = matching_doc(&window_spec);
+        document.config_version = 9;
+        let mut after = document.clone();
+        after.counters.insert("pipeline.direct".to_owned(), 14);
+        let status = FakeStatus::scripted(vec![Ok(document)], vec![Ok(after)]);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&window_spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        assert_eq!(outcome.evidence.config_version, Some(9));
+        assert_eq!(outcome.evidence.filter_id, None);
+        let _ = fs::remove_dir_all(output);
+
+        // An operator expectation that disagrees with the observed document
+        // fails closed instead of being ignored.
+        let output = output_dir();
+        let window_spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let mut document = matching_doc(&window_spec);
+        document.config_version = 9;
+        let status = FakeStatus::scripted(vec![Ok(document)], Vec::new());
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&window_spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("operator expectation 4"), "{failure}");
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn a_stopped_foreign_service_is_started_from_the_journal() {
+        // The window's stop unloads the foreign driver; the restorer starts
+        // it again and the restored observation matches the journal.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::NotRunning),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        struct StartingRestorer;
+        impl StateRestorer for StartingRestorer {
+            fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+                let mut before = baseline.clone();
+                before.state = WindivertState::NotRunning;
+                Ok(RestoreOutcome {
+                    service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                    action: RestoreAction::Start,
+                    before,
+                    after: baseline.clone(),
+                    attempts: 2,
+                    error: None,
+                })
+            }
+        }
+        let restore = StartingRestorer;
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &restore,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        let record = outcome.evidence.restore.as_ref().expect("restore record");
+        assert_eq!(record.action, RestoreAction::Start);
+        assert_eq!(record.attempts, 2);
+        assert_eq!(
+            outcome.evidence.transitions[3].windivert,
+            WindivertState::NotRunning
+        );
+        assert_eq!(
+            outcome.evidence.transitions[4].windivert,
+            WindivertState::Running
+        );
+        assert!(outcome.final_path.is_some());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn lifecycle_reports_are_checked_against_the_real_cli_contract() {
+        assert!(super::verify_state_document(
+            "{\"status\":\"ok\",\"state\":\"running\"}",
+            CliStep::Start,
+            "running"
+        )
+        .is_ok());
+        assert!(super::verify_state_document(
+            "{\"status\":\"ok\",\"state\":\"stopped\"}",
+            CliStep::Start,
+            "running"
+        )
+        .is_err());
+        assert!(super::verify_state_document("", CliStep::Stop, "stopped").is_err());
+        assert!(super::verify_state_document(
+            "{\"status\":\"error\",\"code\":\"start_timeout\"}",
+            CliStep::Start,
+            "running"
+        )
+        .is_err());
+        assert!(super::verify_uninstall_document(
+            "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\"}"
+        )
+        .is_ok());
+        assert!(super::verify_uninstall_document(
+            "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\"}"
+        )
+        .is_err());
+        // The real error document is recognized by its stable code, and the
+        // failure text carries it without parsing the message.
+        assert_eq!(
+            super::cli_error_code_suffix(
+                "{\"status\":\"error\",\"code\":\"already_installed\",\"message\":\"x\"}"
+            ),
+            " (already_installed)"
+        );
+    }
+
+    #[cfg(feature = "live-mode")]
+    struct ResiduePresent;
+
+    #[cfg(feature = "live-mode")]
+    impl InstallRecordCheck for ResiduePresent {
+        fn is_installed(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        fn inspect_roots(&self) -> Result<InstallRoots, String> {
+            Ok(InstallRoots {
+                install_root_exists: true,
+                data_root_exists: true,
+            })
+        }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Ok(ResidualEntries {
+                install_entries: vec!["foreign.dll".to_owned()],
+                data_entries: vec!["install.json".to_owned()],
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    struct ResidueEntriesPresent {
+        install_entries: Vec<String>,
+        data_entries: Vec<String>,
+    }
+
+    #[cfg(feature = "live-mode")]
+    impl InstallRecordCheck for ResidueEntriesPresent {
+        fn is_installed(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        fn inspect_roots(&self) -> Result<InstallRoots, String> {
+            Ok(InstallRoots {
+                install_root_exists: true,
+                data_root_exists: true,
+            })
+        }
+
+        fn residual_entries(&self) -> Result<ResidualEntries, String> {
+            Ok(ResidualEntries {
+                install_entries: self.install_entries.clone(),
+                data_entries: self.data_entries.clone(),
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    struct WrongCliController;
+
+    #[cfg(feature = "live-mode")]
+    impl ControllerSource for WrongCliController {
+        fn identity(&self) -> Result<ControllerIdentity, String> {
+            Ok(ControllerIdentity {
+                path: r"C:\Staging\adpi-window.exe".to_owned(),
+                sha256: HASH.to_owned(),
+                manifest_sha256: OTHER_HASH.to_owned(),
+                manifest_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                manifest_cli_sha256: OTHER_HASH.to_owned(),
+                manifest_binary_sha256: HASH.to_owned(),
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    struct WrongBinaryController;
+
+    #[cfg(feature = "live-mode")]
+    impl ControllerSource for WrongBinaryController {
+        fn identity(&self) -> Result<ControllerIdentity, String> {
+            Ok(ControllerIdentity {
+                path: r"C:\Staging\adpi-window.exe".to_owned(),
+                sha256: HASH.to_owned(),
+                manifest_sha256: OTHER_HASH.to_owned(),
+                manifest_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                manifest_cli_sha256: HASH.to_owned(),
+                manifest_binary_sha256: OTHER_HASH.to_owned(),
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_residue_absent_is_observed_and_passes() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        let cleanup = outcome.evidence.cleanup.as_ref().expect("cleanup");
+        assert!(!cleanup.record_present);
+        assert!(!cleanup.install_root_exists);
+        assert!(!cleanup.data_root_exists);
+        assert_eq!(cleanup.adpi_state, WindivertState::Absent);
+        assert!(cleanup.preserved_files.is_empty());
+        assert!(outcome.final_path.is_some());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_residue_present_fails_closed() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &ResiduePresent,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("residue"), "{failure}");
+        let cleanup = outcome.evidence.cleanup.as_ref().expect("cleanup");
+        assert!(cleanup.record_present);
+        assert!(cleanup.install_root_exists);
+        assert!(cleanup.preserved_files.is_empty());
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_preserved_files_explain_every_residue() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::preserving(vec!["foreign.dll".to_owned()]);
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &ResiduePresent,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        let cleanup = outcome.evidence.cleanup.as_ref().expect("cleanup");
+        assert_eq!(cleanup.preserved_files, vec!["foreign.dll".to_owned()]);
+        assert!(cleanup.install_root_exists && cleanup.record_present);
+        assert!(cleanup.data_root_exists);
+        assert_eq!(cleanup.adpi_state, WindivertState::Absent);
+        assert!(outcome.final_path.is_some());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_preserved_files_do_not_excuse_unexplained_residue() {
+        // A preserved name is not a wildcard: the install record alone, an
+        // absolute or traversal entry, and a missing record for a present
+        // entry all fail closed.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let cases: [(&str, Vec<String>, &dyn InstallRecordCheck); 3] = [
+            ("record only", vec!["foreign.dll".to_owned()], &WITH_RECORD),
+            (
+                "absolute entry",
+                vec!["C:\\payload\\foreign.dll".to_owned()],
+                &ResiduePresent,
+            ),
+            (
+                "traversal entry",
+                vec!["payload/../foreign.dll".to_owned()],
+                &ResiduePresent,
+            ),
+        ];
+        for (label, preserved, record) in cases {
+            let cli = FakeCli::preserving(preserved);
+            let state = SequenceState::running(5);
+            let status = FakeStatus::attached(&spec);
+            let ports = Ports {
+                hasher: &hasher,
+                state: &state,
+                adpi_state: &ABSENT_STATE,
+                elevation: &elevation,
+                verifier: &verifier,
+                cli: &cli,
+                probe: &probe,
+                status: &status,
+                restore: &RESTORER,
+                record,
+                clock: &WALL_CLOCK,
+                staging: &staging,
+                controller: &STUB_CONTROLLER,
+            };
+            let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
+            assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{label} must fail");
+            let failure = outcome.evidence.failure.as_deref().expect("failure");
+            assert!(
+                failure.contains("post-cleanup residue check failed"),
+                "{label}: {failure}"
+            );
+            assert!(failure.contains("journal:"), "{label}: {failure}");
+            assert!(outcome.final_path.is_none(), "{label}");
+            let _ = fs::remove_dir_all(&output);
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_residue_reconciliation_requires_exact_subset() {
+        // Extra residual files fail even when the preserved entry itself is
+        // observed.
+        let output = output_dir();
+        let spec1 = spec(output.clone());
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec1);
+        let record = ResidueEntriesPresent {
+            install_entries: vec!["foreign.dll".to_owned(), "extra.dll".to_owned()],
+            data_entries: vec!["install.json".to_owned()],
+        };
+        let cli = FakeCli::preserving(vec!["foreign.dll".to_owned()]);
+        let state = SequenceState::running(5);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &record,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live_for_test(&spec1, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("not in preserved_files"), "{failure}");
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(&output);
+
+        // A preserved entry missing from disk fails even when every observed
+        // entry is allowed.
+        let output2 = output_dir();
+        let spec2 = spec(output2.clone());
+        let record2 = ResidueEntriesPresent {
+            install_entries: vec!["foreign.dll".to_owned()],
+            data_entries: vec!["install.json".to_owned()],
+        };
+        let cli2 = FakeCli::preserving(vec!["foreign.dll".to_owned(), "other.dll".to_owned()]);
+        let state2 = SequenceState::running(5);
+        let status2 = FakeStatus::attached(&spec2);
+        let ports2 = Ports {
+            hasher: &hasher,
+            state: &state2,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli2,
+            probe: &probe,
+            status: &status2,
+            restore: &RESTORER,
+            record: &record2,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live_for_test(&spec2, &ports2, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(failure.contains("was not observed"), "{failure}");
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(&output2);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn post_cleanup_registered_service_fails_closed() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        // Preflight accepts the absent service; the post-cleanup re-read then
+        // sees a service that uninstall should have removed.
+        let adpi_state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::NotRunning),
+        ]);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &adpi_state,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().expect("failure");
+        assert!(
+            failure.contains("AdaptiveDPI service is 'not_running'"),
+            "{failure}"
+        );
+        assert!(failure.contains("expected absent"), "{failure}");
+        assert!(failure.contains("journal:"), "{failure}");
+        assert!(outcome.final_path.is_none());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn package_manifest_cli_mismatch_fails_before_any_side_effect() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(1);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let controller = WrongCliController;
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &controller,
+        };
+        let error = run_live(&spec, &ports, NONCE).expect_err("cli mismatch");
+        assert!(matches!(error, LiveError::Evidence(_)), "{error:?}");
+        assert!(error.to_string().contains("cli_sha256"), "{error}");
+        assert!(!output.exists());
+        assert!(cli.calls().is_empty());
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn package_manifest_binary_mismatch_fails_before_any_side_effect() {
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(1);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let controller = WrongBinaryController;
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &controller,
+        };
+        let error = run_live(&spec, &ports, NONCE).expect_err("binary mismatch");
+        assert!(matches!(error, LiveError::Evidence(_)), "{error:?}");
+        assert!(error.to_string().contains("binary_sha256"), "{error}");
+        assert!(!output.exists());
+        assert!(cli.calls().is_empty());
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn run_live_rejects_a_non_live_mode() {
+        let output = output_dir();
+        let mut dry_spec = spec(output.clone());
+        dry_spec.mode = Mode::DryRun;
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(1);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&dry_spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let error = run_live(&dry_spec, &ports, NONCE).expect_err("mode");
+        assert!(matches!(error, LiveError::LiveDisabled(_)), "{error:?}");
+        assert!(cli.calls().is_empty());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn uninstall_report_preserved_files_are_parsed() {
+        assert_eq!(
+            super::parse_uninstall_report(
+                "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\"}"
+            )
+            .expect("no preserved"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            super::parse_uninstall_report(
+                "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"preserved_files\":[\"WinDivert64.sys\"]}"
+            )
+            .expect("preserved"),
+            vec!["WinDivert64.sys".to_owned()]
+        );
+        assert!(super::parse_uninstall_report(
+            "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\",\"data_root\":\"C:/y\",\"preserved_files\":[\"\"]}"
+        )
+        .is_err());
+        assert!(super::parse_uninstall_report(
+            "{\"status\":\"uninstalled\",\"install_root\":\"C:/x\"}"
+        )
+        .is_err());
     }
 
     #[cfg(feature = "live-mode")]
@@ -4988,9 +6852,11 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
+            restore: &RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let error = run_live(&spec, &ports, "xyz").expect_err("nonce");
         assert!(matches!(error, LiveError::Evidence(_)));

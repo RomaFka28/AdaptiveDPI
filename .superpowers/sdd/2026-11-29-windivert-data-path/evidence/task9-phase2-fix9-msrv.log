@@ -1,0 +1,11 @@
+﻿cargo :     Checking adpi-win v0.1.0 (C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\task-9-phase2\crates\adpi-win)
+строка:2 знак:1
++ cargo +1.83.0 check --workspace --locked --target x86_64-pc-windows-g ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Checking ad...rates\adpi-win):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    Checking adpi-service v0.1.0 (C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\task-9-phase2\crates\adpi-service)
+    Checking adpi-window v0.1.0 (C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\task-9-phase2\crates\adpi-window)
+    Checking adpi-cli v0.1.0 (C:\Users\Roman\Desktop\AdaptiveDPI\.worktrees\task-9-phase2\crates\adpi-cli)
+    Finished `dev` profile [unoptimized] target(s) in 3.49s

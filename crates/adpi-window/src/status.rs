@@ -15,7 +15,10 @@
 //! "fail_open":..,"queue_drops":..,"strategy_switches":..,...}}}`.
 //! There is no top-level `status`, no `binary_path` and no `filter_id` in
 //! the product: the live gate checks the service name and the config version
-//! against the run inputs, while `filter_id` stays an evidence input only.
+//! against the run inputs, and an operator `--filter-id` expectation is
+//! enforced when present (a document that reports no filter id fails the
+//! expectation instead of ignoring it); `filter_id` stays bound in evidence
+//! only when the document reports one.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -58,6 +61,12 @@ pub struct StatusSnapshot {
     pub applied: bool,
     /// Configuration version the running service reports.
     pub config_version: u64,
+    /// Optional filter id reported by the status document. The shipped
+    /// AdaptiveDPI status document carries none, so this stays `None` until
+    /// the service grows the additive field; evidence binds it only when it
+    /// is observed here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_id: Option<String>,
     /// Successful handshake completions.
     pub success: u64,
     /// Failed handshake completions.
@@ -358,12 +367,18 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
             counters.insert(name.clone(), count);
         }
     }
+    let filter_id = value
+        .get("filter_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty() && is_ascii_text(text))
+        .map(str::to_owned);
     Ok(StatusSnapshot {
         service: text_field("service")?,
         state: text_field("state")?,
         pipeline: text_field("pipeline")?,
         applied,
         config_version,
+        filter_id,
         success: count_field("success")?,
         failure: count_field("failure")?,
         fail_open: count_field("fail_open")?,
@@ -433,10 +448,16 @@ mod tests {
         .to_string()
     }
 
+    /// Real `adpi-cli status --json` output captured from a live service on
+    /// 2026-11-30 (live-evidence minimal-window log, attached pipeline,
+    /// running state, config version 1). The pipe name carries a redacted
+    /// machine SID; the parser ignores that field, so every asserted value
+    /// below is byte-exact from the captured document.
+    const REAL_STATUS_FIXTURE: &str = include_str!("../tests/fixtures/real-status-20261130.json");
+
     #[test]
     fn parses_a_document_captured_from_the_real_cli_status_shape() {
-        let snapshot =
-            parse_status_document(&real_status_stdout("attached", 7)).expect("real shape");
+        let snapshot = parse_status_document(REAL_STATUS_FIXTURE).expect("real shape");
         assert_eq!(snapshot.service, STATUS_SERVICE_NAME);
         assert_eq!(snapshot.service, "AdaptiveDPI");
         assert_eq!(snapshot.state, "running");
@@ -444,17 +465,17 @@ mod tests {
         assert!(snapshot.applied);
         assert!(snapshot.is_attached());
         assert!(snapshot.is_ready());
-        assert_eq!(snapshot.config_version, 7);
-        assert_eq!(snapshot.success, 10);
-        assert_eq!(snapshot.failure, 1);
-        assert_eq!(snapshot.fail_open, 2);
-        assert_eq!(snapshot.queue_drops, 3);
+        assert_eq!(snapshot.config_version, 1);
+        assert_eq!(snapshot.success, 0);
+        assert_eq!(snapshot.failure, 0);
+        assert_eq!(snapshot.fail_open, 0);
+        assert_eq!(snapshot.queue_drops, 0);
         assert_eq!(snapshot.strategy_switches, 0);
         assert_eq!(snapshot.counter("pipeline.direct"), 9);
         // Untouched counters are absent from the real document and read as
         // zero instead of failing the parse.
         assert_eq!(snapshot.counter("pipeline.injected"), 0);
-        assert_eq!(snapshot.counter("pipeline.packets"), 11);
+        assert_eq!(snapshot.counter("pipeline.packets"), 9);
         assert_eq!(snapshot.counter("missing"), 0);
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "adpi-window"
-description = "Phase-1 live window orchestrator for AdaptiveDPI"
+description = "Live window orchestrator for AdaptiveDPI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,6 +24,10 @@ test = false
 
 [[test]]
 name = "grandchild_containment"
+required-features = ["live-mode"]
+
+[[test]]
+name = "dry_run"
 required-features = ["live-mode"]
 
 [dependencies]

@@ -104,8 +104,24 @@ jobs:
       # regression it powers has to run in this job to keep its coverage.
       - name: Run gated job-object containment tests
         run: cargo test -p adpi-window --features live-mode --test grandchild_containment --locked
+      # Both CLI contract tests find adpi-cli.exe next to their test
+      # executable. A clean runner has no such binary, so build the CLI for
+      # the same target the tests use (pinned in .cargo/config.toml) before
+      # either contract test executes.
+      - name: Build real adpi-cli for the contract tests
+        run: cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu
       - name: Run feature-gated CLI contract tests
         run: cargo test -p adpi-window --features live-mode --test cli_contract --locked
+      - name: Run live-mode dry-run rehearsal test
+        run: cargo test -p adpi-window --features live-mode --test dry_run --locked
+      # Hosted runners are elevated, so this test's real-CLI admin_required
+      # refusal self-skips with an explicit message. The refusal document
+      # contract is still covered on every run without elevation by the
+      # adpi-cli unit test lifecycle_refusals_keep_the_error_document_contract;
+      # set ADPI_CONTRACT_REQUIRE_UNELEVATED=1 on a de-elevated runner to turn
+      # the skip into a failure.
+      - name: Run feature-gated CLI lifecycle contract tests
+        run: cargo test -p adpi-window --features live-mode --test adpi_cli_contract --locked
       - name: Reject live-mode in a release build
         shell: pwsh
         run: |

@@ -341,8 +341,9 @@ content) относятся к разным наблюдениям и не пр�
 
 ### 5.1 Baseline (AdaptiveDPI выключен)
 
-1. Убедиться, что служба AdaptiveDPI остановлена: `sc.exe query AdaptiveDPI`
-   показывает `STOPPED` (или служба не установлена).
+1. Убедиться, что служба AdaptiveDPI отсутствует: `sc.exe query AdaptiveDPI`
+   сообщает «служба не установлена» (контракт окна требует отсутствия;
+   `STOPPED` для окна — неготовое состояние, см. maintenance-window §2.2).
 2. Зафиксировать UTC-время начала фазы.
 3. Для каждой цели: открыть URL в новой вкладке, дождаться завершения навигации,
    определить статус, записать строку evidence, закрыть вкладку.
@@ -475,8 +476,10 @@ operator=<имя/роль> recorded_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
 1. Контрольный `ping` или HTTPS не проходит два раза подряд.
 2. `adaptive` падает на двух и более целях, где `baseline` был `pass`.
 3. Браузер показывает ошибку сертификата, подмену страницы или captive portal.
-4. Служба AdaptiveDPI не остановилась за 30 секунд или `sc.exe query` показывает
-   промежуточное состояние.
+4. Служба AdaptiveDPI не вернулась к отсутствию после окна за 30 секунд
+   (`sc.exe query` всё ещё показывает службу) или показывает промежуточное
+   состояние. Контракт окна требует отсутствия службы после pass-окна
+   (см. maintenance-window §7); `STOPPED` — признак не-pass окна, а не успеха.
 5. Растут queue drops, CPU занят на 100% дольше минуты, появляются BSOD/зависания.
 6. Потеряна связь с владельцем или истекло согласованное окно.
 
@@ -488,7 +491,8 @@ operator=<имя/роль> recorded_at_utc=<YYYY-MM-DDTHH:MM:SSZ>
 
 ## 8. Post-run
 
-- Вернуть исходное состояние: AdaptiveDPI остановлен, zapret работает.
+- Вернуть исходное состояние: AdaptiveDPI не установлен (контракт окна §7),
+  zapret работает.
 - Повторить `ping` и HTTPS-контроль, записать результат.
 - Проверить `git status --short`: `config/` не изменён.
 - Заполнить отчёт: что выполнено, что `not_run`, что BLOCKED.
@@ -593,8 +597,9 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
 1. Pre-check и кандидат. Из корня репозитория прогнать pre-check раздела 2,
    подтвердить чистый `git status --short`. Зафиксировать полный SHA:
    `$candidate = (git rev-parse HEAD).Trim()` и записать его в отчёт.
-2. Исходное состояние. AdaptiveDPI остановлен (`sc.exe query AdaptiveDPI` даёт
-   STOPPED либо служба не установлена); zapret работает как обычно (записать
+2. Исходное состояние. AdaptiveDPI не установлен (`sc.exe query AdaptiveDPI`
+   сообщает «служба не установлена»; `STOPPED` для окна — неготовое состояние,
+   см. maintenance-window §2.2); zapret работает как обычно (записать
    `zapret_before=working` в provenance 10.6).
 3. Control baseline (фаза `baseline`, AdaptiveDPI выключен). Выполнить HTTPS-
    проверку вне allowlist Task 10 **тем же запросом, что и ignored-гейт**
@@ -659,9 +664,14 @@ SHA нельзя сравнить с HEAD. На гейте обязателен 
    (измерить их нечем: служба остановлена) — гейт такой JSON отклоняет как
    incomplete/BLOCKED. Завершённый pass-шаг с любым положительным delta всё
    равно даёт `metrics_unavailable`/BLOCKED, и гейт такой JSON не примет.
-4. Вход в согласованное окно Task 9. Применить `config_version` и `filter_id`
-   из approval, запустить службу AdaptiveDPI; `sc.exe query AdaptiveDPI`
-   должен дать RUNNING. Если окно не открыто владельцем — шаг `not_run` и
+4. Вход в согласованное окно Task 9. `config_version` и `filter_id` из approval —
+   только ожидания оператора (`--config-version`/`--filter-id` окна): контракт
+   связывает версию и filter id, наблюдаемые в `adpi-cli status --json`, и падает
+   fail-closed при расхождении; значения approval не применяются к службе и не
+   выдаются за наблюдаемые. Службу запускает само окно (`adpi-cli start` внутри
+   контроллера); вручную `sc.exe start` не выполняется. `RUNNING` проверяется по
+   status-документу окна (`pipeline=attached`, `state=running`, `applied=true`),
+   а не по `sc.exe query`. Если окно не открыто владельцем — шаг `not_run` и
    прогон не продолжается.
 5. Status pipeline attached и захват provenance. До первого journey выполнить
    `adpi-cli status --json`, убедиться, что в выводе есть pipeline и
@@ -891,8 +901,8 @@ Remove-Item Env:ADPI_LIVE_SITE_MATRIX, Env:ADPI_LIVE_JOURNEYS, Env:ADPI_SOAK_SEC
    проход.
 10. Rollback. Согласованное окно Task 14 закрывается в конце шага 9; этот шаг
     выполняется после закрытия и не даёт измерений. Если драйвер был активен,
-    вернуть исходное состояние по maintenance-window.md: служба остановлена,
-    zapret работает (записать `zapret_after=<working|restored>` в provenance
+    вернуть исходное состояние по maintenance-window.md: служба отсутствует
+    (контракт окна §7), zapret работает (записать `zapret_after=<working|restored>` в provenance
     10.6), control повторён, UTC записан. Проверить
     `git status --short`: `config/` не изменён.
 

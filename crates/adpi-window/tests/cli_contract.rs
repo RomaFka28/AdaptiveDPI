@@ -102,15 +102,16 @@ fn invalid_mode_exits_two() {
     let output = binary().args(["--mode", "banana"]).output().expect("run");
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).expect("utf-8");
-    assert!(stderr.contains("must be 'preflight' or 'live'"));
+    assert!(stderr.contains("must be 'preflight', 'live' or 'dry-run'"));
 }
 
+#[cfg(not(feature = "live-mode"))]
 #[test]
 fn live_mode_fails_closed_before_any_side_effect() {
-    // `--mode live` is disabled until phase 2: the binary must reject it at
-    // parse time with exit 2, so no install/start/status/probe/stop/uninstall
-    // call can occur in any build. The debug-only opt-in is removed here, so
-    // this is the release behavior too.
+    // The packaging binary must reject `--mode live` at parse time with
+    // exit 2, so no install/start/status/probe/stop/uninstall call can occur.
+    // The opt-in variable is removed here, so this is the release behavior
+    // too.
     let dir = std::env::temp_dir().join(format!("adpi-window-live-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temporary directory");
     let output = binary()
@@ -121,7 +122,7 @@ fn live_mode_fails_closed_before_any_side_effect() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).expect("utf-8");
     assert!(
-        stderr.contains("live mode is disabled until phase 2; preflight only"),
+        stderr.contains("live mode requires the live-window build"),
         "{stderr}"
     );
     assert!(!dir.join("out").exists());
@@ -144,7 +145,55 @@ fn live_mode_cannot_be_enabled_by_the_environment_in_a_packaged_build() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).expect("utf-8");
     assert!(
-        stderr.contains("live mode is disabled until phase 2; preflight only"),
+        stderr.contains("live mode requires the live-window build"),
+        "{stderr}"
+    );
+    assert!(!dir.join("out").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A live-window build is capable but still non-default: without the
+/// per-run opt-in, `--mode live` stops at parse with exit 2 and no side
+/// effect.
+#[cfg(feature = "live-mode")]
+#[test]
+fn live_build_requires_the_per_run_opt_in() {
+    let dir = std::env::temp_dir().join(format!("adpi-window-live-optin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let output = binary()
+        .args(live_args(&dir))
+        .env_remove("ADPI_WINDOW_ALLOW_LIVE")
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("utf-8");
+    assert!(stderr.contains("ADPI_WINDOW_ALLOW_LIVE=1"), "{stderr}");
+    assert!(!dir.join("out").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A packaging build rejects the dry run exactly like live: exit 2 with the
+/// same precise message, before any file, hash or child process.
+#[cfg(not(feature = "live-mode"))]
+#[test]
+fn dry_run_fails_closed_in_a_packaged_build() {
+    let dir = std::env::temp_dir().join(format!("adpi-window-dry-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temporary directory");
+    let mut args = live_args(&dir);
+    let mode = args
+        .iter()
+        .position(|arg| arg == "live")
+        .expect("mode value");
+    args[mode] = "dry-run".to_owned();
+    let output = binary()
+        .args(&args)
+        .env("ADPI_WINDOW_ALLOW_LIVE", "1")
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("utf-8");
+    assert!(
+        stderr.contains("live mode requires the live-window build"),
         "{stderr}"
     );
     assert!(!dir.join("out").exists());

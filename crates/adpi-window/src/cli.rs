@@ -63,6 +63,48 @@ impl fmt::Display for CliStep {
     }
 }
 
+/// One machine-readable `adpi-cli` error document from stderr.
+///
+/// The real CLI prints exactly one compact JSON document to stderr with
+/// `--json` (`{"status":"error","code":"...","message":"..."}`) and exits 1;
+/// usage errors exit 2. The window never parses error text: it reads the
+/// stable `code` field, so a changed message cannot change the decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliErrorDocument {
+    /// Always `error`.
+    pub status: String,
+    /// Stable machine-readable error code.
+    pub code: String,
+    /// Human-readable message.
+    pub message: String,
+}
+
+/// Parses one CLI stderr error document.
+///
+/// Returns `None` for plain text, a status document or a malformed document,
+/// so a caller never mistakes a success document for an error code. Any
+/// surrounding whitespace and a trailing newline are accepted because the
+/// CLI terminates every stream with one newline.
+#[must_use]
+pub fn parse_cli_error_document(text: &str) -> Option<CliErrorDocument> {
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    if value.get("status").and_then(serde_json::Value::as_str) != Some("error") {
+        return None;
+    }
+    let field = |name: &str| {
+        value
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    Some(CliErrorDocument {
+        status: "error".to_owned(),
+        code: field("code")?,
+        message: field("message")?,
+    })
+}
+
 /// Environment variable carrying the verified WinDivert package to install.
 pub const WINDIVERT_PACKAGE_ENV: &str = "ADPI_WINDIVERT_PACKAGE";
 
@@ -462,6 +504,39 @@ fn drain_capped(pipe: Option<impl Read + Send + 'static>) -> String {
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::parse_cli_error_document;
+
+    #[test]
+    fn the_real_error_document_shape_is_parsed() {
+        let document = parse_cli_error_document(
+            "{\"status\":\"error\",\"code\":\"transport_closed\",\"message\":\"IPC transport is closed\"}\n",
+        )
+        .expect("real error shape");
+        assert_eq!(document.status, "error");
+        assert_eq!(document.code, "transport_closed");
+        assert!(document.message.contains("transport is closed"));
+    }
+
+    #[test]
+    fn non_error_documents_and_plain_text_are_not_error_codes() {
+        for text in [
+            "IPC transport is closed: the AdaptiveDPI service is not reachable",
+            "{\"status\":\"ok\",\"state\":\"running\"}",
+            "{\"status\":\"installed\",\"install_root\":\"C:/x\"}",
+            "{\"status\":\"error\",\"message\":\"no code\"}",
+            "{\"status\":\"error\",\"code\":\"x\"}",
+            "not json",
+        ] {
+            assert!(
+                parse_cli_error_document(text).is_none(),
+                "unexpected error document for {text:?}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, windows))]
