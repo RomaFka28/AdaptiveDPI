@@ -18,6 +18,7 @@ pub struct FakeTlsProfile {
     ttl: u8,
     repeats: u8,
     seq_offset: u32,
+    split_at: usize,
 }
 
 impl FakeTlsProfile {
@@ -71,6 +72,24 @@ impl FakeTlsProfile {
         repeats: u8,
         seq_offset: u32,
     ) -> Result<Self, ProfileError> {
+        Self::with_split(sni, ttl, repeats, seq_offset, 0)
+    }
+
+    /// Создаёт профиль с повторами, сдвигом sequence и разделением реального
+    /// ClientHello (fake + split).
+    ///
+    /// `split_at` = 0 означает, что реальный сегмент уходит целиком.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку для недопустимых TTL, повторов, сдвига и смещения.
+    pub fn with_split(
+        sni: DomainName,
+        ttl: u8,
+        repeats: u8,
+        seq_offset: u32,
+        split_at: usize,
+    ) -> Result<Self, ProfileError> {
         if ttl == 0 {
             return Err(ProfileError::ZeroTtl);
         }
@@ -86,11 +105,15 @@ impl FakeTlsProfile {
         if seq_offset > Self::MAX_SEQ_OFFSET {
             return Err(ProfileError::SeqOffsetTooLarge);
         }
+        if split_at > crate::tls_record_split::TlsRecordSplitProfile::MAX_SPLIT_AT {
+            return Err(ProfileError::SplitTooLarge);
+        }
         Ok(Self {
             sni,
             ttl,
             repeats,
             seq_offset,
+            split_at,
         })
     }
 
@@ -102,6 +125,7 @@ impl FakeTlsProfile {
             ttl: Self::DEFAULT_TTL,
             repeats: 1,
             seq_offset: 0,
+            split_at: 0,
         }
     }
 
@@ -127,6 +151,12 @@ impl FakeTlsProfile {
     #[must_use]
     pub const fn seq_offset(&self) -> u32 {
         self.seq_offset
+    }
+
+    /// Возвращает смещение разделения реального ClientHello (0 — не делить).
+    #[must_use]
+    pub const fn split_at(&self) -> usize {
+        self.split_at
     }
 }
 
@@ -160,7 +190,17 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         return TransformPlan::direct_view(packet);
     };
 
-    let mut plan = TransformPlan::direct_view(packet);
+    // fake,fakedsplit: the decoy is useful only when the real ClientHello is
+    // also fragmented; some DPI reassembles the flow and would otherwise see
+    // the blocked SNI unchanged.
+    let mut plan = if profile.split_at() == 0 {
+        TransformPlan::direct_view(packet)
+    } else {
+        match crate::tls_record_split::TlsRecordSplitProfile::new(profile.split_at()) {
+            Ok(split) => crate::tls_record_split::apply(&split, packet),
+            Err(_) => TransformPlan::direct_view(packet),
+        }
+    };
     for _ in 0..profile.repeats() {
         plan.fake_packets
             .push(plan::fake(bytes.clone(), packet.addr().with_impostor(true)));

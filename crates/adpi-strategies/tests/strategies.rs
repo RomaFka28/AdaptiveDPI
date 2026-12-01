@@ -525,6 +525,41 @@ fn fake_tls_with_seq_offset_repeats_and_keeps_ttl() {
 }
 
 #[test]
+fn fake_tls_with_split_fragments_the_real_client_hello() {
+    let payload = client_hello("www.youtube.com");
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+
+    let strategy = Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_split(
+                DomainName::parse("www.google.com").expect("domain"),
+                8,
+                6,
+                1000,
+                1,
+            )
+            .expect("profile"),
+        ),
+    );
+    let plan = strategy.apply(&view);
+
+    assert_eq!(plan.fake_packets.len(), 6);
+    assert_eq!(plan.outputs.len(), 2);
+    let first = PacketView::parse(&plan.outputs[0].bytes, &plan.outputs[0].address)
+        .expect("first output parses");
+    let second = PacketView::parse(&plan.outputs[1].bytes, &plan.outputs[1].address)
+        .expect("second output parses");
+    assert_eq!(first.tcp().expect("tcp").header.seq, SEQ);
+    assert_eq!(
+        second.tcp().expect("tcp").header.seq,
+        SEQ.wrapping_add(6),
+        "the split lands after the five-byte record header and one byte"
+    );
+}
+
+#[test]
 fn fake_tls_preserves_ip_and_tcp_options() {
     let payload = client_hello("youtube.com");
     // ACK-only input proves the fake forces PSH|ACK instead of copying the

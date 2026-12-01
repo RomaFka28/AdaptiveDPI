@@ -432,6 +432,14 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         },
         required: false,
     },
+    ParameterSpec {
+        name: "split_offset",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: TLS_SPLIT_OFFSET_USEFUL_MAX,
+        },
+        required: false,
+    },
 ];
 
 const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {

@@ -1633,6 +1633,7 @@ fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
             let ttl = u8_parameter(config, "ttl")?;
             let repeats = optional_integer_parameter(config, "repeats")?.unwrap_or(1);
             let seq_offset = optional_integer_parameter(config, "seq_offset")?.unwrap_or(0);
+            let split_at = optional_integer_parameter(config, "split_offset")?.unwrap_or(0);
             let repeats = u8::try_from(repeats).map_err(|_| {
                 policy_error(format!(
                     "strategy {} parameter repeats does not fit a byte",
@@ -1645,7 +1646,13 @@ fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
                     config.id
                 ))
             })?;
-            Strategy::fake_tls_with_fooling(config.id.clone(), host, ttl, repeats, seq_offset)
+            let split_at = usize::try_from(split_at).map_err(|_| {
+                policy_error(format!(
+                    "strategy {} parameter split_offset does not fit the platform size",
+                    config.id
+                ))
+            })?;
+            Strategy::fake_tls_full(config.id.clone(), host, ttl, repeats, seq_offset, split_at)
                 .map_err(|error| profile_error(config, error))
         }
         "direct" => Ok(Strategy::direct()),

@@ -151,9 +151,27 @@ impl Strategy {
         repeats: u8,
         seq_offset: u32,
     ) -> Result<Self, ProfileError> {
+        Self::fake_tls_full(id, sni, ttl, repeats, seq_offset, 0)
+    }
+
+    /// Создаёт стратегию fake TLS с повторами, сдвигом sequence и разделением.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку профиля для недопустимых параметров.
+    pub fn fake_tls_full(
+        id: StrategyId,
+        sni: adpi_model::DomainName,
+        ttl: u8,
+        repeats: u8,
+        seq_offset: u32,
+        split_at: usize,
+    ) -> Result<Self, ProfileError> {
         Ok(Self::new(
             id,
-            StrategyProfile::FakeTls(FakeTlsProfile::with_fooling(sni, ttl, repeats, seq_offset)?),
+            StrategyProfile::FakeTls(FakeTlsProfile::with_split(
+                sni, ttl, repeats, seq_offset, split_at,
+            )?),
         ))
     }
 
