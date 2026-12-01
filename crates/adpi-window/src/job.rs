@@ -160,6 +160,7 @@ pub fn run_probe(command: &ProbeCommand, timeout: Duration) -> Result<ProbeOutco
     let timed_out = wait == WAIT_TIMEOUT;
     let mut problems: Option<JobError> = None;
     let mut leftover = 0u32;
+    let mut status: Option<std::process::ExitStatus> = None;
 
     if wait != WAIT_OBJECT_0 && !timed_out {
         problems = Some(JobError::new(format!(
@@ -170,15 +171,29 @@ pub fn run_probe(command: &ProbeCommand, timeout: Duration) -> Result<ProbeOutco
             problems = Some(error);
         }
     } else {
-        match job.accounting() {
-            Ok(accounting) if accounting.ActiveProcesses > 0 => {
-                leftover = accounting.ActiveProcesses;
-                if let Err(error) = job.terminate() {
-                    problems = Some(error);
-                }
+        // Reap the direct child before accounting for leftovers: the job
+        // keeps counting a signaled process until it is reaped, so on a slow
+        // runner the finished child itself looks like a leftover.
+        match child.wait() {
+            Ok(observed) => status = Some(observed),
+            Err(error) => {
+                problems = Some(JobError::new(format!(
+                    "cannot reap probe '{}': {error}",
+                    display_path(&command.program)
+                )));
             }
-            Ok(_) => {}
-            Err(error) => problems = Some(error),
+        }
+        if problems.is_none() {
+            match job.accounting() {
+                Ok(accounting) if accounting.ActiveProcesses > 0 => {
+                    leftover = accounting.ActiveProcesses;
+                    if let Err(error) = job.terminate() {
+                        problems = Some(error);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => problems = Some(error),
+            }
         }
     }
 
@@ -191,16 +206,18 @@ pub fn run_probe(command: &ProbeCommand, timeout: Duration) -> Result<ProbeOutco
     let accounting = job.accounting().ok();
     job.close();
 
-    let status = child.wait();
     if let Some(error) = problems {
         return Err(error);
     }
-    let status = status.map_err(|error| {
-        JobError::new(format!(
-            "cannot reap probe '{}': {error}",
-            display_path(&command.program)
-        ))
-    })?;
+    let status = match status {
+        Some(status) => status,
+        None => child.wait().map_err(|error| {
+            JobError::new(format!(
+                "cannot reap probe '{}': {error}",
+                display_path(&command.program)
+            ))
+        })?,
+    };
 
     Ok(ProbeOutcome {
         exit_code: status.code(),

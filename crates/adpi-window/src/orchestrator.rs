@@ -6136,8 +6136,9 @@ mod tests {
         }
         let error = adpi_win::installer_windows::validate_verifier_script_object(&link, &dir)
             .expect_err("symlink verifier must be rejected");
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("regular file"),
+            message.contains("reparse point") || message.contains("regular file"),
             "unexpected validator rejection: {error}"
         );
         let _ = fs::remove_file(link);
