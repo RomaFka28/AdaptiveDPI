@@ -78,382 +78,123 @@ release gate остаётся открытым.
 - [ ] Владелец подтвердил, что установка/удаление драйвера и службы в это окно
       либо разрешены, либо запрещены (нужное подчеркнуть).
 
-## 2. Pre-window: только чтение
+## 2. Preflight: только чтение (phase 1)
 
-Выполняется до окна и в T0. Команды ничего не меняют:
+Preflight — единственный режим, который эта ветка может исполнить из репозитория.
+Он только читает состояние и печатает в stdout ровно один JSON-документ: проверяет
+закреплённые хеши, официальный trust anchor ZIP, защищённое расположение
+пакета/CLI/верификатора/зонда, валидность трёх TOML, отсутствие остатков продукта
+и службы AdaptiveDPI, а также свежесть `--output-dir`. Preflight не выполняет
+install, start, status-опрос, probe, stop или uninstall; он не загружает драйвер,
+не меняет SCM, сеть и файлы (`--output-dir` не создаётся). `--mode live`
+отклоняется разбором с exit 2 до хеширования и любых вызовов. Полная живая
+процедура и сценарий стейджинга окна поставляются с фазой 2 (ветка
+`feature/task-9-phase2`, её `docs/testing/maintenance-window.md`); в этой ветке
+их нет, поэтому ниже — только требования к пакету и вызов read-only preflight.
 
-```powershell
-sc.exe query AdaptiveDPI
-sc.exe query WinDivert
-sc.exe query state= all | findstr /I "<ZAPRET_SERVICE>"
-ping -n 4 1.1.1.1
-curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
-```
+### 2.1 Требование к пакету (без рецепта)
 
-Ожидается:
+Пакет подготавливает администратор в отдельном защищённом каталоге вне
+репозитория и вне `%ProgramFiles%\AdaptiveDPI` и `%ProgramData%\AdaptiveDPI`.
+В каталоге CLI должны лежать `adpi-cli.exe`, `adpi-service.exe`,
+`service.toml`, `domains.toml`, `strategies.toml` и
+`verify-windivert-package.ps1`. Верификатор — обычный файл под каталогом
+CLI: `--windivert-verifier-root` обязан быть тем же каталогом, что и `--cli`,
+а `--binary` — `adpi-service.exe` из этого каталога.
 
-- elevation фиксируется документом preflight (§2.2, поле `elevated`):
-  это read-only проба, а не предусловие — принадлежность к группе
-  администраторов отдельной проверкой не требуется;
-- `AdaptiveDPI` отсутствует: это требование стадии preflight (раздел 2.2).
-  Существующая служба, включая `STOPPED`, фиксируется как BLOCKED и даёт
-  `ready=false`; не путать с требованием «служба должна быть остановлена»
-  из phase 2;
-- `WinDivert` — состояние драйвера до окна, его нужно сравнить после;
-- `ping` без потерь, HTTPS возвращает `200` (допустим другой 2xx/3xx);
-- состояние zapret записано дословно.
+Каталог пакета и все его предки обязаны иметь владельца SYSTEM (`S-1-5-18`),
+Administrators (`S-1-5-32-544`) или TrustedInstaller
+(`S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`) и DACL,
+не дающий записи неадминистраторам. Проверяются и владелец, и DACL, а не только
+читаемость; пакет, созданный не-elevated пользователем, отклоняется с exit 3.
+Способ создания каталога и применения ACL определяет сценарий стейджинга фазы 2:
+здесь не воспроизводятся команды и не утверждается, что phase 1 их исполняет.
 
-`sc.exe start WinDivert` и любые команды, меняющие состояние драйвера, до
-разрешения не выполняются.
+Размещение пакета под `C:\ProgramData` не проходит проверку защищённого каталога
+Task 15 (`BUILTIN\Users` там имеет write-ACE) и даёт exit 3, а не ready. Пакет
+напрямую в `%ProgramFiles%\AdaptiveDPI` или `%ProgramData%\AdaptiveDPI`
+дополнительно делает `ready=false` и exit 6: это корни продукта, которые до окна
+обязаны отсутствовать, и установщик отклоняет такой остаток даже при верных хешах.
 
-## 2.1 Подготовка (до окна, запись)
+### 2.2 Как запустить
 
-Эти шаги меняют рабочее дерево и выполняются заранее, не в окне:
-
-```powershell
-cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu
-cargo build -p adpi-service --locked --target x86_64-pc-windows-gnu
-cargo build -p adpi-window --locked
-cargo test -p adpi-win --test filter
-git diff --exit-code -- config/
-```
-
-`adpi-window` собирается **без** `--features live-mode`: live закрыт до
-фазы 2, а release-сборка с этим feature отклоняется на этапе компиляции.
-Бинарь запускается из discoverable checkout: корень репозитория ищется по
-рабочему каталогу и по пути исполняемого файла; вне чекаута разбор
-аргументов отказывает с exit 2. В журнал записываются путь к исполняемому `adpi-window.exe`, его SHA-256
-и коммит: доказательством считается бинарь, который реально исполняется
-в окне — подготовленный `live\bin\adpi-window.exe` (стейджинг
-`C:\Program Files\AdaptiveDPI-window\bin`), а не промежуточный
-`target\debug\adpi-window.exe` из шага сборки.
-
-Размещение пакета окна: каталог пакета собирается вне корней продукта —
-например `C:\Program Files\AdaptiveDPI-window\<id>` (строго не
-`%ProgramFiles%\AdaptiveDPI` и не `%ProgramData%\AdaptiveDPI`: оба корня
-продукта обязаны оставаться отсутствующими, иначе preflight даёт
-`ready=false` и exit 6, а окно не начинается). Раскладка пакета:
-`adpi-cli.exe`, `adpi-service.exe` (оба — свежие артефакты `cargo build`
-выше, stale exe от старой сборки не упаковывается), `service.toml`,
-`domains.toml`, `strategies.toml` и `verify-windivert-package.ps1`
-(flat asset из `scripts/release.ps1`; при ручной сборке — обычная копия
-скрипта из чекаута, которую защищает вместе со всем каталогом пакета шаг §2.2,
-а не готовая `защищённая копия`). `--cli` указывает на `adpi-cli.exe` внутри пакета, `--binary` —
-на `adpi-service.exe` в том же каталоге, `--windivert-verifier-root` — на
-тот же каталог. Каталог пакета обязан лежать в admin-protected
-расположении (владелец SYSTEM/Administrators/TrustedInstaller, запись
-только у них; проверяются и все предки): пакет под `%LOCALAPPDATA%`
-отклоняется preflight с exit 3.
-
-В журнал записываются: пути к `adpi-cli.exe` и `adpi-service.exe` пакета,
-вывод фильтр-теста и точная строка production-фильтра. Сборка бинаря не
-устанавливает службу: установка выполняется отдельно `adpi-cli install` из
-каталога пакета и только после подтверждения владельца, иначе окно не
-начинается. Внутри окна `cargo build` и `cargo test` не запускаются.
-
-## 2.2 Проверка adpi-window preflight (скоуп 07:00 — только preflight)
-
-Окно 07:00 запускает только стадию preflight бинаря `adpi-window`
-(режим по умолчанию; `--mode live` отклоняется разбором аргументов с exit 2
-до хеширования, staging, проверки elevation и любых вызовов — live закрыт до
-фазы 2, двух чистых ревью и окна с присутствующим владельцем). Ручная
-SCM-последовательность раздела 2 (`sc.exe query AdaptiveDPI` с ожиданием
-отсутствия службы) для стадии preflight ЗАМЕНЕНА вызовом ниже и больше не
-применяется: preflight требует ОТСУТСТВИЯ службы `AdaptiveDPI`
-(существующая служба даёт `ready=false` и exit 6), а не её остановленного
-состояния.
-
-Точный вызов (флаг или переменная `ADPI_WINDOW_*`; конфликтующая пара —
-ошибка; неизвестная переменная с префиксом `ADPI_WINDOW_` — ошибка;
-`--probe-arg` повторяется, либо задаётся через `ADPI_WINDOW_PROBE_ARGS`
-по одному аргументу на строку):
-
-Команда выполняется из корня репозитория `C:\Users\Roman\Desktop\AdaptiveDPI`
-(бинарь находит чекаут по рабочему каталогу), с явным путём к подготовленному
-исполняемому файлу `C:\Users\Roman\Desktop\AdaptiveDPI\live\bin\adpi-window.exe`, а не
-по PATH и не из `target\debug`. Штатный `live\run-window.ps1` запускает из
-того же корня скопированный `C:\Program Files\AdaptiveDPI-window\bin\adpi-window.exe`.
+Из elevated-оболочки, из корня репозитория `C:\Users\Roman\Desktop\AdaptiveDPI`:
+корень находится по рабочему каталогу, все пути — абсолютные ASCII вне
+репозитория, `--output-dir` ещё не существует, но его родитель существует.
+Контроллер — `adpi-window.exe`, собранный из рецензированного коммита; запускать
+именно этот файл (не по PATH и не `target\debug`), его путь и SHA-256 записать в
+журнал. `elevated` в документе — отчёт read-only пробы, а не условие ready;
+elevated-шелл нужен, чтобы прочитать защищённый пакет. Зонд — системный
+`C:\Windows\System32\curl.exe` с зафиксированным SHA-256 и явными аргументами;
+`--probe-arg` повторяется (или задаётся через `ADPI_WINDOW_PROBE_ARGS`, по одному
+аргументу на строку). Конфликт флага и переменной, неизвестная переменная
+`ADPI_WINDOW_*` и путь внутри репозитория — exit 2.
 
 ```powershell
-& 'C:\Users\Roman\Desktop\AdaptiveDPI\live\bin\adpi-window.exe' --mode preflight `
+& '<abs pinned adpi-window.exe>' --mode preflight `
   --window-id <token> --commit <40 hex> `
-  --binary <abs adpi-service.exe> --binary-sha256 <64 hex> `
+  --binary <pkg>\adpi-service.exe --binary-sha256 <64 hex> `
   --windivert-zip <abs WinDivert.zip> --windivert-zip-sha256 <64 hex> `
   --output-dir <abs fresh dir> `
-  --probe <abs probe> --probe-sha256 <64 hex> `
-  --probe-arg <text> [--probe-arg <text> ...] `
-  --probe-timeout-ms <100..600000> `
-  --windivert-verifier <script> --windivert-verifier-root <cli dir> `
-  --cli <abs adpi-cli.exe> --cli-sha256 <64 hex> `
-  --command-timeout-ms <1000..600000> `
+  --probe C:\Windows\System32\curl.exe --probe-sha256 <64 hex> `
+  --probe-arg --proto --probe-arg =https --probe-arg --max-time --probe-arg 15 `
+  --probe-arg https://www.gstatic.com/generate_204 `
+  --probe-timeout-ms 30000 `
+  --windivert-verifier <pkg>\verify-windivert-package.ps1 `
+  --windivert-verifier-root <pkg> `
+  --cli <pkg>\adpi-cli.exe --cli-sha256 <64 hex> `
+  --command-timeout-ms 120000 `
   --config-version <N> --filter-id <token> [--nonce <32 hex>]
 ```
 
-Предусловие размещения пакета: `--binary` обязан быть именно
-`<каталог --cli>/adpi-service.exe` (это файл, который копирует install), а
-скрипт `--windivert-verifier` — обычным файлом под каталогом CLI;
-`--windivert-verifier-root` обязан быть тем же каталогом CLI. Раскладка
-пакета, собранная `scripts/release.ps1`, содержит `adpi-cli.exe`,
-`adpi-service.exe`, три TOML-файла и `verify-windivert-package.ps1`
-(скрипт включён в `release.json`, `checksums.txt` и attestation).
-`adpi-window.exe` и тестовый helper `adpi-window-grandchild.exe` в релизный
-набор `scripts/release.ps1` (dist) не входят — это утверждение относится
-только к release asset set. Подготовленный живой пакет окна (`live\bin`,
-стейджинг `C:\Program Files\AdaptiveDPI-window\bin`) содержит
-`adpi-window.exe` и именно его запускает. Сам каталог пакета обязан находиться вне корней продукта
-(`%ProgramFiles%\AdaptiveDPI`, `%ProgramData%\AdaptiveDPI`): размещение
-пакета прямо в корне продукта делает `install_root_exists=true`,
-`ready=false` и exit 6 (см. сборку и выбор пути в §2.1). Корни продукта до
-окна обязаны оставаться отсутствующими — это предусловие preflight, а не
-следствие установки.
+Коды выхода preflight:
 
-Защита пакета обязательна для обоих видов сборки. Раскладки различаются —
-«одинаковая плоская раскладка» здесь не утверждается:
+- `0` — проверки завершены, `ready=true`, на stdout один JSON-документ.
+- `6` — проверки завершены, но `ready=false`; точная причина в
+  `not_ready_reason` документа (существующий `--output-dir`, запись
+  `install.json`, корни `%ProgramFiles%\AdaptiveDPI` /
+  `%ProgramData%\AdaptiveDPI`, существующая служба AdaptiveDPI).
+- `3` — ошибка чтения, хеша или пути preflight: несовпадение пина, нарушение
+  containment, ненадёжный верификатор, расхождение с trust anchor ZIP,
+  незащищённый зонд (`ProbeLocation`), невалидный install config или чужой
+  источник `--binary` (`InstallSource`), отказ доступа к защищённому пакету.
+  Сюда же попадает пакет под `C:\ProgramData`.
+- `2` — неверные аргументы или значения, пустой/недоступный родитель
+  `--output-dir`, путь внутри репозитория, `--mode live`, неизвестная
+  переменная `ADPI_WINDOW_*`, необнаруженный корень репозитория.
 
-- Ручная сборка (§2.1): плоская раскладка прямо в каталоге пакета
-  (`adpi-cli.exe`, `adpi-service.exe`, три TOML,
-  `verify-windivert-package.ps1` рядом с CLI); DACL применяется
-  к самому каталогу пакета.
-- Автоматический стейджинг `live\run-window.ps1`: дерево под
-  `C:\Program Files\AdaptiveDPI-window\bin` (те же имена артефактов, но
-  верификатор лежит в `bin\scripts\verify-windivert-package.ps1`); DACL
-  применяется к родителю — `C:\Program Files\AdaptiveDPI-window`.
-  `--cli` и `--windivert-verifier-root` указывают на `bin`,
-  `--windivert-verifier` — на `bin\scripts\verify-windivert-package.ps1`;
-  containment («скрипт — обычный файл под каталогом CLI») выполнено
-  в обоих случаях.
+Коды `5` (elevation) и `4` (провал окна) относятся только к live и в этом
+скоупе недостижимы.
 
-Штатный путь — `live\run-window.ps1`: он автоматически собирает
-пакет под `C:\Program Files\AdaptiveDPI-window`, сверяет SHA-256 каждого
-артефакта и применяет защищённый DACL. Пакет, собранный вручную, защищается
-шагами ниже явно, из elevated-оболочки.
+### 2.3 Привязка доказательства
 
-Все шаги ниже выполняются из elevated-оболочки: создание каталога под
-`C:\Program Files` и копирование файлов требуют прав администратора.
-Каталог или копия, созданные из не-elevated оболочки, оставляют владельцем
-оператора, и preflight отклоняет такой пакет с exit 3.
-
-Создать каталог пакета строго под `C:\Program Files\AdaptiveDPI-window\<id>`
-(не `%ProgramFiles%\AdaptiveDPI` и не `%ProgramData%\AdaptiveDPI`, см. §2.1;
-`%ProgramData%` для пакета запрещён: у `BUILTIN\Users` там есть write-ACE,
-поэтому Task 15 валидатор отклоняет такое размещение с exit 3). Разложить
-плоскую раскладку: `adpi-cli.exe`, `adpi-service.exe`, три TOML
-(`service.toml`, `domains.toml`, `strategies.toml`) и
-`verify-windivert-package.ps1` — обычную копию скрипта из чекаута
-(готовая «защищённая копия» отдельно не поставляется — защищает весь
-каталог шаг ниже).
-
-Затем, из elevated-оболочки, сначала передать владение Administrators:
-`icacls` владельца не меняет, и без этого шага файлы, скопированные
-оператором, остаются с владельцем-оператором — preflight даёт exit 3
-от Task 15 валидатора. Код возврата обязан быть 0:
-
-```powershell
-icacls "<package dir>" /setowner *S-1-5-32-544 /T /C
-```
-
-И только затем снять наследование и оставить запись только
-у SYSTEM и Administrators — та же DACL-команда, что выполняет
-`live\run-window.ps1` при автоматическом стейджинге (цель отличается:
-вручную — сам каталог пакета; wrapper — родитель
-`C:\Program Files\AdaptiveDPI-window`, см. выше):
-
-```powershell
-icacls "<package dir>" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" /T /C
-```
-
-Право задаётся plain `F` каждому объекту: флаги `OI`/`CI` на файлах
-недействительны и после `/inheritance:r` оставляют файлы с пустым DACL.
-`*S-1-5-18` — SYSTEM, `*S-1-5-32-544` — Administrators; SID указываются
-буквально, а не локализованными именами. Ключ `/C` продолжает обработку
-при ошибке отдельного объекта — итоговый код всё равно обязан быть 0,
-а вывод просматривается целиком.
-
-После применения, из той же elevated-оболочки, проверить владельца и
-читаемость каждого объекта пакета: родителя
-`C:\Program Files\AdaptiveDPI-window`, каталога CLI и
-`verify-windivert-package.ps1` — обязательно, остальных
-(`adpi-cli.exe`, `adpi-service.exe`, три TOML) — вместе с ними. Разрешённый
-набор владельцев ровно такой: `S-1-5-18` (SYSTEM), `S-1-5-32-544`
-(Administrators) и `S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`
-(TrustedInstaller). `S-1-5-19` (LOCAL SERVICE) в набор не входит, как и
-любой другой SID. Сравнивать нужно переведённый SID через
-`GetOwner([System.Security.Principal.SecurityIdentifier]).Value`, а не строку
-`(Get-Acl <путь>).Owner`: последняя может быть локализованным именем.
-
-```powershell
-$allowed = @(
-  'S-1-5-18',
-  'S-1-5-32-544',
-  'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
-)
-$targets = @(
-  'C:\Program Files\AdaptiveDPI-window',
-  '<package dir>',
-  '<package dir>\adpi-cli.exe',
-  '<package dir>\adpi-service.exe',
-  '<package dir>\service.toml',
-  '<package dir>\domains.toml',
-  '<package dir>\strategies.toml',
-  '<package dir>\verify-windivert-package.ps1'
-)
-foreach ($p in $targets) {
-  $sid = (Get-Acl -LiteralPath $p).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-  if ($allowed -notcontains $sid) { throw "unexpected owner $sid on $p" }
-  if (Test-Path -LiteralPath $p -PathType Leaf) {
-    Get-FileHash -LiteralPath $p -Algorithm SHA256 | Out-Null
-  }
-}
-```
-
-Для wrapper-раскладки `<package dir>` — это
-`C:\Program Files\AdaptiveDPI-window\bin`, а верификатор лежит в
-`bin\scripts\verify-windivert-package.ps1`; родитель
-`C:\Program Files\AdaptiveDPI-window` проверяется в обоих случаях. Затем
-убедиться, что каждый файл читается (например, `Get-FileHash` каждого файла
-возвращает SHA-256 без ошибок доступа). Объект с чужим владельцем или
-нечитаемый объект означает сломанную защиту — пакет собирается заново,
-preflight без этого шага не запускается.
-Ручной `Copy-Item` верификатора из чекаута в каталог `--cli` без этого шага
-оставляет владельца-оператора и даёт preflight exit 3 от Task 15
-валидатора — такой путь запрещён.
-
-Источник — только скрипт из чекаута, назначение — каталог `--cli` внутри
-пакета: `--windivert-verifier-root` обязан быть тем же каталогом. Владелец и
-DACL проверяются Task 15 валидатором; копия в пользовательском каталоге даёт
-exit 3. В журнал записываются путь, SHA-256 и каноническая секция `Access`.
-
-Предусловие зонда (проверяется тем же валидатором Task 15, при нарушении —
-exit 3 с причиной probe location): зонд обязан лежать в admin-protected
-расположении — сам объект и все предки принадлежат
-SYSTEM/Administrators/TrustedInstaller, запись только у них. Для окна
-используется штатный системный `C:\Windows\System32\curl.exe` (владелец —
-TrustedInstaller) с зафиксированным в журнале SHA-256 и явными
-`--probe-arg` (`--proto =https`, `--max-time 15`, URL; голый бинарь без
-аргументов запрещён разбором). Зонд из `%LOCALAPPDATA%`, `%TEMP%` или
-иного пользовательского каталога отклоняется до любых побочных эффектов.
-Пин зонда перепроверяется re-hash непосредственно перед спавном (после
-статусного опроса), а не только в preflight.
-
-Предусловие чекаута: бинарь запускается из discoverable checkout репозитория
-(каталог находится по рабочему каталогу или по пути исполняемого файла).
-Без найденного корня репозитория разбор аргументов отказывает с exit 2: пути
-окна не могут быть проверены вне чекаута.
-
-Коды выхода preflight: `0` — ready; `6` — проверка прошла, но машина не
-готова (`ready=false`, точная причина в поле `not_ready_reason` документа,
-части разделены `; `); `2` — неверные аргументы, `--mode live`,
-неизвестная переменная `ADPI_WINDOW_*` или ненайденный корень репозитория.
-Код `3` — любая ошибка чтения/хеша/пути preflight, с точной причиной
-в сообщении: несовпадение хеша пина, нарушение containment пути,
-ненадёжный верификатор или защищённый корень, расхождение ZIP с официальным
-trust anchor (`TrustAnchor`), незащищённое расположение зонда
-(`ProbeLocation`), отсутствующий/невалидный install config или чужой
-источник `--binary` (`InstallSource`). Копия пакета или зонда в
-пользовательском каталоге даёт именно `3`, а не `6`. Коды `5` (elevation)
-и `4` (провал live-окна) в preflight-скопе недостижимы: live отдельно
-требует elevation до любых побочных эффектов.
-
-Значение готовности (`ready=true`) требует одновременно: каталог
-`--output-dir` НЕ существует (preflight ничего не создаёт), запись
-`%ProgramData%\AdaptiveDPI\install.json` отсутствует, корни
-`%ProgramFiles%\AdaptiveDPI` и `%ProgramData%\AdaptiveDPI` отсутствуют
-(даже если `install.json` нет, один только корень означает остаток, который
-установщик отклоняет), служба `AdaptiveDPI` отсутствует. Все условия
-читаются только на чтение и выводятся в документе preflight.
-
-Чужой драйвер WinDivert в состоянии `RUNNING` разрешён, чистая машина
-(`Absent`) — тоже: install обязан не менять службу WinDivert (сверяется в
-`after_install`), а загружает драйвер старт службы, поэтому install и не
-может дать `RUNNING` на чистой машине. Единое правило для любого базлайна:
-`after_start` обязан показывать SCM-`RUNNING` — для чужого драйвера это
-подтверждение сохранения, для `Absent` — доказательство загрузки
-(`Absent → Running`). Прилинкованные статусные сэмплы (attached, running,
-applied, растущие счётчики) доказывают конвейер и не заменяют этот гейт.
-Preflight остаётся read-only и только сообщает состояние. Его состояние, тип запуска и путь образа журналируются в
-`transitions` (`pre_window`) и сверяются при restore. Флаг `elevated` в документе — только
-отчёт read-only пробы `CheckTokenMembership`; сам по себе он не является
-условием готовности. Однако preflight против пакета, защищённого по §2.2
-(DACL только у SYSTEM/Administrators/TrustedInstaller), ОБЯЗАН выполняться
-из elevated-оболочки: не-elevated шелл не может прочитать хеши и ACL такого
-пакета и получает exit 3 с причиной отказа в доступе, а не `ready=true`.
-Утверждение «не-elevated тоже получает `ready=true` и exit 0» верно только
-для пакета, который явно даёт `Users` право чтения; к описанному здесь
-защищённому пакету оно не применяется. Live отдельно отказывает
-не-elevated токену до любых побочных эффектов.
-
-Предусловие пакета (проверяется валидатором Task 15, при нарушении — exit 3):
-каталог CLI (`--cli`; `--windivert-verifier-root` обязан им же быть) и скрипт
-верификатора обязаны лежать в admin-protected расположении (например,
-`%ProgramFiles%\...`: владелец SYSTEM/Administrators/TrustedInstaller,
-запись только у них; проверяются и все предки). Пакет под `%LOCALAPPDATA%`
-(владелец — пользователь, запись — у пользователя) отклоняется: preflight
-с хеш-корректным временным пакетом завершается exit 3 именно на проверке
-защищённого каталога — это ожидаемо до размещения настоящего пакета окна.
-Сам хеш-пин ZIP недостаточен: ZIP дополнительно сверяется с официальным
-trust anchor (`pinned_windivert_trust_anchor` + `verify_archive_pin`);
-расхождение даёт exit 3 с причиной trust anchor, а ZIP в пользовательском
-каталоге остаётся там до установки — его целостность на этом этапе держат
-пин, anchor и re-hash, а при установке перепроверяет Task 8 verifier.
-
-Действие владельца до 07:00: подготовить свежий пакет и прогнать один
-настоящий preflight собранным бинарём против размещённого пакета окна,
-записать exit-код и документ в журнал. Без этого шага окно не начинается.
-
-Подготовка (до окна, из elevated-оболочки, из корня репозитория
-`C:\Users\Roman\Desktop\AdaptiveDPI`) — точный вызов, где `<reviewed HEAD>` —
-тот же 40-hex коммит, против которого выполняется свежий прогон:
-
-```powershell
-.\live\prepare-preflight.ps1 -Commit <reviewed HEAD> -Build
-```
-
-Перед прогоном обязательная проверка: `commit` в манифесте равен
-reviewed HEAD, а подготовленный `adpi-window.exe` — свежей сборке.
-
-```powershell
-$head = '<reviewed HEAD>'
-$m = Get-Content -LiteralPath 'live\bin\hashes.json' -Raw | ConvertFrom-Json
-if ($m.commit -ne $head) { throw "hashes.json commit $($m.commit) != $head" }
-$staged = (Get-FileHash -LiteralPath 'live\bin\adpi-window.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($staged -ne $m.files.'adpi-window.exe') { throw 'staged adpi-window.exe != fresh build pin' }
-```
-
-`prepare-preflight.ps1 -Build` собирает бинарь, копирует его в `live\bin` и
-пишет хеш скопированного файла в `hashes.json`; поэтому совпадение хеша
-`live\bin\adpi-window.exe` с записью `files.'adpi-window.exe'` и есть проверка,
-что будет запущена свежая сборка. Любое расхождение блокирует прогон.
-
-Привязка зафиксированного доказательства: записанные passing preflight
-(`passed: preflight exit 0`) в журнале `live\last-run.log` — прогоны
-`2026-12-01T00:08:17.9506901Z` и `2026-12-01T00:11:29.6151586Z` UTC;
-локальные 07:08/07:11 — это те же два прогона. Они привязаны к коммиту
-`c9ba624` и бинарю с хешем `de7944f6...` (`live\bin\hashes.json`), а не
-к рецензированному HEAD. `live\last-run.json` хранит только последний
-прогон (`started_at_utc` `2026-12-01T00:11:29.6151586Z`, `finished_at_utc`
-`2026-12-01T00:11:30.0392401Z`). Утверждать, что этот прогон доказывает
-HEAD, запрещено. Свежий preflight против слитого/рецензированного HEAD
-(свежая сборка, обновление `live\bin`, перезапуск) выполняется заново на
-следующей owner-present elevated-сессии; до неё окно по-прежнему не
-начинается.
+Записанные passing-прогоны `2026-12-01T00:08:17Z` и `2026-12-01T00:11:29Z`
+(`preflight exit 0`) привязаны к коммиту
+`c9ba6248cc8f976f4be05fec6d75bf8e3af54b79` и собранному из него бинарю. Они
+не доказывают рецензированный HEAD этой ветки и не могут быть выданы за
+результат после слияния: свежий preflight против слитого/рецензированного HEAD
+(с новой сборкой контроллера) обязан быть выполнен заново в owner-present
+elevated-сессии, с новым JSON-документом и exit-кодом в журнале. До этого окно
+остаётся NOT RUN / BLOCKED.
 
 ## 3. Порядок окна (только фаза 2, НЕ выполняется в скоупе 07:00)
 
 Раздел описывает будущий живой прогон после двух чистых ревью фазы 2 и окна с
-присутствующим владельцем. В текущем preflight-only скоупе шаги 1–9 НЕ
+присутствующим владельцем. В текущем preflight-only скоупе шаги 1–12 НЕ
 выполняются: `--mode live` отклоняется разбором аргументов с exit 2 до любых
 побочных эффектов.
 
 Все времена — UTC. Каждый шаг записывается в журнал: время, команда, результат.
 
-1. **T0.** Записать UTC, вывод pre-window проверок, состояние zapret.
+1. **T0.** Записать UTC, вывод preflight (§2) и сетевого контроля (§5),
+   состояние zapret.
 2. **Пауза zapret.** Выполнить только подтверждённую владельцем команду
    `<PAUSE_COMMAND>`. Типовая форма для службы — `sc.exe stop <ZAPRET_SERVICE>`,
    для процесса — `taskkill /IM <ZAPRET_PROCESS> /T`. Имена и способ не
    угадываются: неверная команда может остановить чужой компонент.
 3. **Подтвердить паузу.** `sc.exe query <ZAPRET_SERVICE>` или
    `tasklist | findstr /I "<ZAPRET_PROCESS>"` — компонент остановлен.
-4. **Сетевой контроль.** `ping -n 4 1.1.1.1` и HTTPS-команда из раздела 2.
+4. **Сетевой контроль.** `ping -n 4 1.1.1.1` и HTTPS-команда из раздела 5.
    Два отказа подряд — rollback, окно прекращается.
 5. **Запуск AdaptiveDPI.** Установка службы выполняется только по отдельному
    разрешению владельца: `adpi-cli.exe install` из каталога portable-пакета.
