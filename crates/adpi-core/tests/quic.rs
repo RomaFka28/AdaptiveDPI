@@ -329,6 +329,44 @@ fn a_second_fake_failure_keeps_the_first_fake_and_the_original() {
 }
 
 #[test]
+fn replace_config_enables_the_udp_branch_for_later_datagrams() {
+    let first = quic_capture("blocked.example");
+    let second = quic_capture("blocked.example");
+    let first_original = first.clone();
+    let second_original = second.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new([first, second]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("disabled QUIC is processed"),
+        PipelineStep::Forwarded(first_original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[first_original]);
+
+    pipeline.replace_config(quic_config("blocked.example", 3, 2));
+    assert_eq!(
+        pipeline.run_next().expect("enabled QUIC is processed"),
+        PipelineStep::Forwarded(second_original.clone())
+    );
+    let sent = pipeline.sink().sent();
+    assert_eq!(
+        sent.len(),
+        4,
+        "one original, then two fakes and one original"
+    );
+    assert!(sent[1].addr.impostor && sent[2].addr.impostor);
+    assert_eq!(sent[3], second_original);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+}
+
+#[test]
 fn the_original_datagram_is_never_mutated() {
     let packet = quic_capture("blocked.example");
     let original_bytes = packet.bytes.clone();

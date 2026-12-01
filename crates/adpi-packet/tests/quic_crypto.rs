@@ -290,7 +290,7 @@ fn rfc9001_appendix_a2_client_initial_decrypts() {
 }
 
 #[test]
-fn rfc9001_appendix_a2_client_initial_parses_without_sni() {
+fn rfc9001_appendix_a2_client_initial_parses_and_yields_the_sni() {
     let packet = hex(RFC9001_CLIENT_INITIAL);
     let initial = parse_quic_initial(&packet).expect("RFC 9001 A.2 Initial parses");
 
@@ -304,8 +304,9 @@ fn rfc9001_appendix_a2_client_initial_parses_without_sni() {
         "the CRYPTO frame carries the 241-byte ClientHello"
     );
     assert_eq!(
-        initial.sni, None,
-        "the RFC example ClientHello carries no server_name extension"
+        initial.sni.as_deref(),
+        Some("example.com"),
+        "the RFC example ClientHello carries server_name example.com"
     );
 }
 

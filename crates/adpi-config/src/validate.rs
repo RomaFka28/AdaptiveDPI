@@ -11,7 +11,7 @@ use adpi_model::DomainName;
 
 use crate::schema::{
     valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig, UpdateMode,
-    UpdateSource, MVP_TCP_PORTS, SCHEMA_VERSION,
+    UpdateSource, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, SCHEMA_VERSION,
 };
 use crate::{ConfigWarning, RuleAction, StartMode};
 
@@ -304,10 +304,6 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
     }
 }
 
-/// Ranges mirrored from `QuicFakeProfile::MAX_TTL` and `MAX_REPEATS`.
-const QUIC_MAX_TTL: u32 = 8;
-const QUIC_MAX_REPEATS: u32 = 8;
-
 /// Validates the opt-in UDP/QUIC capture switches together.
 ///
 /// Capture is accepted only when both filter switches agree, the quic section
@@ -365,21 +361,21 @@ fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valida
             format!("fake_host is not a valid domain: {error}"),
         );
     }
-    if !(1..=QUIC_MAX_TTL).contains(&fake.ttl) {
+    if !(1..=QUIC_FAKE_MAX_TTL).contains(&fake.ttl) {
         push(
             issues,
             ValidationCode::InvalidQuicConfig,
             "service.quic.fake.ttl",
-            format!("ttl {} must be between 1 and {QUIC_MAX_TTL}", fake.ttl),
+            format!("ttl {} must be between 1 and {QUIC_FAKE_MAX_TTL}", fake.ttl),
         );
     }
-    if !(1..=QUIC_MAX_REPEATS).contains(&fake.repeats) {
+    if !(1..=QUIC_FAKE_MAX_REPEATS).contains(&fake.repeats) {
         push(
             issues,
             ValidationCode::InvalidQuicConfig,
             "service.quic.fake.repeats",
             format!(
-                "repeats {} must be between 1 and {QUIC_MAX_REPEATS}",
+                "repeats {} must be between 1 and {QUIC_FAKE_MAX_REPEATS}",
                 fake.repeats
             ),
         );

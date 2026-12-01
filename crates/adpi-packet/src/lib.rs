@@ -40,7 +40,8 @@ pub use tcp::{
     TCP_FLAG_URG, TCP_MIN_HEADER_LEN,
 };
 pub use tls::{
-    client_hello_info, extract_sni, ClientHelloInfo, TlsError, TLS_CONTENT_TYPE_HANDSHAKE,
+    client_hello_info, extract_sni, extract_sni_from_handshake, ClientHelloInfo, TlsError,
+    TLS_CONTENT_TYPE_HANDSHAKE,
 };
 pub use udp::{UdpDatagram, UdpHeader, UDP_MIN_HEADER_LEN};
 pub use view::{extract_tcp_payload, PacketView, ParseError, TransportView};

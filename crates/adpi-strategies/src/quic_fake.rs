@@ -41,8 +41,6 @@ const QUIC_CRYPTO_FRAME: u64 = 0x06;
 const QUIC_HEADER_LEN: usize = 1 + 4 + 1 + QUIC_DCID_LEN + 1 + 1;
 /// Length of the client random inside the decoy ClientHello.
 const CLIENT_RANDOM_LEN: usize = 32;
-/// Payload length of one TLS ClientHello record header.
-const TLS_RECORD_HEADER_LEN: usize = 5;
 
 /// Checked parameters of the fake QUIC Initial strategy.
 ///
@@ -251,7 +249,12 @@ fn wrap_udp(
     Some(bytes)
 }
 
-/// Builds the decoy TLS ClientHello record with a server_name extension.
+/// Builds the decoy TLS ClientHello handshake message with a server_name
+/// extension.
+///
+/// QUIC CRYPTO frames carry handshake messages directly, without the TLS
+/// record header (RFC 9001, section 4.1.1), so the returned bytes start with
+/// the handshake type and its three-byte length.
 fn build_client_hello(sni: &DomainName, random: [u8; CLIENT_RANDOM_LEN]) -> Option<Vec<u8>> {
     let name = sni.as_str().as_bytes();
     let mut body = Vec::new();
@@ -279,12 +282,7 @@ fn build_client_hello(sni: &DomainName, random: [u8; CLIENT_RANDOM_LEN]) -> Opti
     handshake.extend_from_slice(&handshake_len.to_be_bytes()[1..]);
     handshake.extend_from_slice(&body);
 
-    let record_len = u16::try_from(handshake.len()).ok()?;
-    let mut record = Vec::with_capacity(TLS_RECORD_HEADER_LEN + handshake.len());
-    record.extend_from_slice(&[0x16, 0x03, 0x01]);
-    record.extend_from_slice(&record_len.to_be_bytes());
-    record.extend_from_slice(&handshake);
-    Some(record)
+    Some(handshake)
 }
 
 /// Derives a deterministic destination connection ID from the captured packet.

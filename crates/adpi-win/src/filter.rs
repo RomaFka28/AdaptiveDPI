@@ -26,7 +26,7 @@
 //! предикатов фиксирован), чтобы её можно было сравнивать в тестах и в
 //! диагностике сервиса.
 
-use adpi_config::ServiceConfig;
+use adpi_config::{quic_capture_enabled, ServiceConfig};
 
 /// Фильтр-противоречие для вырожденной конфигурации.
 ///
@@ -49,9 +49,9 @@ const QUIC_CLAUSE: &str = "udp and udp.DstPort == 443 and udp.PayloadLength >= 1
 /// * семейство адресов берётся из `filter.ipv4`/`filter.ipv6`;
 /// * TCP-ветвь — объединение `outbound and tcp.DstPort` и
 ///   `inbound and tcp.SrcPort` по одним и тем же портам конфигурации;
-/// * UDP-ветвь добавляется только когда включены оба флага `udp` и `quic`
-///   и секция `[quic]`, и ограничена `outbound`, портом 443 и длиной payload
-///   не меньше 1200 байт;
+/// * UDP-ветвь добавляется только когда QUIC полностью включён (оба флага,
+///   секция `[quic]` и корректный fake-профиль), и ограничена `outbound`,
+///   портом 443 и длиной payload не меньше 1200 байт;
 /// * `!loopback` и `!impostor` добавляются всегда;
 /// * вырожденная конфигурация даёт фильтр, который не совпадает ни с одним
 ///   пакетом; пустой список TCP-портов тоже считается вырожденным и никогда
@@ -73,10 +73,11 @@ pub fn build_filter(config: &ServiceConfig) -> String {
     if filter.tcp {
         transports.push(tcp_clause(&filter.ports));
     }
-    // UDP is captured only for QUIC: both switches and the opt-in section must
-    // agree. A lone udp or quic flag, or a missing opt-in, must never widen
-    // capture, so it contributes no branch at all.
-    if filter.udp && filter.quic && config.quic.enabled {
+    // UDP is captured only for QUIC: the same fully-enabled predicate the
+    // runtime policy uses must pass, including a complete fake profile. A lone
+    // flag, a missing opt-in or a malformed fake must never widen capture, so
+    // it contributes no branch at all.
+    if quic_capture_enabled(config) {
         transports.push(QUIC_CLAUSE.to_owned());
     }
 

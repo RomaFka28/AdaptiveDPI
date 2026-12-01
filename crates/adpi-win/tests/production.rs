@@ -21,8 +21,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use adpi_config::{validate_bundle, ConfigBundle};
-use adpi_core::{PacketSink, PacketSource};
-use adpi_model::{DomainName, PacketRecord};
+use adpi_core::resolver::InMemoryResolver;
+use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+use adpi_core::{PacketSink, PacketSource, Pipeline, PipelineStep};
+use adpi_model::{DomainName, PacketAddr, PacketRecord};
+use adpi_packet::{checksum16, parse_quic_initial, PacketView};
+use adpi_strategies::quic_fake::{fake_initial, QuicFakeProfile};
 use adpi_win::divert::{AdapterStats, CloseOutcome, DivertError, WinDivertBinding};
 use adpi_win::metrics::{
     LocalMetrics, CLOSE_TIMEOUT_METRIC, LOST_PACKET_METRIC, SHUTDOWN_FAILURE_METRIC,
@@ -1399,6 +1403,49 @@ fn runtime_policy_uses_the_allowlist_and_strategy_registry() {
     assert!(!policy.candidates.contains_key(&unlisted));
 }
 
+/// Builds a valid QUIC Initial capture carrying `sni` as an outbound datagram.
+fn quic_capture(sni: &str) -> PacketRecord {
+    const CLIENT_IP: [u8; 4] = [192, 0, 2, 10];
+    const SERVER_IP: [u8; 4] = [198, 51, 100, 20];
+
+    let payload = vec![0u8; 1200];
+    let udp_len = 8 + payload.len();
+    let total_len = 20 + udp_len;
+    let mut bytes = vec![0u8; total_len];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    bytes[8] = 64;
+    bytes[9] = 17;
+    bytes[12..16].copy_from_slice(&CLIENT_IP);
+    bytes[16..20].copy_from_slice(&SERVER_IP);
+    let header = checksum16(&bytes[..20]);
+    bytes[10..12].copy_from_slice(&header.to_be_bytes());
+    bytes[20..22].copy_from_slice(&51_515u16.to_be_bytes());
+    bytes[22..24].copy_from_slice(&443u16.to_be_bytes());
+    bytes[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    bytes[28..].copy_from_slice(&payload);
+
+    let mut pseudo = Vec::with_capacity(12 + udp_len);
+    pseudo.extend_from_slice(&CLIENT_IP);
+    pseudo.extend_from_slice(&SERVER_IP);
+    pseudo.push(0);
+    pseudo.push(17);
+    pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&bytes[20..]);
+    let checksum = checksum16(&pseudo);
+    let checksum = if checksum == 0 { u16::MAX } else { checksum };
+    bytes[26..28].copy_from_slice(&checksum.to_be_bytes());
+
+    let placeholder = PacketRecord::new(bytes, PacketAddr::outbound());
+    let view = PacketView::parse(&placeholder.bytes, &placeholder.addr)
+        .expect("placeholder datagram parses");
+    let profile = QuicFakeProfile::new(DomainName::parse(sni).expect("valid SNI"), 3, 1)
+        .expect("valid fake profile");
+    let fakes = fake_initial(&view, &profile);
+    assert_eq!(fakes.len(), 1);
+    PacketRecord::new(fakes[0].bytes.clone(), PacketAddr::outbound())
+}
+
 /// Service document with the opt-in QUIC switches and fake section.
 fn quic_service(ttl: u32, repeats: u32, host: &str) -> String {
     format!(
@@ -1415,6 +1462,10 @@ fn quic_policy_is_built_only_from_a_complete_opt_in() {
     )
     .expect("quic service parses");
     let policy = build_runtime_policy(&bundle).expect("quic policy builds");
+    assert!(
+        policy.pipeline.quic.is_some(),
+        "build_runtime_policy must put the opt-in settings into PipelineConfig"
+    );
     let quic = policy.quic.as_ref().expect("QUIC is enabled");
     assert_eq!(quic.fake.fake_host().as_str(), "decoy.example.org");
     assert_eq!(quic.fake.ttl(), 4);
@@ -1429,6 +1480,44 @@ fn quic_policy_is_built_only_from_a_complete_opt_in() {
         .allowlist
         .candidates_for(&DomainName::parse("example.net").expect("valid domain"))
         .is_none());
+}
+
+#[test]
+fn quic_runtime_policy_reaches_the_pipeline_udp_branch() {
+    let bundle = ConfigBundle::from_toml_strs(
+        &quic_service(4, 2, "decoy.example.org"),
+        DOMAINS,
+        STRATEGIES,
+    )
+    .expect("quic service parses");
+    let policy = build_runtime_policy(&bundle).expect("quic policy builds");
+
+    let capture = quic_capture("discord.com");
+    let original = capture.clone();
+    let mut pipeline = Pipeline::new(
+        policy.pipeline,
+        FakePacketSource::new([capture]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("packet is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 3, "two fakes and the original");
+    for fake in &sent[..2] {
+        assert!(fake.addr.impostor, "fakes must be impostor packets");
+        let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
+        assert_eq!(view.ipv4().ttl, 4);
+        let initial =
+            parse_quic_initial(view.udp().expect("fake is UDP").payload).expect("fake decrypts");
+        assert_eq!(initial.sni.as_deref(), Some("decoy.example.org"));
+    }
+    assert_eq!(sent[2], original, "the original datagram is delivered last");
 }
 
 #[test]
@@ -1449,7 +1538,7 @@ fn an_incomplete_or_malformed_quic_section_leaves_udp_direct() {
             .expect("invalid values still parse");
         let policy = build_runtime_policy(&bundle).expect("runtime policy stays fail-closed");
         assert!(
-            policy.quic.is_none(),
+            policy.quic.is_none() && policy.pipeline.quic.is_none(),
             "a malformed QUIC profile must leave UDP direct"
         );
     }

@@ -5,8 +5,9 @@
 //! payload is protected with AES-128-GCM in exactly one way for version 1.
 //! Header protection is removed with the sample at packet-number offset + 4,
 //! the packet is decrypted, and CRYPTO frames are reassembled into the
-//! ClientHello. The ClientHello is then handed to the TLS parser, which yields
-//! the server name when one is present.
+//! ClientHello. CRYPTO frames carry the bare TLS handshake message without a
+//! record header (RFC 9001, section 4.1.1), so the handshake-only TLS parser
+//! yields the server name when one is present.
 //!
 //! The input is untrusted capture data. Every boundary is checked, offsets are
 //! capped, and any malformed, truncated, non-v1 or unauthentic packet returns
@@ -17,7 +18,7 @@
 use crate::quic_crypto::{
     aes128_gcm_open, aes128_header_protection_mask, quic_nonce, quic_v1_initial_keys,
 };
-use crate::tls::extract_sni;
+use crate::tls::extract_sni_from_handshake;
 
 /// The only QUIC version this module decrypts.
 pub const QUIC_VERSION_1: u32 = 1;
@@ -235,7 +236,10 @@ pub fn parse_quic_initial(datagram: &[u8]) -> Result<QuicInitial, QuicError> {
 
     let crypto = reassemble_crypto(&plaintext)?;
     let (crypto_len, sni) = match crypto {
-        Some(data) => (Some(data.len()), extract_sni(&data).ok().map(str::to_owned)),
+        Some(data) => (
+            Some(data.len()),
+            extract_sni_from_handshake(&data).ok().map(str::to_owned),
+        ),
         None => (None, None),
     };
 

@@ -111,7 +111,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use adpi_config::{
-    ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig, SystemClock,
+    quic_capture_enabled, ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig,
+    SystemClock,
 };
 use adpi_core::rules::{DomainExclusion, RuleCandidates, RuleIndex};
 use adpi_core::selection::{
@@ -280,7 +281,9 @@ pub struct RuntimePolicy {
     ///
     /// None keeps every UDP datagram direct. The allowlist is the same compiled
     /// rule set as the TCP selector, so enabling QUIC never invents a second
-    /// allowlist.
+    /// allowlist. The pipeline consumes the copy in [PipelineConfig::quic], so
+    /// this field mirrors it for diagnostics and status; both are built from
+    /// the same value.
     pub quic: Option<QuicPipelineConfig>,
 }
 
@@ -1637,6 +1640,11 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // limits, and mapping them here would silently change semantics.
             handshake_budget: Duration::from_micros(service.limits.handshake_budget_micros),
             strategies,
+            // Both the startup pipeline and the hot-reload path consume only
+            // policy.pipeline, so the opt-in settings must live here too. The
+            // RuntimePolicy field below is the same value for diagnostics and
+            // the status snapshot.
+            quic: quic.clone(),
             ..PipelineConfig::default()
         },
         selection: selection_policy(service),
@@ -2218,10 +2226,7 @@ fn build_quic_policy(
     candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
     rule_index: &RuleIndex,
 ) -> Option<QuicPipelineConfig> {
-    if !service.quic.enabled {
-        return None;
-    }
-    if !service.filter.ipv4 || service.filter.ipv6 || !service.filter.udp || !service.filter.quic {
+    if !quic_capture_enabled(service) {
         return None;
     }
     let config = service.quic.fake.as_ref()?;

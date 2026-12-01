@@ -143,6 +143,34 @@ fn default_quic_repeats() -> u32 {
     1
 }
 
+/// Maximum accepted TTL of a fake QUIC Initial.
+pub const QUIC_FAKE_MAX_TTL: u32 = 8;
+
+/// Maximum accepted number of fake QUIC Initial copies.
+pub const QUIC_FAKE_MAX_REPEATS: u32 = 8;
+
+/// Returns true only when QUIC capture, transformation and the fake profile are
+/// all fully enabled.
+///
+/// This is the single predicate shared by the WinDivert filter builder and the
+/// runtime policy builder. It requires IPv4, both transport switches and a
+/// complete fake section with a parseable host and in-range TTL and repeat
+/// count, so no partial configuration widens capture or leaves capture on
+/// while the pipeline has no QUIC settings.
+#[must_use]
+pub fn quic_capture_enabled(service: &ServiceConfig) -> bool {
+    let filter = &service.filter;
+    if !service.quic.enabled || !filter.ipv4 || filter.ipv6 || !filter.udp || !filter.quic {
+        return false;
+    }
+    let Some(fake) = service.quic.fake.as_ref() else {
+        return false;
+    };
+    DomainName::parse(&fake.fake_host).is_ok()
+        && (1..=QUIC_FAKE_MAX_TTL).contains(&fake.ttl)
+        && (1..=QUIC_FAKE_MAX_REPEATS).contains(&fake.repeats)
+}
+
 /// Bounded capture queue configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

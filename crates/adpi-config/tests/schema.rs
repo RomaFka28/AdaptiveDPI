@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use adpi_config::{
-    migrate_service_toml, validate_bundle, ConfigBundle, ConfigError, ConfigWarning, RuleAction,
-    StartMode, UpdateMode, UpdateSource, ValidationCode, ValidationError, SCHEMA_VERSION,
+    migrate_service_toml, quic_capture_enabled, validate_bundle, ConfigBundle, ConfigError,
+    ConfigWarning, RuleAction, StartMode, UpdateMode, UpdateSource, ValidationCode,
+    ValidationError, SCHEMA_VERSION,
 };
 use adpi_model::DomainName;
 
@@ -449,8 +450,13 @@ fn quic_capture_requires_both_switches_and_the_opt_in_section() {
         (switches_without_section, "service.quic.enabled"),
         (section_without_switches, "service.filter"),
     ] {
-        let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
+        let bundle = bundle_with_service(&service);
+        let error = validate_bundle(&bundle).unwrap_err();
         assert_issue(&error, ValidationCode::InvalidFilter, field);
+        assert!(
+            !quic_capture_enabled(&bundle.service),
+            "an inconsistent opt-in must not enable capture"
+        );
     }
 }
 
@@ -458,6 +464,10 @@ fn quic_capture_requires_both_switches_and_the_opt_in_section() {
 fn valid_quic_opt_in_parses_and_validates() {
     let bundle = bundle_with_service(&valid_quic_service());
     validate_bundle(&bundle).expect("a complete opt-in is valid");
+    assert!(
+        quic_capture_enabled(&bundle.service),
+        "a complete opt-in satisfies the shared predicate"
+    );
 
     assert!(bundle.service.filter.udp);
     assert!(bundle.service.filter.quic);
@@ -488,8 +498,10 @@ fn quic_fake_parameters_are_range_checked() {
         (3, 1, "not a domain", "service.quic.fake.fake_host"),
     ] {
         let service = with_quic_section(&quic_filters(), ttl, repeats, host);
-        let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
+        let bundle = bundle_with_service(&service);
+        let error = validate_bundle(&bundle).unwrap_err();
         assert_issue(&error, ValidationCode::InvalidQuicConfig, field);
+        assert!(!quic_capture_enabled(&bundle.service));
     }
 
     let missing = quic_filters().replace("[queue]", "[quic]\nenabled = true\n\n[queue]");

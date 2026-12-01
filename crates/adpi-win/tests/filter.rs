@@ -5,10 +5,22 @@
 //! ловит объединение исходящих DstPort и входящих SrcPort: входящие пакеты
 //! нужны только как observer-свидетельство handshake.
 
-use adpi_config::ServiceConfig;
+use adpi_config::{QuicFakeConfig, ServiceConfig};
 use adpi_win::filter::build_filter;
 
 const DEFAULT_FILTER: &str = "ip and tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443))) and !loopback and !impostor";
+
+/// Enables the full opt-in, including a usable fake profile.
+fn enable_quic(config: &mut ServiceConfig) {
+    config.filter.udp = true;
+    config.filter.quic = true;
+    config.quic.enabled = true;
+    config.quic.fake = Some(QuicFakeConfig {
+        fake_host: "decoy.example.org".to_owned(),
+        ttl: 3,
+        repeats: 1,
+    });
+}
 
 #[test]
 fn default_config_builds_one_union_tcp_filter() {
@@ -81,9 +93,7 @@ fn empty_port_list_matches_nothing_instead_of_widening_tcp() {
 fn empty_port_list_with_udp_never_adds_a_tcp_or_wide_udp_branch() {
     let mut config = ServiceConfig::default();
     config.filter.ports = Vec::new();
-    config.filter.udp = true;
-    config.filter.quic = true;
-    config.quic.enabled = true;
+    enable_quic(&mut config);
     let filter = build_filter(&config);
     assert!(
         !filter.contains("tcp"),
@@ -106,6 +116,37 @@ fn udp_without_quic_adds_no_branch_at_all() {
         "a lone udp flag must not widen capture: {filter}"
     );
     assert_eq!(filter, DEFAULT_FILTER);
+}
+
+#[test]
+fn enablement_requires_a_complete_fake_profile() {
+    let mut config = ServiceConfig::default();
+    config.filter.udp = true;
+    config.filter.quic = true;
+    config.quic.enabled = true;
+    assert_eq!(
+        build_filter(&config),
+        DEFAULT_FILTER,
+        "missing fake section"
+    );
+
+    let fake = |host: &str, ttl: u32, repeats: u32| QuicFakeConfig {
+        fake_host: host.to_owned(),
+        ttl,
+        repeats,
+    };
+    config.quic.fake = Some(fake("decoy.example.org", 9, 1));
+    assert_eq!(build_filter(&config), DEFAULT_FILTER, "invalid ttl");
+    config.quic.fake = Some(fake("decoy.example.org", 3, 0));
+    assert_eq!(build_filter(&config), DEFAULT_FILTER, "invalid repeats");
+    config.quic.fake = Some(fake("not a domain", 3, 1));
+    assert_eq!(build_filter(&config), DEFAULT_FILTER, "invalid host");
+
+    config.quic.fake = Some(fake("decoy.example.org", 3, 1));
+    assert!(
+        build_filter(&config).contains("udp.DstPort == 443"),
+        "a complete profile enables the narrow branch"
+    );
 }
 
 #[test]
@@ -132,9 +173,7 @@ fn quic_without_udp_adds_no_branch_at_all() {
 fn disabling_tcp_leaves_a_narrow_quic_only_branch() {
     let mut config = ServiceConfig::default();
     config.filter.tcp = false;
-    config.filter.udp = true;
-    config.filter.quic = true;
-    config.quic.enabled = true;
+    enable_quic(&mut config);
     assert_eq!(
         build_filter(&config),
         "ip and udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and outbound and !loopback and !impostor"
@@ -144,9 +183,7 @@ fn disabling_tcp_leaves_a_narrow_quic_only_branch() {
 #[test]
 fn quic_branch_is_outbound_udp_on_443_with_a_payload_floor() {
     let mut config = ServiceConfig::default();
-    config.filter.udp = true;
-    config.filter.quic = true;
-    config.quic.enabled = true;
+    enable_quic(&mut config);
     assert_eq!(
         build_filter(&config),
         "ip and ((tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443)))) or (udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and outbound)) and !loopback and !impostor"
