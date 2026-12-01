@@ -193,7 +193,7 @@ SHA256`), сверяет с `hashes.json` и с записью в журнале
 ```powershell
 # Cwd — корень чекаута; запуск — по полному staged-пути контроллера.
 $env:ADPI_WINDOW_ALLOW_LIVE = '1'
-& "<staging>\adpi-window.exe" --mode dry-run <тот же набор аргументов, что для live> --output-dir <fresh>
+& "<staging>\adpi-window.exe" --mode dry-run <тот же набор аргументов, что для live, включая --output-dir <fresh>>
 Remove-Item Env:ADPI_WINDOW_ALLOW_LIVE
 ```
 
@@ -674,7 +674,11 @@ window-created службы при базлайне `Absent` после пров
 
 ## 7. Post-check
 
-- `sc.exe query AdaptiveDPI` — `STOPPED`, автозапуск не включён.
+- `sc.exe query AdaptiveDPI` — после прошедшего окна служба **не
+  зарегистрирована**: live-pass завершается `adpi-cli uninstall`, поэтому
+  `sc.exe` сообщает «служба не установлена», а не `STOPPED`. `STOPPED`
+  допустимо только для не-pass окна, где uninstall не выполнялся; это явно
+  указывается в отчёте окна и не является признаком успеха.
 - `sc.exe query WinDivert` — состояние, тип запуска и путь образа совпадают
   с `transitions[pre_window]` (для базлайна `Absent` служба отсутствует,
   что совпадает с `transitions[restore]` и записью `restore`).

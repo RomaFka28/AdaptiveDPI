@@ -15,7 +15,9 @@
 //! 5. one probe process inside a Windows job object with
 //!    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, a bounded wait and job-accounting
 //!    verification;
-//! 6. restore of the journaled foreign WinDivert service (start/stop only) and
+//! 6. restore of the journaled WinDivert service (start/stop for a foreign
+//!    service, verified stop+delete for a window-created service on an
+//!    Absent baseline) and
 //!    pending evidence that is renamed to final (live) or to the dry-run
 //!    artifact (rehearsal) only after successful cleanup.
 //!

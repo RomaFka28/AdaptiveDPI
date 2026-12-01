@@ -205,7 +205,7 @@ impl Outcome {
 /// never touches elevation, SCM, driver or network; its artifact must never
 /// be presentable as a live pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum RunMode {
     /// Owner-present live window.
     Live,
@@ -2379,8 +2379,13 @@ mod tests {
         let digest =
             fs::read_to_string(store.staging.join(EVIDENCE_DRYRUN_DIGEST_FILE)).expect("sidecar");
         assert!(digest.trim_end().ends_with(EVIDENCE_DRYRUN_FILE));
-        let reparsed: Evidence =
-            serde_json::from_slice(&fs::read(&published).expect("read")).expect("parse");
+        let bytes = fs::read(&published).expect("read");
+        let raw: serde_json::Value = serde_json::from_slice(&bytes).expect("json value");
+        assert_eq!(
+            raw["mode"], "dry-run",
+            "the serialized mode must use the documented spelling"
+        );
+        let reparsed: Evidence = serde_json::from_slice(&bytes).expect("parse");
         assert_eq!(reparsed.mode, RunMode::DryRun);
         reparsed
             .validate_bound(&dryrun)
