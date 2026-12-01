@@ -15,7 +15,8 @@ use adpi_core::{
     ProbeOutcome, SelectionPolicy, Selector, SelectorController, StrategyScore, SwitchBudget,
     DEFAULT_HYSTERESIS, LATENCY_BUDGET, MIN_SCORE_SAMPLES, WILSON_Z,
 };
-use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
+use adpi_core::{RuleCandidates, RuleIndex, RuleKey};
+use adpi_model::{Decision, DomainName, FlowKey, Ipv4Cidr, Protocol, StrategyId};
 
 fn domain(name: &str) -> DomainName {
     DomainName::parse(name).expect("valid test domain")
@@ -2718,4 +2719,212 @@ fn selector_controller_emits_switch_metric_through_decide_with_now() {
         Decision::Apply(candidates[1].clone())
     );
     assert_eq!(metrics.counter(STRATEGY_SWITCH_METRIC), 1);
+}
+
+#[test]
+fn selector_controller_applies_exact_then_longest_suffix() {
+    let mut index = RuleIndex::default();
+    index.insert_suffix(domain("example.com"), vec![strategy("suffix")], Vec::new());
+    index.insert_suffix(domain("b.example.com"), vec![strategy("long")], Vec::new());
+    let mut exact = BTreeMap::new();
+    exact.insert(domain("a.example.com"), vec![strategy("exact")]);
+    let mut controller = SelectorController::with_rules(
+        SelectionPolicy::default(),
+        RuleCandidates::new(exact, index),
+    );
+
+    assert_eq!(
+        controller.decide_at(&flow(350), Some(&domain("a.example.com")), Duration::ZERO),
+        Decision::Apply(strategy("exact")),
+        "exact wins over a matching suffix"
+    );
+    assert_eq!(
+        controller.decide_at(&flow(351), Some(&domain("a.b.example.com")), Duration::ZERO),
+        Decision::Apply(strategy("long")),
+        "the longest suffix wins"
+    );
+    assert_eq!(
+        controller.decide_at(
+            &flow(352),
+            Some(&domain("other.example.com")),
+            Duration::ZERO
+        ),
+        Decision::Apply(strategy("suffix"))
+    );
+    assert_eq!(
+        controller.decide_at(&flow(353), Some(&domain("example.com")), Duration::ZERO),
+        Decision::Direct,
+        "a wildcard never matches its bare suffix"
+    );
+}
+
+#[test]
+fn selector_controller_decides_an_ipv4_flow_with_a_synthetic_key() {
+    let mut index = RuleIndex::default();
+    index.insert_ipv4(
+        Ipv4Cidr::parse("203.0.113.0/24").expect("canonical CIDR"),
+        vec![strategy("cidr")],
+    );
+    index.insert_ipv4(
+        Ipv4Cidr::parse("203.0.113.7/32").expect("canonical CIDR"),
+        vec![strategy("host")],
+    );
+    index.exclude_ipv4(Ipv4Cidr::parse("203.0.113.9/32").expect("canonical CIDR"));
+    let controller = SelectorController::with_rules(
+        SelectionPolicy::default(),
+        RuleCandidates::new(BTreeMap::new(), index),
+    );
+
+    let first = controller
+        .decide_ip(
+            &flow(360),
+            "203.0.113.7".parse().expect("IPv4"),
+            Duration::ZERO,
+        )
+        .expect("the /32 rule matches");
+    assert_eq!(
+        first.key,
+        RuleKey::Ipv4("203.0.113.7".parse().expect("IPv4"))
+    );
+    assert_eq!(first.key.display_domain().as_str(), "ip-203.0.113.7");
+    assert_eq!(first.decision, Decision::Apply(strategy("host")));
+    assert_eq!(
+        controller
+            .selection_status()
+            .domains
+            .iter()
+            .map(|row| row.domain.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ip-203.0.113.7"],
+        "status reports the IPv4 rule key as an IP-rule key"
+    );
+
+    assert_eq!(
+        controller
+            .decide_ip(
+                &flow(361),
+                "203.0.113.8".parse().expect("IPv4"),
+                Duration::ZERO
+            )
+            .map(|decision| decision.decision),
+        Some(Decision::Apply(strategy("cidr"))),
+        "a sibling address uses the wider prefix"
+    );
+    assert_eq!(
+        controller.decide_ip(
+            &flow(362),
+            "203.0.113.9".parse().expect("IPv4"),
+            Duration::ZERO
+        ),
+        None,
+        "the exclude prefix wins over the allow"
+    );
+    assert_eq!(
+        controller.decide_ip(
+            &flow(363),
+            "198.51.100.1".parse().expect("IPv4"),
+            Duration::ZERO
+        ),
+        None
+    );
+}
+
+#[test]
+fn selector_controller_reconciles_state_created_by_a_suffix_rule() {
+    let mut index = RuleIndex::default();
+    index.insert_suffix(domain("example.com"), vec![strategy("suffix")], Vec::new());
+    let mut controller = SelectorController::with_rules(
+        SelectionPolicy::default(),
+        RuleCandidates::new(BTreeMap::new(), index),
+    );
+    let subdomain = domain("a.example.com");
+    assert_eq!(
+        controller.decide_at(&flow(370), Some(&subdomain), Duration::ZERO),
+        Decision::Apply(strategy("suffix"))
+    );
+
+    let mut index = RuleIndex::default();
+    index.insert_suffix(domain("example.com"), vec![strategy("renamed")], Vec::new());
+    controller.replace_rules(
+        SelectionPolicy::default(),
+        RuleCandidates::new(BTreeMap::new(), index),
+        Duration::from_secs(1),
+    );
+
+    assert!(
+        controller.domain_state(&subdomain).is_some(),
+        "a rule that still matches must keep its domain state"
+    );
+    assert_eq!(
+        controller.decide_at(&flow(371), Some(&subdomain), Duration::from_secs(2)),
+        Decision::Apply(strategy("renamed")),
+        "the new suffix candidate is used"
+    );
+}
+
+#[test]
+fn an_ip_shaped_domain_and_ipv4_rule_never_share_state() {
+    let ip: Ipv4Addr = "203.0.113.7".parse().expect("IPv4");
+    let ip_shaped = domain("ip-203.0.113.7");
+    let mut index = RuleIndex::default();
+    index.insert_ipv4(
+        Ipv4Cidr::parse("203.0.113.0/24").expect("canonical CIDR"),
+        vec![strategy("cidr")],
+    );
+    let mut exact = BTreeMap::new();
+    exact.insert(ip_shaped.clone(), vec![strategy("domain")]);
+    let rules = RuleCandidates::new(exact, index);
+    let mut controller = SelectorController::with_rules(SelectionPolicy::default(), rules.clone());
+
+    assert_eq!(
+        controller.decide_at(&flow(380), Some(&ip_shaped), Duration::ZERO),
+        Decision::Apply(strategy("domain"))
+    );
+    let ip_decision = controller
+        .decide_ip(&flow(381), ip, Duration::ZERO)
+        .expect("the CIDR rule matches");
+    assert_eq!(ip_decision.key, RuleKey::Ipv4(ip));
+    assert_eq!(ip_decision.decision, Decision::Apply(strategy("cidr")));
+
+    let domain_state = controller.domain_state(&ip_shaped).expect("domain state");
+    let ip_state = controller.ipv4_state(ip).expect("IPv4 state");
+    assert_eq!(domain_state.current(), Some(&strategy("domain")));
+    assert_eq!(ip_state.current(), Some(&strategy("cidr")));
+    assert_ne!(domain_state, ip_state, "the states must not be shared");
+
+    controller.record_failure(
+        &flow(380),
+        &ip_shaped,
+        &strategy("domain"),
+        millis(1),
+        Duration::from_secs(1),
+    );
+    assert!(
+        controller
+            .ipv4_state(ip)
+            .expect("IPv4 state remains")
+            .score(&strategy("domain"))
+            .is_none(),
+        "a domain outcome must not enter the IPv4 state"
+    );
+
+    controller.replace_rules(SelectionPolicy::default(), rules, Duration::from_secs(2));
+    assert!(
+        controller.domain_state(&ip_shaped).is_some(),
+        "reconciliation must keep the domain state"
+    );
+    assert!(
+        controller.ipv4_state(ip).is_some(),
+        "reconciliation must keep the IPv4 state"
+    );
+
+    let status = controller.selection_status();
+    let rows: Vec<_> = status
+        .domains
+        .iter()
+        .filter(|row| row.domain == ip_shaped)
+        .collect();
+    assert_eq!(rows.len(), 2, "both states stay visible in status");
+    assert!(rows.iter().any(|row| row.ipv4 == Some(ip)));
+    assert!(rows.iter().any(|row| row.ipv4.is_none()));
 }

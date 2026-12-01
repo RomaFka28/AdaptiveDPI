@@ -4,10 +4,12 @@
 //! Tokio и Windows handles не упоминаются, поэтому ядро проверяется
 //! детерминированными fake'ами.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use adpi_model::{AuditEvent, ConfigVersion, Decision, DomainName, FlowKey, PacketRecord};
+
+use crate::rules::RuleKey;
 
 /// Источник захваченных пакетов.
 ///
@@ -140,6 +142,20 @@ pub struct FlowProbeOwnership {
     pub global_probe: bool,
 }
 
+/// Решение для потока, у которого известен только IPv4 назначения.
+///
+/// `key` — [`RuleKey::Ipv4`], отдельный вариант ключа состояния. Клиентский
+/// SNI или Host, который выглядит как `ip-<address>`, остаётся
+/// [`RuleKey::Domain`] и не делит с правилом по адресу оценки, breaker'ы,
+/// текущую стратегию или pin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpFlowDecision {
+    /// Стабильный ключ состояния селектора для этого IPv4.
+    pub key: RuleKey,
+    /// Решение селектора по CIDR-правилам.
+    pub decision: Decision,
+}
+
 /// Политика превращает поток и его домен в решение.
 pub trait Controller {
     /// Совместимый вход без явного времени.
@@ -160,6 +176,21 @@ pub trait Controller {
     ) -> Decision {
         let _ = now;
         self.decide(flow, domain)
+    }
+
+    /// Принимает решение для потока без домена по IPv4 назначения.
+    ///
+    /// Pipeline вызывает метод только для первого сегмента данных, когда нет
+    /// ни SNI, ни Host, ни свежей записи resolver. Default implementation
+    /// возвращает None: старая политика не знает IP-правил, и поток остаётся
+    /// direct. None — штатный fail-open, а не ошибка.
+    fn decide_ip(
+        &mut self,
+        _flow: &FlowKey,
+        _ip: Ipv4Addr,
+        _now: Duration,
+    ) -> Option<IpFlowDecision> {
+        None
     }
 
     /// Принимает audit event, возникший при обработке потока.
@@ -235,5 +266,29 @@ pub trait Controller {
         _ownership: FlowProbeOwnership,
     ) {
         self.record_outcome(flow, domain, strategy, outcome, latency, now);
+    }
+
+    /// Records a handshake outcome for the exact selector key.
+    ///
+    /// The pipeline captures the key together with the pin, so an outcome for
+    /// an IPv4 rule can never be applied to a same-named domain. The default
+    /// delegates domain keys to [Controller::record_outcome_with_probe] and
+    /// ignores IPv4 keys, preserving custom controllers that predate IP rules.
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_for_key_with_probe(
+        &mut self,
+        flow: &FlowKey,
+        key: &RuleKey,
+        strategy: &adpi_model::StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        ownership: FlowProbeOwnership,
+    ) {
+        if let RuleKey::Domain(domain) = key {
+            self.record_outcome_with_probe(
+                flow, domain, strategy, outcome, latency, now, ownership,
+            );
+        }
     }
 }

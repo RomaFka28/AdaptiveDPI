@@ -126,7 +126,7 @@ pub use metrics::{
 pub use adpi_core::Metrics;
 #[cfg(windows)]
 pub use owner_file::{OwnerFileError, OwnerFilePolicy};
-pub use policy_types::PolicySnapshot;
+pub use policy_types::{PolicySnapshot, RuleCounts};
 #[cfg(windows)]
 pub use production::{
     build_runtime_policy, start, start_with_factory, AdapterHandle, DataPath, DataPathConfig,

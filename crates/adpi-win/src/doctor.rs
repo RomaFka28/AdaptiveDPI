@@ -580,8 +580,13 @@ pub struct SelectionCheck {
 /// Активная стратегия одного домена для doctor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectionDomainCheck {
-    /// Канонический домен.
+    /// Канонический домен или display-label `ip-<address>` для IPv4-правила.
     pub domain: String,
+    /// IPv4-адрес, когда состояние создано CIDR-правилом.
+    ///
+    /// Поле additive и default для старых сериализованных отчётов.
+    #[serde(default)]
+    pub ipv4: Option<String>,
     /// Активная стратегия; None означает direct или отсутствие выбора.
     pub active_strategy: Option<String>,
     /// Машинное имя причины последней смены.

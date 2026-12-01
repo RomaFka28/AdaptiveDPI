@@ -22,7 +22,7 @@ use adpi_service::{
     App, DataPathAttachError, DataPathOwner, DataPathStatus, ServiceApp, ServiceError,
 };
 use adpi_win::metrics::SUCCESS_METRIC;
-use adpi_win::{CloseOutcome, Metrics, PolicySnapshot};
+use adpi_win::{CloseOutcome, Metrics, PolicySnapshot, RuleCounts};
 
 /// Ordered journal shared by the fake composition.
 #[derive(Clone, Debug, Default)]
@@ -75,6 +75,7 @@ impl FakeStatus {
             snapshot: Mutex::new(PolicySnapshot {
                 version: None,
                 skipped_rules: Vec::new(),
+                rule_counts: RuleCounts::default(),
             }),
             selection: Mutex::new(SelectionView::new(false, Vec::new())),
         }
@@ -329,6 +330,7 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
         false,
         vec![DomainSelectionView {
             domain: "example.com".to_owned(),
+            ipv4: None,
             active_strategy: Some("tls_split".to_owned()),
             last_switch_reason: Some("sustained_advantage".to_owned()),
             switches: 2,
@@ -857,6 +859,7 @@ fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
         let domains = (0..count)
             .map(|index| DomainSelectionView {
                 domain: format!("{index:04}-{long_suffix}.example.com"),
+                ipv4: None,
                 active_strategy: Some("tls_split".to_owned()),
                 last_switch_reason: Some("sustained_advantage".to_owned()),
                 switches: 1,

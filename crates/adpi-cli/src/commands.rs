@@ -839,6 +839,7 @@ fn render_status(value: &Value, text: &mut String) {
         "fatal",
         "pipeline_version",
         "skipped_rules",
+        "rule_counts",
         "maintenance_scope",
     ] {
         if let Some(field) = value.get(key) {

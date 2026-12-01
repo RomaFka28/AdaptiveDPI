@@ -30,7 +30,7 @@ use adpi_win::doctor::{
 use adpi_win::metrics::LocalMetrics;
 #[cfg(windows)]
 use adpi_win::production::{DataPath, DataPathControl};
-use adpi_win::{CloseOutcome, PolicySnapshot};
+use adpi_win::{CloseOutcome, PolicySnapshot, RuleCounts};
 use serde_json::{json, Value};
 
 use crate::service::{ServiceControl, ServiceError, ServiceHost, ServiceState};
@@ -152,6 +152,7 @@ pub trait DataPathStatus: Send + Sync {
         PolicySnapshot {
             version: None,
             skipped_rules: self.skipped_rules(),
+            rule_counts: RuleCounts::default(),
         }
     }
 
@@ -265,6 +266,7 @@ impl DataPathStatus for DataPathControl {
                 .into_iter()
                 .map(|domain| DomainSelectionView {
                     domain: domain.domain.as_str().to_owned(),
+                    ipv4: domain.ipv4.map(|ip| ip.to_string()),
                     active_strategy: domain
                         .active_strategy
                         .map(|strategy| strategy.as_str().to_owned()),
@@ -752,6 +754,7 @@ struct PipelineReport {
     fatal: bool,
     snapshot_version: Option<u64>,
     skipped_rules: Vec<String>,
+    rule_counts: RuleCounts,
     selection: Option<SelectionView>,
 }
 
@@ -776,8 +779,12 @@ pub struct SelectionView {
 /// One domain's active strategy, switch reason and probe state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainSelectionView {
-    /// Canonical domain name.
+    /// Canonical domain name, or the `ip-<address>` display label for an IPv4
+    /// rule.
     pub domain: String,
+    /// IPv4 address when the row was created by a CIDR rule, additive to the
+    /// pre-existing `domain` field.
+    pub ipv4: Option<String>,
     /// Active strategy; None means direct or not selected yet.
     pub active_strategy: Option<String>,
     /// Machine label of the last adaptive switch reason.
@@ -828,6 +835,7 @@ impl SelectionView {
         let mut used = 0_usize;
         for domain in self.domains.drain(..) {
             let cost = domain.domain.len()
+                + domain.ipv4.as_deref().map_or(0, str::len)
                 + domain.active_strategy.as_deref().map_or(0, str::len)
                 + domain.last_switch_reason.as_deref().map_or(0, str::len)
                 + domain.last_probe_outcome.len()
@@ -859,6 +867,7 @@ impl SelectionView {
                 .iter()
                 .map(|domain| json!({
                     "domain": domain.domain,
+                    "ipv4": domain.ipv4,
                     "active_strategy": domain.active_strategy,
                     "last_switch_reason": domain.last_switch_reason,
                     "switches": domain.switches,
@@ -1339,6 +1348,7 @@ impl ServiceApp {
                     fatal: false,
                     snapshot_version: None,
                     skipped_rules: Vec::new(),
+                    rule_counts: RuleCounts::default(),
                     selection: None,
                 };
             };
@@ -1355,6 +1365,7 @@ impl ServiceApp {
         let policy = status.policy_snapshot();
         let snapshot_version = policy.version.or(fallback_version);
         let skipped_rules = policy.skipped_rules;
+        let rule_counts = policy.rule_counts;
         let windivert = if loader_released {
             "released"
         } else {
@@ -1368,6 +1379,7 @@ impl ServiceApp {
                 fatal: true,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1379,6 +1391,7 @@ impl ServiceApp {
                 fatal: false,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1392,6 +1405,7 @@ impl ServiceApp {
                 fatal,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1403,6 +1417,7 @@ impl ServiceApp {
                 fatal: false,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1415,6 +1430,7 @@ impl ServiceApp {
                     fatal,
                     snapshot_version,
                     skipped_rules,
+                    rule_counts,
                     selection: selection.clone(),
                 }
             } else {
@@ -1425,6 +1441,7 @@ impl ServiceApp {
                     fatal,
                     snapshot_version,
                     skipped_rules,
+                    rule_counts,
                     selection: selection.clone(),
                 }
             };
@@ -1443,6 +1460,7 @@ impl ServiceApp {
                 fatal,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             }
         } else {
@@ -1456,6 +1474,7 @@ impl ServiceApp {
                         fatal,
                         snapshot_version,
                         skipped_rules,
+                        rule_counts,
                         selection: selection.clone(),
                     }
                 } else {
@@ -1466,6 +1485,7 @@ impl ServiceApp {
                         fatal,
                         snapshot_version,
                         skipped_rules,
+                        rule_counts,
                         selection: selection.clone(),
                     }
                 };
@@ -1478,6 +1498,7 @@ impl ServiceApp {
                     fatal: false,
                     snapshot_version,
                     skipped_rules,
+                    rule_counts,
                     selection: selection.clone(),
                 };
             }
@@ -1490,6 +1511,7 @@ impl ServiceApp {
                 fatal: true,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             }
         }
@@ -1615,6 +1637,7 @@ impl ServiceApp {
             "fatal": report.fatal,
             "pipeline_version": report.snapshot_version,
             "skipped_rules": report.skipped_rules,
+            "rule_counts": rule_counts_json(report.rule_counts),
             "selection": report.selection.as_ref().map(SelectionView::to_json),
             "metrics": {
                 "scope": scope,
@@ -1640,6 +1663,7 @@ impl ServiceApp {
         let paused = self.maintenance_active();
         let applied = self.config_store.is_some() && report.applied && !paused;
         let skipped_rules = report.skipped_rules;
+        let rule_counts = report.rule_counts;
         let (storage, reason) = if self.config_store.is_some() {
             if paused {
                 (
@@ -1684,6 +1708,7 @@ impl ServiceApp {
             "storage": storage,
             "applied": applied,
             "skipped_rules": skipped_rules,
+            "rule_counts": rule_counts_json(rule_counts),
             "reason": reason
         })
     }
@@ -1715,6 +1740,15 @@ fn json_timestamp(line: &str) -> Option<u64> {
         .ok()?
         .get("timestamp_ms")?
         .as_u64()
+}
+
+/// Renders applied rule counts in the stable status/domains shape.
+fn rule_counts_json(counts: RuleCounts) -> Value {
+    json!({
+        "exact": counts.exact,
+        "suffix": counts.suffix,
+        "ipv4": counts.ipv4,
+    })
 }
 
 fn state_name(state: ServiceState) -> &'static str {
@@ -1769,6 +1803,7 @@ impl App for ServiceApp {
                 .into_iter()
                 .map(|domain| SelectionDomainCheck {
                     domain: domain.domain,
+                    ipv4: domain.ipv4,
                     active_strategy: domain.active_strategy,
                     last_switch_reason: domain.last_switch_reason,
                     switches: domain.switches,
@@ -2121,6 +2156,7 @@ mod tests {
             true,
             vec![DomainSelectionView {
                 domain: "example.com".to_owned(),
+                ipv4: None,
                 active_strategy: Some("tls_split".to_owned()),
                 last_switch_reason: None,
                 switches: 0,

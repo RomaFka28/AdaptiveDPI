@@ -14,6 +14,7 @@ use std::time::Duration;
 use adpi_model::{Decision, DomainName, StrategyId};
 
 use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, ProbeBudget, SwitchBudget};
+use crate::rules::RuleKey;
 use crate::scoring::{AttemptOutcome, StrategyScore};
 use crate::selection::{ProbeOutcome, SelectionPolicy, SwitchReason};
 use crate::traits::ProbeToken;
@@ -45,7 +46,7 @@ impl ProbeOwnership {
 /// снова станет лучше.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DomainState {
-    domain: DomainName,
+    key: RuleKey,
     current: Option<StrategyId>,
     scores: BTreeMap<StrategyId, StrategyScore>,
     last_switch: Duration,
@@ -72,7 +73,7 @@ impl DomainState {
     /// состояние, а не смена. Пустой список кандидатов оставляет домен в Direct.
     #[must_use]
     pub fn new(
-        domain: DomainName,
+        key: RuleKey,
         candidates: &[StrategyId],
         policy: SelectionPolicy,
         now: Duration,
@@ -86,7 +87,7 @@ impl DomainState {
         }
 
         Self {
-            domain,
+            key,
             current,
             scores,
             last_switch: now,
@@ -150,10 +151,18 @@ impl DomainState {
         self.switches
     }
 
-    /// Возвращает домен, которому принадлежит состояние.
+    /// Возвращает ключ, которому принадлежит состояние.
+    ///
+    /// [`RuleKey::Domain`] — обычный домен, [`RuleKey::Ipv4`] — IPv4-правило.
     #[must_use]
-    pub const fn domain(&self) -> &DomainName {
-        &self.domain
+    pub const fn key(&self) -> &RuleKey {
+        &self.key
+    }
+
+    /// Возвращает домен для доменного ключа; для IPv4-ключа — None.
+    #[must_use]
+    pub fn domain(&self) -> Option<&DomainName> {
+        self.key.as_domain()
     }
 
     /// Возвращает текущую стратегию, если она выбрана.
@@ -874,7 +883,7 @@ impl DomainState {
 
 #[cfg(test)]
 mod tests {
-    use super::{DomainState, SelectionPolicy};
+    use super::{DomainState, RuleKey, SelectionPolicy};
     use adpi_model::{DomainName, StrategyId};
     use std::time::Duration;
 
@@ -883,7 +892,7 @@ mod tests {
         let current = StrategyId::new("tcp_split");
         let candidate = StrategyId::new("fake_tls");
         let mut state = DomainState::new(
-            DomainName::parse("example.com").expect("valid domain"),
+            RuleKey::domain(DomainName::parse("example.com").expect("valid domain")),
             &[current.clone(), candidate.clone()],
             SelectionPolicy::default(),
             Duration::ZERO,

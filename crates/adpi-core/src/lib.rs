@@ -15,6 +15,7 @@ pub mod flow_table;
 pub mod metric_names;
 pub mod pipeline;
 pub mod resolver;
+pub mod rules;
 pub mod scoring;
 pub mod selection;
 pub mod testing;
@@ -43,6 +44,7 @@ pub use metric_names::{
 };
 pub use pipeline::{Pipeline, PipelineError, SinkDelivery};
 pub use resolver::InMemoryResolver;
+pub use rules::{DomainExclusion, RuleCandidates, RuleIndex, RuleKey, SuffixRule};
 pub use scoring::{
     AttemptOutcome, StrategyScore, LATENCY_BUDGET, LATENCY_PENALTY_WEIGHT, MIN_SCORE_SAMPLES,
     WILSON_Z,
@@ -54,6 +56,6 @@ pub use selection::{
     MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
 pub use traits::{
-    Clock, ConfigStore, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics,
-    MetricsDebug, PacketSink, PacketSource, ProbeToken,
+    Clock, ConfigStore, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome,
+    IpFlowDecision, Metrics, MetricsDebug, PacketSink, PacketSource, ProbeToken,
 };

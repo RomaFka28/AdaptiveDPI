@@ -113,6 +113,7 @@ use std::time::{Duration, Instant};
 use adpi_config::{
     ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig, SystemClock,
 };
+use adpi_core::rules::{DomainExclusion, RuleCandidates, RuleIndex};
 use adpi_core::selection::{
     SelectionPolicy, SelectionRuntime, SelectionStatus, SelectorController,
 };
@@ -121,7 +122,7 @@ use adpi_core::{
     PipelineError, PipelineStep, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL,
     MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
-use adpi_model::{DomainName, StrategyId};
+use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 use adpi_strategies::{FakeTlsOptions, Strategy, TlsSplitPosition};
 
 use crate::divert::{
@@ -129,7 +130,7 @@ use crate::divert::{
 };
 use crate::dns_cache::{SharedDnsCache, DEFAULT_TTL_MS};
 use crate::metrics::LocalMetrics;
-use crate::policy_types::PolicySnapshot;
+use crate::policy_types::{PolicySnapshot, RuleCounts};
 use crate::windivert_loader::{load_from_install_root, LoadedWinDivert, LoaderError};
 
 /// Name of the packet thread, visible in a crash dump and a debugger.
@@ -263,11 +264,40 @@ pub struct RuntimePolicy {
     /// A domain that is absent here has no candidates, and the selector returns
     /// Direct for it, which is the allowlist behaviour without a second matcher.
     pub candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+    /// Compiled wildcard-suffix and IPv4 CIDR rules, including exclusions.
+    ///
+    /// The exact map above stays the hot path for exact names. This index adds
+    /// the patterns the exact map cannot express without enumerating DNS, and
+    /// carries every exclude pattern so exclusions win at match time.
+    pub rule_index: RuleIndex,
     /// Human-readable notes about rules that cannot be represented safely.
     ///
     /// Such rules never widen capture or transformation; they only keep the
-    /// affected domain direct.
+    /// affected domain direct. A wildcard allow or a CIDR allow is now
+    /// representable, so a non-empty list is a real operator warning.
     pub skipped_rules: Vec<String>,
+}
+
+impl RuntimePolicy {
+    /// Returns the selector rule set built from this snapshot.
+    ///
+    /// The controller receives one value instead of the two fields, so an
+    /// exact-only compatibility call and a full production call have the same
+    /// shape.
+    #[must_use]
+    pub fn rule_candidates(&self) -> RuleCandidates {
+        RuleCandidates::new(self.candidates.clone(), self.rule_index.clone())
+    }
+
+    /// Returns applied rule counts by pattern kind.
+    #[must_use]
+    pub fn rule_counts(&self) -> RuleCounts {
+        RuleCounts {
+            exact: self.candidates.len(),
+            suffix: self.rule_index.suffix_count(),
+            ipv4: self.rule_index.ipv4_count(),
+        }
+    }
 }
 
 /// Minimal loader contract needed by the composition root.
@@ -658,11 +688,19 @@ struct LivePolicy {
     active_version: Option<u64>,
     /// Skipped rules of the snapshot the packet thread is running.
     active_skipped_rules: Vec<String>,
+    /// Applied exact/suffix/IPv4 rule counts of that same snapshot.
+    active_rule_counts: RuleCounts,
     /// True after the startup version was recorded once.
     initial_version_recorded: bool,
     /// True once the packet thread can no longer install a snapshot.
     thread_ended: bool,
 }
+
+/// One published snapshot ready for the packet thread.
+///
+/// The fields are generation, version, skipped rules, applied rule counts and
+/// the policy itself; they always travel together under one lock.
+type PendingPolicy = (u64, Option<u64>, Vec<String>, RuleCounts, RuntimePolicy);
 
 /// Shared live policy plus the wakeup used by replace_policy waiters.
 #[derive(Debug)]
@@ -686,6 +724,7 @@ struct LivePolicyState {
 impl LivePolicyState {
     fn new(policy: RuntimePolicy) -> Self {
         let skipped_rules = policy.skipped_rules.clone();
+        let rule_counts = policy.rule_counts();
         Self {
             inner: Mutex::new(LivePolicy {
                 version: None,
@@ -694,6 +733,7 @@ impl LivePolicyState {
                 applied_generation: 1,
                 active_version: None,
                 active_skipped_rules: skipped_rules,
+                active_rule_counts: rule_counts,
                 initial_version_recorded: false,
                 thread_ended: false,
             }),
@@ -710,7 +750,7 @@ impl LivePolicyState {
     }
 
     /// Returns the desired policy generation and a cloned snapshot.
-    fn pending(&self) -> Option<(u64, Option<u64>, Vec<String>, RuntimePolicy)> {
+    fn pending(&self) -> Option<PendingPolicy> {
         let live = self.lock();
         if live.generation <= live.applied_generation {
             return None;
@@ -719,18 +759,26 @@ impl LivePolicyState {
             live.generation,
             live.version,
             live.policy.skipped_rules.clone(),
+            live.policy.rule_counts(),
             live.policy.clone(),
         ))
     }
 
     /// Records the snapshot the packet thread built or installed.
-    fn mark_applied(&self, generation: u64, version: Option<u64>, skipped_rules: Vec<String>) {
+    fn mark_applied(
+        &self,
+        generation: u64,
+        version: Option<u64>,
+        skipped_rules: Vec<String>,
+        rule_counts: RuleCounts,
+    ) {
         {
             let mut live = self.lock();
             if generation > live.applied_generation {
                 live.applied_generation = generation;
                 live.active_version = version;
                 live.active_skipped_rules = skipped_rules;
+                live.active_rule_counts = rule_counts;
             }
         }
         self.changed.notify_all();
@@ -846,6 +894,7 @@ impl DataPathControl {
         PolicySnapshot {
             version: live.active_version,
             skipped_rules: live.active_skipped_rules.clone(),
+            rule_counts: live.active_rule_counts,
         }
     }
 
@@ -1343,18 +1392,20 @@ where
             hook();
             // Read the current snapshot on this thread: a replace published
             // before the thread starts must be the one it builds from.
-            let (generation, version, skipped_rules, policy) = {
+            let (generation, version, skipped_rules, rule_counts, policy) = {
                 let live = job_live.lock();
                 (
                     live.generation,
                     live.version,
                     live.policy.skipped_rules.clone(),
+                    live.policy.rule_counts(),
                     live.policy.clone(),
                 )
             };
-            let controller = SelectorController::with_metrics_and_runtime(
+            let rules = policy.rule_candidates();
+            let controller = SelectorController::with_metrics_and_runtime_rules(
                 policy.selection,
-                policy.candidates,
+                rules,
                 Arc::new(metrics.clone()),
                 Arc::clone(&job_live.selection),
             );
@@ -1375,7 +1426,7 @@ where
             if transform_panic_for_test {
                 pipeline = pipeline.with_test_transform_panic();
             }
-            job_live.mark_applied(generation, version, skipped_rules);
+            job_live.mark_applied(generation, version, skipped_rules, rule_counts);
             run_packet_loop(&mut pipeline, &state, &job_live);
         }));
         if body.is_err() {
@@ -1527,7 +1578,7 @@ fn apply_pending_policy<Source, Sink>(
     Source: PacketSource,
     Sink: PacketSink,
 {
-    let Some((generation, version, skipped_rules, policy)) = live.pending() else {
+    let Some((generation, version, skipped_rules, rule_counts, policy)) = live.pending() else {
         return;
     };
     // The swap time comes from the packet thread clock, not from the last
@@ -1538,11 +1589,12 @@ fn apply_pending_policy<Source, Sink>(
     let Some(now) = pipeline.monotonic_now() else {
         return;
     };
+    let rules = policy.rule_candidates();
     pipeline.replace_config(policy.pipeline);
     pipeline
         .controller_mut()
-        .replace_policy(policy.selection, policy.candidates, now);
-    live.mark_applied(generation, version, skipped_rules);
+        .replace_rules(policy.selection, rules, now);
+    live.mark_applied(generation, version, skipped_rules, rule_counts);
 }
 
 /// Builds the runtime policy snapshot from a validated bundle.
@@ -1550,9 +1602,12 @@ fn apply_pending_policy<Source, Sink>(
 /// Only enabled strategies are constructed. A strategy id this build cannot
 /// implement, a missing parameter or an out-of-range value is a clear
 /// [DataPathError::Policy] error: silently dropping a strategy would change
-/// traffic without telling the operator. Domain rules that cannot be expressed
-/// as an exact allowlist entry are recorded in [RuntimePolicy::skipped_rules]
-/// and stay direct, which never widens capture or transformation.
+/// traffic without telling the operator. Exact domains, leading-wildcard
+/// suffixes and IPv4 CIDR rules are all represented by the selector without
+/// enumerating DNS. Only a rule this build genuinely cannot compile (an
+/// unknown candidate, an excluded allow, a malformed pattern) is recorded in
+/// [RuntimePolicy::skipped_rules] and stays direct, which never widens capture
+/// or transformation.
 ///
 /// # Errors
 ///
@@ -1566,6 +1621,7 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
     let strategies = build_strategy_registry(&bundle.strategies)?;
     let mut skipped_rules = Vec::new();
     let candidates = build_candidates(&bundle.domains, &strategies, &mut skipped_rules);
+    let rule_index = build_rule_index(&bundle.domains, &strategies, &mut skipped_rules);
     Ok(RuntimePolicy {
         pipeline: PipelineConfig {
             // The only pipeline field with an exact configuration counterpart.
@@ -1578,6 +1634,7 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
         },
         selection: selection_policy(service),
         candidates,
+        rule_index,
         skipped_rules,
     })
 }
@@ -1981,16 +2038,11 @@ fn domain_parameter(config: &StrategyConfig, name: &str) -> Result<DomainName, D
 
 /// Turns exact allow rules into the selector candidate map.
 ///
-/// The allow stage keeps only exact patterns the selector can look up; a
-/// wildcard allow is recorded in the diagnostics and stays direct, because
-/// expanding it would silently widen transformation. Each allow rule is
+/// Wildcard and IPv4 CIDR allow patterns are skipped here because they are
+/// compiled into [RuleIndex] without enumerating DNS. Every exact allow rule is
 /// evaluated through [DomainRule::matches], so the rule's own exclusions also
-/// remove a candidate.
-///
-/// Every exclude rule - exact or wildcard - is then applied to the collected
-/// exact domains through the same [DomainRule::matches] semantics. Exclusions
-/// always win over allow rules, independent of file order: transforming a
-/// domain the operator excluded would violate the allowlist boundary.
+/// remove its candidate. Global exclude rules are applied to the collected
+/// exact domains as before: an exclusion always wins over an allow.
 fn build_candidates(
     rules: &[DomainRule],
     strategies: &[Strategy],
@@ -1998,9 +2050,12 @@ fn build_candidates(
 ) -> BTreeMap<DomainName, Vec<StrategyId>> {
     let mut candidates = BTreeMap::new();
     for rule in rules.iter().filter(|rule| rule.action == RuleAction::Allow) {
+        if wildcard_suffix(&rule.pattern).is_some() || rule.pattern.contains('/') {
+            continue;
+        }
         let Some(domain) = exact_domain(&rule.pattern) else {
             skipped.push(format!(
-                "{}: wildcard allow rules are not represented by the exact-domain selector; the affected traffic stays direct",
+                "{}: rule pattern is not representable by the selector; the affected traffic stays direct",
                 rule.pattern
             ));
             continue;
@@ -2012,19 +2067,7 @@ fn build_candidates(
             ));
             continue;
         }
-        let mut enabled = Vec::new();
-        for candidate in &rule.strategy_candidates {
-            if strategies.iter().any(|strategy| strategy.id == *candidate) {
-                if !enabled.contains(candidate) {
-                    enabled.push(candidate.clone());
-                }
-            } else {
-                skipped.push(format!(
-                    "{}: candidate {} is not an enabled strategy; it is not selectable",
-                    rule.pattern, candidate
-                ));
-            }
-        }
+        let enabled = enabled_candidates(rule, strategies, skipped);
         if enabled.is_empty() {
             skipped.push(format!(
                 "{}: allow rule has no enabled strategy candidate; the domain stays direct",
@@ -2040,15 +2083,189 @@ fn build_candidates(
         .iter()
         .filter(|rule| rule.action == RuleAction::Exclude)
     {
+        // A per-rule exclusion on an exclude rule would carve names back into
+        // the allowlist. Validation rejects it; the builder reports it once in
+        // build_rule_index and does not apply the rule at all, which stays
+        // fail-open.
+        if !rule.exclusions.is_empty() {
+            continue;
+        }
         candidates.retain(|domain, _| !rule.matches(domain));
     }
     candidates
 }
 
-fn exact_domain(pattern: &str) -> Option<DomainName> {
-    if pattern.starts_with("*.") {
-        return None;
+/// Compiles wildcard-suffix, IPv4 CIDR and every exclude rule into [RuleIndex].
+///
+/// A suffix or CIDR allow is represented directly: no DNS name is enumerated
+/// and no rule is expanded into the exact map. The rule's own domain exclusions
+/// stay attached to a suffix rule and are checked only when that rule matches,
+/// so a sibling subdomain keeps its candidate.
+///
+/// Exclude rules of every kind are compiled into the same index. Lookup checks
+/// them before an allow, so an exclude wins independent of file order.
+fn build_rule_index(
+    rules: &[DomainRule],
+    strategies: &[Strategy],
+    skipped: &mut Vec<String>,
+) -> RuleIndex {
+    let mut index = RuleIndex::default();
+    for rule in rules.iter().filter(|rule| rule.action == RuleAction::Allow) {
+        if let Some(suffix) = wildcard_suffix(&rule.pattern) {
+            let Ok(apex) = DomainName::parse(suffix) else {
+                skipped.push(format!(
+                    "{}: wildcard suffix is not a valid domain; the affected subdomains stay direct",
+                    rule.pattern
+                ));
+                continue;
+            };
+            let Some(exclusions) = compile_exclusions(rule, skipped) else {
+                continue;
+            };
+            let enabled = enabled_candidates(rule, strategies, skipped);
+            if enabled.is_empty() {
+                skipped.push(format!(
+                    "{}: wildcard allow rule has no enabled strategy candidate; the affected subdomains stay direct",
+                    rule.pattern
+                ));
+                continue;
+            }
+            index.insert_suffix(apex, enabled, exclusions);
+        } else if rule.pattern.contains('/') {
+            if !rule.exclusions.is_empty() {
+                skipped.push(format!(
+                    "{}: an IPv4 CIDR rule cannot list domain exclusions; the affected addresses stay direct",
+                    rule.pattern
+                ));
+                continue;
+            }
+            let Ok(cidr) = Ipv4Cidr::parse(&rule.pattern) else {
+                skipped.push(format!(
+                    "{}: IPv4 CIDR pattern is not canonical; the affected addresses stay direct",
+                    rule.pattern
+                ));
+                continue;
+            };
+            let enabled = enabled_candidates(rule, strategies, skipped);
+            if enabled.is_empty() {
+                skipped.push(format!(
+                    "{}: IPv4 allow rule has no enabled strategy candidate; the affected addresses stay direct",
+                    rule.pattern
+                ));
+                continue;
+            }
+            index.insert_ipv4(cidr, enabled);
+        }
     }
+
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Exclude)
+    {
+        if !rule.exclusions.is_empty() {
+            skipped.push(format!(
+                "{}: exclude rules cannot list exclusions; the pattern is not represented and stays direct",
+                rule.pattern
+            ));
+            continue;
+        }
+        if let Some(suffix) = wildcard_suffix(&rule.pattern) {
+            match DomainName::parse(suffix) {
+                Ok(apex) => index.exclude_subdomains(apex),
+                Err(_) => skipped.push(format!(
+                    "{}: wildcard exclusion is not a valid domain; it is not represented",
+                    rule.pattern
+                )),
+            }
+        } else if rule.pattern.contains('/') {
+            match Ipv4Cidr::parse(&rule.pattern) {
+                Ok(cidr) => index.exclude_ipv4(cidr),
+                Err(_) => skipped.push(format!(
+                    "{}: IPv4 exclusion is not canonical; it is not represented",
+                    rule.pattern
+                )),
+            }
+        } else {
+            match DomainName::parse(&rule.pattern) {
+                Ok(domain) => index.exclude_exact(domain),
+                Err(_) => skipped.push(format!(
+                    "{}: exclusion pattern is not a valid domain; it is not represented",
+                    rule.pattern
+                )),
+            }
+        }
+    }
+    index
+}
+
+/// Collects the enabled, deduplicated strategy candidates of one allow rule.
+///
+/// A candidate that this build did not construct is recorded in skipped_rules;
+/// silently dropping it would hide that the rule selects fewer strategies.
+fn enabled_candidates(
+    rule: &DomainRule,
+    strategies: &[Strategy],
+    skipped: &mut Vec<String>,
+) -> Vec<StrategyId> {
+    let mut enabled = Vec::new();
+    for candidate in &rule.strategy_candidates {
+        if strategies.iter().any(|strategy| strategy.id == *candidate) {
+            if !enabled.contains(candidate) {
+                enabled.push(candidate.clone());
+            }
+        } else {
+            skipped.push(format!(
+                "{}: candidate {} is not an enabled strategy; it is not selectable",
+                rule.pattern, candidate
+            ));
+        }
+    }
+    enabled
+}
+
+/// Compiles one rule's domain exclusions.
+///
+/// Returns None when an exclusion cannot be parsed; the whole rule is then left
+/// out so an unknown exclusion cannot silently widen transformation.
+fn compile_exclusions(
+    rule: &DomainRule,
+    skipped: &mut Vec<String>,
+) -> Option<Vec<DomainExclusion>> {
+    let mut compiled = Vec::with_capacity(rule.exclusions.len());
+    for exclusion in &rule.exclusions {
+        if let Some(suffix) = wildcard_suffix(exclusion) {
+            match DomainName::parse(suffix) {
+                Ok(apex) => compiled.push(DomainExclusion::Subdomains(apex)),
+                Err(_) => {
+                    skipped.push(format!(
+                        "{}: exclusion {} is not a valid wildcard suffix; the rule stays direct",
+                        rule.pattern, exclusion
+                    ));
+                    return None;
+                }
+            }
+        } else {
+            match DomainName::parse(exclusion) {
+                Ok(domain) => compiled.push(DomainExclusion::Exact(domain)),
+                Err(_) => {
+                    skipped.push(format!(
+                        "{}: exclusion {} is not a valid domain; the rule stays direct",
+                        rule.pattern, exclusion
+                    ));
+                    return None;
+                }
+            }
+        }
+    }
+    Some(compiled)
+}
+
+/// Returns the suffix apex of a leading-wildcard pattern.
+fn wildcard_suffix(pattern: &str) -> Option<&str> {
+    pattern.strip_prefix("*.")
+}
+
+fn exact_domain(pattern: &str) -> Option<DomainName> {
     DomainName::parse(pattern).ok()
 }
 
@@ -2258,6 +2475,7 @@ mod tests {
                 pipeline: PipelineConfig::default(),
                 selection: SelectionPolicy::default(),
                 candidates: BTreeMap::new(),
+                rule_index: super::RuleIndex::default(),
                 skipped_rules: Vec::new(),
             }
         }
@@ -2285,7 +2503,7 @@ mod tests {
             live.version = None;
             live.generation = 3;
         }
-        live.mark_applied(3, None, Vec::new());
+        live.mark_applied(3, None, Vec::new(), super::RuleCounts::default());
 
         assert!(
             matches!(
@@ -2331,6 +2549,7 @@ mod tests {
                 pipeline: PipelineConfig::default(),
                 selection: SelectionPolicy::default(),
                 candidates: BTreeMap::new(),
+                rule_index: super::RuleIndex::default(),
                 skipped_rules: Vec::new(),
             }
         }
@@ -2360,7 +2579,7 @@ mod tests {
             live.version = Some(3);
             live.generation = 3;
         }
-        live.mark_applied(3, Some(3), Vec::new());
+        live.mark_applied(3, Some(3), Vec::new(), super::RuleCounts::default());
 
         assert!(
             matches!(
@@ -2439,6 +2658,7 @@ mod tests {
             pipeline: pipeline_config.clone(),
             selection: SelectionPolicy::default(),
             candidates: initial_candidates,
+            rule_index: super::RuleIndex::default(),
             skipped_rules: Vec::new(),
         });
         let mut replacement_candidates = BTreeMap::new();
@@ -2449,6 +2669,7 @@ mod tests {
                 pipeline: pipeline_config,
                 selection: SelectionPolicy::default(),
                 candidates: replacement_candidates,
+                rule_index: super::RuleIndex::default(),
                 skipped_rules: vec!["replaced".to_owned()],
             };
             live.version = Some(9);
@@ -2462,6 +2683,7 @@ mod tests {
             crate::policy_types::PolicySnapshot {
                 version: live.active_version,
                 skipped_rules: live.active_skipped_rules.clone(),
+                rule_counts: live.active_rule_counts,
             }
         };
         assert_eq!(snapshot.version, Some(9));
@@ -2535,6 +2757,7 @@ mod tests {
             pipeline: PipelineConfig::default(),
             selection: SelectionPolicy::default(),
             candidates: BTreeMap::new(),
+            rule_index: super::RuleIndex::default(),
             skipped_rules: Vec::new(),
         };
         let (control, live) = build_control(policy.clone());

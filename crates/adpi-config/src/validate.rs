@@ -10,8 +10,8 @@ use std::fmt;
 use adpi_model::DomainName;
 
 use crate::schema::{
-    valid_domain_pattern, ConfigBundle, DomainRule, StrategyConfig, UpdateMode, UpdateSource,
-    MVP_TCP_PORTS, SCHEMA_VERSION,
+    valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig, UpdateMode,
+    UpdateSource, MVP_TCP_PORTS, SCHEMA_VERSION,
 };
 use crate::{ConfigWarning, RuleAction, StartMode};
 
@@ -1019,12 +1019,31 @@ fn validate_domains(
 
     let mut allow_rules = 0_usize;
     for (index, rule) in domains.iter().enumerate() {
-        if !valid_domain_pattern(&rule.pattern) {
+        if !valid_rule_pattern(&rule.pattern) {
             push(
                 issues,
                 ValidationCode::InvalidPattern,
                 format!("domains[{index}].pattern"),
-                format!("domain pattern {:?} is not valid", rule.pattern),
+                format!(
+                    "rule pattern {:?} is not an exact domain, a leading wildcard suffix or an IPv4 CIDR",
+                    rule.pattern
+                ),
+            );
+        }
+        if rule.pattern.contains('/') && !rule.exclusions.is_empty() {
+            push(
+                issues,
+                ValidationCode::InvalidPattern,
+                format!("domains[{index}].exclusions"),
+                "an IPv4 CIDR rule cannot list domain exclusions; add a separate exclude rule with a CIDR pattern",
+            );
+        }
+        if rule.action == RuleAction::Exclude && !rule.exclusions.is_empty() {
+            push(
+                issues,
+                ValidationCode::InvalidPattern,
+                format!("domains[{index}].exclusions"),
+                "an exclude rule cannot list exclusions; list every excluded pattern as its own rule",
             );
         }
 
@@ -1064,11 +1083,16 @@ fn validate_domains(
 
         for (exclusion_index, exclusion) in rule.exclusions.iter().enumerate() {
             if !valid_domain_pattern(exclusion) {
+                let message = if exclusion.contains('/') {
+                    "exclusion patterns must be exact domains or leading wildcards; add a separate exclude rule with a CIDR pattern".to_owned()
+                } else {
+                    format!("domain pattern {exclusion:?} is not valid")
+                };
                 push(
                     issues,
                     ValidationCode::InvalidPattern,
                     format!("domains[{index}].exclusions[{exclusion_index}]"),
-                    format!("domain pattern {exclusion:?} is not valid"),
+                    message,
                 );
             }
         }

@@ -32,6 +32,7 @@ use adpi_win::production::{
     DataPathFactory, DataPathLoader, OpenedAdapter, RuntimePolicy,
 };
 use adpi_win::windivert_loader::LoaderError;
+use adpi_win::RuleCounts;
 
 #[allow(dead_code)]
 #[path = "../../../tests/fixtures/generate.rs"]
@@ -1218,9 +1219,10 @@ fn the_data_path_exposes_the_policy_skip_list() {
     let domains = r#"version = 1
 
 [[rules]]
-pattern = "*.doubleclick.net"
+pattern = "api.example.com"
 action = "allow"
 strategy_candidates = ["tls_split"]
+exclusions = ["api.example.com"]
 "#;
     let mut data_path_config = config();
     data_path_config.config = bundle(STRATEGIES, domains);
@@ -1233,8 +1235,8 @@ strategy_candidates = ["tls_split"]
         policy
             .skipped_rules
             .iter()
-            .any(|rule| rule.contains("*.doubleclick.net")),
-        "the wildcard allow must be visible in the policy snapshot: {:?}",
+            .any(|rule| rule.contains("api.example.com")),
+        "the excluded allow must be visible in the policy snapshot: {:?}",
         policy.skipped_rules
     );
     assert!(policy.candidates.is_empty());
@@ -1409,6 +1411,12 @@ fn shipped_config_builds_the_fake_tls_profile() {
     let bundle = ConfigBundle::from_toml_strs(&service, &domains, &strategies)
         .expect("shipped configuration parses");
     let policy = build_runtime_policy(&bundle).expect("shipped configuration builds");
+    assert!(
+        policy.skipped_rules.is_empty(),
+        "every shipped rule must be representable: {:?}",
+        policy.skipped_rules
+    );
+    assert!(policy.rule_counts().exact > 0);
 
     let id = adpi_model::StrategyId::new("tls_fake_sni");
     let strategy = policy
@@ -1475,7 +1483,7 @@ handshake_budget_micros = 900
 }
 
 #[test]
-fn runtime_policy_skips_rules_it_cannot_represent_instead_of_widening() {
+fn runtime_policy_represents_a_wildcard_allow_instead_of_skipping_it() {
     let domains = r#"version = 1
 
 [[rules]]
@@ -1487,9 +1495,222 @@ strategy_candidates = ["tls_split"]
 
     let policy = build_runtime_policy(&bundle).expect("wildcard allow is not fatal");
 
-    assert!(policy.candidates.is_empty());
-    assert_eq!(policy.skipped_rules.len(), 1);
-    assert!(policy.skipped_rules[0].contains("*.doubleclick.net"));
+    assert!(
+        policy.skipped_rules.is_empty(),
+        "a wildcard allow is representable: {:?}",
+        policy.skipped_rules
+    );
+    assert!(
+        policy.candidates.is_empty(),
+        "the exact map keeps exact rules only"
+    );
+    assert_eq!(policy.rule_counts().suffix, 1);
+    let rules = policy.rule_candidates();
+    let subdomain = DomainName::parse("cdn.doubleclick.net").expect("valid domain");
+    assert!(rules.candidates_for(&subdomain).is_some());
+    let apex = DomainName::parse("doubleclick.net").expect("valid domain");
+    assert!(
+        rules.candidates_for(&apex).is_none(),
+        "a wildcard never matches the bare suffix"
+    );
+}
+
+#[test]
+fn runtime_policy_counts_suffix_and_ipv4_rules() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.example.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "203.0.113.0/24"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, domains)).expect("policy builds");
+
+    assert_eq!(
+        policy.rule_counts(),
+        RuleCounts {
+            exact: 0,
+            suffix: 1,
+            ipv4: 1,
+        }
+    );
+    assert!(
+        policy.skipped_rules.is_empty(),
+        "both kinds are representable: {:?}",
+        policy.skipped_rules
+    );
+}
+
+#[test]
+fn a_wildcard_allow_transforms_subdomains_but_not_the_apex() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("cdn.discord.com", 51_720, 1);
+    factory.source.push(syn);
+    factory.source.push(hello);
+    wait_for_counter(&metrics, "pipeline.injected", 1);
+
+    let (syn, hello) = tls_flow("discord.com", 51_721, 2);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+    wait_for_sent(&factory, &hello);
+    assert_eq!(
+        counter(&metrics, "pipeline.injected"),
+        1,
+        "the bare suffix must stay direct"
+    );
+
+    drop(data_path);
+}
+
+#[test]
+fn an_ipv4_cidr_rule_decides_a_flow_without_a_domain() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "198.51.100.0/24"
+action = "allow"
+strategy_candidates = ["http_host_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(HTTP_STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, data) = ip_only_flow(51_722, 1);
+    factory.source.push(syn);
+    factory.source.push(data);
+
+    wait_for_counter(&metrics, "pipeline.injected", 1);
+    let status = data_path.control().selection_status();
+    let row = status
+        .domains
+        .iter()
+        .find(|row| row.domain.as_str() == "ip-198.51.100.20")
+        .unwrap_or_else(|| {
+            panic!(
+                "status must show the IPv4 rule display key: {:?}",
+                status
+                    .domains
+                    .iter()
+                    .map(|row| row.domain.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        row.ipv4,
+        Some("198.51.100.20".parse().expect("IPv4")),
+        "the additive ipv4 field must mark the row as an IPv4 rule"
+    );
+
+    drop(data_path);
+}
+
+#[test]
+fn sni_wins_over_an_ipv4_rule() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "198.51.100.0/24"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    // The SNI names a domain with no rule. If the pipeline ignored it and fell
+    // back to the destination CIDR, this ClientHello would be split.
+    let (syn, hello) = tls_flow("unlisted.example.net", 51_723, 1);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+    wait_for_sent(&factory, &hello);
+
+    assert_eq!(counter(&metrics, "pipeline.injected"), 0);
+    let status = data_path.control().selection_status();
+    assert!(
+        !status
+            .domains
+            .iter()
+            .any(|row| row.domain.as_str().starts_with("ip-")),
+        "a known SNI must not create an IPv4 rule key"
+    );
+
+    drop(data_path);
+}
+
+#[test]
+fn a_resolver_observation_wins_over_an_ipv4_rule() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "198.51.100.0/24"
+action = "allow"
+strategy_candidates = ["http_host_split"]
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["http_host_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(HTTP_STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+
+    assert!(control.observe_dns(
+        IpAddr::V4(generate::SERVER_IP.into()),
+        DomainName::parse("discord.com").expect("valid domain"),
+        Duration::from_secs(60),
+    ));
+
+    let (syn, data) = ip_only_flow(51_724, 1);
+    factory.source.push(syn);
+    factory.source.push(data);
+    wait_for_counter(&metrics, "pipeline.injected", 1);
+
+    let status = control.selection_status();
+    assert!(
+        status
+            .domains
+            .iter()
+            .any(|row| row.domain.as_str() == "discord.com"),
+        "the resolver domain must own the decision"
+    );
+    assert!(
+        !status
+            .domains
+            .iter()
+            .any(|row| row.domain.as_str().starts_with("ip-")),
+        "the IPv4 rule must not run when the resolver knows the domain"
+    );
+
+    drop(data_path);
 }
 
 #[test]
@@ -2238,9 +2459,10 @@ fn policy_snapshot_never_mixes_version_and_skipped_rules() {
     let skipped_domains = r#"version = 1
 
 [[rules]]
-pattern = "*.doubleclick.net"
+pattern = "api.example.com"
 action = "allow"
 strategy_candidates = ["tls_split"]
+exclusions = ["api.example.com"]
 "#;
     let skipped_policy = replacement_policy(skipped_domains);
     let skipped_count = skipped_policy.skipped_rules.len();
@@ -2600,4 +2822,92 @@ strategy_candidates = ["tls_fake_sni"]
             "the builder error must name {field}: {message}"
         );
     }
+}
+
+#[test]
+fn an_ip_shaped_domain_and_cidr_rule_keep_separate_state() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    // The exact rule matches a client-controlled SNI that looks like the IPv4
+    // display label. The CIDR rule must decide only the no-SNI flow, and both
+    // states must stay independent.
+    const BOTH_STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "http_host_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+"#;
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "ip-198.51.100.20"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "198.51.100.0/24"
+action = "allow"
+strategy_candidates = ["http_host_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(BOTH_STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("ip-198.51.100.20", 51_730, 10);
+    factory.source.push(syn);
+    factory.source.push(hello);
+    wait_for_counter(&metrics, "pipeline.injected", 1);
+
+    let (syn, data) = ip_only_flow(51_731, 20);
+    factory.source.push(syn);
+    factory.source.push(data);
+    wait_for_counter(&metrics, "pipeline.injected", 2);
+
+    let status = data_path.control().selection_status();
+    let rows: Vec<_> = status
+        .domains
+        .iter()
+        .filter(|row| row.domain.as_str() == "ip-198.51.100.20")
+        .collect();
+    assert_eq!(
+        rows.len(),
+        2,
+        "a same-named domain and IPv4 rule must keep two states: {:?}",
+        status
+            .domains
+            .iter()
+            .map(|row| (
+                row.domain.as_str(),
+                row.ipv4,
+                row.active_strategy.as_ref().map(|s| s.as_str())
+            ))
+            .collect::<Vec<_>>()
+    );
+    let strategies: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.active_strategy.as_ref().map(|s| s.as_str()))
+        .collect();
+    assert!(strategies.contains(&"tls_split"));
+    assert!(strategies.contains(&"http_host_split"));
+    assert!(rows.iter().any(|row| row.ipv4.is_none()));
+    assert!(rows
+        .iter()
+        .any(|row| row.ipv4 == Some("198.51.100.20".parse().expect("IPv4"))));
+
+    drop(data_path);
 }
