@@ -1,17 +1,18 @@
 # Control plane: команды, проверки и откат
 
-> **Состояние на 2026-12-01.** Утверждения ниже описывают состояние до согласованного окна. Live-окно live-20261201200724 выполнено на кандидате 3c74a12 (install/start/attached/stop/uninstall); обход SNI проверен отдельно на 7f02527 (HTTP 200 для discord.com, www.youtube.com, x.com через curl). Открыты: soak, аварийный stop/kill, cross-user ACL, браузерный baseline, release key и публикация.
+**Обновление 2026-12-01.** Окно live-20261201200724 выполнено на кандидате 3c74a12: install/start/attached/stop/uninstall и загрузка WinDivert. «Не выполнялись» ниже относится к состоянию до окна. На текущем коммите повторного окна не было; открыты soak, аварийный stop/kill, cross-user ACL, browser A/B, release key и публикация.
 
 Дата фиксации: 2026-11-29. Статус: portable-пакет — **unsigned development
 build**; install/start/stop/uninstall и config apply реализованы и покрыты
-тестами, но реальные SCM-действия на этой машине не выполнялись (нужно
-подтверждение владельца); WinDivert и live-прогон — **NOT RUN / BLOCKED**.
+тестами; реальные SCM-действия и загрузка WinDivert выполнены в окне
+live-20261201200724 (кандидат 3c74a12), на текущем коммите повторно не
+прогонялись. Browser A/B, soak и stop/kill — **NOT RUN / BLOCKED**.
 
 Документ описывает, какие команды управления сейчас существуют и что они
 реально делают. Production data path входит в службу: при наличии
 WinDivert.dll/WinDivert64.sys рядом с `adpi-service.exe` status показывает
-`pipeline=attached`, иначе старт службы завершается ошибкой. Реальный
-driver-level прогон при этом остаётся NOT RUN / BLOCKED.
+`pipeline=attached`, иначе старт службы завершается ошибкой. Driver-level
+прогон выполнен в окне live-20261201200724.
 
 ## 1. Границы control plane
 
@@ -112,8 +113,9 @@ CLI `verdict`; полей `pipeline` и `windivert` в ней нет. Состо
 `config apply` заменяет активный policy snapshot; `applied` становится true только
 после того, как packet thread установил его. Привязанные потоки доигрывают
 старую стратегию, новые потоки используют новые кандидаты. `probe` возвращает
-явный `unavailable`, пока не подключён live per-domain probe. Реальный driver-level прогон,
-soak и stop/kill остаются NOT RUN / BLOCKED.
+явный `unavailable`, пока не подключён live per-domain probe. Driver-level
+прогон выполнен в окне live-20261201200724; soak, аварийный stop/kill и
+browser A/B остаются NOT RUN / BLOCKED.
 
 ## 5. Безопасный live-test порядок
 
@@ -124,7 +126,8 @@ soak и stop/kill остаются NOT RUN / BLOCKED.
    `checksums.txt`, mock/replay-тесты. Ни драйвера, ни сети, ни SCM.
 3. **Approval.** Без подписанного владельцем окна из
    [maintenance-window.md](maintenance-window.md) шаги 4–8 не выполняются;
-   их статус `NOT RUN`.
+   окно live-20261201200724 прошло эти шаги на кандидате 3c74a12, на текущем
+   коммите они `NOT RUN`.
 4. **В окне:** зафиксировать T0, выполнить подтверждённую владельцем команду
    паузы zapret, повторить сетевой контроль, затем (только по отдельному
    разрешению владельца) `adpi-cli.exe install` из каталога пакета,

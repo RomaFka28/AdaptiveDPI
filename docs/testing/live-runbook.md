@@ -4,7 +4,7 @@
 выполнить browser A/B, не сохраняя пользовательские данные. Реальный WinDivert
 описан отдельно в [maintenance-window.md](maintenance-window.md).
 
-> **Состояние на 2026-12-01.** Утверждения ниже описывают состояние до согласованного окна. Live-окно live-20261201200724 выполнено на кандидате 3c74a12 (install/start/attached/stop/uninstall); обход SNI проверен отдельно на 7f02527 (HTTP 200 для discord.com, www.youtube.com, x.com через curl). Открыты: soak, аварийный stop/kill, cross-user ACL, браузерный baseline, release key и публикация.
+**Обновление 2026-12-01.** Драйверное окно live-20261201200724 выполнено на кандидате 3c74a12: install/start/attached/stop/uninstall и загрузка WinDivert. Browser baseline, journey и A/B в этом документе по-прежнему **NOT RUN**: их никто не снимал. Обход SNI проверен отдельно, ручной переустановкой на 7f02527 (curl 200 для discord.com, www.youtube.com, x.com), это не browser-доказательство.
 
 ## Текущий статус
 
@@ -12,15 +12,15 @@
 
 | Шаг | Статус |
 |---|---|
-| Baseline Discord, YouTube, Twitter/X, GitHub через Browser MCP | **BLOCKED** — live-прогон не выполнялся, доказательств нет |
+| Baseline Discord, YouTube, Twitter/X, GitHub через Browser MCP | **BLOCKED** — browser-прогон не выполнялся, доказательств нет |
 | Browser A/B с включённым AdaptiveDPI | **NOT RUN** — нужен согласованный драйверный прогон |
 | Control-site baseline (example.com, AdaptiveDPI выключен) | **BLOCKED** — живой прогон не выполнялся |
 | Journey: Discord connect/voice, YouTube playback, X feed, GitHub clone | **BLOCKED** — живой прогон не выполнялся |
 | Journey/soak harness и схема JSON в коде | подготовлены, обычные тесты зелёные; live-кейсы ignored + env-gated |
 | IPC/CLI-контур (real named pipe, doctor producer) | выполнен локально: focused-тесты зелёные, реальная SCM-служба не устанавливалась |
 | Mock/replay suite | выполняется локально и в CI, команды ниже |
-| Реальный WinDivert | **NOT RUN** — окно не согласовано |
-| Установка/запуск/остановка/удаление службы | **NOT RUN** — install/start/stop/uninstall реализованы как локальные SCM-команды и покрыты детерминированными тестами, но на этой машине не выполнялись (нужно подтверждение владельца) |
+| Реальный WinDivert | **DONE** — live-20261201200724, кандидат 3c74a12; повторно на текущем коммите не прогонялся |
+| Установка/запуск/остановка/удаление службы | **DONE** — выполнены в live-20261201200724 (кандидат 3c74a12); на текущем коммите повторно не прогонялись |
 | Обновление службы | **BLOCKED** — update dispatch не подключён, `PINNED_RELEASE_PUBLIC_KEY = None`; transport и verifier подготовлены |
 
 Browser-результат подтверждает только доступность сайта в конкретный момент. Он
@@ -28,8 +28,8 @@ Browser-результат подтверждает только доступн�
 Поэтому строка `pass` в browser-отчёте никогда не закрывает driver-level gate.
 
 Состояние IPC/CLI на этом коммите описано честно: транспорт подключён,
-production data path входит в службу, но реальный WinDivert не загружался и
-live-прогон не выполнялся. Status показывает `pipeline=attached` только при
+production data path входит в службу; реальный WinDivert загружался в окне
+live-20261201200724, а browser-прогон не выполнялся. Status показывает `pipeline=attached` только при
 успешно прикреплённом data path; `applied=true` только при совпадении
 `config.version` и `pipeline_version`, пустом списке skipped rules и отсутствии maintenance/paused.
 
@@ -155,15 +155,15 @@ cargo run -p adpi-cli -- --help
 - `probe` отвечает `probe_unavailable`: при прикреплённом pipeline не
   подключён live per-domain probe; `config apply` уже подключён.
 - `install`, `start`, `stop`, `uninstall` — реальные локальные SCM-команды,
-  а не заглушки. На этой машине они не выполнялись: это **NOT RUN**, а не
-  доказанный успех. `uninstall` не требует соседних `adpi-service.exe`/TOML —
+  а не заглушки. Они выполнены в окне live-20261201200724 (кандидат 3c74a12);
+  на текущем коммите повторно не прогонялись. `uninstall` не требует соседних `adpi-service.exe`/TOML —
   он работает по `install.json`; `install` требует полный набор файлов рядом
   с CLI.
 - `update` и `update --check` заблокированы, потому что dispatch не подключён
   и production release public key не закреплён (`PINNED_RELEASE_PUBLIC_KEY =
   None`); transport и verifier в сборке есть: exit 1, `update_unavailable`.
-- Реальная SCM-служба, загрузка WinDivert, browser A/B и сетевые измерения
-  остаются **NOT RUN / BLOCKED**: локальные тесты IPC этого не заменяют.
+- Browser A/B, journey, soak и аварийный stop/kill остаются **NOT RUN /
+  BLOCKED**: локальные тесты IPC и драйверное окно этого не заменяют.
 
 ### 2.3 Что проверяет служба
 

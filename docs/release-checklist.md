@@ -16,7 +16,8 @@ release key и публикация.
 Task 8: **VERIFIER IMPLEMENTED / LIVE GATE BLOCKED**. Trust anchor зафиксирован,
 fail-closed verifier локального пакета и 36 детерминированных тестов зелёные.
 Реальный архив 2.2.2-A проверен локально с подготовленным install root (exit 0,
-JSON в evidence); установка и загрузка драйвера не выполнялись.
+JSON в evidence); установка и загрузка драйвера выполнены в окне
+live-20261201200724 (кандидат 3c74a12).
 
 Task 16: **PARTIAL / BLOCKED**. P-256 verifier (ECDSA P-256/SHA-256) и
 ограниченный WinHTTP transport с одним проверенным redirect на

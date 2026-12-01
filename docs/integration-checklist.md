@@ -47,13 +47,15 @@
       `docs/` в ZIP не входят); абсолютные URL указывают на aggregate-ветку
       `feature/control-plane-mvp`, а не на `main`.
 - [ ] Явно сохранены блокировки: production data path собирается и
-      запускается службой, но реальный WinDivert-прогон не выполнялся;
+      запускается службой; реальный WinDivert-прогон выполнен в окне
+      live-20261201200724 (кандидат 3c74a12), на текущем коммите не повторялся;
       `status` даёт `pipeline=attached`/`windivert=loaded` только после
       успешного старта, иначе `not_attached`/`not_loaded`. `applied` учитывает
       версию snapshot и skipped rules; updater, подпись и публикация релиза
       заблокированы.
-- [ ] Driver-level окно, browser baseline, реальный soak/performance и live
-      SCM-действия помечены NOT RUN до подтверждения владельцем.
+- [ ] Driver-level окно и live SCM-действия выполнены (live-20261201200724);
+      browser baseline, реальный soak/performance и аварийный stop/kill
+      остаются NOT RUN до отдельного подтверждения владельцем.
 
 ## Границы и финальный обзор
 
