@@ -27,6 +27,7 @@ max_wait_micros = 2000
 start_mode = "demand"
 auto_switch = false
 max_switches_per_domain_per_hour = 6
+max_probes_per_domain_per_hour = 12
 min_dwell_seconds = 60
 handshake_budget_micros = 5000
 
@@ -132,6 +133,7 @@ fn default_service_config_is_safe() {
     assert!(!service.limits.auto_switch);
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);
+    assert_eq!(service.limits.max_probes_per_domain_per_hour, 12);
     assert!(service.filter.ipv4);
     assert!(service.filter.tcp);
     assert!(!service.filter.ipv6);
@@ -254,6 +256,16 @@ fn invalid_thresholds_are_rejected() {
             "max_switches_per_domain_per_hour = 6",
             "max_switches_per_domain_per_hour = 61",
             "limits.max_switches_per_domain_per_hour",
+        ),
+        (
+            "max_probes_per_domain_per_hour = 12",
+            "max_probes_per_domain_per_hour = 0",
+            "limits.max_probes_per_domain_per_hour",
+        ),
+        (
+            "max_probes_per_domain_per_hour = 12",
+            "max_probes_per_domain_per_hour = 61",
+            "limits.max_probes_per_domain_per_hour",
         ),
         (
             "min_dwell_seconds = 60",

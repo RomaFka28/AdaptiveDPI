@@ -17,7 +17,7 @@ use std::time::Duration;
 use adpi_config::{FileConfigStore, SystemClock};
 use adpi_ipc::{Command, ConfigCommand, Request, MAX_FRAME_SIZE, PROTOCOL_VERSION};
 use adpi_service::app::dispatch;
-use adpi_service::app::{DomainSelectionView, SelectionView};
+use adpi_service::app::{DomainSelectionView, QuarantinedStrategyView, SelectionView};
 use adpi_service::{
     App, DataPathAttachError, DataPathOwner, DataPathStatus, ServiceApp, ServiceError,
 };
@@ -332,6 +332,13 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
             active_strategy: Some("tls_split".to_owned()),
             last_switch_reason: Some("sustained_advantage".to_owned()),
             switches: 2,
+            probe_attempts: 3,
+            probe_budget_remaining: 9,
+            quarantined: vec![QuarantinedStrategyView {
+                strategy: "tls_record_split".to_owned(),
+                remaining_seconds: 40,
+            }],
+            last_probe_outcome: "failure".to_owned(),
         }],
     );
 
@@ -376,6 +383,22 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
         snapshot["selection"]["domains"][0]["switches"],
         serde_json::json!(2)
     );
+    assert_eq!(
+        snapshot["selection"]["domains"][0]["probe_attempts"],
+        serde_json::json!(3)
+    );
+    assert_eq!(
+        snapshot["selection"]["domains"][0]["probe_budget_remaining"],
+        serde_json::json!(9)
+    );
+    assert_eq!(
+        snapshot["selection"]["domains"][0]["quarantined"],
+        serde_json::json!([{ "strategy": "tls_record_split", "remaining_seconds": 40 }])
+    );
+    assert_eq!(
+        snapshot["selection"]["domains"][0]["last_probe_outcome"],
+        serde_json::json!("failure")
+    );
 
     let doctor = dispatch(app.as_ref(), &request(8, Command::Doctor))
         .result
@@ -393,6 +416,14 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
         selection.domains[0].last_switch_reason.as_deref(),
         Some("sustained_advantage")
     );
+    assert_eq!(selection.domains[0].probe_attempts, 3);
+    assert_eq!(selection.domains[0].probe_budget_remaining, 9);
+    assert_eq!(
+        selection.domains[0].quarantined[0].strategy,
+        "tls_record_split"
+    );
+    assert_eq!(selection.domains[0].quarantined[0].remaining_seconds, 40);
+    assert_eq!(selection.domains[0].last_probe_outcome, "failure");
 
     let disabled = dispatch(
         app.as_ref(),
@@ -829,6 +860,10 @@ fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
                 active_strategy: Some("tls_split".to_owned()),
                 last_switch_reason: Some("sustained_advantage".to_owned()),
                 switches: 1,
+                probe_attempts: 0,
+                probe_budget_remaining: 12,
+                quarantined: Vec::new(),
+                last_probe_outcome: "none".to_owned(),
             })
             .collect::<Vec<_>>();
         *control

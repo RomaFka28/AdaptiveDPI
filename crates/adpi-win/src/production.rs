@@ -119,6 +119,7 @@ use adpi_core::selection::{
 use adpi_core::{
     BreakerConfig, Clock, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig,
     PipelineError, PipelineStep, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL,
+    MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
 use adpi_model::{DomainName, StrategyId};
 use adpi_strategies::{FakeTlsOptions, Strategy, TlsSplitPosition};
@@ -1593,6 +1594,10 @@ fn selection_policy(service: &ServiceConfig) -> SelectionPolicy {
             .limits
             .max_switches_per_domain_per_hour
             .min(DEFAULT_MAX_SWITCHES_PER_HOUR),
+        max_probes_per_domain_per_hour: service
+            .limits
+            .max_probes_per_domain_per_hour
+            .min(MAX_PROBES_PER_DOMAIN_PER_HOUR),
         breaker: BreakerConfig {
             failures: service.breaker.failures,
             window: Duration::from_secs(service.breaker.window_seconds),
@@ -2127,6 +2132,7 @@ mod tests {
         let mut service = ServiceConfig::default();
         service.limits.min_dwell_seconds = 5;
         service.limits.max_switches_per_domain_per_hour = 3;
+        service.limits.max_probes_per_domain_per_hour = 7;
         service.breaker.failures = 4;
         service.breaker.window_seconds = 11;
         service.breaker.cooldown_seconds = 13;
@@ -2139,6 +2145,7 @@ mod tests {
             "the 60 s dwell floor is a hard safety bound"
         );
         assert_eq!(policy.max_switches_per_domain_per_hour, 3);
+        assert_eq!(policy.max_probes_per_domain_per_hour, 7);
         assert_eq!(policy.breaker.failures, 4);
         assert_eq!(policy.breaker.window, std::time::Duration::from_secs(11));
         assert_eq!(
@@ -2152,12 +2159,14 @@ mod tests {
     fn selection_policy_clamps_unsafe_switch_and_dwell_values() {
         let mut service = ServiceConfig::default();
         service.limits.max_switches_per_domain_per_hour = 60;
+        service.limits.max_probes_per_domain_per_hour = 600;
         service.limits.min_dwell_seconds = 10;
         service.breaker.cooldown_seconds = 1;
 
         let policy = selection_policy(&service);
 
         assert_eq!(policy.max_switches_per_domain_per_hour, 6);
+        assert_eq!(policy.max_probes_per_domain_per_hour, 60);
         assert_eq!(policy.min_dwell, std::time::Duration::from_secs(60));
         assert_eq!(policy.breaker.cooldown, std::time::Duration::from_secs(60));
     }
