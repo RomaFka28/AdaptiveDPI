@@ -26,6 +26,9 @@ const CLIENT_RANDOM_LEN: usize = 32;
 /// Длина заголовка TLS-записи: type, version, length.
 const RECORD_HEADER_LEN: usize = 5;
 
+/// Длина заголовка handshake-сообщения: type и трёхбайтовая длина.
+const HANDSHAKE_HEADER_LEN: usize = 4;
+
 /// Максимальная длина session id в ClientHello.
 const MAX_SESSION_ID_LEN: usize = 32;
 
@@ -59,6 +62,43 @@ impl core::fmt::Display for TlsError {
 
 impl std::error::Error for TlsError {}
 
+/// Поля ClientHello, нужные стратегиям разделения.
+///
+/// Все смещения абсолютные и отсчитываются от начала переданного payload, то
+/// есть от первого байта TLS-записи. Запись должна содержать одно сообщение
+/// ClientHello; разбор не выходит за объявленные длины записи и handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientHelloInfo {
+    /// Смещение первого байта имени хоста в расширении server_name.
+    pub host_name_offset: usize,
+    /// Длина имени хоста в байтах.
+    pub host_name_len: usize,
+    /// Смещение 32-байтового client random.
+    pub client_random_offset: usize,
+    /// Смещение первого байта данных session id; при пустом id это позиция
+    /// сразу после байта длины.
+    pub session_id_offset: usize,
+    /// Длина session id, 0..=32.
+    pub session_id_len: usize,
+    /// Полная длина TLS-записи вместе с пятибайтовым заголовком.
+    pub record_len: usize,
+}
+
+/// Разбирает ClientHello и возвращает смещения его полей.
+///
+/// Смещения отсчитываются от начала payload. Результат пригоден для
+/// семантических точек разделения: SNI, середины second-level метки и конца
+/// имени хоста.
+///
+/// # Errors
+///
+/// Те же ошибки, что и у [`extract_sni`]: payload не является ClientHello
+/// (`NotTls`, `NotClientHello`), обрезан (`Truncated`), структурно
+/// противоречив (`Malformed`) или не содержит имени хоста (`NoServerName`).
+pub fn client_hello_info(payload: &[u8]) -> Result<ClientHelloInfo, TlsError> {
+    parse_client_hello_fields(payload).map(|(_, _, info)| info)
+}
+
 /// Извлекает SNI из payload одного TCP-сегмента.
 ///
 /// Возвращает имя хоста как оно записано в ClientHello: нормализацию (нижний
@@ -70,27 +110,12 @@ impl std::error::Error for TlsError {}
 /// содержит имени хоста. Любая ошибка для вызывающего означает «домен
 /// неизвестен», то есть direct.
 pub fn extract_sni(payload: &[u8]) -> Result<&str, TlsError> {
-    let mut record = Cursor::new(payload);
-
-    if record.remaining() < RECORD_HEADER_LEN {
-        // Пустой или частичный заголовок: не хватает данных, а не структуры.
-        return Err(TlsError::Truncated);
-    }
-    if record.u8()? != TLS_CONTENT_TYPE_HANDSHAKE {
-        return Err(TlsError::NotTls);
-    }
-    if record.u8()? != 3 {
-        return Err(TlsError::NotTls);
-    }
-    record.skip(1)?; // minor version: TLS 1.0..1.3 делят major 3
-
-    let record_len = usize::from(record.u16()?);
-    if record_len == 0 {
-        return Err(TlsError::Malformed);
-    }
-    let record_body = record.take(record_len)?;
-
-    parse_client_hello(record_body)
+    let (offset, len, _) = parse_client_hello_fields(payload)?;
+    let host = payload
+        .get(offset..offset + len)
+        .ok_or(TlsError::Truncated)?;
+    // parse_client_hello_fields already validated UTF-8 for the same slice.
+    core::str::from_utf8(host).map_err(|_| TlsError::Malformed)
 }
 
 /// Возвращает объявленную длину одной TLS-записи ClientHello.
@@ -136,24 +161,50 @@ pub fn client_hello_record_len(payload: &[u8]) -> Result<usize, TlsError> {
     Ok(record_end)
 }
 
-/// Разбирает первое handshake-сообщение записи и достаёт server_name.
-fn parse_client_hello(record_body: &[u8]) -> Result<&str, TlsError> {
-    let mut handshake = Cursor::new(record_body);
+/// Разбирает первое handshake-сообщение записи и возвращает имя хоста вместе
+/// с абсолютными смещениями остальных полей.
+fn parse_client_hello_fields(payload: &[u8]) -> Result<(usize, usize, ClientHelloInfo), TlsError> {
+    let mut record = Cursor::new(payload);
 
+    if record.remaining() < RECORD_HEADER_LEN {
+        // Пустой или частичный заголовок: не хватает данных, а не структуры.
+        return Err(TlsError::Truncated);
+    }
+    if record.u8()? != TLS_CONTENT_TYPE_HANDSHAKE {
+        return Err(TlsError::NotTls);
+    }
+    if record.u8()? != 3 {
+        return Err(TlsError::NotTls);
+    }
+    record.skip(1)?; // minor version: TLS 1.0..1.3 делят major 3
+
+    let record_len = usize::from(record.u16()?);
+    if record_len == 0 {
+        return Err(TlsError::Malformed);
+    }
+    let record_body = record.take(record_len)?;
+
+    let mut handshake = Cursor::new(record_body);
     if handshake.u8()? != HANDSHAKE_CLIENT_HELLO {
         return Err(TlsError::NotClientHello);
     }
     let message_len = handshake.u24()?;
     let body = handshake.take(message_len)?;
 
+    // The handshake body starts after the record header and the handshake type
+    // plus three-byte length, both counted from the beginning of the payload.
+    const BODY_OFFSET: usize = RECORD_HEADER_LEN + HANDSHAKE_HEADER_LEN;
+
     let mut hello = Cursor::new(body);
     hello.skip(2)?; // legacy_version
+    let client_random_offset = BODY_OFFSET + hello.position();
     hello.skip(CLIENT_RANDOM_LEN)?;
 
     let session_id_len = usize::from(hello.u8()?);
     if session_id_len > MAX_SESSION_ID_LEN {
         return Err(TlsError::Malformed);
     }
+    let session_id_offset = BODY_OFFSET + hello.position();
     hello.skip(session_id_len)?;
 
     let cipher_suites_len = usize::from(hello.u16()?);
@@ -174,45 +225,65 @@ fn parse_client_hello(record_body: &[u8]) -> Result<&str, TlsError> {
     }
 
     let extensions_len = usize::from(hello.u16()?);
+    let extensions_offset = BODY_OFFSET + hello.position();
     let extensions = hello.take(extensions_len)?;
 
-    parse_extensions(extensions)
+    let (host_relative, host_name_len) = parse_extensions_for_host(extensions)?;
+    let host_name_offset = extensions_offset + host_relative;
+    Ok((
+        host_name_offset,
+        host_name_len,
+        ClientHelloInfo {
+            host_name_offset,
+            host_name_len,
+            client_random_offset,
+            session_id_offset,
+            session_id_len,
+            record_len: RECORD_HEADER_LEN + record_len,
+        },
+    ))
 }
 
-/// Идёт по расширениям и возвращает первый host_name из server_name.
-fn parse_extensions(extensions: &[u8]) -> Result<&str, TlsError> {
+/// Идёт по расширениям и возвращает первый host_name из server_name вместе со
+/// смещением относительно начала блока расширений.
+fn parse_extensions_for_host(extensions: &[u8]) -> Result<(usize, usize), TlsError> {
     let mut cursor = Cursor::new(extensions);
 
     while cursor.remaining() > 0 {
         let extension_type = cursor.u16()?;
         let extension_len = usize::from(cursor.u16()?);
+        let data_offset = cursor.position();
         let data = cursor.take(extension_len)?;
 
         if extension_type == EXTENSION_SERVER_NAME {
-            return parse_server_name(data);
+            return parse_server_name(data, data_offset);
         }
     }
 
     Err(TlsError::NoServerName)
 }
 
-/// Разбирает ServerNameList и возвращает первый host_name.
-fn parse_server_name(data: &[u8]) -> Result<&str, TlsError> {
+/// Разбирает ServerNameList и возвращает первый host_name вместе со смещением
+/// относительно начала extensions.
+fn parse_server_name(data: &[u8], base: usize) -> Result<(usize, usize), TlsError> {
     let mut list = Cursor::new(data);
     let list_len = usize::from(list.u16()?);
+    let entries_offset = base + list.position();
     let entries = list.take(list_len)?;
 
     let mut cursor = Cursor::new(entries);
     while cursor.remaining() > 0 {
         let name_type = cursor.u8()?;
         let name_len = usize::from(cursor.u16()?);
+        let name_offset = entries_offset + cursor.position();
         let name = cursor.take(name_len)?;
 
         if name_type != NAME_TYPE_HOST_NAME || name.is_empty() {
             continue;
         }
 
-        return core::str::from_utf8(name).map_err(|_| TlsError::Malformed);
+        core::str::from_utf8(name).map_err(|_| TlsError::Malformed)?;
+        return Ok((name_offset, name_len));
     }
 
     Err(TlsError::NoServerName)
@@ -231,6 +302,10 @@ impl<'a> Cursor<'a> {
 
     const fn remaining(&self) -> usize {
         self.bytes.len() - self.offset
+    }
+
+    const fn position(&self) -> usize {
+        self.offset
     }
 
     fn take(&mut self, len: usize) -> Result<&'a [u8], TlsError> {
@@ -317,5 +392,112 @@ mod tests {
             client_hello_record_len(&[TLS_CONTENT_TYPE_HANDSHAKE, 3, 1, 0, 8]),
             Err(TlsError::Truncated)
         );
+    }
+
+    /// Builds one well-formed single-record ClientHello with an optional
+    /// session id. The layout mirrors what a browser sends: one cipher suite,
+    /// null compression and server_name plus supported_versions extensions.
+    fn synthetic_client_hello(sni: &str, session_id: &[u8]) -> Vec<u8> {
+        assert!(session_id.len() <= MAX_SESSION_ID_LEN);
+        let name = sni.as_bytes();
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x5a; CLIENT_RANDOM_LEN]);
+        body.push(u8::try_from(session_id.len()).expect("session id fits"));
+        body.extend_from_slice(session_id);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+
+        let mut extensions = Vec::new();
+        let list_len = 1 + 2 + name.len();
+        extensions.extend_from_slice(&[0x00, 0x00]);
+        extensions.extend_from_slice(
+            &u16::try_from(2 + list_len)
+                .expect("SNI extension fits")
+                .to_be_bytes(),
+        );
+        extensions.extend_from_slice(
+            &u16::try_from(list_len)
+                .expect("SNI list fits")
+                .to_be_bytes(),
+        );
+        extensions.push(0);
+        extensions.extend_from_slice(
+            &u16::try_from(name.len())
+                .expect("SNI name fits")
+                .to_be_bytes(),
+        );
+        extensions.extend_from_slice(name);
+        extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+        body.extend_from_slice(
+            &u16::try_from(extensions.len())
+                .expect("extensions fit")
+                .to_be_bytes(),
+        );
+        body.extend_from_slice(&extensions);
+
+        let handshake_len = u32::try_from(body.len()).expect("handshake fits");
+        let mut handshake = vec![HANDSHAKE_CLIENT_HELLO];
+        handshake.extend_from_slice(&handshake_len.to_be_bytes()[1..]);
+        handshake.extend_from_slice(&body);
+
+        let mut record = vec![TLS_CONTENT_TYPE_HANDSHAKE, 3, 1];
+        record.extend_from_slice(
+            &u16::try_from(handshake.len())
+                .expect("record fits")
+                .to_be_bytes(),
+        );
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[test]
+    fn client_hello_info_reports_offsets_without_a_session_id() {
+        let payload = synthetic_client_hello("discord.com", &[]);
+        let info = client_hello_info(&payload).expect("fixture is a valid ClientHello");
+
+        assert_eq!(info.client_random_offset, 11);
+        assert_eq!(info.session_id_offset, 44);
+        assert_eq!(info.session_id_len, 0);
+        assert_eq!(info.host_name_offset, 61);
+        assert_eq!(info.host_name_len, "discord.com".len());
+        assert_eq!(info.record_len, payload.len());
+        assert_eq!(extract_sni(&payload), Ok("discord.com"));
+    }
+
+    #[test]
+    fn client_hello_info_reports_a_copied_session_id() {
+        let session_id = [0xa5; 16];
+        let payload = synthetic_client_hello("www.youtube.com", &session_id);
+        let info = client_hello_info(&payload).expect("fixture is a valid ClientHello");
+
+        assert_eq!(info.client_random_offset, 11);
+        assert_eq!(info.session_id_offset, 44);
+        assert_eq!(info.session_id_len, 16);
+        assert_eq!(
+            &payload[info.session_id_offset..info.session_id_offset + info.session_id_len],
+            &session_id
+        );
+        assert_eq!(info.host_name_offset, 77);
+        assert_eq!(
+            &payload[info.host_name_offset..info.host_name_offset + info.host_name_len],
+            b"www.youtube.com"
+        );
+        assert_eq!(info.record_len, payload.len());
+    }
+
+    #[test]
+    fn client_hello_info_fails_closed_on_truncated_or_malformed_input() {
+        let mut truncated = synthetic_client_hello("discord.com", &[]);
+        truncated.pop();
+        assert_eq!(client_hello_info(&truncated), Err(TlsError::Truncated));
+
+        let mut malformed = synthetic_client_hello("discord.com", &[]);
+        malformed[43] = 33; // session id length above the 32-byte maximum
+        assert_eq!(client_hello_info(&malformed), Err(TlsError::Malformed));
+
+        let not_tls = [0x47_u8, 0x45, 0x54, 0x20];
+        assert_eq!(client_hello_info(&not_tls), Err(TlsError::Truncated));
     }
 }
