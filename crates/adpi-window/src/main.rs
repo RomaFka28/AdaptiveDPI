@@ -505,6 +505,10 @@ mod tests {
     fn live_is_rejected_before_any_side_effect() {
         let dir =
             std::env::temp_dir().join(format!("adpi-window-live-reject-{}", std::process::id()));
+        // A process id can be reused after an earlier panicked run left files
+        // behind; start from a clean directory so the parse path is identical
+        // on every run.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temporary directory");
         let file = |name: &str| dir.join(name).display().to_string();
         let hex = "aa".repeat(32);
