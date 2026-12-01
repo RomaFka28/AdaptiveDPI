@@ -369,6 +369,19 @@ impl SwitchBudget {
         self.remaining(now) > 0
     }
 
+    /// Возвращает ближайший момент, когда запись покинет окно.
+    ///
+    /// Нужен для планирования status generation: исчерпание окна меняет
+    /// наблюдаемый остаток бюджета без нового события.
+    #[must_use]
+    pub fn next_expiry(&self, now: Duration) -> Option<Duration> {
+        self.switches
+            .iter()
+            .map(|at| at.saturating_add(self.window))
+            .filter(|expiry| *expiry > now)
+            .min()
+    }
+
     /// Записывает переключение, если бюджет не исчерпан.
     ///
     /// Возвращает false, когда запись отклонена; отказанный вызов бюджет не

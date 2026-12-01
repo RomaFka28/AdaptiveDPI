@@ -1368,6 +1368,192 @@ fn runtime_publishes_probe_budget_and_quarantine_status() {
 }
 
 #[test]
+fn published_status_expires_quarantine_after_the_cooldown() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let runtime = Arc::new(SelectionRuntime::new());
+    let mut controller = SelectorController::with_runtime(
+        SelectionPolicy::default(),
+        candidates(&domain, &["a"]),
+        Arc::clone(&runtime),
+    );
+    controller.set_auto_switch(true);
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_681,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(StrategyId::new("a"))
+    );
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &first,
+            &domain,
+            &StrategyId::new("a"),
+            HandshakeOutcome::Reset,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    assert_eq!(
+        runtime.status().domains[0].quarantined,
+        vec![(StrategyId::new("a"), Duration::from_secs(60))]
+    );
+
+    // With the gate off no outcome arrives, only the local decision observes
+    // that the cooldown has passed. The published snapshot must not freeze on
+    // the old quarantine row.
+    controller.set_auto_switch(false);
+    let generation = controller.status_generation();
+
+    let recovered = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_682,
+    ));
+    assert_eq!(
+        controller.decide_at(&recovered, Some(&domain), Duration::from_secs(63)),
+        Decision::Apply(StrategyId::new("a"))
+    );
+
+    assert!(
+        controller.status_generation() > generation,
+        "a cooldown expiry is a status change and must bump the generation"
+    );
+    let published = runtime.status();
+    assert!(
+        published.domains[0].quarantined.is_empty(),
+        "the published snapshot must drop the expired quarantine row"
+    );
+    assert_eq!(
+        published.domains[0].active_strategy,
+        Some(StrategyId::new("a"))
+    );
+}
+
+#[test]
+fn published_status_rolls_the_probe_window_forward() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let runtime = Arc::new(SelectionRuntime::new());
+    let policy = SelectionPolicy {
+        switch_window: Duration::from_secs(10),
+        ..SelectionPolicy::default()
+    };
+    let mut controller = SelectorController::with_runtime(
+        policy,
+        candidates(&domain, &["a", "b"]),
+        Arc::clone(&runtime),
+    );
+    controller.set_auto_switch(true);
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_691,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(StrategyId::new("a"))
+    );
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &first,
+            &domain,
+            &StrategyId::new("a"),
+            HandshakeOutcome::Reset,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+
+    let probe = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_692,
+    ));
+    assert_eq!(
+        controller.decide_at(&probe, Some(&domain), Duration::from_secs(3)),
+        Decision::Probe(StrategyId::new("b"))
+    );
+    let published = runtime.status();
+    assert_eq!(published.domains[0].probe_attempts, 1);
+    assert_eq!(published.domains[0].probe_budget_remaining, 11);
+
+    controller.set_auto_switch(false);
+    let generation = controller.status_generation();
+
+    // The 10 s probe window has rolled over. A decision at t=20 observes it
+    // even though no new probe was issued.
+    let later = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_693,
+    ));
+    assert_eq!(
+        controller.decide_at(&later, Some(&domain), Duration::from_secs(20)),
+        Decision::Direct
+    );
+
+    assert!(
+        controller.status_generation() > generation,
+        "a probe-window rollover is a status change"
+    );
+    let published = runtime.status();
+    assert_eq!(
+        published.domains[0].probe_attempts, 0,
+        "the published snapshot must stop counting an expired probe"
+    );
+    assert_eq!(published.domains[0].probe_budget_remaining, 12);
+}
+
+#[test]
+fn an_earlier_decision_does_not_rewind_the_status_clock() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let runtime = Arc::new(SelectionRuntime::new());
+    let mut controller = SelectorController::with_runtime(
+        SelectionPolicy::default(),
+        candidates(&domain, &["a", "b"]),
+        Arc::clone(&runtime),
+    );
+    controller.set_auto_switch(true);
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_701,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(StrategyId::new("a"))
+    );
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &first,
+            &domain,
+            &StrategyId::new("a"),
+            HandshakeOutcome::Reset,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+
+    // The breaker opened at t=3. An out-of-order decision at t=2 must not move
+    // the observed status clock backwards and inflate the remaining cooldown.
+    let stale = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_702,
+    ));
+    assert_eq!(
+        controller.decide_at(&stale, Some(&domain), Duration::from_secs(2)),
+        Decision::Probe(StrategyId::new("b"))
+    );
+
+    let published = runtime.status();
+    assert_eq!(
+        published.domains[0].quarantined,
+        vec![(StrategyId::new("a"), Duration::from_secs(60))],
+        "status must use the latest observed time (t=3), not the earlier decision time"
+    );
+    assert_eq!(published.domains[0].probe_attempts, 1);
+}
+
+#[test]
 fn unknown_domain_decisions_do_not_bump_or_publish_status() {
     let runtime = Arc::new(SelectionRuntime::new());
     let mut controller = SelectorController::with_runtime(

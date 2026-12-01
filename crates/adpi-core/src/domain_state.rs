@@ -234,6 +234,28 @@ impl DomainState {
         quarantined
     }
 
+    /// Возвращает ближайший момент, когда time-derived status поля изменятся.
+    ///
+    /// Это не новое состояние, а расписание для status generation: карантин
+    /// убывает по секундам до cooldown deadline, а запись бюджета проб
+    /// покидает rolling-окно по времени. Selector сверяет расписание на
+    /// решениях и исходах, поэтому снимок не замерзает, но и не копируется на
+    /// каждом пакете.
+    pub(crate) fn next_status_event(&self, now: Duration) -> Option<Duration> {
+        let mut next = self.probe_budget.next_expiry(now);
+        for breaker in self.breakers.values() {
+            if let CircuitBreaker::Open(until) = breaker.state() {
+                if until > now {
+                    // Remaining seconds are rendered with as_secs(): tick once
+                    // per second, and land exactly on the cooldown deadline.
+                    let tick = now.saturating_add(Duration::from_secs(1)).min(until);
+                    next = Some(next.map_or(tick, |current| current.min(tick)));
+                }
+            }
+        }
+        next
+    }
+
     /// Возвращает момент последней смены стратегии.
     #[must_use]
     pub const fn last_switch(&self) -> Duration {

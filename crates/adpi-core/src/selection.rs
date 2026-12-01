@@ -196,14 +196,18 @@ struct PublishedSelection {
 
 /// Дешёвый маркер полей status, меняющихся помимо switches.
 ///
-/// Остаток cooldown намеренно не входит: он убывает каждую секунду и заставлял
-/// бы публиковать весь список доменов на каждом пакете, пока breaker открыт.
-/// Состав карантина и бюджет проб меняются только событиями.
+/// В отличие от первых версий он включает time-derived значения: остаток
+/// cooldown в целых секундах и остаток бюджета проб в текущем окне. Иначе
+/// публикация замирала бы на последнем событии: breaker истёк, окно проб
+/// провернулось, а generation осталась прежней. Секундная гранулярность
+/// ограничивает копирование списка доменов одним разом в секунду, а не на
+/// каждом пакете.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StatusMarker {
     probe_attempts: u32,
+    probe_budget_remaining: u32,
     last_probe_outcome: ProbeOutcome,
-    quarantined: Vec<StrategyId>,
+    quarantined: Vec<(StrategyId, u64)>,
 }
 
 /// Потокобезопасный снимок выбора, разделяемый data path и control plane.
@@ -386,11 +390,17 @@ pub struct Selector {
     metrics: Option<Arc<dyn MetricsDebug>>,
     /// Версия наблюдаемого снимка выбора.
     ///
-    /// Растёт только при изменении активной стратегии или состава доменов.
+    /// Растёт при изменении активной стратегии, состава доменов, карантина,
+    /// бюджета или вердикта пробы.
     /// Контроллер публикует снимок в [SelectionRuntime] лишь тогда, когда
     /// generation разошлась с опубликованной, поэтому горячий путь не копирует
     /// все домены на каждом пакете.
     status_generation: u64,
+    /// Ближайшее time-derived изменение status по всем доменам.
+    ///
+    /// Хранится, чтобы решения и исходы проверяли наступление cooldown/probe
+    /// window O(1), а не обходили все домены на каждом событии.
+    next_status_event: Option<Duration>,
 }
 
 impl Selector {
@@ -419,6 +429,7 @@ impl Selector {
             last_now: Duration::ZERO,
             metrics,
             status_generation: 1,
+            next_status_event: None,
         }
     }
 
@@ -452,6 +463,7 @@ impl Selector {
 
     fn bump_status_generation(&mut self) {
         self.status_generation = self.status_generation.wrapping_add(1);
+        self.next_status_event = self.compute_next_status_event();
     }
 
     /// Возвращает маркер status-полей домена, не копируя остаток cooldown.
@@ -459,28 +471,40 @@ impl Selector {
         let state = self.domains.get(domain)?;
         Some(StatusMarker {
             probe_attempts: state.probe_attempts(now),
+            probe_budget_remaining: state.probe_budget_remaining(now),
             last_probe_outcome: state.last_probe_outcome(),
             quarantined: state
                 .quarantined(now)
                 .into_iter()
-                .map(|(strategy, _)| strategy)
+                .map(|(strategy, remaining)| (strategy, remaining.as_secs()))
                 .collect(),
         })
     }
 
-    /// Помечает снимок выбора устаревшим, если наблюдаемые поля изменились.
+    /// Возвращает true, если наблюдаемые поля домена изменились.
     ///
     /// None в before означает, что домена не было: его создание уже подняло
     /// generation в ensure_domain, поэтому второй bump не нужен.
-    fn note_status_change(
-        &mut self,
-        domain: &DomainName,
-        before: &Option<StatusMarker>,
-        now: Duration,
-    ) {
-        if before.is_some() && self.status_marker(domain, now) != *before {
-            self.bump_status_generation();
-        }
+    fn status_changed(&self, domain: &DomainName, before: &Option<StatusMarker>) -> bool {
+        before.is_some() && self.status_marker(domain, self.last_now) != *before
+    }
+
+    /// Возвращает true, когда наступило запланированное time-derived событие.
+    ///
+    /// Расписание поддерживается в bump_status_generation и покрывает все
+    /// домены сразу: cooldown deadline/секунда карантина и истечение записи
+    /// бюджета проб. Проверка O(1), поэтому горячий путь не обходит домены.
+    fn take_due_status_event(&self) -> bool {
+        self.next_status_event
+            .is_some_and(|deadline| self.last_now >= deadline)
+    }
+
+    /// Пересчитывает ближайшее time-derived status событие по всем доменам.
+    fn compute_next_status_event(&self) -> Option<Duration> {
+        self.domains
+            .values()
+            .filter_map(|state| state.next_status_event(self.last_now))
+            .min()
     }
 
     /// Возвращает снимок активных стратегий и причин смен.
@@ -744,16 +768,20 @@ impl Selector {
         adaptive: bool,
     ) -> Decision {
         let before = self.switch_count(domain);
-        let before_status = self.status_marker(domain, now);
+        // Snapshot the previous observed time before decide_flow advances
+        // last_now. Otherwise a cooldown that expired between two decisions is
+        // filtered out by both markers and the published status freezes.
+        let before_status = self.status_marker(domain, self.last_now);
         let decision = self.decide_flow(flow, domain, candidates, now, adaptive);
         // A new domain is bumped by ensure_domain. A decision for an unknown
         // domain without candidates returns Direct before any state exists, so
         // it must not publish a snapshot on every handshake. Probe reservations
         // and quarantine transitions are status-visible too, not only switches.
-        if self.switch_count(domain) != before {
+        let status_changed =
+            self.take_due_status_event() || self.status_changed(domain, &before_status);
+        if self.switch_count(domain) != before || status_changed {
             self.bump_status_generation();
         }
-        self.note_status_change(domain, &before_status, now);
         self.publish_switches(domain, before);
         decision
     }
@@ -767,7 +795,7 @@ impl Selector {
         now: Duration,
         adaptive: bool,
     ) -> Decision {
-        self.last_now = now;
+        self.last_now = self.last_now.max(now);
 
         if self
             .pins
@@ -979,15 +1007,17 @@ impl Selector {
         // Обратная связь не создаёт домен: стратегия применяется только для
         // известного домена, поэтому feedback для неизвестного — шум/ошибка
         // вызывающего и не должен расти в карте состояний.
+        let before_status = self.status_marker(domain, self.last_now);
         self.last_now = self.last_now.max(now);
-        let before_status = self.status_marker(domain, now);
         if let Some(state) = self.domains.get_mut(domain) {
             if state.score(strategy).is_some() {
                 state.observe(strategy, AttemptOutcome::Success, latency, now);
             }
             state.touch(now);
         }
-        self.note_status_change(domain, &before_status, now);
+        if self.take_due_status_event() || self.status_changed(domain, &before_status) {
+            self.bump_status_generation();
+        }
 
         self.global.record_success(now);
     }
@@ -1045,8 +1075,8 @@ impl Selector {
         now: Duration,
         ownership: FlowProbeOwnership,
     ) {
+        let before_status = self.status_marker(domain, self.last_now);
         self.last_now = self.last_now.max(now);
-        let before_status = self.status_marker(domain, now);
         if let Some(state) = self.domains.get_mut(domain) {
             if state.score(strategy).is_some() {
                 let attempt = if outcome.is_success() {
@@ -1070,7 +1100,9 @@ impl Selector {
             }
             state.touch(now);
         }
-        self.note_status_change(domain, &before_status, now);
+        if self.take_due_status_event() || self.status_changed(domain, &before_status) {
+            self.bump_status_generation();
+        }
 
         if outcome.is_success() {
             self.global.record_success(now);
@@ -1087,15 +1119,17 @@ impl Selector {
         now: Duration,
         count_global: bool,
     ) {
+        let before_status = self.status_marker(domain, self.last_now);
         self.last_now = self.last_now.max(now);
-        let before_status = self.status_marker(domain, now);
         if let Some(state) = self.domains.get_mut(domain) {
             if state.score(strategy).is_some() {
                 let _ = state.observe(strategy, AttemptOutcome::Failure, latency, now);
             }
             state.touch(now);
         }
-        self.note_status_change(domain, &before_status, now);
+        if self.take_due_status_event() || self.status_changed(domain, &before_status) {
+            self.bump_status_generation();
+        }
 
         if count_global {
             self.global.record_failure(now);
@@ -1387,10 +1421,12 @@ impl Controller for SelectorController {
         domain: Option<&DomainName>,
         now: Duration,
     ) -> Decision {
-        *self
+        let mut last_now = self
             .last_now
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last_now = Some(last_now.map_or(now, |previous| previous.max(now)));
+        drop(last_now);
         self.decide_with_now(flow, domain, now)
     }
 
