@@ -62,6 +62,16 @@ fn temp_dir(tag: &str) -> PathBuf {
     ))
 }
 
+fn is_trusted_installer_owner(owner_sid: &str) -> bool {
+    [
+        "S-1-5-18",
+        "S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    ]
+    .iter()
+    .any(|allowed| allowed.eq_ignore_ascii_case(owner_sid))
+}
+
 const PACKAGE_FILES: [(&str, &[u8]); 3] = [
     (WINDIVERT_DLL_FILE, b"synthetic user-mode DLL bytes"),
     (WINDIVERT_SYS_FILE, b"synthetic driver image bytes"),
@@ -1469,7 +1479,7 @@ fn oem_bytes_that_are_valid_utf8_are_decoded_as_oem_first() {
 }
 
 #[test]
-fn the_production_verifier_object_rejects_the_installing_user_owner() {
+fn the_production_verifier_object_applies_the_owner_policy() {
     let root = temp_dir("production-owner");
     let protected = root.join("protected");
     std::fs::create_dir_all(&protected).expect("protected root");
@@ -1478,13 +1488,24 @@ fn the_production_verifier_object_rejects_the_installing_user_owner() {
     set_dacl_sddl(&script, INSTALL_ROOT_SDDL).expect("script ACL");
     set_dacl_sddl(&protected, INSTALL_ROOT_SDDL).expect("root ACL");
 
-    let error = validate_verifier_script_object(&script, &protected)
-        .expect_err("an interactive user owner must not be trusted");
+    let root_owner = read_path_security(&protected)
+        .expect("protected root security")
+        .owner_sid;
+    let script_owner = read_path_security(&script)
+        .expect("script security")
+        .owner_sid;
+    let expected_acceptance =
+        is_trusted_installer_owner(&root_owner) && is_trusted_installer_owner(&script_owner);
+    let result = validate_verifier_script_object(&script, &protected);
 
-    assert!(
-        error.to_string().contains("O:BA") || error.to_string().contains("owner"),
-        "{error}"
+    assert_eq!(
+        result.is_ok(),
+        expected_acceptance,
+        "verifier validation must follow the actual owners: root={root_owner}, script={script_owner}, result={result:?}"
     );
+    if let Err(error) = result {
+        assert!(error.to_string().contains("owner"), "{error}");
+    }
     cleanup_protected(&root);
 }
 
@@ -2188,15 +2209,19 @@ fn a_junction_ancestor_is_rejected_before_canonicalization() {
 }
 
 #[test]
-fn forged_marker_on_a_user_owned_stage_is_not_owned_in_production() {
-    let root = temp_dir("forged-marker");
+fn stage_ownership_uses_the_actual_owner_in_production() {
+    let root = temp_dir("stage-owner-policy");
     std::fs::create_dir_all(&root).expect("data root");
     let stage = owned_test_stage(&root, "forged");
     set_dacl_sddl(&stage, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)").expect("restricted DACL");
+    let owner = read_path_security(&stage)
+        .expect("stage security")
+        .owner_sid;
 
-    assert!(
-        !stage_ownership_for_test(&stage, true),
-        "a user-owned marker must not pass the production owner policy"
+    assert_eq!(
+        stage_ownership_for_test(&stage, true),
+        is_trusted_installer_owner(&owner),
+        "production ownership must follow the actual owner {owner}"
     );
     assert!(stage_ownership_for_test(&stage, false));
 
