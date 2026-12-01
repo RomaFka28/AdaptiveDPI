@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
+use crate::controller::{ControllerIdentity, ControllerSource};
 use crate::evidence::{EvidenceError, StagingFactory};
 use crate::hash::CngHasher;
 use crate::orchestrator::{
@@ -262,6 +263,23 @@ impl VerifierCheck for DryRunVerifier {
     }
 }
 
+/// Rehearsed controller identity: the manifest commit follows the run
+/// spec so the attestation gate passes without a staged manifest.
+struct DryRunController {
+    commit: String,
+}
+
+impl ControllerSource for DryRunController {
+    fn identity(&self) -> Result<ControllerIdentity, String> {
+        Ok(ControllerIdentity {
+            path: r"C:\Staging\adpi-window.exe".to_owned(),
+            sha256: "aa".repeat(32),
+            manifest_sha256: "bb".repeat(32),
+            manifest_commit: self.commit.clone(),
+        })
+    }
+}
+
 struct DryRunRecord;
 impl InstallRecordCheck for DryRunRecord {
     fn is_installed(&self) -> Result<bool, String> {
@@ -296,6 +314,9 @@ pub fn run(spec: &WindowSpec, nonce: &str) -> Result<LiveOutcome, LiveError> {
     let hasher = CngHasher;
     let clock = WallClock;
     let staging = DryRunStaging;
+    let controller = DryRunController {
+        commit: spec.commit.clone(),
+    };
     let adpi_reader = FixedState(ServiceObservation::new(WindivertState::Absent));
     let ports = Ports {
         hasher: &hasher,
@@ -310,6 +331,7 @@ pub fn run(spec: &WindowSpec, nonce: &str) -> Result<LiveOutcome, LiveError> {
         record: &record,
         clock: &clock,
         staging: &staging,
+        controller: &controller,
     };
     run_dry_run(spec, &ports, nonce)
 }

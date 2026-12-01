@@ -9,10 +9,12 @@
 Дата: 2026-12-01. Окно: **NOT APPROVED. NOT RUN.** Живой прогон разрешён
 только после двух чистых ревью фазы 2 и окна с присутствующим владельцем.
 
-Preflight уже пройден: 2026-12-01T00:11:29Z, exit 0, пакет
-`C:\Program Files\AdaptiveDPI-window` (запись в `live\last-run.json`).
-Повторять preflight не обязательно, если пакет и пины не менялись; живой
-прогон начинается с проверки хеша контроллера (раздел 2.1).
+Preflight от 2026-12-01T00:11:29Z (exit 0, пакет
+`C:\Program Files\AdaptiveDPI-window`) — исторический факт, а не допуск:
+после любого мержа обязателен свежий preflight против merged HEAD,
+независимо от прежнего прохождения. Без свежего preflight живое окно
+не начинается. Прогон 2026-12-01 был записан в журнал окна; локальные файлы
+каталога `live\` доказательством не являются и в журнале не цитируются.
 
 Живой прогон по-прежнему невозможен без реально установленной службы; ниже
 перечислены условия, которые окно не обходит:
@@ -189,8 +191,9 @@ SHA256`), сверяет с `hashes.json` и с записью в журнале
 Безопасная проверка возможностей без драйвера:
 
 ```powershell
+# Cwd — корень чекаута; запуск — по полному staged-пути контроллера.
 $env:ADPI_WINDOW_ALLOW_LIVE = '1'
-adpi-window.exe --mode dry-run <тот же набор аргументов, что для live> --output-dir <fresh>
+& "<staging>\adpi-window.exe" --mode dry-run <тот же набор аргументов, что для live> --output-dir <fresh>
 Remove-Item Env:ADPI_WINDOW_ALLOW_LIVE
 ```
 
@@ -205,9 +208,14 @@ exit 2 с сообщением, что это packaging-only binary.
 
 Бинарь запускается из discoverable checkout: корень репозитория ищется по
 рабочему каталогу и по пути исполняемого файла; вне чекаута разбор
-аргументов отказывает с exit 2. В журнал записываются путь к контроллеру,
-его SHA-256 (сверенный с `<staging>\hashes.json`), путь к `adpi-cli.exe`,
-его SHA-256 и commit из манифеста пакета.
+аргументов отказывает с exit 2. Запуск выполняется по полному staged-пути
+(`& "<staging>\adpi-window.exe"`) из корня чекаута — голое имя без пути не
+используется: его нет в `PATH`. Перед любыми побочными эффектами код хеширует
+запущенный exe, требует равенства с `sha256` из `<staging>\hashes.json` и требует
+`commit` манифеста равным `--commit` (reviewed commit); несовпадение даёт exit 4
+до создания staging. В evidence и его binding записываются `controller_path`,
+`controller_sha256`, `controller_manifest_sha256` и `controller_manifest_commit`;
+manifest commit обязан равняться commit документа.
 
 Размещение пакета окна: каталог пакета собирается вне корней продукта —
 например `C:\Program Files\AdaptiveDPI-window\<id>` (строго не
@@ -235,9 +243,9 @@ exit 2 с сообщением, что это packaging-only binary.
 ## 2.2 Проверка adpi-window preflight (read-only, выполняется всегда)
 
 Preflight — режим по умолчанию и единственный режим пакета по умолчанию.
-Он уже пройден на этой машине (2026-12-01T00:11:29Z, exit 0, пакет
-`C:\Program Files\AdaptiveDPI-window`); повторный прогон нужен только
-если менялись пакет, пины, `config/` или состояние машины. `--mode live`
+Preflight выполняется заново перед каждым живым окном против текущего
+merged HEAD: прежний passing-прогон (включая прогон 2026-12-01T00:11:29Z,
+exit 0) допуском не является, независимо от неизменности пакета и пинов. `--mode live`
 и `--mode dry-run` в preflight-сборке отклоняются разбором аргументов с
 exit 2 до хеширования, staging, проверки elevation и любых вызовов; в
 live-сборке они требуют `ADPI_WINDOW_ALLOW_LIVE=1`. Ручная
@@ -252,8 +260,11 @@ SCM-последовательность раздела 2 (`sc.exe query Adaptiv
 `--probe-arg` повторяется, либо задаётся через `ADPI_WINDOW_PROBE_ARGS`
 по одному аргументу на строку):
 
+Запуск — из корня чекаута, по полному staged-пути контроллера
+(`& "<staging>\adpi-window.exe" ...`); голое имя без пути не используется.
+
 ```powershell
-adpi-window --mode preflight `
+& "<staging>\adpi-window.exe" --mode preflight `
   --window-id <token> --commit <40 hex> `
   --binary <abs adpi-service.exe> --binary-sha256 <64 hex> `
   --windivert-zip <abs WinDivert.zip> --windivert-zip-sha256 <64 hex> `
@@ -267,13 +278,29 @@ adpi-window --mode preflight `
   [--config-version <N>] [--filter-id <token>] [--nonce <32 hex>]
 ```
 
+Сохранённая preflight-запись — это JSON-документ из stdout выше,
+перенаправленный в файл вне репозитория, плюс exit-код рядом с ним:
+
+```powershell
+& "<staging>\adpi-window.exe" --mode preflight ` <тот же набор аргументов> `
+  > <dir-вне-репозитория>\preflight.json
+$code = $LASTEXITCODE
+Set-Content -LiteralPath <dir-вне-репозитория>\preflight.exit -Value $code -Encoding ASCII
+```
+
+`<dir-вне-репозитория>` — свежий каталог вне чекаута. Пара файлов
+(`preflight.json` + `preflight.exit`) — единственная форма preflight-записи,
+на которую ссылается runbook ниже словом «журнал» в preflight-контексте:
+консольный вывод без сохранённого файла и кода записью не считается.
+
 `--config-version` и `--filter-id` теперь **необязательные ожидания**.
 Живой гейт берёт версию конфигурации из принятого документа
 `adpi-cli status --json` и связывает её с evidence; если оператор задал
 ожидание и документ сообщает другое значение, окно падает fail-closed.
 Реальный status-документ не содержит filter id, поэтому evidence получает
 его только когда документ его сообщает; операторское значение не выдаётся
-за наблюдаемое.
+за наблюдаемое. Но ожидание молча не игнорируется: если `--filter-id` задан,
+а документ filter id не сообщает (или сообщает другой), окно падает fail-closed.
 
 Предусловие размещения пакета: `--binary` обязан быть именно
 `<каталог --cli>/adpi-service.exe` (это файл, который копирует install), а
@@ -364,8 +391,10 @@ trust anchor (`TrustAnchor`), незащищённое расположение 
 пользовательском каталоге даёт именно `3`, а не `6`.
 
 Живой режим добавляет коды `5` (live требует elevation: проверка идёт до
-любых побочных эффектов) и `4` (окно выполнено, но outcome=fail). Pass
-публикует `evidence.final.json`; fail оставляет только
+любых побочных эффектов) и `4` (окно выполнено, но outcome=fail).
+Аттестация контроллера (хеш exe против манифеста, commit манифеста против
+`--commit`) также даёт `4`, но до создания staging и любых побочных эффектов.
+Pass публикует `evidence.final.json`; fail оставляет только
 `evidence.pending.json` и никогда не публикует pass-артефакт.
 
 Значение готовности (`ready=true`) требует одновременно: каталог
@@ -405,9 +434,10 @@ trust anchor (`pinned_windivert_trust_anchor` + `verify_archive_pin`);
 каталоге остаётся там до установки — его целостность на этом этапе держат
 пин, anchor и re-hash, а при установке перепроверяет Task 8 verifier.
 
-Действие владельца до 07:00: прогнать один настоящий preflight собранным
-бинарём против размещённого пакета окна, записать exit-код и документ в
-журнал. Без этого шага окно не начинается.
+Действие владельца до 07:00: прогнать свежий preflight собранным
+бинарём против размещённого пакета окна и текущего merged HEAD и сохранить
+preflight-запись (`preflight.json` + `preflight.exit` вне репозитория, §2.2).
+Без свежей записи окно не начинается; прогон 2026-12-01 допуском не является.
 
 ## 3. Порядок живого окна (owner present)
 
@@ -415,18 +445,24 @@ trust anchor (`pinned_windivert_trust_anchor` + `verify_archive_pin`);
 присутствующим владельцем. Всё остальное время доступны preflight и
 dry-run; они не трогают драйвер, SCM и сеть.
 
-Все времена — UTC. Каждый шаг записывается в журнал: время, команда,
-результат, хеши.
+Все времена — UTC. Каждый шаг записывается в журнал окна — переходы
+`transitions`, команды с exit-кодами и потоками, хеши и запись `restore`
+в evidence (`failure` при отказе содержит журнал restore целиком).
 
 ### 3.1 Предусловия
 
 - [ ] Два чистых ревью фазы 2 приложены к журналу окна.
 - [ ] Владелец присутствует, окно ≤ 30 минут, `window_id` назначен.
-- [ ] Контроллер собран по §2.1.2, его SHA-256 сверен с `<staging>\hashes.json` и с записью в журнале.
-- [ ] `--mode dry-run` на этом же контроллере завершился exit 0 и
-      опубликовал `evidence.final.json`.
-- [ ] Preflight по §2.2 пройден (на этой машине — 2026-12-01T00:11:29Z,
-      exit 0) или повторён после изменений.
+- [ ] Контроллер собран по §2.1.2; оператор перехешировал staged-файл
+      (`Get-FileHash`), сверил с `<staging>\hashes.json` и с записью в журнале,
+      и запускает именно этот файл по полному пути из корня чекаута
+      (commit манифеста равен reviewed commit; код перепроверяет оба условия
+      с exit 4 при расхождении).
+- [ ] `--mode dry-run` на этом же контроллере (тот же полный путь) завершился
+exit 0 и опубликовал `evidence.final.json`.
+- [ ] Свежий preflight по §2.2 против merged HEAD пройден, запись сохранена
+      (`preflight.json` + `preflight.exit` вне репозитория); прогон 2026-12-01
+      допуском не является.
 - [ ] Точные команды паузы/восстановления zapret зафиксированы; VPN
       выключен владельцем до T0 (VPN-клиенты с WinDivert/WFP-фильтрами
       дают ложные счётчики и конфликт драйверов).
@@ -450,8 +486,9 @@ dry-run; они не трогают драйвер, SCM и сеть.
    репозитория:
 
    ```powershell
+   # Cwd — корень чекаута; запуск — по полному staged-пути контроллера.
    $env:ADPI_WINDOW_ALLOW_LIVE = '1'
-   adpi-window.exe --mode live `
+   & "<pkg>\adpi-window.exe" --mode live `
      --window-id <token> --commit <40 hex> `
      --binary <pkg>\adpi-service.exe --binary-sha256 <64 hex> `
      --windivert-zip <abs WinDivert.zip> --windivert-zip-sha256 <64 hex> `
@@ -479,35 +516,45 @@ dry-run; они не трогают драйвер, SCM и сеть.
    `status --json` до `pipeline=attached`, `state=running`, `applied=true`
    (не более `--command-timeout-ms`); re-hash зонда; один `curl` в job
    object с kill-on-close; `status --json` после зонда; `stop --json`;
-   `uninstall --json` только если install сделало это окно; restore
-   чужого WinDivert (start/stop по журналу); публикация evidence.
+   `uninstall --json` только если install сделало это окно; restore WinDivert
+   по журналу и базлайну (§6, таблица): чужой драйвер — start/stop, window-created
+   служба при базлайне `Absent` — verified delete после проверки пути образа;
+   публикация evidence.
 6. **Pass-критерии** (все одновременно): exit 0; `evidence.final.json`;
    `status_before`/`status_after` — service `AdaptiveDPI`, pipeline
    `attached`, state `running`, applied `true`, одинаковая наблюдаемая
    версия конфигурации; сумма `pipeline.packets` + `pipeline.direct`
    выросла между сэмплами; probe exit 0 и 0 процессов после job;
    install/start/stop/uninstall — exit 0 и контрактные документы;
-   5 переходов журнала с service `WinDivert`; restore action
-   `none`/`start`/`stop` и финальное наблюдение равно pre-window.
+   5 переходов журнала с service `WinDivert`; restore action `none`/`start`/
+   `stop`/`delete` (`delete` — только при базлайне `Absent` с проверенным путём
+   образа) и финальное наблюдение равно pre-window.
 7. **Стоп-условия** (немедленный rollback): любой exit кроме 0; нулевая
    дельта счётчиков; status не attached/running/applied или другой service;
    install/start/stop/uninstall вернул не тот документ; restore
    `refused`/`failed`; сеть пропала (C2/C3/C4); изменился чужой драйвер.
 8. **Rollback** — §6. Окно само останавливает и удаляет только свою
-   установку и пытается вернуть WinDivert; чужие файлы и служба не
-   удаляются никогда. Если restore отказал (служба исчезла или сменился
-   путь образа), окно падает с приложенным журналом; владелец вручную
-   выполняет `sc.exe start WinDivert` (если до окна драйвер был RUNNING)
-   и фиксирует результат.
+   установку и возвращает WinDivert по таблице базлайнов: чужой драйвер —
+   start/stop, window-created служба при базлайне `Absent` — stop+delete после
+   проверки пути образа (`%ProgramFiles%\AdaptiveDPI\WinDivert64.sys`);
+   чужие файлы и чужая служба не удаляются никогда. Если restore отказал
+   (служба исчезла, сменился путь образа или путь не совпал с install root),
+   окно падает с приложенным журналом; ручное восстановление — только по
+   таблице §6, без безусловного `sc.exe start WinDivert`.
 9. **Восстановление zapret и VPN** подтверждённой командой; post-check §7;
-   T1 в журнал.
+   T1 фиксируется как `finished_unix_ms` в evidence.
 
 ### 3.3 Evidence
 
 Каталог: `<output-dir>\<window-id>-<nonce>\`. Pass — `evidence.final.json`
 + `evidence.final.json.sha256`; fail — только `evidence.pending.json`.
-Документ содержит nonce, commit, хеши, наблюдаемую версию конфигурации,
-filter id (если наблюдался), счётчики, install-отчёт, оба status-сэмпла,
+Документ содержит nonce, commit, хеши, `controller_path`/`controller_sha256`/
+`controller_manifest_sha256`/`controller_manifest_commit` (commit манифеста обязан
+равняться commit документа), наблюдаемую версию конфигурации,
+filter id (если наблюдался), счётчики (`cli_commands` — все попытки, `cli_failures` —
+только ненулевые lifecycle-выходы и принятый status-сэмпл; заменённый retry
+и проваленный батч в счётчик не входят, но блокируют pass через outcome),
+install-отчёт, оба status-сэмпла,
 каждую CLI-команду с exit code и потоками, probe-аргументы, пять
 переходов журнала с именем службы и restore-запись. Журнал restore при
 отказе печатается в `failure` целиком.
@@ -577,45 +624,66 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 
 ## 6. Emergency rollback
 
-Выполняется без дополнительных согласований, в этом порядке:
+Выполняется без дополнительных согласований, в этом порядке. Под «журналом
+окна» ниже понимаются только реальные поля evidence: `evidence.pending.json`
+/ `evidence.final.json` (поле `failure`, переходы `transitions`, запись
+`restore`, счётчики `counters`); отдельных текстовых логов окно не ведёт.
+Ручное восстановление WinDivert — только по таблице базлайнов ниже;
+безусловного `sc.exe start WinDivert` больше нет: для vanished/переуказанной
+службы или для window-created службы он не работает или вреден.
+
+| Базлайн pre-window | Ручное восстановление WinDivert |
+|---|---|
+| `RUNNING` (чужой драйвер, например zapret) | Служба на месте, путь образа совпадает с `transitions[pre_window].image_path`: `sc.exe start WinDivert` (если `STOPPED`), затем `sc.exe query WinDivert` — состояние равно pre-window (`transitions[pre_window].windivert`). |
+| `RUNNING`, но служба исчезла или сменила путь образа | Ничего не пересоздавать и не чинить: приложить evidence (поле `failure` + запись `restore` с переходами `transitions`) и сообщить владельцу. |
+| `NotRunning` (чужой остановленный драйвер) | Служба на месте, путь образа совпадает с `transitions[pre_window].image_path`: `sc.exe stop WinDivert` (если `RUNNING`), затем `sc.exe query WinDivert`. Исчезла/сменила путь — как строка выше. |
+| `Absent` (чистая машина; службу создало окно) | Проверить `sc.exe qc WinDivert`: путь образа обязан равняться `%ProgramFiles%\AdaptiveDPI\WinDivert64.sys`. Совпал — `sc.exe stop WinDivert` (если запущена), затем `sc.exe delete WinDivert`, затем `sc.exe query WinDivert` возвращает отсутствие службы. Не совпал — не трогать, приложить evidence (поле `failure` + запись `restore`) и сообщить владельцу. |
+
+Шаги:
 
 1. `sc.exe stop AdaptiveDPI` (если служба запущена). Если окно уже
    выполнило `stop`, шаг подтверждает состояние `STOPPED`.
-2. Чужой WinDivert не удаляется. Если до окна он был RUNNING и сейчас
-   `STOPPED`, выполнить `sc.exe start WinDivert` и проверить
-   `sc.exe query WinDivert`. Если служба исчезла или сменила путь образа,
-   восстановление вручную невозможно без чужих файлов — приложить журнал
-   окна (`failure` содержит журнал restore) и сообщить владельцу.
-3. Остановить тестовый процесс по PID из журнала:
-   `taskkill /PID <PID> /T /F`.
-3. Проверить, что тестовый процесс и его фильтр действительно убраны:
-   `tasklist /FI "PID eq <PID>"` не показывает процесс, а журнал тестового
-   процесса содержит строку о закрытии handle (`WinDivertClose`).
-   `sc.exe query WinDivert` совпадает с pre-window: лишней загрузки драйвера не
-   осталось. Живой процесс или незакрытый handle — незавершённый rollback:
-   повторить `taskkill /PID <PID> /T /F` и проверить снова.
+2. Восстановить WinDivert по таблице базлайнов выше и проверить
+   `sc.exe query WinDivert` против pre-window: лишней загрузки драйвера не
+   осталось (сверка с `transitions[pre_window]` и записью `restore`). Чужие файлы и чужая служба не удаляются никогда; window-created
+   служба при базлайне `Absent` удаляется только после проверки пути образа.
+3. Убедиться, что probe не оставил процессов: в `evidence.pending.json`
+   `counters.probe_exit_code` — 0, `probe_timed_out` — false,
+   `active_processes_at_close` — 0, `total_processes` — ≥ 1. Ненулевые
+   остатки — незавершённый rollback: окно уже выполнило kill-on-close;
+   новых ручных kill вне окна не требуется, факт фиксируется в поле `failure`.
 4. Выполнить `<RESTORE_COMMAND>` для zapret.
 5. `sc.exe query <ZAPRET_SERVICE>` — компонент снова работает.
 6. `ping -n 4 1.1.1.1` и HTTPS-проверка — сеть восстановлена.
 7. Убедиться, что production-фильтр не изменён: `git diff --exit-code -- config/`
-   не показывает изменений, а текущая строка фильтра совпадает с записанной в
-   журнале до окна. Внутри окна `cargo test` и `cargo build` не запускаются.
-8. Записать T1 UTC, сработавший порог и выполненные команды.
+   не показывает изменений, а текущая строка фильтра совпадает с зафиксированной
+   до окна (строка фиксируется в журнале окна до T0 вместе с `window_id`). Внутри окна `cargo test` и `cargo build` не запускаются.
+8. Записать T1 UTC (`finished_unix_ms`), сработавший порог и выполненные команды
+   в поле `failure` / отчёт окна.
 
-Во время rollback запрещено: удалять драйвер WinDivert без отдельного разрешения,
-перезагружать машину, менять DNS/маршруты/registry/firewall, отключать Defender
-или Secure Boot, удалять конфигурацию zapret.
+Во время rollback запрещено: удалять чужой драйвер WinDivert, пересоздавать
+исчезнувшую службу, перезагружать машину, менять DNS/маршруты/registry/firewall,
+отключать Defender или Secure Boot, удалять конфигурацию zapret. Удаление
+window-created службы при базлайне `Absent` после проверки пути образа — часть
+процедуры выше, а не запрещённое действие.
 
 ## 7. Post-check
 
 - `sc.exe query AdaptiveDPI` — `STOPPED`, автозапуск не включён.
-- `sc.exe query WinDivert` — состояние совпадает с pre-window.
-- Тестового процесса нет: `tasklist /FI "PID eq <PID>"` пуст, handle/filter
-  закрыт (строка `WinDivertClose` в журнале теста), лишних фильтров не осталось.
+- `sc.exe query WinDivert` — состояние, тип запуска и путь образа совпадают
+  с `transitions[pre_window]` (для базлайна `Absent` служба отсутствует,
+  что совпадает с `transitions[restore]` и записью `restore`).
+- Probe не оставил процессов — по полям `evidence.final.json` (`counters`):
+  `probe_exit_code` равен 0, `probe_timed_out` — false,
+  `active_processes_at_close` — 0, `total_processes` — ≥ 1.
+- Запись `restore` в `evidence.final.json`: action `none`/`start`/`stop`
+  (чужой драйвер) или `delete` (базлайн `Absent`), `restore.after` равно
+  `transitions[pre_window]`, поле `failure` отсутствует.
 - `ping` и HTTPS проходят, записано время.
 - `git status --short` — без изменений `config/` и без новых бинарных файлов.
-- В журнале есть `window_id`, T0, T1, все контрольные точки, PID тестового
-  процесса и порт.
+- В `evidence.final.json` есть `window_id`, `started_unix_ms`/T0,
+  `finished_unix_ms`/T1 и пять переходов `transitions` с service `WinDivert`;
+  сетевые контрольные точки C0–C5 зафиксированы `ping`/HTTPS-проверками из §5.
 - В отчёте отдельно перечислены выполненные, пропущенные и отложенные шаги.
 
 ## 8. Что окно доказывает и что нет
@@ -626,8 +694,9 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 - привязку конвейера (`pipeline=attached`, `state=running`, `applied=true`)
   и рост `pipeline.packets`+`pipeline.direct` между сэмплами;
 - один реальный probe в job object без оставшихся процессов;
-- возврат чужого WinDivert в журналированное состояние (start/stop) без
-  удаления чужих файлов;
+- возврат WinDivert в журналированное состояние: чужой драйвер — start/stop
+  без удаления чужих файлов; window-created служба при базлайне `Absent` —
+  stop+delete после проверки пути образа;
 - pass-артефакт только после завершённой очистки.
 
 Окно не доказывает:

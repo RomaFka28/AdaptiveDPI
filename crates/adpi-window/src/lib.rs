@@ -41,6 +41,7 @@
 compile_error!("live-mode is a test-only feature; release packaging must not enable it");
 
 pub mod cli;
+pub mod controller;
 #[cfg(feature = "live-mode")]
 pub mod dry_run;
 #[cfg(windows)]
@@ -65,6 +66,10 @@ pub mod windivert_scm;
 pub use cli::{
     parse_cli_error_document, CliError, CliErrorDocument, CliOutcome, CliRunner, CliStep,
     ProcessCliRunner, WINDIVERT_PACKAGE_ENV, WINDIVERT_VERIFIER_ENV,
+};
+pub use controller::{
+    window_install_sys, ControllerIdentity, ControllerSource, ProductionController,
+    CONTROLLER_MANIFEST_FILE,
 };
 #[cfg(windows)]
 pub use elevation::TokenElevation;

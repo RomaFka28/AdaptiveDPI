@@ -11,14 +11,16 @@ use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
+use std::path::{Path, PathBuf};
+
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_DOES_NOT_EXIST};
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
-    QueryServiceStatusEx, StartServiceW, QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT,
-    SC_STATUS_PROCESS_INFO, SERVICE_CONTINUE_PENDING, SERVICE_CONTROL_STOP, SERVICE_PAUSED,
-    SERVICE_PAUSE_PENDING, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
-    SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    CloseServiceHandle, ControlService, DeleteService, OpenSCManagerW, OpenServiceW,
+    QueryServiceConfigW, QueryServiceStatusEx, StartServiceW, QUERY_SERVICE_CONFIGW,
+    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTINUE_PENDING, SERVICE_CONTROL_STOP,
+    SERVICE_PAUSED, SERVICE_PAUSE_PENDING, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
+    SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
 };
 
 use crate::state::{
@@ -31,6 +33,12 @@ pub use crate::state::WINDIVERT_SERVICE_NAME;
 
 /// Maximum wide characters read from an SCM image path.
 const MAX_IMAGE_PATH_WIDE: usize = 32 * 1024;
+
+/// Standard delete access right handed to `OpenServiceW` (the `DELETE`
+/// value from the Windows SDK; `windows-sys` 0.61 exposes it only under
+/// `Win32_Storage_FileSystem`, which this crate does not enable, so the
+/// value is named here instead of adding a feature).
+const DELETE_ACCESS: u32 = 0x0001_0000;
 
 /// Read-only reader for one service name.
 #[derive(Clone, Debug)]
@@ -119,14 +127,22 @@ impl StateReader for ScmStateReader {
 
 /// Bounded SCM restorer for the foreign WinDivert service.
 ///
-/// It can only start or stop the journaled service. A service whose start
-/// type or image path no longer matches the journal, or a service the window
-/// apparently removed, is reported as a refusal: recreating a driver service
-/// or deleting foreign files is never part of a window.
+/// It can start or stop the journaled service. When the pre-window baseline
+/// is `Absent` and the currently registered image path verifies as the
+/// window install-root SYS, it stops and deletes that window-created service
+/// so a clean machine is clean again. A service whose start type or image
+/// path no longer matches the journal, a present service with a foreign image
+/// path, or a service the window apparently removed, is reported as a
+/// refusal: recreating a driver service or deleting foreign files is never
+/// part of a window.
 #[derive(Clone, Debug)]
 pub struct ScmRestorer {
     service_name: String,
     timeout: Duration,
+    /// Canonical path of the window install-root `WinDivert64.sys`: the only
+    /// image path a verified delete accepts. `None` (the default) disables
+    /// the delete path and every `Absent`-baseline mismatch is a refusal.
+    window_sys: Option<PathBuf>,
 }
 
 impl ScmRestorer {
@@ -136,6 +152,7 @@ impl ScmRestorer {
         Self {
             service_name: service_name.into(),
             timeout,
+            window_sys: None,
         }
     }
 
@@ -143,6 +160,17 @@ impl ScmRestorer {
     #[must_use]
     pub fn windivert(timeout: Duration) -> Self {
         Self::new(WINDIVERT_SERVICE_NAME, timeout)
+    }
+
+    /// Enables the verified delete path for a window-created service.
+    ///
+    /// `window_sys` must be the canonical path of the `WinDivert64.sys` the
+    /// window install copied into its install root; a present service is
+    /// deleted only when its registered image path names exactly this file.
+    #[must_use]
+    pub fn with_window_sys(mut self, window_sys: PathBuf) -> Self {
+        self.window_sys = Some(window_sys);
+        self
     }
 }
 
@@ -165,16 +193,7 @@ impl StateRestorer for ScmRestorer {
             return Ok(make(RestoreAction::None, &before, before.clone(), 0, None));
         }
         if baseline.state == WindivertState::Absent {
-            return Ok(make(
-                RestoreAction::Refused,
-                &before,
-                before.clone(),
-                0,
-                Some(
-                    "the service was absent before the window and is present now; the window never deletes or rewrites a service it did not journal"
-                        .to_owned(),
-                ),
-            ));
+            return Ok(self.delete_window_created(&before));
         }
         if before.state == WindivertState::Absent {
             return Ok(make(
@@ -247,6 +266,150 @@ impl StateRestorer for ScmRestorer {
 }
 
 impl ScmRestorer {
+    /// Stops and deletes a window-created service, or refuses untouched.
+    ///
+    /// The caller guarantees the pre-window baseline is `Absent` while a
+    /// service is registered now. Only an image path that verifies as the
+    /// window install-root SYS may be removed: anything else is a foreign
+    /// service and is left alone with the journal attached.
+    fn delete_window_created(&self, before: &ServiceObservation) -> RestoreOutcome {
+        let make = |action: RestoreAction,
+                    before: &ServiceObservation,
+                    after: ServiceObservation,
+                    attempts: u32,
+                    error: Option<String>| RestoreOutcome {
+            service: self.service_name.clone(),
+            action,
+            before: before.clone(),
+            after,
+            attempts,
+            error,
+        };
+        let expected = match &self.window_sys {
+            Some(expected) => expected,
+            None => {
+                return make(
+                    RestoreAction::Refused,
+                    before,
+                    before.clone(),
+                    0,
+                    Some(
+                        "the service was absent before the window and is present now; \
+                         no verified install-root SYS path was supplied, so the window \
+                         cannot prove it created this service and refuses to delete it; \
+                         manual restore is required"
+                            .to_owned(),
+                    ),
+                );
+            }
+        };
+        let current = before.image_path.as_deref().unwrap_or("");
+        if !image_path_matches_window_sys(current, expected) {
+            return make(
+                RestoreAction::Refused,
+                before,
+                before.clone(),
+                0,
+                Some(format!(
+                    "the service was absent before the window and is present now with image path \
+                     '{}'; expected the window install-root SYS '{}'; a foreign service is never \
+                     deleted, manual restore is required",
+                    sanitize(current),
+                    sanitize(&expected.to_string_lossy()),
+                )),
+            );
+        }
+        if before.state == WindivertState::Running {
+            if let Err(message) = self.change_state(false) {
+                let after = ScmStateReader::new(self.service_name.clone())
+                    .read()
+                    .unwrap_or_else(|_| before.clone());
+                return make(RestoreAction::Failed, before, after, 0, Some(message));
+            }
+            if let Err(message) = self.wait_for_stopped() {
+                let after = ScmStateReader::new(self.service_name.clone())
+                    .read()
+                    .unwrap_or_else(|_| before.clone());
+                return make(RestoreAction::Failed, before, after, 0, Some(message));
+            }
+        }
+        let attempts = u32::from(before.state == WindivertState::Running);
+        if let Err(message) = self.delete_service() {
+            let after = ScmStateReader::new(self.service_name.clone())
+                .read()
+                .unwrap_or_else(|_| before.clone());
+            return make(
+                RestoreAction::Failed,
+                before,
+                after,
+                attempts,
+                Some(message),
+            );
+        }
+        let after = ScmStateReader::new(self.service_name.clone())
+            .read()
+            .unwrap_or_else(|_| before.clone());
+        if after.state == WindivertState::Absent {
+            make(RestoreAction::Delete, before, after, attempts, None)
+        } else {
+            make(
+                RestoreAction::Failed,
+                before,
+                after,
+                attempts,
+                Some(
+                    "the window-created service was deleted but is still registered; \
+                     manual restore is required"
+                        .to_owned(),
+                ),
+            )
+        }
+    }
+
+    /// Deletes the registered service entry; the caller verified provenance.
+    fn delete_service(&self) -> Result<(), String> {
+        let manager = ScmHandle::open_manager()?;
+        let name = wide(&self.service_name);
+        // SAFETY: the manager handle is live and the name is NUL-terminated.
+        let service = unsafe { OpenServiceW(manager.0, name.as_ptr(), DELETE_ACCESS) };
+        if service.is_null() {
+            return Err(format!(
+                "OpenServiceW({}) for delete failed: {}",
+                self.service_name,
+                std::io::Error::last_os_error()
+            ));
+        }
+        let service = ServiceHandle(service);
+        // SAFETY: the service handle is live with delete access.
+        let deleted = unsafe { DeleteService(service.0) };
+        if deleted == 0 {
+            return Err(format!(
+                "DeleteService({}) failed: {}",
+                self.service_name,
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Waits until the service no longer reports `Running`.
+    fn wait_for_stopped(&self) -> Result<(), String> {
+        let reader = ScmStateReader::new(self.service_name.clone());
+        let deadline = std::time::Instant::now() + self.timeout;
+        loop {
+            let observed = reader.read()?;
+            if observed.state != WindivertState::Running {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    "the window-created service did not stop before the restore timeout".to_owned(),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
     fn change_state(&self, running: bool) -> Result<(), String> {
         let manager = ScmHandle::open_manager()?;
         let name = wide(&self.service_name);
@@ -355,6 +518,30 @@ fn read_config(
     Ok((start_type, sanitize(&image_path), raw_start_type))
 }
 
+/// True when a registered SCM image path names exactly the window
+/// install-root SYS.
+///
+/// The comparison is ASCII case-insensitive with unified separators and
+/// strips one layer of surrounding quotes plus the `\??\` NT prefix the
+/// SCM may report. A path with trailing arguments, an empty path or any
+/// other spelling fails closed: the delete path refuses instead of guessing.
+fn image_path_matches_window_sys(image_path: &str, window_sys: &Path) -> bool {
+    let mut current = image_path.trim();
+    if current.len() >= 2 && current.starts_with('"') && current.ends_with('"') {
+        current = &current[1..current.len() - 1];
+    }
+    let current = current.trim();
+    let current = current
+        .strip_prefix(r"\\??\")
+        .or_else(|| current.strip_prefix(r"\??\"))
+        .unwrap_or(current);
+    if current.is_empty() {
+        return false;
+    }
+    let normalize = |value: &str| value.to_ascii_lowercase().replace('/', "\\");
+    normalize(current) == normalize(&window_sys.to_string_lossy())
+}
+
 fn map_state(state: u32) -> Result<WindivertState, String> {
     match state {
         SERVICE_RUNNING => Ok(WindivertState::Running),
@@ -428,8 +615,12 @@ impl Drop for ServiceHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::{map_state, wide, wide_string};
-    use crate::state::WindivertState;
+    use super::{image_path_matches_window_sys, map_state, wide, wide_string};
+    use crate::state::{
+        RestoreAction, ServiceObservation, StateReader, StateRestorer, WindivertState,
+    };
+    use std::path::PathBuf;
+    use std::time::Duration;
     use windows_sys::Win32::System::Services::{
         SERVICE_PAUSED, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED,
     };
@@ -444,6 +635,75 @@ mod tests {
         );
         assert_eq!(map_state(SERVICE_PAUSED), Ok(WindivertState::NotRunning));
         assert!(map_state(99).is_err());
+    }
+
+    #[test]
+    fn window_sys_match_is_exact_and_fail_closed() {
+        let expected = PathBuf::from(r"C:\Program Files\AdaptiveDPI\WinDivert64.sys");
+        // Exact, quoted, NT-prefixed and case/separator variants match: the
+        // SCM reports the same file in any of these spellings.
+        for image in [
+            r"C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r#""C:\Program Files\AdaptiveDPI\WinDivert64.sys""#,
+            r"\??\C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r"\\??\C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r"c:\program files\adaptiveDPI\windivert64.SYS",
+            "C:/Program Files/AdaptiveDPI/WinDivert64.sys",
+        ] {
+            assert!(
+                image_path_matches_window_sys(image, &expected),
+                "should match: {image}"
+            );
+        }
+        // Anything else refuses: a foreign directory, trailing arguments, an
+        // empty path or a different file must never be deleted.
+        for image in [
+            r"C:\Users\Roman\Desktop\zapret-discord-youtube-1.10.4\bin\WinDivert64.sys",
+            r"C:\Program Files\AdaptiveDPI\WinDivert64.sys --quiet",
+            r"C:\Program Files\AdaptiveDPI\WinDivert32.sys",
+            r"C:\Program Files\AdaptiveDPI",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !image_path_matches_window_sys(image, &expected),
+                "must refuse: {image:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_baseline_with_real_scm_never_mutates_without_a_verified_match() {
+        // Production restorer against the real SCM. The expected SYS path is
+        // deliberately bogus, so no registered service can verify as
+        // window-created: the outcome is `None` (already absent) or
+        // `Refused` (present but foreign), and the service is untouched.
+        // Read-only when absent; refusal performs no start/stop/delete.
+        let restorer = super::ScmRestorer::windivert(Duration::from_secs(1)).with_window_sys(
+            PathBuf::from(r"C:\Program Files\AdaptiveDPI-NoSuchWindow\WinDivert64.sys"),
+        );
+        let baseline = ServiceObservation::new(WindivertState::Absent);
+        let before = super::ScmStateReader::windivert()
+            .read()
+            .expect("the SCM state must be readable");
+        let outcome = restorer.restore(&baseline).expect("restore reads");
+        assert!(
+            matches!(outcome.action, RestoreAction::None | RestoreAction::Refused),
+            "unexpected action {:?}: {}",
+            outcome.action,
+            outcome.error.as_deref().unwrap_or("")
+        );
+        assert!(outcome.error.is_none() || outcome.action == RestoreAction::Refused);
+        let reread = super::ScmStateReader::windivert()
+            .read()
+            .expect("the SCM state must be readable");
+        assert_eq!(reread.state, before.state);
+        assert!(reread.config_matches(&before));
+        if before.state == WindivertState::Absent {
+            assert_eq!(outcome.action, RestoreAction::None);
+        } else {
+            assert_eq!(outcome.action, RestoreAction::Refused);
+        }
     }
 
     #[test]

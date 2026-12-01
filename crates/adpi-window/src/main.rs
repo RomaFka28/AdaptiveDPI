@@ -168,9 +168,10 @@ fn window_environment() -> Result<BTreeMap<String, String>, CliFailure> {
 #[cfg(windows)]
 fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     use adpi_window::{
-        preflight_document, run_live, run_preflight, CliStatusSampler, CngHasher, JobProbeRunner,
-        Ports, ProcessCliRunner, ProductionInstallRecord, ProtectedStaging, ScmRestorer,
-        ScmStateReader, TokenElevation, WallClock,
+        preflight_document, run_live, run_preflight, window_install_sys, CliStatusSampler,
+        CngHasher, JobProbeRunner, Ports, ProcessCliRunner, ProductionController,
+        ProductionInstallRecord, ProtectedStaging, ScmRestorer, ScmStateReader, TokenElevation,
+        WallClock,
     };
 
     let hasher = CngHasher;
@@ -224,8 +225,14 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     let elevation = TokenElevation;
     let probe = JobProbeRunner;
     let status_sampler = CliStatusSampler::new(&cli, spec.command_timeout);
-    let restore = ScmRestorer::windivert(spec.command_timeout);
+    // The verified delete path needs the canonical window install-root SYS:
+    // only a service pointing at this file may be removed for an Absent
+    // baseline. A foreign service never matches and is refused untouched.
+    let window_sys =
+        window_install_sys().map_err(|error| CliFailure::new(EXIT_PREFLIGHT, error))?;
+    let restore = ScmRestorer::windivert(spec.command_timeout).with_window_sys(window_sys);
     let staging = ProtectedStaging;
+    let controller = ProductionController { hasher: &hasher };
     let ports = Ports {
         hasher: &hasher,
         state: &state,
@@ -239,6 +246,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
         record: &record,
         clock: &clock,
         staging: &staging,
+        controller: &controller,
     };
     let outcome = run_live(spec, &ports, &nonce).map_err(map_live_error)?;
     print_live_summary(spec, &nonce, &outcome);
@@ -276,6 +284,13 @@ fn print_live_summary(spec: &WindowSpec, nonce: &str, outcome: &adpi_window::Liv
 
 #[cfg(windows)]
 fn map_live_error(error: LiveError) -> CliFailure {
+    // A completed preflight that reports `ready=false` is not a read error:
+    // it exits 6 (not ready), distinct from exit 3 for hash/path/anchor
+    // failures, so the runbook can tell "fix the machine" from
+    // "fix the inputs".
+    if error.is_not_ready() {
+        return CliFailure::new(EXIT_NOT_READY, error.to_string());
+    }
     match error {
         LiveError::ElevationRequired | LiveError::Elevation(_) => {
             CliFailure::new(EXIT_ELEVATION, error.to_string())
@@ -292,7 +307,7 @@ fn map_live_error(error: LiveError) -> CliFailure {
 mod tests {
     use std::process::ExitCode;
 
-    use super::{preflight_exit_code, run, EXIT_NOT_READY, EXIT_USAGE};
+    use super::{map_live_error, preflight_exit_code, run, EXIT_NOT_READY, EXIT_USAGE};
     use adpi_window::{
         preflight_document, run_preflight, ElevationCheck, FileHasher, InstallRecordCheck,
         InstallRoots, Mode, PreflightReport, ServiceObservation, StateReader, VerifierCheck,
@@ -324,6 +339,19 @@ mod tests {
         report.not_ready_reason = Some("output directory already exists".to_owned());
         assert_eq!(preflight_exit_code(&report), ExitCode::from(EXIT_NOT_READY));
         assert_ne!(EXIT_NOT_READY, EXIT_USAGE);
+    }
+
+    #[test]
+    fn live_error_exit_codes_separate_not_ready_from_preflight_failures() {
+        use adpi_window::{LiveError, PreflightError};
+        // A completed preflight with ready=false exits 6 (fix the machine),
+        // while hash/path/anchor failures exit 3 (fix the inputs).
+        let not_ready = LiveError::Preflight(PreflightError::NotReady("busy".to_owned()));
+        assert_eq!(map_live_error(not_ready).code, super::EXIT_NOT_READY);
+        let bad_path = LiveError::Preflight(PreflightError::Path("bad".to_owned()));
+        assert_eq!(map_live_error(bad_path).code, super::EXIT_PREFLIGHT);
+        let no_elevation = LiveError::ElevationRequired;
+        assert_eq!(map_live_error(no_elevation).code, super::EXIT_ELEVATION);
     }
 
     struct FixedHasher;

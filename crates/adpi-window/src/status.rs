@@ -15,7 +15,10 @@
 //! "fail_open":..,"queue_drops":..,"strategy_switches":..,...}}}`.
 //! There is no top-level `status`, no `binary_path` and no `filter_id` in
 //! the product: the live gate checks the service name and the config version
-//! against the run inputs, while `filter_id` stays an evidence input only.
+//! against the run inputs, and an operator `--filter-id` expectation is
+//! enforced when present (a document that reports no filter id fails the
+//! expectation instead of ignoring it); `filter_id` stays bound in evidence
+//! only when the document reports one.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};

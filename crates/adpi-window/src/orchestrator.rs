@@ -10,6 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
+use crate::controller::{ControllerIdentity, ControllerSource};
 use crate::evidence::{
     CliCommandRecord, Counters, Evidence, EvidenceStore, InstallReportSummary, JournalStep,
     Outcome, RunBinding, StagingFactory, Transition, EVIDENCE_SCHEMA_VERSION,
@@ -44,8 +45,12 @@ pub struct Ports<'a> {
     pub probe: &'a dyn ProbeRunner,
     /// Pipeline status sampler (`adpi-cli status --json`).
     pub status: &'a dyn StatusSampler,
-    /// Foreign WinDivert restore after cleanup (start/stop only).
+    /// Foreign WinDivert restore after cleanup (start/stop, plus a verified
+    /// delete of a window-created service when the baseline is `Absent`).
     pub restore: &'a dyn StateRestorer,
+    /// Controller identity resolved before any side effect and bound into
+    /// every evidence document.
+    pub controller: &'a dyn ControllerSource,
     /// Read-only pre-existing install record and product-root check.
     pub record: &'a dyn InstallRecordCheck,
     /// Clock used for journal timestamps; injected so a clock step is testable.
@@ -516,6 +521,17 @@ impl fmt::Display for LiveError {
 
 impl std::error::Error for LiveError {}
 
+impl LiveError {
+    /// True when preflight ran but the machine is not ready for a window.
+    ///
+    /// The CLI maps this to exit 6 (`not ready`), distinct from exit 3 for
+    /// preflight read/hash/path failures.
+    #[must_use]
+    pub const fn is_not_ready(&self) -> bool {
+        matches!(self, Self::Preflight(PreflightError::NotReady(_)))
+    }
+}
+
 /// Result of one completed live window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveOutcome {
@@ -727,6 +743,7 @@ pub fn preflight_document(spec: &WindowSpec, report: &PreflightReport) -> serde_
         "commit": spec.commit,
         "windivert": report.windivert.state.as_str(),
         "windivert_start_type": report.windivert.start_type.as_str(),
+        "windivert_raw_start_type": report.windivert.raw_start_type,
         "windivert_image_path": report.windivert.image_path.as_deref(),
         "adpi_service": report.adpi_service.as_str(),
         "pre_existing_install": report.pre_existing_install,
@@ -867,6 +884,18 @@ fn run_live_impl(
             preflight.not_ready_reason.clone().unwrap_or_default(),
         )));
     }
+    // The controller names itself before anything is staged: the executable
+    // hash must match the staged manifest and the manifest commit must equal
+    // the attested (reviewed) commit. A mismatch fails closed with no side
+    // effect and no residue.
+    let controller = ports.controller.identity().map_err(LiveError::Evidence)?;
+    if controller.manifest_commit != spec.commit {
+        return Err(LiveError::Evidence(format!(
+            "controller manifest commit '{}' does not match the reviewed commit '{}'",
+            sanitize(&controller.manifest_commit),
+            sanitize(&spec.commit)
+        )));
+    }
     // Read-only install-record proxy: only a missing record means no
     // installation existed before the window, so an uncertain (timed-out)
     // install may roll back. A present record may be pre-existing and must
@@ -934,6 +963,7 @@ fn run_live_impl(
                 observed_config_version,
                 &observed_filter_id,
                 &restore_record,
+                &controller,
                 false,
             ) {
                 checkpoint_errors.push(format!("checkpoint '{}': {error}", $label));
@@ -957,6 +987,7 @@ fn run_live_impl(
         observed_config_version,
         &observed_filter_id,
         &restore_record,
+        &controller,
         true,
     ) {
         // Fatal: a window with an unwritable journal must not install, start
@@ -1352,6 +1383,7 @@ fn run_live_impl(
         observed_config_version,
         &observed_filter_id,
         &restore_record,
+        &controller,
     );
     let binding = RunBinding {
         window_id: &spec.window_id,
@@ -1364,6 +1396,10 @@ fn run_live_impl(
         cli_sha256: &spec.cli_sha256,
         probe_sha256: &spec.probe_sha256,
         windivert_zip_sha256: &spec.windivert_zip_sha256,
+        controller_path: &controller.path,
+        controller_sha256: &controller.sha256,
+        controller_manifest_sha256: &controller.manifest_sha256,
+        controller_manifest_commit: &controller.manifest_commit,
     };
     evidence
         .validate_bound(&binding)
@@ -1402,6 +1438,7 @@ fn run_live_impl(
                 observed_config_version,
                 &observed_filter_id,
                 &restore_record,
+                &controller,
             );
             evidence
                 .validate_bound(&binding)
@@ -1443,6 +1480,7 @@ fn build_evidence(
     config_version: u64,
     filter_id: &Option<String>,
     restore: &Option<RestoreOutcome>,
+    controller: &ControllerIdentity,
 ) -> Evidence {
     Evidence {
         schema_version: EVIDENCE_SCHEMA_VERSION,
@@ -1453,6 +1491,10 @@ fn build_evidence(
         cli_sha256: spec.cli_sha256.clone(),
         probe_sha256: spec.probe_sha256.clone(),
         windivert_zip_sha256: spec.windivert_zip_sha256.clone(),
+        controller_path: controller.path.clone(),
+        controller_sha256: controller.sha256.clone(),
+        controller_manifest_sha256: controller.manifest_sha256.clone(),
+        controller_manifest_commit: controller.manifest_commit.clone(),
         config_version,
         filter_id: filter_id.clone(),
         probe_args: spec.probe_args.clone(),
@@ -1498,6 +1540,7 @@ fn write_progress(
     config_version: u64,
     filter_id: &Option<String>,
     restore: &Option<RestoreOutcome>,
+    controller: &ControllerIdentity,
     first: bool,
 ) -> Result<(), LiveError> {
     let text = failure
@@ -1519,6 +1562,7 @@ fn write_progress(
         config_version,
         filter_id,
         restore,
+        controller,
     );
     if first {
         store
@@ -1684,8 +1728,10 @@ enum InstallStatus {
 /// alone can come from a foreign driver; only a ready document (attached,
 /// running, applied) that agrees on the service name and the config version
 /// proves this window's pipeline.
-/// (The real document carries no binary path and no filter id, so there is
-/// no live gate on either; the filter id stays bound in evidence only.)
+/// (The real document carries no binary path, so there is no live gate on
+/// it. The filter id stays bound in evidence only when the document reports
+/// one, but an operator expectation is never silently ignored: expecting a
+/// filter id the document does not report fails the window.)
 ///
 /// Returns None when the sample is accepted, or the failure message.
 fn verify_status_sample(sample: &StatusSnapshot, spec: &WindowSpec, label: &str) -> Option<String> {
@@ -1707,11 +1753,19 @@ fn verify_status_sample(sample: &StatusSnapshot, spec: &WindowSpec, label: &str)
         }
     }
     if let Some(expected) = spec.filter_id.as_deref() {
-        if let Some(observed) = sample.filter_id.as_deref() {
-            if observed != expected {
+        match sample.filter_id.as_deref() {
+            Some(observed) if observed == expected => {}
+            Some(observed) => {
                 return Some(format!(
                     "{label} filter id '{}' does not match the operator expectation '{}'",
                     sanitize(observed),
+                    sanitize(expected)
+                ));
+            }
+            None => {
+                return Some(format!(
+                    "{label} reports no filter id but the operator expects '{}'; \
+                     an expectation without an observed value fails closed",
                     sanitize(expected)
                 ));
             }
@@ -2062,6 +2116,8 @@ mod tests {
     #[cfg(feature = "live-mode")]
     use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
     #[cfg(feature = "live-mode")]
+    use crate::controller::{ControllerIdentity, ControllerSource};
+    #[cfg(feature = "live-mode")]
     use crate::evidence::{Outcome, StagingFactory, EVIDENCE_FINAL_FILE, EVIDENCE_PENDING_FILE};
     use crate::hash::FileHasher;
     use crate::orchestrator::{
@@ -2265,6 +2321,28 @@ mod tests {
     #[cfg(feature = "live-mode")]
     const RESTORER: NoopRestorer = NoopRestorer;
 
+    /// Controller source that reports the staged test identity.
+    ///
+    /// The manifest commit equals the `spec()` commit so the attestation
+    /// gate passes; mismatch cases use their own doubles below.
+    #[cfg(feature = "live-mode")]
+    struct StubController;
+
+    #[cfg(feature = "live-mode")]
+    impl ControllerSource for StubController {
+        fn identity(&self) -> Result<ControllerIdentity, String> {
+            Ok(ControllerIdentity {
+                path: r"C:\Staging\adpi-window.exe".to_owned(),
+                sha256: HASH.to_owned(),
+                manifest_sha256: OTHER_HASH.to_owned(),
+                manifest_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    const STUB_CONTROLLER: StubController = StubController;
+
     /// Restorer that refuses because the foreign service no longer matches
     /// the journal (the phase-2 foreign-state mismatch case).
     #[cfg(feature = "live-mode")]
@@ -2289,6 +2367,53 @@ mod tests {
 
     #[cfg(feature = "live-mode")]
     const REFUSING_RESTORER: RefusingRestorer = RefusingRestorer;
+
+    /// Restorer that verified-deletes a window-created service for an Absent
+    /// baseline, mirroring the production `ScmRestorer` delete path: the
+    /// pre-window journal is Absent, the window-created service is present
+    /// before cleanup and gone after it.
+    #[cfg(feature = "live-mode")]
+    struct DeletingRestorer;
+
+    #[cfg(feature = "live-mode")]
+    impl StateRestorer for DeletingRestorer {
+        fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+            assert_eq!(baseline.state, WindivertState::Absent);
+            Ok(RestoreOutcome {
+                service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                action: RestoreAction::Delete,
+                before: ServiceObservation {
+                    state: WindivertState::Running,
+                    start_type: crate::state::ServiceStartType::Manual,
+                    image_path: Some(r"C:\Program Files\AdaptiveDPI\WinDivert64.sys".to_owned()),
+                    raw_start_type: Some(3),
+                },
+                after: baseline.clone(),
+                attempts: 1,
+                error: None,
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    const DELETING_RESTORER: DeletingRestorer = DeletingRestorer;
+
+    /// Controller source whose manifest names a different commit than the
+    /// attested one: the window must refuse before any side effect.
+    #[cfg(feature = "live-mode")]
+    struct WrongCommitController;
+
+    #[cfg(feature = "live-mode")]
+    impl ControllerSource for WrongCommitController {
+        fn identity(&self) -> Result<ControllerIdentity, String> {
+            Ok(ControllerIdentity {
+                path: r"C:\Staging\adpi-window.exe".to_owned(),
+                sha256: HASH.to_owned(),
+                manifest_sha256: OTHER_HASH.to_owned(),
+                manifest_commit: "ffffffffffffffffffffffffffffffffffffffff".to_owned(),
+            })
+        }
+    }
 
     #[cfg(feature = "live-mode")]
     struct FakeCli {
@@ -3436,6 +3561,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("elevation");
         assert_eq!(error, LiveError::ElevationRequired);
@@ -3469,6 +3595,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -3556,6 +3683,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &clock,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -3637,6 +3765,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("initial checkpoint must be fatal");
         assert!(matches!(error, LiveError::Evidence(_)), "{error:?}");
@@ -3679,6 +3808,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live must finish cleanup");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3733,6 +3863,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live must finish cleanup");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -3846,6 +3977,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         let labels = cli.labels.borrow();
@@ -3920,6 +4052,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -3951,6 +4084,159 @@ mod tests {
             .as_ref()
             .expect("before")
             .is_attached());
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn absent_baseline_with_a_verified_delete_passes() {
+        // A clean machine whose window-created service was verified and
+        // deleted: the journal runs Absent -> Absent -> Running -> Absent ->
+        // Absent and the restore record carries the Delete action.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &DELETING_RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        assert!(outcome.final_path.as_ref().expect("final").exists());
+        assert_eq!(
+            outcome.evidence.transitions[0].windivert,
+            WindivertState::Absent
+        );
+        assert_eq!(
+            outcome.evidence.transitions[2].windivert,
+            WindivertState::Running
+        );
+        assert_eq!(
+            outcome.evidence.transitions[4].windivert,
+            WindivertState::Absent
+        );
+        let restore = outcome.evidence.restore.as_ref().expect("restore record");
+        assert_eq!(restore.action, RestoreAction::Delete);
+        assert_eq!(outcome.evidence.controller_manifest_commit, spec.commit);
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn controller_manifest_commit_mismatch_fails_before_any_side_effect() {
+        // The manifest commit must equal the attested commit: a foreign
+        // manifest refuses before staging, hashing or any CLI call.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        // Preflight must succeed so the run reaches the controller
+        // attestation; the mismatch then refuses before any staging.
+        let state = SequenceState::running(1);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let controller = WrongCommitController;
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &controller,
+        };
+        let error = run_live(&spec, &ports, NONCE).expect_err("foreign manifest");
+        assert!(
+            matches!(error, LiveError::Evidence(_)),
+            "unexpected {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("does not match the reviewed commit"),
+            "{error}"
+        );
+        assert!(!output.exists(), "no staging may be created");
+        assert!(cli.calls().is_empty());
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn filter_id_expectation_without_an_observed_value_fails_closed() {
+        // The shipped status document carries no filter id: an operator
+        // expectation must fail the window, never pass silently.
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::running(5);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let mut before = matching_doc(&spec);
+        before.filter_id = None;
+        before.counters.insert("pipeline.direct".to_owned(), 9);
+        before.counters.insert("pipeline.packets".to_owned(), 11);
+        let mut after = before.clone();
+        after.counters.insert("pipeline.direct".to_owned(), 14);
+        after.counters.insert("pipeline.packets".to_owned(), 12);
+        let status = FakeStatus::scripted(vec![Ok(before)], vec![Ok(after)]);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.expect("failure message");
+        assert!(
+            failure.contains("reports no filter id"),
+            "unexpected failure: {failure}"
+        );
+        assert!(outcome.final_path.is_none());
         let _ = fs::remove_dir_all(output);
     }
 
@@ -3988,6 +4274,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -4026,6 +4313,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4071,6 +4359,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4111,6 +4400,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4159,6 +4449,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4205,6 +4496,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4248,6 +4540,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4287,6 +4580,7 @@ mod tests {
             record: &WITH_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4331,6 +4625,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4404,6 +4699,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -4475,6 +4771,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -4550,6 +4847,7 @@ mod tests {
                 record: &NO_RECORD,
                 clock: &WALL_CLOCK,
                 staging: &staging,
+                controller: &STUB_CONTROLLER,
             };
             let outcome = run_live(&spec, &ports, NONCE).expect("live");
             assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{label}");
@@ -4586,6 +4884,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4634,6 +4933,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4696,6 +4996,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4735,6 +5036,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4776,6 +5078,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4820,6 +5123,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -4864,6 +5168,7 @@ mod tests {
                 record: &NO_RECORD,
                 clock: &WALL_CLOCK,
                 staging: &staging,
+                controller: &STUB_CONTROLLER,
             };
             let outcome = run_live(&spec, &ports, NONCE).expect("live");
             assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{field}");
@@ -5064,6 +5369,7 @@ mod tests {
                 record: &NO_RECORD,
                 clock: &WALL_CLOCK,
                 staging: &staging,
+                controller: &STUB_CONTROLLER,
             };
             let outcome = run_live(&spec, &ports, NONCE).expect("live");
             assert_eq!(outcome.evidence.outcome, Outcome::Fail, "{baseline}");
@@ -5111,6 +5417,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -5173,6 +5480,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -5222,6 +5530,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -5263,6 +5572,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -5303,6 +5613,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         let evidence_path = outcome.final_path.as_ref().expect("final evidence");
@@ -5341,6 +5652,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let error = run_live(&spec, &ports, NONCE).expect_err("existing output");
         assert!(matches!(
@@ -5386,6 +5698,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&window_spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -5420,6 +5733,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&window_spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Fail);
@@ -5478,6 +5792,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let outcome = run_live(&spec, &ports, NONCE).expect("live");
         assert_eq!(outcome.evidence.outcome, Outcome::Pass);
@@ -5562,6 +5877,7 @@ mod tests {
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
+            controller: &STUB_CONTROLLER,
         };
         let error = run_live(&spec, &ports, "xyz").expect_err("nonce");
         assert!(matches!(error, LiveError::Evidence(_)));

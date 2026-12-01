@@ -133,6 +133,14 @@ stderr: {stderr}"
     );
     let restore = evidence.restore.as_ref().expect("restore record");
     assert_eq!(restore.action, adpi_window::RestoreAction::Start);
+    // The rehearsed controller identity is bound into the evidence and its
+    // binding: the manifest commit equals the attested run commit.
+    assert!(!evidence.controller_path.is_empty());
+    assert!(evidence.controller_path.is_ascii());
+    assert_eq!(evidence.controller_sha256.len(), 64);
+    assert_eq!(evidence.controller_manifest_sha256.len(), 64);
+    assert_eq!(evidence.controller_manifest_commit, "01".repeat(20));
+    assert_eq!(evidence.commit, evidence.controller_manifest_commit);
     let lifecycle: Vec<&str> = evidence
         .commands
         .iter()

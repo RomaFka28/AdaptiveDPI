@@ -198,6 +198,12 @@ pub struct Counters {
     /// CLI invocations attempted.
     pub cli_commands: u32,
     /// CLI invocations that exited non-zero or could not start.
+    ///
+    /// Only lifecycle commands and the accepted sample of a successful
+    /// status batch count here: a superseded non-zero retry inside a batch
+    /// that later attached is journaled history, not a failure, and a failed
+    /// batch never counts because its window failure already blocks a pass on
+    /// its own. A passing window therefore always records zero.
     pub cli_failures: u32,
     /// Probe exit code, when one was produced.
     pub probe_exit_code: Option<i32>,
@@ -268,6 +274,18 @@ pub struct Evidence {
     pub probe_sha256: String,
     /// SHA-256 of the WinDivert ZIP.
     pub windivert_zip_sha256: String,
+    /// Absolute path of the controller executable that ran the window.
+    ///
+    /// Resolved from the running executable before any side effect; the
+    /// manifest commit below must equal [`Evidence::commit`].
+    pub controller_path: String,
+    /// SHA-256 of the controller executable, verified against the manifest.
+    pub controller_sha256: String,
+    /// SHA-256 of the staged `hashes.json` manifest bytes.
+    pub controller_manifest_sha256: String,
+    /// Commit recorded in the staging manifest; must equal the run commit
+    /// (the attested, reviewed commit).
+    pub controller_manifest_commit: String,
     /// Configuration version **observed** in `adpi-cli status --json`.
     /// Operator input never gates a pass: `--config-version` is an optional
     /// expectation only, and a disagreement fails the window.
@@ -330,6 +348,14 @@ pub struct RunBinding<'a> {
     pub probe_sha256: &'a str,
     /// Pinned SHA-256 of the WinDivert ZIP.
     pub windivert_zip_sha256: &'a str,
+    /// Absolute path of the controller executable that ran the window.
+    pub controller_path: &'a str,
+    /// SHA-256 of the controller executable.
+    pub controller_sha256: &'a str,
+    /// SHA-256 of the staged `hashes.json` manifest bytes.
+    pub controller_manifest_sha256: &'a str,
+    /// Commit recorded in the staging manifest.
+    pub controller_manifest_commit: &'a str,
 }
 
 impl Evidence {
@@ -353,10 +379,23 @@ impl Evidence {
             ("cli_sha256", self.cli_sha256.as_str()),
             ("probe_sha256", self.probe_sha256.as_str()),
             ("windivert_zip_sha256", self.windivert_zip_sha256.as_str()),
+            ("controller_path", self.controller_path.as_str()),
+            ("controller_sha256", self.controller_sha256.as_str()),
+            (
+                "controller_manifest_sha256",
+                self.controller_manifest_sha256.as_str(),
+            ),
+            (
+                "controller_manifest_commit",
+                self.controller_manifest_commit.as_str(),
+            ),
         ] {
             if !is_ascii_text(value) {
                 return Err(invalid(format!("{label} must be ASCII text")));
             }
+        }
+        if self.controller_path.is_empty() {
+            return Err(invalid("controller_path must not be empty"));
         }
         if !valid_token(&self.window_id, MAX_WINDOW_ID_BYTES, b"-_") {
             return Err(invalid("window_id is not a valid token"));
@@ -368,11 +407,27 @@ impl Evidence {
         }
         parse_hex_exact(&self.nonce, 16, "nonce").map_err(invalid)?;
         parse_hex_exact(&self.commit, COMMIT_HEX_LEN / 2, "commit").map_err(invalid)?;
+        parse_hex_exact(
+            &self.controller_manifest_commit,
+            COMMIT_HEX_LEN / 2,
+            "controller_manifest_commit",
+        )
+        .map_err(invalid)?;
+        if self.controller_manifest_commit != self.commit {
+            return Err(invalid(
+                "controller manifest commit does not match the run commit",
+            ));
+        }
         for (label, value) in [
             ("binary_sha256", self.binary_sha256.as_str()),
             ("cli_sha256", self.cli_sha256.as_str()),
             ("probe_sha256", self.probe_sha256.as_str()),
             ("windivert_zip_sha256", self.windivert_zip_sha256.as_str()),
+            ("controller_sha256", self.controller_sha256.as_str()),
+            (
+                "controller_manifest_sha256",
+                self.controller_manifest_sha256.as_str(),
+            ),
         ] {
             parse_hex_exact(value, HASH_HEX_LEN / 2, label).map_err(invalid)?;
         }
@@ -428,8 +483,8 @@ impl Evidence {
     /// Checks this evidence against the inputs of the run that produced it.
     ///
     /// Schema and invariant checks run first; the binding then proves the
-    /// document describes this window, nonce, config version and filter id
-    /// instead of another run.
+    /// document describes this window, nonce, config version, filter id and
+    /// controller identity instead of another run.
     ///
     /// # Errors
     ///
@@ -455,6 +510,14 @@ impl Evidence {
         if self.commit != binding.commit {
             return Err(invalid("evidence commit does not match the run"));
         }
+        if self.controller_path != binding.controller_path {
+            return Err(invalid("evidence controller_path does not match the run"));
+        }
+        if self.controller_manifest_commit != binding.controller_manifest_commit {
+            return Err(invalid(
+                "evidence controller_manifest_commit does not match the run",
+            ));
+        }
         for (label, value, bound) in [
             (
                 "binary_sha256",
@@ -471,6 +534,16 @@ impl Evidence {
                 "windivert_zip_sha256",
                 self.windivert_zip_sha256.as_str(),
                 binding.windivert_zip_sha256,
+            ),
+            (
+                "controller_sha256",
+                self.controller_sha256.as_str(),
+                binding.controller_sha256,
+            ),
+            (
+                "controller_manifest_sha256",
+                self.controller_manifest_sha256.as_str(),
+                binding.controller_manifest_sha256,
             ),
         ] {
             if value != bound {
@@ -813,12 +886,23 @@ impl Evidence {
         }
         if !matches!(
             restore.action,
-            RestoreAction::None | RestoreAction::Start | RestoreAction::Stop
+            RestoreAction::None
+                | RestoreAction::Start
+                | RestoreAction::Stop
+                | RestoreAction::Delete
         ) {
             return Err(invalid(format!(
                 "restore action '{}' cannot pass a window",
                 restore.action.as_str()
             )));
+        }
+        // A verified delete is only meaningful for a clean machine: the
+        // window may only delete a service it could have created, and the
+        // baseline proves whether such a service may exist.
+        if restore.action == RestoreAction::Delete && baseline.windivert != WindivertState::Absent {
+            return Err(invalid(
+                "restore action 'delete' requires an absent pre-window baseline",
+            ));
         }
         if let Some(error) = &restore.error {
             return Err(invalid(format!(
@@ -1228,6 +1312,8 @@ mod tests {
     };
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER_HASH: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1360,11 +1446,15 @@ mod tests {
             schema_version: super::EVIDENCE_SCHEMA_VERSION,
             window_id: "window-1".to_owned(),
             nonce: NONCE.to_owned(),
-            commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            commit: COMMIT.to_owned(),
             binary_sha256: HASH.to_owned(),
             cli_sha256: HASH.to_owned(),
             probe_sha256: HASH.to_owned(),
             windivert_zip_sha256: HASH.to_owned(),
+            controller_path: r"C:\Staging\adpi-window.exe".to_owned(),
+            controller_sha256: OTHER_HASH.to_owned(),
+            controller_manifest_sha256: HASH.to_owned(),
+            controller_manifest_commit: COMMIT.to_owned(),
             config_version: 3,
             filter_id: Some("filter-1".to_owned()),
             probe_args: probe_args(),
@@ -1431,11 +1521,15 @@ mod tests {
             config_version: 3,
             filter_id: Some("filter-1"),
             probe_args: args,
-            commit: "0123456789abcdef0123456789abcdef01234567",
+            commit: COMMIT,
             binary_sha256: HASH,
             cli_sha256: HASH,
             probe_sha256: HASH,
             windivert_zip_sha256: HASH,
+            controller_path: r"C:\Staging\adpi-window.exe",
+            controller_sha256: OTHER_HASH,
+            controller_manifest_sha256: HASH,
+            controller_manifest_commit: COMMIT,
         }
     }
 
@@ -1479,6 +1573,10 @@ mod tests {
             "cli_hash",
             "probe_hash",
             "zip_hash",
+            "controller_path",
+            "controller_hash",
+            "controller_manifest",
+            "manifest_commit",
             "exit_code",
             "status_missing",
             "status_detached",
@@ -1553,6 +1651,23 @@ mod tests {
                 "zip_hash" => {
                     evidence.windivert_zip_sha256 = "f".repeat(64);
                     "windivert_zip_sha256"
+                }
+                "controller_path" => {
+                    evidence.controller_path = r"C:\Other\adpi-window.exe".to_owned();
+                    "controller_path does not match"
+                }
+                "controller_hash" => {
+                    evidence.controller_sha256 = "f".repeat(64);
+                    "controller_sha256"
+                }
+                "controller_manifest" => {
+                    evidence.controller_manifest_sha256 = "f".repeat(64);
+                    "controller_manifest_sha256"
+                }
+                "manifest_commit" => {
+                    evidence.controller_manifest_commit =
+                        "ffffffffffffffffffffffffffffffffffffffff".to_owned();
+                    "controller manifest commit does not match the run commit"
                 }
                 "exit_code" => {
                     evidence.commands[0].exit_code = Some(1);
@@ -1667,6 +1782,83 @@ mod tests {
             .expect_err("restore mismatch")
             .message()
             .contains("restore left the service"));
+    }
+
+    #[test]
+    fn verified_delete_passes_for_an_absent_baseline() {
+        // A clean machine whose window-created service was verified and
+        // deleted: the journal runs Absent -> Absent -> Running -> Absent ->
+        // Absent and the restore record carries the Delete action.
+        let absent = || super::ServiceObservation::new(WindivertState::Absent);
+        let mut evidence = passing();
+        let steps = [
+            JournalStep::PreWindow,
+            JournalStep::AfterInstall,
+            JournalStep::AfterStart,
+            JournalStep::AfterStop,
+            JournalStep::Restore,
+        ];
+        let states = [
+            WindivertState::Absent,
+            WindivertState::Absent,
+            WindivertState::Running,
+            WindivertState::Absent,
+            WindivertState::Absent,
+        ];
+        evidence.transitions = steps
+            .into_iter()
+            .zip(states)
+            .enumerate()
+            .map(|(index, (step, state))| {
+                let mut observed = absent();
+                if state == WindivertState::Running {
+                    observed = running_observation();
+                }
+                super::Transition::from_observation(step, &observed, 10 + index as u64)
+            })
+            .collect();
+        let restore = evidence.restore.as_mut().expect("restore");
+        restore.action = RestoreAction::Delete;
+        restore.attempts = 1;
+        restore.before = running_observation();
+        restore.after = absent();
+        evidence
+            .validate()
+            .expect("a verified delete of a window-created service must pass");
+        evidence
+            .validate_bound(&binding(&probe_args()))
+            .expect("the delete pass must bind the run");
+
+        // A delete for a present baseline is a contradiction: the window may
+        // only delete a service that could not have existed before it.
+        let mut evidence = passing();
+        let restore = evidence.restore.as_mut().expect("restore");
+        restore.action = RestoreAction::Delete;
+        restore.after = absent();
+        assert!(evidence
+            .validate()
+            .expect_err("delete with a running baseline")
+            .message()
+            .contains("absent pre-window baseline"));
+    }
+
+    #[test]
+    fn controller_manifest_commit_must_match_the_run_commit() {
+        let mut evidence = passing();
+        evidence.controller_manifest_commit = "ffffffffffffffffffffffffffffffffffffffff".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("foreign manifest commit")
+            .message()
+            .contains("controller manifest commit does not match the run commit"));
+
+        let mut evidence = passing();
+        evidence.controller_sha256 = "zz".to_owned();
+        assert!(evidence
+            .validate()
+            .expect_err("malformed controller hash")
+            .message()
+            .contains("controller_sha256"));
     }
 
     #[test]

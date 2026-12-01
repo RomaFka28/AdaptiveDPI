@@ -146,8 +146,14 @@ pub enum RestoreAction {
     Start,
     /// A service running when the journal expects it stopped was stopped.
     Stop,
+    /// A window-created service (pre-window baseline `Absent`) whose current
+    /// image path verified as the window install-root SYS was stopped and
+    /// deleted, returning the machine to the journaled `Absent` baseline.
+    Delete,
     /// The service no longer matches the journal and was deliberately left
-    /// untouched (a changed or removed foreign driver is never rewritten).
+    /// untouched (a changed or removed foreign driver is never rewritten,
+    /// and a present service whose image path is not the window install-root
+    /// SYS is never deleted).
     Refused,
     /// A restore attempt ran but the service did not reach the journal state.
     Failed,
@@ -161,6 +167,7 @@ impl RestoreAction {
             Self::None => "none",
             Self::Start => "start",
             Self::Stop => "stop",
+            Self::Delete => "delete",
             Self::Refused => "refused",
             Self::Failed => "failed",
         }
@@ -169,7 +176,7 @@ impl RestoreAction {
     /// True when the restorer changed the service.
     #[must_use]
     pub const fn is_mutation(self) -> bool {
-        matches!(self, Self::Start | Self::Stop)
+        matches!(self, Self::Start | Self::Stop | Self::Delete)
     }
 }
 
@@ -201,9 +208,13 @@ impl RestoreOutcome {
 
 /// Restores a foreign service to the journaled pre-window observation.
 ///
-/// The restorer may only start or stop the journaled service; it must never
-/// delete it, rewrite its image path or start type, or touch another service.
-/// A configuration change or a vanished service is reported as a refusal so
+/// The restorer may start or stop the journaled service. It may also delete
+/// the service, but only when the pre-window baseline is `Absent` and the
+/// currently registered image path verifies as the window install-root SYS
+/// (the only service the window itself could have created). It must never
+/// rewrite an image path or start type, delete a foreign service, or touch
+/// another service. A configuration change, a vanished journaled service, or
+/// a present service with a foreign image path is reported as a refusal so
 /// the window fails with the journal attached instead of repairing blindly.
 pub trait StateRestorer {
     /// Compares the current service with `baseline` and restores its state.
