@@ -158,7 +158,7 @@ git diff --exit-code -- config/
 до хеширования, staging, проверки elevation и любых вызовов — live закрыт до
 фазы 2, двух чистых ревью и окна с присутствующим владельцем). Ручная
 SCM-последовательность раздела 2 (`sc.exe query AdaptiveDPI` с ожиданием
-`STOPPED`) для стадии preflight ЗАМЕНЕНА вызовом ниже и больше не
+отсутствия службы) для стадии preflight ЗАМЕНЕНА вызовом ниже и больше не
 применяется: preflight требует ОТСУТСТВИЯ службы `AdaptiveDPI`
 (существующая служба даёт `ready=false` и exit 6), а не её остановленного
 состояния.
@@ -168,8 +168,14 @@ SCM-последовательность раздела 2 (`sc.exe query Adaptiv
 `--probe-arg` повторяется, либо задаётся через `ADPI_WINDOW_PROBE_ARGS`
 по одному аргументу на строку):
 
+Команда выполняется из корня репозитория `C:\Users\Roman\Desktop\AdaptiveDPI`
+(бинарь находит чекаут по рабочему каталогу), с явным путём к подготовленному
+исполняемому файлу `C:\Users\Roman\Desktop\AdaptiveDPI\live\bin\adpi-window.exe`, а не
+по PATH и не из `target\debug`. Штатный `live\run-window.ps1` запускает из
+того же корня скопированный `C:\Program Files\AdaptiveDPI-window\bin\adpi-window.exe`.
+
 ```powershell
-adpi-window --mode preflight `
+& 'C:\Users\Roman\Desktop\AdaptiveDPI\live\bin\adpi-window.exe' --mode preflight `
   --window-id <token> --commit <40 hex> `
   --binary <abs adpi-service.exe> --binary-sha256 <64 hex> `
   --windivert-zip <abs WinDivert.zip> --windivert-zip-sha256 <64 hex> `
@@ -264,16 +270,50 @@ icacls "<package dir>" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" /
 а вывод просматривается целиком.
 
 После применения, из той же elevated-оболочки, проверить владельца и
-читаемость каждого объекта пакета: каталога CLI и
+читаемость каждого объекта пакета: родителя
+`C:\Program Files\AdaptiveDPI-window`, каталога CLI и
 `verify-windivert-package.ps1` — обязательно, остальных
-(`adpi-cli.exe`, `adpi-service.exe`, три TOML) — вместе с ними.
-`(Get-Acl <путь>).Owner` обязан транслироваться в один из SID `S-1-5-18`
-(SYSTEM), `S-1-5-32-544` (Administrators) или `S-1-5-19` — проверяется
-именно владелец, а не только читаемость. Затем убедиться, что каждый файл
-читается (например, `Get-FileHash` каждого файла возвращает SHA-256 без
-ошибок доступа). Объект с чужим владельцем или нечитаемый объект означает
-сломанную защиту — пакет собирается заново, preflight без этого шага
-не запускается.
+(`adpi-cli.exe`, `adpi-service.exe`, три TOML) — вместе с ними. Разрешённый
+набор владельцев ровно такой: `S-1-5-18` (SYSTEM), `S-1-5-32-544`
+(Administrators) и `S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`
+(TrustedInstaller). `S-1-5-19` (LOCAL SERVICE) в набор не входит, как и
+любой другой SID. Сравнивать нужно переведённый SID через
+`GetOwner([System.Security.Principal.SecurityIdentifier]).Value`, а не строку
+`(Get-Acl <путь>).Owner`: последняя может быть локализованным именем.
+
+```powershell
+$allowed = @(
+  'S-1-5-18',
+  'S-1-5-32-544',
+  'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+)
+$targets = @(
+  'C:\Program Files\AdaptiveDPI-window',
+  '<package dir>',
+  '<package dir>\adpi-cli.exe',
+  '<package dir>\adpi-service.exe',
+  '<package dir>\service.toml',
+  '<package dir>\domains.toml',
+  '<package dir>\strategies.toml',
+  '<package dir>\verify-windivert-package.ps1'
+)
+foreach ($p in $targets) {
+  $sid = (Get-Acl -LiteralPath $p).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+  if ($allowed -notcontains $sid) { throw "unexpected owner $sid on $p" }
+  if (Test-Path -LiteralPath $p -PathType Leaf) {
+    Get-FileHash -LiteralPath $p -Algorithm SHA256 | Out-Null
+  }
+}
+```
+
+Для wrapper-раскладки `<package dir>` — это
+`C:\Program Files\AdaptiveDPI-window\bin`, а верификатор лежит в
+`bin\scripts\verify-windivert-package.ps1`; родитель
+`C:\Program Files\AdaptiveDPI-window` проверяется в обоих случаях. Затем
+убедиться, что каждый файл читается (например, `Get-FileHash` каждого файла
+возвращает SHA-256 без ошибок доступа). Объект с чужим владельцем или
+нечитаемый объект означает сломанную защиту — пакет собирается заново,
+preflight без этого шага не запускается.
 Ручной `Copy-Item` верификатора из чекаута в каталог `--cli` без этого шага
 оставляет владельца-оператора и даёт preflight exit 3 от Task 15
 валидатора — такой путь запрещён.
@@ -332,10 +372,15 @@ trust anchor (`TrustAnchor`), незащищённое расположение 
 applied, растущие счётчики) доказывают конвейер и не заменяют этот гейт.
 Preflight остаётся read-only и только сообщает состояние. Его состояние, тип запуска и путь образа журналируются в
 `transitions` (`pre_window`) и сверяются при restore. Флаг `elevated` в документе — только
-отчёт read-only пробы `CheckTokenMembership`: не-elevated шелл всё равно
-получает `ready=true` и exit 0; в готовность флаг не входит осознанно, чтобы
-проверку можно было гонять без прав (выбор зафиксирован: live отдельно
-отказывает не-elevated токену до любых побочных эффектов).
+отчёт read-only пробы `CheckTokenMembership`; сам по себе он не является
+условием готовности. Однако preflight против пакета, защищённого по §2.2
+(DACL только у SYSTEM/Administrators/TrustedInstaller), ОБЯЗАН выполняться
+из elevated-оболочки: не-elevated шелл не может прочитать хеши и ACL такого
+пакета и получает exit 3 с причиной отказа в доступе, а не `ready=true`.
+Утверждение «не-elevated тоже получает `ready=true` и exit 0» верно только
+для пакета, который явно даёт `Users` право чтения; к описанному здесь
+защищённому пакету оно не применяется. Live отдельно отказывает
+не-elevated токену до любых побочных эффектов.
 
 Предусловие пакета (проверяется валидатором Task 15, при нарушении — exit 3):
 каталог CLI (`--cli`; `--windivert-verifier-root` обязан им же быть) и скрипт
@@ -351,18 +396,46 @@ trust anchor (`pinned_windivert_trust_anchor` + `verify_archive_pin`);
 каталоге остаётся там до установки — его целостность на этом этапе держат
 пин, anchor и re-hash, а при установке перепроверяет Task 8 verifier.
 
-Действие владельца до 07:00: прогнать один настоящий preflight собранным
-бинарём против размещённого пакета окна, записать exit-код и документ в
-журнал. Без этого шага окно не начинается.
+Действие владельца до 07:00: подготовить свежий пакет и прогнать один
+настоящий preflight собранным бинарём против размещённого пакета окна,
+записать exit-код и документ в журнал. Без этого шага окно не начинается.
 
-Привязка зафиксированного доказательства: записанный passing preflight
-(`live\last-run.json`, прогоны 07:08 и 07:11 — `passed: preflight exit 0`)
-привязан к коммиту `c9ba624` и бинарю с хешем `de7944f6...`
-(`live\bin\hashes.json`), а не к рецензированному HEAD. Утверждать, что
-этот прогон доказывает HEAD, запрещено. Свежий preflight против
-слитого/рецензированного HEAD (свежая сборка, обновление `live\bin`,
-перезапуск) выполняется заново на следующей owner-present elevated-сессии;
-до неё окно по-прежнему не начинается.
+Подготовка (до окна, из elevated-оболочки, из корня репозитория
+`C:\Users\Roman\Desktop\AdaptiveDPI`) — точный вызов, где `<reviewed HEAD>` —
+тот же 40-hex коммит, против которого выполняется свежий прогон:
+
+```powershell
+.\live\prepare-preflight.ps1 -Commit <reviewed HEAD> -Build
+```
+
+Перед прогоном обязательная проверка: `commit` в манифесте равен
+reviewed HEAD, а подготовленный `adpi-window.exe` — свежей сборке.
+
+```powershell
+$head = '<reviewed HEAD>'
+$m = Get-Content -LiteralPath 'live\bin\hashes.json' -Raw | ConvertFrom-Json
+if ($m.commit -ne $head) { throw "hashes.json commit $($m.commit) != $head" }
+$staged = (Get-FileHash -LiteralPath 'live\bin\adpi-window.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($staged -ne $m.files.'adpi-window.exe') { throw 'staged adpi-window.exe != fresh build pin' }
+```
+
+`prepare-preflight.ps1 -Build` собирает бинарь, копирует его в `live\bin` и
+пишет хеш скопированного файла в `hashes.json`; поэтому совпадение хеша
+`live\bin\adpi-window.exe` с записью `files.'adpi-window.exe'` и есть проверка,
+что будет запущена свежая сборка. Любое расхождение блокирует прогон.
+
+Привязка зафиксированного доказательства: записанные passing preflight
+(`passed: preflight exit 0`) в журнале `live\last-run.log` — прогоны
+`2026-12-01T00:08:17.9506901Z` и `2026-12-01T00:11:29.6151586Z` UTC;
+локальные 07:08/07:11 — это те же два прогона. Они привязаны к коммиту
+`c9ba624` и бинарю с хешем `de7944f6...` (`live\bin\hashes.json`), а не
+к рецензированному HEAD. `live\last-run.json` хранит только последний
+прогон (`started_at_utc` `2026-12-01T00:11:29.6151586Z`, `finished_at_utc`
+`2026-12-01T00:11:30.0392401Z`). Утверждать, что этот прогон доказывает
+HEAD, запрещено. Свежий preflight против слитого/рецензированного HEAD
+(свежая сборка, обновление `live\bin`, перезапуск) выполняется заново на
+следующей owner-present elevated-сессии; до неё окно по-прежнему не
+начинается.
 
 ## 3. Порядок окна (только фаза 2, НЕ выполняется в скоупе 07:00)
 
