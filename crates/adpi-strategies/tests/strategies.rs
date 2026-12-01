@@ -540,6 +540,69 @@ fn fake_tls_with_seq_offset_places_the_fake_behind_the_data() {
 }
 
 #[test]
+fn fake_tls_sequence_offset_wraps_near_the_start_of_the_space() {
+    let payload = client_hello("discord.com");
+    let start = 0x0000_0010_u32;
+    let bytes = tcp_packet_with_options(
+        &payload,
+        start,
+        TCP_FLAG_ACK,
+        &IP_NOP_OPTIONS,
+        &TCP_TIMESTAMP_OPTIONS,
+    );
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    let strategy = Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_fooling(
+                DomainName::parse("www.google.com").expect("domain"),
+                8,
+                2,
+                100,
+            )
+            .expect("profile"),
+        ),
+    );
+
+    let plan = strategy.apply(&view);
+
+    let fake = &plan.fake_packets[0];
+    let fake_view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+    let fake_len =
+        u32::try_from(fake_view.tcp_payload().expect("payload").len()).expect("payload fits");
+    assert_eq!(
+        fake_view.tcp().expect("tcp").header.seq,
+        start.wrapping_sub(fake_len + 1 + 100),
+        "the offset wraps below the start of the sequence space"
+    );
+}
+
+#[test]
+fn fake_tls_repeats_without_split_emit_only_fakes() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    let strategy = Strategy::new(
+        StrategyId::new("fake_tls"),
+        StrategyProfile::FakeTls(
+            FakeTlsProfile::with_fooling(
+                DomainName::parse("www.google.com").expect("domain"),
+                8,
+                3,
+                0,
+            )
+            .expect("profile"),
+        ),
+    );
+
+    let plan = strategy.apply(&view);
+
+    assert_eq!(plan.outputs.len(), 1);
+    assert_eq!(plan.outputs[0].bytes, bytes);
+    assert_eq!(plan.fake_packets.len(), 3);
+}
+
+#[test]
 fn fake_tls_with_split_fragments_the_real_client_hello() {
     let payload = client_hello("www.youtube.com");
     let bytes = tcp_packet(&payload);

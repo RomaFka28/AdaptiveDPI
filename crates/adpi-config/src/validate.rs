@@ -536,6 +536,25 @@ fn validate_parameters(
         }
     }
 
+    if strategy.id.as_str() == "tls_fake_sni" {
+        // Repeated fakes without a split reach the peer as old duplicates and
+        // can drive spurious fast retransmission of the ClientHello; the split
+        // is what makes the combination safe and is required with repeats.
+        let repeats = strategy
+            .parameters
+            .get("repeats")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(1);
+        if repeats > 1 && !strategy.parameters.contains_key("split_offset") {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                parameter_field(index, "split_offset"),
+                "tls_fake_sni with repeats greater than one requires split_offset: without an effective split the fake copies are only old duplicates for the peer".to_owned(),
+            );
+        }
+    }
+
     for spec in specs {
         match strategy.parameters.get(spec.name) {
             None if spec.required => push(
@@ -584,10 +603,15 @@ fn validate_parameter_value(
                         .is_ok_and(|offset| offset > typical_split_offset_max(strategy.id.as_str()))
                 {
                     let limit = typical_split_offset_max(strategy.id.as_str());
+                    let effect = if strategy.id.as_str() == "tls_fake_sni" {
+                        "on ordinary paths only the split is inert; the fake ClientHello copies are still emitted"
+                    } else {
+                        "on ordinary paths the offset is inert and the strategy falls back to direct"
+                    };
                     warnings.push(ConfigWarning::new(
                         "strategy.split_offset_above_typical_mtu",
                         format!(
-                            "strategy {} split_offset {number} exceeds the {limit}-byte limit for one ordinary 1500-byte MTU payload; on ordinary paths the offset is inert and the strategy falls back to direct",
+                            "strategy {} split_offset {number} exceeds the {limit}-byte limit for one ordinary 1500-byte MTU payload; {effect}",
                             strategy.id
                         ),
                     ));
