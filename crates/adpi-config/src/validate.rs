@@ -604,7 +604,13 @@ fn validate_step_parameters(
             Some(value) => validate_parameter_value(
                 format!("{prefix}.{}", spec.name),
                 strategy.id.as_str(),
-                offset_kind,
+                SplitAdvisory {
+                    kind: offset_kind,
+                    emits_fakes: strategy
+                        .steps
+                        .as_deref()
+                        .is_some_and(|steps| steps.iter().any(|step| step.kind == "fake")),
+                },
                 spec,
                 value,
                 issues,
@@ -1118,7 +1124,10 @@ fn validate_parameters(
                 validate_parameter_value(
                     parameter_field(index, spec.name),
                     strategy.id.as_str(),
-                    strategy.id.as_str(),
+                    SplitAdvisory {
+                        kind: strategy.id.as_str(),
+                        emits_fakes: strategy.id.as_str() == "tls_fake_sni",
+                    },
                     spec,
                     value,
                     issues,
@@ -1219,10 +1228,19 @@ fn validate_cross_field_parameters(
     }
 }
 
+/// What a split-offset advisory may promise about the profile output.
+#[derive(Clone, Copy)]
+struct SplitAdvisory<'a> {
+    /// Offset kind used to pick the advisory MTU.
+    kind: &'a str,
+    /// Whether a fake step still runs when the split offset is inert.
+    emits_fakes: bool,
+}
+
 fn validate_parameter_value(
     field: String,
     strategy_id: &str,
-    offset_kind: &str,
+    advisory: SplitAdvisory<'_>,
     spec: &ParameterSpec,
     value: &toml::Value,
     issues: &mut Vec<ValidationIssue>,
@@ -1245,10 +1263,13 @@ fn validate_parameter_value(
                     );
                 } else if spec.name == "split_offset"
                     && u64::try_from(*number)
-                        .is_ok_and(|offset| offset > typical_split_offset_max(offset_kind))
+                        .is_ok_and(|offset| offset > typical_split_offset_max(advisory.kind))
                 {
-                    let limit = typical_split_offset_max(offset_kind);
-                    let effect = if offset_kind == "tls_fake_sni" {
+                    let limit = typical_split_offset_max(advisory.kind);
+                    // A composed profile can carry a fake step next to the
+                    // split, so the advisory must follow the profile shape and
+                    // not the split kind alone.
+                    let effect = if advisory.emits_fakes {
                         "on ordinary paths only the split is inert; the fake ClientHello copies are still emitted"
                     } else {
                         "on ordinary paths the offset is inert and the strategy falls back to direct"
