@@ -130,8 +130,9 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
 
 - Control-plane MVP: done and live-tested.
 - WinDivert data path: implemented and live-tested on this branch (install, attach,
-  transform, probe, cleanup and uninstall). The reviewed live window publishes
-  evidence under .superpowers/sdd/2026-11-29-windivert-data-path/live-evidence/.
+  transform, probe, cleanup and uninstall). Machine-local evidence lives in
+  .superpowers/sdd/2026-11-29-windivert-data-path/evidence/ and is not tracked in
+  the repository.
 - DPI bypass: tls_fake_sni with repeats, a sequence offset behind the data and an
   optional split of the real ClientHello returns HTTP 200 for discord.com,
   www.youtube.com and x.com on the test ISP. Plain tls_split does not bypass these

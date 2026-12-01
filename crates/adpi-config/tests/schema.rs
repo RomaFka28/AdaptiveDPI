@@ -677,6 +677,18 @@ fn invalid_strategy_parameter_types_and_ranges_are_rejected() {
 }
 
 #[test]
+fn fake_tls_without_split_warns_about_a_whole_client_hello() {
+    let parameters = "fake_host = \"example.org\"\nttl = 8\nrepeats = 6\nseq_offset = 1000\n";
+    let warnings = validate_strategy_warnings("tls_fake_sni", parameters);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.code == "strategy.fake_tls_without_split"),
+        "unexpected warnings: {warnings:?}"
+    );
+}
+
+#[test]
 fn oversized_split_offset_for_fake_tls_warns_only_about_the_split() {
     let parameters = "fake_host = \"example.org\"\nttl = 3\nrepeats = 6\nseq_offset = 1000\nsplit_offset = 2000\n";
     let warnings = validate_strategy_warnings("tls_fake_sni", parameters);

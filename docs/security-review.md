@@ -2,6 +2,14 @@
 
 Дата: 2026-11-29
 Статус: **PARTIAL / BLOCKED — это не release approval**.
+
+> **Обновление 2026-12-01.** Аудит ниже относится к коду 4f02e18. На текущем
+> кандидате под контролем владельца выполнено live-окно: install, start,
+> attached, реальное преобразование, probe, stop, uninstall; подтверждён обход
+> SNI для discord.com, www.youtube.com и x.com. Evidence хранится машинно-
+> локально в каталоге проекта, который не входит в репозиторий. Release gate
+> остаётся BLOCKED: пакет unsigned, release public key не запинен, публикация
+> запрещена.
 Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-open pipeline, replay/mock soak, IPC protocol v2, Windows SCM/named-pipe/ACL code, CLI, doctor/privacy/audit, updater и release-gate scripts.
 Метод: независимые task reviews, scoped re-reviews, статический анализ диффов, Rust/PowerShell tests и GNU build evidence. Реальные WinDivert, установленная служба, cross-user ACL и браузерный baseline не проверялись.
 

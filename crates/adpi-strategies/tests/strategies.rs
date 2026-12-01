@@ -1033,6 +1033,21 @@ fn profile_constructors_reject_invalid_parameters() {
         TlsRecordSplitProfile::MAX_SPLIT_AT + 1
     )
     .is_err());
+    assert!(FakeTlsProfile::with_fooling(
+        domain.clone(),
+        3,
+        FakeTlsProfile::MAX_REPEATS,
+        FakeTlsProfile::MAX_SEQ_OFFSET
+    )
+    .is_ok());
+    assert!(FakeTlsProfile::with_split(
+        domain.clone(),
+        3,
+        1,
+        0,
+        TlsRecordSplitProfile::MAX_SPLIT_AT
+    )
+    .is_ok());
     assert_eq!(
         FakeTlsProfile::new(domain, FakeTlsProfile::DEFAULT_TTL)
             .expect("valid profile")

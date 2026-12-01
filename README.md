@@ -125,6 +125,7 @@ $env:ADPI_WINDIVERT_VERIFIER = 'C:\path\to\package\verify-windivert-package.ps1'
 
 - UDP/QUIC не фильтруется: браузерный YouTube может идти по UDP/443 мимо службы.
 - Селектор поддерживает только точные домены; поддомены перечисляются вручную.
+- Преобразование рассчитано на первый ClientHello потока в одном сегменте. ClientHello, собранный из нескольких сегментов (например, с post-quantum key share), уходит direct и блокировка не обходится.
 - `adpi-cli uninstall` падает, если драйвер WinDivert загружен (Win32 error 5); в live-панели драйвер останавливается перед удалением.
 - Task 16 (release key/custody) и Task 17 (публикация) остаются заблокированными.
 

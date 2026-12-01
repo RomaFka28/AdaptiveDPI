@@ -2963,6 +2963,33 @@ mod tests {
     #[cfg(feature = "live-mode")]
     const ORDER_ASSERTING_RESTORER: OrderAssertingRestorer = OrderAssertingRestorer;
 
+    /// Counts how many times a restorer was asked to act, without touching
+    /// anything. Used to prove the pre-uninstall guard.
+    #[cfg(feature = "live-mode")]
+    struct CountingRestorer;
+
+    #[cfg(feature = "live-mode")]
+    static COUNTING_RESTORER_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(feature = "live-mode")]
+    impl StateRestorer for CountingRestorer {
+        fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+            COUNTING_RESTORER_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(RestoreOutcome {
+                service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                action: RestoreAction::None,
+                before: baseline.clone(),
+                after: baseline.clone(),
+                attempts: 0,
+                error: None,
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    const COUNTING_RESTORER: CountingRestorer = CountingRestorer;
+
     #[cfg(feature = "live-mode")]
     const CLEANUP_FAILING_RESTORER: CleanupFailingRestorer = CleanupFailingRestorer;
 
@@ -5076,6 +5103,7 @@ mod tests {
         let output = output_dir();
         let spec = spec(output.clone());
         let cli = FakeCli::failing(CliStep::Install);
+        COUNTING_RESTORER_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
         let probe = clean_probe();
         let hasher = FixedHasher(HASH);
         let state = SequenceState::running(3);
@@ -5092,7 +5120,7 @@ mod tests {
             cli: &cli,
             probe: &probe,
             status: &status,
-            restore: &RESTORER,
+            restore: &COUNTING_RESTORER,
             record: &NO_RECORD,
             clock: &WALL_CLOCK,
             staging: &staging,
@@ -5108,6 +5136,11 @@ mod tests {
             .as_deref()
             .expect("failure")
             .contains("install failed"));
+        assert_eq!(
+            COUNTING_RESTORER_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the post-cleanup observation runs when the window never installed"
+        );
         let _ = fs::remove_dir_all(output);
     }
 

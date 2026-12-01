@@ -537,6 +537,30 @@ fn validate_parameters(
         }
     }
 
+    if strategy.id.as_str() == "tls_fake_sni" {
+        // The decoy alone only helps the first packets; without a split the
+        // real ClientHello stays whole and a reassembling DPI keeps its SNI.
+        let repeats = strategy
+            .parameters
+            .get("repeats")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(1);
+        let seq_offset = strategy
+            .parameters
+            .get("seq_offset")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(0);
+        if (repeats > 1 || seq_offset > 0) && !strategy.parameters.contains_key("split_offset") {
+            warnings.push(ConfigWarning::new(
+                "strategy.fake_tls_without_split",
+                format!(
+                    "strategy {} enables repeats/seq_offset without split_offset; the real ClientHello stays whole, so a reassembling DPI still reads its SNI",
+                    strategy.id
+                ),
+            ));
+        }
+    }
+
     for spec in specs {
         match strategy.parameters.get(spec.name) {
             None if spec.required => push(
