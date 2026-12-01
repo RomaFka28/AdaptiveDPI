@@ -969,6 +969,62 @@ fn config_apply_surfaces_migration_warnings_on_stderr_and_in_json() {
 }
 
 #[test]
+fn config_apply_reports_a_service_side_restart_warning() {
+    let dir = legacy_config_dir();
+    let path = dir.to_str().unwrap();
+    let service_warning = serde_json::json!({
+        "code": "capture.restart_required",
+        "message": "capture filter settings changed; restart the service so the WinDivert filter is rebuilt",
+    });
+    let report = serde_json::json!({
+        "old_version": 1,
+        "new_version": 2,
+        "warnings": [service_warning.clone()],
+    });
+
+    let cli = parse(["adpi", "config", "apply", path]).unwrap();
+    let mut transport = FixedReplyTransport::success(report.clone());
+    let result = run_with_streams(&cli, &mut transport);
+    assert_eq!(result.code, ExitCode::Ok);
+    assert!(
+        result.stderr.contains("capture.restart_required"),
+        "a filter change must not look fully applied: {}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("restart the service"),
+        "the operator is told what to do: {}",
+        result.stderr
+    );
+
+    let cli = parse(["adpi", "config", "apply", path, "--json"]).unwrap();
+    let mut transport = FixedReplyTransport::success(report);
+    let result = run_with_streams(&cli, &mut transport);
+    assert_eq!(result.code, ExitCode::Ok);
+    let value: serde_json::Value =
+        serde_json::from_str(result.stdout.trim_end()).expect("stdout is one JSON document");
+    let warnings = value["warnings"]
+        .as_array()
+        .expect("json output keeps the warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == "capture.restart_required"),
+        "the service warning survives json output: {warnings:?}"
+    );
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|warning| warning["code"] == "schema.version_defaulted")
+            .count(),
+        1,
+        "local warnings are not duplicated by the service copy"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn update_check_wording_distinguishes_a_check_from_an_install() {
     let check = run_with_streams(
         &parse(["adpi", "update", "--check"]).unwrap(),
