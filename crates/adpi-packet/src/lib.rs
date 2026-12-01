@@ -32,6 +32,8 @@ pub use tcp::{
     TcpHeader, TcpSegment, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
     TCP_FLAG_URG, TCP_MIN_HEADER_LEN,
 };
-pub use tls::{extract_sni, TlsError, TLS_CONTENT_TYPE_HANDSHAKE};
+pub use tls::{
+    client_hello_info, extract_sni, ClientHelloInfo, TlsError, TLS_CONTENT_TYPE_HANDSHAKE,
+};
 pub use udp::{UdpDatagram, UdpHeader, UDP_MIN_HEADER_LEN};
 pub use view::{extract_tcp_payload, PacketView, ParseError, TransportView};

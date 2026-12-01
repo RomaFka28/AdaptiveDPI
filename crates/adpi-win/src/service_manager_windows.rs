@@ -181,7 +181,7 @@ fn open_service(access: ServiceAccess) -> Result<Service, ServiceControlError> {
 /// `Scm`, причём числовой код и текст источника сохраняются в сообщении:
 /// `windows-service` печатает для `Winapi` только общее «IO error in winapi
 /// call».
-fn map_scm_error(error: ScmError) -> ServiceControlError {
+pub(crate) fn map_scm_error(error: ScmError) -> ServiceControlError {
     match error {
         ScmError::Winapi(source) => match source.raw_os_error() {
             Some(code) if code == ERROR_SERVICE_DOES_NOT_EXIST as i32 => {

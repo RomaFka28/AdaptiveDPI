@@ -357,6 +357,15 @@ const TCP_SPLIT_MAX: u64 = 65_495;
 const FAKE_TLS_MAX_TTL: u64 = 8;
 const FAKE_TLS_MAX_REPEATS: u64 = 8;
 const FAKE_TLS_MAX_SEQ_OFFSET: u64 = 65_535;
+const FAKE_TLS_MAX_ACK_OFFSET: i64 = 65_535;
+/// Mirrors TlsRecordSplitProfile::MAX_SPLIT_POSITIONS.
+const MAX_SPLIT_POSITIONS: usize = 8;
+/// Mirrors TlsSplitPosition::NAMES.
+const SPLIT_POSITION_NAMES: [&str; 3] = ["sni", "midsld", "endhost"];
+/// Upper bound on the rndsni rotation list. Eight names cover a repeat burst
+/// (FakeTlsProfile::MAX_REPEATS) without turning one profile into an
+/// unbounded allocation from user input.
+const MAX_RNDSNI_NAMES: usize = 8;
 /// Split offsets above the payload of one ordinary 1500-byte IPv4 frame are
 /// accepted, because a large ClientHello or HTTP head can exceed it, but on
 /// normal paths the profile never sees that much data and falls back to direct.
@@ -385,7 +394,11 @@ fn typical_split_offset_max(id: &str) -> u64 {
 
 enum ParameterKind {
     Integer { min: u64, max: u64 },
+    SignedInteger { min: i64, max: i64 },
+    Boolean,
     Domain,
+    DomainList { max: usize },
+    SplitPositionList,
 }
 
 struct ParameterSpec {
@@ -394,20 +407,34 @@ struct ParameterSpec {
     required: bool,
 }
 
-const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
-    name: "split_offset",
-    kind: ParameterKind::Integer {
-        min: 1,
-        max: TLS_RECORD_SPLIT_MAX,
+const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "split_offset",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: TLS_RECORD_SPLIT_MAX,
+        },
+        // Exactly one split form is required; the cross-field rule below
+        // reports a missing pair, so neither field is individually required.
+        required: false,
     },
-    required: true,
-}];
+    ParameterSpec {
+        name: "split_positions",
+        kind: ParameterKind::SplitPositionList,
+        required: false,
+    },
+];
 
 const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec {
         name: "fake_host",
         kind: ParameterKind::Domain,
-        required: true,
+        required: false,
+    },
+    ParameterSpec {
+        name: "sni",
+        kind: ParameterKind::Domain,
+        required: false,
     },
     ParameterSpec {
         name: "ttl",
@@ -438,6 +465,46 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         kind: ParameterKind::Integer {
             min: 1,
             max: TLS_RECORD_SPLIT_MAX,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "split_positions",
+        kind: ParameterKind::SplitPositionList,
+        required: false,
+    },
+    ParameterSpec {
+        name: "rnd",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "dupsid",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "rndsni",
+        kind: ParameterKind::DomainList {
+            max: MAX_RNDSNI_NAMES,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_md5",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_ts_up",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "ack_offset",
+        kind: ParameterKind::SignedInteger {
+            min: -FAKE_TLS_MAX_ACK_OFFSET,
+            max: FAKE_TLS_MAX_ACK_OFFSET,
         },
         required: false,
     },
@@ -537,6 +604,8 @@ fn validate_parameters(
         }
     }
 
+    validate_cross_field_parameters(index, strategy, issues);
+
     if strategy.id.as_str() == "tls_fake_sni" {
         // The decoy alone only helps the first packets; without a split the
         // real ClientHello stays whole and a reassembling DPI keeps its SNI.
@@ -550,11 +619,13 @@ fn validate_parameters(
             .get("seq_offset")
             .and_then(toml::Value::as_integer)
             .unwrap_or(0);
-        if (repeats > 1 || seq_offset > 0) && !strategy.parameters.contains_key("split_offset") {
+        let has_split = strategy.parameters.contains_key("split_offset")
+            || strategy.parameters.contains_key("split_positions");
+        if (repeats > 1 || seq_offset > 0) && !has_split {
             warnings.push(ConfigWarning::new(
                 "strategy.fake_tls_without_split",
                 format!(
-                    "strategy {} enables repeats/seq_offset without split_offset; the real ClientHello stays whole, so a reassembling DPI still reads its SNI",
+                    "strategy {} enables repeats/seq_offset without split_offset or split_positions; the real ClientHello stays whole, so a reassembling DPI still reads its SNI",
                     strategy.id
                 ),
             ));
@@ -577,6 +648,77 @@ fn validate_parameters(
                 validate_parameter_value(index, strategy, spec, value, issues, warnings);
             }
         }
+    }
+}
+
+/// Applies rules that span more than one parameter of the same profile.
+///
+/// The split forms are mutually exclusive because both describe the same real
+/// ClientHello boundary. tls_split needs exactly one of them; tls_fake_sni
+/// accepts neither, but its enabled profile needs exactly one fake SNI source
+/// and cannot combine the explicit sni with the rndsni rotation list.
+fn validate_cross_field_parameters(
+    index: usize,
+    strategy: &StrategyConfig,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let has = |name: &str| strategy.parameters.contains_key(name);
+    let both_splits = has("split_offset") && has("split_positions");
+
+    match strategy.id.as_str() {
+        "tls_split" => {
+            if both_splits {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    parameter_field(index, "split_positions"),
+                    "split_offset and split_positions are mutually exclusive; keep only one split form",
+                );
+            } else if !has("split_offset") && !has("split_positions") {
+                push(
+                    issues,
+                    ValidationCode::MissingStrategyParameter,
+                    parameter_field(index, "split_offset"),
+                    "strategy tls_split requires either split_offset or split_positions",
+                );
+            }
+        }
+        "tls_fake_sni" => {
+            if both_splits {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    parameter_field(index, "split_positions"),
+                    "split_offset and split_positions are mutually exclusive; keep only one split form",
+                );
+            }
+            if strategy.enabled {
+                match (has("fake_host"), has("sni")) {
+                    (false, false) => push(
+                        issues,
+                        ValidationCode::MissingStrategyParameter,
+                        parameter_field(index, "fake_host"),
+                        "strategy tls_fake_sni requires exactly one of fake_host or sni",
+                    ),
+                    (true, true) => push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        parameter_field(index, "sni"),
+                        "fake_host and sni are mutually exclusive; keep only one fake SNI source",
+                    ),
+                    _ => {}
+                }
+            }
+            if has("sni") && has("rndsni") {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    parameter_field(index, "rndsni"),
+                    "sni and rndsni are mutually exclusive; rndsni already supplies every fake name",
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -629,6 +771,176 @@ fn validate_parameter_value(
                 field,
                 format!(
                     "parameter {} must be an integer between {min} and {max}, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::SignedInteger { min, max } => match value {
+            toml::Value::Integer(number) => {
+                if !(*min..=*max).contains(number) {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field,
+                        format!(
+                            "parameter {} must be an integer between {min} and {max}, found {number}",
+                            spec.name
+                        ),
+                    );
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be an integer between {min} and {max}, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::Boolean => match value {
+            toml::Value::Boolean(_) => {}
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be a boolean, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::DomainList { max } => match value {
+            toml::Value::Array(items) => {
+                if items.is_empty() {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field.clone(),
+                        format!("parameter {} must contain at least one domain", spec.name),
+                    );
+                } else if items.len() > *max {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field.clone(),
+                        format!(
+                            "parameter {} accepts at most {max} domains, found {}",
+                            spec.name,
+                            items.len()
+                        ),
+                    );
+                }
+                for (position, item) in items.iter().enumerate() {
+                    let element_field = format!("{field}[{position}]");
+                    match item {
+                        toml::Value::String(text) => {
+                            if let Err(error) = DomainName::parse(text) {
+                                push(
+                                    issues,
+                                    ValidationCode::InvalidStrategyParameter,
+                                    element_field,
+                                    format!(
+                                        "parameter {} domain {position} is not valid: {error}",
+                                        spec.name
+                                    ),
+                                );
+                            }
+                        }
+                        other => push(
+                            issues,
+                            ValidationCode::InvalidStrategyParameter,
+                            element_field,
+                            format!(
+                                "parameter {} must contain domain strings, found {}",
+                                spec.name,
+                                toml_type(other)
+                            ),
+                        ),
+                    }
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be an array of domains, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::SplitPositionList => match value {
+            toml::Value::Array(items) => {
+                if items.is_empty() {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field.clone(),
+                        format!(
+                            "parameter {} must list at least one split position",
+                            spec.name
+                        ),
+                    );
+                } else if items.len() > MAX_SPLIT_POSITIONS {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field.clone(),
+                        format!(
+                            "parameter {} accepts at most {MAX_SPLIT_POSITIONS} positions, found {}",
+                            spec.name,
+                            items.len()
+                        ),
+                    );
+                }
+                let mut seen = BTreeSet::new();
+                for (position, item) in items.iter().enumerate() {
+                    let element_field = format!("{field}[{position}]");
+                    match item {
+                        toml::Value::String(name) => {
+                            if !SPLIT_POSITION_NAMES.contains(&name.as_str()) {
+                                push(
+                                    issues,
+                                    ValidationCode::InvalidStrategyParameter,
+                                    element_field,
+                                    format!(
+                                        "split position {name:?} is unknown; expected {}",
+                                        SPLIT_POSITION_NAMES.join(", ")
+                                    ),
+                                );
+                            } else if !seen.insert(name.as_str()) {
+                                push(
+                                    issues,
+                                    ValidationCode::InvalidStrategyParameter,
+                                    element_field,
+                                    format!("split position {name} is listed more than once"),
+                                );
+                            }
+                        }
+                        other => push(
+                            issues,
+                            ValidationCode::InvalidStrategyParameter,
+                            element_field,
+                            format!(
+                                "split position must be a string, found {}",
+                                toml_type(other)
+                            ),
+                        ),
+                    }
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be an array of split position names, found {}",
                     spec.name,
                     toml_type(other)
                 ),
