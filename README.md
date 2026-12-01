@@ -59,7 +59,7 @@ Live-окно требует feature `live-mode` и включённых debug a
 
 ```powershell
 $env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = 'true'
-cargo build --release --features live-mode -p adpi-window --bin adpi-window --target x86_64-pc-windows-gnu
+cargo build --release --locked --features live-mode -p adpi-window --bin adpi-window --target x86_64-pc-windows-gnu
 Remove-Item Env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS
 ```
 

@@ -75,13 +75,15 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 
 ## Release gates
 
+Статус в таблице ниже — **на момент аудита 4f02e18**. Live-окно 2026-12-01 закрыло часть строк (см. обновление выше); всё, что не названо в обновлении, по-прежнему открыто.
+
 | Gate | Статус | Что отсутствует |
 |---|---|---|
-| Production WinDivert loader + pipeline composition | PARTIAL | loader, trust checks, service wiring, packet-thread close/join и status реализованы и покрыты mock-тестами; реальный driver-level window, soak и stop/kill остаются BLOCKED |
+| Production WinDivert loader + pipeline composition | PARTIAL | loader, trust checks, service wiring, packet-thread close/join и status реализованы и покрыты mock-тестами; driver-level window выполнен (live-окно 2026-12-01); soak и stop/kill остаются BLOCKED |
 | Config apply / probe | PARTIAL / BLOCKED | config apply атомарно публикует и устанавливает новый policy snapshot; status различает config.version и установленный pipeline_version; probe остаётся unavailable |
-| Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка и LocalSystem/cross-user проверка не выполнялись |
+| Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка выполнена (live-окно 2026-12-01); LocalSystem/cross-user проверка не выполнялась |
 | Cross-user ACL | BLOCKED | второй пользователь и установленная LocalSystem-служба |
-| Browser baseline / A/B | BLOCKED | Discord/YouTube/X/GitHub evidence |
+| Browser baseline / A/B | PARTIAL | обход подтверждён HTTP 200 для discord.com, www.youtube.com и x.com; A/B-baseline в браузере не снимался |
 | Driver soak/performance | BLOCKED | p50/p95, throughput, CPU, memory, queue drops, stop/kill/overflow |
 | Release signature | BLOCKED | pinned release key и подключение verifier к release.ps1/dispatch отсутствуют; transport и verifier подготовлены |
 | HTTPS release transport | BLOCKED | production client с pinned policy |

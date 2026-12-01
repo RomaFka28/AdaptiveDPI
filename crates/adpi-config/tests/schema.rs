@@ -539,6 +539,28 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     }
     assert!(bundle.strategies.len() >= 3);
     assert!(bundle.strategies.iter().all(|strategy| strategy.enabled));
+
+    let fake = bundle
+        .strategies
+        .iter()
+        .find(|strategy| strategy.id.as_str() == "tls_fake_sni")
+        .expect("the shipped configuration keeps the fake TLS strategy");
+    assert!(
+        fake.parameters.contains_key("split_offset"),
+        "the shipped fake TLS profile must split the real ClientHello"
+    );
+    assert_eq!(
+        fake.parameters
+            .get("repeats")
+            .and_then(toml::Value::as_integer),
+        Some(6)
+    );
+    assert_eq!(
+        fake.parameters
+            .get("seq_offset")
+            .and_then(toml::Value::as_integer),
+        Some(1000)
+    );
 }
 
 #[test]
