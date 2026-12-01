@@ -1,104 +1,141 @@
 # AdaptiveDPI
 
-[![CI](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml/badge.svg)](https://github.com/RomaFka28/AdaptiveDPI/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![MSRV: 1.83](https://img.shields.io/badge/MSRV-1.83-blue.svg)](Cargo.toml)
-[![Release status](https://img.shields.io/badge/release-BLOCKED-red.svg)](docs/release-checklist.md)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg)](docs/spec.md)
+Служба Windows, которая перехватывает исходящий TCP-трафик через WinDivert и обходит DPI-блокировки по SNI на уровне пакетов — без VPN, прокси и сторонних серверов.
 
-![AdaptiveDPI — локальный Windows DPI-сервис](.github/social-preview.png)
+Репозиторий содержит рабочий data path, службу под LocalSystem, CLI, версионированную конфигурацию, детерминированные тесты и контролируемое live-окно с evidence. Релизный канал намеренно заблокирован: сборка не подписана, публикация запрещена.
 
-AdaptiveDPI — локальный Windows-сервис для выборочной обработки DPI-трафика. Это не VPN: удалённого сервера, шифрования всего канала и виртуального сетевого адаптера нет.
+## Статус
 
-Код сервиса определяет домен по TLS SNI или HTTP Host, применяет одну из разрешённых DPI-стратегий только к выбранным заблокированным ресурсам и пропускает остальной трафик напрямую. Адаптивный выбор стратегии реализует scoring, hysteresis, circuit breaker, пробные стратегии и ограниченный бюджет переключений.
+- **Data path**: реализован и проверен в живом окне — install → start → attached → преобразование трафика → probe → stop → uninstall.
+- **Обход DPI**: подтверждён на тестовом провайдере для `discord.com`, `www.youtube.com` и `x.com` (HTTP 200 через фильтр).
+- **Release**: BLOCKED. Пакет unsigned, release public key не запинен, `adpi-cli update` отключён.
+- **Ограничения**: только IPv4 TCP 80/443; селектор понимает точные имена доменов; поддерживаемые стратегии — `tls_split`, `tls_fake_sni` (с повторами, сдвигом sequence и split реального ClientHello), `http_host_split`.
 
-## Текущий статус
+Проверенный результат на тестовом ISP (штатный конфиг, фильтр активен):
 
-В репозитории реализованы и покрыты тестами packet parser, классификатор и flow table, стратегии, adaptive selector, fail-open pipeline, replay/mock soak, конфигурация с FileConfigStore, IPC protocol v2, named pipe/ACL, SCM lifecycle, CLI, doctor/privacy/audit, metrics producers и portable packaging. Основная локальная сборка — x86_64-pc-windows-gnu; MSVC остаётся best-effort. Локальные проверки включают Rust MSRV 1.83, clippy -D warnings и workspace test suite.
+| Домен | Код | Комментарий |
+|-------|-----|-------------|
+| discord.com | 200 | fake TLS + split |
+| www.youtube.com | 200 | fake TLS + split |
+| x.com | 200 | fake TLS + split |
+| github.com | 200 | доступен и без обхода, не является доказательством |
 
-Portable control-plane MVP добавляет реальные install/start/stop/uninstall через локальный SCM, загрузку файловой конфигурации из %ProgramData%\AdaptiveDPI и config apply через работающую службу. Установщик копирует только собственные файлы и создаёт demand-start-службу AdaptiveDPI от LocalSystem; WinDivert ставится только opt-in из локального ZIP через ADPI_WINDIVERT_PACKAGE, после pinned-anchor проверки и loader self-test (драйвер не запускается). Zapret, маршруты, DNS и чужие пути не затрагиваются. Пакет остаётся unsigned development build.
+## Как это работает
 
-Production data path собран: служба запускает WinDivert loader → packet pipeline из своего install root до публикации SCM Running. Если рядом с `adpi-service.exe` нет `WinDivert.dll`/`WinDivert64.sys`, старт службы завершается ошибкой. После успешного старта `status` показывает `pipeline=attached`, `windivert=loaded`, `driver_composition=true`; `applied=true` только при совпадении версии store с установленным packet thread policy snapshot, пустом `skipped_rules` и отсутствии maintenance/paused. Config apply атомарно публикует policy, version и skipped_rules и сообщает `applied=true` только после установки snapshot; привязанные потоки доигрывают старую стратегию, новые потоки видят новые кандидаты. `probe` возвращает `probe_unavailable`. На текущем кандидате выполнено контролируемое live-окно: install → start → attached → реальное преобразование трафика → probe → stop → uninstall, и подтверждён обход SNI-блокировок (HTTP 200 для discord.com, www.youtube.com и x.com). Доказательства сохранены в отчёте проекта вне репозитория. Остальные гейты — loopback, overflow, длительный soak/performance на реальном канале — остаются NOT RUN. P-256 verifier и ограниченный WinHTTP transport подготовлены и покрыты детерминированными тестами, но `adpi-cli update` намеренно не подключён, а `PINNED_RELEASE_PUBLIC_KEY` равен `None`. Production-обновления и публикация остаются заблокированными до реального release public key, custody приватного ключа и процедуры подписи, а также подтверждения владельца.
+1. Служба загружает официальный WinDivert и перехватывает исходящие IPv4 TCP-пакеты на портах 80/443.
+2. Классификатор собирает SNI из ClientHello (или Host из HTTP) и проверяет домен по политике.
+3. Для разрешённого домена стратегия строит план преобразования: синтетический ClientHello с разрешённым decoy-SNI, несколько копий, сдвиг sequence ниже RCV.NXT (fooling), при необходимости — разрез настоящего ClientHello.
+4. Пакеты возвращаются в стек; входные пакеты не изменяются. Любая ошибка разбора или преобразования — fail-open: исходный пакет уходит без изменений.
 
-Install/start/stop/uninstall, config apply и driver-level окно на текущем кандидате **выполнены** под контролем владельца. Cross-user ACL, browser baseline, длительный soak/performance и независимый аудит evidence **не выполнялись** и требуют отдельного подтверждения владельца. Код и детерминированные тесты существуют, но не заменяют live-доказательство. Релизный канал отключён; манифест unsigned, публикация запрещена. Актуальный SHA и verification evidence — в docs/security-review.md.
-
-## Быстрая проверка
-
-Требования: Windows 10/11 x64, Rust toolchain из rust-toolchain.toml, MinGW-w64 GCC и PowerShell.
-
-```powershell
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
-cargo test --workspace --all-targets --locked --target x86_64-pc-windows-gnu
-cargo build --workspace --all-targets --locked --target x86_64-pc-windows-gnu
-cargo metadata --locked --offline --format-version 1
-```
-
-Release-script проверки:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/validate-release-manifest.ps1 -SelfTest
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-provenance.test.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/release-blocked.test.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/rollback-restore.test.ps1
-```
-
-## CLI
-
-```powershell
-cargo run -p adpi-cli -- --help
-cargo run -p adpi-cli -- doctor --local
-cargo run -p adpi-cli -- config validate config
-```
-
-doctor --local выполняет read-only диагностику и может вернуть код 1 при найденных проблемах, в том числе из-за warning в проверке fail_open. Управление службой — локальные SCM-команды, а не IPC; install нужно запускать из каталога portable-пакета, где лежат adpi-service.exe и три TOML. Uninstall соседние файлы не читает: он работает по install.json и записанным путям.
-
-```powershell
-.\adpi-cli.exe install          # копирует только свои файлы, регистрирует demand-start службу
-.\adpi-cli.exe start            # запуск через SCM с ожиданием running
-.\adpi-cli.exe status           # read-only, через named pipe работающей службы
-.\adpi-cli.exe config apply .   # применяет TOML и публикует live policy snapshot
-.\adpi-cli.exe stop             # остановка через SCM с ожиданием stopped
-.\adpi-cli.exe uninstall        # удаляет только записанную AdaptiveDPI-установку
-```
-
-Команды install/start/stop/uninstall и config apply требуют прав администратора. update и update --check по-прежнему возвращают blocked-результат. Подробности — в [portable-пакете](installer/README.portable.md) и [control-plane doc](docs/testing/control-plane.md).
-
-## Ключевые ограничения
-
-- Неизвестный домен, malformed packet и исключённый трафик идут direct.
-- Ошибка парсинга, стратегии или адаптера не должна ронять соединение.
-- MVP изменяет только IPv4 TCP 80/443; UDP, QUIC, IPv6 и игровой трафик не изменяются.
-- WinDivert и реальные packet-тесты запускаются только в отдельно согласованном окне с rollback; hosted CI драйвер не загружает.
-- IP-блокировки этим классом инструментов не обходятся; универсальная работа против любых DPI-систем не гарантируется.
-- Секреты, домены пользователя и содержимое трафика не отправляются наружу по умолчанию.
+Подделки никогда не попадают в TCP-поток: их sequence целиком ниже текущего сегмента, поэтому получатель отбрасывает их как старые дубли.
 
 ## Архитектура
 
-Чистое Rust-ядро отделено от Windows-адаптера и тестируется на записи пакетов без драйвера. Control-plane: portable CLI → локальный named pipe с ACL → служба AdaptiveDPI под LocalSystem, запускаемая через SCM по demand start; конфигурация хранится в %ProgramData%\AdaptiveDPI и применяется через FileConfigStore. TCP-листенеров нет, мутирующие IPC-команды доступны только администратору.
+| Крейт | Назначение |
+|-------|------------|
+| `adpi-model` | доменные типы, flow и метаданные пакетов |
+| `adpi-packet` | разбор IPv4/TCP/UDP, пересчёт контрольных сумм |
+| `adpi-core` | порты, классификатор, flow table, selector и breaker, pipeline |
+| `adpi-strategies` | чистые детерминированные преобразования и `TransformPlan` |
+| `adpi-config` | версионированный TOML и атомарное применение |
+| `adpi-win` | Windows-адаптер, WinDivert ABI, метрики, installer |
+| `adpi-ipc` | локальный IPC, framing и ACL |
+| `adpi-service` | жизненный цикл службы и entrypoint |
+| `adpi-cli` | install/start/stop/uninstall, status, doctor, config apply |
+| `adpi-window` | контролируемое live-окно: preflight, staging, evidence |
 
-Production-композиция WinDivert loader → packet pipeline → служба уже собрана и стартует из install root. Реальный driver-level прогон остаётся отдельным этапом с обязательным rollback-окном: без согласованного окна и файлов WinDivert в install root служба не стартует, а `status` не показывает `attached`/`loaded`.
+## Сборка
 
-## Документы
+Требования: Windows 10/11, Rust 1.83+ (тулчейн репозитория — 1.100.1), target `x86_64-pc-windows-gnu`.
 
-- [Спецификация продукта](docs/spec.md)
-- [План реализации](docs/implementation-plan.md)
-- [Журнал решений](docs/decisions.md)
-- [Параллельная работа и GitHub](docs/parallel-workflow.md)
-- [Security review](docs/security-review.md)
-- [Release checklist](docs/release-checklist.md)
-- [Release notes](docs/release-notes.md)
-- [Rollback](docs/rollback.md)
-- [Восстановление конфигурации](docs/config-recovery.md)
-- [Portable package и установка](installer/README.portable.md)
-- [Control-plane live test](docs/testing/control-plane.md)
-- [Интеграционный чек-лист](docs/integration-checklist.md)
-- [Live runbook](docs/testing/live-runbook.md)
-- [Maintenance window](docs/testing/maintenance-window.md)
-- [Политика установщика](installer/README.md)
-- [Правила участия](CONTRIBUTING.md)
-- [Безопасность](SECURITY.md)
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+Live-окно требует feature `live-mode` и debug assertions:
+
+```powershell
+cargo build --release --features live-mode -p adpi-window --bin adpi-window --target x86_64-pc-windows-gnu
+```
+
+WinDivert в репозиторий не входит. Нужен официальный ZIP 2.2.2: путь передаётся через `ADPI_WINDIVERT_PACKAGE`, SHA-256 проверяется по закреплённому якорю (`installer/windivert-trust.json`).
+
+## Быстрый старт
+
+Пакет должен лежать рядом с `adpi-service.exe`:
+
+```text
+adpi-service.exe
+adpi-cli.exe
+service.toml  domains.toml  strategies.toml
+WinDivert.dll  WinDivert64.sys
+verify-windivert-package.ps1
+```
+
+```powershell
+# из каталога пакета, в консоли администратора
+$env:ADPI_WINDIVERT_PACKAGE = 'C:\path\to\WinDivert-2.2.2-A.zip'
+$env:ADPI_WINDIVERT_VERIFIER = 'C:\path\to\package\verify-windivert-package.ps1'
+.\adpi-cli.exe install --json
+.\adpi-cli.exe start --json
+.\adpi-cli.exe status --json
+.\adpi-cli.exe stop --json
+.\adpi-cli.exe uninstall --json
+```
+
+`status` показывает `pipeline=attached`, `applied=true` и счётчики, включая `pipeline.injected` — число реально применённых преобразований.
+
+## Конфигурация
+
+Три файла в `%ProgramData%\AdaptiveDPI`:
+
+- `service.toml` — фильтр (IPv4/IPv6, TCP/UDP, порты), очередь, лимиты, breaker.
+- `domains.toml` — правила доменов. Шаблон — точное имя; `*.suffix` селектор не представляет и оставляет direct. Исключения важнее разрешений.
+- `strategies.toml` — каталог стратегий и их параметры.
+
+Параметры `tls_fake_sni`:
+
+| Параметр | Смысл |
+|----------|-------|
+| `fake_host` | SNI поддельного ClientHello |
+| `ttl` | TTL подделки (1..8). Низкий TTL не даёт ей дойти до сервера |
+| `repeats` | число копий (1..8) |
+| `seq_offset` | на сколько байт назад от начала сегмента поставить подделку (0..65535) |
+| `split_offset` | дополнительно разрезать настоящий ClientHello (1..16384) |
+
+Изменения применяются горячо:
+
+```powershell
+.\adpi-cli.exe config validate .\config
+.\adpi-cli.exe config apply .\config
+```
+
+## Безопасность
+
+- Только официальный WinDivert с проверкой SHA-256 и Authenticode; DLL/SYS/LIB/EXE в git не коммитятся.
+- Один драйвер, один процесс службы; loopback и impostor-пакеты исключены.
+- Каталоги установки и данных закрыты ACL (SYSTEM + Administrators).
+- Ошибка любого этапа переводит поток в direct; пакет не теряется.
+- IPC: изменяющие команды требуют администратора, чтение доступно без прав.
+
+## Ограничения
+
+- UDP/QUIC не фильтруется: браузерный YouTube может идти по UDP/443 мимо службы.
+- Селектор поддерживает только точные домены; поддомены перечисляются вручную.
+- `adpi-cli uninstall` падает, если драйвер WinDivert загружен (Win32 error 5); в live-панели драйвер останавливается перед удалением.
+- Task 16 (release key/custody) и Task 17 (публикация) остаются заблокированными.
+
+## Документация
+
+- [Спецификация](docs/spec.md)
+- [Решения](docs/decisions.md) и [ADR по WinDivert](docs/adr/0001-windivert-binding.md)
+- [Безопасность](docs/security-review.md), [rollback](docs/rollback.md), [recovery](docs/config-recovery.md)
+- [Live runbook](docs/testing/live-runbook.md) и [окно обслуживания](docs/testing/maintenance-window.md)
+- [Backlog](docs/backlog.md): активный подбор стратегий, UDP/QUIC, IP-наборы, стратегии v2
 
 ## Лицензия
 
-Лицензия проекта — MIT. WinDivert не входит в репозиторий и не распространяется проектом. Установщик создаёт службу AdaptiveDPI и копирует собственные файлы; WinDivert ставится только opt-in из локального ZIP через ADPI_WINDIVERT_PACKAGE, после проверки Task 8 verifier-ом (pinned SHA-256, Authenticode publisher, LGPL LICENSE/NOTICE/SOURCE-OFFER) и loader self-test. Драйвер не скачивается, не запускается и не устанавливается этим процессом. Официальный downloader остаётся заблокированным.
+MIT. См. [LICENSE](LICENSE).
