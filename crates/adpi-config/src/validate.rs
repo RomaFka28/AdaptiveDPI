@@ -375,7 +375,7 @@ const TLS_SPLIT_OFFSET_USEFUL_MAX: u64 = 1_442;
 /// `tls_split` subtracts the record header and its required tail; the other
 /// split profiles count from the TCP payload and use the payload boundary.
 fn typical_split_offset_max(id: &str) -> u64 {
-    if id == "tls_split" {
+    if id == "tls_split" || id == "tls_fake_sni" {
         TLS_SPLIT_OFFSET_USEFUL_MAX
     } else {
         TYPICAL_SPLIT_OFFSET_MAX
@@ -436,7 +436,7 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         name: "split_offset",
         kind: ParameterKind::Integer {
             min: 1,
-            max: TLS_SPLIT_OFFSET_USEFUL_MAX,
+            max: TLS_RECORD_SPLIT_MAX,
         },
         required: false,
     },

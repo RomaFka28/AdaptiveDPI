@@ -129,4 +129,12 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
 ## 10. Current status
 
 - Control-plane MVP: done and live-tested.
-- WinDivert data path: planned, see docs/superpowers/plans/2026-11-29-windivert-data-path.md.
+- WinDivert data path: implemented and live-tested on this branch (install, attach,
+  transform, probe, cleanup and uninstall). The reviewed live window publishes
+  evidence under .superpowers/sdd/2026-11-29-windivert-data-path/live-evidence/.
+- DPI bypass: tls_fake_sni with repeats, a sequence offset behind the data and an
+  optional split of the real ClientHello returns HTTP 200 for discord.com,
+  www.youtube.com and x.com on the test ISP. Plain tls_split does not bypass it.
+- Open: UDP/QUIC is not filtered, the selector represents exact domains only, and
+  adpi-cli uninstall still fails when the WinDivert driver is loaded (the live
+  panel works around it by stopping the driver first).

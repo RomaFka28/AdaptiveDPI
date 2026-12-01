@@ -43,11 +43,12 @@ impl FakeTlsProfile {
     /// оборудование должно увидеть подделку до настоящего ClientHello.
     pub const MAX_REPEATS: u8 = 8;
 
-    /// Максимальный сдвиг sequence у поддельного сегмента.
+    /// Максимальный сдвиг назад от начала текущего сегмента.
     ///
-    /// Ненулевой сдвиг делает сегмент недействительным для сервера (вне окна
-    /// приёма), поэтому подделка не ломает handshake и может идти с обычным
-    /// TTL. Так работает fooling «badseq».
+    /// Подделка ставится целиком позади данных, в уже подтверждённый
+    /// диапазон: получатель отбрасывает её как старый дубль и не буферизует,
+    /// поэтому она не может стать данными потока даже после того, как клиент
+    /// отправит больше байт. Так работает fooling «badseq».
     pub const MAX_SEQ_OFFSET: u32 = 65_535;
 
     /// Создаёт профиль с явным TTL.
@@ -147,7 +148,7 @@ impl FakeTlsProfile {
         self.repeats
     }
 
-    /// Возвращает сдвиг sequence поддельного сегмента.
+    /// Возвращает дополнительный сдвиг назад от начала сегмента.
     #[must_use]
     pub const fn seq_offset(&self) -> u32 {
         self.seq_offset
@@ -175,18 +176,26 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
     let Some(payload) = build_client_hello(profile.sni(), random) else {
         return TransformPlan::direct_view(packet);
     };
-    // A non-zero offset puts the synthetic segment outside the server's
-    // receive window, so it is dropped as a duplicate while the on-path
-    // equipment still parses its ClientHello. Such a segment is harmless at
-    // full TTL; the TTL trick is only needed when the sequence is unchanged.
-    let seq = tcp.header.seq.wrapping_add(profile.seq_offset());
-    let ttl = if profile.seq_offset() == 0 {
-        Some(profile.ttl())
-    } else {
-        None
+    // The fake is placed entirely behind the current segment, in the range the
+    // peer has already acknowledged. A receiver discards it as an old duplicate
+    // without buffering it, so it can never become stream data even after the
+    // client uploads past that offset; the on-path equipment still parses its
+    // ClientHello. Placing it in front of the data (an in-window "hole") would
+    // be queued by the peer and overwrite real bytes later in the connection.
+    let Ok(payload_len) = u32::try_from(payload.len()) else {
+        return TransformPlan::direct_view(packet);
     };
-    let Some(bytes) = plan::rebuild_tcp(packet, seq, TCP_FLAG_PSH | TCP_FLAG_ACK, &payload, ttl)
-    else {
+    let behind = payload_len
+        .wrapping_add(1)
+        .wrapping_add(profile.seq_offset());
+    let seq = tcp.header.seq.wrapping_sub(behind);
+    let Some(bytes) = plan::rebuild_tcp(
+        packet,
+        seq,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        &payload,
+        Some(profile.ttl()),
+    ) else {
         return TransformPlan::direct_view(packet);
     };
 

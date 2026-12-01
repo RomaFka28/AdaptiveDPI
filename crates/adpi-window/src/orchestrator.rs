@@ -1487,7 +1487,18 @@ fn run_live_impl(
             if !matches!(outcome.action, RestoreAction::None) {
                 let mut record = outcome;
                 record.error = record.error.as_deref().map(sanitize);
-                if !record.matches_baseline(&preflight.windivert) {
+                // A restorer may report Failed (or carry an error) while the
+                // observation happens to equal the baseline; that still is not
+                // a clean restore and must fail the window here, not later in
+                // evidence validation.
+                let failed_action = matches!(
+                    record.action,
+                    RestoreAction::Refused | RestoreAction::Failed
+                );
+                if failed_action
+                    || record.error.is_some()
+                    || !record.matches_baseline(&preflight.windivert)
+                {
                     let explanation = record
                         .error
                         .as_deref()
