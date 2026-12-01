@@ -184,15 +184,36 @@ pub fn run_probe(command: &ProbeCommand, timeout: Duration) -> Result<ProbeOutco
             }
         }
         if problems.is_none() {
-            match job.accounting() {
-                Ok(accounting) if accounting.ActiveProcesses > 0 => {
-                    leftover = accounting.ActiveProcesses;
-                    if let Err(error) = job.terminate() {
+            // A helper can spawn a short-lived child of its own. Give the job
+            // a bounded grace period to drain after the direct child is
+            // reaped, so a child that is already exiting is not reported as a
+            // leak on a slow runner. A genuinely long-lived leftover stays
+            // active for the whole period and is still caught below.
+            let mut remaining = match job.accounting() {
+                Ok(accounting) => accounting.ActiveProcesses,
+                Err(error) => {
+                    problems = Some(error);
+                    0
+                }
+            };
+            for _ in 0..20 {
+                if remaining == 0 || problems.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                match job.accounting() {
+                    Ok(next) => remaining = next.ActiveProcesses,
+                    Err(error) => {
                         problems = Some(error);
+                        break;
                     }
                 }
-                Ok(_) => {}
-                Err(error) => problems = Some(error),
+            }
+            if remaining > 0 {
+                leftover = remaining;
+                if let Err(error) = job.terminate() {
+                    problems = Some(error);
+                }
             }
         }
     }
