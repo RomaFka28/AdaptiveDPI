@@ -17,12 +17,19 @@ use crate::spec::{check_use_path, revalidate_use_path};
 use crate::spec::{
     validate_probe_args, COMMIT_HEX_LEN, HASH_HEX_LEN, MAX_FILTER_ID_BYTES, MAX_WINDOW_ID_BYTES,
 };
-use crate::state::{ServiceObservation, ServiceStartType, WindivertState};
+use crate::state::{
+    RestoreAction, RestoreOutcome, ServiceObservation, ServiceStartType, WindivertState,
+    WINDIVERT_SERVICE_NAME,
+};
 use crate::status::{StatusSnapshot, STATUS_SERVICE_NAME, STATUS_STATE_RUNNING};
 use crate::text::{display_path, is_ascii_text, parse_hex_exact, sanitize};
 
 /// Evidence schema version understood by this binary.
-pub const EVIDENCE_SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 adds the journaled service name in every transition, the
+/// observed-configuration binding and the restore record. Version 1 never
+/// carried live evidence (the binary rejected live at parse time).
+pub const EVIDENCE_SCHEMA_VERSION: u32 = 2;
 
 /// Pending evidence file name.
 pub const EVIDENCE_PENDING_FILE: &str = "evidence.pending.json";
@@ -93,6 +100,10 @@ impl JournalStep {
 pub struct Transition {
     /// Journal step.
     pub step: JournalStep,
+    /// Service name this entry describes. Always the journaled WinDivert
+    /// service, recorded so a later reader never has to infer it from the
+    /// reader implementation.
+    pub service: String,
     /// WinDivert state observed at that step.
     pub windivert: WindivertState,
     /// Observation time, Unix milliseconds.
@@ -108,9 +119,10 @@ pub struct Transition {
 impl Transition {
     /// Creates an entry.
     #[must_use]
-    pub const fn new(step: JournalStep, windivert: WindivertState, unix_ms: u64) -> Self {
+    pub fn new(step: JournalStep, windivert: WindivertState, unix_ms: u64) -> Self {
         Self {
             step,
+            service: WINDIVERT_SERVICE_NAME.to_owned(),
             windivert,
             unix_ms,
             start_type: None,
@@ -127,10 +139,26 @@ impl Transition {
     ) -> Self {
         Self {
             step,
+            service: WINDIVERT_SERVICE_NAME.to_owned(),
             windivert: observed.state,
             unix_ms,
             start_type: Some(observed.start_type),
             image_path: observed.image_path.clone(),
+        }
+    }
+
+    /// Reconstructs the read-only observation this entry journaled.
+    ///
+    /// The journal keeps the start type optional for entries written from an
+    /// absent service; an absent baseline compares as `Unknown`, matching the
+    /// production SCM reader.
+    #[must_use]
+    pub fn observation(&self) -> ServiceObservation {
+        ServiceObservation {
+            state: self.windivert,
+            start_type: self.start_type.unwrap_or(ServiceStartType::Unknown),
+            image_path: self.image_path.clone(),
+            raw_start_types: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -233,14 +261,16 @@ pub struct Evidence {
     pub probe_sha256: String,
     /// SHA-256 of the WinDivert ZIP.
     pub windivert_zip_sha256: String,
-    /// Configuration version supplied to the window.
+    /// Configuration version **observed** in `adpi-cli status --json`.
+    /// Operator input never gates a pass: `--config-version` is an optional
+    /// expectation only, and a disagreement fails the window.
     pub config_version: u64,
-    /// Filter id recorded from the operator-supplied `--filter-id` input.
-    /// Provenance: the real `adpi-cli status --json` document carries no
-    /// filter id, so evidence cannot observe it from the pipeline; the value
-    /// is bound from the run inputs and validated for shape only. A live gate
-    /// on the observed filter is a known gap for phase 2.
-    pub filter_id: String,
+    /// Filter id **observed** in the status document, when the service
+    /// reports one. The shipped document carries none (the live status shape
+    /// has no filter id), so this is absent rather than an operator-supplied
+    /// claim; an operator `--filter-id` is an optional expectation only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_id: Option<String>,
     /// Arguments handed to the probe; a bare probe binary cannot run.
     pub probe_args: Vec<String>,
     /// Final outcome.
@@ -264,6 +294,10 @@ pub struct Evidence {
     pub commands: Vec<CliCommandRecord>,
     /// Transition journal.
     pub transitions: Vec<Transition>,
+    /// Foreign WinDivert restore record: what the window observed after
+    /// cleanup, what it did, and the final observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreOutcome>,
 }
 
 /// Run inputs evidence must be bound to.
@@ -273,12 +307,10 @@ pub struct RunBinding<'a> {
     pub window_id: &'a str,
     /// Per-run nonce.
     pub nonce: &'a str,
-    /// Configuration version supplied to the window.
+    /// Configuration version observed in the accepted status document.
     pub config_version: u64,
-    /// Operator-supplied filter id bound from the run inputs (never observed
-    /// from the status document, which carries no filter id; see the
-    /// evidence field for the phase-2 gap).
-    pub filter_id: &'a str,
+    /// Filter id observed in the accepted status document, when reported.
+    pub filter_id: Option<&'a str>,
     /// Arguments handed to the probe.
     pub probe_args: &'a [String],
     /// Candidate Git commit the window attested.
@@ -314,7 +346,6 @@ impl Evidence {
             ("cli_sha256", self.cli_sha256.as_str()),
             ("probe_sha256", self.probe_sha256.as_str()),
             ("windivert_zip_sha256", self.windivert_zip_sha256.as_str()),
-            ("filter_id", self.filter_id.as_str()),
         ] {
             if !is_ascii_text(value) {
                 return Err(invalid(format!("{label} must be ASCII text")));
@@ -323,8 +354,10 @@ impl Evidence {
         if !valid_token(&self.window_id, MAX_WINDOW_ID_BYTES, b"-_") {
             return Err(invalid("window_id is not a valid token"));
         }
-        if !valid_token(&self.filter_id, MAX_FILTER_ID_BYTES, b".:-") {
-            return Err(invalid("filter_id is not a valid token"));
+        if let Some(filter_id) = self.filter_id.as_deref() {
+            if !valid_token(filter_id, MAX_FILTER_ID_BYTES, b".:-") {
+                return Err(invalid("filter_id is not a valid token"));
+            }
         }
         parse_hex_exact(&self.nonce, 16, "nonce").map_err(invalid)?;
         parse_hex_exact(&self.commit, COMMIT_HEX_LEN / 2, "commit").map_err(invalid)?;
@@ -349,6 +382,13 @@ impl Evidence {
         }
         let mut previous: Option<u64> = None;
         for transition in &self.transitions {
+            if transition.service != WINDIVERT_SERVICE_NAME {
+                return Err(invalid(format!(
+                    "journal step '{}' names service '{}'; expected '{WINDIVERT_SERVICE_NAME}'",
+                    transition.step.as_str(),
+                    sanitize(&transition.service)
+                )));
+            }
             if let Some(previous) = previous {
                 if transition.unix_ms < previous {
                     return Err(invalid(
@@ -399,7 +439,7 @@ impl Evidence {
         if self.config_version != binding.config_version {
             return Err(invalid("evidence config_version does not match the run"));
         }
-        if self.filter_id != binding.filter_id {
+        if self.filter_id.as_deref() != binding.filter_id {
             return Err(invalid("evidence filter_id does not match the run"));
         }
         if self.probe_args != binding.probe_args {
@@ -741,6 +781,56 @@ impl Evidence {
                 restored.image_path.as_deref().unwrap_or("absent")
             )));
         }
+        // The restore record is the auditable proof that a foreign driver was
+        // compared with the journal after cleanup and, when its state had
+        // changed, returned to it. A refusal or a failed start/stop can never
+        // produce a pass even if a later read happened to look right.
+        let Some(restore) = &self.restore else {
+            return Err(invalid(
+                "a passing window must carry the foreign WinDivert restore record",
+            ));
+        };
+        if restore.service != WINDIVERT_SERVICE_NAME {
+            return Err(invalid(format!(
+                "restore record names service '{}'; expected '{WINDIVERT_SERVICE_NAME}'",
+                sanitize(&restore.service)
+            )));
+        }
+        if !matches!(
+            restore.action,
+            RestoreAction::None | RestoreAction::Start | RestoreAction::Stop
+        ) {
+            return Err(invalid(format!(
+                "restore action '{}' cannot pass a window",
+                restore.action.as_str()
+            )));
+        }
+        if let Some(error) = &restore.error {
+            return Err(invalid(format!(
+                "restore recorded an error: {}",
+                sanitize(error)
+            )));
+        }
+        let baseline_observation = baseline.observation();
+        if !restore.matches_baseline(&baseline_observation) {
+            return Err(invalid(format!(
+                "restore left the service at '{}' ({} / '{}'); the journal baseline is '{}' ({} / '{}')",
+                restore.after.state,
+                restore.after.start_type,
+                restore.after.image_path.as_deref().unwrap_or("absent"),
+                baseline.windivert,
+                baseline.start_type.map_or("unknown", ServiceStartType::as_str),
+                baseline.image_path.as_deref().unwrap_or("absent"),
+            )));
+        }
+        let final_config_agrees = restored.windivert == WindivertState::Absent
+            || (Some(restore.after.start_type) == restored.start_type
+                && restore.after.image_path == restored.image_path);
+        if restore.after.state != restored.windivert || !final_config_agrees {
+            return Err(invalid(
+                "the restore record and the final journal step disagree",
+            ));
+        }
         Ok(())
     }
 
@@ -763,6 +853,11 @@ fn validate_snapshot(label: &str, sample: &StatusSnapshot) -> Result<(), Evidenc
             return Err(invalid(format!(
                 "{label} {field} must be non-empty ASCII text"
             )));
+        }
+    }
+    if let Some(filter_id) = sample.filter_id.as_deref() {
+        if !valid_token(filter_id, MAX_FILTER_ID_BYTES, b".:-") {
+            return Err(invalid(format!("{label} filter_id is not a valid token")));
         }
     }
     Ok(())
@@ -1107,11 +1202,14 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        CliCommandRecord, Counters, Evidence, EvidenceStore, JournalStep, Outcome, StagingFactory,
-        Transition, CLI_COMMAND_SEQUENCE, EVIDENCE_FINAL_DIGEST_FILE,
+        CliCommandRecord, Counters, Evidence, EvidenceStore, JournalStep, Outcome, RestoreAction,
+        RestoreOutcome, StagingFactory, Transition, CLI_COMMAND_SEQUENCE,
+        EVIDENCE_FINAL_DIGEST_FILE,
     };
     use crate::hash::FileHasher;
-    use crate::state::{ServiceObservation, ServiceStartType, WindivertState};
+    use crate::state::{
+        ServiceObservation, ServiceStartType, WindivertState, WINDIVERT_SERVICE_NAME,
+    };
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
@@ -1158,6 +1256,26 @@ mod tests {
         ))
     }
 
+    fn running_observation() -> ServiceObservation {
+        ServiceObservation {
+            state: WindivertState::Running,
+            start_type: ServiceStartType::System,
+            image_path: Some("C:\\Windows\\System32\\drivers\\WinDivert64.sys".to_owned()),
+            raw_start_types: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn passing_restore() -> RestoreOutcome {
+        RestoreOutcome {
+            service: WINDIVERT_SERVICE_NAME.to_owned(),
+            action: RestoreAction::None,
+            before: running_observation(),
+            after: running_observation(),
+            attempts: 0,
+            error: None,
+        }
+    }
+
     fn transitions() -> Vec<Transition> {
         [
             (JournalStep::PreWindow, WindivertState::Running),
@@ -1169,14 +1287,8 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(index, (step, state))| {
-            let observed = ServiceObservation {
-                state,
-                start_type: ServiceStartType::System,
-                image_path: Some(
-                    "C:\\\\Windows\\\\System32\\\\drivers\\\\WinDivert64.sys".to_owned(),
-                ),
-                raw_start_types: std::collections::BTreeMap::new(),
-            };
+            let mut observed = running_observation();
+            observed.state = state;
             Transition::from_observation(step, &observed, 10 + index as u64)
         })
         .collect()
@@ -1238,7 +1350,7 @@ mod tests {
             probe_sha256: HASH.to_owned(),
             windivert_zip_sha256: HASH.to_owned(),
             config_version: 3,
-            filter_id: "filter-1".to_owned(),
+            filter_id: Some("filter-1".to_owned()),
             probe_args: probe_args(),
             outcome: Outcome::Pass,
             failure: None,
@@ -1250,6 +1362,7 @@ mod tests {
             status_after: Some(passing_after_snapshot()),
             commands: commands(),
             transitions: transitions(),
+            restore: Some(passing_restore()),
         }
     }
 
@@ -1272,6 +1385,7 @@ mod tests {
             pipeline: "attached".to_owned(),
             applied: true,
             config_version: 3,
+            filter_id: None,
             success: 10,
             failure: 1,
             fail_open: 0,
@@ -1299,7 +1413,7 @@ mod tests {
             window_id: "window-1",
             nonce: NONCE,
             config_version: 3,
-            filter_id: "filter-1",
+            filter_id: Some("filter-1"),
             probe_args: args,
             commit: "0123456789abcdef0123456789abcdef01234567",
             binary_sha256: HASH,
@@ -1373,7 +1487,7 @@ mod tests {
                     "config version"
                 }
                 "filter_id" => {
-                    evidence.filter_id = "filter-2".to_owned();
+                    evidence.filter_id = Some("filter-2".to_owned());
                     "evidence filter_id does not match the run"
                 }
                 "commands_count" => {
@@ -1496,6 +1610,67 @@ mod tests {
     }
 
     #[test]
+    fn pass_requires_a_clean_restore_record() {
+        let mut evidence = passing();
+        evidence.restore = None;
+        assert!(evidence
+            .validate()
+            .expect_err("missing restore record")
+            .message()
+            .contains("restore record"));
+
+        // A refusal (for example a replaced foreign driver) must never pass.
+        let mut evidence = passing();
+        let restore = evidence.restore.as_mut().expect("restore");
+        restore.action = RestoreAction::Refused;
+        restore.error = Some("the service config changed".to_owned());
+        assert!(evidence
+            .validate()
+            .expect_err("refused restore")
+            .message()
+            .contains("cannot pass"));
+
+        // A successful start after the window stopped a foreign driver passes.
+        let mut evidence = passing();
+        let restore = evidence.restore.as_mut().expect("restore");
+        restore.action = RestoreAction::Start;
+        restore.attempts = 3;
+        restore.before.state = WindivertState::NotRunning;
+        evidence
+            .validate()
+            .expect("a started foreign service matching the journal must pass");
+
+        // A restore that ended somewhere else than the journal must fail even
+        // when the final transition was rewritten to look right.
+        let mut evidence = passing();
+        let restore = evidence.restore.as_mut().expect("restore");
+        restore.action = RestoreAction::Start;
+        restore.after.state = WindivertState::NotRunning;
+        assert!(evidence
+            .validate()
+            .expect_err("restore mismatch")
+            .message()
+            .contains("restore left the service"));
+    }
+
+    #[test]
+    fn observed_filter_id_is_optional_but_validated() {
+        let mut evidence = passing();
+        evidence.filter_id = None;
+        evidence
+            .validate()
+            .expect("the shipped status document carries no filter id");
+
+        let mut evidence = passing();
+        evidence.filter_id = Some("filter.bad!".to_owned());
+        assert!(evidence
+            .validate()
+            .expect_err("invalid filter id")
+            .message()
+            .contains("filter_id is not a valid token"));
+    }
+
+    #[test]
     fn pass_requires_running_applied_status_samples() {
         let mut evidence = passing();
         evidence.status_before.as_mut().expect("before").state = "paused".to_owned();
@@ -1555,6 +1730,10 @@ mod tests {
             evidence.transitions[index].start_type = None;
             evidence.transitions[index].image_path = None;
         }
+        let absent = ServiceObservation::new(WindivertState::Absent);
+        let restore = evidence.restore.as_mut().expect("restore");
+        restore.before = absent.clone();
+        restore.after = absent;
         match evidence.validate() {
             Ok(()) => {}
             Err(error) => panic!(
@@ -1601,6 +1780,10 @@ mod tests {
         // Running at after_start restores a valid Absent-baseline journal;
         // identity is still not required at the absent steps.
         evidence.transitions[2].windivert = WindivertState::Running;
+        let absent = ServiceObservation::new(WindivertState::Absent);
+        let restore = evidence.restore.as_mut().expect("restore");
+        restore.before = absent.clone();
+        restore.after = absent;
         evidence
             .validate()
             .expect("absent baseline with running after_start must validate");
@@ -1891,6 +2074,11 @@ mod tests {
             .contains("service config changed"));
 
         evidence.transitions[0].image_path = evidence.transitions[4].image_path.clone();
+        let restore = evidence.restore.as_mut().expect("restore");
+        restore.before.start_type = ServiceStartType::Manual;
+        restore.after.start_type = ServiceStartType::Manual;
+        restore.after.image_path = evidence.transitions[4].image_path.clone();
+        restore.before.image_path = restore.after.image_path.clone();
         assert!(evidence.validate().is_ok());
     }
 

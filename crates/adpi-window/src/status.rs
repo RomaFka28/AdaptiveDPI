@@ -58,6 +58,12 @@ pub struct StatusSnapshot {
     pub applied: bool,
     /// Configuration version the running service reports.
     pub config_version: u64,
+    /// Optional filter id reported by the status document. The shipped
+    /// AdaptiveDPI status document carries none, so this stays `None` until
+    /// the service grows the additive field; evidence binds it only when it
+    /// is observed here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_id: Option<String>,
     /// Successful handshake completions.
     pub success: u64,
     /// Failed handshake completions.
@@ -358,12 +364,18 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
             counters.insert(name.clone(), count);
         }
     }
+    let filter_id = value
+        .get("filter_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty() && is_ascii_text(text))
+        .map(str::to_owned);
     Ok(StatusSnapshot {
         service: text_field("service")?,
         state: text_field("state")?,
         pipeline: text_field("pipeline")?,
         applied,
         config_version,
+        filter_id,
         success: count_field("success")?,
         failure: count_field("failure")?,
         fail_open: count_field("fail_open")?,

@@ -10,17 +10,22 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_DOES_NOT_EXIST};
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatusEx,
-    QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTINUE_PENDING,
-    SERVICE_PAUSED, SERVICE_PAUSE_PENDING, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
-    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
-    SERVICE_STOP_PENDING,
+    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+    QueryServiceStatusEx, StartServiceW, QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT,
+    SC_STATUS_PROCESS_INFO, SERVICE_CONTINUE_PENDING, SERVICE_CONTROL_STOP, SERVICE_PAUSED,
+    SERVICE_PAUSE_PENDING, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+    SERVICE_STOPPED, SERVICE_STOP_PENDING,
 };
 
-use crate::state::{ServiceObservation, ServiceStartType, StateReader, WindivertState};
+use crate::state::{
+    RestoreAction, RestoreOutcome, ServiceObservation, ServiceStartType, StateReader,
+    StateRestorer, WindivertState,
+};
 use crate::text::sanitize;
 
 pub use crate::state::WINDIVERT_SERVICE_NAME;
@@ -110,6 +115,193 @@ impl StateReader for ScmStateReader {
             image_path: Some(image_path),
             raw_start_types,
         })
+    }
+}
+
+/// Bounded SCM restorer for the foreign WinDivert service.
+///
+/// It can only start or stop the journaled service. A service whose start
+/// type or image path no longer matches the journal, or a service the window
+/// apparently removed, is reported as a refusal: recreating a driver service
+/// or deleting foreign files is never part of a window.
+#[derive(Clone, Debug)]
+pub struct ScmRestorer {
+    service_name: String,
+    timeout: Duration,
+}
+
+impl ScmRestorer {
+    /// Creates a restorer for one service name.
+    #[must_use]
+    pub fn new(service_name: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            service_name: service_name.into(),
+            timeout,
+        }
+    }
+
+    /// Creates a restorer for the official WinDivert service.
+    #[must_use]
+    pub fn windivert(timeout: Duration) -> Self {
+        Self::new(WINDIVERT_SERVICE_NAME, timeout)
+    }
+}
+
+impl StateRestorer for ScmRestorer {
+    fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+        let before = ScmStateReader::new(self.service_name.clone()).read()?;
+        let make = |action: RestoreAction,
+                    before: &ServiceObservation,
+                    after: ServiceObservation,
+                    attempts: u32,
+                    error: Option<String>| RestoreOutcome {
+            service: self.service_name.clone(),
+            action,
+            before: before.clone(),
+            after,
+            attempts,
+            error,
+        };
+        if before.state == baseline.state && before.config_matches(baseline) {
+            return Ok(make(RestoreAction::None, &before, before.clone(), 0, None));
+        }
+        if baseline.state == WindivertState::Absent {
+            return Ok(make(
+                RestoreAction::Refused,
+                &before,
+                before.clone(),
+                0,
+                Some(
+                    "the service was absent before the window and is present now; the window never deletes or rewrites a service it did not journal"
+                        .to_owned(),
+                ),
+            ));
+        }
+        if before.state == WindivertState::Absent {
+            return Ok(make(
+                RestoreAction::Refused,
+                &before,
+                before.clone(),
+                0,
+                Some(format!(
+                    "the journaled service '{}' is no longer registered; it cannot be recreated without foreign files",
+                    self.service_name
+                )),
+            ));
+        }
+        if !before.config_matches(baseline) {
+            return Ok(make(
+                RestoreAction::Refused,
+                &before,
+                before.clone(),
+                0,
+                Some(format!(
+                    "the service config changed (start type '{}' -> '{}', image path '{}' -> '{}'); a foreign driver is never rewritten",
+                    baseline.start_type,
+                    before.start_type,
+                    baseline.image_path.as_deref().unwrap_or("absent"),
+                    before.image_path.as_deref().unwrap_or("absent"),
+                )),
+            ));
+        }
+        let want_running = baseline.state == WindivertState::Running;
+        let action = if want_running {
+            RestoreAction::Start
+        } else {
+            RestoreAction::Stop
+        };
+        if let Err(message) = self.change_state(want_running) {
+            // Report the observation after the attempt even on failure; the
+            // caller attaches the journal and never publishes a pass.
+            let after = ScmStateReader::new(self.service_name.clone())
+                .read()
+                .unwrap_or_else(|_| before.clone());
+            return Ok(make(
+                RestoreAction::Failed,
+                &before,
+                after,
+                0,
+                Some(message),
+            ));
+        }
+        let (after, attempts) = self.wait_for(baseline)?;
+        let reached = after.state == baseline.state && after.config_matches(baseline);
+        Ok(make(
+            if reached {
+                action
+            } else {
+                RestoreAction::Failed
+            },
+            &before,
+            after,
+            attempts,
+            if reached {
+                None
+            } else {
+                Some(
+                    "the service did not reach the journaled state before the restore timeout"
+                        .to_owned(),
+                )
+            },
+        ))
+    }
+}
+
+impl ScmRestorer {
+    fn change_state(&self, running: bool) -> Result<(), String> {
+        let manager = ScmHandle::open_manager()?;
+        let name = wide(&self.service_name);
+        let access = SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS;
+        // SAFETY: the manager handle is live and the name is NUL-terminated.
+        let service = unsafe { OpenServiceW(manager.0, name.as_ptr(), access) };
+        if service.is_null() {
+            return Err(format!(
+                "OpenServiceW({}) for restore failed: {}",
+                self.service_name,
+                std::io::Error::last_os_error()
+            ));
+        }
+        let service = ServiceHandle(service);
+        if running {
+            // SAFETY: the service handle is live and no arguments are passed.
+            let started = unsafe { StartServiceW(service.0, 0, null()) };
+            if started == 0 {
+                return Err(format!(
+                    "StartServiceW({}) failed: {}",
+                    self.service_name,
+                    std::io::Error::last_os_error()
+                ));
+            }
+        } else {
+            // SAFETY: the output structure is zero-initialised for this exact
+            // API and the service handle is live.
+            let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+            let stopped = unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) };
+            if stopped == 0 {
+                return Err(format!(
+                    "ControlService(STOP, {}) failed: {}",
+                    self.service_name,
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_for(&self, baseline: &ServiceObservation) -> Result<(ServiceObservation, u32), String> {
+        let reader = ScmStateReader::new(self.service_name.clone());
+        let deadline = Instant::now() + self.timeout;
+        let mut attempts = 0u32;
+        loop {
+            attempts = attempts.saturating_add(1);
+            let observed = reader.read()?;
+            let reached = observed.state == baseline.state
+                && (baseline.state == WindivertState::Absent || observed.config_matches(baseline));
+            if reached || Instant::now() >= deadline {
+                return Ok((observed, attempts));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 

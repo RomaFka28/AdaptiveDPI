@@ -19,7 +19,7 @@ const USAGE: &str = "\
 adpi-window - one AdaptiveDPI live maintenance window
 
 Usage:
-  adpi-window [--mode preflight|live] [options]
+  adpi-window [--mode preflight|live|dry-run] [options]
 
 Required values (flag or ADPI_WINDOW_* environment variable):
   --window-id <token>             1..64 bytes, [A-Za-z0-9_-]
@@ -39,8 +39,10 @@ Required values (flag or ADPI_WINDOW_* environment variable):
   --cli <absolute path>           prebuilt adpi-cli binary
   --cli-sha256 <64 hex>           pinned SHA-256 of the CLI
   --command-timeout-ms <ms>       1000..600000 per CLI command
-  --config-version <number>       configuration version recorded in evidence
-  --filter-id <token>             1..64 bytes, [A-Za-z0-9._:-]
+  --config-version <number>       optional expected configuration version; the
+                                  live gate binds the version observed in status
+  --filter-id <token>             optional expected filter id; bound only when
+                                  the status document reports one
 
 Optional:
   --nonce <32 hex>                per-run nonce; live generates one when absent
@@ -51,22 +53,32 @@ Modes:
                        and probe locations, install config validity, repository
                        containment, elevation report, service state, install
                        record and output-dir freshness
-  live                 disabled until phase 2; preflight only
+  live                 full owner-present window: elevation, install, start,
+                       status poll, probe, stop, restore, evidence. Rejected by
+                       a packaging-only binary; requires the live-window build
+                       (live-mode feature plus debug assertions) and
+                       ADPI_WINDOW_ALLOW_LIVE=1
+  dry-run              test-only rehearsal of the live sequence against
+                       in-process fakes and this binary as the probe helper; no
+                       elevation, SCM, driver or network. Same build gate
 
 Preflight prints a JSON document with `ready` and `elevated` flags and exits
 6 when a readiness condition fails (existing output directory, install/data
 root residue, install record or AdaptiveDPI service). Elevation is reported, never required: a
 non-elevated shell still prints ready=true and exits 0, while live refuses a
-non-elevated token separately. Other diagnostics use exit 2 (arguments, live
-disabled, or no discoverable repository checkout), 3 (preflight read, hash
-or path error; untrusted verifier or protected root; official ZIP anchor
-mismatch; unprotected probe location; invalid install config or source),
-5 (live elevation) and 4 (failed window).
+non-elevated token separately. Other diagnostics use exit 2 (arguments, a
+packaging-only build rejecting live/dry-run, or no discoverable repository
+checkout), 3 (preflight read, hash or path error; untrusted verifier or
+protected root; official ZIP anchor mismatch; unprotected probe location;
+invalid install config or source), 5 (live elevation) and 4 (failed window).
+A pass publishes evidence.final.json; a failed window leaves the pending
+document only.
 
 All paths must be absolute, ASCII and outside the repository. The output
 directory must not exist; it is created exclusively with a protected DACL.
 The live mode
-does not build anything and never runs Cargo. The probe runs in a Windows job
+does not build anything and never runs Cargo. Dry-run writes the same evidence
+but uses in-process fakes: it is a rehearsal, not a driver test. The probe runs in a Windows job
 object with kill-on-close; pending evidence is published as final only after
 successful cleanup. The probe must live in an admin-protected location
 (owner SYSTEM/Administrators/TrustedInstaller, no operator write ACE, e.g.
@@ -109,6 +121,14 @@ impl CliFailure {
 }
 
 fn run(args: &[String]) -> Result<ExitCode, CliFailure> {
+    // Hidden dry-run probe helper: the rehearsal runs this binary inside the
+    // production job object. It prints one line and exits 0 before any
+    // argument parsing, hashing or staging.
+    #[cfg(feature = "live-mode")]
+    if adpi_window::dry_run::is_probe_helper(args) {
+        adpi_window::dry_run::probe_helper_main();
+        return Ok(ExitCode::SUCCESS);
+    }
     let environment = window_environment()?;
     let working_directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let executable = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("adpi-window.exe"));
@@ -149,8 +169,8 @@ fn window_environment() -> Result<BTreeMap<String, String>, CliFailure> {
 fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     use adpi_window::{
         preflight_document, run_live, run_preflight, CliStatusSampler, CngHasher, JobProbeRunner,
-        Ports, ProcessCliRunner, ProductionInstallRecord, ProtectedStaging, ScmStateReader,
-        TokenElevation, WallClock,
+        Ports, ProcessCliRunner, ProductionInstallRecord, ProtectedStaging, ScmRestorer,
+        ScmStateReader, TokenElevation, WallClock,
     };
 
     let hasher = CngHasher;
@@ -183,6 +203,16 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
             adpi_window::random_nonce().map_err(|message| CliFailure::new(EXIT_WINDOW, message))?
         }
     };
+    #[cfg(feature = "live-mode")]
+    if spec.is_dry_run() {
+        let outcome = adpi_window::dry_run::run(spec, &nonce).map_err(map_live_error)?;
+        print_live_summary(spec, &nonce, &outcome);
+        return Ok(if outcome.evidence.outcome == adpi_window::Outcome::Pass {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(EXIT_WINDOW)
+        });
+    }
     let install_paths = adpi_window::validated_install_paths(spec)
         .map_err(|error| CliFailure::new(EXIT_PREFLIGHT, error.to_string()))?;
     let cli = ProcessCliRunner::new(
@@ -194,6 +224,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
     let elevation = TokenElevation;
     let probe = JobProbeRunner;
     let status_sampler = CliStatusSampler::new(&cli, spec.command_timeout);
+    let restore = ScmRestorer::windivert(spec.command_timeout);
     let staging = ProtectedStaging;
     let ports = Ports {
         hasher: &hasher,
@@ -204,30 +235,43 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
         cli: &cli,
         probe: &probe,
         status: &status_sampler,
+        restore: &restore,
         record: &record,
         clock: &clock,
         staging: &staging,
     };
     let outcome = run_live(spec, &ports, &nonce).map_err(map_live_error)?;
+    print_live_summary(spec, &nonce, &outcome);
+    if outcome.evidence.outcome == adpi_window::Outcome::Pass {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(EXIT_WINDOW))
+    }
+}
+
+/// Prints the machine-readable result of one executed window.
+///
+/// The document names the evidence path (final only for a pass), the outcome,
+/// the observed configuration/filter binding and the restore action, so an
+/// operator never has to open the evidence file to learn what happened.
+fn print_live_summary(spec: &WindowSpec, nonce: &str, outcome: &adpi_window::LiveOutcome) {
     let evidence_path = outcome.final_path.as_ref().unwrap_or(&outcome.pending_path);
     let summary = serde_json::json!({
         "schema_version": 1,
-        "mode": "live",
+        "mode": spec.mode.as_str(),
         "window_id": spec.window_id,
         "nonce": nonce,
         "outcome": outcome.evidence.outcome.as_str(),
         "evidence": sanitize(&evidence_path.display().to_string()),
+        "config_version": outcome.evidence.config_version,
+        "filter_id": outcome.evidence.filter_id,
+        "restore_action": outcome.evidence.restore.as_ref().map(|restore| restore.action.as_str()),
         "probe_exit_code": outcome.evidence.counters.probe_exit_code,
         "probe_timed_out": outcome.evidence.counters.probe_timed_out,
         "active_processes_at_close": outcome.evidence.counters.active_processes_at_close,
         "failure": outcome.evidence.failure,
     });
     println!("{summary}");
-    if outcome.evidence.outcome == adpi_window::Outcome::Pass {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(EXIT_WINDOW))
-    }
 }
 
 #[cfg(windows)]
@@ -378,8 +422,8 @@ mod tests {
             cli: dir.join("adpi-cli.exe"),
             cli_sha256: HASH.to_owned(),
             command_timeout: std::time::Duration::from_secs(30),
-            config_version: 4,
-            filter_id: "filter-4".to_owned(),
+            config_version: Some(4),
+            filter_id: Some("filter-4".to_owned()),
             nonce: None,
         };
         let report = run_preflight(

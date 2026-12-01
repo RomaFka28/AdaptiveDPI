@@ -130,6 +130,87 @@ impl ServiceObservation {
     }
 }
 
+/// Action a restorer took to return the foreign service to its journaled
+/// observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreAction {
+    /// The service already matched the journal; nothing was changed.
+    None,
+    /// The journaled service was stopped by the window and was started again.
+    Start,
+    /// A service running when the journal expects it stopped was stopped.
+    Stop,
+    /// The service no longer matches the journal and was deliberately left
+    /// untouched (a changed or removed foreign driver is never rewritten).
+    Refused,
+    /// A restore attempt ran but the service did not reach the journal state.
+    Failed,
+}
+
+impl RestoreAction {
+    /// Stable text used in evidence.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// True when the restorer changed the service.
+    #[must_use]
+    pub const fn is_mutation(self) -> bool {
+        matches!(self, Self::Start | Self::Stop)
+    }
+}
+
+/// Outcome of one restore attempt against the pre-window journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreOutcome {
+    /// Service name the journal entry describes.
+    pub service: String,
+    /// What the restorer did.
+    pub action: RestoreAction,
+    /// Observation immediately before the restore attempt.
+    pub before: ServiceObservation,
+    /// Final observation after the attempt.
+    pub after: ServiceObservation,
+    /// Start/stop polls attempted; zero when nothing was changed.
+    pub attempts: u32,
+    /// Explanation for [`RestoreAction::Refused`] / [`RestoreAction::Failed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RestoreOutcome {
+    /// True when the final observation equals the journaled baseline.
+    #[must_use]
+    pub fn matches_baseline(&self, baseline: &ServiceObservation) -> bool {
+        self.after.state == baseline.state && self.after.config_matches(baseline)
+    }
+}
+
+/// Restores a foreign service to the journaled pre-window observation.
+///
+/// The restorer may only start or stop the journaled service; it must never
+/// delete it, rewrite its image path or start type, or touch another service.
+/// A configuration change or a vanished service is reported as a refusal so
+/// the window fails with the journal attached instead of repairing blindly.
+pub trait StateRestorer {
+    /// Compares the current service with `baseline` and restores its state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an ASCII message when the current state cannot be read at all.
+    /// A refusal or a restore that did not reach the baseline is reported as
+    /// a [`RestoreOutcome`] with the matching action, never as an error.
+    fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String>;
+}
+
 /// Read-only state source.
 ///
 /// The production implementation queries the local SCM without changing it;

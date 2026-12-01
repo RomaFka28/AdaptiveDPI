@@ -6,9 +6,16 @@
 
 ## Текущий статус
 
-Дата: 2026-11-29. Окно: **NOT APPROVED. NOT RUN.**
+Дата: 2026-12-01. Окно: **NOT APPROVED. NOT RUN.** Живой прогон разрешён
+только после двух чистых ревью фазы 2 и окна с присутствующим владельцем.
 
-Причины, по которым окно сейчас невозможно даже при approval:
+Preflight уже пройден: 2026-12-01T00:11:29Z, exit 0, пакет
+`C:\Program Files\AdaptiveDPI-window` (запись в `live\last-run.json`).
+Повторять preflight не обязательно, если пакет и пины не менялись; живой
+прогон начинается с проверки хеша контроллера (раздел 2.1).
+
+Живой прогон по-прежнему невозможен без реально установленной службы; ниже
+перечислены условия, которые окно не обходит:
 
 1. Реальная установка службы на этой машине не выполнялась. `adpi-cli install`
    теперь настоящий установщик: он копирует только свои файлы в
@@ -108,22 +115,76 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 
 ## 2.1 Подготовка (до окна, запись)
 
-Эти шаги меняют рабочее дерево и выполняются заранее, не в окне:
+Эти шаги меняют рабочее дерево и выполняются заранее, не в окне.
+
+Пакет окна (контроллер + CLI + служба + TOML + верификатор):
 
 ```powershell
-cargo build -p adpi-cli --locked --target x86_64-pc-windows-gnu
-cargo build -p adpi-service --locked --target x86_64-pc-windows-gnu
-cargo build -p adpi-window --locked
+cargo build --release --locked -p adpi-cli -p adpi-service --target x86_64-pc-windows-gnu
 cargo test -p adpi-win --test filter
 git diff --exit-code -- config/
 ```
 
-`adpi-window` собирается **без** `--features live-mode`: live закрыт до
-фазы 2, а release-сборка с этим feature отклоняется на этапе компиляции.
+### 2.1.1 Контроллер preflight (поставка по умолчанию)
+
+```powershell
+cargo build --release --locked -p adpi-window --bin adpi-window
+```
+
+В такой сборке нет feature `live-mode`: `--mode live` и `--mode dry-run`
+отклоняются разбором аргументов с exit 2 до хеширования, staging, проверки
+elevation и любых вызовов. Это же поведение у любого релизного пакета.
+
+### 2.1.2 Контроллер живого окна (единственная поддерживаемая сборка)
+
+```powershell
+$env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = 'true'
+cargo build --release --locked --features live-mode -p adpi-window --bin adpi-window
+Remove-Item Env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS
+```
+
+Гейт двойной: feature `live-mode` и включённые debug assertions в release
+профиле (`compile_error!` в `lib.rs` отклоняет release+feature без
+assertions, checksum не ослабляется). Бинарь дополнительно требует
+`ADPI_WINDOW_ALLOW_LIVE=1` и остаётся non-default: ни один поставляемый
+пакет эту сборку не содержит.
+
+Контроллер этой ветки (release, `x86_64-pc-windows-gnu`, debug assertions
+включены), SHA-256:
+
+```text
+b618aaf4cf552771c1ebc93d1fc2e655b3ff1fcb4f6e1cb229620f6a9efd0cb8
+```
+
+Путь сборки на машине окна:
+`$env:CARGO_TARGET_DIR\x86_64-pc-windows-gnu\release\adpi-window.exe`.
+Хеш — свойство конкретного файла: пересборка (в том числе после правки
+кода или смены каталога сборки) даёт новый SHA-256. Перед окном оператор
+вычисляет `Get-FileHash -Algorithm SHA256` фактического файла, сверяет с
+записью в журнале и запускает именно этот файл; несовпадение — стоп.
+
+Безопасная проверка возможностей без драйвера:
+
+```powershell
+$env:ADPI_WINDOW_ALLOW_LIVE = '1'
+adpi-window.exe --mode dry-run <тот же набор аргументов, что для live> --output-dir <fresh>
+Remove-Item Env:ADPI_WINDOW_ALLOW_LIVE
+```
+
+Dry-run проходит всю последовательность на встроенных фейках и собственном
+probe-helper (job object), включая журнал, restore и публикацию evidence;
+elevation, SCM, драйвер и сеть не затрагиваются. Успешный dry-run с
+`evidence.final.json` — предусловие живого окна.
+
+Гейт поведением: `--mode live` без `ADPI_WINDOW_ALLOW_LIVE=1` в этой сборке
+даёт exit 2 с требованием opt-in; в preflight-сборке тот же вызов даёт
+exit 2 с сообщением, что это packaging-only binary.
+
 Бинарь запускается из discoverable checkout: корень репозитория ищется по
 рабочему каталогу и по пути исполняемого файла; вне чекаута разбор
-аргументов отказывает с exit 2. В журнал записываются путь к
-`target\debug\adpi-window.exe` и его SHA-256.
+аргументов отказывает с exit 2. В журнал записываются путь к контроллеру,
+его SHA-256 (сверенный с записью выше), путь к `adpi-cli.exe`, его SHA-256
+и commit из манифеста пакета.
 
 Размещение пакета окна: каталог пакета собирается вне корней продукта —
 например `C:\Program Files\AdaptiveDPI-window\<id>` (строго не
@@ -148,12 +209,15 @@ git diff --exit-code -- config/
 каталога пакета и только после подтверждения владельца, иначе окно не
 начинается. Внутри окна `cargo build` и `cargo test` не запускаются.
 
-## 2.2 Проверка adpi-window preflight (скоуп 07:00 — только preflight)
+## 2.2 Проверка adpi-window preflight (read-only, выполняется всегда)
 
-Окно 07:00 запускает только стадию preflight бинаря `adpi-window`
-(режим по умолчанию; `--mode live` отклоняется разбором аргументов с exit 2
-до хеширования, staging, проверки elevation и любых вызовов — live закрыт до
-фазы 2, двух чистых ревью и окна с присутствующим владельцем). Ручная
+Preflight — режим по умолчанию и единственный режим пакета по умолчанию.
+Он уже пройден на этой машине (2026-12-01T00:11:29Z, exit 0, пакет
+`C:\Program Files\AdaptiveDPI-window`); повторный прогон нужен только
+если менялись пакет, пины, `config/` или состояние машины. `--mode live`
+и `--mode dry-run` в preflight-сборке отклоняются разбором аргументов с
+exit 2 до хеширования, staging, проверки elevation и любых вызовов; в
+live-сборке они требуют `ADPI_WINDOW_ALLOW_LIVE=1`. Ручная
 SCM-последовательность раздела 2 (`sc.exe query AdaptiveDPI` с ожиданием
 `STOPPED`) для стадии preflight ЗАМЕНЕНА вызовом ниже и больше не
 применяется: preflight требует ОТСУТСТВИЯ службы `AdaptiveDPI`
@@ -177,8 +241,16 @@ adpi-window --mode preflight `
   --windivert-verifier <script> --windivert-verifier-root <cli dir> `
   --cli <abs adpi-cli.exe> --cli-sha256 <64 hex> `
   --command-timeout-ms <1000..600000> `
-  --config-version <N> --filter-id <token> [--nonce <32 hex>]
+  [--config-version <N>] [--filter-id <token>] [--nonce <32 hex>]
 ```
+
+`--config-version` и `--filter-id` теперь **необязательные ожидания**.
+Живой гейт берёт версию конфигурации из принятого документа
+`adpi-cli status --json` и связывает её с evidence; если оператор задал
+ожидание и документ сообщает другое значение, окно падает fail-closed.
+Реальный status-документ не содержит filter id, поэтому evidence получает
+его только когда документ его сообщает; операторское значение не выдаётся
+за наблюдаемое.
 
 Предусловие размещения пакета: `--binary` обязан быть именно
 `<каталог --cli>/adpi-service.exe` (это файл, который копирует install), а
@@ -268,9 +340,12 @@ TrustedInstaller) с зафиксированным в журнале SHA-256 и
 trust anchor (`TrustAnchor`), незащищённое расположение зонда
 (`ProbeLocation`), отсутствующий/невалидный install config или чужой
 источник `--binary` (`InstallSource`). Копия пакета или зонда в
-пользовательском каталоге даёт именно `3`, а не `6`. Коды `5` (elevation)
-и `4` (провал live-окна) в preflight-скопе недостижимы: live отдельно
-требует elevation до любых побочных эффектов.
+пользовательском каталоге даёт именно `3`, а не `6`.
+
+Живой режим добавляет коды `5` (live требует elevation: проверка идёт до
+любых побочных эффектов) и `4` (окно выполнено, но outcome=fail). Pass
+публикует `evidence.final.json`; fail оставляет только
+`evidence.pending.json` и никогда не публикует pass-артефакт.
 
 Значение готовности (`ready=true`) требует одновременно: каталог
 `--output-dir` НЕ существует (preflight ничего не создаёт), запись
@@ -313,63 +388,117 @@ trust anchor (`pinned_windivert_trust_anchor` + `verify_archive_pin`);
 бинарём против размещённого пакета окна, записать exit-код и документ в
 журнал. Без этого шага окно не начинается.
 
-## 3. Порядок окна (только фаза 2, НЕ выполняется в скоупе 07:00)
+## 3. Порядок живого окна (owner present)
 
-Раздел описывает будущий живой прогон после двух чистых ревью фазы 2 и окна с
-присутствующим владельцем. В текущем preflight-only скоупе шаги 1–9 НЕ
-выполняются: `--mode live` отклоняется разбором аргументов с exit 2 до любых
-побочных эффектов.
+Живой прогон выполняется только после двух чистых ревью фазы 2 и окна с
+присутствующим владельцем. Всё остальное время доступны preflight и
+dry-run; они не трогают драйвер, SCM и сеть.
 
-Все времена — UTC. Каждый шаг записывается в журнал: время, команда, результат.
+Все времена — UTC. Каждый шаг записывается в журнал: время, команда,
+результат, хеши.
 
-1. **T0.** Записать UTC, вывод pre-window проверок, состояние zapret.
+### 3.1 Предусловия
+
+- [ ] Два чистых ревью фазы 2 приложены к журналу окна.
+- [ ] Владелец присутствует, окно ≤ 30 минут, `window_id` назначен.
+- [ ] Контроллер собран по §2.1.2, его SHA-256 сверен с записью в журнале.
+- [ ] `--mode dry-run` на этом же контроллере завершился exit 0 и
+      опубликовал `evidence.final.json`.
+- [ ] Preflight по §2.2 пройден (на этой машине — 2026-12-01T00:11:29Z,
+      exit 0) или повторён после изменений.
+- [ ] Точные команды паузы/восстановления zapret зафиксированы; VPN
+      выключен владельцем до T0 (VPN-клиенты с WinDivert/WFP-фильтрами
+      дают ложные счётчики и конфликт драйверов).
+- [ ] Известно исходное состояние `WinDivert`: на этой машине служба
+      RUNNING из `C:\Users\Roman\Desktop\zapret-discord-youtube-1.10.4\bin\WinDivert64.sys`
+      (чужой драйвер; окно обязано вернуть его в RUNNING).
+- [ ] Пакет окна защищён ACL (§2.2), `--probe` — системный `curl.exe`.
+
+### 3.2 Последовательность
+
+1. **T0.** Записать UTC, вывод pre-window проверок из §2 и состояние
+   zapret дословно.
 2. **Пауза zapret.** Выполнить только подтверждённую владельцем команду
-   `<PAUSE_COMMAND>`. Типовая форма для службы — `sc.exe stop <ZAPRET_SERVICE>`,
-   для процесса — `taskkill /IM <ZAPRET_PROCESS> /T`. Имена и способ не
-   угадываются: неверная команда может остановить чужой компонент.
-3. **Подтвердить паузу.** `sc.exe query <ZAPRET_SERVICE>` или
-   `tasklist | findstr /I "<ZAPRET_PROCESS>"` — компонент остановлен.
-4. **Сетевой контроль.** `ping -n 4 1.1.1.1` и HTTPS-команда из раздела 2.
-   Два отказа подряд — rollback, окно прекращается.
-5. **Запуск AdaptiveDPI.** Установка службы выполняется только по отдельному
-   разрешению владельца: `adpi-cli.exe install` из каталога portable-пакета.
-   Без установленной службы или без approval шаг BLOCKED: `sc.exe start`
-   вернёт ошибку «служба не установлена». После установки —
-   `adpi-cli.exe start` или `sc.exe start AdaptiveDPI`, затем проверка IPC
-   заранее собранным бинарём:
-   `target\x86_64-pc-windows-gnu\debug\adpi-cli.exe status`. CLI использует
-   реальный pipe-транспорт; ошибка owner SID, `transport_closed` или отказ
-   доступа остаются BLOCKED, а не успехом: без рабочего IPC окно не
-   продолжается.
-6. **Синтетический тест.** Отдельный тестовый процесс (не служба) открывает
-   test-only фильтр из раздела 4 и генерирует TCP-трафик на
-   `127.0.0.1:<TEST_PORT>`. Проверяется, что пакеты доходят, а адаптер не
-   теряет их и не мутирует чужие.
-7. **Stop/kill.** Остановить тестовый процесс, закрыть handle, повторить
-   сетевой контроль. Сеть обязана остаться рабочей. Записать PID; после
-   `taskkill` проверить, что процесс исчез:
-   `tasklist /FI "PID eq <PID>"` (или `Get-Process -Id <PID>` с ошибкой
-   «не найден»).
-8. **Queue overflow.** Заполнить очередь синтетикой до предела; overflow
-   обязан уйти direct. В mock это уже покрыто тестом
-   `queue_limit_reinjects_the_overflow_packet_direct`.
-9. **Invalid config.** Подать заведомо неверную конфигурацию из временного
-   каталога через `adpi-cli.exe config apply <dir>`. CLI проверяет TOML
-   локально до IPC: неверный кандидат завершается exit 2 и `invalid_config`,
-   до службы не доходит, активный снимок не меняется и в
-   `%ProgramData%\AdaptiveDPI` ничего не пишется. Отказ службы
-   (`invalid_config`, `config_unreadable`) относится к кандидату, который
-   дошёл до IPC, например если файлы изменились между локальной проверкой и
-   применением; активный снимок FileConfigStore сохраняется и в этом случае.
-   `active.toml` — last-known-good: если он существует и валиден, служба
-   стартует по нему, даже когда source TOML повреждены. Поэтому старт службы с
-   испорченными source TOML сам по себе не доказывает отказ; проверять нужно
-   версию активного снимка и ответ `config apply`.
-10. **Остановка.** `sc.exe stop AdaptiveDPI`, дождаться `STOPPED`.
-11. **Восстановление zapret.** Выполнить `<RESTORE_COMMAND>` и подтвердить
-    состояние.
-12. **Post-check** из раздела 7, записать T1.
+   `<PAUSE_COMMAND>`. Пауза может выгрузить драйвер WinDivert и удалить
+   его службу — поэтому она выполняется ДО запуска контроллера, а окно
+   журналирует состояние уже после паузы. Если `sc.exe query WinDivert`
+   после паузы отличается от ожидаемого, окно не начинается.
+3. **Сетевой контроль C1.** `ping -n 4 1.1.1.1` и HTTPS из §5. Два отказа
+   подряд — окно отменяется.
+4. **Живой запуск** из elevated-консоли (Administrator), из чекаута
+   репозитория:
 
+   ```powershell
+   $env:ADPI_WINDOW_ALLOW_LIVE = '1'
+   adpi-window.exe --mode live `
+     --window-id <token> --commit <40 hex> `
+     --binary <pkg>\adpi-service.exe --binary-sha256 <64 hex> `
+     --windivert-zip <abs WinDivert.zip> --windivert-zip-sha256 <64 hex> `
+     --output-dir <fresh dir вне репозитория> `
+     --probe C:\Windows\System32\curl.exe --probe-sha256 <64 hex> `
+     --probe-arg --proto --probe-arg =https --probe-arg --max-time `
+     --probe-arg 15 --probe-arg https://www.gstatic.com/generate_204 `
+     --probe-timeout-ms 30000 `
+     --windivert-verifier <pkg>\scripts\verify-windivert-package.ps1 `
+     --windivert-verifier-root <pkg> `
+     --cli <pkg>\adpi-cli.exe --cli-sha256 <64 hex> `
+     --command-timeout-ms 120000
+   Remove-Item Env:ADPI_WINDOW_ALLOW_LIVE
+   ```
+
+   `<pkg>` — защищённый каталог пакета (например
+   `C:\Program Files\AdaptiveDPI-window\<id>`), собранный по §2.1.
+   `--config-version`/`--filter-id` можно не указывать: версия
+   конфигурации берётся из status-документа, filter id — только если
+   документ его содержит. Если оператор задаёт ожидание, оно проверяется.
+
+5. **Что делает окно** (fail-closed на каждом шаге): повторный preflight;
+   re-hash CLI/бинарника/ZIP; `adpi-cli install --json` с проверкой отчёта;
+   неизменность WinDivert после install; `start --json`; опрос
+   `status --json` до `pipeline=attached`, `state=running`, `applied=true`
+   (не более `--command-timeout-ms`); re-hash зонда; один `curl` в job
+   object с kill-on-close; `status --json` после зонда; `stop --json`;
+   `uninstall --json` только если install сделало это окно; restore
+   чужого WinDivert (start/stop по журналу); публикация evidence.
+6. **Pass-критерии** (все одновременно): exit 0; `evidence.final.json`;
+   `status_before`/`status_after` — service `AdaptiveDPI`, pipeline
+   `attached`, state `running`, applied `true`, одинаковая наблюдаемая
+   версия конфигурации; сумма `pipeline.packets` + `pipeline.direct`
+   выросла между сэмплами; probe exit 0 и 0 процессов после job;
+   install/start/stop/uninstall — exit 0 и контрактные документы;
+   5 переходов журнала с service `WinDivert`; restore action
+   `none`/`start`/`stop` и финальное наблюдение равно pre-window.
+7. **Стоп-условия** (немедленный rollback): любой exit кроме 0; нулевая
+   дельта счётчиков; status не attached/running/applied или другой service;
+   install/start/stop/uninstall вернул не тот документ; restore
+   `refused`/`failed`; сеть пропала (C2/C3/C4); изменился чужой драйвер.
+8. **Rollback** — §6. Окно само останавливает и удаляет только свою
+   установку и пытается вернуть WinDivert; чужие файлы и служба не
+   удаляются никогда. Если restore отказал (служба исчезла или сменился
+   путь образа), окно падает с приложенным журналом; владелец вручную
+   выполняет `sc.exe start WinDivert` (если до окна драйвер был RUNNING)
+   и фиксирует результат.
+9. **Восстановление zapret и VPN** подтверждённой командой; post-check §7;
+   T1 в журнал.
+
+### 3.3 Evidence
+
+Каталог: `<output-dir>\<window-id>-<nonce>\`. Pass — `evidence.final.json`
++ `evidence.final.json.sha256`; fail — только `evidence.pending.json`.
+Документ содержит nonce, commit, хеши, наблюдаемую версию конфигурации,
+filter id (если наблюдался), счётчики, install-отчёт, оба status-сэмпла,
+каждую CLI-команду с exit code и потоками, probe-аргументы, пять
+переходов журнала с именем службы и restore-запись. Журнал restore при
+отказе печатается в `failure` целиком.
+
+### 3.4 Запрещено внутри окна
+
+- запускать `cargo build`/`cargo test` (контроллер, CLI и служба собраны
+  заранее);
+- копировать DLL/SYS вручную или запускать `sc.exe create` вне `adpi-cli`;
+- удалять файлы или службу чужого WinDivert, перезагружать машину, менять
+  DNS/маршруты/registry/firewall, отключать Defender/Secure Boot;
+- повторять прогон с тем же `--output-dir` (staging `create_new` откажет).
 ## 4. Test-only фильтр для loopback и тестового порта
 
 Требования:
@@ -429,8 +558,14 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 
 Выполняется без дополнительных согласований, в этом порядке:
 
-1. `sc.exe stop AdaptiveDPI` (если служба запущена).
-2. Остановить тестовый процесс по PID из журнала:
+1. `sc.exe stop AdaptiveDPI` (если служба запущена). Если окно уже
+   выполнило `stop`, шаг подтверждает состояние `STOPPED`.
+2. Чужой WinDivert не удаляется. Если до окна он был RUNNING и сейчас
+   `STOPPED`, выполнить `sc.exe start WinDivert` и проверить
+   `sc.exe query WinDivert`. Если служба исчезла или сменила путь образа,
+   восстановление вручную невозможно без чужих файлов — приложить журнал
+   окна (`failure` содержит журнал restore) и сообщить владельцу.
+3. Остановить тестовый процесс по PID из журнала:
    `taskkill /PID <PID> /T /F`.
 3. Проверить, что тестовый процесс и его фильтр действительно убраны:
    `tasklist /FI "PID eq <PID>"` не показывает процесс, а журнал тестового
@@ -464,12 +599,15 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 
 ## 8. Что окно доказывает и что нет
 
-Окно с синтетическим loopback-трафиком проверяет:
+Живое окно проверяет:
 
-- фильтр открывается и закрывается, handle не утекает;
-- stop/kill не оставляет сеть без связи;
-- overflow уходит direct;
-- неверная конфигурация не активируется.
+- реальный install/start/stop/uninstall через `adpi-cli` и их JSON-отчёты;
+- привязку конвейера (`pipeline=attached`, `state=running`, `applied=true`)
+  и рост `pipeline.packets`+`pipeline.direct` между сэмплами;
+- один реальный probe в job object без оставшихся процессов;
+- возврат чужого WinDivert в журналированное состояние (start/stop) без
+  удаления чужих файлов;
+- pass-артефакт только после завершённой очистки.
 
 Окно не доказывает:
 

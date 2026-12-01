@@ -1,4 +1,4 @@
-//! Phase-1 live window orchestrator for AdaptiveDPI.
+//! Live window orchestrator for AdaptiveDPI (phase 2).
 //!
 //! The crate prepares and, in `live` mode, runs one controlled maintenance
 //! window around the prebuilt `adpi-cli` binary:
@@ -10,17 +10,23 @@
 //!    readiness, current WinDivert state);
 //! 3. exclusive protected staging with a first CreateNew pending checkpoint;
 //!    later checkpoints rewrite the pending file;
-//! 4. install/start/stop/uninstall through a narrow command seam;
+//! 4. install/start/stop/uninstall through a narrow command seam, with every
+//!    lifecycle report checked against the real `adpi-cli --json` document;
 //! 5. one probe process inside a Windows job object with
 //!    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, a bounded wait and job-accounting
 //!    verification;
-//! 6. pending evidence that is renamed to final only after successful cleanup.
+//! 6. restore of the journaled foreign WinDivert service (start/stop only) and
+//!    pending evidence that is renamed to final only after successful cleanup.
 //!
-//! Phase 1 deliberately contains no network checks and no automatic repair of
-//! a changed foreign WinDivert state: a mismatch is recorded and the window
-//! fails closed. Real driver, SCM and elevation paths stay behind the approved
-//! live window; the default test suite uses fakes, temporary files and
-//! harmless child processes.
+//! The live parse path exists only in the live-window build: the
+//! `live-mode` feature plus debug assertions (see
+//! [`spec::live_opt_in_available`]). Release packaging builds without the
+//! feature and rejects a release feature build without assertions at compile
+//! time, so no shipped binary can run live. A dry-run mode rehearses the same
+//! sequence against in-process fakes without elevation, SCM, driver or
+//! network. Driver-level execution stays behind two clean reviews and an
+//! owner-present window; the default test suite uses fakes, temporary files
+//! and harmless child processes.
 //!
 //! `unsafe` is denied crate-wide and allowed only in the modules that call
 //! Win32 directly.
@@ -35,6 +41,8 @@
 compile_error!("live-mode is a test-only feature; release packaging must not enable it");
 
 pub mod cli;
+#[cfg(feature = "live-mode")]
+pub mod dry_run;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod elevation;
@@ -55,8 +63,8 @@ pub mod text;
 pub mod windivert_scm;
 
 pub use cli::{
-    CliError, CliOutcome, CliRunner, CliStep, ProcessCliRunner, WINDIVERT_PACKAGE_ENV,
-    WINDIVERT_VERIFIER_ENV,
+    parse_cli_error_document, CliError, CliErrorDocument, CliOutcome, CliRunner, CliStep,
+    ProcessCliRunner, WINDIVERT_PACKAGE_ENV, WINDIVERT_VERIFIER_ENV,
 };
 #[cfg(windows)]
 pub use elevation::TokenElevation;
@@ -73,6 +81,8 @@ pub use hash::FileHasher;
 pub use hash::{random_nonce, CngHasher};
 #[cfg(windows)]
 pub use job::JobProbeRunner;
+#[cfg(feature = "live-mode")]
+pub use orchestrator::run_dry_run;
 #[cfg(windows)]
 pub use orchestrator::ProductionInstallRecord;
 #[cfg(windows)]
@@ -91,12 +101,13 @@ pub use spec::{
     NONCE_HEX_LEN, PROBE_ARGS_ENV,
 };
 pub use state::{
-    ServiceObservation, ServiceStartType, StateReader, WindivertState, WINDIVERT_SERVICE_NAME,
+    RestoreAction, RestoreOutcome, ServiceObservation, ServiceStartType, StateReader,
+    StateRestorer, WindivertState, WINDIVERT_SERVICE_NAME,
 };
 pub use status::{
-    CliStatusSampler, StatusAttempt, StatusPoll, StatusSampler, StatusSnapshot,
-    STATUS_SERVICE_NAME, STATUS_STATE_RUNNING,
+    parse_status_document, CliStatusSampler, StatusAttempt, StatusPoll, StatusSampler,
+    StatusSnapshot, STATUS_SERVICE_NAME, STATUS_STATE_RUNNING,
 };
 pub use text::sanitize;
 #[cfg(windows)]
-pub use windivert_scm::ScmStateReader;
+pub use windivert_scm::{ScmRestorer, ScmStateReader};

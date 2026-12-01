@@ -81,11 +81,18 @@ const FLAG_ENV: &[(&str, &str)] = &[
     ("--nonce", "ADPI_WINDOW_NONCE"),
 ];
 
-/// Exact message when `--mode live` is rejected: live stays unreachable
-/// until phase 2, so the 07:00 window runs preflight only.
-pub const LIVE_DISABLED_MESSAGE: &str = "live mode is disabled until phase 2; preflight only";
+/// Exact message when `--mode live` (or `--mode dry-run`) is rejected by a
+/// packaging-only build.
+pub const LIVE_DISABLED_MESSAGE: &str =
+    "live mode requires the live-window build (live-mode feature with debug assertions); this binary is packaging-only";
 
-/// Build opt-in that lets a `live-mode` feature build exercise the live parse path.
+/// Exact message when the live-window build is used without the explicit
+/// per-run opt-in. The build is capable, but live stays non-default: the
+/// operator must set the variable for this invocation.
+pub const LIVE_OPT_IN_MESSAGE: &str =
+    "live mode requires ADPI_WINDOW_ALLOW_LIVE=1 in this live-window build";
+
+/// Build opt-in that lets a live-window build exercise the live parse path.
 ///
 /// The value must be exactly `1`, and [`crate::live_opt_in_available`] must
 /// be true for this build. Release packaging never enables the `live-mode`
@@ -93,16 +100,26 @@ pub const LIVE_DISABLED_MESSAGE: &str = "live mode is disabled until phase 2; pr
 /// shipped binary even when the variable is set.
 pub const LIVE_OPT_IN_ENV: &str = "ADPI_WINDOW_ALLOW_LIVE";
 
-/// True only in a debug build with the explicit, non-default `live-mode`
-/// Cargo feature enabled.
+/// True only in a build with the explicit, non-default `live-mode` Cargo
+/// feature **and** debug assertions enabled.
 ///
 /// The default suite never enables the feature, so `--mode live` fails closed
 /// at parse time there; live-transition tests run under
 /// `cargo test --features live-mode`. The `debug_assertions` requirement is a
 /// second, independent packaging gate: even if someone enables the feature in
-/// a profile that strips assertions, this predicate stays false. Release
-/// packaging builds without the feature and rejects an explicit release
-/// `live-mode` build at compile time (see `compile_error!` in `lib.rs`).
+/// a profile that strips assertions, this predicate stays false.
+///
+/// The single supported owner-present live-window build keeps assertions on
+/// in the release profile:
+///
+/// ```text
+/// $env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = 'true'
+/// cargo build --release --locked --features live-mode -p adpi-window --bin adpi-window
+/// ```
+///
+/// Release packaging builds without the feature and rejects an explicit
+/// release `live-mode` build without assertions at compile time (see
+/// `compile_error!` in `lib.rs`), so a shipped package can never run live.
 #[must_use]
 pub const fn live_opt_in_available() -> bool {
     cfg!(all(debug_assertions, feature = "live-mode"))
@@ -115,10 +132,13 @@ pub enum Mode {
     /// for elevation.
     Preflight,
     /// Full maintenance window; requires elevation and performs the
-    /// install/probe/cleanup sequence. Parse rejects it until phase 2
-    /// unless the [`LIVE_OPT_IN_ENV`] opt-in is set in a `live-mode`
-    /// feature build.
+    /// install/probe/cleanup sequence. Parse rejects it unless the
+    /// [`LIVE_OPT_IN_ENV`] opt-in is set in a live-window build.
     Live,
+    /// Test-only rehearsal of the live sequence against in-process fakes and
+    /// a harmless probe helper: no elevation, no SCM, no driver, no network.
+    /// Gated exactly like [`Self::Live`].
+    DryRun,
 }
 
 impl Mode {
@@ -128,7 +148,14 @@ impl Mode {
         match self {
             Self::Preflight => "preflight",
             Self::Live => "live",
+            Self::DryRun => "dry-run",
         }
+    }
+
+    /// True for the modes that execute the live transition sequence.
+    #[must_use]
+    pub const fn is_executing(self) -> bool {
+        matches!(self, Self::Live | Self::DryRun)
     }
 }
 
@@ -178,10 +205,15 @@ pub struct WindowSpec {
     pub cli_sha256: String,
     /// Bound on one CLI command.
     pub command_timeout: Duration,
-    /// Configuration version recorded in evidence.
-    pub config_version: u64,
-    /// Filter id recorded in evidence.
-    pub filter_id: String,
+    /// Optional expected configuration version. The live gate binds the
+    /// configuration version **observed** in `adpi-cli status --json`; when
+    /// this value is supplied and the observed version differs, the window
+    /// fails closed instead of silently ignoring the operator pin.
+    pub config_version: Option<u64>,
+    /// Optional expected filter id. The real status document carries no
+    /// filter id, so evidence binds one only when the observed document
+    /// reports it; an operator value is never treated as observed.
+    pub filter_id: Option<String>,
     /// Optional operator-supplied nonce; `live` generates one when absent.
     pub nonce: Option<String>,
 }
@@ -191,6 +223,12 @@ impl WindowSpec {
     #[must_use]
     pub const fn requires_elevation(&self) -> bool {
         matches!(self.mode, Mode::Live)
+    }
+
+    /// True for the test-only rehearsal mode.
+    #[must_use]
+    pub const fn is_dry_run(&self) -> bool {
+        matches!(self.mode, Mode::DryRun)
     }
 }
 
@@ -448,18 +486,25 @@ fn build(
     {
         "preflight" => Mode::Preflight,
         "live" => Mode::Live,
+        "dry-run" => Mode::DryRun,
         other => {
             return Err(ArgError::new(format!(
-                "argument '--mode' must be 'preflight' or 'live', got '{}'",
+                "argument '--mode' must be 'preflight', 'live' or 'dry-run', got '{}'",
                 sanitize(other)
             )));
         }
     };
-    // Live mode is demoted until phase 2: reject before any side effect with
-    // a precise message. Only `live-mode` feature builds may opt in; default
-    // and release builds never honor the variable.
-    if mode == Mode::Live && !live_opt_in(environment) {
-        return Err(ArgError::new(LIVE_DISABLED_MESSAGE));
+    // Both executing modes stay unreachable in a packaging-only build: reject
+    // before any side effect with a precise message. Only a live-window build
+    // (live-mode feature plus debug assertions) may opt in; the default
+    // release binary never honors the variable.
+    if mode.is_executing() {
+        if !live_opt_in_available() {
+            return Err(ArgError::new(LIVE_DISABLED_MESSAGE));
+        }
+        if !live_opt_in(environment) {
+            return Err(ArgError::new(LIVE_OPT_IN_MESSAGE));
+        }
     }
 
     let window_id = required(values, "--window-id")?;
@@ -497,25 +542,33 @@ fn build(
         MAX_COMMAND_TIMEOUT_MS,
     )?;
 
-    let config_version_text = required(values, "--config-version")?;
-    if !config_version_text
-        .bytes()
-        .all(|byte| byte.is_ascii_digit())
-    {
-        return Err(ArgError::new(format!(
-            "argument '--config-version' must be a decimal number, got '{}'",
-            sanitize(config_version_text)
-        )));
-    }
-    let config_version = config_version_text.parse::<u64>().map_err(|_| {
-        ArgError::new(format!(
-            "argument '--config-version' is out of range: '{}'",
-            sanitize(config_version_text)
-        ))
-    })?;
+    // Optional operator expectation only: the executed window binds the
+    // configuration version and filter id observed in the status document.
+    let config_version = match values.get("--config-version") {
+        Some(text) => {
+            if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(ArgError::new(format!(
+                    "argument '--config-version' must be a decimal number, got '{}'",
+                    sanitize(text)
+                )));
+            }
+            Some(text.parse::<u64>().map_err(|_| {
+                ArgError::new(format!(
+                    "argument '--config-version' is out of range: '{}'",
+                    sanitize(text)
+                ))
+            })?)
+        }
+        None => None,
+    };
 
-    let filter_id = required(values, "--filter-id")?;
-    validate_token("--filter-id", filter_id, MAX_FILTER_ID_BYTES, b".:-")?;
+    let filter_id = match values.get("--filter-id") {
+        Some(filter_id) => {
+            validate_token("--filter-id", filter_id, MAX_FILTER_ID_BYTES, b".:-")?;
+            Some(filter_id.clone())
+        }
+        None => None,
+    };
 
     let nonce = match values.get("--nonce") {
         Some(value) => {
@@ -545,7 +598,7 @@ fn build(
         cli_sha256,
         command_timeout: Duration::from_millis(command_timeout_ms),
         config_version,
-        filter_id: filter_id.to_owned(),
+        filter_id,
         nonce,
     })
 }
@@ -913,8 +966,8 @@ mod tests {
         };
         assert_eq!(spec.mode, Mode::Preflight);
         assert_eq!(spec.window_id, "window-1");
-        assert_eq!(spec.config_version, 7);
-        assert_eq!(spec.filter_id, "filter-1");
+        assert_eq!(spec.config_version, Some(7));
+        assert_eq!(spec.filter_id.as_deref(), Some("filter-1"));
         assert!(!spec.requires_elevation());
         assert_eq!(spec.probe_timeout.as_millis(), 5000);
         assert_eq!(
@@ -929,24 +982,30 @@ mod tests {
         assert!(spec.windivert_verifier_root.is_absolute());
     }
 
+    #[cfg(not(feature = "live-mode"))]
     #[test]
-    fn live_mode_is_disabled_until_phase_2() {
+    fn packaging_build_rejects_live_before_any_side_effect() {
         // No install/start/status/probe/stop/uninstall call can occur: the
         // rejection happens at parse time, before hashing, staging or any
         // side effect, with a precise message.
         let mut args = base_args();
         args.push("--mode".to_owned());
         args.push("live".to_owned());
-        expect_error(
-            &args,
-            &BTreeMap::new(),
-            "live mode is disabled until phase 2; preflight only",
-        );
+        expect_error(&args, &BTreeMap::new(), super::LIVE_DISABLED_MESSAGE);
+    }
+
+    #[cfg(not(feature = "live-mode"))]
+    #[test]
+    fn packaging_build_rejects_dry_run_before_any_side_effect() {
+        let mut args = base_args();
+        args.push("--mode".to_owned());
+        args.push("dry-run".to_owned());
+        expect_error(&args, &BTreeMap::new(), super::LIVE_DISABLED_MESSAGE);
     }
 
     #[cfg(feature = "live-mode")]
     #[test]
-    fn live_opt_in_requires_the_live_mode_feature() {
+    fn live_and_dry_run_opt_in_require_the_live_mode_feature() {
         assert!(super::live_opt_in_available());
         let mut args = base_args();
         args.push("--mode".to_owned());
@@ -958,10 +1017,40 @@ mod tests {
         };
         assert_eq!(spec.mode, Mode::Live);
         assert!(spec.requires_elevation());
+        // base_args still carries the optional expectations; they are
+        // accepted but never required, which the live path proves below.
+        assert_eq!(spec.config_version, Some(7));
+        assert_eq!(spec.filter_id.as_deref(), Some("filter-1"));
+
+        // Both values are optional expectations: a live invocation parses
+        // without them and the observed status document supplies the binding.
+        let mut args = base_args();
+        for flag in ["--config-version", "--filter-id"] {
+            let index = args.iter().position(|arg| arg == flag).expect("flag");
+            args.remove(index);
+            args.remove(index);
+        }
+        args.push("--mode".to_owned());
+        args.push("live".to_owned());
+        let Invocation::Run(spec) = parse(&args, &env, Some(&repo_root())).expect("opt-in") else {
+            panic!("expected a window");
+        };
+        assert_eq!(spec.config_version, None);
+        assert_eq!(spec.filter_id, None);
+
+        let mut args = base_args();
+        args.push("--mode".to_owned());
+        args.push("dry-run".to_owned());
+        let Invocation::Run(spec) = parse(&args, &env, Some(&repo_root())).expect("opt-in") else {
+            panic!("expected a window");
+        };
+        assert_eq!(spec.mode, Mode::DryRun);
+        assert!(spec.is_dry_run());
+        assert!(!spec.requires_elevation());
 
         let mut env = BTreeMap::new();
         env.insert(super::LIVE_OPT_IN_ENV.to_owned(), "yes".to_owned());
-        expect_error(&args, &env, super::LIVE_DISABLED_MESSAGE);
+        expect_error(&args, &env, super::LIVE_OPT_IN_MESSAGE);
     }
 
     #[cfg(not(feature = "live-mode"))]
@@ -1023,8 +1112,6 @@ mod tests {
             "--cli",
             "--cli-sha256",
             "--command-timeout-ms",
-            "--config-version",
-            "--filter-id",
         ] {
             let mut args = base_args();
             if flag == "--probe-arg" {
@@ -1175,7 +1262,7 @@ mod tests {
         let Invocation::Run(spec) = parse_ok(&args, &env) else {
             panic!("expected a window");
         };
-        assert_eq!(spec.config_version, 8);
+        assert_eq!(spec.config_version, Some(8));
 
         let mut env = BTreeMap::new();
         env.insert("ADPI_WINDOW_FILTER_ID".to_owned(), "env-id".to_owned());
