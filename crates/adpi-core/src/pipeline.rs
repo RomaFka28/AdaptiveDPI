@@ -51,7 +51,9 @@ use adpi_packet::{
     tls::{client_hello_record_len, TLS_CONTENT_TYPE_HANDSHAKE},
     PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
-use adpi_strategies::{OutPacket, OutPacketKind, Strategy, StrategyProfile, TransformPlan};
+use adpi_strategies::{
+    mss::limit_plan, OutPacket, OutPacketKind, Strategy, StrategyProfile, TransformPlan,
+};
 
 use crate::classify::{
     classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
@@ -88,6 +90,12 @@ const HANDSHAKE_SERVER_HELLO: u8 = 2;
 /// Минимальная длина начала ServerHello: TLS record header и handshake header
 /// с типом и длиной. Тело не разбирается.
 const SERVER_HELLO_PREFIX_LEN: usize = 9;
+/// MSS по умолчанию, когда SYN или SYN-ACK его не объявил.
+///
+/// 1460 — типичный payload Ethernet MTU без IPv4/TCP-заголовков. Значение
+/// действует только для TCP-потоков 80/443, которые уже идут через стратегию;
+/// без объявленного MSS сегментация ведёт себя как раньше.
+pub const DEFAULT_MSS: usize = 1460;
 
 /// Состояние строго непрерывной пересборки одного TLS ClientHello.
 ///
@@ -324,6 +332,8 @@ pub const REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED: &str = "transform_unavailabl
 /// Причина аудита: ClientHello-relative split point уже находится в отправленном префиксе.
 pub const REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX: &str =
     "transform_unavailable_reassembled_prefix";
+/// Причина аудита: выход стратегии не удалось уложить в MSS потока.
+pub const REASON_TRANSFORM_SEGMENTATION: &str = "transform_segmentation_fail_open";
 /// Причина аудита: стратегия применена.
 pub const REASON_STRATEGY_APPLIED: &str = "strategy_applied";
 /// Причина аудита: безопасно разделён только последний фрагмент ClientHello.
@@ -401,6 +411,8 @@ pub const METRIC_FAIL_OPEN_POLICY_PANIC: &str = "pipeline.fail_open.policy_panic
 pub const METRIC_FAIL_OPEN_POLICY_KEY_MISMATCH: &str = "pipeline.fail_open.policy_key_mismatch";
 /// Fail-open из-за паники стратегии преобразования.
 pub const METRIC_FAIL_OPEN_TRANSFORM_PANIC: &str = "pipeline.fail_open.transform_panic";
+/// Fail-open из-за того, что выход стратегии не удалось уложить в MSS.
+pub const METRIC_FAIL_OPEN_SEGMENTATION: &str = "pipeline.fail_open.segmentation";
 /// Fail-open попытка, в которой оригинал не удалось доставить.
 pub const METRIC_FAIL_OPEN_FAILED: &str = "pipeline.fail_open.failed";
 
@@ -1091,8 +1103,12 @@ where
             // задержать или потерять reinject. Очередь и pin не создаются.
             let evidence = inbound_evidence(&view);
             let flow = view.flow_key().reversed();
+            let mss = view.tcp_mss();
             let result = self.forward(packet);
             self.maybe_reap_handshakes(started);
+            if let Some(mss) = mss {
+                self.observe_inbound_mss(&flow, mss, started);
+            }
             if let Some(evidence) = evidence {
                 self.record_inbound_evidence(flow, evidence, started);
             }
@@ -1157,6 +1173,7 @@ where
             Some(entry) => {
                 if tcp.header.is_syn() {
                     entry.observe_syn(tcp.header.seq);
+                    entry.observe_client_mss(view.tcp_mss());
                 }
                 entry.observe_segment(seq, payload)
             }
@@ -1451,6 +1468,27 @@ where
             self.record_decision(&key, &domain, Some(&strategy_id), reason);
             return result;
         }
+        // MSS ограничивает и подделку, и переписанные реальные сегменты: ни
+        // один выход не должен превышать объявленный получателем размер.
+        // Неизвестный MSS заменяется DEFAULT_MSS; поток 80/443 уже прошёл
+        // стратегию, поэтому это единственное место применения лимита.
+        let mss = self
+            .flows
+            .lookup(&key, started)
+            .and_then(FlowEntry::mss)
+            .map_or(DEFAULT_MSS, usize::from);
+        let plan = match limit_plan(plan, mss) {
+            Some(plan) => plan,
+            None => {
+                return self.fail_open_direct(
+                    &key,
+                    &domain,
+                    Some(&strategy_id),
+                    REASON_TRANSFORM_SEGMENTATION,
+                    packet,
+                );
+            }
+        };
         self.segmented_client_hellos.remove(&key);
         // Пересобранный tail не имеет одиночной идентичности ClientHello,
         // поэтому ретрансмиссией не считается: только success/reset/timeout.
@@ -1569,6 +1607,17 @@ where
         self.segmented_client_hellos.insert(*key, state);
     }
 
+    /// Запоминает MSS из входящего SYN-ACK, не создавая запись потока.
+    ///
+    /// Вызывается только после фактической reinject: входящий пакет остаётся
+    /// direct-наблюдением, и метод меняет лишь уже отслеживаемую запись.
+    /// Неизвестный поток не создаёт ни записи, ни pin'а.
+    fn observe_inbound_mss(&mut self, flow: &FlowKey, mss: u16, now: Duration) {
+        if let Some(entry) = self.flows.entry_mut(flow, now) {
+            entry.observe_server_mss(Some(mss));
+        }
+    }
+
     /// Сбрасывает состояние пятикортежа при новом SYN.
     ///
     /// Сбрасываются: запись flow с другим origin, sticky-direct с другим
@@ -1680,6 +1729,7 @@ where
             REASON_POLICY_PANIC => METRIC_FAIL_OPEN_POLICY_PANIC,
             REASON_POLICY_KEY_MISMATCH => METRIC_FAIL_OPEN_POLICY_KEY_MISMATCH,
             REASON_TRANSFORM_PANIC => METRIC_FAIL_OPEN_TRANSFORM_PANIC,
+            REASON_TRANSFORM_SEGMENTATION => METRIC_FAIL_OPEN_SEGMENTATION,
             _ => return,
         };
         self.increment(METRIC_FAIL_OPEN, 1);

@@ -9,13 +9,14 @@ use std::time::Duration;
 use adpi_core::pipeline::{
     Pipeline, PipelineConfig, PipelineError, PipelineStep, SinkDelivery, METRIC_CLOCK_ERRORS,
     METRIC_DIRECT, METRIC_FAIL_OPEN, METRIC_FAIL_OPEN_FAILED, METRIC_FAIL_OPEN_POLICY_KEY_MISMATCH,
-    METRIC_FAIL_OPEN_POLICY_PANIC, METRIC_FAIL_OPEN_REASSEMBLED, METRIC_FAIL_OPEN_SINK,
-    METRIC_FAIL_OPEN_TRANSFORM, METRIC_FLOW_OVERFLOW, METRIC_FLOW_REUSE, METRIC_HANDSHAKE_OVERFLOW,
-    METRIC_INJECTED, METRIC_REASSEMBLY_ABANDONED, METRIC_SINK_ERRORS, METRIC_SINK_PANICS,
-    METRIC_STICKY_DIRECT, METRIC_TIME_BUDGET_EXCEEDED, METRIC_UNKNOWN_STRATEGY,
+    METRIC_FAIL_OPEN_POLICY_PANIC, METRIC_FAIL_OPEN_REASSEMBLED, METRIC_FAIL_OPEN_SEGMENTATION,
+    METRIC_FAIL_OPEN_SINK, METRIC_FAIL_OPEN_TRANSFORM, METRIC_FLOW_OVERFLOW, METRIC_FLOW_REUSE,
+    METRIC_HANDSHAKE_OVERFLOW, METRIC_INJECTED, METRIC_REASSEMBLY_ABANDONED, METRIC_SINK_ERRORS,
+    METRIC_SINK_PANICS, METRIC_STICKY_DIRECT, METRIC_TIME_BUDGET_EXCEEDED, METRIC_UNKNOWN_STRATEGY,
     REASON_POLICY_KEY_MISMATCH, REASON_POLICY_PANIC, REASON_STRATEGY_APPLIED,
-    REASON_STRATEGY_APPLIED_REASSEMBLED, REASON_TRANSFORM_FAIL_OPEN, REASON_TRANSFORM_SINK_ERROR,
-    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX,
+    REASON_STRATEGY_APPLIED_REASSEMBLED, REASON_TRANSFORM_FAIL_OPEN, REASON_TRANSFORM_SEGMENTATION,
+    REASON_TRANSFORM_SINK_ERROR, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
+    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX,
 };
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
@@ -26,7 +27,10 @@ use adpi_core::{
 use adpi_model::{
     AuditEvent, Decision, DomainName, FlowKey, PacketAddr, PacketRecord, Protocol, StrategyId,
 };
-use adpi_packet::{ipv4_header_checksum, tcp_checksum, PacketView, TCP_FLAG_PSH};
+use adpi_packet::{
+    fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum, tcp_checksum, PacketView,
+    TCP_FLAG_PSH,
+};
 use adpi_strategies::{OutPacketKind, Strategy};
 use proptest::prelude::*;
 
@@ -3642,5 +3646,221 @@ fn a_mismatched_ip_decision_key_fails_open_without_outcome() {
     assert_eq!(
         pipeline.controller().reasons(),
         vec![REASON_POLICY_KEY_MISMATCH.to_owned()]
+    );
+}
+
+/// Builds a SYN-ACK from the server with the given TCP option area.
+fn inbound_syn_ack(seq: u32, options: &[u8]) -> PacketRecord {
+    let mut packet = tcp_packet_with_options(generate::HTTPS_PORT, seq, 0x12, b"", options);
+    packet.bytes[12..16].copy_from_slice(&generate::SERVER_IP);
+    packet.bytes[16..20].copy_from_slice(&generate::CLIENT_IP);
+    packet.bytes[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
+    packet.bytes[22..24].copy_from_slice(&generate::CLIENT_PORT.to_be_bytes());
+    fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
+    fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.addr = PacketAddr::inbound();
+    packet
+}
+
+/// A fake TLS profile whose synthetic ClientHello is longer than 100 bytes.
+fn long_fake_tls() -> Strategy {
+    let sni = format!("{}.example", "a".repeat(60));
+    Strategy::fake_tls_full(
+        StrategyId::new("fake"),
+        DomainName::parse(&sni).expect("valid fake domain"),
+        3,
+        1,
+        0,
+        0,
+    )
+    .expect("valid fake TLS profile")
+}
+
+fn output_payload(output: &adpi_strategies::OutPacket) -> Vec<u8> {
+    PacketView::parse(&output.bytes, &output.address)
+        .expect("output parses")
+        .tcp_payload()
+        .expect("output is TCP")
+        .to_vec()
+}
+
+#[test]
+fn plan_outputs_are_segmented_to_the_syn_mss() {
+    let strategy = long_fake_tls();
+    let hello = generate::tls_client_hello(generate::ALLOWED_HOST, 1);
+    let hello_payload = PacketView::parse(&hello.bytes, &hello.addr)
+        .expect("ClientHello parses")
+        .tcp_payload()
+        .expect("ClientHello is TCP")
+        .to_vec();
+    let unfitted =
+        strategy.apply(&PacketView::parse(&hello.bytes, &hello.addr).expect("ClientHello parses"));
+    let expected_fake: Vec<u8> = unfitted
+        .fake_packets
+        .iter()
+        .flat_map(output_payload)
+        .collect();
+    assert!(
+        expected_fake.len() > 100,
+        "the fixture fake must exceed the SYN MSS"
+    );
+
+    let syn = tcp_packet_with_options(generate::HTTPS_PORT, 0, 0x02, b"", &[2, 4, 0, 100]);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, hello]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("fake"));
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(_)
+    ));
+    let plan = match pipeline.run_next().expect("ClientHello is transformed") {
+        PipelineStep::Injected(plan) => plan,
+        other => panic!("expected an injected plan, got {other:?}"),
+    };
+
+    assert!(
+        plan.fake_packets.len() > 1,
+        "a fake above the MSS must be split into several segments"
+    );
+    let mut fake_payload = Vec::new();
+    for fake in &plan.fake_packets {
+        assert_eq!(fake.kind, OutPacketKind::Fake);
+        assert!(fake.impostor);
+        let payload = output_payload(fake);
+        assert!(
+            payload.len() <= 100,
+            "every fake chunk must fit the SYN MSS"
+        );
+        fake_payload.extend_from_slice(&payload);
+    }
+    assert_eq!(fake_payload, expected_fake);
+
+    let mut real_payload = Vec::new();
+    for output in &plan.outputs {
+        let payload = output_payload(output);
+        assert!(
+            payload.len() <= 100,
+            "every real chunk must fit the SYN MSS"
+        );
+        real_payload.extend_from_slice(&payload);
+    }
+    assert_eq!(
+        real_payload, hello_payload,
+        "the real ClientHello still goes out byte for byte"
+    );
+}
+
+#[test]
+fn default_mss_keeps_a_small_fake_whole() {
+    let strategy = long_fake_tls();
+    let hello = generate::tls_client_hello(generate::ALLOWED_HOST, 1);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([
+            generate::tcp_packet(generate::HTTPS_PORT, 0, 0x02, b""),
+            hello,
+        ]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("fake"));
+
+    pipeline.run_next().expect("SYN");
+    let plan = match pipeline.run_next().expect("ClientHello is transformed") {
+        PipelineStep::Injected(plan) => plan,
+        other => panic!("expected an injected plan, got {other:?}"),
+    };
+    assert_eq!(
+        plan.fake_packets.len(),
+        1,
+        "the default 1460-byte MSS must leave the shipped-size fake alone"
+    );
+}
+
+#[test]
+fn a_syn_ack_mss_overrides_the_client_value() {
+    let strategy = long_fake_tls();
+    let hello = generate::tls_client_hello(generate::ALLOWED_HOST, 1);
+    let syn = tcp_packet_with_options(generate::HTTPS_PORT, 0, 0x02, b"", &[2, 4, 0x05, 0xb4]);
+    let syn_ack = inbound_syn_ack(1_000, &[2, 4, 0, 64]);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, syn_ack, hello]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("fake"));
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("SYN-ACK is forwarded");
+    let plan = match pipeline.run_next().expect("ClientHello is transformed") {
+        PipelineStep::Injected(plan) => plan,
+        other => panic!("expected an injected plan, got {other:?}"),
+    };
+    for fake in &plan.fake_packets {
+        assert!(
+            output_payload(fake).len() <= 64,
+            "the SYN-ACK MSS must bound the client's outbound segments"
+        );
+    }
+}
+
+#[test]
+fn a_segmentation_failure_falls_open_with_its_own_reason() {
+    let strategy = long_fake_tls();
+    let hello = generate::tls_client_hello(generate::ALLOWED_HOST, 1);
+    let expected = hello.clone();
+    // An MSS of 1 turns the ~130-byte fake into more than the 64-packet cap.
+    let syn = tcp_packet_with_options(generate::HTTPS_PORT, 0, 0x02, b"", &[2, 4, 0, 1]);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, hello]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("fake"));
+
+    pipeline.run_next().expect("SYN");
+    assert_eq!(
+        pipeline.run_next().expect("segmentation fails open"),
+        PipelineStep::Forwarded(expected.clone()),
+        "the captured packet is delivered unchanged"
+    );
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_SEGMENTATION), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(
+        metrics.counter(ADAPTER_FAIL_OPEN_METRIC),
+        1,
+        "the delivered fallback is counted as a typed fail-open"
+    );
+    assert_eq!(
+        pipeline.controller().reasons(),
+        vec![REASON_TRANSFORM_SEGMENTATION.to_owned()]
     );
 }
