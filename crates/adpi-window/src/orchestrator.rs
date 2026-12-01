@@ -2891,8 +2891,77 @@ mod tests {
     static FAILED_RESTORER_CALLS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    /// Set once the uninstall step runs, so the ordering restorer can prove
+    /// that the cleanup restore happened earlier.
+    #[cfg(feature = "live-mode")]
+    static UNINSTALL_SEEN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(feature = "live-mode")]
+    struct OrderWatchingCli {
+        inner: FakeCli,
+    }
+
+    #[cfg(feature = "live-mode")]
+    impl CliRunner for OrderWatchingCli {
+        fn run(&self, step: CliStep, timeout: Duration) -> Result<CliOutcome, CliError> {
+            if step == CliStep::Uninstall {
+                UNINSTALL_SEEN.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.run(step, timeout)
+        }
+    }
+
+    /// First restore must run before uninstall; the second observation runs
+    /// after it and is not checked.
+    #[cfg(feature = "live-mode")]
+    struct OrderAssertingRestorer;
+
+    #[cfg(feature = "live-mode")]
+    static ORDER_RESTORE_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(feature = "live-mode")]
+    impl StateRestorer for OrderAssertingRestorer {
+        fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+            let call = ORDER_RESTORE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                assert!(
+                    !UNINSTALL_SEEN.load(std::sync::atomic::Ordering::SeqCst),
+                    "the cleanup restore must run before uninstall"
+                );
+                return Ok(RestoreOutcome {
+                    service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                    action: RestoreAction::Delete,
+                    before: ServiceObservation {
+                        state: WindivertState::Running,
+                        start_type: crate::state::ServiceStartType::Manual,
+                        image_path: Some(
+                            r"C:\Program Files\AdaptiveDPI\WinDivert64.sys".to_owned(),
+                        ),
+                        raw_start_type: Some(3),
+                    },
+                    after: baseline.clone(),
+                    attempts: 1,
+                    error: None,
+                });
+            }
+            Ok(RestoreOutcome {
+                service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                action: RestoreAction::None,
+                before: baseline.clone(),
+                after: baseline.clone(),
+                attempts: 0,
+                error: None,
+            })
+        }
+    }
+
     #[cfg(feature = "live-mode")]
     const FAILED_RESTORER: FailedRestorer = FailedRestorer;
+
+    #[cfg(feature = "live-mode")]
+    const ORDER_ASSERTING_RESTORER: OrderAssertingRestorer = OrderAssertingRestorer;
 
     #[cfg(feature = "live-mode")]
     const CLEANUP_FAILING_RESTORER: CleanupFailingRestorer = CleanupFailingRestorer;
@@ -4718,6 +4787,52 @@ mod tests {
         assert!(
             failure.contains("WinDivert cleanup restore failed"),
             "unexpected failure: {failure}"
+        );
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn cleanup_restore_runs_before_uninstall() {
+        UNINSTALL_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
+        ORDER_RESTORE_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = OrderWatchingCli {
+            inner: FakeCli::ok(),
+        };
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &ORDER_ASSERTING_RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Pass);
+        assert!(
+            UNINSTALL_SEEN.load(std::sync::atomic::Ordering::SeqCst),
+            "the window must still uninstall"
         );
         let _ = fs::remove_dir_all(output);
     }

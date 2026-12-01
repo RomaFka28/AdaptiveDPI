@@ -1398,6 +1398,58 @@ fn runtime_policy_uses_the_allowlist_and_strategy_registry() {
 }
 
 #[test]
+fn shipped_config_builds_the_fake_tls_profile() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let service =
+        std::fs::read_to_string(root.join("config/service.toml")).expect("service.toml reads");
+    let domains =
+        std::fs::read_to_string(root.join("config/domains.toml")).expect("domains.toml reads");
+    let strategies = std::fs::read_to_string(root.join("config/strategies.toml"))
+        .expect("strategies.toml reads");
+    let bundle = ConfigBundle::from_toml_strs(&service, &domains, &strategies)
+        .expect("shipped configuration parses");
+    let policy = build_runtime_policy(&bundle).expect("shipped configuration builds");
+
+    let id = adpi_model::StrategyId::new("tls_fake_sni");
+    let strategy = policy
+        .pipeline
+        .strategy(&id)
+        .expect("the shipped fake TLS strategy is built");
+    match &strategy.profile {
+        adpi_strategies::StrategyProfile::FakeTls(profile) => {
+            assert_eq!(profile.ttl(), 8);
+            assert_eq!(profile.repeats(), 6);
+            assert_eq!(profile.seq_offset(), 1000);
+            assert_eq!(profile.split_at(), 1);
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+}
+
+#[test]
+fn fake_tls_optional_parameters_default_to_one_fake_without_split() {
+    const STRATEGY: &str = "version = 1
+
+[[strategies]]
+id = \"tls_fake_sni\"\nenabled = true\nrisk = \"medium\"\ncost = 20\n\n[strategies.parameters]\nfake_host = \"www.google.com\"\nttl = 8\n";
+    const DOMAIN: &str = "version = 1
+\n[[rules]]\npattern = \"discord.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_fake_sni\"]\n";
+    let bundle = ConfigBundle::from_toml_strs("version = 1\n", DOMAIN, STRATEGY)
+        .expect("minimal configuration parses");
+    let policy = build_runtime_policy(&bundle).expect("minimal configuration builds");
+    let id = adpi_model::StrategyId::new("tls_fake_sni");
+    let strategy = policy.pipeline.strategy(&id).expect("strategy is built");
+    match &strategy.profile {
+        adpi_strategies::StrategyProfile::FakeTls(profile) => {
+            assert_eq!(profile.repeats(), 1);
+            assert_eq!(profile.seq_offset(), 0);
+            assert_eq!(profile.split_at(), 0);
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+}
+
+#[test]
 fn runtime_policy_maps_limits_into_the_selector_and_budget() {
     let service = r#"version = 1
 

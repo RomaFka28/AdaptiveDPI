@@ -76,7 +76,8 @@ pub enum StrategyProfile {
     TlsRecordSplit(TlsRecordSplitProfile),
     /// TCP payload TLS ClientHello или HTTP request head делится по смещению.
     TcpSplit(TcpSplitProfile),
-    /// Добавляется синтетический ClientHello с impostor-меткой.
+    /// Добавляется синтетический ClientHello с impostor-меткой; профиль может
+    /// также фрагментировать настоящий ClientHello (`split_at != 0`).
     FakeTls(FakeTlsProfile),
 }
 

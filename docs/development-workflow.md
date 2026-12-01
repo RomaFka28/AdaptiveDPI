@@ -134,7 +134,9 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
   evidence under .superpowers/sdd/2026-11-29-windivert-data-path/live-evidence/.
 - DPI bypass: tls_fake_sni with repeats, a sequence offset behind the data and an
   optional split of the real ClientHello returns HTTP 200 for discord.com,
-  www.youtube.com and x.com on the test ISP. Plain tls_split does not bypass it.
+  www.youtube.com and x.com on the test ISP. Plain tls_split does not bypass these
+  three. github.com also returned 200, but it is reachable without any bypass, so
+  it is not evidence for the transform.
 - Open: UDP/QUIC is not filtered, the selector represents exact domains only, and
   adpi-cli uninstall still fails when the WinDivert driver is loaded (the live
   panel works around it by stopping the driver first).

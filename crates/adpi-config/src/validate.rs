@@ -372,8 +372,9 @@ const TLS_SPLIT_OFFSET_USEFUL_MAX: u64 = 1_442;
 /// Returns the documented `split_offset` boundary for one ordinary
 /// 1500-byte IPv4 frame; offsets above it are reported as possibly inert.
 ///
-/// `tls_split` subtracts the record header and its required tail; the other
-/// split profiles count from the TCP payload and use the payload boundary.
+/// `tls_split` and `tls_fake_sni` subtract the record header and its required
+/// tail; `http_host_split` counts from the TCP payload and uses the payload
+/// boundary.
 fn typical_split_offset_max(id: &str) -> u64 {
     if id == "tls_split" || id == "tls_fake_sni" {
         TLS_SPLIT_OFFSET_USEFUL_MAX
