@@ -630,7 +630,7 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
 `restore`, счётчики `counters`); отдельных текстовых логов окно не ведёт.
 Ручное восстановление WinDivert — только по таблице базлайнов ниже;
 безусловного `sc.exe start WinDivert` больше нет: для vanished/переуказанной
-службы или для window-created службы он не работает или вреден.
+службы или для window-created службы он не работает или вреден.
 
 | Базлайн pre-window | Ручное восстановление WinDivert |
 |---|---|
@@ -649,63 +649,3 @@ curl.exe -sS -m 10 -o NUL -w "%{http_code}" https://github.com/
    служба при базлайне `Absent` удаляется только после проверки пути образа.
 3. Убедиться, что probe не оставил процессов: в `evidence.pending.json`
    `counters.probe_exit_code` — 0, `probe_timed_out` — false,
-   `active_processes_at_close` — 0, `total_processes` — ≥ 1. Ненулевые
-   остатки — незавершённый rollback: окно уже выполнило kill-on-close;
-   новых ручных kill вне окна не требуется, факт фиксируется в поле `failure`.
-4. Выполнить `<RESTORE_COMMAND>` для zapret.
-5. `sc.exe query <ZAPRET_SERVICE>` — компонент снова работает.
-6. `ping -n 4 1.1.1.1` и HTTPS-проверка — сеть восстановлена.
-7. Убедиться, что production-фильтр не изменён: `git diff --exit-code -- config/`
-   не показывает изменений, а текущая строка фильтра совпадает с зафиксированной
-   до окна (строка фиксируется в журнале окна до T0 вместе с `window_id`). Внутри окна `cargo test` и `cargo build` не запускаются.
-8. Записать T1 UTC (`finished_unix_ms`), сработавший порог и выполненные команды
-   в поле `failure` / отчёт окна.
-
-Во время rollback запрещено: удалять чужой драйвер WinDivert, пересоздавать
-исчезнувшую службу, перезагружать машину, менять DNS/маршруты/registry/firewall,
-отключать Defender или Secure Boot, удалять конфигурацию zapret. Удаление
-window-created службы при базлайне `Absent` после проверки пути образа — часть
-процедуры выше, а не запрещённое действие.
-
-## 7. Post-check
-
-- `sc.exe query AdaptiveDPI` — `STOPPED`, автозапуск не включён.
-- `sc.exe query WinDivert` — состояние, тип запуска и путь образа совпадают
-  с `transitions[pre_window]` (для базлайна `Absent` служба отсутствует,
-  что совпадает с `transitions[restore]` и записью `restore`).
-- Probe не оставил процессов — по полям `evidence.final.json` (`counters`):
-  `probe_exit_code` равен 0, `probe_timed_out` — false,
-  `active_processes_at_close` — 0, `total_processes` — ≥ 1.
-- Запись `restore` в `evidence.final.json`: action `none`/`start`/`stop`
-  (чужой драйвер) или `delete` (базлайн `Absent`), `restore.after` равно
-  `transitions[pre_window]`, поле `failure` отсутствует.
-- `ping` и HTTPS проходят, записано время.
-- `git status --short` — без изменений `config/` и без новых бинарных файлов.
-- В `evidence.final.json` есть `window_id`, `started_unix_ms`/T0,
-  `finished_unix_ms`/T1 и пять переходов `transitions` с service `WinDivert`;
-  сетевые контрольные точки C0–C5 зафиксированы `ping`/HTTPS-проверками из §5.
-- В отчёте отдельно перечислены выполненные, пропущенные и отложенные шаги.
-
-## 8. Что окно доказывает и что нет
-
-Живое окно проверяет:
-
-- реальный install/start/stop/uninstall через `adpi-cli` и их JSON-отчёты;
-- привязку конвейера (`pipeline=attached`, `state=running`, `applied=true`)
-  и рост `pipeline.packets`+`pipeline.direct` между сэмплами;
-- один реальный probe в job object без оставшихся процессов;
-- возврат WinDivert в журналированное состояние: чужой драйвер — start/stop
-  без удаления чужих файлов; window-created служба при базлайне `Absent` —
-  stop+delete после проверки пути образа;
-- pass-артефакт только после завершённой очистки.
-
-Окно не доказывает:
-
-- обход конкретного DPI у провайдера;
-- корректность на пользовательском трафике;
-- отсутствие BSOD при длительной нагрузке (для этого нужен реальный soak;
-  mock synthetic accounting его не заменяет).
-
-Browser A/B не заменяет packet-level проверки. Если окно не согласовано,
-выполняется только mock synthetic accounting; driver-level performance/soak gate
-остаётся открытым.

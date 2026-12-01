@@ -24,10 +24,11 @@ serde_json.workspace = true
 name = "replay"
 path = "../../tests/replay/harness.rs"
 
-# Task 14 live scaffolding stays at the repository root next to the replay
-# harness. Three pure targets: site_matrix and browser_baseline parse the
-# four-site evidence matrix; mock_soak does not parse evidence at all. None of
-# them opens a browser, a socket or the kernel packet driver.
+# Live scaffolding stays at the repository root next to the replay harness.
+# site_matrix and browser_baseline parse the four-site evidence matrix;
+# journey_soak owns the Task 14 planner/validator/soak gate; mock_soak does not
+# parse evidence at all. None of them opens a browser, a socket or the kernel
+# packet driver unless an ignored live test runs behind its environment gates.
 [[test]]
 name = "live_site_matrix"
 path = "../../tests/live/site_matrix.rs"
@@ -35,6 +36,10 @@ path = "../../tests/live/site_matrix.rs"
 [[test]]
 name = "live_browser_baseline"
 path = "../../tests/live/browser_baseline.rs"
+
+[[test]]
+name = "live_journey_soak"
+path = "../../tests/live/journey_soak.rs"
 
 [[test]]
 name = "live_mock_soak"
