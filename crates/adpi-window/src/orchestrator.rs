@@ -2850,6 +2850,50 @@ mod tests {
     static CLEANUP_FAILING_CALLS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    /// Restorer that reports `Failed` although the observation equals the
+    /// baseline: the window must fail on its own instead of leaving it to
+    /// evidence validation.
+    #[cfg(feature = "live-mode")]
+    struct FailedRestorer;
+
+    #[cfg(feature = "live-mode")]
+    impl StateRestorer for FailedRestorer {
+        fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+            let first =
+                FAILED_RESTORER_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            if !first {
+                return Ok(RestoreOutcome {
+                    service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                    action: RestoreAction::None,
+                    before: baseline.clone(),
+                    after: baseline.clone(),
+                    attempts: 0,
+                    error: None,
+                });
+            }
+            Ok(RestoreOutcome {
+                service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+                action: RestoreAction::Failed,
+                before: ServiceObservation {
+                    state: WindivertState::Running,
+                    start_type: crate::state::ServiceStartType::Manual,
+                    image_path: Some(r"C:\Program Files\AdaptiveDPI\WinDivert64.sys".to_owned()),
+                    raw_start_type: Some(3),
+                },
+                after: baseline.clone(),
+                attempts: 1,
+                error: Some("the stop request failed".to_owned()),
+            })
+        }
+    }
+
+    #[cfg(feature = "live-mode")]
+    static FAILED_RESTORER_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(feature = "live-mode")]
+    const FAILED_RESTORER: FailedRestorer = FailedRestorer;
+
     #[cfg(feature = "live-mode")]
     const CLEANUP_FAILING_RESTORER: CleanupFailingRestorer = CleanupFailingRestorer;
 
@@ -4673,6 +4717,50 @@ mod tests {
         let failure = outcome.evidence.failure.as_deref().unwrap_or_default();
         assert!(
             failure.contains("WinDivert cleanup restore failed"),
+            "unexpected failure: {failure}"
+        );
+        let _ = fs::remove_dir_all(output);
+    }
+
+    #[cfg(feature = "live-mode")]
+    #[test]
+    fn a_failed_restore_with_a_matching_observation_fails_the_window() {
+        FAILED_RESTORER_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let output = output_dir();
+        let spec = spec(output.clone());
+        let cli = FakeCli::ok();
+        let probe = clean_probe();
+        let hasher = FixedHasher(HASH);
+        let state = SequenceState::from(vec![
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Absent),
+            Ok(WindivertState::Running),
+            Ok(WindivertState::Absent),
+        ]);
+        let elevation = FakeElevation(true);
+        let staging = PlainStaging;
+        let verifier = AcceptVerifier;
+        let status = FakeStatus::attached(&spec);
+        let ports = Ports {
+            hasher: &hasher,
+            state: &state,
+            adpi_state: &ABSENT_STATE,
+            elevation: &elevation,
+            verifier: &verifier,
+            cli: &cli,
+            probe: &probe,
+            status: &status,
+            restore: &FAILED_RESTORER,
+            record: &NO_RECORD,
+            clock: &WALL_CLOCK,
+            staging: &staging,
+            controller: &STUB_CONTROLLER,
+        };
+        let outcome = run_live(&spec, &ports, NONCE).expect("live");
+        assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+        let failure = outcome.evidence.failure.as_deref().unwrap_or_default();
+        assert!(
+            failure.contains("cleanup restore action 'failed'"),
             "unexpected failure: {failure}"
         );
         let _ = fs::remove_dir_all(output);

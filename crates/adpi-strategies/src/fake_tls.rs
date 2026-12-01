@@ -184,10 +184,10 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
     // an old duplicate (end at or below RCV.NXT) or a segment far outside the
     // window; both are discarded and never buffered. On a fresh connection
     // those sequence numbers were never sent, so safety comes from that check,
-    // not from an acknowledged range. The bound matters under u32 wrap: when
-    // the ISN is smaller than the offset the fake lands about 2^32 - behind
-    // ahead of RCV.NXT, which is still outside any legal window (at most 1 GB)
-    // because seq_offset <= 65535 << 2^31. The on-path equipment still parses
+    // not from an acknowledged range. Under u32 wrap the subtraction wraps,
+    // but TCP serial arithmetic still orders the result behind RCV.NXT (the
+    // distance stays far below 2^31 for seq_offset <= 65535), so the peer drops
+    // it as an old duplicate. The on-path equipment still parses
     // the ClientHello. The guarantee covers the first ClientHello of a flow; a
     // later ClientHello sent while earlier data is still unacknowledged is not
     // covered by it. Placing the fake in front of the data (an in-window hole)
