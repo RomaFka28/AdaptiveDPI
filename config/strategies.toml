@@ -28,8 +28,10 @@ risk = "medium"
 cost = 20
 
 [strategies.parameters]
-fake_host = "example.org"
-ttl = 3
+fake_host = "www.google.com"
+ttl = 8
+repeats = 6
+seq_offset = 1000
 
 [[strategies]]
 id = "http_host_split"
