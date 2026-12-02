@@ -167,11 +167,13 @@ pub struct InstallRecord {
     pub product_version: String,
     /// Registered SCM service name.
     pub service_name: String,
-    /// Per-install identifier written as the Event Log ownership marker.
+    /// Per-install identifier written into the Event Log source.
     ///
-    /// Uninstall deletes the Event Log source only when the registered marker
-    /// equals this value, so a source that another install or product created
-    /// is never removed.
+    /// The marker records which install created the source. Ownership is
+    /// proven by the registered message file naming this install's service
+    /// binary, so a stale marker from an earlier install of the same root can
+    /// still be adopted or removed. A source whose message file points
+    /// elsewhere is foreign and is never modified.
     pub install_id: String,
     /// Directory that holds the service binary.
     pub install_root: PathBuf,
@@ -513,18 +515,19 @@ pub trait InstallerHost: Send + Sync {
     fn write_owner_sid(&self, path: &Path, sid: &str) -> Result<(), ServiceControlError>;
     /// Registers the fixed AdaptiveDPI Event Log source for this install.
     ///
-    /// `install_id` is stored in the source as the ownership marker and must
-    /// be verified again by [InstallerHost::unregister_event_log]. The
-    /// implementation must create a new key only and never modify an existing
-    /// source; the message file is `install_root` joined with the service
-    /// binary name.
+    /// `install_id` is stored in the source as the install marker; the
+    /// message file is `install_root` joined with the service binary name.
+    /// A new key is created, and a leftover key is adopted only when its
+    /// message file already names this install's binary. Any other existing
+    /// source is refused, never modified.
     fn register_event_log(
         &self,
         install_root: &Path,
         install_id: &str,
     ) -> Result<(), ServiceControlError>;
-    /// Removes the AdaptiveDPI Event Log source only when both the marker and
-    /// the message file belong to this install.
+    /// Removes the AdaptiveDPI Event Log source only when its message file
+    /// names this install's service binary; a present marker is required but
+    /// may come from an earlier install of the same root.
     fn unregister_event_log(
         &self,
         install_root: &Path,
