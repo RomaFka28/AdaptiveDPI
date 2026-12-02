@@ -97,8 +97,8 @@ $env:ADPI_WINDIVERT_VERIFIER = 'C:\path\to\package\verify-windivert-package.ps1'
 
 Три файла в `%ProgramData%\AdaptiveDPI`:
 
-- `service.toml` — фильтр (IPv4/IPv6, TCP/UDP, порты), очередь, лимиты, breaker, опциональная секция `[quic]`.
-- `domains.toml` — правила доменов: точное имя, `*.suffix` и IPv4 CIDR. Неподдерживаемый шаблон отклоняется валидацией (`invalid_config`), а не превращается в direct. `skipped_rules` в status показывает правила, которые runtime не применил (например, allow без включённой стратегии или правило, удалённое собственными exclusions). Исключения важнее разрешений.
+- `service.toml` — фильтр (IPv4 TCP 80/443; IPv6 и UDP в MVP выключены, UDP/443 — только с полной секцией `[quic]`), очередь, лимиты, breaker.
+- `domains.toml` — правила доменов: точное имя, `*.suffix` и IPv4 CIDR. Неподдерживаемый шаблон отклоняется валидацией (`invalid_config`), а не превращается в direct. `skipped_rules` в status показывает записи, которые runtime не применил (например, allow-правило, снятое собственными exclusions, или причину по кандидату). Исключения важнее разрешений.
 - `strategies.toml` — каталог стратегий и их параметры.
 
 Параметры `tls_fake_sni` (плоская форма):
