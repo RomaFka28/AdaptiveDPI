@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use adpi_win::installer_windows::{
     create_secured_directory, event_log_source_matches, owner_sid_sddl, read_path_security,
-    require_new_event_log_key, set_dacl_sddl, validate_owner_sid_value, verify_owner_sid_file,
+    require_usable_event_log_key, set_dacl_sddl, validate_owner_sid_value, verify_owner_sid_file,
     write_owner_sid_file, PathSecurity, DATA_ROOT_SDDL, EVENT_LOG_MARKER_VALUE,
     EVENT_LOG_SOURCE_KEY, EVENT_LOG_SOURCE_SUBKEY, INSTALL_ROOT_SDDL, MAX_OWNER_SID_BYTES,
     REG_CREATED_NEW_KEY, REG_OPENED_EXISTING_KEY,
@@ -398,14 +398,32 @@ fn owner_sid_dacl_is_protected_when_applied() {
 }
 
 #[test]
-fn event_log_registration_accepts_only_a_new_key() {
-    require_new_event_log_key(REG_CREATED_NEW_KEY).expect("a newly created key is accepted");
+fn event_log_registration_accepts_new_and_own_existing_keys() {
+    let binary = Path::new(r"C:\Program Files\AdaptiveDPI\adpi-service.exe");
+    require_usable_event_log_key(REG_CREATED_NEW_KEY, None, binary)
+        .expect("a newly created key is accepted");
 
-    let error = require_new_event_log_key(REG_OPENED_EXISTING_KEY)
-        .expect_err("an existing key is never modified");
+    require_usable_event_log_key(
+        REG_OPENED_EXISTING_KEY,
+        Some(r"C:\Program Files\AdaptiveDPI\adpi-service.exe"),
+        binary,
+    )
+    .expect("a leftover source that points at this binary is adopted");
+
+    let error = require_usable_event_log_key(
+        REG_OPENED_EXISTING_KEY,
+        Some(r"C:\Program Files\Other\service.exe"),
+        binary,
+    )
+    .expect_err("a foreign source is never modified");
     assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
 
-    let error = require_new_event_log_key(0).expect_err("an unknown disposition is rejected");
+    let error = require_usable_event_log_key(REG_OPENED_EXISTING_KEY, None, binary)
+        .expect_err("an existing source without a message file is refused");
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+
+    let error = require_usable_event_log_key(0, None, binary)
+        .expect_err("an unknown disposition is rejected");
     assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
 }
 
@@ -422,9 +440,8 @@ fn event_log_ownership_requires_the_marker_and_message_file() {
     event_log_source_matches(&binary, install_id, &install_root, install_id)
         .expect("matching marker and message file are owned by this install");
 
-    let error = event_log_source_matches(&binary, "another-install", &install_root, install_id)
-        .expect_err("a different marker is not ours");
-    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    event_log_source_matches(&binary, "another-install", &install_root, install_id)
+        .expect("a stale marker from an earlier install of this root is still ours");
 
     let error = event_log_source_matches(
         r"C:\Program Files\Other\service.exe",
@@ -435,8 +452,12 @@ fn event_log_ownership_requires_the_marker_and_message_file() {
     .expect_err("a different message file is not ours");
     assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
 
-    let error = event_log_source_matches(&binary, "", &install_root, "")
-        .expect_err("an empty install id never matches");
+    let error = event_log_source_matches(&binary, "", &install_root, install_id)
+        .expect_err("a source without a marker is not ours");
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+
+    let error = event_log_source_matches(&binary, install_id, &install_root, "")
+        .expect_err("an empty expected id never matches");
     assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
 
     assert_eq!(EVENT_LOG_MARKER_VALUE, "AdpiInstallId");

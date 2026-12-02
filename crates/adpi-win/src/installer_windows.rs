@@ -818,22 +818,33 @@ fn read_windivert_image_path() -> Result<Option<String>, ServiceControlError> {
     Ok(value.ok())
 }
 
-/// Rejects every disposition except a newly created Event Log key.
+/// Accepts a new source or an existing source that already is this install.
 ///
-/// `RegCreateKeyExW` reports either a newly created key or an existing one;
-/// only the former may be modified. Checking the disposition instead of
-/// pre-opening the key closes the race between the existence check and the
-/// create.
+/// `RegCreateKeyExW` reports either a newly created key or an existing one.
+/// A leftover key from a previous install of the same root is adopted: its
+/// `EventMessageFile` still names this install's service binary, and refusing
+/// it would make a reinstall impossible after an interrupted uninstall. Any
+/// other existing source is foreign and is never modified.
 ///
 /// # Errors
 ///
-/// Returns [ServiceControlError::Io] for an existing key or an unexpected
-/// disposition.
-pub fn require_new_event_log_key(disposition: u32) -> Result<(), ServiceControlError> {
+/// Returns [ServiceControlError::Io] for an existing foreign source, a missing
+/// message file on an existing key, or an unexpected disposition.
+pub fn require_usable_event_log_key(
+    disposition: u32,
+    registered_message_file: Option<&str>,
+    expected_binary: &Path,
+) -> Result<(), ServiceControlError> {
     if disposition == REG_CREATED_NEW_KEY {
         return Ok(());
     }
     if disposition == REG_OPENED_EXISTING_KEY {
+        let ours = registered_message_file.is_some_and(|registered| {
+            registered.eq_ignore_ascii_case(&expected_binary.to_string_lossy())
+        });
+        if ours {
+            return Ok(());
+        }
         return Err(io_error(format!(
             "{EVENT_LOG_SOURCE_KEY} already exists; refusing to modify an existing Event Log source"
         )));
@@ -845,23 +856,25 @@ pub fn require_new_event_log_key(disposition: u32) -> Result<(), ServiceControlE
 
 /// Returns Ok only when a registered Event Log source belongs to this install.
 ///
-/// The marker must equal `install_id` exactly and the message file must be
-/// `install_root` joined with the service binary name. Both checks are
-/// case-insensitive only for the path, never for the marker.
+/// The message file is the ownership proof: it must be `install_root` joined
+/// with the service binary name. The marker must be present, but a stale
+/// marker from an earlier install of the same root is still ours — refusing it
+/// would leave a source behind that blocks every later install. A different
+/// message file is a foreign source and is never deleted.
 ///
 /// # Errors
 ///
-/// Returns [ServiceControlError::Io] when the marker or the message file
-/// belongs to another install or product.
+/// Returns [ServiceControlError::Io] when the source has no marker, the
+/// expected id is empty, or the message file belongs to another install.
 pub fn event_log_source_matches(
     registered_message_file: &str,
     registered_marker: &str,
     install_root: &Path,
     install_id: &str,
 ) -> Result<(), ServiceControlError> {
-    if install_id.is_empty() || registered_marker != install_id {
+    if install_id.is_empty() || registered_marker.is_empty() {
         return Err(io_error(format!(
-            "{EVENT_LOG_SOURCE_KEY} carries a different install marker; refusing to delete it"
+            "{EVENT_LOG_SOURCE_KEY} carries no install marker; refusing to delete it"
         )));
     }
     let expected = install_root.join(SERVICE_BINARY_FILE);
@@ -906,7 +919,15 @@ fn register_event_log_source(
         return Err(registry_error("RegCreateKeyExW", created));
     }
     let guard = KeyGuard(key);
-    require_new_event_log_key(disposition)?;
+    // An existing key is adopted only when it already points at this
+    // install's binary; a foreign source is refused before any write.
+    let existing_message = if disposition == REG_OPENED_EXISTING_KEY {
+        Some(registry_string(key, EVENT_MESSAGE_FILE_VALUE)?)
+    } else {
+        None
+    };
+    require_usable_event_log_key(disposition, existing_message.as_deref(), &binary)?;
+    let created_new = disposition == REG_CREATED_NEW_KEY;
 
     // The marker goes first: a partial registration is then still provably
     // owned by this install and rollback can delete it.
@@ -917,9 +938,12 @@ fn register_event_log_source(
         .and_then(|()| set_registry_dword(key, TYPES_SUPPORTED_VALUE, EVENT_LOG_TYPES));
     if let Err(error) = result {
         drop(guard);
-        // This call created the key, so deleting it cannot remove a foreign
-        // source.
-        let _ = delete_event_log_key();
+        // Only a key this call created may be rolled back; an adopted source
+        // stays, and the next uninstall still recognises it by its message
+        // file.
+        if created_new {
+            let _ = delete_event_log_key();
+        }
         return Err(error);
     }
     Ok(())
