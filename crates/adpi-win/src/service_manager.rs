@@ -75,6 +75,13 @@ pub enum ServiceControlError {
     StartTimeout(ServiceState),
     /// Служба не дошла до [`ServiceState::Stopped`] за отведённое время.
     StopTimeout(ServiceState),
+    /// The service object stayed registered after a successful delete.
+    ///
+    /// `DeleteService` only marks the object for deletion; it disappears once
+    /// the last handle closes. Deleting files while it is still visible would
+    /// leave a registered service without a binary and make the next install
+    /// fail with `AlreadyInstalled`.
+    DeleteTimeout,
     /// Ошибка файловой системы или ввода-вывода.
     Io(String),
     /// Ошибка SCM API.
@@ -107,6 +114,9 @@ impl fmt::Display for ServiceControlError {
                     f,
                     "service did not reach Stopped; current state is {actual:?}"
                 )
+            }
+            Self::DeleteTimeout => {
+                f.write_str("the service stayed registered after delete; retry the uninstall")
             }
             Self::Io(message) => write!(f, "I/O error: {message}"),
             Self::Scm(message) => write!(f, "service control manager error: {message}"),

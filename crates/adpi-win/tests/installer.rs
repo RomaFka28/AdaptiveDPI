@@ -88,6 +88,10 @@ enum Stage {
 struct FakeScm {
     elevated: bool,
     state: Mutex<ServiceState>,
+    /// How many queries still see the object after delete, like SCM does while
+    /// the marked-for-deletion service has open handles.
+    delete_lag: Mutex<usize>,
+    pending_delete: Mutex<usize>,
     fail_create: bool,
     fail_stop: bool,
     calls: Arc<Mutex<Vec<String>>>,
@@ -98,6 +102,8 @@ impl FakeScm {
         Self {
             elevated,
             state: Mutex::new(state),
+            delete_lag: Mutex::new(0),
+            pending_delete: Mutex::new(0),
             fail_create: false,
             fail_stop: false,
             calls,
@@ -106,6 +112,10 @@ impl FakeScm {
 
     fn set_state(&self, state: ServiceState) {
         *self.state.lock().expect("state lock") = state;
+    }
+
+    fn set_delete_lag(&self, lag: usize) {
+        *self.delete_lag.lock().expect("lag lock") = lag;
     }
 }
 
@@ -120,6 +130,15 @@ impl Scm for FakeScm {
 
     fn query(&self) -> Result<ServiceState, ServiceControlError> {
         self.calls.lock().expect("call log").push("query".into());
+        let mut pending = self.pending_delete.lock().expect("pending lock");
+        if *pending > 0 {
+            *pending -= 1;
+            if *pending == 0 {
+                *self.state.lock().expect("state lock") = ServiceState::NotInstalled;
+                return Err(ServiceControlError::NotFound);
+            }
+            return Ok(*self.state.lock().expect("state lock"));
+        }
         let state = *self.state.lock().expect("state lock");
         if state == ServiceState::NotInstalled {
             Err(ServiceControlError::NotFound)
@@ -164,7 +183,12 @@ impl Scm for FakeScm {
         if *state == ServiceState::NotInstalled {
             return Err(ServiceControlError::NotFound);
         }
-        *state = ServiceState::NotInstalled;
+        let lag = *self.delete_lag.lock().expect("lag lock");
+        if lag == 0 {
+            *state = ServiceState::NotInstalled;
+        } else {
+            *self.pending_delete.lock().expect("pending lock") = lag;
+        }
         Ok(())
     }
 }
@@ -1100,6 +1124,38 @@ fn uninstall_stops_before_delete() {
         .position(|call| call == "delete")
         .expect("the service is deleted");
     assert!(stop < delete, "stop precedes delete: {calls:?}");
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_waits_for_the_deleted_service_object_to_disappear() {
+    let fixture = Fixture::new("uninstall-delete-lag");
+    let mut host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    host.scm_mut().set_state(ServiceState::Running);
+    // SCM keeps a deleted service visible while handles stay open; the files
+    // must not be removed in that window.
+    host.scm_mut().set_delete_lag(2);
+    host.clear_calls();
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("uninstall waits for the service object to disappear");
+
+    let calls = host.calls();
+    let delete = calls
+        .iter()
+        .position(|call| call == "delete")
+        .expect("the service is deleted");
+    let queries_after_delete = calls[delete..]
+        .iter()
+        .filter(|call| *call == "query")
+        .count();
+    assert!(
+        queries_after_delete >= 2,
+        "delete is followed by polls until the object is gone: {calls:?}"
+    );
     assert!(!fixture.install_root().exists());
     assert!(!fixture.data_root().exists());
 }

@@ -379,6 +379,28 @@ fn wait_for_windivert_stopped(
     }
 }
 
+/// Polls SCM until the service object deleted above is gone.
+///
+/// `DeleteService` marks the object for deletion; the SCM removes it once the
+/// last handle to it closes, which can happen a moment after the stop. Files
+/// must not be removed while the object is still visible: a following install
+/// would report `AlreadyInstalled` for a service whose binary is already gone.
+fn wait_for_service_deleted(scm: &dyn Scm, timeout: Duration) -> Result<(), ServiceControlError> {
+    let started = Instant::now();
+    loop {
+        match scm.query() {
+            Ok(ServiceState::NotInstalled) | Err(ServiceControlError::NotFound) => return Ok(()),
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            return Err(ServiceControlError::DeleteTimeout);
+        }
+        std::thread::sleep(SERVICE_POLL_INTERVAL.min(timeout.saturating_sub(elapsed)));
+    }
+}
+
 /// Returns true when a driver `ImagePath` names exactly
 /// `install_root\WinDivert64.sys`.
 ///
@@ -718,6 +740,7 @@ impl<'a> Installer<'a> {
                 ServiceControl::new(self.host.scm()).stop(SERVICE_WAIT_TIMEOUT)?;
             }
             self.host.scm().delete()?;
+            wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
         }
 
         // The driver must be unloaded before WinDivert64.sys is deleted; the
@@ -1522,6 +1545,74 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    /// SCM double that keeps a deleted service visible for a few queries,
+    /// like the real SCM does while the marked object still has handles.
+    struct LaggingScm {
+        remaining: std::sync::Mutex<usize>,
+        queries: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LaggingScm {
+        fn new(remaining: usize) -> Self {
+            Self {
+                remaining: std::sync::Mutex::new(remaining),
+                queries: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Scm for LaggingScm {
+        fn is_elevated(&self) -> Result<bool, ServiceControlError> {
+            Ok(true)
+        }
+
+        fn query(&self) -> Result<ServiceState, ServiceControlError> {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            let mut remaining = self.remaining.lock().expect("lag lock");
+            if *remaining == 0 {
+                return Err(ServiceControlError::NotFound);
+            }
+            *remaining -= 1;
+            if *remaining == 0 {
+                return Err(ServiceControlError::NotFound);
+            }
+            Ok(ServiceState::Stopped)
+        }
+
+        fn create(&self, _executable_path: &Path) -> Result<(), ServiceControlError> {
+            Ok(())
+        }
+
+        fn start(&self) -> Result<(), ServiceControlError> {
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), ServiceControlError> {
+            Ok(())
+        }
+
+        fn delete(&self) -> Result<(), ServiceControlError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wait_for_service_deleted_polls_until_scm_forgets_the_object() {
+        let scm = LaggingScm::new(2);
+        wait_for_service_deleted(&scm, Duration::from_secs(1))
+            .expect("the object disappears after two polls");
+        assert_eq!(scm.queries.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn wait_for_service_deleted_times_out_while_the_object_stays_visible() {
+        let scm = LaggingScm::new(usize::MAX);
+        let error = wait_for_service_deleted(&scm, Duration::from_millis(20))
+            .expect_err("a stuck service object must fail closed");
+        assert!(matches!(error, ServiceControlError::DeleteTimeout));
+        assert!(scm.queries.load(Ordering::SeqCst) >= 1);
     }
 
     fn sample_record(install_root: &Path, data_root: &Path) -> InstallRecord {
