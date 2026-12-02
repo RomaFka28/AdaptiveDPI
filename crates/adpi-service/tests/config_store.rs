@@ -732,6 +732,96 @@ fn valid_apply_increments_version_and_replaces_the_domain_view() {
 
 #[cfg(windows)]
 #[test]
+fn a_reordered_port_list_does_not_ask_for_a_restart() {
+    let directory = TestDir::new("capture-port-order");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The filter builder sorts and deduplicates ports, so the same set in a
+    // different order produces the same WinDivert string and no restart.
+    let reordered = "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = false\nquic = false\nports = [443, 80]\n";
+    let candidate = directory.sources_with_service("reordered", reordered, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the reordered candidate applies");
+
+    assert_eq!(
+        response["warnings"],
+        json!([]),
+        "the same port set in another order is not a capture change: {}",
+        response["warnings"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn changing_only_the_quic_fake_profile_does_not_ask_for_a_restart() {
+    let directory = TestDir::new("capture-fake-profile");
+    let store = directory.store("active", INITIAL_DOMAINS);
+    let first = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    first
+        .attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let enabled = directory.sources_with_service("enabled", QUIC_SERVICE, APPLIED_DOMAINS);
+    apply(&first, &enabled).expect("enabling QUIC applies");
+
+    // A restart reopens the adapter; afterwards only fake parameters change,
+    // and those are hot-swapped without touching the filter.
+    let restarted = ServiceApp::new(None).with_config_store(store);
+    let (owner, _status) = OpenOwner::new();
+    restarted
+        .attach_owned_data_path(Box::new(owner))
+        .expect("a restarted data path attaches");
+
+    let other_ttl = QUIC_SERVICE.replace(
+        "fake_host = \"www.google.com\"",
+        "fake_host = \"www.google.com\"\nttl = 4",
+    );
+    let candidate = directory.sources_with_service("other-ttl", &other_ttl, SECOND_APPLIED_DOMAINS);
+    let response = apply(&restarted, &candidate).expect("the fake profile change applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("capture.restart_required")),
+        "fake Initial parameters are hot-swappable: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_rejected_attach_keeps_the_open_capture_signature() {
+    let directory = TestDir::new("capture-rejected-attach");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let rejected = app.attach_control_only(Arc::new(OpenStatus::new()));
+    assert!(
+        rejected.is_err(),
+        "a second attach while an owner is live must be rejected"
+    );
+
+    // The rejected attach must not clear the signature of the live adapter, so
+    // the next capture change still warns.
+    let candidate = directory.sources_with_service("quic", QUIC_SERVICE, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the QUIC candidate applies");
+    assert!(
+        response["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings
+                .iter()
+                .any(|warning| warning["code"] == json!("capture.restart_required"))),
+        "capture is still the pre-restart filter: {}",
+        response["warnings"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn a_capture_filter_change_warns_that_a_restart_is_required() {
     let directory = TestDir::new("capture-restart");
     let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));

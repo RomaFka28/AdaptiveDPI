@@ -973,7 +973,8 @@ struct CaptureFilterSignature {
     ports: Vec<u16>,
     /// Full QUIC opt-in; the raw udp/quic flags alone widen nothing.
     quic: bool,
-    /// Effective WinDivert queue length (max(1) at open).
+    /// Configured queue capacity (at least 1); the adapter clamps it to the
+    /// driver range when it opens.
     queue_capacity: u32,
 }
 
@@ -2023,7 +2024,7 @@ impl App for ServiceApp {
                 if restart_required {
                     warnings.push(ConfigWarning::new(
                         CAPTURE_FILTER_RESTART_REQUIRED,
-                        "capture filter settings changed; restart the service so the WinDivert filter is rebuilt",
+                        "capture settings changed; restart the service so the WinDivert filter and queue are rebuilt",
                     ));
                 }
                 let mut response = json!({
