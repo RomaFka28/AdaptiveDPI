@@ -185,6 +185,8 @@ WinDivert по умолчанию удаляет перехваченный па
 - `pipeline.fast_direct` — пакеты «осевшего» потока после лимита `max_data_packets`, обработанные без классификации и преобразования; счётчик растёт до доставки, поэтому неудачная отправка тоже учтена;
 - `pipeline.fail_open.segmentation` — план не удалось уложить в MSS потока, пакет ушёл direct;
 - `pipeline.udp.captured`, `pipeline.udp.initial`, `pipeline.udp.transformed`, `pipeline.udp.fake_sent`, `pipeline.udp.fail_open` — opt-in QUIC-контур: захват, распознанный Initial, пары fake+оригинал, отправленные фейки и попытки уйти direct; `fail_open` растёт до direct-retry, поэтому может сочетаться с уже отправленным fake-бурстом.
+- `pipeline.udp.reassembled` — SNI собран из CRYPTO-фрагментов нескольких Initial (Chrome дробит ClientHello); fake отправляется на датаграмме, которая завершает имя.
+- `pipeline.udp.no_sni`, `pipeline.udp.not_allowed`, `pipeline.udp.fake_empty` — причины, по которым Initial остался direct: имя не найдено в доступном префиксе, домен вне allowlist, fake не собрался.
 
 Аудит-записи получают `timestamp_ms` из wall clock. Значение `0` — существующий
 sentinel «время неизвестно»: pipeline пишет его, когда clock паникует, вместо

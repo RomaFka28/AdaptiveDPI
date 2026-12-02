@@ -761,6 +761,30 @@ fn the_byte_budget_is_enforced() {
 }
 
 #[test]
+fn the_flow_memory_resets_after_sixty_seconds_of_idle() {
+    let packet = quic_capture("blocked.example");
+    let config = quic_config("blocked.example", 3, 2);
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(vec![packet.clone(), packet]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("first packet is processed");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+
+    clock.advance(Duration::from_secs(61));
+    pipeline.run_next().expect("second packet is processed");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 4);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+}
+
+#[test]
 fn the_original_datagram_is_never_mutated() {
     let packet = quic_capture("blocked.example");
     let original_bytes = packet.bytes.clone();
