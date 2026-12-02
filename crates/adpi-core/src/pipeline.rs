@@ -305,7 +305,22 @@ impl PendingHandshake {
 }
 
 /// Outcome of inspecting one captured UDP datagram for QUIC handling.
-enum QuicOutcome {
+struct QuicOutcome {
+    kind: QuicKind,
+    /// The SNI was assembled from more than one Initial datagram.
+    reassembled: bool,
+}
+
+impl QuicOutcome {
+    fn simple(kind: QuicKind) -> Self {
+        Self {
+            kind,
+            reassembled: false,
+        }
+    }
+}
+
+enum QuicKind {
     /// The datagram is not a decryptable QUIC v1 Initial.
     NotInitial,
     /// A decrypted Initial without a usable SNI.
@@ -316,9 +331,7 @@ enum QuicOutcome {
     FakeEmpty,
     /// An allowlisted SNI with ready fake datagrams.
     Fakes(Vec<OutPacket>),
-    /// The SNI was assembled from several datagrams; fakes are ready.
-    Reassembled(Vec<OutPacket>),
-    /// This flow already received its reassembled fake; stay direct.
+    /// This flow already sent its fake; stay direct.
     Faked,
 }
 
@@ -1707,39 +1720,38 @@ where
         packet: PacketRecord,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         self.increment(METRIC_UDP_CAPTURED, 1);
-        let fakes = match self.quic_outcome(&packet) {
-            QuicOutcome::NotInitial => {
+        let outcome = self.quic_outcome(&packet);
+        if outcome.reassembled {
+            self.increment(METRIC_UDP_REASSEMBLED, 1);
+        }
+        let fakes = match outcome.kind {
+            QuicKind::NotInitial => {
                 self.increment(METRIC_UDP_FAIL_OPEN, 1);
                 return self.forward(packet);
             }
-            QuicOutcome::NoSni => {
+            QuicKind::NoSni => {
                 self.increment(METRIC_UDP_INITIAL, 1);
                 self.increment(METRIC_UDP_NO_SNI, 1);
                 self.increment(METRIC_UDP_FAIL_OPEN, 1);
                 return self.forward(packet);
             }
-            QuicOutcome::NotAllowed => {
+            QuicKind::NotAllowed => {
                 self.increment(METRIC_UDP_INITIAL, 1);
                 self.increment(METRIC_UDP_NOT_ALLOWED, 1);
                 self.increment(METRIC_UDP_FAIL_OPEN, 1);
                 return self.forward(packet);
             }
-            QuicOutcome::FakeEmpty => {
+            QuicKind::FakeEmpty => {
                 self.increment(METRIC_UDP_INITIAL, 1);
                 self.increment(METRIC_UDP_FAKE_EMPTY, 1);
                 self.increment(METRIC_UDP_FAIL_OPEN, 1);
                 return self.forward(packet);
             }
-            QuicOutcome::Fakes(fakes) => {
+            QuicKind::Fakes(fakes) => {
                 self.increment(METRIC_UDP_INITIAL, 1);
                 fakes
             }
-            QuicOutcome::Reassembled(fakes) => {
-                self.increment(METRIC_UDP_INITIAL, 1);
-                self.increment(METRIC_UDP_REASSEMBLED, 1);
-                fakes
-            }
-            QuicOutcome::Faked => {
+            QuicKind::Faked => {
                 self.increment(METRIC_UDP_INITIAL, 1);
                 self.increment(METRIC_UDP_FAIL_OPEN, 1);
                 return self.forward(packet);
@@ -1776,33 +1788,33 @@ where
     /// never modified.
     fn quic_outcome(&mut self, packet: &PacketRecord) -> QuicOutcome {
         let Some(config) = self.config.quic.clone() else {
-            return QuicOutcome::NotInitial;
+            return QuicOutcome::simple(QuicKind::NotInitial);
         };
         let Ok(view) = PacketView::parse(&packet.bytes, &packet.addr) else {
-            return QuicOutcome::NotInitial;
+            return QuicOutcome::simple(QuicKind::NotInitial);
         };
         let Some(datagram) = view.udp() else {
-            return QuicOutcome::NotInitial;
+            return QuicOutcome::simple(QuicKind::NotInitial);
         };
         if datagram.payload.len() < QUIC_INITIAL_MIN_DATAGRAM_LEN {
-            return QuicOutcome::NotInitial;
+            return QuicOutcome::simple(QuicKind::NotInitial);
         }
         let Ok(initial) = parse_quic_initial(datagram.payload) else {
-            return QuicOutcome::NotInitial;
+            return QuicOutcome::simple(QuicKind::NotInitial);
         };
         if let Some(sni) = initial.sni.as_deref() {
             let Some(now) = self.clock_now() else {
-                return QuicOutcome::NoSni;
+                return QuicOutcome::simple(QuicKind::NoSni);
             };
             let key = view.flow_key();
-            let Some(flow) = self.quic_flow(key, now) else {
-                return QuicOutcome::NoSni;
-            };
-            if flow.faked {
-                return QuicOutcome::Faked;
+            // A full reassembly map must not cost the fake: without an entry
+            // the flow simply cannot deduplicate its retransmissions.
+            let already_faked = self.quic_flow(key, now).is_some_and(|flow| flow.faked);
+            if already_faked {
+                return QuicOutcome::simple(QuicKind::Faked);
             }
             let outcome = Self::quic_decision(&config, &view, sni);
-            if matches!(outcome, QuicOutcome::Fakes(_)) {
+            if matches!(outcome.kind, QuicKind::Fakes(_)) {
                 if let Some(flow) = self.quic_flows.get_mut(&key) {
                     flow.faked = true;
                 }
@@ -1813,28 +1825,30 @@ where
         // often in a fragment that does not start at offset zero. Buffer the
         // fragments per flow and retry the name on every datagram.
         let Some(now) = self.clock_now() else {
-            return QuicOutcome::NoSni;
+            return QuicOutcome::simple(QuicKind::NoSni);
         };
         let key = view.flow_key();
         let Some(entry) = self.quic_flow(key, now) else {
-            return QuicOutcome::NoSni;
+            return QuicOutcome::simple(QuicKind::NoSni);
         };
         for fragment in &initial.crypto {
             entry.insert(fragment);
         }
         if entry.faked {
-            return QuicOutcome::Faked;
+            return QuicOutcome::simple(QuicKind::Faked);
         }
         let prefix = entry.prefix();
         let Some(sni) = extract_sni_from_partial_handshake(&prefix) else {
-            return QuicOutcome::NoSni;
+            return QuicOutcome::simple(QuicKind::NoSni);
         };
-        let outcome = Self::quic_decision(&config, &view, sni);
-        if let QuicOutcome::Fakes(fakes) = outcome {
+        let mut outcome = Self::quic_decision(&config, &view, sni);
+        // The name came from more than one datagram, whatever the allowlist
+        // or the fake builder decide next.
+        outcome.reassembled = true;
+        if matches!(outcome.kind, QuicKind::Fakes(_)) {
             if let Some(flow) = self.quic_flows.get_mut(&key) {
                 flow.faked = true;
             }
-            return QuicOutcome::Reassembled(fakes);
         }
         outcome
     }
@@ -1876,16 +1890,16 @@ where
         sni: &str,
     ) -> QuicOutcome {
         let Ok(domain) = DomainName::parse(sni) else {
-            return QuicOutcome::NoSni;
+            return QuicOutcome::simple(QuicKind::NoSni);
         };
         if config.allowlist.candidates_for(&domain).is_none() {
-            return QuicOutcome::NotAllowed;
+            return QuicOutcome::simple(QuicKind::NotAllowed);
         }
         let fakes = quic_fake::fake_initial(view, &config.fake);
         if fakes.is_empty() {
-            return QuicOutcome::FakeEmpty;
+            return QuicOutcome::simple(QuicKind::FakeEmpty);
         }
-        QuicOutcome::Fakes(fakes)
+        QuicOutcome::simple(QuicKind::Fakes(fakes))
     }
 
     /// Наблюдает только TLS-поток, который может быть собран из фрагментов.

@@ -576,7 +576,9 @@ fn a_reassembled_domain_outside_the_allowlist_stays_direct() {
     pipeline.run_next().expect("middle");
 
     assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
-    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+    // The name was assembled across datagrams even though the allowlist
+    // rejected it, so the diagnostic still records the reassembly.
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
     assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
 }
 
@@ -782,6 +784,112 @@ fn the_flow_memory_resets_after_sixty_seconds_of_idle() {
     pipeline.run_next().expect("second packet is processed");
     assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 4);
     assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+}
+
+#[test]
+fn a_reassembled_flow_does_not_repeat_the_fake() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![first, second.clone(), second],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    pipeline.run_next().expect("middle completes the prefix");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    pipeline.run_next().expect("retransmitted middle");
+
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        2,
+        "the reassembled path keeps one fake per flow"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 3);
+}
+
+#[test]
+fn a_full_map_still_sends_the_direct_sni_fake() {
+    let hello = client_hello("blocked.example", 40);
+    let middle = initial_with_fragments(&[(70, &hello[70..118])]);
+    let mut packets = Vec::new();
+    for index in 0..256u16 {
+        packets.push(udp_packet_from(40_000 + index, QUIC_PORT, &middle));
+    }
+    let direct = quic_capture("blocked.example");
+    packets.push(direct);
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        packets,
+        FakePacketSink::new(),
+    );
+
+    for _ in 0..257 {
+        pipeline.run_next().expect("budget datagrams");
+    }
+
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 256);
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        2,
+        "a full reassembly map must not cost the direct-SNI fake"
+    );
+}
+
+#[test]
+fn slots_are_reclaimed_after_the_flow_ttl() {
+    let hello = client_hello("blocked.example", 40);
+    let middle = initial_with_fragments(&[(70, &hello[70..118])]);
+    let start = initial_with_fragments(&[(0, &hello[..70]), (118, &hello[118..])]);
+    let mut packets = Vec::new();
+    for index in 0..256u16 {
+        packets.push(udp_packet_from(40_000 + index, QUIC_PORT, &middle));
+    }
+    // A new flow after the idle gap must find a freed slot and complete.
+    packets.push(udp_packet_from(41_000, QUIC_PORT, &middle));
+    packets.push(udp_packet_from(41_000, QUIC_PORT, &start));
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("blocked.example", 3, 1),
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    for _ in 0..256 {
+        pipeline.run_next().expect("filler middles");
+    }
+    clock.advance(Duration::from_secs(61));
+    pipeline.run_next().expect("new flow middle");
+    pipeline.run_next().expect("new flow start");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+}
+
+#[test]
+fn fragments_survive_one_second_of_idle() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("blocked.example", 3, 1),
+        FakePacketSource::new(vec![first, second]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    clock.advance(Duration::from_secs(1));
+    pipeline.run_next().expect("middle within the fragment ttl");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
 }
 
 #[test]
