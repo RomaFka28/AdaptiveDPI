@@ -131,10 +131,16 @@ pub fn extract_sni_from_partial_handshake(message: &[u8]) -> Option<&str> {
         return None;
     }
     // QUIC CRYPTO data spans several Initial datagrams, so the first one
-    // carries only a prefix of the ClientHello. The declared handshake and
-    // extension lengths are upper bounds here: parsing stops at the first
-    // incomplete field, and every read stays bounds-checked.
-    let body = message.get(HANDSHAKE_HEADER_LEN..)?;
+    // carries only a prefix of the ClientHello. The declared length is an
+    // upper bound: the body is capped by it, so bytes past the declared
+    // ClientHello never contribute an SNI, while an incomplete body stops the
+    // parse instead of failing it.
+    let declared = message.get(1..HANDSHAKE_HEADER_LEN).map(|bytes| {
+        (usize::from(bytes[0]) << 16) | (usize::from(bytes[1]) << 8) | usize::from(bytes[2])
+    })?;
+    let available = message.len().saturating_sub(HANDSHAKE_HEADER_LEN);
+    let body_end = HANDSHAKE_HEADER_LEN.checked_add(declared.min(available))?;
+    let body = message.get(HANDSHAKE_HEADER_LEN..body_end)?;
     let mut hello = Cursor::new(body);
     hello.skip(2).ok()?;
     hello.skip(CLIENT_RANDOM_LEN).ok()?;

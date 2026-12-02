@@ -344,6 +344,120 @@ fn truncated_client_hello(host: &str) -> Vec<u8> {
     message
 }
 
+/// Writes a two-byte QUIC variable-length integer (values below 16384).
+fn write_short_varint(buffer: &mut Vec<u8>, value: usize) {
+    assert!(value < 16_384);
+    buffer.push(0x40 | ((value >> 8) as u8 & 0x3f));
+    buffer.push(value as u8);
+}
+
+/// Builds a client Initial datagram carrying one CRYPTO frame with the payload.
+fn client_initial(connection_id: &[u8], payload: &[u8], datagram_len: usize) -> Vec<u8> {
+    let (keys, _) = quic_v1_initial_keys(connection_id);
+    let packet_number = 2u64;
+    let packet_number_len = 4usize;
+
+    let mut header = vec![0xc3, 0x00, 0x00, 0x00, 0x01];
+    header.push(connection_id.len() as u8);
+    header.extend_from_slice(connection_id);
+    header.push(0); // source connection id length
+    header.push(0); // token length
+
+    // The length field is two bytes for values in 64..16384.
+    let plaintext_len = datagram_len - header.len() - 2 - packet_number_len - 16;
+    let ciphertext_len = plaintext_len + 16;
+    write_short_varint(&mut header, packet_number_len + ciphertext_len);
+    let packet_number_offset = header.len();
+    header.extend_from_slice(&packet_number.to_be_bytes()[4..]);
+
+    let mut plaintext = vec![0x06, 0x00];
+    write_short_varint(&mut plaintext, payload.len());
+    plaintext.extend_from_slice(payload);
+    plaintext.resize(plaintext_len, 0x00);
+
+    let nonce = quic_nonce(&keys.iv, packet_number);
+    let ciphertext = aes128_gcm_seal(&keys.key, &nonce, &header, &plaintext);
+    let mut datagram = header;
+    datagram.extend_from_slice(&ciphertext);
+
+    let sample: [u8; 16] = datagram[packet_number_offset + 4..packet_number_offset + 20]
+        .try_into()
+        .expect("sample is present");
+    let mask = aes128_header_protection_mask(&keys.hp, &sample);
+    datagram[0] ^= mask[0] & 0x0f;
+    for index in 0..packet_number_len {
+        datagram[packet_number_offset + index] ^= mask[1 + index];
+    }
+    datagram
+}
+
+#[test]
+fn an_encrypted_initial_with_a_partial_client_hello_yields_the_sni() {
+    let connection_id = hex("8394c8f03e515708");
+    let client_hello = truncated_client_hello("rr1---sn-example.googlevideo.com");
+    let datagram = client_initial(&connection_id, &client_hello, 1200);
+
+    let initial = parse_quic_initial(&datagram).expect("the Initial parses");
+    assert_eq!(
+        initial.sni.as_deref(),
+        Some("rr1---sn-example.googlevideo.com"),
+        "the first Initial carries only a prefix, but the SNI is inside it"
+    );
+}
+
+fn server_name_extension(host: &[u8]) -> Vec<u8> {
+    let mut list = vec![0u8];
+    list.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    list.extend_from_slice(host);
+    let mut data = Vec::new();
+    data.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    data.extend_from_slice(&list);
+    let mut extension = Vec::new();
+    extension.extend_from_slice(&[0x00, 0x00]);
+    extension.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    extension.extend_from_slice(&data);
+    extension
+}
+
+fn handshake_with_extensions(extensions: &[u8]) -> Vec<u8> {
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x42; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(extensions);
+    let mut message = vec![0x01];
+    let declared = (body.len() + 512) as u32;
+    message.extend_from_slice(&declared.to_be_bytes()[1..]);
+    message.extend_from_slice(&body);
+    message
+}
+
+#[test]
+fn the_sni_is_found_after_another_complete_extension() {
+    let mut extensions = vec![0x00, 0x15, 0x00, 0x02, 0x00, 0x00];
+    extensions.extend_from_slice(&server_name_extension(b"example.org"));
+    let message = handshake_with_extensions(&extensions);
+    assert_eq!(
+        extract_sni_from_partial_handshake(&message),
+        Some("example.org")
+    );
+}
+
+#[test]
+fn a_truncated_host_name_is_not_reported() {
+    let message = handshake_with_extensions(&server_name_extension(b"example.org"));
+    let cut = message.len() - 4;
+    assert_eq!(extract_sni_from_partial_handshake(&message[..cut]), None);
+}
+
+#[test]
+fn a_non_utf8_host_name_is_not_reported() {
+    let message = handshake_with_extensions(&server_name_extension(&[0xff, 0xfe, 0x00]));
+    assert_eq!(extract_sni_from_partial_handshake(&message), None);
+}
+
 #[test]
 fn a_partial_client_hello_prefix_still_yields_the_sni() {
     let message = truncated_client_hello("rr1---sn-example.googlevideo.com");
