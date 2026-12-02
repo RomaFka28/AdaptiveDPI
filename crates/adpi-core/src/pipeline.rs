@@ -1714,10 +1714,13 @@ where
 
     /// Handles one opt-in outbound UDP/443 datagram.
     ///
-    /// The original datagram is never modified. An allowlisted decrypted SNI
-    /// sends the configured fakes first and the original once afterwards. Any
-    /// failure on the way keeps fail-open absolute: the original is still
-    /// delivered exactly once and the fake burst is abandoned.
+    /// The original datagram is never modified in place. An allowlisted
+    /// decrypted SNI sends the configured fakes first and then the original
+    /// once, or, when fragmentation is configured, the two IPv4 fragments that
+    /// carry it. Any failure on the way keeps fail-open absolute: the original
+    /// is still delivered exactly once and the fake burst is abandoned, unless
+    /// a fragment already reached the sink, in which case the original is not
+    /// retried and the partial delivery is reported.
     fn process_quic(
         &mut self,
         packet: PacketRecord,

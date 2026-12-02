@@ -8,10 +8,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use adpi_core::pipeline::{
-    Pipeline, PipelineConfig, PipelineStep, METRIC_DIRECT, METRIC_FAIL_OPEN, METRIC_INJECTED,
-    METRIC_SINK_ERRORS, METRIC_UDP_CAPTURED, METRIC_UDP_FAIL_OPEN, METRIC_UDP_FAKE_SENT,
-    METRIC_UDP_FRAGMENTED, METRIC_UDP_INITIAL, METRIC_UDP_NOT_ALLOWED, METRIC_UDP_NO_SNI,
-    METRIC_UDP_REASSEMBLED, METRIC_UDP_TRANSFORMED,
+    Pipeline, PipelineConfig, PipelineError, PipelineStep, SinkDelivery, METRIC_DIRECT,
+    METRIC_FAIL_OPEN, METRIC_INJECTED, METRIC_SINK_ERRORS, METRIC_UDP_CAPTURED,
+    METRIC_UDP_FAIL_OPEN, METRIC_UDP_FAKE_SENT, METRIC_UDP_FRAGMENTED, METRIC_UDP_INITIAL,
+    METRIC_UDP_NOT_ALLOWED, METRIC_UDP_NO_SNI, METRIC_UDP_REASSEMBLED, METRIC_UDP_TRANSFORMED,
 };
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::rules::RuleCandidates;
@@ -1082,6 +1082,43 @@ fn a_failed_split_delivers_the_whole_original_exactly_once() {
     assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
     assert_eq!(metrics.counter(METRIC_INJECTED), 0);
     assert_eq!(metrics.counter(METRIC_DIRECT), 1);
+}
+
+#[test]
+fn a_rejected_second_fragment_is_not_retried_as_the_whole_original() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    // The fake is send #1, the first fragment #2, the second fragment #3.
+    let (mut pipeline, metrics) = pipeline_with(
+        fragmented_quic_config("blocked.example", 8),
+        packet,
+        FakePacketSink::failing_after(2),
+    );
+
+    match pipeline.run_next() {
+        Err(PipelineError::Sink { delivery, .. }) => {
+            assert_eq!(
+                delivery,
+                SinkDelivery::Partial(1),
+                "the first fragment was already delivered"
+            );
+        }
+        other => panic!("expected a partial sink failure, got {other:?}"),
+    }
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 2, "the fake and the first fragment went out");
+    assert!(sent[0].addr.impostor);
+    assert!(!sent[1].addr.impostor);
+    assert!(
+        sent.iter().all(|packet| packet.bytes != original.bytes),
+        "the whole original is not retried after a partial delivery"
+    );
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
 }
 
 #[test]
