@@ -1166,3 +1166,70 @@ fn fragmentation_does_not_touch_tcp_traffic() {
     assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
     assert_eq!(metrics.counter(METRIC_INJECTED), 0);
 }
+
+#[test]
+fn a_rejected_first_fragment_delivers_the_whole_original() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        fragmented_quic_config("blocked.example", 8),
+        packet,
+        FakePacketSink::failing_after(1),
+    );
+
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("rejected first fragment falls back"),
+        PipelineStep::Forwarded(original.clone())
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 2, "fake and whole original");
+    assert!(sent[0].addr.impostor, "the fake was delivered");
+    assert_eq!(
+        sent[1], original,
+        "the whole original is delivered unchanged"
+    );
+    assert_eq!(
+        sent.iter().filter(|packet| **packet == original).count(),
+        1,
+        "original delivered exactly once"
+    );
+
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+}
+
+#[test]
+fn a_not_allowed_initial_is_not_fragmented() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        fragmented_quic_config("other.example", 8),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("not-allowed UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 1, "only the original is delivered");
+    assert_eq!(sent, &[original]);
+    assert_eq!(
+        sent.iter().filter(|packet| packet.addr.impostor).count(),
+        0,
+        "no fakes are sent"
+    );
+
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+}
