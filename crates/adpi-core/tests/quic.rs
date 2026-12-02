@@ -807,6 +807,11 @@ fn a_refused_reassembled_attempt_does_not_remember_its_packet_number() {
     assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
     assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
     assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAIL_OPEN),
+        2,
+        "the start has no SNI yet, the middle is refused"
+    );
 
     pipeline.replace_config(quic_config("blocked.example", 3, 2));
     pipeline
@@ -818,6 +823,11 @@ fn a_refused_reassembled_attempt_does_not_remember_its_packet_number() {
         "a refusal is not a faked packet number on the reassembled path"
     );
     assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+    assert_eq!(
+        metrics.counter(METRIC_UDP_INITIAL),
+        3,
+        "two Initials before the swap and one after"
+    );
 }
 
 #[test]

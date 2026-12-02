@@ -438,6 +438,10 @@ struct QuicReassembly {
     ///
     /// A retransmission repeats the packet number, so it stays direct. A new
     /// handshake attempt carries a fresh number and earns its own burst.
+    ///
+    /// Only the last number is kept: an older duplicate that arrives after a
+    /// newer burst is faked again. The original is still delivered once, so the
+    /// cost is one extra decoy burst, never a lost handshake.
     last_faked_pn: Option<u64>,
 }
 
