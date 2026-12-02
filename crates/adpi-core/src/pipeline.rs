@@ -410,11 +410,12 @@ pub const METRIC_UDP_REASSEMBLED: &str = "pipeline.udp.reassembled";
 
 /// How long buffered CRYPTO fragments stay valid without a new datagram.
 const QUIC_FRAGMENT_TTL: Duration = Duration::from_secs(2);
-/// How long one flow remembers that its fake was already sent.
+/// How long one flow remembers which Initial it faked last.
 ///
-/// Longer than the fragment TTL on purpose: a delayed Initial retransmission
-/// must not repeat the fake, while a new connection on the same five-tuple
-/// after this idle gap starts clean.
+/// Longer than the fragment TTL on purpose: a delayed retransmission of the
+/// same Initial packet must not repeat the burst, while a new handshake
+/// attempt with a fresh packet number does, and a new connection on the same
+/// five-tuple after this idle gap starts clean.
 const QUIC_FLOW_TTL: Duration = Duration::from_secs(60);
 /// Maximum number of flows whose CRYPTO stream is buffered.
 const MAX_QUIC_FLOWS: usize = 256;
@@ -433,8 +434,11 @@ struct QuicReassembly {
     fragments: BTreeMap<u64, Vec<u8>>,
     bytes: usize,
     last_seen: Duration,
-    /// A fake was already sent for this flow; retransmissions stay direct.
-    faked: bool,
+    /// Packet number of the Initial that last triggered a fake burst.
+    ///
+    /// A retransmission repeats the packet number, so it stays direct. A new
+    /// handshake attempt carries a fresh number and earns its own burst.
+    last_faked_pn: Option<u64>,
 }
 
 impl QuicReassembly {
@@ -443,7 +447,7 @@ impl QuicReassembly {
             fragments: BTreeMap::new(),
             bytes: 0,
             last_seen: now,
-            faked: false,
+            last_faked_pn: None,
         }
     }
 
@@ -1809,14 +1813,16 @@ where
             let key = view.flow_key();
             // A full reassembly map must not cost the fake: without an entry
             // the flow simply cannot deduplicate its retransmissions.
-            let already_faked = self.quic_flow(key, now).is_some_and(|flow| flow.faked);
-            if already_faked {
+            let retransmission = self
+                .quic_flow(key, now)
+                .is_some_and(|flow| flow.last_faked_pn == Some(initial.packet_number));
+            if retransmission {
                 return QuicOutcome::simple(QuicKind::Faked);
             }
             let outcome = Self::quic_decision(&config, &view, sni);
             if matches!(outcome.kind, QuicKind::Fakes(_)) {
                 if let Some(flow) = self.quic_flows.get_mut(&key) {
-                    flow.faked = true;
+                    flow.last_faked_pn = Some(initial.packet_number);
                 }
             }
             return outcome;
@@ -1834,7 +1840,10 @@ where
         for fragment in &initial.crypto {
             entry.insert(fragment);
         }
-        if entry.faked {
+        // A repeated packet number is the same Initial retransmitted: the
+        // burst already went out for it. A fresh number means a new handshake
+        // attempt, which gets its own burst.
+        if entry.last_faked_pn == Some(initial.packet_number) {
             return QuicOutcome::simple(QuicKind::Faked);
         }
         let prefix = entry.prefix();
@@ -1847,7 +1856,7 @@ where
         outcome.reassembled = true;
         if matches!(outcome.kind, QuicKind::Fakes(_)) {
             if let Some(flow) = self.quic_flows.get_mut(&key) {
-                flow.faked = true;
+                flow.last_faked_pn = Some(initial.packet_number);
             }
         }
         outcome
@@ -1855,8 +1864,10 @@ where
 
     /// Returns the bounded reassembly entry for a flow, pruning expired ones.
     ///
-    /// Returns `None` when the map is full of live flows: the caller then
-    /// forwards the datagram without a fake, which is the fail-open path.
+    /// Returns `None` when the map is full of live flows. The reassembly branch
+    /// then forwards the datagram without a fake; the direct-SNI branch still
+    /// sends its own, because without an entry it has nothing to deduplicate
+    /// against. Both are fail-open: the original is always delivered.
     fn quic_flow(&mut self, key: FlowKey, now: Duration) -> Option<&mut QuicReassembly> {
         if !self.quic_flows.contains_key(&key) && self.quic_flows.len() >= MAX_QUIC_FLOWS {
             let ttl = QUIC_FLOW_TTL;
@@ -1874,8 +1885,9 @@ where
         if idle >= QUIC_FLOW_TTL {
             *entry = QuicReassembly::new(now);
         } else if idle >= QUIC_FRAGMENT_TTL {
-            // The handshake attempt is stale, but the flow still remembers its
-            // fake so a delayed retransmission cannot repeat it.
+            // The handshake attempt is stale, but the flow still remembers the
+            // packet number it faked last, so a delayed retransmission cannot
+            // repeat the burst while a new attempt earns its own.
             entry.fragments.clear();
             entry.bytes = 0;
         }
