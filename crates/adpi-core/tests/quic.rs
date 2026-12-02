@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use adpi_core::pipeline::{
     Pipeline, PipelineConfig, PipelineStep, METRIC_DIRECT, METRIC_FAIL_OPEN, METRIC_INJECTED,
     METRIC_SINK_ERRORS, METRIC_UDP_CAPTURED, METRIC_UDP_FAIL_OPEN, METRIC_UDP_FAKE_SENT,
-    METRIC_UDP_INITIAL, METRIC_UDP_TRANSFORMED,
+    METRIC_UDP_INITIAL, METRIC_UDP_NOT_ALLOWED, METRIC_UDP_NO_SNI, METRIC_UDP_TRANSFORMED,
 };
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::rules::RuleCandidates;
@@ -173,6 +173,8 @@ fn unknown_sni_stays_direct_without_fakes() {
     assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
     assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
     assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 0);
 }
 
 #[test]

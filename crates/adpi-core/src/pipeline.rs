@@ -306,8 +306,12 @@ impl PendingHandshake {
 enum QuicOutcome {
     /// The datagram is not a decryptable QUIC v1 Initial.
     NotInitial,
-    /// A decrypted Initial without an allowlisted SNI.
-    NoFakes,
+    /// A decrypted Initial without a usable SNI.
+    NoSni,
+    /// A decrypted Initial whose SNI the allowlist does not cover.
+    NotAllowed,
+    /// An allowlisted SNI for which the fake builder produced nothing.
+    FakeEmpty,
     /// An allowlisted SNI with ready fake datagrams.
     Fakes(Vec<OutPacket>),
 }
@@ -373,6 +377,15 @@ pub const METRIC_UDP_INITIAL: &str = "pipeline.udp.initial";
 /// Counted only when the original datagram is delivered after the fakes. A
 /// failed original delivery is reported as a sink error and not here.
 pub const METRIC_UDP_TRANSFORMED: &str = "pipeline.udp.transformed";
+/// Captured datagrams whose Initial decrypted but carried no usable SNI.
+///
+/// Chrome splits the ClientHello over several Initial datagrams; this counter
+/// shows when even the prefix parse did not reach the name.
+pub const METRIC_UDP_NO_SNI: &str = "pipeline.udp.no_sni";
+/// Initials whose SNI is not covered by the allowlist.
+pub const METRIC_UDP_NOT_ALLOWED: &str = "pipeline.udp.not_allowed";
+/// Allowlisted Initials for which no fake datagram could be built.
+pub const METRIC_UDP_FAKE_EMPTY: &str = "pipeline.udp.fake_empty";
 /// Datagrams whose original was delivered unchanged: no Initial, no SNI, an
 /// unknown domain or a fake burst abandoned before delivery.
 ///
@@ -1610,8 +1623,21 @@ where
                 self.increment(METRIC_UDP_FAIL_OPEN, 1);
                 return self.forward(packet);
             }
-            QuicOutcome::NoFakes => {
+            QuicOutcome::NoSni => {
                 self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment(METRIC_UDP_NO_SNI, 1);
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            }
+            QuicOutcome::NotAllowed => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment(METRIC_UDP_NOT_ALLOWED, 1);
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            }
+            QuicOutcome::FakeEmpty => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment(METRIC_UDP_FAKE_EMPTY, 1);
                 self.increment(METRIC_UDP_FAIL_OPEN, 1);
                 return self.forward(packet);
             }
@@ -1665,17 +1691,17 @@ where
             return QuicOutcome::NotInitial;
         };
         let Some(sni) = initial.sni else {
-            return QuicOutcome::NoFakes;
+            return QuicOutcome::NoSni;
         };
         let Ok(domain) = DomainName::parse(&sni) else {
-            return QuicOutcome::NoFakes;
+            return QuicOutcome::NoSni;
         };
         if config.allowlist.candidates_for(&domain).is_none() {
-            return QuicOutcome::NoFakes;
+            return QuicOutcome::NotAllowed;
         }
         let fakes = quic_fake::fake_initial(&view, &config.fake);
         if fakes.is_empty() {
-            return QuicOutcome::NoFakes;
+            return QuicOutcome::FakeEmpty;
         }
         QuicOutcome::Fakes(fakes)
     }
