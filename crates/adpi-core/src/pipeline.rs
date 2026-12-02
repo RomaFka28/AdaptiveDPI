@@ -36,7 +36,7 @@
 //! wall clock исключают fallback: явный адрес важнее кэша, а без времени
 //! свежесть записи неизвестна.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -48,8 +48,10 @@ use adpi_model::{
 };
 use adpi_packet::{
     fix_ipv4_checksum, fix_tcp_checksum,
-    quic::{parse_quic_initial, QUIC_INITIAL_MIN_DATAGRAM_LEN},
-    tls::{client_hello_record_len, TLS_CONTENT_TYPE_HANDSHAKE},
+    quic::{parse_quic_initial, QuicCryptoFragment, QUIC_INITIAL_MIN_DATAGRAM_LEN},
+    tls::{
+        client_hello_record_len, extract_sni_from_partial_handshake, TLS_CONTENT_TYPE_HANDSHAKE,
+    },
     PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
 use adpi_strategies::{
@@ -314,6 +316,10 @@ enum QuicOutcome {
     FakeEmpty,
     /// An allowlisted SNI with ready fake datagrams.
     Fakes(Vec<OutPacket>),
+    /// The SNI was assembled from several datagrams; fakes are ready.
+    Reassembled(Vec<OutPacket>),
+    /// This flow already received its reassembled fake; stay direct.
+    Faked,
 }
 
 /// Что входящий пакет доказывает об ожидающем handshake.
@@ -386,6 +392,79 @@ pub const METRIC_UDP_NO_SNI: &str = "pipeline.udp.no_sni";
 pub const METRIC_UDP_NOT_ALLOWED: &str = "pipeline.udp.not_allowed";
 /// Allowlisted Initials for which no fake datagram could be built.
 pub const METRIC_UDP_FAKE_EMPTY: &str = "pipeline.udp.fake_empty";
+/// Initials whose SNI was assembled from several CRYPTO datagrams.
+pub const METRIC_UDP_REASSEMBLED: &str = "pipeline.udp.reassembled";
+
+/// How long one QUIC reassembly entry may stay without a new datagram.
+const QUIC_REASSEMBLY_TTL: Duration = Duration::from_secs(2);
+/// Maximum number of flows whose CRYPTO stream is buffered.
+const MAX_QUIC_FLOWS: usize = 256;
+/// Maximum CRYPTO bytes kept per flow.
+const MAX_QUIC_CRYPTO_BYTES: usize = 8 * 1024;
+/// Maximum CRYPTO fragments kept per flow.
+const MAX_QUIC_FRAGMENTS: usize = 16;
+
+/// Bounded reassembly of one QUIC flow's CRYPTO stream.
+///
+/// Chrome splits the ClientHello over several Initial datagrams, so the SNI is
+/// often absent from the first one. Fragments are buffered per flow, the
+/// contiguous prefix from offset zero is rebuilt on demand, and the entry is
+/// dropped by TTL or when the bounds above are reached.
+struct QuicReassembly {
+    fragments: BTreeMap<u64, Vec<u8>>,
+    bytes: usize,
+    last_seen: Duration,
+    /// A fake was already sent for this flow; retransmissions stay direct.
+    faked: bool,
+}
+
+impl QuicReassembly {
+    fn new(now: Duration) -> Self {
+        Self {
+            fragments: BTreeMap::new(),
+            bytes: 0,
+            last_seen: now,
+            faked: false,
+        }
+    }
+
+    fn insert(&mut self, fragment: &QuicCryptoFragment) -> bool {
+        if fragment.data.is_empty()
+            || self.fragments.len() >= MAX_QUIC_FRAGMENTS
+            || self.bytes.saturating_add(fragment.data.len()) > MAX_QUIC_CRYPTO_BYTES
+            || self.fragments.contains_key(&fragment.offset)
+        {
+            return false;
+        }
+        self.bytes += fragment.data.len();
+        self.fragments
+            .insert(fragment.offset, fragment.data.clone());
+        true
+    }
+
+    /// Rebuilds the contiguous prefix that starts at offset zero.
+    fn prefix(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut next = 0u64;
+        for (offset, data) in &self.fragments {
+            if *offset > next {
+                break;
+            }
+            let Some(end) = offset.checked_add(data.len() as u64) else {
+                break;
+            };
+            if end <= next {
+                continue;
+            }
+            let start = usize::try_from(next - offset).unwrap_or(usize::MAX);
+            if let Some(tail) = data.get(start..) {
+                out.extend_from_slice(tail);
+                next = end;
+            }
+        }
+        out
+    }
+}
 /// Datagrams whose original was delivered unchanged: no Initial, no SNI, an
 /// unknown domain or a fake burst abandoned before delivery.
 ///
@@ -546,6 +625,8 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     /// them. They are removed as soon as the last such pin is released.
     retained_strategies: HashSet<StrategyId>,
     segmented_client_hellos: HashMap<FlowKey, SegmentedClientHello>,
+    /// Bounded CRYPTO reassembly for opt-in QUIC Initials, keyed by flow.
+    quic_flows: HashMap<FlowKey, QuicReassembly>,
     /// Последний фоновый проход timeout-проверки.
     last_handshake_reap: Option<Duration>,
     /// Последний периодический maintenance-проход packet loop.
@@ -607,6 +688,7 @@ where
             pinned_strategies: HashMap::new(),
             retained_strategies: HashSet::new(),
             segmented_client_hellos: HashMap::new(),
+            quic_flows: HashMap::new(),
             last_handshake_reap: None,
             last_maintenance_prune: None,
             #[cfg(debug_assertions)]
@@ -660,6 +742,7 @@ where
             pinned_strategies: self.pinned_strategies,
             retained_strategies: self.retained_strategies,
             segmented_client_hellos: self.segmented_client_hellos,
+            quic_flows: self.quic_flows,
             last_handshake_reap: self.last_handshake_reap,
             last_maintenance_prune: self.last_maintenance_prune,
             #[cfg(debug_assertions)]
@@ -1645,6 +1728,16 @@ where
                 self.increment(METRIC_UDP_INITIAL, 1);
                 fakes
             }
+            QuicOutcome::Reassembled(fakes) => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment(METRIC_UDP_REASSEMBLED, 1);
+                fakes
+            }
+            QuicOutcome::Faked => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            }
         };
 
         for output in &fakes {
@@ -1674,8 +1767,8 @@ where
     ///
     /// The method only reads pipeline state, so the caller can borrow it while
     /// the captured packet is still owned by the caller.
-    fn quic_outcome(&self, packet: &PacketRecord) -> QuicOutcome {
-        let Some(config) = self.config.quic.as_ref() else {
+    fn quic_outcome(&mut self, packet: &PacketRecord) -> QuicOutcome {
+        let Some(config) = self.config.quic.clone() else {
             return QuicOutcome::NotInitial;
         };
         let Ok(view) = PacketView::parse(&packet.bytes, &packet.addr) else {
@@ -1690,16 +1783,65 @@ where
         let Ok(initial) = parse_quic_initial(datagram.payload) else {
             return QuicOutcome::NotInitial;
         };
-        let Some(sni) = initial.sni else {
+        if let Some(sni) = initial.sni.as_deref() {
+            return Self::quic_decision(&config, &view, sni);
+        }
+        // Chrome splits its ClientHello over several Initials, so the SNI is
+        // often in a fragment that does not start at offset zero. Buffer the
+        // fragments per flow and retry the name on every datagram.
+        let Some(now) = self.clock_now() else {
             return QuicOutcome::NoSni;
         };
-        let Ok(domain) = DomainName::parse(&sni) else {
+        let key = view.flow_key();
+        if !self.quic_flows.contains_key(&key) && self.quic_flows.len() >= MAX_QUIC_FLOWS {
+            let ttl = QUIC_REASSEMBLY_TTL;
+            self.quic_flows
+                .retain(|_, flow| now.saturating_sub(flow.last_seen) < ttl);
+            if self.quic_flows.len() >= MAX_QUIC_FLOWS {
+                return QuicOutcome::NoSni;
+            }
+        }
+        let entry = self
+            .quic_flows
+            .entry(key)
+            .or_insert_with(|| QuicReassembly::new(now));
+        if now.saturating_sub(entry.last_seen) >= QUIC_REASSEMBLY_TTL {
+            *entry = QuicReassembly::new(now);
+        }
+        entry.last_seen = now;
+        for fragment in &initial.crypto {
+            entry.insert(fragment);
+        }
+        if entry.faked {
+            return QuicOutcome::Faked;
+        }
+        let prefix = entry.prefix();
+        let Some(sni) = extract_sni_from_partial_handshake(&prefix) else {
+            return QuicOutcome::NoSni;
+        };
+        let outcome = Self::quic_decision(&config, &view, sni);
+        if let QuicOutcome::Fakes(fakes) = outcome {
+            if let Some(flow) = self.quic_flows.get_mut(&key) {
+                flow.faked = true;
+            }
+            return QuicOutcome::Reassembled(fakes);
+        }
+        outcome
+    }
+
+    /// Maps an allowlisted SNI to fake datagrams or to the reason it has none.
+    fn quic_decision(
+        config: &crate::decision::QuicPipelineConfig,
+        view: &PacketView<'_>,
+        sni: &str,
+    ) -> QuicOutcome {
+        let Ok(domain) = DomainName::parse(sni) else {
             return QuicOutcome::NoSni;
         };
         if config.allowlist.candidates_for(&domain).is_none() {
             return QuicOutcome::NotAllowed;
         }
-        let fakes = quic_fake::fake_initial(&view, &config.fake);
+        let fakes = quic_fake::fake_initial(view, &config.fake);
         if fakes.is_empty() {
             return QuicOutcome::FakeEmpty;
         }

@@ -117,6 +117,22 @@ pub struct QuicInitial {
     /// The name is returned exactly as it appears in the extension; callers
     /// normalize it through DomainName.
     pub sni: Option<String>,
+    /// CRYPTO frames carried by this datagram, in wire order.
+    ///
+    /// Chrome splits the ClientHello over several Initial datagrams, so a
+    /// single datagram can hold fragments that neither start at offset zero
+    /// nor form a contiguous prefix. The pipeline reassembles them per flow.
+    /// The total bytes are capped by [`MAX_CRYPTO_BYTES`].
+    pub crypto: Vec<QuicCryptoFragment>,
+}
+
+/// One CRYPTO frame of a decrypted Initial.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuicCryptoFragment {
+    /// Offset of this fragment inside the handshake stream.
+    pub offset: u64,
+    /// Fragment bytes.
+    pub data: Vec<u8>,
 }
 
 /// Parses and decrypts one QUIC v1 client Initial packet.
@@ -235,6 +251,7 @@ pub fn parse_quic_initial(datagram: &[u8]) -> Result<QuicInitial, QuicError> {
         .ok_or(QuicError::DecryptionFailed)?;
 
     let crypto = reassemble_crypto(&plaintext)?;
+    let fragments = collect_crypto_fragments(&plaintext);
     let (crypto_len, sni) = match crypto {
         Some(data) => {
             // The first Initial carries only a prefix of Chrome's ClientHello,
@@ -255,6 +272,7 @@ pub fn parse_quic_initial(datagram: &[u8]) -> Result<QuicInitial, QuicError> {
         packet_number,
         crypto_len,
         sni,
+        crypto: fragments,
     })
 }
 
@@ -279,6 +297,62 @@ fn read_varint(data: &[u8], offset: &mut usize) -> Result<u64, QuicError> {
 /// between CRYPTO frames means the handshake spans several packets, which this
 /// single-packet parser cannot reassemble, so it reports no crypto data rather
 /// than guessing.
+/// Collects every complete CRYPTO frame of a decrypted Initial.
+///
+/// Stops at the first frame this parser does not understand or that is cut by
+/// the end of the plaintext: a partial frame is not evidence, and the caller
+/// still has the bytes before it. Total bytes stay under [`MAX_CRYPTO_BYTES`].
+fn collect_crypto_fragments(plaintext: &[u8]) -> Vec<QuicCryptoFragment> {
+    let mut offset = 0usize;
+    let mut fragments = Vec::new();
+    let mut total = 0u64;
+    while offset < plaintext.len() {
+        let Ok(frame_type) = read_varint(plaintext, &mut offset) else {
+            break;
+        };
+        match frame_type {
+            0x00 | 0x01 => {}
+            FRAME_ACK => {
+                if skip_ack(plaintext, &mut offset, false).is_err() {
+                    break;
+                }
+            }
+            FRAME_ACK_ECN => {
+                if skip_ack(plaintext, &mut offset, true).is_err() {
+                    break;
+                }
+            }
+            FRAME_CRYPTO => {
+                let Ok(frame_offset) = read_varint(plaintext, &mut offset) else {
+                    break;
+                };
+                let Ok(len) = read_varint(plaintext, &mut offset) else {
+                    break;
+                };
+                let Ok(len) = usize::try_from(len) else {
+                    break;
+                };
+                let Some(end) = offset.checked_add(len) else {
+                    break;
+                };
+                let Some(data) = plaintext.get(offset..end) else {
+                    break;
+                };
+                total = total.saturating_add(len as u64);
+                if total <= MAX_CRYPTO_BYTES {
+                    fragments.push(QuicCryptoFragment {
+                        offset: frame_offset,
+                        data: data.to_vec(),
+                    });
+                }
+                offset = end;
+            }
+            _ => break,
+        }
+    }
+    fragments
+}
+
 fn reassemble_crypto(plaintext: &[u8]) -> Result<Option<Vec<u8>>, QuicError> {
     let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut offset = 0usize;

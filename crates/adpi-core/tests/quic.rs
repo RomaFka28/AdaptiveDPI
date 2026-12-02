@@ -5,17 +5,22 @@
 //! before the TCP-only guard. No network, driver or adaptive scoring is used.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use adpi_core::pipeline::{
     Pipeline, PipelineConfig, PipelineStep, METRIC_DIRECT, METRIC_FAIL_OPEN, METRIC_INJECTED,
     METRIC_SINK_ERRORS, METRIC_UDP_CAPTURED, METRIC_UDP_FAIL_OPEN, METRIC_UDP_FAKE_SENT,
-    METRIC_UDP_INITIAL, METRIC_UDP_NOT_ALLOWED, METRIC_UDP_NO_SNI, METRIC_UDP_TRANSFORMED,
+    METRIC_UDP_INITIAL, METRIC_UDP_NOT_ALLOWED, METRIC_UDP_NO_SNI, METRIC_UDP_REASSEMBLED,
+    METRIC_UDP_TRANSFORMED,
 };
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::rules::RuleCandidates;
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
 use adpi_core::QuicPipelineConfig;
 use adpi_model::{DomainName, PacketAddr, PacketRecord, StrategyId};
+use adpi_packet::quic_crypto::{
+    aes128_gcm_seal, aes128_header_protection_mask, quic_nonce, quic_v1_initial_keys,
+};
 use adpi_packet::{checksum16, parse_quic_initial, PacketView};
 use adpi_strategies::quic_fake::{fake_initial, QuicFakeProfile};
 
@@ -24,6 +29,96 @@ const SERVER_IP: [u8; 4] = [198, 51, 100, 20];
 const CLIENT_PORT: u16 = 51_515;
 const QUIC_PORT: u16 = 443;
 const DECOY_HOST: &str = "decoy.example.org";
+const CONNECTION_ID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+
+/// Writes a two-byte QUIC variable-length integer (values below 16384).
+fn write_varint(buffer: &mut Vec<u8>, value: usize) {
+    assert!(value < 16_384);
+    buffer.push(0x40 | ((value >> 8) as u8 & 0x3f));
+    buffer.push(value as u8);
+}
+
+/// Builds one client Initial carrying the given CRYPTO fragments.
+///
+/// Offsets are explicit so a test can split a handshake across datagrams with
+/// holes, exactly like Chrome does.
+fn initial_with_fragments(fragments: &[(u64, &[u8])]) -> Vec<u8> {
+    let (keys, _) = quic_v1_initial_keys(&CONNECTION_ID);
+    let packet_number = 1u64;
+    let packet_number_len = 4usize;
+
+    let mut header = vec![0xc3, 0x00, 0x00, 0x00, 0x01, CONNECTION_ID.len() as u8];
+    header.extend_from_slice(&CONNECTION_ID);
+    header.push(0); // source connection id length
+    header.push(0); // token length
+
+    let mut frames = Vec::new();
+    for (offset, data) in fragments {
+        frames.push(0x06);
+        write_varint(&mut frames, *offset as usize);
+        write_varint(&mut frames, data.len());
+        frames.extend_from_slice(data);
+    }
+    let datagram_len = 1200usize;
+    let overhead = header.len() + 2 + packet_number_len + 16;
+    let plaintext_len = datagram_len - overhead;
+    assert!(frames.len() <= plaintext_len);
+    frames.resize(plaintext_len, 0x00);
+
+    write_varint(&mut header, packet_number_len + plaintext_len + 16);
+    let packet_number_offset = header.len();
+    header.extend_from_slice(&packet_number.to_be_bytes()[4..]);
+
+    let nonce = quic_nonce(&keys.iv, packet_number);
+    let ciphertext = aes128_gcm_seal(&keys.key, &nonce, &header, &frames);
+    let mut datagram = header;
+    datagram.extend_from_slice(&ciphertext);
+    let sample: [u8; 16] = datagram[packet_number_offset + 4..packet_number_offset + 20]
+        .try_into()
+        .expect("sample is present");
+    let mask = aes128_header_protection_mask(&keys.hp, &sample);
+    datagram[0] ^= mask[0] & 0x0f;
+    for index in 0..packet_number_len {
+        datagram[packet_number_offset + index] ^= mask[1 + index];
+    }
+    datagram
+}
+
+/// Builds a ClientHello handshake with a padding extension before the SNI, so
+/// the name starts after the first split point used by the tests.
+fn client_hello(host: &str, padding: usize) -> Vec<u8> {
+    let mut extensions = Vec::new();
+    if padding > 0 {
+        extensions.extend_from_slice(&[0x00, 0x15]);
+        extensions.extend_from_slice(&(padding as u16).to_be_bytes());
+        extensions.extend(std::iter::repeat_n(0u8, padding));
+    }
+    let mut list = vec![0u8];
+    list.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    list.extend_from_slice(host.as_bytes());
+    let mut server_name = Vec::new();
+    server_name.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    server_name.extend_from_slice(&list);
+    extensions.extend_from_slice(&[0x00, 0x00]);
+    extensions.extend_from_slice(&(server_name.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(&server_name);
+    // One extension after the SNI keeps the name away from the end of the
+    // message, so the split fixtures can put it in the middle datagram.
+    extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x42; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let mut message = vec![0x01];
+    message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    message.extend_from_slice(&body);
+    message
+}
 
 /// Builds a well-formed IPv4/UDP datagram with correct checksums.
 fn udp_packet(dst_port: u16, payload: &[u8]) -> PacketRecord {
@@ -84,6 +179,33 @@ fn quic_config(allowed: &str, ttl: u8, repeats: u8) -> PipelineConfig {
         }),
         ..PipelineConfig::default()
     }
+}
+
+fn pipeline_with_packets(
+    config: PipelineConfig,
+    packets: Vec<PacketRecord>,
+    sink: FakePacketSink,
+) -> (
+    Pipeline<
+        FakePacketSource,
+        FakePacketSink,
+        FakeClock,
+        FakeMetrics,
+        InMemoryResolver,
+        adpi_core::pipeline::DirectController,
+    >,
+    FakeMetrics,
+) {
+    let metrics = FakeMetrics::new();
+    let pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(packets),
+        sink,
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    (pipeline, metrics)
 }
 
 fn pipeline_with(
@@ -366,6 +488,115 @@ fn replace_config_enables_the_udp_branch_for_later_datagrams() {
     assert!(sent[1].addr.impostor && sent[2].addr.impostor);
     assert_eq!(sent[3], second_original);
     assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+}
+
+/// Splits a ClientHello across two Initials the way Chrome does: the first
+/// datagram holds the start and the tail, the second the SNI-carrying middle.
+fn split_initial_pair(host: &str) -> (PacketRecord, PacketRecord) {
+    let hello = client_hello(host, 40);
+    assert!(hello.len() > 118, "fixture is long enough for three parts");
+    let first = udp_packet(
+        QUIC_PORT,
+        &initial_with_fragments(&[(0, &hello[..70]), (118, &hello[118..])]),
+    );
+    let second = udp_packet(QUIC_PORT, &initial_with_fragments(&[(70, &hello[70..118])]));
+    (first, second)
+}
+
+#[test]
+fn a_split_client_hello_is_reassembled_and_faked_once() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![first.clone(), second.clone()],
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("the start datagram is processed"),
+        PipelineStep::Forwarded(first.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("the middle datagram is processed"),
+        PipelineStep::Forwarded(second.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 4, "start, two fakes, middle");
+    assert_eq!(sent[0], first);
+    assert!(sent[1].addr.impostor && sent[2].addr.impostor);
+    assert_eq!(sent[3], second);
+}
+
+#[test]
+fn reassembly_converges_when_the_middle_arrives_first() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 1),
+        vec![second.clone(), first.clone()],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("middle first");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    pipeline
+        .run_next()
+        .expect("start last completes the prefix");
+
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(pipeline.sink().sent().len(), 3);
+}
+
+#[test]
+fn a_reassembled_domain_outside_the_allowlist_stays_direct() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("other.example", 3, 2),
+        vec![first, second],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    pipeline.run_next().expect("middle");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+}
+
+#[test]
+fn reassembly_expires_after_its_ttl() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("blocked.example", 3, 2),
+        FakePacketSource::new(vec![first, second]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    clock.advance(Duration::from_secs(3));
+    pipeline.run_next().expect("middle after the TTL");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 2);
 }
 
 #[test]
