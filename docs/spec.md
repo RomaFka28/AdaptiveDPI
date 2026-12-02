@@ -95,7 +95,7 @@ Capture → Classify → Policy → Transform → Reinject.
   стратегия, меняющая байты, обязана пересчитать сумму, если оставляет
   флаг выставленным.
 
-При любой ошибке отправляется исходный пакет. Если обработка не укладывается в бюджет времени, поток переводится в direct.
+При любой ошибке отправляется исходный пакет; исключение — отказ второго IPv4-фрагмента: первый уже на проводе, поэтому оригинал не повторяется, а частичная доставка репортится. Если обработка не укладывается в бюджет времени, поток переводится в direct.
 
 ### 6.3 Fail-open
 
@@ -184,10 +184,10 @@ WinDivert по умолчанию удаляет перехваченный па
 - `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open;
 - `pipeline.fast_direct` — пакеты «осевшего» потока после лимита `max_data_packets`, обработанные без классификации и преобразования; счётчик растёт до доставки, поэтому неудачная отправка тоже учтена;
 - `pipeline.fail_open.segmentation` — план не удалось уложить в MSS потока, пакет ушёл direct;
-- `pipeline.udp.captured`, `pipeline.udp.initial`, `pipeline.udp.transformed`, `pipeline.udp.fake_sent`, `pipeline.udp.fail_open` — opt-in QUIC-контур: захват, распознанный Initial, fake и доставленная замена (оригинал или два фрагмента), отправленные фейки и попытки уйти direct; `fail_open` растёт до direct-retry, поэтому может сочетаться с уже отправленным fake-бурстом, а также отмечает запрошенное разбиение, которое не удалось построить;
+- `pipeline.udp.captured`, `pipeline.udp.initial`, `pipeline.udp.transformed`, `pipeline.udp.fake_sent`, `pipeline.udp.fail_open` — opt-in QUIC-контур: захват, распознанный Initial, доставленная замена (оригинал после фейков или два фрагмента), отправленные фейки и попытки уйти direct; замена не засчитывается, если разбиение не построилось или первый фрагмент отвергли и ушёл оригинал; `fail_open` растёт до direct-retry, поэтому может сочетаться с уже отправленным fake-бурстом, а также отмечает запрошенное разбиение, которое не удалось построить;
 - `pipeline.udp.fragmented` — исходящие Initial, заменённые на проводе двумя IPv4-фрагментами по `[quic] fragment_bytes`; растёт вместе с `pipeline.udp.transformed`, но не при fail-open разбиения;
-- `pipeline.udp.reassembled` — SNI собран из CRYPTO-фрагментов нескольких Initial (Chrome дробит ClientHello); счётчик растёт всякий раз, когда имя получено межпакетной сборкой, независимо от allowlist, а fake отправляется на датаграмме, которая завершает имя, только если домен разрешён;
-- `pipeline.udp.no_sni`, `pipeline.udp.not_allowed`, `pipeline.udp.fake_empty` — причины, по которым Initial остался direct: имя не найдено в доступном префиксе или буфер пересборки недоступен (переполнен, нет часов), домен вне allowlist, fake не собрался.
+- `pipeline.udp.reassembled` — SNI собран из CRYPTO-фрагментов нескольких Initial (Chrome дробит ClientHello); счётчик растёт, когда имя собрано межпакетно и по нему принимается решение, независимо от allowlist и даже когда `DomainName::parse` это имя отверг (повтор датаграммы с уже офейченным packet number до пересборки имени не доходит и счётчик не двигает), а fake отправляется на датаграмме, которая завершает имя, только если домен разрешён;
+- `pipeline.udp.no_sni`, `pipeline.udp.not_allowed`, `pipeline.udp.fake_empty` — причины, по которым Initial остался direct: `no_sni` — имя не найдено в доступном префиксе, буфер пересборки недоступен (переполнен, нет часов) или полученное имя отверг `DomainName::parse` (пустое, не-ASCII, длиннее 253 байт или с некорректной меткой); `not_allowed` — домен вне allowlist; `fake_empty` — fake не собрался. Если отвергнутое имя было собрано межпакетно, вместе с `no_sni` растёт и `pipeline.udp.reassembled`; повторный Initial с тем же packet number, что и последний офейченный (ретрансмиссия), в эти причины не входит — он уходит direct, и вместе с ним растут `pipeline.udp.initial` и `pipeline.udp.fail_open`, а `pipeline.udp.transformed` нет; Initial с новым packet number считается новой попыткой и, если домен разрешён, получает свой fake-бурст. Помнится только последний номер: более старый дубль после нового бурста получит ещё один fake.
 
 Аудит-записи получают `timestamp_ms` из wall clock. Значение `0` — существующий
 sentinel «время неизвестно»: pipeline пишет его, когда clock паникует, вместо
