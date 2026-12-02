@@ -395,8 +395,14 @@ pub const METRIC_UDP_FAKE_EMPTY: &str = "pipeline.udp.fake_empty";
 /// Initials whose SNI was assembled from several CRYPTO datagrams.
 pub const METRIC_UDP_REASSEMBLED: &str = "pipeline.udp.reassembled";
 
-/// How long one QUIC reassembly entry may stay without a new datagram.
-const QUIC_REASSEMBLY_TTL: Duration = Duration::from_secs(2);
+/// How long buffered CRYPTO fragments stay valid without a new datagram.
+const QUIC_FRAGMENT_TTL: Duration = Duration::from_secs(2);
+/// How long one flow remembers that its fake was already sent.
+///
+/// Longer than the fragment TTL on purpose: a delayed Initial retransmission
+/// must not repeat the fake, while a new connection on the same five-tuple
+/// after this idle gap starts clean.
+const QUIC_FLOW_TTL: Duration = Duration::from_secs(60);
 /// Maximum number of flows whose CRYPTO stream is buffered.
 const MAX_QUIC_FLOWS: usize = 256;
 /// Maximum CRYPTO bytes kept per flow.
@@ -1839,7 +1845,7 @@ where
     /// forwards the datagram without a fake, which is the fail-open path.
     fn quic_flow(&mut self, key: FlowKey, now: Duration) -> Option<&mut QuicReassembly> {
         if !self.quic_flows.contains_key(&key) && self.quic_flows.len() >= MAX_QUIC_FLOWS {
-            let ttl = QUIC_REASSEMBLY_TTL;
+            let ttl = QUIC_FLOW_TTL;
             self.quic_flows
                 .retain(|_, flow| now.saturating_sub(flow.last_seen) < ttl);
             if self.quic_flows.len() >= MAX_QUIC_FLOWS {
@@ -1850,8 +1856,14 @@ where
             .quic_flows
             .entry(key)
             .or_insert_with(|| QuicReassembly::new(now));
-        if now.saturating_sub(entry.last_seen) >= QUIC_REASSEMBLY_TTL {
+        let idle = now.saturating_sub(entry.last_seen);
+        if idle >= QUIC_FLOW_TTL {
             *entry = QuicReassembly::new(now);
+        } else if idle >= QUIC_FRAGMENT_TTL {
+            // The handshake attempt is stale, but the flow still remembers its
+            // fake so a delayed retransmission cannot repeat it.
+            entry.fragments.clear();
+            entry.bytes = 0;
         }
         entry.last_seen = now;
         Some(entry)

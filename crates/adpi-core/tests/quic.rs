@@ -59,10 +59,10 @@ fn initial_with_fragments(fragments: &[(u64, &[u8])]) -> Vec<u8> {
         write_varint(&mut frames, data.len());
         frames.extend_from_slice(data);
     }
-    let datagram_len = 1200usize;
     let overhead = header.len() + 2 + packet_number_len + 16;
+    // At least one minimum-size Initial; larger fixtures grow with the frames.
+    let datagram_len = (frames.len() + overhead).max(1200);
     let plaintext_len = datagram_len - overhead;
-    assert!(frames.len() <= plaintext_len);
     frames.resize(plaintext_len, 0x00);
 
     write_varint(&mut header, packet_number_len + plaintext_len + 16);
@@ -684,25 +684,80 @@ fn the_fragment_budget_is_enforced() {
 }
 
 #[test]
-fn the_flow_budget_stays_bounded() {
+fn a_retransmission_after_the_fragment_ttl_does_not_repeat_the_fake() {
+    let packet = quic_capture("blocked.example");
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("blocked.example", 3, 2),
+        FakePacketSource::new(vec![packet.clone(), packet]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("first copy");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+
+    // Longer than the fragment TTL but within the flow memory: the fake must
+    // not be repeated on a delayed retransmission.
+    clock.advance(Duration::from_secs(5));
+    pipeline.run_next().expect("delayed retransmission");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+}
+
+#[test]
+fn the_flow_budget_is_observable_and_bounded() {
     let hello = client_hello("blocked.example", 40);
     let middle = initial_with_fragments(&[(70, &hello[70..118])]);
-    let packets: Vec<PacketRecord> = (0..300u16)
-        .map(|index| udp_packet_from(40_000 + index, QUIC_PORT, &middle))
-        .collect();
+    let start = initial_with_fragments(&[(0, &hello[..70]), (118, &hello[118..])]);
+    let mut packets = Vec::new();
+    for index in 0..300u16 {
+        packets.push(udp_packet_from(40_000 + index, QUIC_PORT, &middle));
+    }
+    for index in 0..300u16 {
+        packets.push(udp_packet_from(40_000 + index, QUIC_PORT, &start));
+    }
     let (mut pipeline, metrics) = pipeline_with_packets(
-        quic_config("blocked.example", 3, 2),
+        quic_config("blocked.example", 3, 1),
         packets,
         FakePacketSink::new(),
     );
 
-    for _ in 0..300 {
-        pipeline.run_next().expect("middle-only datagrams");
+    for _ in 0..600 {
+        pipeline.run_next().expect("budget datagrams");
     }
 
-    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 300);
+    // Only the MAX_QUIC_FLOWS flows that fit complete their prefix; the
+    // rejected ones see a start with a hole and never fake.
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 256);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 256);
+}
+
+#[test]
+fn the_byte_budget_is_enforced() {
+    let hello = client_hello("blocked.example", 8_900);
+    assert!(hello.len() > 8_192, "fixture exceeds the byte budget");
+    let head = udp_packet(QUIC_PORT, &initial_with_fragments(&[(0, &hello[..5_000])]));
+    let tail = udp_packet(
+        QUIC_PORT,
+        &initial_with_fragments(&[(5_000, &hello[5_000..])]),
+    );
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![head, tail],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("head over budget");
+    pipeline.run_next().expect("tail over budget");
+
     assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
-    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 2);
 }
 
 #[test]
