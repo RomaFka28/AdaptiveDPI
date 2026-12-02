@@ -2473,6 +2473,10 @@ fn build_quic_policy(
     Some(QuicPipelineConfig {
         fake,
         allowlist: RuleCandidates::new(candidates.clone(), rule_index.clone()),
+        // Copied as configured: the packet layer validates the position again
+        // and keeps the whole datagram when it cannot split, so an unvalidated
+        // bundle cannot distort traffic here.
+        fragment_bytes: service.quic.fragment_bytes,
     })
 }
 

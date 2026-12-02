@@ -3,7 +3,9 @@
 //! The MVP only mutates IPv4 TCP packets, so this crate is deliberately
 //! narrow: it parses IPv4 with TCP or UDP. The zero-copy packet view never
 //! allocates; the opt-in QUIC Initial parser (`quic`) decrypts and allocates,
-//! but it only runs on captured UDP/443 traffic.
+//! but it only runs on captured UDP/443 traffic. The opt-in `ipfrag` builder
+//! allocates only for the two fragments of one already captured datagram and
+//! never edits the captured bytes.
 //! `ParseError::Unsupported` means IPv6, a fragment, or a protocol other than
 //! TCP and UDP; `ParseError::Truncated` means the bytes ended before a
 //! declared length, and `ParseError::Malformed` means header fields contradict
@@ -20,6 +22,7 @@
 pub mod checksum;
 pub mod http;
 pub mod ip;
+pub mod ipfrag;
 pub mod quic;
 pub mod quic_crypto;
 pub mod tcp;
@@ -32,6 +35,10 @@ pub use checksum::{
 };
 pub use http::{extract_http_host, HttpError};
 pub use ip::{Ipv4Header, IPPROTO_TCP, IPPROTO_UDP, IPV4_MIN_HEADER_LEN};
+pub use ipfrag::{
+    fragment_udp_datagram, valid_fragment_bytes, Ipv4FragmentPair, IPV4_FRAGMENT_MAX_BYTES,
+    IPV4_FRAGMENT_MIN_BYTES,
+};
 pub use quic::{
     parse_quic_initial, QuicError, QuicInitial, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1,
 };

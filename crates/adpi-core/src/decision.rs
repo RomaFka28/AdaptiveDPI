@@ -45,6 +45,12 @@ pub struct QuicPipelineConfig {
     pub fake: QuicFakeProfile,
     /// Domains whose decrypted QUIC SNI may trigger the fake.
     pub allowlist: RuleCandidates,
+    /// Split position in bytes of the UDP payload; zero keeps the Initial whole.
+    ///
+    /// The packet layer validates the value again and falls back to the whole
+    /// datagram, so an out-of-range value assembled without configuration
+    /// validation cannot distort traffic.
+    pub fragment_bytes: u32,
 }
 /// Жёсткий предел осмотра потока после первого пакета.
 ///

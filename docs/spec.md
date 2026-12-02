@@ -57,7 +57,7 @@ AdaptiveDPI работает как выборочный DPI-менеджер:
 - VPN, TUN, удалённые proxy и шифрование всего трафика.
 - Обход IP-блокировок.
 - Расшифровка TLS и подмена сертификатов.
-- Произвольный UDP и IPv6. Парсер UDP используется для распознавания; мутации UDP не выполняются: opt-in QUIC-контур добавляет отдельный fake Initial, а оригинальная датаграмма всегда остаётся неизменной.
+- Произвольный UDP, IPv6 и пересборка IP-фрагментов. Парсер UDP используется для распознавания; по умолчанию QUIC-контур только добавляет отдельный fake Initial, а оригинальная датаграмма остаётся неизменной. С `[quic] fragment_bytes` исходящий Initial заменяется двумя IPv4-фрагментами.
 - Per-process правила на сетевом слое WinDivert.
 - Самообучение и ML в MVP.
 - macOS, Linux и Android как пользовательские платформы.
@@ -69,7 +69,7 @@ AdaptiveDPI работает как выборочный DPI-менеджер:
 ### 6.1 Workspace
 
 - adpi-model — идентификаторы, домены, flow key, события.
-- adpi-packet — парсинг IP/TCP/UDP/DNS/TLS/HTTP и преобразование только IP/TCP. UDP не мутируется: QUIC-контур отправляет синтетический fake Initial, оригинал не меняется.
+- adpi-packet — парсинг IP/TCP/UDP/DNS/TLS/HTTP, преобразование IP/TCP и opt-in разбиение IPv4/UDP-датаграммы на два IPv4-фрагмента. Входящие фрагменты не пересобираются: QUIC-контур по умолчанию отправляет синтетический fake Initial, оригинал не меняется.
 - adpi-core — классификация, политика, scoring, breaker, controller.
 - adpi-strategies — чистые стратегии преобразования пакетов.
 - adpi-config — версионированная конфигурация и atomic apply.
@@ -166,7 +166,7 @@ WinDivert по умолчанию удаляет перехваченный па
 - прирост handshake latency p50 ≤5 ms, p95 ≤20 ms;
 - fail-open ≤500 ms после остановки процесса;
 - неизвестный трафик — 0 изменённых пакетов;
-- UDP — 0 изменённых пакетов; при opt-in QUIC добавляется fake Initial, оригинал не меняется;
+- UDP — 0 изменённых пакетов без opt-in; opt-in QUIC по умолчанию добавляет fake Initial и не меняет оригинал, а с `fragment_bytes` заменяет исходящий Initial двумя IPv4-фрагментами;
 - не более 6 переключений на домен в час;
 - cooldown не менее 60 секунд;
 - 0 BSOD в soak-тесте.
@@ -184,7 +184,8 @@ WinDivert по умолчанию удаляет перехваченный па
 - `pipeline.sticky_direct`, `pipeline.time_budget_exceeded`, `pipeline.handshake_overflow`, `pipeline.flow_reuse` — причины осознанного direct без роста fail-open;
 - `pipeline.fast_direct` — пакеты «осевшего» потока после лимита `max_data_packets`, обработанные без классификации и преобразования; счётчик растёт до доставки, поэтому неудачная отправка тоже учтена;
 - `pipeline.fail_open.segmentation` — план не удалось уложить в MSS потока, пакет ушёл direct;
-- `pipeline.udp.captured`, `pipeline.udp.initial`, `pipeline.udp.transformed`, `pipeline.udp.fake_sent`, `pipeline.udp.fail_open` — opt-in QUIC-контур: захват, распознанный Initial, пары fake+оригинал, отправленные фейки и попытки уйти direct; `fail_open` растёт до direct-retry, поэтому может сочетаться с уже отправленным fake-бурстом;
+- `pipeline.udp.captured`, `pipeline.udp.initial`, `pipeline.udp.transformed`, `pipeline.udp.fake_sent`, `pipeline.udp.fail_open` — opt-in QUIC-контур: захват, распознанный Initial, fake и доставленная замена (оригинал или два фрагмента), отправленные фейки и попытки уйти direct; `fail_open` растёт до direct-retry, поэтому может сочетаться с уже отправленным fake-бурстом, а также отмечает запрошенное разбиение, которое не удалось построить;
+- `pipeline.udp.fragmented` — исходящие Initial, заменённые на проводе двумя IPv4-фрагментами по `[quic] fragment_bytes`; растёт вместе с `pipeline.udp.transformed`, но не при fail-open разбиения;
 - `pipeline.udp.reassembled` — SNI собран из CRYPTO-фрагментов нескольких Initial (Chrome дробит ClientHello); счётчик растёт всякий раз, когда имя получено межпакетной сборкой, независимо от allowlist, а fake отправляется на датаграмме, которая завершает имя, только если домен разрешён;
 - `pipeline.udp.no_sni`, `pipeline.udp.not_allowed`, `pipeline.udp.fake_empty` — причины, по которым Initial остался direct: имя не найдено в доступном префиксе или буфер пересборки недоступен (переполнен, нет часов), домен вне allowlist, fake не собрался.
 
@@ -225,7 +226,7 @@ Browser-проверка подтверждает только доступно�
 - IP-блокировки не обходятся.
 - ECH может скрыть SNI.
 - DoH и DNS-подмена осложняют классификацию.
-- QUIC-контур опционален: включается только полным opt-in и требует перезапуска службы, потому что фильтр WinDivert собирается при открытии адаптера.
+- QUIC-контур опционален: включается только полным opt-in и требует перезапуска службы, потому что фильтр WinDivert собирается при открытии адаптера. Поле `[quic] fragment_bytes` (0 — выключено, иначе 8..1400 кратно 8) задаёт позицию в байтах UDP payload: Initial уходит двумя IPv4-фрагментами, а если датаграмму нельзя разбить, она доставляется целиком (fail-open).
 - Сигналы RST/retrans/timeout косвенные и могут давать ложные срабатывания.
 - Для одного непрерывного TLS ClientHello разрешён TCP split только последнего фрагмента. `split_at` остаётся относительным к началу ClientHello и должен находиться внутри последнего фрагмента; уже отправленный префикс не переписывается и не отправляется повторно. Успешный tail split отмечается аудитом `strategy_applied_reassembled_tail`.
 - Перестановки, повторы, перекрытия, gaps, несколько TLS-записей, HTTP-пересборка, неподдерживаемые стратегии и split point вне последнего фрагмента уходят direct. Для пакета с известным доменом это packet-level `pipeline.fail_open.reassembled`; split point в уже отправленном префиксе имеет причину `transform_unavailable_reassembled_prefix`.

@@ -12,7 +12,8 @@ use adpi_model::DomainName;
 use crate::schema::{
     valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig,
     StrategyStep, UpdateMode, UpdateSource, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS,
-    QUIC_FAKE_MAX_TTL, SCHEMA_VERSION,
+    QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES, QUIC_FRAGMENT_UNIT_BYTES,
+    SCHEMA_VERSION,
 };
 use crate::{ConfigWarning, RuleAction, StartMode};
 
@@ -349,6 +350,23 @@ fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valida
             ValidationCode::InvalidFilter,
             "service.filter",
             "service.quic.enabled requires filter.udp = true and filter.quic = true",
+        );
+    }
+    if quic.fragment_bytes != 0
+        && (!(QUIC_FRAGMENT_MIN_BYTES..=QUIC_FRAGMENT_MAX_BYTES).contains(&quic.fragment_bytes)
+            || quic.fragment_bytes % QUIC_FRAGMENT_UNIT_BYTES != 0)
+    {
+        push(
+            issues,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fragment_bytes",
+            format!(
+                "fragment_bytes {} must be 0 (off) or a multiple of {} between {} and {}",
+                quic.fragment_bytes,
+                QUIC_FRAGMENT_UNIT_BYTES,
+                QUIC_FRAGMENT_MIN_BYTES,
+                QUIC_FRAGMENT_MAX_BYTES
+            ),
         );
     }
     if !quic.enabled {

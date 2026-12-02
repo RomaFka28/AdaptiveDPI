@@ -117,6 +117,14 @@ fn valid_quic_service() -> String {
     with_quic_section(&quic_filters(), 3, 2, "example.org")
 }
 
+/// Adds a fragment_bytes key to the enabled opt-in quic section.
+fn with_fragment_bytes(service: &str, fragment_bytes: u32) -> String {
+    service.replace(
+        "[quic]\nenabled = true",
+        &format!("[quic]\nenabled = true\nfragment_bytes = {fragment_bytes}"),
+    )
+}
+
 fn assert_issue(error: &ValidationError, code: ValidationCode, field_fragment: &str) {
     assert!(
         error
@@ -537,6 +545,42 @@ fn quic_fake_parameters_are_range_checked() {
 }
 
 #[test]
+fn quic_fragment_bytes_are_range_checked() {
+    for value in [8, 16, 1400] {
+        let service = with_fragment_bytes(&valid_quic_service(), value);
+        let bundle = bundle_with_service(&service);
+        validate_bundle(&bundle).expect("a multiple of eight in range is valid");
+        assert_eq!(bundle.service.quic.fragment_bytes, value);
+        assert!(quic_capture_enabled(&bundle.service));
+    }
+
+    let off = with_fragment_bytes(&valid_quic_service(), 0);
+    let bundle = bundle_with_service(&off);
+    validate_bundle(&bundle).expect("zero keeps fragmentation off");
+    assert_eq!(bundle.service.quic.fragment_bytes, 0);
+
+    for value in [1, 4, 7, 9, 1408] {
+        let service = with_fragment_bytes(&valid_quic_service(), value);
+        let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
+        assert_issue(
+            &error,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fragment_bytes",
+        );
+    }
+
+    // An inert section is still a configuration mistake, not a silent default.
+    let disabled = with_fragment_bytes(&with_quic_section(SERVICE, 3, 1, "example.org"), 7)
+        .replace("enabled = true", "enabled = false");
+    let error = validate_bundle(&bundle_with_service(&disabled)).unwrap_err();
+    assert_issue(
+        &error,
+        ValidationCode::InvalidQuicConfig,
+        "service.quic.fragment_bytes",
+    );
+}
+
+#[test]
 fn quic_opt_in_still_rejects_ipv6() {
     let service = valid_quic_service().replace("ipv6 = false", "ipv6 = true");
     let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
@@ -654,6 +698,17 @@ fn a_default_quic_section_is_omitted_from_persisted_snapshots() {
     let parsed: adpi_config::ServiceConfig =
         toml::from_str(&text).expect("a persisted service document round-trips");
     assert_eq!(parsed, service);
+
+    let mut fragmenting = service.clone();
+    fragmenting.quic.fragment_bytes = 8;
+    let text = toml::to_string(&fragmenting).expect("a fragment position is persisted");
+    assert!(
+        text.contains("[quic]") && text.contains("fragment_bytes = 8"),
+        "an operator-set fragment position must survive a snapshot: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("the fragmenting document round-trips");
+    assert_eq!(parsed, fragmenting);
 
     let mut enabled = service.clone();
     enabled.filter.udp = true;

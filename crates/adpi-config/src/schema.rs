@@ -73,7 +73,7 @@ impl Default for ServiceConfig {
 
 /// Returns true when the QUIC section holds no operator settings.
 fn quic_is_default(quic: &QuicConfig) -> bool {
-    !quic.enabled && quic.fake.is_none()
+    !quic.enabled && quic.fake.is_none() && quic.fragment_bytes == 0
 }
 
 /// Packet capture filter.
@@ -126,6 +126,15 @@ pub struct QuicConfig {
     /// Fake Initial parameters; required when enabled is true.
     #[serde(default)]
     pub fake: Option<QuicFakeConfig>,
+    /// Split an outbound Initial into two IPv4 fragments at this many bytes of
+    /// the UDP payload before delivering it.
+    ///
+    /// Zero disables fragmentation. Any other value must be a multiple of
+    /// eight inside `QUIC_FRAGMENT_MIN_BYTES..=QUIC_FRAGMENT_MAX_BYTES`;
+    /// validation rejects every other value. A datagram that cannot be split
+    /// is delivered whole.
+    #[serde(default)]
+    pub fragment_bytes: u32,
 }
 
 /// Fake QUIC Initial parameters from the opt-in quic section.
@@ -151,6 +160,15 @@ fn default_quic_ttl() -> u32 {
 fn default_quic_repeats() -> u32 {
     1
 }
+
+/// Smallest accepted QUIC Initial split position, in bytes of the UDP payload.
+pub const QUIC_FRAGMENT_MIN_BYTES: u32 = 8;
+
+/// Largest accepted QUIC Initial split position, in bytes of the UDP payload.
+pub const QUIC_FRAGMENT_MAX_BYTES: u32 = 1_400;
+
+/// Multiplicity an accepted split position must keep.
+pub(crate) const QUIC_FRAGMENT_UNIT_BYTES: u32 = 8;
 
 /// Maximum accepted TTL of a fake QUIC Initial.
 pub const QUIC_FAKE_MAX_TTL: u32 = 8;

@@ -47,7 +47,7 @@ use adpi_model::{
     PacketRecord, StrategyId,
 };
 use adpi_packet::{
-    fix_ipv4_checksum, fix_tcp_checksum,
+    fix_ipv4_checksum, fix_tcp_checksum, fragment_udp_datagram,
     quic::{parse_quic_initial, QuicCryptoFragment, QUIC_INITIAL_MIN_DATAGRAM_LEN},
     tls::{
         client_hello_record_len, extract_sni_from_partial_handshake, TLS_CONTENT_TYPE_HANDSHAKE,
@@ -391,10 +391,10 @@ pub const METRIC_SOURCE_ERRORS: &str = "pipeline.source_errors";
 pub const METRIC_UDP_CAPTURED: &str = "pipeline.udp.captured";
 /// Datagrams that decrypted as a QUIC v1 Initial.
 pub const METRIC_UDP_INITIAL: &str = "pipeline.udp.initial";
-/// Datagrams whose allowlisted SNI produced fakes and the original.
+/// Datagrams whose allowlisted SNI produced fakes and then the replacement.
 ///
-/// Counted only when the original datagram is delivered after the fakes. A
-/// failed original delivery is reported as a sink error and not here.
+/// Counted when the whole original or both IPv4 fragments are delivered after
+/// the fakes. A failed delivery is reported as a sink error and not here.
 pub const METRIC_UDP_TRANSFORMED: &str = "pipeline.udp.transformed";
 /// Captured datagrams whose Initial decrypted but carried no usable SNI.
 ///
@@ -407,6 +407,8 @@ pub const METRIC_UDP_NOT_ALLOWED: &str = "pipeline.udp.not_allowed";
 pub const METRIC_UDP_FAKE_EMPTY: &str = "pipeline.udp.fake_empty";
 /// Initials whose SNI was assembled from several CRYPTO datagrams.
 pub const METRIC_UDP_REASSEMBLED: &str = "pipeline.udp.reassembled";
+/// Initials replaced on the wire by two IPv4 fragments.
+pub const METRIC_UDP_FRAGMENTED: &str = "pipeline.udp.fragmented";
 
 /// How long buffered CRYPTO fragments stay valid without a new datagram.
 const QUIC_FRAGMENT_TTL: Duration = Duration::from_secs(2);
@@ -485,7 +487,8 @@ impl QuicReassembly {
     }
 }
 /// Datagrams whose original was delivered unchanged: no Initial, no SNI, an
-/// unknown domain or a fake burst abandoned before delivery.
+/// unknown domain, a fake burst abandoned before delivery, or a requested
+/// fragmentation that could not be built.
 ///
 /// The counter is raised before the direct retry, so a failed retry can still
 /// leave it set and the sink counters describe that failure. A fake burst that
@@ -1772,6 +1775,54 @@ where
                     return self.forward(packet);
                 }
             }
+        }
+
+        // Opt-in fragmentation replaces the whole Initial on the wire with two
+        // IPv4 fragments so a stateless DPI never sees a complete QUIC header.
+        let fragment_bytes = self
+            .config
+            .quic
+            .as_ref()
+            .map_or(0, |config| config.fragment_bytes);
+        if fragment_bytes != 0 {
+            let Some(pair) = fragment_udp_datagram(&packet.bytes, fragment_bytes as usize) else {
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            };
+            let address = packet.addr;
+            let plan = TransformPlan {
+                original: packet,
+                outputs: vec![
+                    OutPacket {
+                        bytes: pair.first,
+                        kind: OutPacketKind::Rewritten,
+                        address,
+                        impostor: address.impostor,
+                    },
+                    OutPacket {
+                        bytes: pair.second,
+                        kind: OutPacketKind::Rewritten,
+                        address,
+                        impostor: address.impostor,
+                    },
+                ],
+                fake_packets: Vec::new(),
+                seq_delta: 0,
+            };
+            let result = self.inject(plan);
+            match &result {
+                Ok(PipelineStep::Injected(_)) => {
+                    self.increment(METRIC_UDP_TRANSFORMED, 1);
+                    self.increment(METRIC_UDP_FRAGMENTED, 1);
+                }
+                // inject fell back to the whole original after a fragment was
+                // rejected; the original was still delivered exactly once.
+                Ok(_) => self.increment(METRIC_UDP_FAIL_OPEN, 1),
+                // inject already counted the sink error; the first fragment may
+                // be on the wire, so the original is not retried.
+                Err(_) => {}
+            }
+            return result;
         }
 
         let result = self.forward(packet);
