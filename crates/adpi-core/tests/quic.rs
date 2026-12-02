@@ -786,6 +786,41 @@ fn a_refused_attempt_does_not_remember_its_packet_number() {
 }
 
 #[test]
+fn a_refused_reassembled_attempt_does_not_remember_its_packet_number() {
+    // Same swap as on the direct path, but the name arrives from the second
+    // datagram, so the reassembly guard is the one that must stay silent.
+    let (first, second) = split_initial_pair("blocked.example");
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("other.example", 3, 2),
+        FakePacketSource::new(vec![first, second.clone(), second]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    pipeline
+        .run_next()
+        .expect("the middle completes the prefix");
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+
+    pipeline.replace_config(quic_config("blocked.example", 3, 2));
+    pipeline
+        .run_next()
+        .expect("the retransmission is now allowed");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        2,
+        "a refusal is not a faked packet number on the reassembled path"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+}
+
+#[test]
 fn overlapping_fragments_still_form_the_prefix() {
     let hello = client_hello("blocked.example", 40);
     let packet = udp_packet(
