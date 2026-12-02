@@ -331,7 +331,7 @@ enum QuicKind {
     FakeEmpty,
     /// An allowlisted SNI with ready fake datagrams.
     Fakes(Vec<OutPacket>),
-    /// This flow already sent its fake; stay direct.
+    /// This flow already got a fake for this packet number; stay direct.
     Faked,
 }
 

@@ -748,6 +748,44 @@ fn a_new_reassembled_attempt_gets_its_own_fake_burst() {
 }
 
 #[test]
+fn a_refused_attempt_does_not_remember_its_packet_number() {
+    // A live config swap can allow the domain while the client is still
+    // retransmitting the same Initial. The refusal must not be remembered as a
+    // faked packet number, or that retransmission would go direct without a
+    // fake it never got.
+    let hello = client_hello("blocked.example", 40);
+    let attempt = udp_packet(QUIC_PORT, &initial_with_pn(&[(0, &hello)], 1));
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("other.example", 3, 2),
+        FakePacketSource::new(vec![attempt.clone(), attempt]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline
+        .run_next()
+        .expect("the refused attempt is forwarded");
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+
+    pipeline.replace_config(quic_config("blocked.example", 3, 2));
+    pipeline
+        .run_next()
+        .expect("the retransmission is now allowed");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        2,
+        "a refusal is not a faked packet number"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+}
+
+#[test]
 fn overlapping_fragments_still_form_the_prefix() {
     let hello = client_hello("blocked.example", 40);
     let packet = udp_packet(
@@ -919,7 +957,7 @@ fn a_reassembled_flow_does_not_repeat_the_fake() {
     assert_eq!(
         metrics.counter(METRIC_UDP_FAKE_SENT),
         2,
-        "the reassembled path keeps one fake per flow"
+        "the reassembled path keeps one fake per packet number"
     );
     assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 3);
 }
