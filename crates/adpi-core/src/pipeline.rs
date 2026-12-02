@@ -1765,8 +1765,9 @@ where
 
     /// Inspects one datagram for a decryptable, allowlisted QUIC Initial.
     ///
-    /// The method only reads pipeline state, so the caller can borrow it while
-    /// the captured packet is still owned by the caller.
+    /// Fragments that do not yet yield an SNI are buffered per flow, so the
+    /// call mutates the bounded reassembly map. The captured datagram itself is
+    /// never modified.
     fn quic_outcome(&mut self, packet: &PacketRecord) -> QuicOutcome {
         let Some(config) = self.config.quic.clone() else {
             return QuicOutcome::NotInitial;
@@ -1784,7 +1785,23 @@ where
             return QuicOutcome::NotInitial;
         };
         if let Some(sni) = initial.sni.as_deref() {
-            return Self::quic_decision(&config, &view, sni);
+            let Some(now) = self.clock_now() else {
+                return QuicOutcome::NoSni;
+            };
+            let key = view.flow_key();
+            let Some(flow) = self.quic_flow(key, now) else {
+                return QuicOutcome::NoSni;
+            };
+            if flow.faked {
+                return QuicOutcome::Faked;
+            }
+            let outcome = Self::quic_decision(&config, &view, sni);
+            if matches!(outcome, QuicOutcome::Fakes(_)) {
+                if let Some(flow) = self.quic_flows.get_mut(&key) {
+                    flow.faked = true;
+                }
+            }
+            return outcome;
         }
         // Chrome splits its ClientHello over several Initials, so the SNI is
         // often in a fragment that does not start at offset zero. Buffer the
@@ -1793,22 +1810,9 @@ where
             return QuicOutcome::NoSni;
         };
         let key = view.flow_key();
-        if !self.quic_flows.contains_key(&key) && self.quic_flows.len() >= MAX_QUIC_FLOWS {
-            let ttl = QUIC_REASSEMBLY_TTL;
-            self.quic_flows
-                .retain(|_, flow| now.saturating_sub(flow.last_seen) < ttl);
-            if self.quic_flows.len() >= MAX_QUIC_FLOWS {
-                return QuicOutcome::NoSni;
-            }
-        }
-        let entry = self
-            .quic_flows
-            .entry(key)
-            .or_insert_with(|| QuicReassembly::new(now));
-        if now.saturating_sub(entry.last_seen) >= QUIC_REASSEMBLY_TTL {
-            *entry = QuicReassembly::new(now);
-        }
-        entry.last_seen = now;
+        let Some(entry) = self.quic_flow(key, now) else {
+            return QuicOutcome::NoSni;
+        };
         for fragment in &initial.crypto {
             entry.insert(fragment);
         }
@@ -1827,6 +1831,30 @@ where
             return QuicOutcome::Reassembled(fakes);
         }
         outcome
+    }
+
+    /// Returns the bounded reassembly entry for a flow, pruning expired ones.
+    ///
+    /// Returns `None` when the map is full of live flows: the caller then
+    /// forwards the datagram without a fake, which is the fail-open path.
+    fn quic_flow(&mut self, key: FlowKey, now: Duration) -> Option<&mut QuicReassembly> {
+        if !self.quic_flows.contains_key(&key) && self.quic_flows.len() >= MAX_QUIC_FLOWS {
+            let ttl = QUIC_REASSEMBLY_TTL;
+            self.quic_flows
+                .retain(|_, flow| now.saturating_sub(flow.last_seen) < ttl);
+            if self.quic_flows.len() >= MAX_QUIC_FLOWS {
+                return None;
+            }
+        }
+        let entry = self
+            .quic_flows
+            .entry(key)
+            .or_insert_with(|| QuicReassembly::new(now));
+        if now.saturating_sub(entry.last_seen) >= QUIC_REASSEMBLY_TTL {
+            *entry = QuicReassembly::new(now);
+        }
+        entry.last_seen = now;
+        Some(entry)
     }
 
     /// Maps an allowlisted SNI to fake datagrams or to the reason it has none.

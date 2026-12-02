@@ -290,13 +290,6 @@ fn read_varint(data: &[u8], offset: &mut usize) -> Result<u64, QuicError> {
     Ok(value)
 }
 
-/// Walks the decrypted payload and reassembles CRYPTO data starting at zero.
-///
-/// PADDING and PING frames are skipped, ACK frames are parsed only to find
-/// their end, and an unknown frame type stops the scan conservatively. A gap
-/// between CRYPTO frames means the handshake spans several packets, which this
-/// single-packet parser cannot reassemble, so it reports no crypto data rather
-/// than guessing.
 /// Collects every complete CRYPTO frame of a decrypted Initial.
 ///
 /// Stops at the first frame this parser does not understand or that is cut by
@@ -353,6 +346,13 @@ fn collect_crypto_fragments(plaintext: &[u8]) -> Vec<QuicCryptoFragment> {
     fragments
 }
 
+/// Walks the decrypted payload and reassembles CRYPTO data starting at zero.
+///
+/// PADDING and PING frames are skipped, ACK frames are parsed only to find
+/// their end, and an unknown frame type stops the scan conservatively. A gap
+/// between CRYPTO frames means the handshake spans several packets, which this
+/// single-packet parser cannot reassemble, so it reports no crypto data rather
+/// than guessing.
 fn reassemble_crypto(plaintext: &[u8]) -> Result<Option<Vec<u8>>, QuicError> {
     let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut offset = 0usize;
