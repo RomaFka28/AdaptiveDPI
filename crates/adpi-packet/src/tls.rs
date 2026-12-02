@@ -118,6 +118,51 @@ pub fn extract_sni(payload: &[u8]) -> Result<&str, TlsError> {
     core::str::from_utf8(host).map_err(|_| TlsError::Malformed)
 }
 
+/// Extracts the SNI from a possibly truncated TLS ClientHello handshake.
+///
+/// QUIC carries the ClientHello in CRYPTO frames that may span several Initial
+/// datagrams, so the first datagram often holds only a prefix of the message.
+/// Declared handshake and extension lengths are upper bounds here: parsing
+/// stops at the first incomplete field and every read stays bounds-checked.
+/// Returns `None` when the SNI is not inside the available prefix.
+#[must_use]
+pub fn extract_sni_from_partial_handshake(message: &[u8]) -> Option<&str> {
+    if message.first() != Some(&HANDSHAKE_CLIENT_HELLO) {
+        return None;
+    }
+    // QUIC CRYPTO data spans several Initial datagrams, so the first one
+    // carries only a prefix of the ClientHello. The declared handshake and
+    // extension lengths are upper bounds here: parsing stops at the first
+    // incomplete field, and every read stays bounds-checked.
+    let body = message.get(HANDSHAKE_HEADER_LEN..)?;
+    let mut hello = Cursor::new(body);
+    hello.skip(2).ok()?;
+    hello.skip(CLIENT_RANDOM_LEN).ok()?;
+    let session_id_len = usize::from(hello.u8().ok()?);
+    if session_id_len > MAX_SESSION_ID_LEN {
+        return None;
+    }
+    hello.skip(session_id_len).ok()?;
+    let cipher_suites_len = usize::from(hello.u16().ok()?);
+    if cipher_suites_len == 0 || cipher_suites_len % 2 != 0 {
+        return None;
+    }
+    hello.skip(cipher_suites_len).ok()?;
+    let compression_len = usize::from(hello.u8().ok()?);
+    if compression_len == 0 {
+        return None;
+    }
+    hello.skip(compression_len).ok()?;
+    if hello.remaining() == 0 {
+        return None;
+    }
+    let declared_extensions = usize::from(hello.u16().ok()?);
+    let available = declared_extensions.min(hello.remaining());
+    let extensions = hello.take(available).ok()?;
+    let (name_offset, name_len) = parse_extensions_for_host(extensions).ok()?;
+    core::str::from_utf8(extensions.get(name_offset..name_offset.checked_add(name_len)?)?).ok()
+}
+
 /// Extracts SNI from a bare TLS handshake message without a record header.
 ///
 /// QUIC CRYPTO frames carry TLS handshake messages directly (RFC 9001, section

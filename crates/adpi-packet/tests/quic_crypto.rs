@@ -9,6 +9,7 @@ use adpi_packet::quic_crypto::{
     hkdf_sha256_expand, hkdf_sha256_extract, quic_nonce, quic_v1_initial_keys, sha256, Aes128,
     QUIC_V1_INITIAL_SALT,
 };
+use adpi_packet::tls::{extract_sni_from_handshake, extract_sni_from_partial_handshake};
 
 /// Decodes a hex string, ignoring whitespace.
 fn hex(text: &str) -> Vec<u8> {
@@ -308,6 +309,75 @@ fn rfc9001_appendix_a2_client_initial_parses_and_yields_the_sni() {
         Some("example.com"),
         "the RFC example ClientHello carries server_name example.com"
     );
+}
+
+/// Builds a ClientHello handshake whose declared lengths exceed the bytes
+/// actually present, the way QUIC CRYPTO splits look in the first Initial.
+fn truncated_client_hello(host: &str) -> Vec<u8> {
+    let mut server_name_list = vec![0u8];
+    server_name_list.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    server_name_list.extend_from_slice(host.as_bytes());
+    let mut server_name = Vec::new();
+    server_name.extend_from_slice(&(server_name_list.len() as u16).to_be_bytes());
+    server_name.extend_from_slice(&server_name_list);
+
+    let mut extensions = Vec::new();
+    extensions.extend_from_slice(&[0x00, 0x00]);
+    extensions.extend_from_slice(&(server_name.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(&server_name);
+    // A complete second extension so the prefix ends on a boundary, while the
+    // declared handshake length still claims more bytes.
+    extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x42; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let mut message = vec![0x01];
+    let declared = (body.len() + 512) as u32;
+    message.extend_from_slice(&declared.to_be_bytes()[1..]);
+    message.extend_from_slice(&body);
+    message
+}
+
+#[test]
+fn a_partial_client_hello_prefix_still_yields_the_sni() {
+    let message = truncated_client_hello("rr1---sn-example.googlevideo.com");
+
+    assert!(
+        extract_sni_from_handshake(&message).is_err(),
+        "the strict parser must reject a prefix that is shorter than declared"
+    );
+    assert_eq!(
+        extract_sni_from_partial_handshake(&message),
+        Some("rr1---sn-example.googlevideo.com")
+    );
+}
+
+#[test]
+fn a_partial_prefix_without_the_sni_extension_yields_none() {
+    let mut message = truncated_client_hello("example.org");
+    // Cut before the ServerNameList host bytes, leaving only its extension
+    // header and part of the list length.
+    message.truncate(10 + 32 + 1 + 4 + 2 + 2 + 2 + 2);
+    assert_eq!(extract_sni_from_partial_handshake(&message), None);
+}
+
+#[test]
+fn every_prefix_of_a_client_hello_is_parsed_without_panicking() {
+    let message = truncated_client_hello("example.org");
+    for end in 0..=message.len() {
+        let prefix = &message[..end];
+        // Only the complete prefix carries the SNI; shorter ones return None
+        // or a host name, but never panic and never read past the buffer.
+        if let Some(host) = extract_sni_from_partial_handshake(prefix) {
+            assert_eq!(host, "example.org");
+        }
+    }
 }
 
 #[test]

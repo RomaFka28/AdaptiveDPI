@@ -18,7 +18,7 @@
 use crate::quic_crypto::{
     aes128_gcm_open, aes128_header_protection_mask, quic_nonce, quic_v1_initial_keys,
 };
-use crate::tls::extract_sni_from_handshake;
+use crate::tls::{extract_sni_from_handshake, extract_sni_from_partial_handshake};
 
 /// The only QUIC version this module decrypts.
 pub const QUIC_VERSION_1: u32 = 1;
@@ -236,10 +236,15 @@ pub fn parse_quic_initial(datagram: &[u8]) -> Result<QuicInitial, QuicError> {
 
     let crypto = reassemble_crypto(&plaintext)?;
     let (crypto_len, sni) = match crypto {
-        Some(data) => (
-            Some(data.len()),
-            extract_sni_from_handshake(&data).ok().map(str::to_owned),
-        ),
+        Some(data) => {
+            // The first Initial carries only a prefix of Chrome's ClientHello,
+            // so a complete-handshake parse can fail while the SNI is present.
+            let sni = extract_sni_from_handshake(&data)
+                .ok()
+                .or_else(|| extract_sni_from_partial_handshake(&data))
+                .map(str::to_owned);
+            (Some(data.len()), sni)
+        }
         None => (None, None),
     };
 
