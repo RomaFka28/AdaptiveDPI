@@ -2,8 +2,9 @@
 //!
 //! The MVP never mutates UDP traffic. Parsing it is enough to recognise and
 //! exclude it, and to prove in tests that exclusion leaves packets untouched.
-//! The opt-in QUIC branch only reads the payload; it never replaces the
-//! captured datagram.
+//! The opt-in QUIC branch only reads the payload and never rewrites the captured
+//! datagram in place; with `fragment_bytes` the pipeline sends two IPv4
+//! fragments instead of the original.
 
 use crate::view::ParseError;
 

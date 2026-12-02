@@ -197,7 +197,7 @@ cargo test --workspace --all-targets --locked
 | Реальный Pipeline измеряет inert handshake rate на replay corpus | `real_pipeline_replay_measurement` | `cargo test -p adpi-core --test replay real_pipeline_replay_measurement -- --exact --nocapture` |
 | Duplicate не роняет счётчики | `duplicate_packets_are_replayed_without_drops` | `cargo test -p adpi-core --test replay -- duplicate_packets_are_replayed_without_drops` |
 | Out-of-order сохраняет порядок захвата | `out_of_order_packets_keep_capture_order` | `cargo test -p adpi-core --test replay -- out_of_order_packets_keep_capture_order` |
-| UDP только распознаётся, не мутируется | `udp_is_parsed_for_exclusion_only` | `cargo test -p adpi-packet --test parse -- udp_is_parsed_for_exclusion_only` |
+| UDP без opt-in только распознаётся, не мутируется | `udp_is_parsed_for_exclusion_only` | `cargo test -p adpi-packet --test parse -- udp_is_parsed_for_exclusion_only` |
 | UDP проходит pipeline байт в байт | `udp_packet_is_forwarded_byte_for_byte` | `cargo test -p adpi-core --test pipeline -- udp_packet_is_forwarded_byte_for_byte` |
 | Production-фильтр ловит outbound DstPort и inbound SrcPort 80/443, входящие сразу direct, UDP/loopback/impostor исключены | `default_filter_excludes_loopback_impostor_and_udp` и `filter_is_a_direction_union_without_a_global_direction_predicate` | `cargo test -p adpi-win --test filter` |
 | Loopback/impostor уходят direct | `impostor_and_loopback_packets_are_reinjected_direct` | `cargo test -p adpi-win --test mock_ffi -- impostor_and_loopback_packets_are_reinjected_direct` |

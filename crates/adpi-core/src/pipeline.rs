@@ -407,7 +407,8 @@ pub const METRIC_UDP_NOT_ALLOWED: &str = "pipeline.udp.not_allowed";
 pub const METRIC_UDP_FAKE_EMPTY: &str = "pipeline.udp.fake_empty";
 /// Initials whose SNI was assembled from several CRYPTO datagrams.
 pub const METRIC_UDP_REASSEMBLED: &str = "pipeline.udp.reassembled";
-/// Initials replaced on the wire by two IPv4 fragments.
+/// Initials replaced on the wire by two IPv4 fragments; a failed split falls
+/// back to the whole original and is not counted here.
 pub const METRIC_UDP_FRAGMENTED: &str = "pipeline.udp.fragmented";
 
 /// How long buffered CRYPTO fragments stay valid without a new datagram.
