@@ -3101,6 +3101,7 @@ fn hold_timeout_without_new_packets_flushes_in_capture_order() {
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
     let first = generate::tcp_packet(generate::HTTPS_PORT, 2, 0x18, &hello[..25]);
     let second = generate::tcp_packet(generate::HTTPS_PORT, 27, 0x18, &hello[25..50]);
+    let third = generate::tcp_packet(generate::HTTPS_PORT, 52, 0x18, b"third");
     let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
     let clock = FakeClock::new();
     let metrics = FakeMetrics::new();
@@ -3109,7 +3110,7 @@ fn hold_timeout_without_new_packets_flushes_in_capture_order() {
             strategies: vec![split_strategy()],
             ..PipelineConfig::default()
         },
-        FakePacketSource::new([syn, first.clone(), second.clone()]),
+        FakePacketSource::new([syn, first.clone(), second.clone(), third.clone()]),
         FakePacketSink::new(),
         clock.clone(),
         metrics.clone(),
@@ -3119,13 +3120,14 @@ fn hold_timeout_without_new_packets_flushes_in_capture_order() {
 
     pipeline.run_next().expect("SYN");
     assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
-    // A later packet does not extend the deadline: 50 ms after the first hold
-    // the second segment is still appended, but the deadline stays first_held+60.
-    clock.advance(Duration::from_millis(50));
+    // The second packet arrives at 40 ms and is appended, but the deadline
+    // stays first_held + 60 ms: a later packet never extends it.
+    clock.advance(Duration::from_millis(40));
     assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
-    clock.advance(Duration::from_millis(11));
+    clock.advance(Duration::from_millis(30));
 
-    // The start of run_next flushes the expired hold before reading the source.
+    // At 70 ms the hold is expired. The third packet is a real next packet, so
+    // the flush cannot be attributed to source EOF.
     assert_eq!(
         pipeline.run_next().unwrap(),
         PipelineStep::Forwarded(first.clone())
@@ -3134,10 +3136,15 @@ fn hold_timeout_without_new_packets_flushes_in_capture_order() {
         pipeline.run_next().unwrap(),
         PipelineStep::Forwarded(second.clone())
     );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(third.clone()),
+        "the expired flow is Direct and the third packet is not held"
+    );
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 2);
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_HELD), 2);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
-    assert_eq!(metrics.counter(METRIC_STICKY_DIRECT), 0);
+    assert_eq!(metrics.counter(METRIC_STICKY_DIRECT), 1);
 }
 
 #[test]
@@ -3256,6 +3263,40 @@ fn global_held_bytes_cap_evicts_the_oldest_flow_in_capture_order() {
     );
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_HELD), 33);
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 1);
+}
+
+#[test]
+fn a_first_segment_above_the_handshake_cap_is_not_held() {
+    let record_len = 10_100u16;
+    let mut payload = vec![0x16, 0x03, 0x01];
+    payload.extend_from_slice(&record_len.to_be_bytes());
+    payload.push(0x01);
+    payload.extend_from_slice(&(record_len - 4).to_be_bytes()[1..]);
+    payload.resize(10_000, 0);
+    let first = generate::tcp_packet(generate::HTTPS_PORT, 2, 0x18, &payload);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![split_strategy()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, first.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().expect("SYN");
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(first),
+        "a segment above MAX_HANDSHAKE_BYTES fails open instead of being held"
+    );
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_HELD), 0);
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 0);
 }
 
 #[test]

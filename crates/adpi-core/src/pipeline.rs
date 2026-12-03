@@ -1414,6 +1414,8 @@ where
     /// Классификация не выполняется: сохраняются только сырые пакеты и
     /// framing-границы. Предел на поток и глобальный бюджет проверяются здесь
     /// же, поэтому удержание не может вырасти неограниченно.
+    /// Возвращает true, когда удержание действительно начато. Слишком большой
+    /// первый сегмент не сохраняется и уходит обычным fail-open путём.
     fn begin_hold(
         &mut self,
         flow: &FlowKey,
@@ -1421,21 +1423,21 @@ where
         payload: &[u8],
         flags: u8,
         now: Duration,
-    ) {
-        if self.config.flow_capacity == 0 {
-            return;
+    ) -> bool {
+        if self.config.flow_capacity == 0 || payload.len() > MAX_HANDSHAKE_BYTES {
+            return false;
         }
         let Some(entry) = self.flows.lookup(flow, now) else {
-            return;
+            return false;
         };
         let Some(origin) = entry.origin() else {
-            return;
+            return false;
         };
         let flow_first_seen = entry.first_seen();
         if self.segmented_client_hellos.len() >= self.config.flow_capacity {
             self.prune_segmented_client_hellos(now);
             if self.segmented_client_hellos.len() >= self.config.flow_capacity {
-                return;
+                return false;
             }
         }
 
@@ -1446,6 +1448,7 @@ where
         self.segmented_client_hellos.insert(*flow, state);
         self.increment(METRIC_REASSEMBLY_HELD, 1);
         let _ = self.evict_held_over_cap(flow, now);
+        true
     }
 
     /// Возвращает удержанные сегменты в порядке захвата.
@@ -2049,8 +2052,8 @@ where
             && !has_pending
             && origin.is_some_and(|origin| seq.wrapping_sub(origin) == 0)
             && incomplete
+            && self.begin_hold(&key, &packet, payload, tcp.header.flags, started)
         {
-            self.begin_hold(&key, &packet, payload, tcp.header.flags, started);
             return Ok(PipelineStep::Held);
         }
 
@@ -3414,6 +3417,82 @@ mod tests {
             .tcp_payload()
             .expect("output has a payload")
             .len()
+    }
+
+    fn key_with_client_port(port: u16) -> FlowKey {
+        FlowKey::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            port,
+            TLS_PORT,
+            Protocol::Tcp,
+        )
+    }
+
+    #[test]
+    fn mark_direct_flushes_a_held_flow_before_forgetting_it() {
+        let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"held");
+        let key = key_with_client_port(40_001);
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+        let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        state.start_hold(&packet, b"held", 0x18, Duration::ZERO);
+        pipeline.held_bytes = 4;
+        pipeline.segmented_client_hellos.insert(key, state);
+
+        pipeline.mark_direct(key, Some(2), Duration::ZERO);
+
+        assert_eq!(pipeline.held_bytes, 0);
+        assert!(!pipeline.segmented_client_hellos.contains_key(&key));
+        match pipeline.pending_delivery.front() {
+            Some(PendingDelivery::Original {
+                packet: queued,
+                held: true,
+            }) => assert_eq!(queued.bytes, packet.bytes),
+            other => panic!("held packet must be queued, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn global_cap_tie_breaks_by_flow_key() {
+        let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+        for port in [200u16, 100u16] {
+            let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+            state.start_hold(&packet, b"x", 0x18, Duration::ZERO);
+            pipeline
+                .segmented_client_hellos
+                .insert(key_with_client_port(port), state);
+        }
+        pipeline.held_bytes = MAX_HELD_BYTES + 1;
+
+        let current = key_with_client_port(300);
+        assert!(pipeline.evict_held_over_cap(&current, Duration::ZERO));
+
+        assert!(
+            !pipeline
+                .segmented_client_hellos
+                .contains_key(&key_with_client_port(100)),
+            "the smaller flow key wins the deterministic tie-break"
+        );
+        assert!(pipeline
+            .segmented_client_hellos
+            .contains_key(&key_with_client_port(200)));
+        assert_eq!(pipeline.pending_delivery.len(), 1);
+        assert_eq!(pipeline.held_bytes, MAX_HELD_BYTES);
     }
 
     #[test]
