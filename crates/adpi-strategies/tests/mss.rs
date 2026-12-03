@@ -215,6 +215,50 @@ fn a_plan_that_fits_is_returned_bit_identical() {
 }
 
 #[test]
+fn empty_non_control_outputs_are_dropped() {
+    let empty = output(b"", SEQ, TCP_FLAG_ACK, OutPacketKind::Rewritten, false);
+    let data = output(
+        &[1; 10],
+        SEQ,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        OutPacketKind::Rewritten,
+        false,
+    );
+    let limited = limit_plan(plan(vec![empty, data.clone()], Vec::new()), 100)
+        .expect("dropping an empty piece succeeds");
+    assert_eq!(limited.outputs, vec![data]);
+}
+
+#[test]
+fn psh_stays_only_on_the_final_piece_of_the_whole_plan() {
+    let first = output(
+        &[1; 40],
+        SEQ,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        OutPacketKind::Rewritten,
+        false,
+    );
+    let second = output(
+        &[2; 5],
+        SEQ + 40,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        OutPacketKind::Rewritten,
+        false,
+    );
+    let limited = limit_plan(plan(vec![first, second], Vec::new()), 10).expect("plan fits");
+    assert_eq!(limited.outputs.len(), 5);
+    for output in &limited.outputs[..limited.outputs.len() - 1] {
+        let packet = PacketRecord::new(output.bytes.clone(), output.address);
+        let view = PacketView::parse(&packet.bytes, &packet.addr).unwrap();
+        assert_eq!(view.tcp().unwrap().header.flags & TCP_FLAG_PSH, 0);
+    }
+    let last = limited.outputs.last().unwrap();
+    let packet = PacketRecord::new(last.bytes.clone(), last.address);
+    let view = PacketView::parse(&packet.bytes, &packet.addr).unwrap();
+    assert_ne!(view.tcp().unwrap().header.flags & TCP_FLAG_PSH, 0);
+}
+
+#[test]
 fn control_segments_are_never_split() {
     let syn = output(b"", SEQ, TCP_FLAG_SYN, OutPacketKind::Rewritten, false);
     let fin = output(

@@ -116,7 +116,7 @@ fn data_packet_counter_is_monotonic_and_ignores_empty_segments() {
 }
 
 #[test]
-fn mss_from_syn_and_syn_ack_prefers_the_server_value() {
+fn mss_comes_only_from_the_server_syn_ack() {
     let clock = FakeClock::new();
     let mut table = table(4, 30);
     let key = flow(TLS_PORT);
@@ -128,7 +128,11 @@ fn mss_from_syn_and_syn_ack_prefers_the_server_value() {
     entry.observe_client_mss(Some(0));
     assert_eq!(entry.mss(), None, "zero is not a usable MSS");
     entry.observe_client_mss(Some(1460));
-    assert_eq!(entry.mss(), Some(1460));
+    assert_eq!(
+        entry.mss(),
+        None,
+        "the client SYN describes the reverse direction, not this receiver"
+    );
     entry.observe_server_mss(Some(100));
     assert_eq!(
         entry.mss(),

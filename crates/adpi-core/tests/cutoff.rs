@@ -473,12 +473,7 @@ fn a_pending_reassembly_never_takes_the_fast_path() {
         ],
     );
 
-    for _ in 0..5 {
-        assert!(matches!(
-            pipeline.run_next().expect("incomplete ClientHello"),
-            PipelineStep::Forwarded(_)
-        ));
-    }
+    while pipeline.run_next().expect("incomplete ClientHello") != PipelineStep::Shutdown {}
     assert_eq!(
         pipeline.controller().decisions(),
         0,
@@ -486,8 +481,8 @@ fn a_pending_reassembly_never_takes_the_fast_path() {
     );
     assert_eq!(
         metrics.counter(METRIC_FAST_DIRECT),
-        0,
-        "an open reassembly needs every segment, so the cutoff must not skip it"
+        1,
+        "the cutoff applies only after the failed hold is flushed and the flow is direct"
     );
 }
 

@@ -35,8 +35,8 @@ pub fn limit_plan(plan: TransformPlan, mss: usize) -> Option<TransformPlan> {
         return None;
     }
     let mut remaining = MAX_PLAN_OUTPUTS;
-    let outputs = split_outputs(&plan.outputs, mss, &mut remaining)?;
-    let fake_packets = split_outputs(&plan.fake_packets, mss, &mut remaining)?;
+    let outputs = split_outputs(&plan.outputs, mss, &mut remaining, true)?;
+    let fake_packets = split_outputs(&plan.fake_packets, mss, &mut remaining, true)?;
     Some(TransformPlan {
         outputs,
         fake_packets,
@@ -49,10 +49,18 @@ fn split_outputs(
     outputs: &[OutPacket],
     mss: usize,
     remaining: &mut usize,
+    keep_psh_on_last: bool,
 ) -> Option<Vec<OutPacket>> {
     let mut limited = Vec::with_capacity(outputs.len());
-    for output in outputs {
-        split_output(output, mss, remaining, &mut limited)?;
+    let total = outputs.len();
+    for (index, output) in outputs.iter().enumerate() {
+        split_output(
+            output,
+            mss,
+            remaining,
+            &mut limited,
+            keep_psh_on_last && index + 1 == total,
+        )?;
     }
     Some(limited)
 }
@@ -63,10 +71,17 @@ fn split_output(
     mss: usize,
     remaining: &mut usize,
     limited: &mut Vec<OutPacket>,
+    keep_psh: bool,
 ) -> Option<()> {
     let packet = PacketView::parse(&output.bytes, &output.address).ok()?;
     let tcp = packet.tcp()?;
     let payload = tcp.payload;
+    if payload.is_empty() && !has_control_flags(tcp.header.flags) {
+        // Пустой сегмент без управляющего флага не несёт данных и только
+        // тратит окно/бухгалтерию. SYN/FIN/RST с пустым payload значимы и
+        // сохраняются как есть.
+        return Some(());
+    }
     if payload.len() <= mss {
         if *remaining == 0 {
             return None;
@@ -89,7 +104,7 @@ fn split_output(
         let offset = index.checked_mul(mss)?;
         let seq = tcp.header.seq.wrapping_add(u32::try_from(offset).ok()?);
         let mut flags = tcp.header.flags;
-        if index + 1 != chunks {
+        if index + 1 != chunks || !keep_psh {
             flags &= !TCP_FLAG_PSH;
         }
         let bytes = rebuild_tcp(&packet, seq, flags, chunk, None)?;

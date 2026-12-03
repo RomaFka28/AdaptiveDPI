@@ -82,7 +82,6 @@ pub struct FlowEntry {
     /// Sequence number первого байта данных (ISN+1); None до наблюдения SYN.
     origin: Option<u32>,
     /// MSS, объявленный клиентом в SYN.
-    client_mss: Option<u16>,
     /// MSS, объявленный сервером в SYN-ACK.
     server_mss: Option<u16>,
     handshake: HandshakeBuffer,
@@ -99,7 +98,6 @@ impl FlowEntry {
             data_packets: 0,
             classification: None,
             origin: None,
-            client_mss: None,
             server_mss: None,
             handshake: HandshakeBuffer::new(),
         }
@@ -170,16 +168,13 @@ impl FlowEntry {
             .is_some_and(Classification::is_known)
     }
 
-    /// Запоминает MSS из клиентского SYN.
+    /// Клиентский SYN не задаёт MSS выпуска.
     ///
-    /// Нулевое значение не является допустимым MSS и игнорируется: тогда
-    /// действует MSS по умолчанию. Повторный SYN с тем же ISN обновляет
-    /// значение тем же объявлением и ничего не ломает.
-    pub fn observe_client_mss(&mut self, mss: Option<u16>) {
-        if let Some(mss) = mss.filter(|mss| *mss > 0) {
-            self.client_mss = Some(mss);
-        }
-    }
+    /// Объявление в SYN описывает приёмник обратного направления, а не
+    /// получателя клиентских сегментов. Метод сохранён как совместимый seam:
+    /// значение намеренно не запоминается, и без SYN-ACK действует
+    /// DEFAULT_MSS (1460).
+    pub fn observe_client_mss(&mut self, _mss: Option<u16>) {}
 
     /// Запоминает MSS из серверного SYN-ACK.
     ///
@@ -192,16 +187,14 @@ impl FlowEntry {
         }
     }
 
-    /// Возвращает MSS потока, если SYN или SYN-ACK его объявил.
+    /// Возвращает MSS, объявленный получателем клиентских сегментов.
     ///
-    /// Приоритет у MSS из SYN-ACK: именно его объявил получатель клиентских
-    /// сегментов. Без SYN-ACK используется объявление клиента.
+    /// Только SYN-ACK описывает приёмник: объявление из клиентского SYN
+    /// относится к обратному направлению и не должно ограничивать выпуск.
+    /// Без SYN-ACK возвращается None, и pipeline применяет DEFAULT_MSS.
     #[must_use]
     pub const fn mss(&self) -> Option<u16> {
-        match self.server_mss {
-            Some(mss) => Some(mss),
-            None => self.client_mss,
-        }
+        self.server_mss
     }
 
     /// Возвращает число байт, удерживаемых условной пересборкой.

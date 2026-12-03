@@ -122,6 +122,37 @@ impl TlsRecordSplitProfile {
         self.disorder
     }
 
+    /// Возвращает абсолютные границы разделения полного payload.
+    ///
+    /// Смещения отсчитываются от начала TCP payload, то есть включают
+    /// пятибайтовый TLS record header. Пустой результат или None означает, что
+    /// профиль не оставляет данных по обе стороны или payload не является
+    /// целой записью ClientHello. Метод нужен пересборке segmented ClientHello:
+    /// она применяет тот же профиль к собранному сообщению, а не к одному
+    /// сегменту.
+    #[must_use]
+    pub fn boundaries(&self, payload: &[u8]) -> Option<Vec<usize>> {
+        let record = parse_client_hello(payload)?;
+        if self.positions.is_empty() {
+            if self.split_at >= record.record_len {
+                return None;
+            }
+            let offset = TLS_RECORD_HEADER_LEN.checked_add(self.split_at)?;
+            return (offset > 0 && offset < payload.len()).then_some(vec![offset]);
+        }
+        let info = client_hello_info(payload).ok()?;
+        let mut splits = Vec::with_capacity(self.positions.len());
+        for position in &self.positions {
+            splits.push(position.resolve(payload, &info)?);
+        }
+        splits.sort_unstable();
+        splits.dedup();
+        if splits.is_empty() {
+            return None;
+        }
+        Some(splits)
+    }
+
     /// Возвращает перекрытие sequence между соседними сегментами.
     ///
     /// Ноль означает непрерывные сегменты.
