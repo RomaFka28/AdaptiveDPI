@@ -1261,8 +1261,9 @@ where
         }
 
         // Opt-in UDP/QUIC branch. It runs before the TCP-only guard and never
-        // mutates the captured datagram: fakes are separate impostor packets
-        // and the original is delivered exactly once after them.
+        // rewrites the captured datagram in place: fakes are separate impostor
+        // packets and the original is delivered exactly once after them, unless
+        // `fragment_bytes` replaces it with two IPv4 fragments.
         if let Some(datagram) = view.udp() {
             if self.config.quic.is_some()
                 && packet.addr.direction == PacketDirection::Outbound

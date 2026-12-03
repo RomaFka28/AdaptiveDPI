@@ -6,6 +6,12 @@
 //! which still exposes the ports, and copies the UDP checksum unchanged
 //! because it covers the whole reassembled datagram.
 //!
+//! The checksum is copied, not recomputed: WinDivert does not calculate
+//! checksums for packets with the more-fragments flag or a non-zero fragment
+//! offset, so a captured checksum-offload placeholder (zero) stays zero. That
+//! is legal for IPv4, where a zero UDP checksum means the sender did not
+//! compute one, and the peer still reassembles a valid datagram.
+//!
 //! Every rejection returns `None`; the caller then forwards the original
 //! datagram unchanged.
 
@@ -72,7 +78,8 @@ pub const fn valid_fragment_bytes(fragment_bytes: usize) -> bool {
 /// capture carried zero, so the field is never zero and two Initials to one
 /// server cannot share it), clear the don't-fragment flag and recompute the
 /// IPv4 header checksum. The UDP checksum is copied unchanged because it covers the whole
-/// reassembled datagram while the first fragment carries only part of it.
+/// reassembled datagram while the first fragment carries only part of it; a zero
+/// placeholder left by checksum offload stays zero, which IPv4 permits.
 ///
 /// Returns `None` when the position is outside `8..=1400` or not a multiple of
 /// eight, when it is at or beyond the payload, when the packet is not an
