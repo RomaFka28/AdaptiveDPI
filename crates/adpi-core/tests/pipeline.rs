@@ -3148,6 +3148,43 @@ fn hold_timeout_without_new_packets_flushes_in_capture_order() {
 }
 
 #[test]
+fn pure_ack_during_hold_is_forwarded_and_hold_continues() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let first = generate::tcp_packet(generate::HTTPS_PORT, 2, 0x18, &hello[..25]);
+    let ack = generate::tcp_packet(generate::HTTPS_PORT, 27, 0x10, b"");
+    let second = generate::tcp_packet(generate::HTTPS_PORT, 27, 0x18, &hello[25..50]);
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![split_strategy()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, first, ack.clone(), second]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("split"));
+
+    pipeline.run_next().expect("SYN");
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(ack.clone()),
+        "a pure ACK is delivered immediately"
+    );
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Held,
+        "the data hold is not broken by the ACK"
+    );
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_HELD), 2);
+    assert!(pipeline.sink().sent().contains(&ack));
+}
+
+#[test]
 fn reset_during_hold_flushes_before_the_control_packet_and_stays_direct() {
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
     let first = generate::tcp_packet(generate::HTTPS_PORT, 2, 0x18, &hello[..25]);
@@ -3192,17 +3229,22 @@ fn reset_during_hold_flushes_before_the_control_packet_and_stays_direct() {
     assert_eq!(metrics.counter(METRIC_STICKY_DIRECT), 1);
 }
 
-fn large_partial_hello() -> Vec<u8> {
-    // Record declares 8100 bytes while only 8000 are captured: valid framing,
-    // truncated body, so the flow stays in Incomplete and is held.
-    let record_len = 8_100u16;
+fn partial_client_hello(record_len: u16, captured: usize) -> Vec<u8> {
+    // Полный 5-байтовый record header и 4-байтовый handshake header; тело
+    // усечено до captured, поэтому extract_sni возвращает Truncated.
     let mut payload = vec![0x16, 0x03, 0x01];
     payload.extend_from_slice(&record_len.to_be_bytes());
     payload.push(0x01);
     let handshake_len = record_len - 4;
-    payload.extend_from_slice(&handshake_len.to_be_bytes()[1..]);
-    payload.resize(8_000, 0);
+    payload.extend_from_slice(&[0, (handshake_len >> 8) as u8, handshake_len as u8]);
+    payload.resize(captured, 0);
     payload
+}
+
+fn large_partial_hello() -> Vec<u8> {
+    // Record declares 8100 bytes while only 8000 are captured: valid framing,
+    // truncated body, so the flow stays in Incomplete and is held.
+    partial_client_hello(8_100, 8_000)
 }
 
 #[test]
@@ -3267,12 +3309,7 @@ fn global_held_bytes_cap_evicts_the_oldest_flow_in_capture_order() {
 
 #[test]
 fn a_first_segment_above_the_handshake_cap_is_not_held() {
-    let record_len = 10_100u16;
-    let mut payload = vec![0x16, 0x03, 0x01];
-    payload.extend_from_slice(&record_len.to_be_bytes());
-    payload.push(0x01);
-    payload.extend_from_slice(&(record_len - 4).to_be_bytes()[1..]);
-    payload.resize(10_000, 0);
+    let payload = partial_client_hello(10_100, 10_000);
     let first = generate::tcp_packet(generate::HTTPS_PORT, 2, 0x18, &payload);
     let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
     let metrics = FakeMetrics::new();
@@ -3297,6 +3334,51 @@ fn a_first_segment_above_the_handshake_cap_is_not_held() {
     );
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_HELD), 0);
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 0);
+}
+
+#[test]
+fn release_sink_error_reports_already_delivered_pieces() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let segments = tls_segments_with_cuts(&hello, &[25, 50]);
+    let strategy = Strategy::tcp_split(StrategyId::new("split"), 30).unwrap();
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn];
+    packets.extend(segments);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(packets),
+        FailAtSink {
+            fail_at: 3,
+            calls: 0,
+            packets: Vec::new(),
+        },
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    pipeline.run_next().expect("SYN");
+    for _ in 0..3 {
+        assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    }
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    match pipeline.run_next() {
+        Err(PipelineError::Sink { delivery, .. }) => {
+            assert_eq!(
+                delivery,
+                SinkDelivery::Partial(1),
+                "one released piece was already delivered"
+            );
+        }
+        other => panic!("expected a sink error, got {other:?}"),
+    }
 }
 
 #[test]

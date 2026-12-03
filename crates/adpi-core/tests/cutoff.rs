@@ -439,10 +439,11 @@ fn an_unclassified_flow_never_takes_the_fast_path() {
 }
 
 #[test]
-fn a_pending_reassembly_never_takes_the_fast_path() {
+fn an_open_hold_does_not_take_the_fast_path_and_a_flushed_flow_does() {
     // A well-formed TLS record header that declares a 4 KiB ClientHello
     // while only the first 64 body bytes are present: every continuation is a
-    // valid prefix, so the reassembly stays open instead of failing.
+    // valid prefix, so the hold stays open. Only after a non-contiguous
+    // continuation flushes it does the later segment take the cutoff.
     let declared_body_len = 4_000_u32;
     let mut truncated = vec![0x16, 0x03, 0x01];
     truncated.extend_from_slice(&u16::try_from(declared_body_len + 4).unwrap().to_be_bytes());

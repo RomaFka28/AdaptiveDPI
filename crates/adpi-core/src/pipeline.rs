@@ -750,11 +750,12 @@ enum PendingDelivery {
     /// held отмечает пакет, который действительно был удержан: только он
     /// входит в метрику flushed, пакет-триггер перехода — нет.
     Original { packet: PacketRecord, held: bool },
-    /// Кусок выпущенного ClientHello; `first` отмечает первый кусок плана.
+    /// Кусок выпущенного ClientHello; index — сколько кусков плана уже
+    /// доставлено до этого. Он же даёт точный SinkDelivery::Partial при сбое.
     Rewritten {
         output: OutPacket,
         original: PacketRecord,
-        first: bool,
+        index: usize,
     },
 }
 
@@ -1349,6 +1350,18 @@ where
             .any(|state| state.held.is_some())
     }
 
+    /// Учитывает добавленные в удержание байты и сразу применяет глобальный
+    /// предел. Возвращает false, если вытеснен текущий поток: его пакеты уже
+    /// в FIFO, и классификацию продолжать нельзя.
+    fn account_held_bytes(&mut self, flow: &FlowKey, added: usize, now: Duration) -> bool {
+        if added == 0 {
+            return true;
+        }
+        self.held_bytes = self.held_bytes.saturating_add(added);
+        self.increment(METRIC_REASSEMBLY_HELD, 1);
+        self.evict_held_over_cap(flow, now)
+    }
+
     /// Возвращает true, если поток сейчас удерживает первый полёт.
     fn flow_is_holding(&self, flow: &FlowKey) -> bool {
         self.segmented_client_hellos
@@ -1476,20 +1489,7 @@ where
     /// уже в FIFO, и вызывающий не должен продолжать классификацию.
     fn evict_held_over_cap(&mut self, current: &FlowKey, now: Duration) -> bool {
         while self.held_bytes > MAX_HELD_BYTES {
-            let oldest = self
-                .segmented_client_hellos
-                .iter()
-                .filter(|(_, state)| state.held.is_some())
-                .min_by_key(|(flow, state)| {
-                    (
-                        state
-                            .held
-                            .as_ref()
-                            .map_or(Duration::ZERO, |held| held.started),
-                        **flow,
-                    )
-                })
-                .map(|(flow, _)| *flow);
+            let oldest = oldest_held(self.segmented_client_hellos.iter());
             let Some(flow) = oldest else {
                 self.held_bytes = 0;
                 break;
@@ -1579,7 +1579,7 @@ where
             self.pending_delivery.push_back(PendingDelivery::Rewritten {
                 output,
                 original: original.clone(),
-                first: index == 0,
+                index,
             });
         }
         PipelineStep::Held
@@ -1826,7 +1826,7 @@ where
             PendingDelivery::Rewritten {
                 output,
                 original,
-                first,
+                index,
             } => {
                 let packet = packet_from_output(&output);
                 if let Err(error) = self.deliver(&packet) {
@@ -1835,20 +1835,20 @@ where
                         .push_front(PendingDelivery::Rewritten {
                             output,
                             original,
-                            first,
+                            index,
                         });
                     return Err(match error {
                         DeliveryError::Failed(error) => PipelineError::Sink {
                             error,
-                            delivery: SinkDelivery::Partial(0),
+                            delivery: SinkDelivery::Partial(index),
                         },
                         DeliveryError::Panicked => PipelineError::SinkPanic {
-                            delivery: SinkDelivery::Partial(0),
+                            delivery: SinkDelivery::Partial(index),
                         },
                     });
                 }
                 self.increment(METRIC_REASSEMBLY_RELEASED, 1);
-                if first {
+                if index == 0 {
                     self.increment(METRIC_INJECTED, 1);
                 }
                 Ok(Some(PipelineStep::Injected(TransformPlan {
@@ -2024,13 +2024,17 @@ where
         // проверки границ; классификация откладывается до полной записи.
         let mut held_complete = false;
         if self.flow_is_holding(&key) {
+            // Чистый ACK не является частью ClientHello и не должен теряться:
+            // он уходит сразу, а удержание данных продолжается.
+            if payload.is_empty() {
+                return self.forward(packet);
+            }
             let before = self.held_payload_len(&key);
             let observed =
                 self.observe_held_segment(&key, &packet, seq, payload, tcp.header.flags, started);
             let added = self.held_payload_len(&key).saturating_sub(before);
-            if added > 0 {
-                self.held_bytes = self.held_bytes.saturating_add(added);
-                self.increment(METRIC_REASSEMBLY_HELD, 1);
+            if !self.account_held_bytes(&key, added, started) {
+                return Ok(PipelineStep::Held);
             }
             match observed {
                 SegmentedObserve::Duplicate
@@ -3253,6 +3257,27 @@ fn rebuild_tcp_payload(
     Some(rebuilt)
 }
 
+/// Выбирает самый старый удерживаемый поток.
+///
+/// Сначала сравнивается first_held_at, затем ключ потока: порядок не зависит
+/// от порядка обхода HashMap и одинаков для любого набора.
+fn oldest_held<'a>(
+    states: impl Iterator<Item = (&'a FlowKey, &'a SegmentedClientHello)>,
+) -> Option<FlowKey> {
+    states
+        .filter(|(_, state)| state.held.is_some())
+        .min_by_key(|(flow, state)| {
+            (
+                state
+                    .held
+                    .as_ref()
+                    .map_or(Duration::ZERO, |held| held.started),
+                **flow,
+            )
+        })
+        .map(|(flow, _)| *flow)
+}
+
 /// Строит выпуск удержанного ClientHello по готовым границам.
 ///
 /// Байты сообщения не меняются: seq = origin + смещение, ACK/window/flags
@@ -3427,6 +3452,105 @@ mod tests {
             TLS_PORT,
             Protocol::Tcp,
         )
+    }
+
+    fn partial_tls_payload(record_len: u16, captured: usize) -> Vec<u8> {
+        let mut payload = vec![0x16, 0x03, 0x01];
+        payload.extend_from_slice(&record_len.to_be_bytes());
+        payload.push(0x01);
+        let handshake_len = record_len - 4;
+        payload.extend_from_slice(&[0, (handshake_len >> 8) as u8, handshake_len as u8]);
+        payload.resize(captured, 0);
+        payload
+    }
+
+    #[test]
+    fn oldest_held_tie_breaks_by_flow_key() {
+        let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
+        let mut low = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        low.start_hold(&packet, b"x", 0x18, Duration::ZERO);
+        let mut high = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        high.start_hold(&packet, b"x", 0x18, Duration::ZERO);
+        let low_key = key_with_client_port(100);
+        let high_key = key_with_client_port(200);
+        let states = [(high_key, high), (low_key, low)];
+        let oldest = oldest_held(states.iter().map(|(key, state)| (key, state)));
+        assert_eq!(oldest, Some(low_key));
+    }
+
+    #[test]
+    fn oldest_held_prefers_time_over_key() {
+        let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
+        let mut newer_small = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        newer_small.start_hold(&packet, b"x", 0x18, Duration::from_millis(10));
+        let mut older_large = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        older_large.start_hold(&packet, b"x", 0x18, Duration::ZERO);
+        let small_key = key_with_client_port(100);
+        let large_key = key_with_client_port(200);
+        let states = [(small_key, newer_small), (large_key, older_large)];
+        let oldest = oldest_held(states.iter().map(|(key, state)| (key, state)));
+        assert_eq!(
+            oldest,
+            Some(large_key),
+            "first_held_at wins even when its key is larger"
+        );
+    }
+
+    #[test]
+    fn append_respects_the_global_held_bytes_cap() {
+        let first_payload = partial_tls_payload(5_000, 2_000);
+        let second_payload = partial_tls_payload(5_000, 1_000);
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+
+        // First flight for every flow: 100 * 2000 = 200000 bytes, under the cap.
+        for index in 0..100u16 {
+            let port = 45_000 + index;
+            let base = 1_000 + u32::from(index) * 10_000;
+            let syn = with_source_port(generate::tcp_packet(TLS_PORT, base, 0x02, b""), port);
+            let first = with_source_port(
+                generate::tcp_packet(TLS_PORT, base + 1, 0x18, &first_payload),
+                port,
+            );
+            pipeline.process(syn).expect("SYN");
+            assert_eq!(pipeline.process(first).expect("first"), PipelineStep::Held);
+        }
+        assert!(pipeline.held_bytes <= MAX_HELD_BYTES);
+
+        // Second segments are appends: without eviction on append this reaches
+        // 300000 bytes and the cap assertion below fails.
+        for index in 0..100u16 {
+            let port = 45_000 + index;
+            let base = 1_000 + u32::from(index) * 10_000;
+            let second = with_source_port(
+                generate::tcp_packet(TLS_PORT, base + 1 + 2_000, 0x18, &second_payload),
+                port,
+            );
+            assert_eq!(
+                pipeline.process(second).expect("second"),
+                PipelineStep::Held
+            );
+        }
+
+        assert!(
+            pipeline.held_bytes <= MAX_HELD_BYTES,
+            "append must evict until the global cap holds, got {}",
+            pipeline.held_bytes
+        );
+        assert!(
+            !pipeline.pending_delivery.is_empty(),
+            "an evicted flow is queued for fail-open delivery"
+        );
+        assert!(
+            pipeline.segmented_client_hellos.len() < 100,
+            "at least one flow was evicted"
+        );
     }
 
     #[test]
