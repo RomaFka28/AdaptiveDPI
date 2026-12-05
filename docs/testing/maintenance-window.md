@@ -536,8 +536,9 @@ exit 0 и опубликовал `evidence.dryrun.json` (`mode: dry-run`, не f
       выключен владельцем до T0 (VPN-клиенты с WinDivert/WFP-фильтрами
       дают ложные счётчики и конфликт драйверов).
 - [ ] Известно исходное состояние `WinDivert`: на этой машине служба
-      RUNNING из `C:\Users\Roman\Desktop\zapret-discord-youtube-1.10.4\bin\WinDivert64.sys`
-      (чужой драйвер; окно обязано вернуть его в RUNNING).
+      RUNNING из `WinDivert64.sys` в каталоге zapret на этой машине
+      (`<ZAPRET_DIR>\bin\WinDivert64.sys`; чужой драйвер; окно обязано вернуть
+      его в RUNNING).
 - [ ] Пакет окна защищён ACL (§2.2), `--probe` — системный `curl.exe`.
 
 ### 3.2 Последовательность
