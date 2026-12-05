@@ -3006,10 +3006,15 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
             .iter()
             .find(|rule| rule.pattern == pattern)
             .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        let candidates: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
         assert_eq!(
-            rule.strategy_candidates.first().map(|id| id.as_str()),
-            Some("tls_multidisorder"),
-            "config/domains.toml: {pattern} must start with tls_multidisorder"
+            candidates.as_slice(),
+            ["tls_multidisorder", "tls_fake_sni"],
+            "config/domains.toml: {pattern} must start with tls_multidisorder, got {candidates:?}"
         );
     }
 
@@ -3019,10 +3024,15 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
             .iter()
             .find(|rule| rule.pattern == pattern)
             .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        let candidates: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
         assert_eq!(
-            rule.strategy_candidates.first().map(|id| id.as_str()),
-            Some("tls_multidisorder"),
-            "config/domains.toml: {pattern} must start with tls_multidisorder"
+            candidates.as_slice(),
+            ["tls_multidisorder", "tls_fake_sni"],
+            "config/domains.toml: {pattern} must start with tls_multidisorder, got {candidates:?}"
         );
     }
 
@@ -3044,23 +3054,25 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
         );
     }
 
-    let github = bundle
-        .domains
-        .iter()
-        .find(|rule| rule.pattern == "github.com")
-        .expect("config/domains.toml declares github.com");
-    assert!(
-        github
-            .strategy_candidates
+    // GitHub is not filtered; keep it on the ordered split so the shipped
+    // allowlist stays explicit about what does not need the disordered profile.
+    for pattern in ["github.com", "objects.githubusercontent.com"] {
+        let rule = bundle
+            .domains
             .iter()
-            .all(|id| id.as_str() != "tls_multidisorder"),
-        "config/domains.toml: github.com must stay on the ordered split, got {:?}",
-        github
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        let candidates: Vec<&str> = rule
             .strategy_candidates
             .iter()
             .map(|id| id.as_str())
-            .collect::<Vec<_>>()
-    );
+            .collect();
+        assert_eq!(
+            candidates.as_slice(),
+            ["tls_split", "http_host_split"],
+            "config/domains.toml: {pattern} must stay on the ordered split, got {candidates:?}"
+        );
+    }
 
     // The disordered profile must not leak onto an unrelated rule.
     let disorder_patterns: Vec<&str> = YOUTUBE
@@ -3082,6 +3094,15 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
             );
         }
     }
+
+    // The allowlist itself is part of the contract: a new pattern must be
+    // added here together with its expected profile.
+    assert_eq!(
+        bundle.domains.len(),
+        27,
+        "config/domains.toml must keep exactly the pinned set of rules, got {}",
+        bundle.domains.len()
+    );
 
     // Every pattern must be declared once: a duplicate silently replaces the
     // earlier rule in file order for wildcard apexes.

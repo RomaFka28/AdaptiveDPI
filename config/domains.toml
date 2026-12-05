@@ -6,9 +6,9 @@
 # поддерживается). Исключения (action = "exclude") сильнее allow и
 # применяются к любому виду правил. Поле exclusions у allow-правила
 # принимает точные имена и wildcard; CIDR в exclusions не поддерживается.
-# Первый кандидат — начальная стратегия. У YouTube это tls_multidisorder
-# (сегменты в обратном порядке), у X и Discord — упорядоченный tls_split;
-# у github.com правила остались на tls_split.
+# Первый кандидат — начальная стратегия. У YouTube, X и Discord это
+# tls_multidisorder (сегменты в обратном порядке): упорядоченный сплит этот
+# фильтр собирает и рвёт. У github.com оставлен упорядоченный tls_split.
 version = 1
 
 [[rules]]
