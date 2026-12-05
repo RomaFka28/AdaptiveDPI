@@ -625,6 +625,61 @@ fn duplicate_domain_patterns_are_rejected() {
 }
 
 #[test]
+fn randomize_split_requires_sni_positions() {
+    let positions = STRATEGIES.replace(
+        "split_offset = 1",
+        "split_positions = [\"sni\", \"midsld\"]\nrandomize_split = true",
+    );
+    validate_bundle(&parse(SERVICE, DOMAINS, &positions)).expect("randomized split is valid");
+
+    let numeric = STRATEGIES.replace(
+        "split_offset = 1",
+        "split_offset = 1\nrandomize_split = true",
+    );
+    let error = validate_bundle(&parse(SERVICE, DOMAINS, &numeric)).unwrap_err();
+    assert_issue(
+        &error,
+        ValidationCode::InvalidStrategyParameter,
+        "randomize_split",
+    );
+
+    let no_sni = STRATEGIES.replace(
+        "split_offset = 1",
+        "split_positions = [\"midsld\"]\nrandomize_split = true",
+    );
+    let error = validate_bundle(&parse(SERVICE, DOMAINS, &no_sni)).unwrap_err();
+    assert_issue(
+        &error,
+        ValidationCode::InvalidStrategyParameter,
+        "randomize_split",
+    );
+}
+
+#[test]
+fn randomize_split_in_a_typed_step_requires_sni() {
+    let valid = COMPOSITE_FIXTURE
+        .replace(
+            "split_positions = [\"midsld\"]",
+            "split_positions = [\"sni\", \"midsld\"]",
+        )
+        .replace("disorder = true", "disorder = true\nrandomize_split = true");
+    let domains = domains_for("composite_shipped");
+    validate_bundle(&parse(SERVICE, &domains, &valid))
+        .expect("a typed split step with sni and randomize validates");
+
+    let invalid = COMPOSITE_FIXTURE.replace(
+        "split_positions = [\"midsld\"]",
+        "split_positions = [\"midsld\"]\nrandomize_split = true",
+    );
+    let error = composite_error(&invalid);
+    assert_issue(
+        &error,
+        ValidationCode::InvalidStrategyParameter,
+        "randomize_split",
+    );
+}
+
+#[test]
 fn malformed_domain_patterns_are_rejected() {
     for pattern in [
         "exa mple.com",

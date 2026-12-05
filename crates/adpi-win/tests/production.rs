@@ -3187,6 +3187,50 @@ disorder = true
 }
 
 #[test]
+fn randomize_split_maps_into_the_split_profile() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+randomize_split = true
+"#;
+    const DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+    let strategy = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_split"))
+        .expect("tls_split is built");
+    match &strategy.profile {
+        adpi_strategies::StrategyProfile::TlsRecordSplit(profile) => {
+            assert!(
+                profile.randomize(),
+                "randomize_split must reach the profile"
+            );
+            assert_eq!(
+                profile.positions(),
+                &[
+                    adpi_strategies::TlsSplitPosition::MidSld,
+                    adpi_strategies::TlsSplitPosition::Sni,
+                ]
+            );
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+}
+
+#[test]
 fn youtube_rules_release_disordered_segments_while_x_stays_ordered() {
     use adpi_core::selection::SelectorController;
 

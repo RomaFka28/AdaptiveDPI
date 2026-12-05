@@ -11,9 +11,9 @@ use adpi_model::DomainName;
 
 use crate::schema::{
     valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig,
-    StrategyStep, UpdateMode, UpdateSource, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS,
-    QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES, QUIC_FRAGMENT_UNIT_BYTES,
-    SCHEMA_VERSION,
+    StrategyParameters, StrategyStep, UpdateMode, UpdateSource, MVP_TCP_PORTS,
+    QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES,
+    QUIC_FRAGMENT_UNIT_BYTES, SCHEMA_VERSION,
 };
 use crate::{ConfigWarning, RuleAction, StartMode};
 
@@ -698,6 +698,11 @@ fn validate_step_cross_fields(
                     ),
                 );
             }
+            validate_randomize_split(
+                &step.parameters,
+                format!("{prefix}.randomize_split"),
+                issues,
+            );
         }
         _ => {}
     }
@@ -817,6 +822,11 @@ const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[
             min: 0,
             max: MAX_SEQOVL,
         },
+        required: false,
+    },
+    ParameterSpec {
+        name: "randomize_split",
+        kind: ParameterKind::Boolean,
         required: false,
     },
 ];
@@ -1177,6 +1187,51 @@ fn validate_parameters(
 /// them; tls_fake_sni
 /// accepts neither, but its enabled profile needs exactly one fake SNI source
 /// and cannot combine the explicit sni with the rndsni rotation list.
+/// Возвращает имена позиций, если `split_positions` — массив строк.
+fn split_position_names(value: &toml::Value) -> Option<Vec<&str>> {
+    value
+        .as_array()?
+        .iter()
+        .map(toml::Value::as_str)
+        .collect::<Option<Vec<_>>>()
+}
+
+/// Проверяет, что `randomize_split` опирается на позицию `sni`.
+fn validate_randomize_split(
+    parameters: &StrategyParameters,
+    field: String,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let enabled = parameters
+        .get("randomize_split")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    let message = if !parameters.contains_key("split_positions") {
+        Some("randomize_split requires split_positions with the sni position; a numeric split_offset has no SNI anchor")
+    } else {
+        match parameters
+            .get("split_positions")
+            .and_then(split_position_names)
+        {
+            Some(names) if !names.contains(&"sni") => {
+                Some("randomize_split requires the sni split position")
+            }
+            _ => None,
+        }
+    };
+    if let Some(message) = message {
+        push(
+            issues,
+            ValidationCode::InvalidStrategyParameter,
+            field,
+            message,
+        );
+    }
+}
+
 fn validate_cross_field_parameters(
     index: usize,
     strategy: &StrategyConfig,
@@ -1205,6 +1260,11 @@ fn validate_cross_field_parameters(
                     ),
                 );
             }
+            validate_randomize_split(
+                &strategy.parameters,
+                parameter_field(index, "randomize_split"),
+                issues,
+            );
         }
         "tls_fake_sni" => {
             if both_splits {

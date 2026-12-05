@@ -9,6 +9,11 @@
 # не меньше фактической длины ClientHello/HTTP head, стратегия возвращает
 # direct (преобразование inert). У tls_fake_sni в этом случае инертным
 # становится только split, а подделки всё равно отправляются.
+# randomize_split = true (opt-in, по умолчанию off) сдвигает границу sni внутрь
+# имени: точка детерминированно выбирается по байтам ClientHello между началом
+# SNI и серединой second-level метки. Параметр требует split_positions с "sni"
+# и не применяется к числовому split_offset; для односимвольной 2LD (x.com)
+# диапазон пуст, поведение совпадает с фиксированным sni.
 # tls_split и tls_multidisorder — один и тот же transform разрезания записи;
 # tls_multidisorder отличается только disorder = true и отправляет сегменты
 # в обратном порядке. Параметры глобальны для id, поэтому два поведения
@@ -39,6 +44,7 @@ cost = 10
 [strategies.parameters]
 split_positions = ["sni", "midsld"]
 disorder = false
+# randomize_split = true
 
 [[strategies]]
 id = "tls_multidisorder"

@@ -2261,3 +2261,98 @@ fn composite_profile_rejects_empty_and_fake_with_split() {
     let split = TlsRecordSplitProfile::new(1).expect("profile");
     assert!(CompositeProfile::new(Some(fake), Some(split)).is_ok());
 }
+
+#[test]
+fn randomize_split_requires_the_sni_position() {
+    assert_eq!(
+        TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MidSld])
+            .expect("positions")
+            .with_randomize(true),
+        Err(ProfileError::RandomizeWithoutSni)
+    );
+    assert_eq!(
+        TlsRecordSplitProfile::new(1)
+            .expect("numeric split")
+            .with_randomize(true),
+        Err(ProfileError::RandomizeWithoutSni)
+    );
+    let profile = TlsRecordSplitProfile::with_positions(vec![
+        TlsSplitPosition::Sni,
+        TlsSplitPosition::MidSld,
+    ])
+    .expect("positions")
+    .with_randomize(true)
+    .expect("randomize is allowed");
+    assert!(profile.randomize());
+}
+
+#[test]
+fn randomized_sni_split_is_stable_and_stays_inside_the_host_name() {
+    let profile = TlsRecordSplitProfile::with_positions(vec![
+        TlsSplitPosition::Sni,
+        TlsSplitPosition::MidSld,
+    ])
+    .expect("positions")
+    .with_randomize(true)
+    .expect("randomize is allowed");
+
+    let mut distinct = std::collections::BTreeSet::new();
+    for seed in 0u8..8 {
+        let payload = client_hello_with_session_id("discord.com", &[seed; 4]);
+        let info = client_hello_info(&payload).expect("hello info");
+        let boundaries = profile.boundaries(&payload).expect("boundaries");
+        assert_eq!(boundaries.len(), 2);
+        assert!(boundaries[0] >= info.host_name_offset);
+        assert!(
+            boundaries[0] < boundaries[1],
+            "the point stays inside the name"
+        );
+        distinct.insert(boundaries[0]);
+    }
+    assert!(
+        distinct.len() > 1,
+        "different ClientHellos must vary the split point"
+    );
+
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let addr = outbound_addr();
+    let strategy = Strategy::new(
+        StrategyId::new("randomized"),
+        StrategyProfile::TlsRecordSplit(profile.clone()),
+    );
+    let first = strategy.apply(&PacketView::parse(&bytes, &addr).expect("packet"));
+    let second = strategy.apply(&PacketView::parse(&bytes, &addr).expect("packet"));
+    assert_eq!(first, second, "the same hello keeps the same plan");
+    let boundaries = profile.boundaries(&payload).expect("boundaries");
+    assert_eq!(first.outputs.len(), boundaries.len() + 1);
+    let mut offsets: Vec<usize> = first
+        .outputs
+        .iter()
+        .map(|output| usize::try_from(seq_of(&output.bytes).wrapping_sub(SEQ)).expect("offset"))
+        .collect();
+    offsets.sort_unstable();
+    assert_eq!(
+        &offsets[1..],
+        boundaries.as_slice(),
+        "apply and boundaries must agree on the randomized split"
+    );
+}
+
+#[test]
+fn randomized_split_falls_back_for_a_single_character_sld() {
+    let profile = TlsRecordSplitProfile::with_positions(vec![
+        TlsSplitPosition::Sni,
+        TlsSplitPosition::MidSld,
+    ])
+    .expect("positions")
+    .with_randomize(true)
+    .expect("randomize is allowed");
+    let payload = client_hello("x.com");
+    let info = client_hello_info(&payload).expect("hello info");
+    let boundaries = profile.boundaries(&payload).expect("boundaries");
+    assert_eq!(
+        boundaries[0], info.host_name_offset,
+        "the span is empty for a one-character SLD"
+    );
+}

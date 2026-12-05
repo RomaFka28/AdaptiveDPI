@@ -65,6 +65,8 @@ pub enum ProfileError {
     SeqOvlWithoutSplit,
     /// `ack_offset` больше `FakeTlsProfile::MAX_ACK_OFFSET` по модулю.
     AckOffsetTooLarge,
+    /// Опция рандомизации сплита требует семантической позиции `sni`.
+    RandomizeWithoutSni,
     /// Композиция не содержит ни одного шага.
     EmptyComposite,
     /// Fake-шаг несёт параметры реального split.
@@ -91,6 +93,7 @@ impl fmt::Display for ProfileError {
                 "sequence overlap requires a split offset or split positions"
             }
             Self::AckOffsetTooLarge => "fake packet ACK offset is larger than the profile maximum",
+            Self::RandomizeWithoutSni => "split randomization requires the sni split position",
             Self::EmptyComposite => "a composite profile requires at least one step",
             Self::FakeStepHasSplit => {
                 "the fake step must not carry split parameters; add a split step instead"

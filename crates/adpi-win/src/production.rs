@@ -1872,11 +1872,13 @@ fn build_split_step(params: &ParameterSet<'_>) -> Result<TlsRecordSplitProfile, 
         TlsRecordSplitProfile::with_positions(split_positions)
     }
     .map_err(|error| profile_error(&params.owner, error))?;
+    let randomize = optional_boolean_parameter(params, "randomize_split")?;
     profile
         .with_desync(
             optional_boolean_parameter(params, "disorder")?,
             seqovl_parameter(params)?,
         )
+        .and_then(|profile| profile.with_randomize(randomize))
         .map_err(|error| profile_error(&params.owner, error))
 }
 

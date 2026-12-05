@@ -4,7 +4,7 @@
 use adpi_packet::{client_hello_info, PacketView};
 
 use crate::plan::{self, TransformPlan};
-use crate::split_position::TlsSplitPosition;
+use crate::split_position::{resolve_positions, TlsSplitPosition};
 use crate::ProfileError;
 
 /// Длина заголовка TLS-записи.
@@ -40,6 +40,7 @@ pub struct TlsRecordSplitProfile {
     positions: Vec<TlsSplitPosition>,
     disorder: bool,
     seqovl: usize,
+    randomize: bool,
 }
 
 impl TlsRecordSplitProfile {
@@ -70,6 +71,7 @@ impl TlsRecordSplitProfile {
             positions: Vec::new(),
             disorder: false,
             seqovl: 0,
+            randomize: false,
         })
     }
 
@@ -96,6 +98,7 @@ impl TlsRecordSplitProfile {
             positions,
             disorder: false,
             seqovl: 0,
+            randomize: false,
         })
     }
 
@@ -122,6 +125,30 @@ impl TlsRecordSplitProfile {
         self.disorder
     }
 
+    /// Возвращает true, когда граница `sni` выбирается внутри имени.
+    #[must_use]
+    pub const fn randomize(&self) -> bool {
+        self.randomize
+    }
+
+    /// Включает opt-in рандомизацию позиции `sni`.
+    ///
+    /// Точка выбирается детерминированно по байтам ClientHello между началом
+    /// имени и серединой second-level метки. Для односимвольной SLD диапазон
+    /// пуст и остаётся штатная граница `sni`.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `ProfileError::RandomizeWithoutSni`, если в профиле нет
+    /// семантической позиции `sni` (числовой split или только midsld/endhost).
+    pub fn with_randomize(mut self, enabled: bool) -> Result<Self, ProfileError> {
+        if enabled && !self.positions.contains(&TlsSplitPosition::Sni) {
+            return Err(ProfileError::RandomizeWithoutSni);
+        }
+        self.randomize = enabled;
+        Ok(self)
+    }
+
     /// Возвращает абсолютные границы разделения полного payload.
     ///
     /// Смещения отсчитываются от начала TCP payload, то есть включают
@@ -141,16 +168,7 @@ impl TlsRecordSplitProfile {
             return (offset > 0 && offset < payload.len()).then_some(vec![offset]);
         }
         let info = client_hello_info(payload).ok()?;
-        let mut splits = Vec::with_capacity(self.positions.len());
-        for position in &self.positions {
-            splits.push(position.resolve(payload, &info)?);
-        }
-        splits.sort_unstable();
-        splits.dedup();
-        if splits.is_empty() {
-            return None;
-        }
-        Some(splits)
+        resolve_positions(payload, &info, &self.positions, self.randomize)
     }
 
     /// Возвращает перекрытие sequence между соседними сегментами.
@@ -302,21 +320,9 @@ fn apply_positions(
     seq: u32,
     flags: u8,
 ) -> TransformPlan {
-    let Ok(info) = client_hello_info(payload) else {
+    let Some(splits) = profile.boundaries(payload) else {
         return TransformPlan::direct_view(packet);
     };
-    let mut splits = Vec::with_capacity(profile.positions().len());
-    for position in profile.positions() {
-        let Some(offset) = position.resolve(payload, &info) else {
-            return TransformPlan::direct_view(packet);
-        };
-        splits.push(offset);
-    }
-    splits.sort_unstable();
-    splits.dedup();
-    if splits.is_empty() {
-        return TransformPlan::direct_view(packet);
-    }
 
     plan::split_plan(
         packet,
