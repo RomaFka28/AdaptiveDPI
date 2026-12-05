@@ -343,6 +343,8 @@ pub enum ConfigProblem {
     UnknownStrategyParameter,
     /// Параметр стратегии имеет неверный тип или диапазон.
     InvalidStrategyParameter,
+    /// Список шагов композиции имеет неверную форму.
+    InvalidStrategySteps,
     /// Другой процесс удерживает config lock.
     Locked,
 }
@@ -374,6 +376,7 @@ impl ConfigProblem {
             Self::MissingStrategyParameter => "missing_strategy_parameter",
             Self::UnknownStrategyParameter => "unknown_strategy_parameter",
             Self::InvalidStrategyParameter => "invalid_strategy_parameter",
+            Self::InvalidStrategySteps => "invalid_strategy_steps",
             Self::Locked => "locked",
         }
     }
@@ -580,14 +583,40 @@ pub struct SelectionCheck {
 /// Активная стратегия одного домена для doctor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectionDomainCheck {
-    /// Канонический домен.
+    /// Канонический домен или display-label `ip-<address>` для IPv4-правила.
     pub domain: String,
+    /// IPv4-адрес, когда состояние создано CIDR-правилом.
+    ///
+    /// Поле additive и default для старых сериализованных отчётов.
+    #[serde(default)]
+    pub ipv4: Option<String>,
     /// Активная стратегия; None означает direct или отсутствие выбора.
     pub active_strategy: Option<String>,
     /// Машинное имя причины последней смены.
     pub last_switch_reason: Option<String>,
     /// Число настоящих смен стратегии.
     pub switches: u64,
+    /// Израсходованные пробы в текущем окне.
+    #[serde(default)]
+    pub probe_attempts: u32,
+    /// Остаток бюджета проб в текущем окне.
+    #[serde(default)]
+    pub probe_budget_remaining: u32,
+    /// Стратегии в карантине и остаток cooldown.
+    #[serde(default)]
+    pub quarantined: Vec<SelectionQuarantinedCheck>,
+    /// Машинное имя вердикта последней доменной пробы.
+    #[serde(default)]
+    pub last_probe_outcome: String,
+}
+
+/// Стратегия в карантине для doctor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionQuarantinedCheck {
+    /// Идентификатор стратегии.
+    pub strategy: String,
+    /// Остаток cooldown в секундах.
+    pub remaining_seconds: u64,
 }
 
 /// Полный отчёт doctor.
@@ -981,7 +1010,9 @@ fn validation_problems(issues: &[ValidationIssue]) -> Vec<ConfigProblem> {
         .map(|issue| match issue.code() {
             ValidationCode::UnsupportedVersion => ConfigProblem::UnsupportedVersion,
             ValidationCode::ThresholdOutOfRange => ConfigProblem::ThresholdOutOfRange,
-            ValidationCode::InvalidFilter => ConfigProblem::InvalidFilter,
+            ValidationCode::InvalidFilter | ValidationCode::InvalidQuicConfig => {
+                ConfigProblem::InvalidFilter
+            }
             ValidationCode::UnsafeTransport => ConfigProblem::UnsafeTransport,
             ValidationCode::UnsafeStartMode => ConfigProblem::UnsafeStartMode,
             ValidationCode::UnsafeAutoSwitch => ConfigProblem::UnsafeAutoSwitch,
@@ -996,6 +1027,7 @@ fn validation_problems(issues: &[ValidationIssue]) -> Vec<ConfigProblem> {
             ValidationCode::MissingStrategyParameter => ConfigProblem::MissingStrategyParameter,
             ValidationCode::UnknownStrategyParameter => ConfigProblem::UnknownStrategyParameter,
             ValidationCode::InvalidStrategyParameter => ConfigProblem::InvalidStrategyParameter,
+            ValidationCode::InvalidStrategySteps => ConfigProblem::InvalidStrategySteps,
         })
         .collect();
     problems.sort_unstable();

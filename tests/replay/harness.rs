@@ -306,7 +306,7 @@ fn measure_real_pipeline(
     loop {
         match pipeline.run_next().expect("real pipeline replay packet") {
             PipelineStep::Shutdown => break,
-            PipelineStep::Forwarded(_) | PipelineStep::Injected(_) => {}
+            PipelineStep::Forwarded(_) | PipelineStep::Injected(_) | PipelineStep::Held => {}
         }
     }
 
@@ -690,15 +690,17 @@ fn real_pipeline_replay_measurement() {
     assert_eq!(total.input_packets, 35);
     assert_eq!(total.input_handshake_flows, 9);
     assert_eq!(total.input_handshake_packets, 33);
-    assert_eq!(total.reassembled_flows, 6);
-    assert_eq!(total.transformed_flows, 2);
-    assert_eq!(total.reassembled_tail_transformed_flows, 1);
-    assert_eq!(total.direct_unsupported_flows, 5);
+    // Hold-and-rewrite releases contiguous, duplicate and tls_record_split
+    // scenarios; out-of-order, overlapping and trailing-record flows fail open.
+    assert_eq!(total.reassembled_flows, 3);
+    assert_eq!(total.transformed_flows, 4);
+    assert_eq!(total.reassembled_tail_transformed_flows, 3);
+    assert_eq!(total.direct_unsupported_flows, 0);
     assert_eq!(total.abandonment_count, 1);
-    assert_eq!(total.injected, 2);
-    assert_eq!(total.fail_open_reassembled, 5);
-    assert_eq!(total.fail_open, 5);
-    assert_eq!(total.adapter_fail_open, 5);
+    assert_eq!(total.injected, 4);
+    assert_eq!(total.fail_open_reassembled, 3);
+    assert_eq!(total.fail_open, 3);
+    assert_eq!(total.adapter_fail_open, 3);
 
     println!(
         "total: input_packets={} input_handshake_flows={} input_handshake_packets={} reassembled_flows={} transformed_flows={} reassembled_tail_transformed_flows={} direct_unsupported_flows={} abandonment_count={} pipeline.injected={} pipeline.fail_open.reassembled={} pipeline.fail_open={} adapter.fail_open={}",

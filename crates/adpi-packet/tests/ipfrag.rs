@@ -1,0 +1,245 @@
+//! Behaviour tests for the opt-in IPv4/UDP fragment builder.
+//!
+//! Every datagram below is synthetic, built from documentation addresses
+//! (RFC 5737 TEST-NET ranges). Reassembly in the tests is independent of the
+//! production builder: fragments are placed by their own offset fields, so a
+//! wrong offset or a truncated payload cannot pass.
+
+use adpi_packet::{
+    checksum16, fragment_udp_datagram, sum16, valid_fragment_bytes, IPV4_FRAGMENT_MAX_BYTES,
+    IPV4_FRAGMENT_MIN_BYTES,
+};
+
+const SRC: [u8; 4] = [192, 0, 2, 10];
+const DST: [u8; 4] = [198, 51, 100, 20];
+const SRC_PORT: u16 = 51_515;
+const DST_PORT: u16 = 443;
+const MORE_FRAGMENTS: u16 = 0x2000;
+const DONT_FRAGMENT: u16 = 0x4000;
+const FRAGMENT_OFFSET_MASK: u16 = 0x1fff;
+
+/// Builds an unfragmented IPv4/UDP datagram with correct checksums.
+fn datagram(payload_len: usize, identification: u16) -> Vec<u8> {
+    let udp_len = 8 + payload_len;
+    let total_len = 20 + udp_len;
+    let mut bytes = vec![0u8; total_len];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    bytes[4..6].copy_from_slice(&identification.to_be_bytes());
+    bytes[6..8].copy_from_slice(&DONT_FRAGMENT.to_be_bytes());
+    bytes[8] = 64;
+    bytes[9] = 17;
+    bytes[12..16].copy_from_slice(&SRC);
+    bytes[16..20].copy_from_slice(&DST);
+    let header_checksum = checksum16(&bytes[..20]);
+    bytes[10..12].copy_from_slice(&header_checksum.to_be_bytes());
+    bytes[20..22].copy_from_slice(&SRC_PORT.to_be_bytes());
+    bytes[22..24].copy_from_slice(&DST_PORT.to_be_bytes());
+    bytes[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    for (index, byte) in bytes[28..].iter_mut().enumerate() {
+        *byte = (index % 251) as u8;
+    }
+    let mut pseudo = Vec::with_capacity(12 + udp_len);
+    pseudo.extend_from_slice(&SRC);
+    pseudo.extend_from_slice(&DST);
+    pseudo.push(0);
+    pseudo.push(17);
+    pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&bytes[20..]);
+    let checksum = checksum16(&pseudo);
+    let checksum = if checksum == 0 { u16::MAX } else { checksum };
+    bytes[26..28].copy_from_slice(&checksum.to_be_bytes());
+    bytes
+}
+
+/// Decoded fields of one fragment; asserts the header is independently valid.
+struct Fragment<'a> {
+    identification: u16,
+    flags_fragment: u16,
+    ttl: u8,
+    protocol: u8,
+    payload: &'a [u8],
+}
+
+fn fragment(bytes: &[u8]) -> Fragment<'_> {
+    assert_eq!(bytes[0] >> 4, 4, "fragment has an IPv4 header");
+    let header_len = usize::from(bytes[0] & 0x0f) * 4;
+    assert_eq!(header_len, 20, "fragments must not carry IP options");
+    let total_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+    assert_eq!(total_len, bytes.len(), "declared length matches the buffer");
+    assert_eq!(
+        sum16(&bytes[..header_len]),
+        u16::MAX,
+        "IPv4 header checksum verifies"
+    );
+    assert_eq!(
+        u16::from_be_bytes([bytes[6], bytes[7]]) & DONT_FRAGMENT,
+        0,
+        "a fragment cannot keep the don't-fragment flag"
+    );
+    Fragment {
+        identification: u16::from_be_bytes([bytes[4], bytes[5]]),
+        flags_fragment: u16::from_be_bytes([bytes[6], bytes[7]]),
+        ttl: bytes[8],
+        protocol: bytes[9],
+        payload: &bytes[header_len..total_len],
+    }
+}
+
+/// Places two fragments by their own offset field.
+fn reassemble(first: &[u8], second: &[u8]) -> Vec<u8> {
+    let first = fragment(first);
+    let second = fragment(second);
+    assert_eq!(
+        first.flags_fragment & MORE_FRAGMENTS,
+        MORE_FRAGMENTS,
+        "the first fragment is not last"
+    );
+    assert_eq!(first.flags_fragment & FRAGMENT_OFFSET_MASK, 0);
+    assert_eq!(
+        second.flags_fragment & MORE_FRAGMENTS,
+        0,
+        "the second fragment is the last one"
+    );
+    let offset = usize::from(second.flags_fragment & FRAGMENT_OFFSET_MASK) * 8;
+    assert_eq!(
+        offset,
+        first.payload.len(),
+        "the offset continues exactly where the first fragment ends"
+    );
+    let mut restored = vec![0u8; offset + second.payload.len()];
+    restored[..first.payload.len()].copy_from_slice(first.payload);
+    restored[offset..].copy_from_slice(second.payload);
+    restored
+}
+
+#[test]
+fn two_fragments_reassemble_into_the_original_datagram() {
+    let original = datagram(1200, 0x1234);
+    let pair = fragment_udp_datagram(&original, 8).expect("a valid split succeeds");
+
+    assert_eq!(pair.first.len(), 20 + 8 + 8);
+    assert_eq!(pair.second.len(), 20 + 1200 - 8);
+
+    let first = fragment(&pair.first);
+    let second = fragment(&pair.second);
+    assert_eq!(first.identification, 0x1234);
+    assert_eq!(second.identification, first.identification);
+    assert_ne!(first.identification, 0, "the identification stays non-zero");
+    assert_eq!(first.ttl, 64);
+    assert_eq!(second.ttl, 64);
+    assert_eq!(first.protocol, 17);
+    assert_eq!(second.protocol, 17);
+
+    assert_eq!(
+        reassemble(&pair.first, &pair.second),
+        original[20..].to_vec(),
+        "the fragments reassemble into the original IP payload"
+    );
+    assert_eq!(
+        &pair.first[20..28],
+        &original[20..28],
+        "the UDP header, checksum included, is copied unchanged"
+    );
+    assert_eq!(
+        &pair.second[20..],
+        &original[28 + 8..],
+        "the second fragment carries the remaining payload unchanged"
+    );
+    assert_ne!(pair.first, original);
+    assert_ne!(pair.second, original);
+}
+
+#[test]
+fn every_accepted_position_reassembles_exactly() {
+    let original = datagram(1200, 0x4321);
+    for position in [8, 16, 64, 1000, 1192] {
+        let pair = fragment_udp_datagram(&original, position)
+            .unwrap_or_else(|| panic!("position {position} splits"));
+        assert_eq!(
+            reassemble(&pair.first, &pair.second),
+            original[20..].to_vec(),
+            "position {position} reassembles byte for byte"
+        );
+    }
+
+    let large = datagram(1500, 0x4321);
+    let pair = fragment_udp_datagram(&large, IPV4_FRAGMENT_MAX_BYTES).expect("max position splits");
+    assert_eq!(
+        reassemble(&pair.first, &pair.second),
+        large[20..].to_vec(),
+        "the largest accepted position reassembles byte for byte"
+    );
+}
+
+#[test]
+fn a_zero_identification_is_replaced_consistently() {
+    let first_datagram = datagram(1200, 0);
+    let pair = fragment_udp_datagram(&first_datagram, 8).expect("a valid split succeeds");
+    let identification = fragment(&pair.first).identification;
+
+    assert_ne!(identification, 0);
+    assert_eq!(fragment(&pair.second).identification, identification);
+
+    // A second Initial to the same server must not reuse the identification:
+    // the receiver's reassembly table is keyed by addresses, protocol and id.
+    let mut second_datagram = datagram(1200, 0);
+    second_datagram[28] ^= 0xff;
+    let other = fragment_udp_datagram(&second_datagram, 8).expect("a valid split succeeds");
+    assert_ne!(fragment(&other.first).identification, identification);
+}
+
+#[test]
+fn invalid_positions_are_rejected() {
+    let original = datagram(1200, 0x1234);
+    for position in [0usize, 7, 9, 1200, 1208, 1400, 1408] {
+        assert!(
+            fragment_udp_datagram(&original, position).is_none(),
+            "position {position} must be rejected"
+        );
+    }
+
+    assert!(valid_fragment_bytes(IPV4_FRAGMENT_MIN_BYTES));
+    assert!(valid_fragment_bytes(IPV4_FRAGMENT_MAX_BYTES));
+    assert!(!valid_fragment_bytes(0));
+    assert!(!valid_fragment_bytes(IPV4_FRAGMENT_MIN_BYTES - 1));
+    assert!(!valid_fragment_bytes(IPV4_FRAGMENT_MAX_BYTES + 8));
+    assert!(!valid_fragment_bytes(12));
+}
+
+#[test]
+fn non_udp_and_unexpected_packets_are_rejected() {
+    let original = datagram(1200, 0x1234);
+
+    let mut tcp = original.clone();
+    tcp[9] = 6;
+    assert!(fragment_udp_datagram(&tcp, 8).is_none(), "TCP is rejected");
+
+    let mut fragmented_input = original.clone();
+    fragmented_input[6..8].copy_from_slice(&MORE_FRAGMENTS.to_be_bytes());
+    assert!(
+        fragment_udp_datagram(&fragmented_input, 8).is_none(),
+        "an already fragmented datagram is rejected"
+    );
+
+    let mut with_options = original.clone();
+    with_options[0] = 0x46;
+    with_options.splice(20..20, [0x01, 0x01, 0x01, 0x00]);
+    let total_len = with_options.len() as u16;
+    with_options[2..4].copy_from_slice(&total_len.to_be_bytes());
+    with_options[10..12].copy_from_slice(&[0, 0]);
+    let checksum = checksum16(&with_options[..24]);
+    with_options[10..12].copy_from_slice(&checksum.to_be_bytes());
+    assert!(
+        fragment_udp_datagram(&with_options, 8).is_none(),
+        "an IPv4 header with options is rejected"
+    );
+
+    let mut length_mismatch = original.clone();
+    let udp_len = 8 + 1200 - 8;
+    length_mismatch[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    assert!(
+        fragment_udp_datagram(&length_mismatch, 8).is_none(),
+        "a UDP length field that disagrees with the IPv4 payload is rejected"
+    );
+}

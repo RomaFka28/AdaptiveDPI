@@ -1,0 +1,358 @@
+//! Fake QUIC v1 Initial datagrams for UDP/443 decoys.
+//!
+//! The builder produces structurally valid client Initial datagrams that
+//! carry a decoy ClientHello with the configured server name. Each datagram is
+//! an IPv4/UDP packet with correct checksums and the profile TTL, padded to the
+//! RFC 9000 minimum of 1200 bytes of QUIC payload, encrypted and header
+//! protected with the RFC 9001 v1 client Initial keys of a deterministic
+//! destination connection ID.
+//!
+//! The fakes are impostor packets: they are sent separately and never replace
+//! or modify the real captured datagram. Repeats send the same datagram several
+//! times, because one copy can be lost before the on-path equipment sees it.
+
+use adpi_model::DomainName;
+use adpi_packet::{
+    checksum16,
+    quic_crypto::{
+        aes128_gcm_seal, aes128_header_protection_mask, quic_nonce, quic_v1_initial_keys,
+    },
+    PacketView, QUIC_INITIAL_MIN_DATAGRAM_LEN, QUIC_VERSION_1, UDP_MIN_HEADER_LEN,
+};
+
+use crate::fake_tls::expand_random;
+use crate::plan::{self, OutPacket};
+use crate::ProfileError;
+
+/// Destination port of the opt-in QUIC capture.
+const QUIC_PORT: u16 = 443;
+/// Length of the deterministic destination connection ID.
+const QUIC_DCID_LEN: usize = 8;
+/// Packet number length used by the fake Initial.
+const QUIC_PN_LEN: usize = 2;
+/// Length of the AES-128-GCM authentication tag.
+const QUIC_TAG_LEN: usize = 16;
+/// Frame type of a CRYPTO frame.
+const QUIC_CRYPTO_FRAME: u64 = 0x06;
+/// Fixed long-header Initial header before the length field and packet number.
+///
+/// First byte, version, destination ID length and value, source ID length
+/// (zero), and token length (zero).
+const QUIC_HEADER_LEN: usize = 1 + 4 + 1 + QUIC_DCID_LEN + 1 + 1;
+/// Length of the client random inside the decoy ClientHello.
+const CLIENT_RANDOM_LEN: usize = 32;
+
+/// Checked parameters of the fake QUIC Initial strategy.
+///
+/// The fake host is normalized by DomainName and the TTL and repeat count are
+/// validated by the constructor, so the builder never receives an impossible
+/// value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuicFakeProfile {
+    fake_host: DomainName,
+    ttl: u8,
+    repeats: u8,
+}
+
+impl QuicFakeProfile {
+    /// TTL used when a profile does not name one explicitly.
+    pub const DEFAULT_TTL: u8 = 3;
+
+    /// Maximum accepted TTL.
+    ///
+    /// A fake below eight hops is seen by on-path equipment but normally does
+    /// not reach the server, so it cannot become a duplicate at the peer.
+    pub const MAX_TTL: u8 = 8;
+
+    /// Maximum accepted number of identical copies.
+    pub const MAX_REPEATS: u8 = 8;
+
+    /// Creates a profile with a decoy host, TTL and repeat count.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProfileError::ZeroTtl` or `ProfileError::TtlTooLarge` for a TTL
+    /// outside 1..=8, and `ProfileError::ZeroRepeats` or
+    /// `ProfileError::RepeatsTooLarge` for a repeat count outside 1..=8.
+    pub fn new(fake_host: DomainName, ttl: u8, repeats: u8) -> Result<Self, ProfileError> {
+        if ttl == 0 {
+            return Err(ProfileError::ZeroTtl);
+        }
+        if ttl > Self::MAX_TTL {
+            return Err(ProfileError::TtlTooLarge);
+        }
+        if repeats == 0 {
+            return Err(ProfileError::ZeroRepeats);
+        }
+        if repeats > Self::MAX_REPEATS {
+            return Err(ProfileError::RepeatsTooLarge);
+        }
+        Ok(Self {
+            fake_host,
+            ttl,
+            repeats,
+        })
+    }
+
+    /// Returns the decoy server name.
+    #[must_use]
+    pub const fn fake_host(&self) -> &DomainName {
+        &self.fake_host
+    }
+
+    /// Returns the IPv4 TTL of every fake datagram.
+    #[must_use]
+    pub const fn ttl(&self) -> u8 {
+        self.ttl
+    }
+
+    /// Returns how many identical copies are sent.
+    #[must_use]
+    pub const fn repeats(&self) -> u8 {
+        self.repeats
+    }
+}
+
+/// Builds the fake datagrams for one captured outbound UDP/443 packet.
+///
+/// Returns an empty vector when the packet is not a parsed UDP datagram or
+/// targets another port, so the caller keeps the original datagram only. Every
+/// returned packet is marked as an impostor and carries the capture metadata of
+/// the original with the impostor flag set. The original bytes are never
+/// modified.
+#[must_use]
+pub fn fake_initial(packet: &PacketView<'_>, profile: &QuicFakeProfile) -> Vec<OutPacket> {
+    let Some(bytes) = build_datagram(packet, profile.fake_host(), profile.ttl()) else {
+        return Vec::new();
+    };
+    let address = packet.addr().with_impostor(true);
+    (0..profile.repeats())
+        .map(|_| plan::fake(bytes.clone(), address))
+        .collect()
+}
+
+/// Builds one complete IPv4/UDP fake Initial datagram.
+fn build_datagram(packet: &PacketView<'_>, sni: &DomainName, ttl: u8) -> Option<Vec<u8>> {
+    let udp = packet.udp()?;
+    if udp.header.dst_port != QUIC_PORT {
+        return None;
+    }
+    let dcid = connection_id(packet);
+    let datagram = build_initial(&dcid, sni)?;
+    wrap_udp(
+        packet,
+        udp.header.src_port,
+        udp.header.dst_port,
+        ttl,
+        &datagram,
+    )
+}
+
+/// Builds one QUIC Initial packet padded to the minimum datagram size.
+fn build_initial(dcid: &[u8; QUIC_DCID_LEN], sni: &DomainName) -> Option<Vec<u8>> {
+    let hello = build_client_hello(sni, expand_random(seed(dcid, sni)))?;
+    let mut frames = Vec::new();
+    write_varint(QUIC_CRYPTO_FRAME, &mut frames)?;
+    write_varint(0, &mut frames)?;
+    write_varint(u64::try_from(hello.len()).ok()?, &mut frames)?;
+    frames.extend_from_slice(&hello);
+
+    // Grow the PADDING tail until the whole QUIC datagram reaches the minimum.
+    // The length varint width depends on the value it encodes, so recompute it
+    // on every step instead of assuming two bytes.
+    let mut plaintext_len = frames.len().max(1);
+    loop {
+        let length_value = u64::try_from(QUIC_PN_LEN + plaintext_len + QUIC_TAG_LEN).ok()?;
+        let total = QUIC_HEADER_LEN
+            .checked_add(varint_len(length_value))?
+            .checked_add(QUIC_PN_LEN)?
+            .checked_add(plaintext_len)?
+            .checked_add(QUIC_TAG_LEN)?;
+        if total >= QUIC_INITIAL_MIN_DATAGRAM_LEN {
+            break;
+        }
+        plaintext_len = plaintext_len.checked_add(QUIC_INITIAL_MIN_DATAGRAM_LEN - total)?;
+    }
+
+    let mut plaintext = frames;
+    plaintext.resize(plaintext_len, 0);
+    let length_value = u64::try_from(QUIC_PN_LEN + plaintext_len + QUIC_TAG_LEN).ok()?;
+
+    let mut packet = Vec::with_capacity(plaintext_len + QUIC_HEADER_LEN + varint_len(length_value));
+    packet.push(0xc0 | (u8::try_from(QUIC_PN_LEN).ok()? - 1));
+    packet.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+    packet.push(u8::try_from(dcid.len()).ok()?);
+    packet.extend_from_slice(dcid);
+    packet.push(0); // source connection ID length
+    packet.push(0); // token length
+    write_varint(length_value, &mut packet)?;
+    let pn_offset = packet.len();
+    packet.extend_from_slice(&[0u8; QUIC_PN_LEN]);
+
+    let (keys, _server_keys) = quic_v1_initial_keys(dcid);
+    let nonce = quic_nonce(&keys.iv, 0);
+    let sealed = aes128_gcm_seal(&keys.key, &nonce, &packet, &plaintext);
+    packet.extend_from_slice(&sealed);
+
+    let sample: [u8; 16] = packet.get(pn_offset + 4..pn_offset + 20)?.try_into().ok()?;
+    let mask = aes128_header_protection_mask(&keys.hp, &sample);
+    packet[0] ^= mask[0] & 0x0f;
+    for index in 0..QUIC_PN_LEN {
+        packet[pn_offset + index] ^= mask[1 + index];
+    }
+    Some(packet)
+}
+
+/// Wraps a QUIC datagram in IPv4/UDP with correct checksums and the given TTL.
+fn wrap_udp(
+    packet: &PacketView<'_>,
+    src_port: u16,
+    dst_port: u16,
+    ttl: u8,
+    datagram: &[u8],
+) -> Option<Vec<u8>> {
+    let ipv4 = packet.ipv4();
+    let udp_len = UDP_MIN_HEADER_LEN.checked_add(datagram.len())?;
+    let udp_len_field = u16::try_from(udp_len).ok()?;
+    let total_len = 20usize.checked_add(udp_len)?;
+    let total_len_field = u16::try_from(total_len).ok()?;
+
+    let mut bytes = vec![0u8; total_len];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&total_len_field.to_be_bytes());
+    bytes[4..6].copy_from_slice(&identification(datagram).to_be_bytes());
+    bytes[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    bytes[8] = ttl;
+    bytes[9] = 17;
+    bytes[12..16].copy_from_slice(&ipv4.src.octets());
+    bytes[16..20].copy_from_slice(&ipv4.dst.octets());
+    let header_checksum = checksum16(&bytes[..20]);
+    bytes[10..12].copy_from_slice(&header_checksum.to_be_bytes());
+
+    bytes[20..22].copy_from_slice(&src_port.to_be_bytes());
+    bytes[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    bytes[24..26].copy_from_slice(&udp_len_field.to_be_bytes());
+    bytes[28..].copy_from_slice(datagram);
+
+    let mut pseudo = Vec::with_capacity(12 + udp_len);
+    pseudo.extend_from_slice(&ipv4.src.octets());
+    pseudo.extend_from_slice(&ipv4.dst.octets());
+    pseudo.push(0);
+    pseudo.push(17);
+    pseudo.extend_from_slice(&udp_len_field.to_be_bytes());
+    pseudo.extend_from_slice(&bytes[20..]);
+    let checksum = checksum16(&pseudo);
+    // A zero UDP checksum means "not computed" in IPv4; transmit the all-ones
+    // encoding, which verifies identically.
+    let checksum = if checksum == 0 { u16::MAX } else { checksum };
+    bytes[26..28].copy_from_slice(&checksum.to_be_bytes());
+    Some(bytes)
+}
+
+/// Builds the decoy TLS ClientHello handshake message with a server_name
+/// extension.
+///
+/// QUIC CRYPTO frames carry handshake messages directly, without the TLS
+/// record header (RFC 9001, section 4.1.1), so the returned bytes start with
+/// the handshake type and its three-byte length.
+fn build_client_hello(sni: &DomainName, random: [u8; CLIENT_RANDOM_LEN]) -> Option<Vec<u8>> {
+    let name = sni.as_str().as_bytes();
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&random);
+    body.push(0); // empty session id
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+
+    let list_len = 1usize.checked_add(2)?.checked_add(name.len())?;
+    let mut extensions = Vec::new();
+    extensions.extend_from_slice(&[0x00, 0x00]);
+    extensions.extend_from_slice(&u16::try_from(2 + list_len).ok()?.to_be_bytes());
+    extensions.extend_from_slice(&u16::try_from(list_len).ok()?.to_be_bytes());
+    extensions.push(0); // host_name
+    extensions.extend_from_slice(&u16::try_from(name.len()).ok()?.to_be_bytes());
+    extensions.extend_from_slice(name);
+    extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+    body.extend_from_slice(&u16::try_from(extensions.len()).ok()?.to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let handshake_len = u32::try_from(body.len()).ok()?;
+    let mut handshake = Vec::new();
+    handshake.push(0x01);
+    handshake.extend_from_slice(&handshake_len.to_be_bytes()[1..]);
+    handshake.extend_from_slice(&body);
+
+    Some(handshake)
+}
+
+/// Derives a deterministic destination connection ID from the captured packet.
+///
+/// The hash keeps different flows on different keys while making one capture
+/// replay to identical bytes, which is what the deterministic tests expect.
+fn connection_id(packet: &PacketView<'_>) -> [u8; QUIC_DCID_LEN] {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in packet.bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut cid = hash.to_be_bytes();
+    if cid == [0u8; QUIC_DCID_LEN] {
+        cid[QUIC_DCID_LEN - 1] = 1;
+    }
+    cid
+}
+
+/// Derives the decoy client random from the connection ID and decoy host.
+fn seed(dcid: &[u8; QUIC_DCID_LEN], sni: &DomainName) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in dcid.iter().chain(sni.as_str().as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if hash == 0 {
+        hash = 0x9e37_79b9_7f4a_7c15;
+    }
+    hash
+}
+
+/// Derives an IPv4 identification value from the datagram.
+fn identification(datagram: &[u8]) -> u16 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in datagram {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let value = u16::try_from(hash & 0xffff).unwrap_or(0);
+    if value == 0 {
+        1
+    } else {
+        value
+    }
+}
+
+/// Encodes one QUIC variable-length integer.
+fn write_varint(value: u64, out: &mut Vec<u8>) -> Option<()> {
+    if value < 1 << 6 {
+        out.push(u8::try_from(value).ok()?);
+    } else if value < 1 << 14 {
+        out.extend_from_slice(&(0x4000u16 | u16::try_from(value).ok()?).to_be_bytes());
+    } else if value < 1 << 30 {
+        out.extend_from_slice(&(0x8000_0000u32 | u32::try_from(value).ok()?).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(0xc000_0000_0000_0000u64 | value).to_be_bytes());
+    }
+    Some(())
+}
+
+/// Returns the encoded width of a QUIC variable-length integer.
+fn varint_len(value: u64) -> usize {
+    if value < 1 << 6 {
+        1
+    } else if value < 1 << 14 {
+        2
+    } else if value < 1 << 30 {
+        4
+    } else {
+        8
+    }
+}

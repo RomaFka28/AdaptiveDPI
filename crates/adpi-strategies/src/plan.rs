@@ -7,7 +7,8 @@
 
 use adpi_model::{PacketAddr, PacketRecord};
 use adpi_packet::{
-    fix_ipv4_checksum, fix_tcp_checksum, PacketView, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
+    fix_ipv4_checksum, fix_tcp_checksum, PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
+    TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
 };
 
 /// Роль выходного пакета в плане.
@@ -116,6 +117,98 @@ pub(crate) fn fake(bytes: Vec<u8>, address: PacketAddr) -> OutPacket {
     }
 }
 
+/// Необязательные изменения заголовка при пересборке fake-сегмента.
+///
+/// Все поля по умолчанию отсутствуют: `None` означает «скопировать исходный
+/// байт без изменений». `options` заменяет всю область TCP-опций; длина должна
+/// быть кратна четырём и не превышать 40 байт, иначе пересборка невозможна.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TcpOverrides<'a> {
+    /// Новый TTL IPv4.
+    pub(crate) ttl: Option<u8>,
+    /// Новый ACK number; меняется только при выставленном ACK.
+    pub(crate) ack: Option<u32>,
+    /// Полная замена области TCP-опций.
+    pub(crate) options: Option<&'a [u8]>,
+}
+
+/// Максимальное перекрытие sequence, которое принимают профили split.
+pub(crate) const MAX_SEQOVL: usize = 1_024;
+
+/// Строит реальный split по абсолютным границам TCP payload.
+///
+/// `boundaries` — строго возрастающие смещения от начала payload; каждое
+/// оставляет непустые данные с обеих сторон. При `seqovl = 0` сегменты
+/// непрерывны и идут в возрастающем порядке, поэтому результат побайтово
+/// совпадает с прежним split. При `seqovl > 0` каждый сегмент после первого
+/// начинается на `seqovl` байт раньше своей границы и повторяет те же байты
+/// из предыдущего сегмента; sequence сдвигается на то же смещение. Если
+/// перекрытие не помещается в payload или параметры некорректны, возвращается
+/// None и вызывающая сторона обязана уйти в Direct.
+///
+/// PSH остаётся только на последнем логическом сегменте (том, который
+/// заканчивает payload), независимо от порядка отправки. При `disorder`
+/// выходные пакеты разворачиваются: последний сегмент уходит первым.
+pub(crate) fn split_plan(
+    packet: &PacketView<'_>,
+    payload: &[u8],
+    seq: u32,
+    flags: u8,
+    boundaries: &[usize],
+    disorder: bool,
+    seqovl: usize,
+) -> Option<TransformPlan> {
+    if boundaries.is_empty() || seqovl > MAX_SEQOVL {
+        return None;
+    }
+    let mut previous = 0_usize;
+    for boundary in boundaries {
+        if *boundary <= previous || *boundary >= payload.len() {
+            return None;
+        }
+        previous = *boundary;
+    }
+    if seqovl > 0 && boundaries[0] < seqovl {
+        return None;
+    }
+
+    let segment_count = boundaries.len() + 1;
+    let mut outputs = Vec::with_capacity(segment_count);
+    for index in 0..segment_count {
+        let start = if index == 0 {
+            0
+        } else {
+            boundaries[index - 1].checked_sub(seqovl)?
+        };
+        let end = boundaries.get(index).copied().unwrap_or(payload.len());
+        let segment = payload.get(start..end)?;
+        let seq_offset = u32::try_from(start).ok()?;
+        let segment_flags = if index + 1 == segment_count {
+            flags
+        } else {
+            flags & !TCP_FLAG_PSH
+        };
+        let bytes = rebuild_tcp(
+            packet,
+            seq.wrapping_add(seq_offset),
+            segment_flags,
+            segment,
+            None,
+        )?;
+        outputs.push(rewritten(bytes, *packet.addr()));
+    }
+    if disorder {
+        outputs.reverse();
+    }
+
+    Some(TransformPlan {
+        original: PacketRecord::new(packet.bytes(), *packet.addr()),
+        outputs,
+        fake_packets: Vec::new(),
+        seq_delta: 0,
+    })
+}
+
 /// Пересобирает IPv4/TCP-пакет с новыми sequence, flags, payload и TTL.
 ///
 /// Копирует исходные IP- и TCP-заголовки, включая опции, меняет только
@@ -129,22 +222,64 @@ pub(crate) fn rebuild_tcp(
     payload: &[u8],
     ttl: Option<u8>,
 ) -> Option<Vec<u8>> {
+    rebuild_tcp_with(
+        packet,
+        seq,
+        flags,
+        payload,
+        TcpOverrides {
+            ttl,
+            ..TcpOverrides::default()
+        },
+    )
+}
+
+/// Пересобирает IPv4/TCP-пакет с дополнительными заменами заголовка.
+///
+/// Любая замена применяется до вычисления контрольных сумм, поэтому они
+/// всегда покрывают финальные байты. Опции копируются как единый блок: при
+/// `options = Some` берётся только 20-байтовый TCP-заголовок, затем новая
+/// область опций и пересчитанный data offset.
+pub(crate) fn rebuild_tcp_with(
+    packet: &PacketView<'_>,
+    seq: u32,
+    flags: u8,
+    payload: &[u8],
+    overrides: TcpOverrides<'_>,
+) -> Option<Vec<u8>> {
     let tcp = packet.tcp()?;
     let ip_header_len = usize::from(packet.ipv4().header_len);
-    let tcp_header_len = usize::from(tcp.header.header_len);
+    let tcp_header_len = match overrides.options {
+        Some(options) => {
+            if options.len() > 40 || options.len() % 4 != 0 {
+                return None;
+            }
+            TCP_MIN_HEADER_LEN.checked_add(options.len())?
+        }
+        None => usize::from(tcp.header.header_len),
+    };
     let total_len = u16::try_from(ip_header_len + tcp_header_len + payload.len()).ok()?;
     let bytes = packet.bytes();
     let tcp_start = ip_header_len;
-    let tcp_end = tcp_start.checked_add(tcp_header_len)?;
+    let tcp_end = tcp_start.checked_add(usize::from(tcp.header.header_len))?;
 
     let mut rebuilt = Vec::with_capacity(usize::from(total_len));
     rebuilt.extend_from_slice(bytes.get(..ip_header_len)?);
     rebuilt[2..4].copy_from_slice(&total_len.to_be_bytes());
-    if let Some(ttl) = ttl {
+    if let Some(ttl) = overrides.ttl {
         rebuilt[8] = ttl;
     }
     rebuilt.extend_from_slice(bytes.get(tcp_start..tcp_end)?);
+    if let Some(options) = overrides.options {
+        rebuilt.truncate(tcp_start.checked_add(TCP_MIN_HEADER_LEN)?);
+        rebuilt.extend_from_slice(options);
+        let data_offset = u8::try_from(tcp_header_len / 4).ok()?;
+        rebuilt[tcp_start + 12] = data_offset << 4;
+    }
     rebuilt[tcp_start + 4..tcp_start + 8].copy_from_slice(&seq.to_be_bytes());
+    if let Some(ack) = overrides.ack {
+        rebuilt[tcp_start + 8..tcp_start + 12].copy_from_slice(&ack.to_be_bytes());
+    }
     rebuilt[tcp_start + 13] = flags;
     rebuilt[tcp_start + 16..tcp_start + 18].copy_from_slice(&[0, 0]);
     rebuilt.extend_from_slice(payload);

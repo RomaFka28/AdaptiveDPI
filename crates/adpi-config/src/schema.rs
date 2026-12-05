@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 
-use adpi_model::{DomainName, StrategyId};
+use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 use serde::{Deserialize, Serialize};
 
 use crate::migrate::migrate_service_toml;
@@ -40,6 +40,13 @@ pub struct ServiceConfig {
     /// Packet capture filter.
     #[serde(default)]
     pub filter: FilterConfig,
+    /// Opt-in UDP/QUIC capture and fake Initial settings.
+    ///
+    /// A default section is omitted from persisted snapshots so a build
+    /// without QUIC support can still read a snapshot written here, which
+    /// keeps rollback to a pre-QUIC binary possible.
+    #[serde(default, skip_serializing_if = "quic_is_default")]
+    pub quic: QuicConfig,
     /// Capture queue sizing.
     #[serde(default)]
     pub queue: QueueConfig,
@@ -56,11 +63,17 @@ impl Default for ServiceConfig {
         Self {
             version: SCHEMA_VERSION,
             filter: FilterConfig::default(),
+            quic: QuicConfig::default(),
             queue: QueueConfig::default(),
             limits: LimitsConfig::default(),
             breaker: BreakerConfig::default(),
         }
     }
+}
+
+/// Returns true when the QUIC section holds no operator settings.
+fn quic_is_default(quic: &QuicConfig) -> bool {
+    !quic.enabled && quic.fake.is_none() && quic.fragment_bytes == 0
 }
 
 /// Packet capture filter.
@@ -99,6 +112,92 @@ impl Default for FilterConfig {
     }
 }
 
+/// Opt-in UDP/QUIC capture and fake Initial settings.
+///
+/// The section is absent from the shipped document, so UDP stays direct. Both
+/// filter switches and this section must agree before capture is enabled; no
+/// combination turns QUIC on by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicConfig {
+    /// Whether the UDP/QUIC branch participates in capture and transformation.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Fake Initial parameters; required when enabled is true.
+    #[serde(default)]
+    pub fake: Option<QuicFakeConfig>,
+    /// Split an outbound Initial into two IPv4 fragments at this many bytes of
+    /// the UDP payload before delivering it.
+    ///
+    /// Zero disables fragmentation. Any other value must be a multiple of
+    /// eight inside `QUIC_FRAGMENT_MIN_BYTES..=QUIC_FRAGMENT_MAX_BYTES`;
+    /// validation rejects every other value. A datagram that cannot be split
+    /// is delivered whole.
+    #[serde(default)]
+    pub fragment_bytes: u32,
+}
+
+/// Fake QUIC Initial parameters from the opt-in quic section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuicFakeConfig {
+    /// Decoy server name placed in the fake ClientHello.
+    pub fake_host: String,
+    /// TTL of every fake datagram, 1..=8.
+    #[serde(default = "default_quic_ttl")]
+    pub ttl: u32,
+    /// Number of identical fake copies, 1..=8.
+    #[serde(default = "default_quic_repeats")]
+    pub repeats: u32,
+}
+
+/// Default TTL of a fake QUIC Initial.
+fn default_quic_ttl() -> u32 {
+    3
+}
+
+/// Default number of fake QUIC Initial copies.
+fn default_quic_repeats() -> u32 {
+    1
+}
+
+/// Smallest accepted QUIC Initial split position, in bytes of the UDP payload.
+pub const QUIC_FRAGMENT_MIN_BYTES: u32 = 8;
+
+/// Largest accepted QUIC Initial split position, in bytes of the UDP payload.
+pub const QUIC_FRAGMENT_MAX_BYTES: u32 = 1_400;
+
+/// Multiplicity an accepted split position must keep.
+pub(crate) const QUIC_FRAGMENT_UNIT_BYTES: u32 = 8;
+
+/// Maximum accepted TTL of a fake QUIC Initial.
+pub const QUIC_FAKE_MAX_TTL: u32 = 8;
+
+/// Maximum accepted number of fake QUIC Initial copies.
+pub const QUIC_FAKE_MAX_REPEATS: u32 = 8;
+
+/// Returns true only when QUIC capture, transformation and the fake profile are
+/// all fully enabled.
+///
+/// This is the single predicate shared by the WinDivert filter builder and the
+/// runtime policy builder. It requires IPv4, both transport switches and a
+/// complete fake section with a parseable host and in-range TTL and repeat
+/// count, so no partial configuration widens capture or leaves capture on
+/// while the pipeline has no QUIC settings.
+#[must_use]
+pub fn quic_capture_enabled(service: &ServiceConfig) -> bool {
+    let filter = &service.filter;
+    if !service.quic.enabled || !filter.ipv4 || filter.ipv6 || !filter.udp || !filter.quic {
+        return false;
+    }
+    let Some(fake) = service.quic.fake.as_ref() else {
+        return false;
+    };
+    DomainName::parse(&fake.fake_host).is_ok()
+        && (1..=QUIC_FAKE_MAX_TTL).contains(&fake.ttl)
+        && (1..=QUIC_FAKE_MAX_REPEATS).contains(&fake.repeats)
+}
+
 /// Bounded capture queue configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +224,11 @@ impl Default for QueueConfig {
     }
 }
 
+/// Default probe budget, shared by limits parsing and Default.
+fn default_max_probes_per_domain_per_hour() -> u32 {
+    12
+}
+
 /// Operational limits and service policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,10 +241,23 @@ pub struct LimitsConfig {
     pub updates: UpdatePolicy,
     /// Maximum strategy switches per domain per hour.
     pub max_switches_per_domain_per_hour: u32,
+    /// Maximum candidate probes per domain per hour.
+    ///
+    /// Missing in older service.toml files: the safe default keeps existing
+    /// configurations parseable instead of rejecting them on upgrade.
+    #[serde(default = "default_max_probes_per_domain_per_hour")]
+    pub max_probes_per_domain_per_hour: u32,
     /// Minimum time a strategy stays active before another switch.
     pub min_dwell_seconds: u64,
     /// Time budget for classifying one handshake packet.
     pub handshake_budget_micros: u64,
+    /// Maximum client TCP segments with payload inspected per flow.
+    ///
+    /// Missing in older service.toml files: zero keeps the previous behaviour
+    /// (every segment is classified and decided) and stays parseable on
+    /// upgrade. Validation rejects values above 4096.
+    #[serde(default)]
+    pub max_data_packets: u32,
 }
 
 impl Default for LimitsConfig {
@@ -150,8 +267,10 @@ impl Default for LimitsConfig {
             auto_switch: false,
             updates: UpdatePolicy::default(),
             max_switches_per_domain_per_hour: 6,
+            max_probes_per_domain_per_hour: default_max_probes_per_domain_per_hour(),
             min_dwell_seconds: 60,
             handshake_budget_micros: 5_000,
+            max_data_packets: 0,
         }
     }
 }
@@ -231,9 +350,11 @@ impl Default for BreakerConfig {
 
 /// One domain rule from domains.toml.
 ///
-/// Exact patterns are stored as canonical DomainName strings; wildcard patterns
-/// use a canonical suffix with a leading "*.". Deserialization normalizes case
-/// and a trailing dot so stored and compared rules always agree.
+/// Exact patterns are stored as canonical DomainName strings, wildcard patterns
+/// use a canonical suffix with a leading "*." and IPv4 rules use canonical
+/// "network/prefix" form. Deserialization normalizes case and a trailing dot so
+/// stored and compared rules always agree; a CIDR address with host bits set is
+/// rejected instead of being silently masked.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DomainRule {
     /// Exact domain or wildcard suffix pattern.
@@ -280,8 +401,8 @@ impl<'de> Deserialize<'de> for DomainRule {
         D: serde::Deserializer<'de>,
     {
         let wire = DomainRuleWire::deserialize(deserializer)?;
-        let pattern = canonical_domain_pattern(&wire.pattern).map_err(|message| {
-            serde::de::Error::custom(format!("invalid domain pattern: {message}"))
+        let pattern = canonical_rule_pattern(&wire.pattern).map_err(|message| {
+            serde::de::Error::custom(format!("invalid rule pattern: {message}"))
         })?;
         let mut exclusions = Vec::with_capacity(wire.exclusions.len());
         for exclusion in wire.exclusions {
@@ -308,6 +429,12 @@ pub enum RuleAction {
     Exclude,
 }
 
+/// Parameter table of a legacy strategy profile or of one typed step.
+///
+/// Exposed so the runtime builder can share the same reader code for flat
+/// profiles and steps without depending on the `toml` crate directly.
+pub type StrategyParameters = BTreeMap<String, toml::Value>;
+
 /// One strategy profile from strategies.toml.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -322,6 +449,30 @@ pub struct StrategyConfig {
     pub cost: u32,
     /// Strategy-specific parameters passed to its transform.
     #[serde(default)]
+    pub parameters: BTreeMap<String, toml::Value>,
+    /// Typed steps of a composed profile.
+    ///
+    /// Absent for a legacy flat profile. A present list must not be empty and
+    /// cannot be combined with `parameters`; validation owns the step shape and
+    /// parameter rules so every typo is reported with the same diagnostics as a
+    /// flat profile. A legacy profile serializes without the key at all, so a
+    /// persisted snapshot stays byte-compatible with the earlier format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<StrategyStep>>,
+}
+
+/// One typed step of a composed strategy profile.
+///
+/// `kind` selects the step implementation (`fake` or `split`). Every other key
+/// belongs to that step; unknown keys are kept here so validation can report
+/// them instead of the parser rejecting the document before the field name is
+/// known.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrategyStep {
+    /// Step kind: `fake` or `split`.
+    pub kind: String,
+    /// Parameters of this step only.
+    #[serde(flatten)]
     pub parameters: BTreeMap<String, toml::Value>,
 }
 
@@ -437,7 +588,7 @@ impl ConfigBundle {
     /// bundles assembled directly in Rust before they are applied or compared.
     pub fn canonicalize(&mut self) -> ConfigResult<()> {
         for rule in &mut self.domains {
-            rule.pattern = canonical_domain_pattern(&rule.pattern).map_err(canonical_error)?;
+            rule.pattern = canonical_rule_pattern(&rule.pattern).map_err(canonical_error)?;
             for exclusion in &mut rule.exclusions {
                 *exclusion = canonical_domain_pattern(exclusion).map_err(canonical_error)?;
             }
@@ -463,7 +614,29 @@ pub(crate) fn valid_domain_pattern(pattern: &str) -> bool {
     let Ok(canonical) = canonical_domain_pattern(pattern) else {
         return false;
     };
-    let host = canonical.strip_prefix("*.").unwrap_or(&canonical);
+    domain_pattern_is_safe(&canonical)
+}
+
+/// Returns true for any canonical rule pattern: exact domain, leading wildcard
+/// suffix or IPv4 CIDR.
+///
+/// CIDR rules are accepted for both allow and exclude actions; the kind is
+/// decided by the pattern itself, not by the action. A bare IPv4 address
+/// without a prefix is rejected so an operator cannot accidentally widen a
+/// single address to a domain rule.
+#[must_use]
+pub(crate) fn valid_rule_pattern(pattern: &str) -> bool {
+    let Ok(canonical) = canonical_rule_pattern(pattern) else {
+        return false;
+    };
+    if canonical.contains('/') {
+        return true;
+    }
+    domain_pattern_is_safe(&canonical)
+}
+
+fn domain_pattern_is_safe(canonical: &str) -> bool {
+    let host = canonical.strip_prefix("*.").unwrap_or(canonical);
     host.parse::<IpAddr>().is_err() && host.contains('.')
 }
 
@@ -495,6 +668,25 @@ pub fn canonical_domain_pattern(pattern: &str) -> Result<String, String> {
 
     let host = DomainName::parse(pattern).map_err(|error| error.to_string())?;
     Ok(host.as_str().to_owned())
+}
+
+/// Normalizes a rule pattern: exact domain, leading wildcard suffix or IPv4
+/// CIDR.
+///
+/// The configuration keeps one string field per rule, so this function decides
+/// the pattern kind from its shape. An IPv4 address must carry a prefix; a
+/// bare address fails instead of being read as four numeric DNS labels.
+pub fn canonical_rule_pattern(pattern: &str) -> Result<String, String> {
+    if pattern.contains('/') {
+        let cidr = Ipv4Cidr::parse(pattern).map_err(|error| error.to_string())?;
+        return Ok(cidr.to_string());
+    }
+    if pattern.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Err(
+            "IPv4 rule patterns must use CIDR notation; append /32 for a single address".to_owned(),
+        );
+    }
+    canonical_domain_pattern(pattern)
 }
 
 fn canonical_pattern_matches(pattern: &str, domain: &DomainName) -> bool {

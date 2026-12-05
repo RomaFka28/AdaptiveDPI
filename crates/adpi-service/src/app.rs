@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
-    canonical_domain_pattern, ConfigBundle, ConfigError, ConfigStore, FileConfigStore, RuleAction,
+    canonical_domain_pattern, quic_capture_enabled, ConfigBundle, ConfigError, ConfigStore,
+    ConfigWarning, FileConfigStore, RuleAction, ServiceConfig,
 };
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
@@ -25,12 +26,12 @@ use adpi_model::DomainName;
 use adpi_win::audit::{bound_tail, read_tail, LOG_TAIL_MAX_BYTES};
 use adpi_win::doctor::{
     ConfigCheck, ConflictReport, DoctorReport, DriverCheck, FailOpenCheck, SelectionCheck,
-    SelectionDomainCheck, ServiceCheck,
+    SelectionDomainCheck, SelectionQuarantinedCheck, ServiceCheck,
 };
 use adpi_win::metrics::LocalMetrics;
 #[cfg(windows)]
 use adpi_win::production::{DataPath, DataPathControl};
-use adpi_win::{CloseOutcome, PolicySnapshot};
+use adpi_win::{CloseOutcome, PolicySnapshot, RuleCounts};
 use serde_json::{json, Value};
 
 use crate::service::{ServiceControl, ServiceError, ServiceHost, ServiceState};
@@ -152,6 +153,7 @@ pub trait DataPathStatus: Send + Sync {
         PolicySnapshot {
             version: None,
             skipped_rules: self.skipped_rules(),
+            rule_counts: RuleCounts::default(),
         }
     }
 
@@ -265,6 +267,7 @@ impl DataPathStatus for DataPathControl {
                 .into_iter()
                 .map(|domain| DomainSelectionView {
                     domain: domain.domain.as_str().to_owned(),
+                    ipv4: domain.ipv4.map(|ip| ip.to_string()),
                     active_strategy: domain
                         .active_strategy
                         .map(|strategy| strategy.as_str().to_owned()),
@@ -272,6 +275,17 @@ impl DataPathStatus for DataPathControl {
                         .last_switch_reason
                         .map(|reason| reason.label().to_owned()),
                     switches: domain.switches,
+                    probe_attempts: domain.probe_attempts,
+                    probe_budget_remaining: domain.probe_budget_remaining,
+                    quarantined: domain
+                        .quarantined
+                        .into_iter()
+                        .map(|(strategy, remaining)| QuarantinedStrategyView {
+                            strategy: strategy.as_str().to_owned(),
+                            remaining_seconds: remaining.as_secs(),
+                        })
+                        .collect(),
+                    last_probe_outcome: domain.last_probe_outcome.label().to_owned(),
                 })
                 .collect(),
         ))
@@ -741,6 +755,7 @@ struct PipelineReport {
     fatal: bool,
     snapshot_version: Option<u64>,
     skipped_rules: Vec<String>,
+    rule_counts: RuleCounts,
     selection: Option<SelectionView>,
 }
 
@@ -762,17 +777,38 @@ pub struct SelectionView {
     pub truncated: bool,
 }
 
-/// One domain's active strategy and last switch reason.
+/// One domain's active strategy, switch reason and probe state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainSelectionView {
-    /// Canonical domain name.
+    /// Canonical domain name, or the `ip-<address>` display label for an IPv4
+    /// rule.
     pub domain: String,
+    /// IPv4 address when the row was created by a CIDR rule, additive to the
+    /// pre-existing `domain` field.
+    pub ipv4: Option<String>,
     /// Active strategy; None means direct or not selected yet.
     pub active_strategy: Option<String>,
     /// Machine label of the last adaptive switch reason.
     pub last_switch_reason: Option<String>,
     /// Number of real adaptive switches for this domain state.
     pub switches: u64,
+    /// Probes charged against the rolling budget in the current window.
+    pub probe_attempts: u32,
+    /// Probe budget left in the current window.
+    pub probe_budget_remaining: u32,
+    /// Strategies currently quarantined by their breaker.
+    pub quarantined: Vec<QuarantinedStrategyView>,
+    /// Machine label of the last domain probe verdict.
+    pub last_probe_outcome: String,
+}
+
+/// One quarantined strategy and the remaining cooldown in whole seconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantinedStrategyView {
+    /// Quarantined strategy id.
+    pub strategy: String,
+    /// Remaining cooldown, rounded down to whole seconds.
+    pub remaining_seconds: u64,
 }
 
 impl SelectionView {
@@ -800,8 +836,15 @@ impl SelectionView {
         let mut used = 0_usize;
         for domain in self.domains.drain(..) {
             let cost = domain.domain.len()
+                + domain.ipv4.as_deref().map_or(0, str::len)
                 + domain.active_strategy.as_deref().map_or(0, str::len)
                 + domain.last_switch_reason.as_deref().map_or(0, str::len)
+                + domain.last_probe_outcome.len()
+                + domain
+                    .quarantined
+                    .iter()
+                    .map(|entry| entry.strategy.len() + 48)
+                    .sum::<usize>()
                 + 96;
             if kept.len() >= SELECTION_STATUS_MAX_DOMAINS
                 || used.saturating_add(cost) > SELECTION_STATUS_MAX_BYTES
@@ -825,9 +868,21 @@ impl SelectionView {
                 .iter()
                 .map(|domain| json!({
                     "domain": domain.domain,
+                    "ipv4": domain.ipv4,
                     "active_strategy": domain.active_strategy,
                     "last_switch_reason": domain.last_switch_reason,
                     "switches": domain.switches,
+                    "probe_attempts": domain.probe_attempts,
+                    "probe_budget_remaining": domain.probe_budget_remaining,
+                    "quarantined": domain
+                        .quarantined
+                        .iter()
+                        .map(|entry| json!({
+                            "strategy": entry.strategy,
+                            "remaining_seconds": entry.remaining_seconds,
+                        }))
+                        .collect::<Vec<_>>(),
+                    "last_probe_outcome": domain.last_probe_outcome,
                 }))
                 .collect::<Vec<_>>(),
             "total_domains": self.total_domains,
@@ -893,6 +948,8 @@ pub struct ServiceApp {
     maintenance: Mutex<Option<Arc<dyn MaintenanceControl>>>,
     domains: Mutex<BTreeSet<String>>,
     config_store: Option<Arc<FileConfigStore>>,
+    /// Capture settings the open adapter was started with, when one is attached.
+    opened_capture: Mutex<Option<CaptureFilterSignature>>,
     log: Mutex<VecDeque<String>>,
     log_dir: Option<PathBuf>,
     shutdown: ShutdownSignal,
@@ -901,6 +958,44 @@ pub struct ServiceApp {
     ipc_requests: AtomicUsize,
     metrics: LocalMetrics,
 }
+
+/// Capture and queue settings baked into the adapter when it opens.
+///
+/// The adapter builds its WinDivert filter and queue length once. A config
+/// apply can publish a new policy but cannot rebuild capture, so comparing this
+/// signature with the candidate tells the operator when only a restart works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CaptureFilterSignature {
+    ipv4: bool,
+    ipv6: bool,
+    tcp: bool,
+    /// Canonical form: the filter builder sorts and deduplicates ports.
+    ports: Vec<u16>,
+    /// Full QUIC opt-in; the raw udp/quic flags alone widen nothing.
+    quic: bool,
+    /// Configured queue capacity (at least 1); the adapter clamps it to the
+    /// driver range when it opens.
+    queue_capacity: u32,
+}
+
+impl CaptureFilterSignature {
+    fn of(service: &ServiceConfig) -> Self {
+        let mut ports = service.filter.ports.clone();
+        ports.sort_unstable();
+        ports.dedup();
+        Self {
+            ipv4: service.filter.ipv4,
+            ipv6: service.filter.ipv6,
+            tcp: service.filter.tcp,
+            ports,
+            quic: quic_capture_enabled(service),
+            queue_capacity: service.queue.capacity.max(1),
+        }
+    }
+}
+
+/// Warning code for a config apply that changed capture-only settings.
+pub const CAPTURE_FILTER_RESTART_REQUIRED: &str = "capture.restart_required";
 
 impl ServiceApp {
     /// Создаёт остановленный сервис с необязательным именем pipe для Doctor.
@@ -914,6 +1009,7 @@ impl ServiceApp {
             maintenance: Mutex::new(None),
             domains: Mutex::new(BTreeSet::new()),
             config_store: None,
+            opened_capture: Mutex::new(None),
             log: Mutex::new(VecDeque::new()),
             log_dir: None,
             shutdown: ShutdownSignal::new(),
@@ -990,6 +1086,9 @@ impl ServiceApp {
                 control_only: true,
             })
         };
+        // Only a successful attach replaces the capture identity; a rejected
+        // attach must not change what the live adapter was opened with.
+        *lock(&self.opened_capture) = None;
         if let Some(old) = old {
             old.status.close();
         }
@@ -1058,6 +1157,10 @@ impl ServiceApp {
                 control_only: false,
             })
         };
+        *lock(&self.opened_capture) = self
+            .config_store
+            .as_ref()
+            .map(|store| CaptureFilterSignature::of(&store.current().service));
         if let Some(old) = old {
             old.status.close();
         }
@@ -1294,6 +1397,7 @@ impl ServiceApp {
                     fatal: false,
                     snapshot_version: None,
                     skipped_rules: Vec::new(),
+                    rule_counts: RuleCounts::default(),
                     selection: None,
                 };
             };
@@ -1310,6 +1414,7 @@ impl ServiceApp {
         let policy = status.policy_snapshot();
         let snapshot_version = policy.version.or(fallback_version);
         let skipped_rules = policy.skipped_rules;
+        let rule_counts = policy.rule_counts;
         let windivert = if loader_released {
             "released"
         } else {
@@ -1323,6 +1428,7 @@ impl ServiceApp {
                 fatal: true,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1334,6 +1440,7 @@ impl ServiceApp {
                 fatal: false,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1347,6 +1454,7 @@ impl ServiceApp {
                 fatal,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1358,6 +1466,7 @@ impl ServiceApp {
                 fatal: false,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             };
         }
@@ -1370,6 +1479,7 @@ impl ServiceApp {
                     fatal,
                     snapshot_version,
                     skipped_rules,
+                    rule_counts,
                     selection: selection.clone(),
                 }
             } else {
@@ -1380,6 +1490,7 @@ impl ServiceApp {
                     fatal,
                     snapshot_version,
                     skipped_rules,
+                    rule_counts,
                     selection: selection.clone(),
                 }
             };
@@ -1398,6 +1509,7 @@ impl ServiceApp {
                 fatal,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             }
         } else {
@@ -1411,6 +1523,7 @@ impl ServiceApp {
                         fatal,
                         snapshot_version,
                         skipped_rules,
+                        rule_counts,
                         selection: selection.clone(),
                     }
                 } else {
@@ -1421,6 +1534,7 @@ impl ServiceApp {
                         fatal,
                         snapshot_version,
                         skipped_rules,
+                        rule_counts,
                         selection: selection.clone(),
                     }
                 };
@@ -1433,6 +1547,7 @@ impl ServiceApp {
                     fatal: false,
                     snapshot_version,
                     skipped_rules,
+                    rule_counts,
                     selection: selection.clone(),
                 };
             }
@@ -1445,6 +1560,7 @@ impl ServiceApp {
                 fatal: true,
                 snapshot_version,
                 skipped_rules,
+                rule_counts,
                 selection: selection.clone(),
             }
         }
@@ -1570,6 +1686,7 @@ impl ServiceApp {
             "fatal": report.fatal,
             "pipeline_version": report.snapshot_version,
             "skipped_rules": report.skipped_rules,
+            "rule_counts": rule_counts_json(report.rule_counts),
             "selection": report.selection.as_ref().map(SelectionView::to_json),
             "metrics": {
                 "scope": scope,
@@ -1595,6 +1712,7 @@ impl ServiceApp {
         let paused = self.maintenance_active();
         let applied = self.config_store.is_some() && report.applied && !paused;
         let skipped_rules = report.skipped_rules;
+        let rule_counts = report.rule_counts;
         let (storage, reason) = if self.config_store.is_some() {
             if paused {
                 (
@@ -1639,6 +1757,7 @@ impl ServiceApp {
             "storage": storage,
             "applied": applied,
             "skipped_rules": skipped_rules,
+            "rule_counts": rule_counts_json(rule_counts),
             "reason": reason
         })
     }
@@ -1670,6 +1789,15 @@ fn json_timestamp(line: &str) -> Option<u64> {
         .ok()?
         .get("timestamp_ms")?
         .as_u64()
+}
+
+/// Renders applied rule counts in the stable status/domains shape.
+fn rule_counts_json(counts: RuleCounts) -> Value {
+    json!({
+        "exact": counts.exact,
+        "suffix": counts.suffix,
+        "ipv4": counts.ipv4,
+    })
 }
 
 fn state_name(state: ServiceState) -> &'static str {
@@ -1724,9 +1852,21 @@ impl App for ServiceApp {
                 .into_iter()
                 .map(|domain| SelectionDomainCheck {
                     domain: domain.domain,
+                    ipv4: domain.ipv4,
                     active_strategy: domain.active_strategy,
                     last_switch_reason: domain.last_switch_reason,
                     switches: domain.switches,
+                    probe_attempts: domain.probe_attempts,
+                    probe_budget_remaining: domain.probe_budget_remaining,
+                    quarantined: domain
+                        .quarantined
+                        .into_iter()
+                        .map(|entry| SelectionQuarantinedCheck {
+                            strategy: entry.strategy,
+                            remaining_seconds: entry.remaining_seconds,
+                        })
+                        .collect(),
+                    last_probe_outcome: domain.last_probe_outcome,
                 })
                 .collect(),
         });
@@ -1773,6 +1913,13 @@ impl App for ServiceApp {
                 #[cfg(windows)]
                 let runtime_policy = adpi_win::build_runtime_policy(&candidate)
                     .map_err(|failure| error("invalid_config", failure.to_string()))?;
+                // Capture is rebuilt only when the data path opens. The store
+                // still advances, but the operator must know that UDP/QUIC or
+                // port changes stay dormant until the service restarts.
+                let candidate_capture = CaptureFilterSignature::of(&candidate.service);
+                let restart_required = lock(&self.opened_capture)
+                    .as_ref()
+                    .is_some_and(|opened| *opened != candidate_capture);
                 let report = store.apply(candidate).map_err(|failure| match failure {
                     ConfigError::Io { .. } => error(
                         "config_unreadable",
@@ -1873,13 +2020,20 @@ impl App for ServiceApp {
                     && installed_this_version
                     && store_version == Some(new_version)
                     && !self.maintenance_active();
+                let mut warnings = report.warnings;
+                if restart_required {
+                    warnings.push(ConfigWarning::new(
+                        CAPTURE_FILTER_RESTART_REQUIRED,
+                        "capture settings changed; restart the service so the WinDivert filter and queue are rebuilt",
+                    ));
+                }
                 let mut response = json!({
                     "scope": "control_plane",
                     "pipeline_attached": pipeline_attached,
                     "old_version": report.old_version.get(),
                     "new_version": new_version,
                     "store_version": store_version,
-                    "warnings": report.warnings,
+                    "warnings": warnings,
                     "applied": applied,
                 });
                 if let Some(version) = snapshot.snapshot_version {
@@ -2065,9 +2219,14 @@ mod tests {
             true,
             vec![DomainSelectionView {
                 domain: "example.com".to_owned(),
+                ipv4: None,
                 active_strategy: Some("tls_split".to_owned()),
                 last_switch_reason: None,
                 switches: 0,
+                probe_attempts: 0,
+                probe_budget_remaining: 12,
+                quarantined: Vec::new(),
+                last_probe_outcome: "none".to_owned(),
             }],
         )
         .summary_json();

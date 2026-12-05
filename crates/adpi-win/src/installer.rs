@@ -18,7 +18,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{validate_bundle, ConfigBundle, DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE};
 use adpi_ipc::PipeAcl;
@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::service::SERVICE_NAME;
 use crate::service_manager::{
-    Scm, ServiceControl, ServiceControlError, ServiceState, SERVICE_WAIT_TIMEOUT,
+    Scm, ServiceControl, ServiceControlError, ServiceState, SERVICE_POLL_INTERVAL,
+    SERVICE_WAIT_TIMEOUT,
 };
 
 /// Product directory name below the program files and program data bases.
@@ -62,6 +63,13 @@ pub const WINDIVERT_DLL_FILE: &str = "WinDivert.dll";
 
 /// x64 WinDivert driver copied into the install root.
 pub const WINDIVERT_SYS_FILE: &str = "WinDivert64.sys";
+
+/// SCM and registry name of the WinDivert kernel driver service.
+///
+/// The user-mode WinDivert library creates the service when it first loads
+/// the driver, so the name is fixed by upstream and not derived from this
+/// product's service name.
+pub const WINDIVERT_DRIVER_SERVICE_NAME: &str = "WinDivert";
 
 /// LGPL licence document copied into the install root.
 pub const WINDIVERT_LICENSE_FILE: &str = "LICENSE";
@@ -159,11 +167,13 @@ pub struct InstallRecord {
     pub product_version: String,
     /// Registered SCM service name.
     pub service_name: String,
-    /// Per-install identifier written as the Event Log ownership marker.
+    /// Per-install identifier written into the Event Log source.
     ///
-    /// Uninstall deletes the Event Log source only when the registered marker
-    /// equals this value, so a source that another install or product created
-    /// is never removed.
+    /// The marker records which install created the source. Ownership is
+    /// proven by the registered message file naming this install's service
+    /// binary, so a stale marker from an earlier install of the same root can
+    /// still be adopted or removed. A source whose message file points
+    /// elsewhere is foreign and is never modified.
     pub install_id: String,
     /// Directory that holds the service binary.
     pub install_root: PathBuf,
@@ -247,6 +257,242 @@ pub struct WindivertRemoval {
     pub preserved: Vec<String>,
 }
 
+/// Narrow port to the WinDivert kernel driver service.
+///
+/// The uninstaller reaches a driver only through this port, so its detach
+/// controller is driven by a fake in tests and never opens a real SCM or
+/// registry in them. The Windows host implements it over the local SCM and
+/// the `HKLM\SYSTEM\CurrentControlSet\Services\WinDivert` key.
+pub trait WindivertDriver {
+    /// Registered `ImagePath` of the driver service.
+    ///
+    /// `None` means the key, the value or the access to it is unavailable;
+    /// an unreadable value must never authorize touching the driver. An
+    /// error is reserved for a failure the caller must abort on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [ServiceControlError] when the value cannot be read and the
+    /// caller must not continue.
+    fn image_path(&self) -> Result<Option<String>, ServiceControlError>;
+    /// Current driver service state, or [ServiceControlError::NotFound] when
+    /// the service is not registered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [ServiceControlError::NotFound] for a missing service and any
+    /// SCM error for an unreadable state.
+    fn query(&self) -> Result<ServiceState, ServiceControlError>;
+    /// Requests a stop of the driver service.
+    ///
+    /// # Errors
+    ///
+    /// Returns any SCM error; the caller reconciles one query before it
+    /// treats the command as failed.
+    fn stop(&self) -> Result<(), ServiceControlError>;
+    /// Deletes the driver service registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [ServiceControlError::NotFound] for a missing service and any
+    /// SCM error for a failed delete.
+    fn delete(&self) -> Result<(), ServiceControlError>;
+}
+
+/// Stops and deletes the WinDivert driver only when it belongs to this
+/// install.
+///
+/// The registered `ImagePath` is the authorization: only an exact match
+/// with `install_root\WinDivert64.sys` lets this function touch the
+/// service. A missing key or value, an unreadable value, a relative or
+/// otherwise unprovable path and any other image path are a no-op, so a
+/// foreign driver (for example zapret's) is never stopped or deleted. A
+/// missing service is success, so a repeated uninstall stays idempotent.
+///
+/// The stop is confirmed with a query before the registration is deleted,
+/// and a timeout is returned before the registration or any file is touched,
+/// so the next elevated run can retry.
+///
+/// # Errors
+///
+/// - [ServiceControlError::StopTimeout] when the driver does not reach
+///   `Stopped` within `timeout`; nothing was deleted then.
+/// - Any SCM error from a query, stop or delete that is not "already
+///   absent".
+pub fn detach_owned_windivert_driver(
+    driver: &dyn WindivertDriver,
+    install_root: &Path,
+    environment: impl Fn(&str) -> Option<String>,
+    timeout: Duration,
+) -> Result<(), ServiceControlError> {
+    let Some(image_path) = driver.image_path()? else {
+        return Ok(());
+    };
+    if !windivert_driver_matches_install(&image_path, install_root, environment) {
+        return Ok(());
+    }
+    match driver.query() {
+        Ok(ServiceState::NotInstalled) | Err(ServiceControlError::NotFound) => return Ok(()),
+        Ok(ServiceState::Stopped) => {}
+        Ok(ServiceState::StopPending) => wait_for_windivert_stopped(driver, timeout)?,
+        Ok(_) => {
+            if let Err(error) = driver.stop() {
+                // Reconcile a lost race with one query, exactly like the
+                // product service controller: only a confirmed stop may be
+                // treated as success.
+                if !matches!(
+                    driver.query(),
+                    Ok(ServiceState::Stopped | ServiceState::NotInstalled)
+                        | Err(ServiceControlError::NotFound)
+                ) {
+                    return Err(error);
+                }
+            }
+            wait_for_windivert_stopped(driver, timeout)?;
+        }
+        Err(error) => return Err(error),
+    }
+    match driver.delete() {
+        Ok(()) | Err(ServiceControlError::NotFound) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Polls the driver service until it reports `Stopped` or is gone.
+fn wait_for_windivert_stopped(
+    driver: &dyn WindivertDriver,
+    timeout: Duration,
+) -> Result<(), ServiceControlError> {
+    let started = Instant::now();
+    loop {
+        let actual = match driver.query() {
+            Ok(state) => state,
+            Err(ServiceControlError::NotFound) => ServiceState::NotInstalled,
+            Err(error) => return Err(error),
+        };
+        if matches!(actual, ServiceState::Stopped | ServiceState::NotInstalled) {
+            return Ok(());
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            return Err(ServiceControlError::StopTimeout(actual));
+        }
+        std::thread::sleep(SERVICE_POLL_INTERVAL.min(timeout.saturating_sub(elapsed)));
+    }
+}
+
+/// Polls SCM until the service object deleted above is gone.
+///
+/// `DeleteService` marks the object for deletion; the SCM removes it once the
+/// last handle to it closes, which can happen a moment after the stop. Files
+/// must not be removed while the object is still visible: a following install
+/// would report `AlreadyInstalled` for a service whose binary is already gone.
+fn wait_for_service_deleted(scm: &dyn Scm, timeout: Duration) -> Result<(), ServiceControlError> {
+    let started = Instant::now();
+    loop {
+        match scm.query() {
+            Ok(ServiceState::NotInstalled) | Err(ServiceControlError::NotFound) => return Ok(()),
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            return Err(ServiceControlError::DeleteTimeout);
+        }
+        std::thread::sleep(SERVICE_POLL_INTERVAL.min(timeout.saturating_sub(elapsed)));
+    }
+}
+
+/// Returns true when a driver `ImagePath` names exactly
+/// `install_root\WinDivert64.sys`.
+///
+/// Accepted spellings are the ones the WinDivert loader writes or the
+/// registry can store for the same file: an optional pair of surrounding
+/// quotes, the NT prefixes `\??\`, `\\??\`, `\DosDevices\` and
+/// `\\?\`, forward slashes, any case and environment variables such as
+/// `%SystemRoot%`, resolved through `environment`. A relative path,
+/// trailing arguments, an unknown or unclosed variable and a different file
+/// never match, so the caller fails closed.
+#[must_use]
+pub fn windivert_driver_matches_install(
+    image_path: &str,
+    install_root: &Path,
+    environment: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let Some(observed) = normalize_windivert_image_path(image_path, environment) else {
+        return false;
+    };
+    let expected =
+        normalize_windivert_separators(&install_root.join(WINDIVERT_SYS_FILE).to_string_lossy());
+    observed.eq_ignore_ascii_case(&expected)
+}
+
+/// Turns one registered `ImagePath` spelling into a plain local path.
+///
+/// Returns `None` for anything that cannot be compared exactly: a relative
+/// or non-drive path, an unknown or unclosed environment variable, or a
+/// value that is only whitespace.
+fn normalize_windivert_image_path(
+    image_path: &str,
+    environment: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut current = image_path.trim();
+    if current.len() >= 2 && current.starts_with('"') && current.ends_with('"') {
+        current = &current[1..current.len() - 1];
+    }
+    let mut current = current.trim();
+    loop {
+        let stripped = [r"\\??\", r"\??\", r"\\?\", r"\DosDevices\"]
+            .iter()
+            .find_map(|prefix| current.strip_prefix(prefix));
+        match stripped {
+            Some(rest) => current = rest,
+            None => break,
+        }
+    }
+    let expanded = expand_windivert_environment(current.trim(), environment)?;
+    let current = expanded.trim();
+    let bytes = current.as_bytes();
+    // A drive-letter path is required: a relative, NT-only or UNC value
+    // cannot name the local install-root file this installer registered.
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    if bytes[2] != b'\\' && bytes[2] != b'/' {
+        return None;
+    }
+    Some(normalize_windivert_separators(current))
+}
+
+/// Expands every `%NAME%` through `environment`.
+///
+/// An unknown variable or an unclosed percent sign returns `None` instead of
+/// leaving the raw text in place, so an unexpanded spelling can never match.
+fn expand_windivert_environment(
+    value: &str,
+    environment: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut expanded = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find('%') {
+        expanded.push_str(&rest[..index]);
+        let after = &rest[index + 1..];
+        let end = after.find('%')?;
+        let name = &after[..end];
+        if name.is_empty() {
+            return None;
+        }
+        expanded.push_str(&environment(name)?);
+        rest = &after[end + 1..];
+    }
+    expanded.push_str(rest);
+    Some(expanded)
+}
+
+fn normalize_windivert_separators(value: &str) -> String {
+    value.replace('/', "\\")
+}
+
 /// Platform operations the installer needs.
 ///
 /// Tests implement this trait with an in-memory fake; the Windows
@@ -269,23 +515,39 @@ pub trait InstallerHost: Send + Sync {
     fn write_owner_sid(&self, path: &Path, sid: &str) -> Result<(), ServiceControlError>;
     /// Registers the fixed AdaptiveDPI Event Log source for this install.
     ///
-    /// `install_id` is stored in the source as the ownership marker and must
-    /// be verified again by [InstallerHost::unregister_event_log]. The
-    /// implementation must create a new key only and never modify an existing
-    /// source; the message file is `install_root` joined with the service
-    /// binary name.
+    /// `install_id` is stored in the source as the install marker; the
+    /// message file is `install_root` joined with the service binary name.
+    /// A new key is created, and a leftover key is adopted only when its
+    /// message file already names this install's binary. Any other existing
+    /// source is refused, never modified.
     fn register_event_log(
         &self,
         install_root: &Path,
         install_id: &str,
     ) -> Result<(), ServiceControlError>;
-    /// Removes the AdaptiveDPI Event Log source only when both the marker and
-    /// the message file belong to this install.
+    /// Removes the AdaptiveDPI Event Log source only when its message file
+    /// names this install's service binary; a present marker is required but
+    /// may come from an earlier install of the same root.
     fn unregister_event_log(
         &self,
         install_root: &Path,
         install_id: &str,
     ) -> Result<(), ServiceControlError>;
+    /// Detaches the WinDivert kernel driver before any installed file is
+    /// removed.
+    ///
+    /// The installer calls this after the product service registration is
+    /// gone and before the Event Log source and the payload files are
+    /// touched, so a loaded driver can release `WinDivert64.sys` first. An
+    /// implementation must stop and delete the `WinDivert` service only when
+    /// its registered `ImagePath` is exactly
+    /// `install_root\WinDivert64.sys`; see
+    /// [detach_owned_windivert_driver]. The default does nothing, so a host
+    /// without a driver is unaffected, and any error aborts before a file is
+    /// deleted.
+    fn detach_windivert_driver(&self, _install_root: &Path) -> Result<(), ServiceControlError> {
+        Ok(())
+    }
     /// Verifies an optional host-specific package into protected temporary
     /// staging before any final root or service write.
     fn prepare_windivert(&self, _staging_parent: &Path) -> Result<(), ServiceControlError> {
@@ -412,11 +674,21 @@ impl<'a> Installer<'a> {
         }
     }
 
-    /// Stops and removes the service, then removes only the files this
-    /// installer recorded.
+    /// Stops and removes the service, detaches the owned driver, then removes
+    /// only the files this installer recorded.
     ///
     /// The install record must match the expected schema, service name,
-    /// install id and exact paths. A stop failure leaves every file in place.
+    /// install id and exact paths. A stop or driver-detach failure leaves
+    /// every file in place.
+    ///
+    /// Ordering is fixed: stop and delete the product service, detach the
+    /// WinDivert driver only when its registered image path is this install's
+    /// `WinDivert64.sys`, unregister the Event Log source, remove the payload
+    /// files and finally the product files. A fully absent install (both roots
+    /// gone and no `install.json`) is already uninstalled and returns an
+    /// empty report, so a second run succeeds; a root that still exists
+    /// without a valid record keeps failing closed.
+    ///
     /// The record itself is removed after the log and install-root cleanup and
     /// immediately before the data root, so a partial cleanup stays retryable.
     ///
@@ -424,10 +696,11 @@ impl<'a> Installer<'a> {
     ///
     /// - [ServiceControlError::AdminRequired] before any mutation.
     /// - [ServiceControlError::InstallRecord] for a missing, malformed or
-    ///   mismatched record, or for an expected file that is not a regular
-    ///   file.
+    ///   mismatched record while a root still exists, or for an expected file
+    ///   that is not a regular file.
     /// - [ServiceControlError::StopTimeout] or another SCM error while
-    ///   stopping; nothing is deleted then.
+    ///   stopping the product service or the owned driver; nothing is deleted
+    ///   then.
     pub fn uninstall(
         &self,
         options: &InstallOptions,
@@ -437,6 +710,19 @@ impl<'a> Installer<'a> {
         let data_root = options.data_root();
         self.host
             .reap_stale_staging(&data_root, &options.program_data_dir)?;
+        if path_is_absent(&install_root)?
+            && path_is_absent(&data_root)?
+            && path_is_absent(&data_root.join(INSTALL_RECORD_FILE))?
+        {
+            // A fully absent install is the successful end state. Repeating
+            // the command must not demand a record this uninstall removed;
+            // any root that still exists is handled by the strict path below.
+            return Ok(UninstallReport {
+                install_root,
+                data_root,
+                preserved_files: Vec::new(),
+            });
+        }
         let record = read_install_record(&data_root.join(INSTALL_RECORD_FILE))?;
         record.validate(options)?;
         verify_data_root_removable(&data_root, self.host.data_root_extra_entries())?;
@@ -457,7 +743,13 @@ impl<'a> Installer<'a> {
                 ServiceControl::new(self.host.scm()).stop(SERVICE_WAIT_TIMEOUT)?;
             }
             self.host.scm().delete()?;
+            wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
         }
+
+        // The driver must be unloaded before WinDivert64.sys is deleted; the
+        // host detaches it only when the registered image path proves it is
+        // this install's copy. A failure here aborts before any file below.
+        self.host.detach_windivert_driver(&install_root)?;
 
         self.host
             .unregister_event_log(&install_root, &record.install_id)?;
@@ -967,6 +1259,21 @@ fn require_regular_file(path: &Path) -> Result<(), ServiceControlError> {
     Ok(())
 }
 
+/// Returns true only when the path does not exist.
+///
+/// Any other inspection failure is an error: an unreadable root must keep
+/// failing closed instead of being treated as absent.
+fn path_is_absent(path: &Path) -> Result<bool, ServiceControlError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(ServiceControlError::Io(format!(
+            "{} cannot be inspected: {error}",
+            path.display()
+        ))),
+        Ok(_) => Ok(false),
+    }
+}
+
 fn ensure_absent(path: &Path, label: &str) -> Result<(), ServiceControlError> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1243,6 +1550,74 @@ mod tests {
         ))
     }
 
+    /// SCM double that keeps a deleted service visible for a few queries,
+    /// like the real SCM does while the marked object still has handles.
+    struct LaggingScm {
+        remaining: std::sync::Mutex<usize>,
+        queries: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LaggingScm {
+        fn new(remaining: usize) -> Self {
+            Self {
+                remaining: std::sync::Mutex::new(remaining),
+                queries: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Scm for LaggingScm {
+        fn is_elevated(&self) -> Result<bool, ServiceControlError> {
+            Ok(true)
+        }
+
+        fn query(&self) -> Result<ServiceState, ServiceControlError> {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            let mut remaining = self.remaining.lock().expect("lag lock");
+            if *remaining == 0 {
+                return Err(ServiceControlError::NotFound);
+            }
+            *remaining -= 1;
+            if *remaining == 0 {
+                return Err(ServiceControlError::NotFound);
+            }
+            Ok(ServiceState::Stopped)
+        }
+
+        fn create(&self, _executable_path: &Path) -> Result<(), ServiceControlError> {
+            Ok(())
+        }
+
+        fn start(&self) -> Result<(), ServiceControlError> {
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), ServiceControlError> {
+            Ok(())
+        }
+
+        fn delete(&self) -> Result<(), ServiceControlError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wait_for_service_deleted_polls_until_scm_forgets_the_object() {
+        let scm = LaggingScm::new(2);
+        wait_for_service_deleted(&scm, Duration::from_secs(1))
+            .expect("the object disappears after two polls");
+        assert_eq!(scm.queries.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn wait_for_service_deleted_times_out_while_the_object_stays_visible() {
+        let scm = LaggingScm::new(usize::MAX);
+        let error = wait_for_service_deleted(&scm, Duration::from_millis(20))
+            .expect_err("a stuck service object must fail closed");
+        assert!(matches!(error, ServiceControlError::DeleteTimeout));
+        assert!(scm.queries.load(Ordering::SeqCst) >= 1);
+    }
+
     fn sample_record(install_root: &Path, data_root: &Path) -> InstallRecord {
         InstallRecord {
             schema_version: INSTALL_RECORD_SCHEMA_VERSION,
@@ -1393,5 +1768,215 @@ mod tests {
         );
         assert!(!temporary.exists(), "the owned temporary is removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_environment(name: &str) -> Option<String> {
+        name.eq_ignore_ascii_case("SystemRoot")
+            .then(|| r"C:\Windows".to_owned())
+    }
+
+    struct FakeDriver {
+        image_path: Option<String>,
+        state: std::sync::Mutex<ServiceState>,
+        absent: bool,
+        stop_changes_state: bool,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl FakeDriver {
+        fn new(image_path: Option<&str>, state: ServiceState) -> Self {
+            Self {
+                image_path: image_path.map(str::to_owned),
+                state: std::sync::Mutex::new(state),
+                absent: false,
+                stop_changes_state: true,
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().expect("call log").clone()
+        }
+
+        fn record(&self, call: &'static str) {
+            self.calls.lock().expect("call log").push(call);
+        }
+    }
+
+    impl WindivertDriver for FakeDriver {
+        fn image_path(&self) -> Result<Option<String>, ServiceControlError> {
+            self.record("image_path");
+            Ok(self.image_path.clone())
+        }
+
+        fn query(&self) -> Result<ServiceState, ServiceControlError> {
+            self.record("query");
+            if self.absent {
+                return Err(ServiceControlError::NotFound);
+            }
+            Ok(*self.state.lock().expect("state lock"))
+        }
+
+        fn stop(&self) -> Result<(), ServiceControlError> {
+            self.record("stop");
+            if self.stop_changes_state {
+                *self.state.lock().expect("state lock") = ServiceState::Stopped;
+            }
+            Ok(())
+        }
+
+        fn delete(&self) -> Result<(), ServiceControlError> {
+            self.record("delete");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn driver_image_path_matches_the_install_copy_in_every_registered_spelling() {
+        let install_root = Path::new(r"C:\Program Files\AdaptiveDPI");
+        for image in [
+            r"C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r#""C:\Program Files\AdaptiveDPI\WinDivert64.sys""#,
+            r"\\??\C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r"\??\C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r"\DosDevices\C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r"\\?\C:\Program Files\AdaptiveDPI\WinDivert64.sys",
+            r#""\??\C:\Program Files\AdaptiveDPI\WinDivert64.sys""#,
+            r"c:\program files\adaptivedpi\windivert64.SYS",
+            "C:/Program Files/AdaptiveDPI/WinDivert64.sys",
+            r"  C:\Program Files\AdaptiveDPI\WinDivert64.sys  ",
+        ] {
+            assert!(
+                windivert_driver_matches_install(image, install_root, test_environment),
+                "should match: {image}"
+            );
+        }
+
+        let windows_root = Path::new(r"C:\Windows\System32\drivers");
+        for image in [
+            r"%SystemRoot%\System32\drivers\WinDivert64.sys",
+            r"\??\%SystemRoot%\System32\drivers\WinDivert64.sys",
+            r#""%SystemRoot%\System32\drivers\WinDivert64.sys""#,
+        ] {
+            assert!(
+                windivert_driver_matches_install(image, windows_root, test_environment),
+                "should match: {image}"
+            );
+        }
+    }
+
+    #[test]
+    fn driver_image_path_refuses_foreign_or_unprovable_paths() {
+        let install_root = Path::new(r"C:\Program Files\AdaptiveDPI");
+        for image in [
+            r"C:\Users\Roman\Desktop\zapret-discord-youtube-1.10.4\bin\WinDivert64.sys",
+            r"C:\Program Files\AdaptiveDPI\payload\WinDivert64.sys",
+            r"C:\Program Files\AdaptiveDPI\WinDivert64.sys --quiet",
+            r"Program Files\AdaptiveDPI\WinDivert64.sys",
+            r"\\server\share\AdaptiveDPI\WinDivert64.sys",
+            r"C:\Program Files\AdaptiveDPI\WinDivert32.sys",
+            r"C:\Program Files\AdaptiveDPI",
+            r"%ProgramFiles%\AdaptiveDPI\WinDivert64.sys",
+            r"%SystemRoot%\System32\WinDivert64.sys",
+            r"C:\Program Files\AdaptiveDPI\%SystemRoot\WinDivert64.sys",
+            r"C:\Program Files\AdaptiveDPI\%SystemRoot%WinDivert64.sys",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !windivert_driver_matches_install(image, install_root, test_environment),
+                "must refuse: {image:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_driver_is_stopped_waited_for_and_deleted() {
+        let driver = FakeDriver::new(
+            Some(r"C:\Program Files\AdaptiveDPI\WinDivert64.sys"),
+            ServiceState::Running,
+        );
+        detach_owned_windivert_driver(
+            &driver,
+            Path::new(r"C:\Program Files\AdaptiveDPI"),
+            test_environment,
+            Duration::from_secs(1),
+        )
+        .expect("the owned driver is detached");
+        assert_eq!(
+            driver.calls(),
+            vec!["image_path", "query", "stop", "query", "delete"]
+        );
+    }
+
+    #[test]
+    fn a_foreign_driver_is_never_touched() {
+        let driver = FakeDriver::new(
+            Some(r"C:\Users\Roman\Desktop\zapret\WinDivert64.sys"),
+            ServiceState::Running,
+        );
+        detach_owned_windivert_driver(
+            &driver,
+            Path::new(r"C:\Program Files\AdaptiveDPI"),
+            test_environment,
+            Duration::from_secs(1),
+        )
+        .expect("a foreign driver is ignored");
+        assert_eq!(driver.calls(), vec!["image_path"]);
+        assert_eq!(
+            *driver.state.lock().expect("state lock"),
+            ServiceState::Running
+        );
+    }
+
+    #[test]
+    fn a_missing_driver_is_success() {
+        let driver = FakeDriver::new(None, ServiceState::NotInstalled);
+        detach_owned_windivert_driver(
+            &driver,
+            Path::new(r"C:\Program Files\AdaptiveDPI"),
+            test_environment,
+            Duration::from_secs(1),
+        )
+        .expect("a missing driver is already detached");
+        assert_eq!(driver.calls(), vec!["image_path"]);
+    }
+
+    #[test]
+    fn a_driver_stop_timeout_aborts_before_delete() {
+        let mut driver = FakeDriver::new(
+            Some(r"C:\Program Files\AdaptiveDPI\WinDivert64.sys"),
+            ServiceState::Running,
+        );
+        driver.stop_changes_state = false;
+        let error = detach_owned_windivert_driver(
+            &driver,
+            Path::new(r"C:\Program Files\AdaptiveDPI"),
+            test_environment,
+            Duration::ZERO,
+        )
+        .expect_err("an unresponsive driver is a timeout");
+        assert_eq!(
+            error,
+            ServiceControlError::StopTimeout(ServiceState::Running)
+        );
+        assert_eq!(driver.calls(), vec!["image_path", "query", "stop", "query"]);
+    }
+
+    #[test]
+    fn a_driver_marked_absent_after_the_stop_is_success() {
+        let mut driver = FakeDriver::new(
+            Some(r"C:\Program Files\AdaptiveDPI\WinDivert64.sys"),
+            ServiceState::Running,
+        );
+        driver.absent = true;
+        detach_owned_windivert_driver(
+            &driver,
+            Path::new(r"C:\Program Files\AdaptiveDPI"),
+            test_environment,
+            Duration::from_secs(1),
+        )
+        .expect("an absent driver needs no delete");
+        assert_eq!(driver.calls(), vec!["image_path", "query"]);
     }
 }

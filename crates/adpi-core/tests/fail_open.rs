@@ -78,6 +78,8 @@ proptest! {
                 prop_assert!(!plan.outputs.is_empty());
                 prop_assert!(!pipeline.sink().is_empty());
             }
+            // Валидный префикс segmented ClientHello удерживается штатно.
+            PipelineStep::Held => {}
             PipelineStep::Shutdown => prop_assert!(false, "one packet must be processed"),
         }
     }

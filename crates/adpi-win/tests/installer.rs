@@ -82,11 +82,16 @@ enum Stage {
     WriteOwnerSid,
     RegisterEventLog,
     UnregisterEventLog,
+    DetachWindivert,
 }
 
 struct FakeScm {
     elevated: bool,
     state: Mutex<ServiceState>,
+    /// How many queries still see the object after delete, like SCM does while
+    /// the marked-for-deletion service has open handles.
+    delete_lag: Mutex<usize>,
+    pending_delete: Mutex<usize>,
     fail_create: bool,
     fail_stop: bool,
     calls: Arc<Mutex<Vec<String>>>,
@@ -97,6 +102,8 @@ impl FakeScm {
         Self {
             elevated,
             state: Mutex::new(state),
+            delete_lag: Mutex::new(0),
+            pending_delete: Mutex::new(0),
             fail_create: false,
             fail_stop: false,
             calls,
@@ -105,6 +112,10 @@ impl FakeScm {
 
     fn set_state(&self, state: ServiceState) {
         *self.state.lock().expect("state lock") = state;
+    }
+
+    fn set_delete_lag(&self, lag: usize) {
+        *self.delete_lag.lock().expect("lag lock") = lag;
     }
 }
 
@@ -119,6 +130,15 @@ impl Scm for FakeScm {
 
     fn query(&self) -> Result<ServiceState, ServiceControlError> {
         self.calls.lock().expect("call log").push("query".into());
+        let mut pending = self.pending_delete.lock().expect("pending lock");
+        if *pending > 0 {
+            *pending -= 1;
+            if *pending == 0 {
+                *self.state.lock().expect("state lock") = ServiceState::NotInstalled;
+                return Err(ServiceControlError::NotFound);
+            }
+            return Ok(*self.state.lock().expect("state lock"));
+        }
         let state = *self.state.lock().expect("state lock");
         if state == ServiceState::NotInstalled {
             Err(ServiceControlError::NotFound)
@@ -163,7 +183,12 @@ impl Scm for FakeScm {
         if *state == ServiceState::NotInstalled {
             return Err(ServiceControlError::NotFound);
         }
-        *state = ServiceState::NotInstalled;
+        let lag = *self.delete_lag.lock().expect("lag lock");
+        if lag == 0 {
+            *state = ServiceState::NotInstalled;
+        } else {
+            *self.pending_delete.lock().expect("pending lock") = lag;
+        }
         Ok(())
     }
 }
@@ -199,6 +224,7 @@ struct FakeHost {
     apply_preserved: Arc<Mutex<Option<Vec<String>>>>,
     preflight_failure: Arc<Mutex<Option<ServiceControlError>>>,
     prepare_failure: Arc<Mutex<Option<ServiceControlError>>>,
+    detach_saw_install_files: Arc<Mutex<Option<bool>>>,
 }
 
 const TEST_USER_SID: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -218,7 +244,14 @@ impl FakeHost {
             apply_preserved: Arc::new(Mutex::new(None)),
             preflight_failure: Arc::new(Mutex::new(None)),
             prepare_failure: Arc::new(Mutex::new(None)),
+            detach_saw_install_files: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Whether the service binary was still present when the driver detach
+    /// ran; `None` means the detach was never reached.
+    fn detach_saw_install_files(&self) -> Option<bool> {
+        *self.detach_saw_install_files.lock().expect("detach lock")
     }
 
     fn set_preserved(&self, names: &[&str]) {
@@ -477,6 +510,19 @@ impl InstallerHost for FakeHost {
                 "fake Event Log marker mismatch; refusing to delete it".into(),
             )),
         }
+    }
+
+    fn detach_windivert_driver(&self, install_root: &Path) -> Result<(), ServiceControlError> {
+        self.log(format!(
+            "detach_windivert_driver:{}",
+            install_root.display()
+        ));
+        *self.detach_saw_install_files.lock().expect("detach lock") =
+            Some(install_root.join(SERVICE_BINARY_FILE).is_file());
+        if self.should_fail(Stage::DetachWindivert) {
+            return Err(ServiceControlError::StopTimeout(ServiceState::Running));
+        }
+        Ok(())
     }
 }
 
@@ -920,13 +966,36 @@ fn uninstall_rejects_missing_or_mismatched_record() {
     let host = FakeHost::new(true, ServiceState::NotInstalled);
     let options = fixture.options();
 
+    // A root that still exists without a record must fail closed: the
+    // installer never guesses which files under it are its own.
+    std::fs::create_dir_all(options.install_root()).expect("install root exists");
+    std::fs::write(
+        options.install_root().join(SERVICE_BINARY_FILE),
+        b"foreign binary",
+    )
+    .expect("foreign binary is written");
     let error = Installer::new(&host)
         .uninstall(&options)
-        .expect_err("a missing install record is rejected");
+        .expect_err("an install root without a record is rejected");
     assert!(
         matches!(error, ServiceControlError::InstallRecord(_)),
         "{error:?}"
     );
+    assert!(
+        options.install_root().join(SERVICE_BINARY_FILE).is_file(),
+        "the foreign install root survives the rejected uninstall"
+    );
+    std::fs::remove_dir_all(options.install_root()).expect("install root is removed");
+
+    std::fs::create_dir_all(options.data_root()).expect("data root exists");
+    let error = Installer::new(&host)
+        .uninstall(&options)
+        .expect_err("a data root without a record is rejected");
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    std::fs::remove_dir_all(options.data_root()).expect("data root is removed");
 
     let record_path = options.data_root().join(INSTALL_RECORD_FILE);
 
@@ -1057,6 +1126,154 @@ fn uninstall_stops_before_delete() {
     assert!(stop < delete, "stop precedes delete: {calls:?}");
     assert!(!fixture.install_root().exists());
     assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_waits_for_the_deleted_service_object_to_disappear() {
+    let fixture = Fixture::new("uninstall-delete-lag");
+    let mut host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    host.scm_mut().set_state(ServiceState::Running);
+    // SCM keeps a deleted service visible while handles stay open; the files
+    // must not be removed in that window.
+    host.scm_mut().set_delete_lag(2);
+    host.clear_calls();
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("uninstall waits for the service object to disappear");
+
+    let calls = host.calls();
+    let delete = calls
+        .iter()
+        .position(|call| call == "delete")
+        .expect("the service is deleted");
+    let queries_after_delete = calls[delete..]
+        .iter()
+        .filter(|call| *call == "query")
+        .count();
+    assert!(
+        queries_after_delete >= 2,
+        "delete is followed by polls until the object is gone: {calls:?}"
+    );
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_detaches_the_driver_between_service_delete_and_event_log() {
+    let fixture = Fixture::new("uninstall-detach-order");
+    let mut host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    host.scm_mut().set_state(ServiceState::Running);
+    host.clear_calls();
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("uninstall detaches the driver and removes the install");
+
+    let calls = host.calls();
+    let stop = calls
+        .iter()
+        .position(|call| call == "stop")
+        .expect("the service is stopped");
+    let delete = calls
+        .iter()
+        .position(|call| call == "delete")
+        .expect("the service is deleted");
+    let detach = calls
+        .iter()
+        .position(|call| call.starts_with("detach_windivert_driver:"))
+        .expect("the driver is detached");
+    let unregister = calls
+        .iter()
+        .position(|call| call.starts_with("unregister_event_log:"))
+        .expect("the Event Log source is unregistered");
+    assert!(stop < delete, "stop precedes delete: {calls:?}");
+    assert!(
+        delete < detach,
+        "the product service is deleted before the driver is detached: {calls:?}"
+    );
+    assert!(
+        detach < unregister,
+        "the driver is detached before the Event Log source: {calls:?}"
+    );
+    assert_eq!(
+        host.detach_saw_install_files(),
+        Some(true),
+        "the service binary is still present when the driver is detached"
+    );
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn a_failed_driver_detach_aborts_before_file_removal() {
+    let fixture = Fixture::new("uninstall-detach-failure");
+    let host = FakeHost::new(true, ServiceState::NotInstalled).failing(Stage::DetachWindivert);
+    install_ok(&fixture, &host);
+    host.clear_calls();
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a failed detach aborts the uninstall");
+
+    assert_eq!(
+        error,
+        ServiceControlError::StopTimeout(ServiceState::Running)
+    );
+    let calls = host.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.starts_with("unregister_event_log:")),
+        "the Event Log source survives a failed detach: {calls:?}"
+    );
+    assert!(
+        fixture.install_root().join(SERVICE_BINARY_FILE).is_file(),
+        "the service binary survives a failed detach"
+    );
+    assert!(
+        fixture.data_root().join(INSTALL_RECORD_FILE).is_file(),
+        "the install record survives a failed detach"
+    );
+    assert!(host.event_log_registered());
+}
+
+#[test]
+fn a_second_uninstall_on_an_absent_install_succeeds() {
+    let fixture = Fixture::new("uninstall-idempotent");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the first uninstall succeeds");
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+    host.clear_calls();
+
+    let report = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("a second uninstall on an absent install succeeds");
+
+    assert_eq!(report.install_root, fixture.install_root());
+    assert_eq!(report.data_root, fixture.data_root());
+    assert!(
+        report.preserved_files.is_empty(),
+        "an absent install preserves nothing: {:?}",
+        report.preserved_files
+    );
+    let calls = host.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.starts_with("detach_windivert_driver:")
+                || call == "query"
+                || call == "stop"
+                || call == "delete"
+                || call.starts_with("unregister_event_log:")),
+        "an absent install triggers no cleanup: {calls:?}"
+    );
 }
 
 #[test]

@@ -77,9 +77,13 @@ pub struct FlowEntry {
     first_seen: Duration,
     last_seen: Duration,
     segments: u64,
+    data_packets: u32,
     classification: Option<Classification>,
     /// Sequence number первого байта данных (ISN+1); None до наблюдения SYN.
     origin: Option<u32>,
+    /// MSS, объявленный клиентом в SYN.
+    /// MSS, объявленный сервером в SYN-ACK.
+    server_mss: Option<u16>,
     handshake: HandshakeBuffer,
 }
 
@@ -91,8 +95,10 @@ impl FlowEntry {
             first_seen: now,
             last_seen: now,
             segments: 0,
+            data_packets: 0,
             classification: None,
             origin: None,
+            server_mss: None,
             handshake: HandshakeBuffer::new(),
         }
     }
@@ -121,6 +127,25 @@ impl FlowEntry {
         self.segments
     }
 
+    /// Учитывает клиентский TCP-сегмент с payload и возвращает счётчик.
+    ///
+    /// Счётчик монотонно растёт в пределах одной записи потока: SYN/FIN/RST
+    /// не сбрасывают его, а новый пятикортеж начинается с новой записи
+    /// (reset_reused_flow удаляет старую). Пустой payload не считается
+    /// данными. Насыщение на `u32::MAX` защищает долгий поток от переполнения.
+    pub fn observe_data_packet(&mut self, payload_len: usize) -> u32 {
+        if payload_len > 0 {
+            self.data_packets = self.data_packets.saturating_add(1);
+        }
+        self.data_packets
+    }
+
+    /// Возвращает число клиентских сегментов с payload.
+    #[must_use]
+    pub const fn data_packets(&self) -> u32 {
+        self.data_packets
+    }
+
     /// Возвращает сохранённую классификацию, если она уже есть.
     #[must_use]
     pub fn classification(&self) -> Option<&Classification> {
@@ -141,6 +166,35 @@ impl FlowEntry {
         self.classification
             .as_ref()
             .is_some_and(Classification::is_known)
+    }
+
+    /// Клиентский SYN не задаёт MSS выпуска.
+    ///
+    /// Объявление в SYN описывает приёмник обратного направления, а не
+    /// получателя клиентских сегментов. Метод сохранён как совместимый seam:
+    /// значение намеренно не запоминается, и без SYN-ACK действует
+    /// DEFAULT_MSS (1460).
+    pub fn observe_client_mss(&mut self, _mss: Option<u16>) {}
+
+    /// Запоминает MSS из серверного SYN-ACK.
+    ///
+    /// Значение приходит из входящего пакета, который pipeline получает как
+    /// свидетельство: нулевое или отсутствующее значение только оставляет MSS
+    /// неизвестным.
+    pub fn observe_server_mss(&mut self, mss: Option<u16>) {
+        if let Some(mss) = mss.filter(|mss| *mss > 0) {
+            self.server_mss = Some(mss);
+        }
+    }
+
+    /// Возвращает MSS, объявленный получателем клиентских сегментов.
+    ///
+    /// Только SYN-ACK описывает приёмник: объявление из клиентского SYN
+    /// относится к обратному направлению и не должно ограничивать выпуск.
+    /// Без SYN-ACK возвращается None, и pipeline применяет DEFAULT_MSS.
+    #[must_use]
+    pub const fn mss(&self) -> Option<u16> {
+        self.server_mss
     }
 
     /// Возвращает число байт, удерживаемых условной пересборкой.
@@ -348,6 +402,17 @@ impl FlowTable {
         let entry = self.entries.get_mut(&key)?;
         entry.touch(now);
         Some(entry)
+    }
+
+    /// Возвращает живую запись для изменения без создания и без продления TTL.
+    ///
+    /// Нужен входящему SYN-ACK: он уточняет MSS уже отслеживаемого потока, но
+    /// не создаёт запись, не становится pin'ом и не меняет решение.
+    pub fn entry_mut(&mut self, key: &FlowKey, now: Duration) -> Option<&mut FlowEntry> {
+        let ttl = self.config.ttl;
+        self.entries
+            .get_mut(key)
+            .filter(|entry| !entry.is_expired(now, ttl))
     }
 
     /// Возвращает живую запись без создания и без продления TTL.

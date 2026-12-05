@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use adpi_config::{
-    migrate_service_toml, validate_bundle, ConfigBundle, ConfigError, ConfigWarning, RuleAction,
-    StartMode, UpdateMode, UpdateSource, ValidationCode, ValidationError, SCHEMA_VERSION,
+    migrate_service_toml, quic_capture_enabled, validate_bundle, ConfigBundle, ConfigError,
+    ConfigWarning, RuleAction, StartMode, UpdateMode, UpdateSource, ValidationCode,
+    ValidationError, SCHEMA_VERSION,
 };
 use adpi_model::DomainName;
 
@@ -27,8 +28,10 @@ max_wait_micros = 2000
 start_mode = "demand"
 auto_switch = false
 max_switches_per_domain_per_hour = 6
+max_probes_per_domain_per_hour = 12
 min_dwell_seconds = 60
 handshake_budget_micros = 5000
+max_data_packets = 0
 
 [limits.updates]
 mode = "automatic"
@@ -92,6 +95,36 @@ fn bundle_with_service(service: &str) -> ConfigBundle {
     parse(service, DOMAINS, STRATEGIES)
 }
 
+/// Turns both opt-in filter switches on in the base fixture.
+fn quic_filters() -> String {
+    SERVICE
+        .replace("udp = false", "udp = true")
+        .replace("quic = false", "quic = true")
+}
+
+/// Adds the opt-in quic section with the given fake parameters.
+fn with_quic_section(service: &str, ttl: u32, repeats: u32, host: &str) -> String {
+    service.replace(
+        "[queue]",
+        &format!(
+            "[quic]\nenabled = true\n\n[quic.fake]\nfake_host = \"{host}\"\nttl = {ttl}\nrepeats = {repeats}\n\n[queue]"
+        ),
+    )
+}
+
+/// Returns the base fixture with both switches and a complete quic section.
+fn valid_quic_service() -> String {
+    with_quic_section(&quic_filters(), 3, 2, "example.org")
+}
+
+/// Adds a fragment_bytes key to the enabled opt-in quic section.
+fn with_fragment_bytes(service: &str, fragment_bytes: u32) -> String {
+    service.replace(
+        "[quic]\nenabled = true",
+        &format!("[quic]\nenabled = true\nfragment_bytes = {fragment_bytes}"),
+    )
+}
+
 fn assert_issue(error: &ValidationError, code: ValidationCode, field_fragment: &str) {
     assert!(
         error
@@ -132,11 +165,18 @@ fn default_service_config_is_safe() {
     assert!(!service.limits.auto_switch);
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);
+    assert_eq!(service.limits.max_probes_per_domain_per_hour, 12);
+    assert_eq!(
+        service.limits.max_data_packets, 0,
+        "the cutoff is off by default and keeps the previous behaviour"
+    );
     assert!(service.filter.ipv4);
     assert!(service.filter.tcp);
     assert!(!service.filter.ipv6);
     assert!(!service.filter.udp);
     assert!(!service.filter.quic);
+    assert!(!service.quic.enabled);
+    assert!(service.quic.fake.is_none());
     assert_eq!(service.filter.ports, vec![80, 443]);
 
     let default_bundle = ConfigBundle {
@@ -156,6 +196,8 @@ fn default_service_config_is_safe() {
     assert!(!parsed.filter.ipv6);
     assert!(!parsed.filter.udp);
     assert!(!parsed.filter.quic);
+    assert!(!parsed.quic.enabled);
+    assert!(parsed.quic.fake.is_none());
     assert_eq!(parsed.filter.ports, vec![80, 443]);
 }
 
@@ -256,6 +298,16 @@ fn invalid_thresholds_are_rejected() {
             "limits.max_switches_per_domain_per_hour",
         ),
         (
+            "max_probes_per_domain_per_hour = 12",
+            "max_probes_per_domain_per_hour = 0",
+            "limits.max_probes_per_domain_per_hour",
+        ),
+        (
+            "max_probes_per_domain_per_hour = 12",
+            "max_probes_per_domain_per_hour = 61",
+            "limits.max_probes_per_domain_per_hour",
+        ),
+        (
             "min_dwell_seconds = 60",
             "min_dwell_seconds = 0",
             "limits.min_dwell_seconds",
@@ -274,6 +326,11 @@ fn invalid_thresholds_are_rejected() {
             "handshake_budget_micros = 5000",
             "handshake_budget_micros = 50001",
             "limits.handshake_budget_micros",
+        ),
+        (
+            "max_data_packets = 0",
+            "max_data_packets = 4097",
+            "limits.max_data_packets",
         ),
         ("failures = 3", "failures = 0", "breaker.failures"),
         ("failures = 3", "failures = 21", "breaker.failures"),
@@ -305,6 +362,19 @@ fn invalid_thresholds_are_rejected() {
         let error = validate_bundle(&bundle).unwrap_err();
         assert_issue(&error, ValidationCode::ThresholdOutOfRange, field);
     }
+}
+
+#[test]
+fn missing_max_data_packets_keeps_the_cutoff_disabled() {
+    let legacy = SERVICE.replace("max_data_packets = 0\n", "");
+    assert_ne!(legacy, SERVICE, "the fixture must contain the cutoff field");
+
+    let bundle = bundle_with_service(&legacy);
+    assert_eq!(
+        bundle.service.limits.max_data_packets, 0,
+        "an older service.toml must keep parsing with the cutoff off"
+    );
+    validate_bundle(&bundle).expect("omitting the cutoff must stay valid");
 }
 
 #[test]
@@ -363,8 +433,6 @@ fn unsafe_mvp_settings_are_rejected() {
         ("ipv4 = true", "ipv4 = false"),
         ("tcp = true", "tcp = false"),
         ("ipv6 = false", "ipv6 = true"),
-        ("udp = false", "udp = true"),
-        ("quic = false", "quic = true"),
     ];
     for (from, to) in transport_cases {
         let service = SERVICE.replace(from, to);
@@ -401,6 +469,125 @@ fn unsafe_mvp_settings_are_rejected() {
 }
 
 #[test]
+fn quic_capture_requires_both_switches_and_the_opt_in_section() {
+    let udp_only = SERVICE.replace("udp = false", "udp = true");
+    let quic_only = SERVICE.replace("quic = false", "quic = true");
+    let switches_without_section = quic_filters();
+    let section_without_switches = with_quic_section(SERVICE, 3, 1, "example.org");
+
+    for (service, field) in [
+        (udp_only, "service.filter"),
+        (quic_only, "service.filter"),
+        (switches_without_section, "service.quic.enabled"),
+        (section_without_switches, "service.filter"),
+    ] {
+        let bundle = bundle_with_service(&service);
+        let error = validate_bundle(&bundle).unwrap_err();
+        assert_issue(&error, ValidationCode::InvalidFilter, field);
+        assert!(
+            !quic_capture_enabled(&bundle.service),
+            "an inconsistent opt-in must not enable capture"
+        );
+    }
+}
+
+#[test]
+fn valid_quic_opt_in_parses_and_validates() {
+    let bundle = bundle_with_service(&valid_quic_service());
+    validate_bundle(&bundle).expect("a complete opt-in is valid");
+    assert!(
+        quic_capture_enabled(&bundle.service),
+        "a complete opt-in satisfies the shared predicate"
+    );
+
+    assert!(bundle.service.filter.udp);
+    assert!(bundle.service.filter.quic);
+    assert!(bundle.service.quic.enabled);
+    let fake = bundle.service.quic.fake.as_ref().expect("fake section");
+    assert_eq!(fake.fake_host, "example.org");
+    assert_eq!(fake.ttl, 3);
+    assert_eq!(fake.repeats, 2);
+
+    let defaults = SERVICE.replace(
+        "[queue]",
+        "[quic]\nenabled = false\n\n[quic.fake]\nfake_host = \"example.org\"\n\n[queue]",
+    );
+    let bundle = bundle_with_service(&defaults);
+    validate_bundle(&bundle).expect("a disabled section with defaults is inert and valid");
+    let fake = bundle.service.quic.fake.as_ref().expect("fake section");
+    assert_eq!(fake.ttl, 3);
+    assert_eq!(fake.repeats, 1);
+}
+
+#[test]
+fn quic_fake_parameters_are_range_checked() {
+    for (ttl, repeats, host, field) in [
+        (0, 1, "example.org", "service.quic.fake.ttl"),
+        (9, 1, "example.org", "service.quic.fake.ttl"),
+        (3, 0, "example.org", "service.quic.fake.repeats"),
+        (3, 9, "example.org", "service.quic.fake.repeats"),
+        (3, 1, "not a domain", "service.quic.fake.fake_host"),
+    ] {
+        let service = with_quic_section(&quic_filters(), ttl, repeats, host);
+        let bundle = bundle_with_service(&service);
+        let error = validate_bundle(&bundle).unwrap_err();
+        assert_issue(&error, ValidationCode::InvalidQuicConfig, field);
+        assert!(!quic_capture_enabled(&bundle.service));
+    }
+
+    let missing = quic_filters().replace("[queue]", "[quic]\nenabled = true\n\n[queue]");
+    let error = validate_bundle(&bundle_with_service(&missing)).unwrap_err();
+    assert_issue(
+        &error,
+        ValidationCode::InvalidQuicConfig,
+        "service.quic.fake",
+    );
+}
+
+#[test]
+fn quic_fragment_bytes_are_range_checked() {
+    for value in [8, 16, 1400] {
+        let service = with_fragment_bytes(&valid_quic_service(), value);
+        let bundle = bundle_with_service(&service);
+        validate_bundle(&bundle).expect("a multiple of eight in range is valid");
+        assert_eq!(bundle.service.quic.fragment_bytes, value);
+        assert!(quic_capture_enabled(&bundle.service));
+    }
+
+    let off = with_fragment_bytes(&valid_quic_service(), 0);
+    let bundle = bundle_with_service(&off);
+    validate_bundle(&bundle).expect("zero keeps fragmentation off");
+    assert_eq!(bundle.service.quic.fragment_bytes, 0);
+
+    for value in [1, 4, 7, 9, 1408] {
+        let service = with_fragment_bytes(&valid_quic_service(), value);
+        let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
+        assert_issue(
+            &error,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fragment_bytes",
+        );
+    }
+
+    // An inert section is still a configuration mistake, not a silent default.
+    let disabled = with_fragment_bytes(&with_quic_section(SERVICE, 3, 1, "example.org"), 7)
+        .replace("enabled = true", "enabled = false");
+    let error = validate_bundle(&bundle_with_service(&disabled)).unwrap_err();
+    assert_issue(
+        &error,
+        ValidationCode::InvalidQuicConfig,
+        "service.quic.fragment_bytes",
+    );
+}
+
+#[test]
+fn quic_opt_in_still_rejects_ipv6() {
+    let service = valid_quic_service().replace("ipv6 = false", "ipv6 = true");
+    let error = validate_bundle(&bundle_with_service(&service)).unwrap_err();
+    assert_issue(&error, ValidationCode::UnsafeTransport, "service.filter");
+}
+
+#[test]
 fn invalid_ports_are_rejected() {
     for ports in ["ports = []", "ports = [80, 8080]", "ports = [80, 80]"] {
         let service = SERVICE.replace("ports = [80, 443]", ports);
@@ -433,10 +620,10 @@ fn malformed_domain_patterns_are_rejected() {
         assert_ne!(domains, DOMAINS, "malformed pattern must change the TOML");
         match ConfigBundle::from_toml_strs(SERVICE, &domains, STRATEGIES) {
             Err(ConfigError::Parse { message, .. }) => assert!(
-                message.contains("domain pattern"),
-                "error should name the domain pattern, got: {message}"
+                message.contains("pattern"),
+                "error should name the rule pattern, got: {message}"
             ),
-            other => panic!("expected a domain pattern parse error, got {other:?}"),
+            other => panic!("expected a rule pattern parse error, got {other:?}"),
         }
     }
 }
@@ -498,6 +685,48 @@ fn constructed_bundles_can_be_canonicalized() {
         vec!["cdn.discord.com".to_owned()]
     );
     validate_bundle(&bundle).expect("canonical bundle validates");
+}
+
+#[test]
+fn a_default_quic_section_is_omitted_from_persisted_snapshots() {
+    let service = adpi_config::ServiceConfig::default();
+    let text = toml::to_string(&service).expect("the service document serializes");
+    assert!(
+        !text.contains("[quic]"),
+        "a default QUIC section must not break rollback to a pre-QUIC build: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("a persisted service document round-trips");
+    assert_eq!(parsed, service);
+
+    let mut fragmenting = service.clone();
+    fragmenting.quic.fragment_bytes = 8;
+    let text = toml::to_string(&fragmenting).expect("a fragment position is persisted");
+    assert!(
+        text.contains("[quic]") && text.contains("fragment_bytes = 8"),
+        "an operator-set fragment position must survive a snapshot: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("the fragmenting document round-trips");
+    assert_eq!(parsed, fragmenting);
+
+    let mut enabled = service.clone();
+    enabled.filter.udp = true;
+    enabled.filter.quic = true;
+    enabled.quic.enabled = true;
+    enabled.quic.fake = Some(adpi_config::QuicFakeConfig {
+        fake_host: "www.google.com".to_owned(),
+        ttl: 3,
+        repeats: 1,
+    });
+    let text = toml::to_string(&enabled).expect("an enabled QUIC section serializes");
+    assert!(
+        text.contains("[quic]"),
+        "an operator-enabled section is persisted: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("the enabled document round-trips");
+    assert_eq!(parsed, enabled);
 }
 
 #[test]
@@ -698,6 +927,14 @@ fn invalid_strategy_parameter_types_and_ranges_are_rejected() {
             "tls_fake_sni",
             "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 0\n",
             "split_offset",
+        ),
+        ("tls_split", "split_offset = 1\ndisorder = 1\n", "disorder"),
+        ("tls_split", "split_offset = 1\nseqovl = 1025\n", "seqovl"),
+        ("tls_split", "split_offset = 1\nseqovl = -1\n", "seqovl"),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 1\nseqovl = 1025\n",
+            "seqovl",
         ),
     ];
 
@@ -900,6 +1137,54 @@ fn large_split_offsets_are_accepted_with_an_inert_warning() {
 }
 
 #[test]
+fn a_large_split_offset_advisory_follows_the_profile_shape() {
+    let domains = domains_for("composite_shipped");
+    let fake_and_split = COMPOSITE_FIXTURE.replace(
+        "split_positions = [\"midsld\"]\ndisorder = true\nseqovl = 8",
+        "split_offset = 2048",
+    );
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, &fake_and_split)
+        .expect("the fake+split fixture parses");
+    let warnings = validate_bundle(&bundle).expect("an in-range offset stays accepted");
+    let advisory = warnings
+        .iter()
+        .find(|warning| warning.code == "strategy.split_offset_above_typical_mtu")
+        .expect("a large offset in a composite is reported");
+    assert!(
+        advisory
+            .message
+            .contains("fake ClientHello copies are still emitted"),
+        "a fake step keeps fakes even when the split is inert: {}",
+        advisory.message
+    );
+
+    let split_only = r#"version = 1
+
+[[strategies]]
+id = "composite_shipped"
+enabled = true
+risk = "low"
+cost = 10
+
+[[strategies.steps]]
+kind = "split"
+split_offset = 2048
+"#;
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, split_only)
+        .expect("the split-only fixture parses");
+    let warnings = validate_bundle(&bundle).expect("an in-range offset stays accepted");
+    let advisory = warnings
+        .iter()
+        .find(|warning| warning.code == "strategy.split_offset_above_typical_mtu")
+        .expect("a large offset in a split-only composite is reported");
+    assert!(
+        advisory.message.contains("falls back to direct"),
+        "a split-only profile becomes inert: {}",
+        advisory.message
+    );
+}
+
+#[test]
 fn split_offset_warning_uses_the_strategy_specific_mtu_limit() {
     // tls_split counts from the TLS record payload: 1448 - 5 header - 1 byte
     // tail leaves 1442 as the largest useful offset.
@@ -996,7 +1281,15 @@ fn non_integer_version_diagnostic_keeps_its_span() {
 
 #[test]
 fn ip_literals_and_tld_wildcards_are_not_domain_policy_patterns() {
-    for pattern in ["127.0.0.1", "*.com", "localhost"] {
+    // A bare IPv4 address is rejected while the pattern is canonicalized: it
+    // must use CIDR notation instead of being read as four numeric labels.
+    let bare_ipv4 = DOMAINS.replacen("discord.com", "127.0.0.1", 1);
+    assert!(matches!(
+        ConfigBundle::from_toml_strs(SERVICE, &bare_ipv4, STRATEGIES),
+        Err(ConfigError::Parse { .. })
+    ));
+
+    for pattern in ["*.com", "localhost"] {
         let domains = DOMAINS.replacen("discord.com", pattern, 1);
         let bundle = parse(SERVICE, &domains, STRATEGIES);
         let error = validate_bundle(&bundle).expect_err("unsafe domain pattern must fail");
@@ -1065,5 +1358,517 @@ fn selector_safety_bounds_are_enforced() {
     assert!(
         validate_bundle(&bundle_with_service(SERVICE)).is_ok(),
         "the boundary values 6 switches, 60 s dwell and 60 s cooldown are valid"
+    );
+}
+
+#[test]
+fn semantic_split_positions_and_fake_modifiers_are_accepted() {
+    let strategies = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld", "endhost"]
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+sni = "cover.example"
+ttl = 3
+repeats = 2
+split_positions = ["midsld"]
+rnd = true
+dupsid = true
+tcp_md5 = true
+tcp_ts_up = true
+ack_offset = -100
+"#;
+    let bundle = parse(SERVICE, DOMAINS, strategies);
+    validate_bundle(&bundle).expect("the new opt-in parameters must validate");
+
+    // The rotation list replaces the explicit fake SNI and stays compatible
+    // with the legacy fake_host spelling.
+    let rotation = strategies.replace(
+        "sni = \"cover.example\"",
+        "fake_host = \"cover.example\"\nrndsni = [\"a.example\", \"b.example\"]",
+    );
+    let bundle = parse(SERVICE, DOMAINS, &rotation);
+    validate_bundle(&bundle).expect("rndsni with fake_host must validate");
+}
+
+#[test]
+fn disorder_and_seqovl_validate_only_on_top_of_a_real_split() {
+    let strategies = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 16
+disorder = true
+seqovl = 16
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "example.org"
+ttl = 3
+repeats = 2
+split_positions = ["sni"]
+disorder = true
+seqovl = 8
+"#;
+    let bundle = parse(SERVICE, DOMAINS, strategies);
+    validate_bundle(&bundle).expect("disorder and seqovl with a real split must validate");
+
+    // The upper bound mirrors TlsRecordSplitProfile::MAX_SEQOVL; explicit zero
+    // means "no overlap" and is accepted.
+    let boundary = strategies.replace("seqovl = 16", "seqovl = 1024");
+    let bundle = parse(SERVICE, DOMAINS, &boundary);
+    validate_bundle(&bundle).expect("the 1024-byte overlap is accepted");
+
+    let no_overlap = strategies.replace("seqovl = 8", "seqovl = 0");
+    let bundle = parse(SERVICE, DOMAINS, &no_overlap);
+    validate_bundle(&bundle).expect("explicit zero disables the overlap");
+
+    let error = validate_strategy("http_host_split", "split_offset = 1\nseqovl = 1\n");
+    assert_issue(&error, ValidationCode::UnknownStrategyParameter, "seqovl");
+    let error = validate_strategy("http_host_split", "split_offset = 1\ndisorder = true\n");
+    assert_issue(&error, ValidationCode::UnknownStrategyParameter, "disorder");
+}
+
+#[test]
+fn tls_multidisorder_accepts_the_split_schema_and_requires_a_real_split() {
+    for parameters in [
+        "split_positions = [\"sni\", \"midsld\"]\ndisorder = true\n",
+        "split_offset = 16\ndisorder = true\nseqovl = 16\n",
+    ] {
+        let strategies = single_strategy("tls_multidisorder", parameters);
+        let bundle =
+            ConfigBundle::from_toml_strs(SERVICE, &domains_for("tls_multidisorder"), &strategies)
+                .expect("the multidisorder fixture parses");
+        validate_bundle(&bundle).expect("the split schema and disorder must validate");
+    }
+
+    let error = validate_strategy("tls_multidisorder", "disorder = true\n");
+    assert_issue(
+        &error,
+        ValidationCode::MissingStrategyParameter,
+        "split_offset",
+    );
+
+    let error = validate_strategy(
+        "tls_multidisorder",
+        "split_offset = 1\nsplit_positions = [\"sni\"]\ndisorder = true\n",
+    );
+    assert_issue(
+        &error,
+        ValidationCode::InvalidStrategyParameter,
+        "split_positions",
+    );
+
+    let error = validate_strategy("tls_multidisorder", "disorder = true\nseqovl = 8\n");
+    assert_issue(&error, ValidationCode::InvalidStrategyParameter, "seqovl");
+
+    let error = validate_strategy(
+        "tls_multidisorder",
+        "split_positions = [\"sni\"]\nbogus = 1\n",
+    );
+    assert_issue(&error, ValidationCode::UnknownStrategyParameter, "bogus");
+}
+
+#[test]
+fn invalid_semantic_split_and_fake_parameter_combinations_are_rejected() {
+    let cases = [
+        (
+            "tls_split",
+            "split_positions = [\"nope\"]\n",
+            "split_positions",
+        ),
+        ("tls_split", "split_positions = []\n", "split_positions"),
+        (
+            "tls_split",
+            "split_positions = [\"sni\", \"sni\"]\n",
+            "split_positions",
+        ),
+        (
+            "tls_split",
+            "split_offset = 1\nsplit_positions = [\"sni\"]\n",
+            "split_positions",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 1\nsplit_positions = [\"sni\"]\n",
+            "split_positions",
+        ),
+        (
+            "tls_fake_sni",
+            "sni = \"example.org\"\nrndsni = [\"a.example\"]\nttl = 3\n",
+            "rndsni",
+        ),
+        (
+            "tls_fake_sni",
+            "sni = \"example.org\"\nfake_host = \"example.net\"\nttl = 3\n",
+            "sni",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nack_offset = 65536\n",
+            "ack_offset",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nack_offset = -65536\n",
+            "ack_offset",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrnd = 1\n",
+            "rnd",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrndsni = []\n",
+            "rndsni",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nseqovl = 1\n",
+            "seqovl",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrndsni = [\"bad host\"]\n",
+            "rndsni",
+        ),
+        (
+            "tls_split",
+            "split_positions = [\"sni\", \"sni\", \"sni\", \"sni\", \"sni\", \"sni\", \"sni\", \"sni\", \"sni\"]\n",
+            "split_positions",
+        ),
+    ];
+
+    for (id, parameters, field) in cases {
+        let error = validate_strategy(id, parameters);
+        assert_issue(&error, ValidationCode::InvalidStrategyParameter, field);
+    }
+
+    // http_host_split has no semantic positions: the parameter is unknown, not
+    // merely invalid, so the diagnostic lists the supported names.
+    let error = validate_strategy(
+        "http_host_split",
+        "split_offset = 1\nsplit_positions = [\"sni\"]\n",
+    );
+    assert_issue(
+        &error,
+        ValidationCode::UnknownStrategyParameter,
+        "split_positions",
+    );
+}
+
+#[test]
+fn fake_tls_with_split_positions_does_not_warn_about_a_whole_client_hello() {
+    let parameters =
+        "fake_host = \"example.org\"\nttl = 8\nrepeats = 6\nsplit_positions = [\"sni\"]\n";
+    let warnings = validate_strategy_warnings("tls_fake_sni", parameters);
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.code == "strategy.fake_tls_without_split"),
+        "a configured split must not trigger the missing-split warning: {warnings:?}"
+    );
+}
+
+#[test]
+fn suffix_and_ipv4_cidr_rules_validate_and_normalize() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.Example.COM."
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "203.0.113.0/24"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "198.51.100.7/32"
+action = "exclude"
+"#;
+    let bundle = parse(SERVICE, domains, STRATEGIES);
+    validate_bundle(&bundle).expect("all three pattern kinds validate");
+
+    assert_eq!(bundle.domains[0].pattern, "*.example.com");
+    assert_eq!(bundle.domains[1].pattern, "203.0.113.0/24");
+    assert_eq!(bundle.domains[2].pattern, "198.51.100.7/32");
+}
+
+#[test]
+fn non_canonical_ipv4_rule_patterns_are_rejected_at_parse_time() {
+    for pattern in [
+        "2001:db8::/32",
+        "203.0.113.1/24",
+        "203.0.113.0/33",
+        "203.0.113.0/024",
+        "203.0.113.0:443/24",
+        " 203.0.113.0/24",
+        "203.0.113.0",
+    ] {
+        let domains = format!(
+            "version = 1\n\n[[rules]]\npattern = {pattern:?}\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n"
+        );
+        assert!(
+            ConfigBundle::from_toml_strs(SERVICE, &domains, STRATEGIES).is_err(),
+            "{pattern:?} must not parse as a rule pattern"
+        );
+    }
+}
+
+#[test]
+fn a_cidr_rule_cannot_list_domain_exclusions() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "203.0.113.0/24"
+action = "allow"
+strategy_candidates = ["tls_split"]
+exclusions = ["cdn.example.com"]
+"#;
+    let bundle = parse(SERVICE, domains, STRATEGIES);
+    let error = validate_bundle(&bundle).expect_err("a CIDR rule cannot carry domain exclusions");
+    assert_issue(
+        &error,
+        ValidationCode::InvalidPattern,
+        "domains[0].exclusions",
+    );
+}
+
+#[test]
+fn an_exclude_rule_cannot_list_exclusions() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.example.com"
+action = "exclude"
+exclusions = ["kept.example.com"]
+"#;
+    let bundle = parse(SERVICE, domains, STRATEGIES);
+    let error = validate_bundle(&bundle).expect_err("an exclude rule cannot carve names back in");
+    assert_issue(
+        &error,
+        ValidationCode::InvalidPattern,
+        "domains[0].exclusions",
+    );
+}
+
+const COMPOSITE_FIXTURE: &str = r#"version = 1
+
+[[strategies]]
+id = "composite_shipped"
+enabled = true
+risk = "medium"
+cost = 20
+
+[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 8
+repeats = 6
+seq_offset = 1000
+
+[[strategies.steps]]
+kind = "split"
+split_positions = ["midsld"]
+disorder = true
+seqovl = 8
+"#;
+
+fn composite_error(strategies: &str) -> ValidationError {
+    let domains = domains_for("composite_shipped");
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, strategies)
+        .unwrap_or_else(|error| panic!("composite fixture should parse: {error}"));
+    validate_bundle(&bundle).expect_err("invalid composite steps must be rejected")
+}
+
+#[test]
+fn typed_fake_and_split_steps_validate() {
+    let domains = domains_for("composite_shipped");
+    let bundle = parse(SERVICE, &domains, COMPOSITE_FIXTURE);
+    validate_bundle(&bundle).expect("fake+split composite must validate");
+
+    let strategy = &bundle.strategies[0];
+    assert!(
+        strategy.parameters.is_empty(),
+        "a composed profile uses steps, not flat parameters"
+    );
+    let steps = strategy.steps.as_deref().expect("steps are present");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].kind, "fake");
+    assert_eq!(steps[0].parameters["ttl"].as_integer(), Some(8));
+    assert_eq!(steps[1].kind, "split");
+    assert_eq!(
+        steps[1].parameters["split_positions"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn composed_steps_round_trip_through_a_persisted_snapshot() {
+    let domains = domains_for("composite_shipped");
+    let bundle = parse(SERVICE, &domains, COMPOSITE_FIXTURE);
+    let encoded = toml::to_string_pretty(&toml::Value::try_from(&bundle).expect("serializes"))
+        .expect("encodes");
+    let decoded: ConfigBundle = toml::from_str(&encoded).expect("decodes");
+    assert_eq!(
+        decoded.strategies[0].steps, bundle.strategies[0].steps,
+        "a composite survives the active snapshot round trip"
+    );
+
+    // A legacy profile keeps the earlier document shape: no empty steps key
+    // appears, so existing snapshots stay byte-compatible.
+    let encoded = toml::to_string_pretty(
+        &toml::Value::try_from(parse(SERVICE, DOMAINS, STRATEGIES)).expect("serializes"),
+    )
+    .expect("encodes");
+    assert!(
+        !encoded.contains("steps"),
+        "flat profiles must not serialize a steps key: {encoded}"
+    );
+}
+
+#[test]
+fn split_only_and_fake_only_composites_validate() {
+    let fake_only = COMPOSITE_FIXTURE
+        .split("\n[[strategies.steps]]\nkind = \"split\"")
+        .next()
+        .expect("fixture has a split step");
+    let domains = domains_for("composite_shipped");
+    let bundle = parse(SERVICE, &domains, fake_only);
+    validate_bundle(&bundle).expect("fake-only composite must validate");
+
+    let split_only = fake_only.replace(
+        "kind = \"fake\"\nfake_host = \"www.google.com\"\nttl = 8\nrepeats = 6\nseq_offset = 1000",
+        "kind = \"split\"\nsplit_offset = 1",
+    );
+    let bundle = parse(SERVICE, &domains, &split_only);
+    validate_bundle(&bundle).expect("split-only composite must validate");
+}
+
+#[test]
+fn composite_step_shape_errors_are_rejected() {
+    let domains = domains_for("composite_shipped");
+    let empty = r#"version = 1
+
+[[strategies]]
+id = "composite_shipped"
+enabled = true
+risk = "medium"
+cost = 20
+steps = []
+"#;
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains, empty)
+        .expect("the empty list still parses");
+    assert_issue(
+        &validate_bundle(&bundle).expect_err("empty steps must fail"),
+        ValidationCode::InvalidStrategySteps,
+        "steps",
+    );
+
+    let unknown = COMPOSITE_FIXTURE.replace("kind = \"fake\"", "kind = \"accelerate\"");
+    assert_issue(
+        &composite_error(&unknown),
+        ValidationCode::InvalidStrategySteps,
+        "steps[0].kind",
+    );
+
+    let duplicate = COMPOSITE_FIXTURE.replace("kind = \"split\"", "kind = \"fake\"");
+    assert_issue(
+        &composite_error(&duplicate),
+        ValidationCode::InvalidStrategySteps,
+        "steps[1].kind",
+    );
+
+    let mixed = COMPOSITE_FIXTURE.replace(
+        "[[strategies.steps]]\nkind = \"fake\"",
+        "[strategies.parameters]\nsplit_offset = 1\n\n[[strategies.steps]]\nkind = \"fake\"",
+    );
+    assert_issue(
+        &composite_error(&mixed),
+        ValidationCode::InvalidStrategySteps,
+        "parameters",
+    );
+}
+
+#[test]
+fn composite_step_parameter_errors_are_rejected() {
+    let fake_with_split =
+        COMPOSITE_FIXTURE.replace("seq_offset = 1000", "seq_offset = 1000\nsplit_offset = 1");
+    assert_issue(
+        &composite_error(&fake_with_split),
+        ValidationCode::UnknownStrategyParameter,
+        "steps[0].split_offset",
+    );
+
+    let split_with_fake = COMPOSITE_FIXTURE.replace(
+        "split_positions = [\"midsld\"]",
+        "split_positions = [\"midsld\"]\nfake_host = \"cover.example\"",
+    );
+    assert_issue(
+        &composite_error(&split_with_fake),
+        ValidationCode::UnknownStrategyParameter,
+        "steps[1].fake_host",
+    );
+
+    let missing_ttl = COMPOSITE_FIXTURE.replace("ttl = 8\n", "");
+    assert_issue(
+        &composite_error(&missing_ttl),
+        ValidationCode::MissingStrategyParameter,
+        "steps[0].ttl",
+    );
+
+    let missing_split = COMPOSITE_FIXTURE.replace(
+        "split_positions = [\"midsld\"]\ndisorder = true\nseqovl = 8",
+        "disorder = true",
+    );
+    assert_issue(
+        &composite_error(&missing_split),
+        ValidationCode::MissingStrategyParameter,
+        "steps[1].split_offset",
+    );
+
+    let both_splits = COMPOSITE_FIXTURE.replace(
+        "split_positions = [\"midsld\"]",
+        "split_positions = [\"midsld\"]\nsplit_offset = 1",
+    );
+    assert_issue(
+        &composite_error(&both_splits),
+        ValidationCode::InvalidStrategyParameter,
+        "steps[1].split_positions",
+    );
+
+    let no_fake_sni = COMPOSITE_FIXTURE.replace("fake_host = \"www.google.com\"\n", "");
+    assert_issue(
+        &composite_error(&no_fake_sni),
+        ValidationCode::MissingStrategyParameter,
+        "steps[0].fake_host",
     );
 }

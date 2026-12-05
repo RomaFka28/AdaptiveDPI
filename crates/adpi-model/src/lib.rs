@@ -6,12 +6,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cidr;
 pub mod domain;
 pub mod event;
 pub mod flow;
 pub mod ids;
 pub mod packet;
 
+pub use cidr::{CidrError, Ipv4Cidr};
 pub use domain::{DomainError, DomainName};
 pub use event::{AuditCategory, AuditEvent, Decision};
 pub use flow::{FlowKey, Protocol};

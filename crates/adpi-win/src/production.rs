@@ -100,7 +100,7 @@
 //! loader, adapter and source/sink pair. The crate never opens a real handle in
 //! unit tests and never loads a vendor DLL there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
@@ -111,24 +111,30 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use adpi_config::{
-    ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig, SystemClock,
+    quic_capture_enabled, ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig,
+    StrategyStep, SystemClock,
 };
+use adpi_core::rules::{DomainExclusion, RuleCandidates, RuleIndex};
 use adpi_core::selection::{
     SelectionPolicy, SelectionRuntime, SelectionStatus, SelectorController,
 };
 use adpi_core::{
     BreakerConfig, Clock, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig,
-    PipelineError, PipelineStep, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL,
+    PipelineError, PipelineStep, QuicPipelineConfig, DEFAULT_MAX_SWITCHES_PER_HOUR,
+    DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
-use adpi_model::{DomainName, StrategyId};
-use adpi_strategies::Strategy;
+use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
+use adpi_strategies::{
+    CompositeProfile, FakeTlsOptions, FakeTlsProfile, QuicFakeProfile, Strategy, StrategyProfile,
+    TlsRecordSplitProfile, TlsSplitPosition,
+};
 
 use crate::divert::{
     AdapterStats, CloseOutcome, DivertError, WindowsPacketSink, WindowsPacketSource,
 };
 use crate::dns_cache::{SharedDnsCache, DEFAULT_TTL_MS};
 use crate::metrics::LocalMetrics;
-use crate::policy_types::PolicySnapshot;
+use crate::policy_types::{PolicySnapshot, RuleCounts};
 use crate::windivert_loader::{load_from_install_root, LoadedWinDivert, LoaderError};
 
 /// Name of the packet thread, visible in a crash dump and a debugger.
@@ -262,11 +268,48 @@ pub struct RuntimePolicy {
     /// A domain that is absent here has no candidates, and the selector returns
     /// Direct for it, which is the allowlist behaviour without a second matcher.
     pub candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+    /// Compiled wildcard-suffix and IPv4 CIDR rules, including exclusions.
+    ///
+    /// The exact map above stays the hot path for exact names. This index adds
+    /// the patterns the exact map cannot express without enumerating DNS, and
+    /// carries every exclude pattern so exclusions win at match time.
+    pub rule_index: RuleIndex,
     /// Human-readable notes about rules that cannot be represented safely.
     ///
     /// Such rules never widen capture or transformation; they only keep the
-    /// affected domain direct.
+    /// affected domain direct. A wildcard allow or a CIDR allow is now
+    /// representable, so a non-empty list is a real operator warning.
     pub skipped_rules: Vec<String>,
+    /// Opt-in UDP/QUIC handling, disabled unless the bundle enables it.
+    ///
+    /// None keeps every UDP datagram direct. The allowlist is the same compiled
+    /// rule set as the TCP selector, so enabling QUIC never invents a second
+    /// allowlist. The pipeline consumes the copy in [PipelineConfig::quic], so
+    /// this field mirrors it for diagnostics only and is not published in the
+    /// status snapshot; both are built from the same value.
+    pub quic: Option<QuicPipelineConfig>,
+}
+
+impl RuntimePolicy {
+    /// Returns the selector rule set built from this snapshot.
+    ///
+    /// The controller receives one value instead of the two fields, so an
+    /// exact-only compatibility call and a full production call have the same
+    /// shape.
+    #[must_use]
+    pub fn rule_candidates(&self) -> RuleCandidates {
+        RuleCandidates::new(self.candidates.clone(), self.rule_index.clone())
+    }
+
+    /// Returns applied rule counts by pattern kind.
+    #[must_use]
+    pub fn rule_counts(&self) -> RuleCounts {
+        RuleCounts {
+            exact: self.candidates.len(),
+            suffix: self.rule_index.suffix_count(),
+            ipv4: self.rule_index.ipv4_count(),
+        }
+    }
 }
 
 /// Minimal loader contract needed by the composition root.
@@ -657,11 +700,19 @@ struct LivePolicy {
     active_version: Option<u64>,
     /// Skipped rules of the snapshot the packet thread is running.
     active_skipped_rules: Vec<String>,
+    /// Applied exact/suffix/IPv4 rule counts of that same snapshot.
+    active_rule_counts: RuleCounts,
     /// True after the startup version was recorded once.
     initial_version_recorded: bool,
     /// True once the packet thread can no longer install a snapshot.
     thread_ended: bool,
 }
+
+/// One published snapshot ready for the packet thread.
+///
+/// The fields are generation, version, skipped rules, applied rule counts and
+/// the policy itself; they always travel together under one lock.
+type PendingPolicy = (u64, Option<u64>, Vec<String>, RuleCounts, RuntimePolicy);
 
 /// Shared live policy plus the wakeup used by replace_policy waiters.
 #[derive(Debug)]
@@ -685,6 +736,7 @@ struct LivePolicyState {
 impl LivePolicyState {
     fn new(policy: RuntimePolicy) -> Self {
         let skipped_rules = policy.skipped_rules.clone();
+        let rule_counts = policy.rule_counts();
         Self {
             inner: Mutex::new(LivePolicy {
                 version: None,
@@ -693,6 +745,7 @@ impl LivePolicyState {
                 applied_generation: 1,
                 active_version: None,
                 active_skipped_rules: skipped_rules,
+                active_rule_counts: rule_counts,
                 initial_version_recorded: false,
                 thread_ended: false,
             }),
@@ -709,7 +762,7 @@ impl LivePolicyState {
     }
 
     /// Returns the desired policy generation and a cloned snapshot.
-    fn pending(&self) -> Option<(u64, Option<u64>, Vec<String>, RuntimePolicy)> {
+    fn pending(&self) -> Option<PendingPolicy> {
         let live = self.lock();
         if live.generation <= live.applied_generation {
             return None;
@@ -718,18 +771,26 @@ impl LivePolicyState {
             live.generation,
             live.version,
             live.policy.skipped_rules.clone(),
+            live.policy.rule_counts(),
             live.policy.clone(),
         ))
     }
 
     /// Records the snapshot the packet thread built or installed.
-    fn mark_applied(&self, generation: u64, version: Option<u64>, skipped_rules: Vec<String>) {
+    fn mark_applied(
+        &self,
+        generation: u64,
+        version: Option<u64>,
+        skipped_rules: Vec<String>,
+        rule_counts: RuleCounts,
+    ) {
         {
             let mut live = self.lock();
             if generation > live.applied_generation {
                 live.applied_generation = generation;
                 live.active_version = version;
                 live.active_skipped_rules = skipped_rules;
+                live.active_rule_counts = rule_counts;
             }
         }
         self.changed.notify_all();
@@ -845,6 +906,7 @@ impl DataPathControl {
         PolicySnapshot {
             version: live.active_version,
             skipped_rules: live.active_skipped_rules.clone(),
+            rule_counts: live.active_rule_counts,
         }
     }
 
@@ -1342,18 +1404,20 @@ where
             hook();
             // Read the current snapshot on this thread: a replace published
             // before the thread starts must be the one it builds from.
-            let (generation, version, skipped_rules, policy) = {
+            let (generation, version, skipped_rules, rule_counts, policy) = {
                 let live = job_live.lock();
                 (
                     live.generation,
                     live.version,
                     live.policy.skipped_rules.clone(),
+                    live.policy.rule_counts(),
                     live.policy.clone(),
                 )
             };
-            let controller = SelectorController::with_metrics_and_runtime(
+            let rules = policy.rule_candidates();
+            let controller = SelectorController::with_metrics_and_runtime_rules(
                 policy.selection,
-                policy.candidates,
+                rules,
                 Arc::new(metrics.clone()),
                 Arc::clone(&job_live.selection),
             );
@@ -1374,7 +1438,7 @@ where
             if transform_panic_for_test {
                 pipeline = pipeline.with_test_transform_panic();
             }
-            job_live.mark_applied(generation, version, skipped_rules);
+            job_live.mark_applied(generation, version, skipped_rules, rule_counts);
             run_packet_loop(&mut pipeline, &state, &job_live);
         }));
         if body.is_err() {
@@ -1526,7 +1590,7 @@ fn apply_pending_policy<Source, Sink>(
     Source: PacketSource,
     Sink: PacketSink,
 {
-    let Some((generation, version, skipped_rules, policy)) = live.pending() else {
+    let Some((generation, version, skipped_rules, rule_counts, policy)) = live.pending() else {
         return;
     };
     // The swap time comes from the packet thread clock, not from the last
@@ -1537,11 +1601,12 @@ fn apply_pending_policy<Source, Sink>(
     let Some(now) = pipeline.monotonic_now() else {
         return;
     };
+    let rules = policy.rule_candidates();
     pipeline.replace_config(policy.pipeline);
     pipeline
         .controller_mut()
-        .replace_policy(policy.selection, policy.candidates, now);
-    live.mark_applied(generation, version, skipped_rules);
+        .replace_rules(policy.selection, rules, now);
+    live.mark_applied(generation, version, skipped_rules, rule_counts);
 }
 
 /// Builds the runtime policy snapshot from a validated bundle.
@@ -1549,9 +1614,12 @@ fn apply_pending_policy<Source, Sink>(
 /// Only enabled strategies are constructed. A strategy id this build cannot
 /// implement, a missing parameter or an out-of-range value is a clear
 /// [DataPathError::Policy] error: silently dropping a strategy would change
-/// traffic without telling the operator. Domain rules that cannot be expressed
-/// as an exact allowlist entry are recorded in [RuntimePolicy::skipped_rules]
-/// and stay direct, which never widens capture or transformation.
+/// traffic without telling the operator. Exact domains, leading-wildcard
+/// suffixes and IPv4 CIDR rules are all represented by the selector without
+/// enumerating DNS. Only a rule this build genuinely cannot compile (an
+/// unknown candidate, an excluded allow, a malformed pattern) is recorded in
+/// [RuntimePolicy::skipped_rules] and stays direct, which never widens capture
+/// or transformation.
 ///
 /// # Errors
 ///
@@ -1565,19 +1633,30 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
     let strategies = build_strategy_registry(&bundle.strategies)?;
     let mut skipped_rules = Vec::new();
     let candidates = build_candidates(&bundle.domains, &strategies, &mut skipped_rules);
+    let rule_index = build_rule_index(&bundle.domains, &strategies, &mut skipped_rules);
+    let quic = build_quic_policy(service, &candidates, &rule_index);
     Ok(RuntimePolicy {
         pipeline: PipelineConfig {
-            // The only pipeline field with an exact configuration counterpart.
-            // Flow capacity and TTL keep their documented defaults: queue
-            // capacity and queue wait are driver-queue limits, not flow-table
-            // limits, and mapping them here would silently change semantics.
+            // The only pipeline fields with an exact configuration
+            // counterpart. Flow capacity and TTL keep their documented
+            // defaults: queue capacity and queue wait are driver-queue limits,
+            // not flow-table limits, and mapping them here would silently
+            // change semantics.
             handshake_budget: Duration::from_micros(service.limits.handshake_budget_micros),
+            max_data_packets: service.limits.max_data_packets,
             strategies,
+            // Both the startup pipeline and the hot-reload path consume only
+            // policy.pipeline, so the opt-in settings must live here too. The
+            // RuntimePolicy field below is the same value for diagnostics and
+            // the status snapshot.
+            quic: quic.clone(),
             ..PipelineConfig::default()
         },
         selection: selection_policy(service),
         candidates,
+        rule_index,
         skipped_rules,
+        quic,
     })
 }
 
@@ -1593,6 +1672,10 @@ fn selection_policy(service: &ServiceConfig) -> SelectionPolicy {
             .limits
             .max_switches_per_domain_per_hour
             .min(DEFAULT_MAX_SWITCHES_PER_HOUR),
+        max_probes_per_domain_per_hour: service
+            .limits
+            .max_probes_per_domain_per_hour
+            .min(MAX_PROBES_PER_DOMAIN_PER_HOUR),
         breaker: BreakerConfig {
             failures: service.breaker.failures,
             window: Duration::from_secs(service.breaker.window_seconds),
@@ -1615,46 +1698,24 @@ fn build_strategy_registry(configs: &[StrategyConfig]) -> Result<Vec<Strategy>, 
     Ok(strategies)
 }
 
-/// Constructs one strategy from its profile parameters.
+/// Constructs one strategy from its flat parameters or typed steps.
 fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
+    if config.steps.is_some() {
+        return build_composite_strategy(config);
+    }
+    let params = ParameterSet::strategy(config);
     match config.id.as_str() {
-        "tls_split" => {
-            let offset = usize_parameter(config, "split_offset")?;
-            Strategy::tls_record_split(config.id.clone(), offset)
-                .map_err(|error| profile_error(config, error))
+        // Both ids share one wire transform; the profile reads disorder (and
+        // the rest of the split parameters) from the strategy table.
+        "tls_split" | "tls_multidisorder" => {
+            build_tls_record_split_strategy(&params, config.id.clone())
         }
         "http_host_split" => {
-            let offset = usize_parameter(config, "split_offset")?;
+            let offset = usize_parameter(&params, "split_offset")?;
             Strategy::tcp_split(config.id.clone(), offset)
-                .map_err(|error| profile_error(config, error))
+                .map_err(|error| profile_error(&params.owner, error))
         }
-        "tls_fake_sni" => {
-            let host = domain_parameter(config, "fake_host")?;
-            let ttl = u8_parameter(config, "ttl")?;
-            let repeats = optional_integer_parameter(config, "repeats")?.unwrap_or(1);
-            let seq_offset = optional_integer_parameter(config, "seq_offset")?.unwrap_or(0);
-            let split_at = optional_integer_parameter(config, "split_offset")?.unwrap_or(0);
-            let repeats = u8::try_from(repeats).map_err(|_| {
-                policy_error(format!(
-                    "strategy {} parameter repeats does not fit a byte",
-                    config.id
-                ))
-            })?;
-            let seq_offset = u32::try_from(seq_offset).map_err(|_| {
-                policy_error(format!(
-                    "strategy {} parameter seq_offset does not fit 32 bits",
-                    config.id
-                ))
-            })?;
-            let split_at = usize::try_from(split_at).map_err(|_| {
-                policy_error(format!(
-                    "strategy {} parameter split_offset does not fit the platform size",
-                    config.id
-                ))
-            })?;
-            Strategy::fake_tls_full(config.id.clone(), host, ttl, repeats, seq_offset, split_at)
-                .map_err(|error| profile_error(config, error))
-        }
+        "tls_fake_sni" => build_fake_tls_strategy(&params, config.id.clone()),
         "direct" => Ok(Strategy::direct()),
         other => Err(policy_error(format!(
             "strategy {other} is enabled in strategies.toml but this build has no implementation for it"
@@ -1662,110 +1723,582 @@ fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
     }
 }
 
-fn profile_error(config: &StrategyConfig, error: adpi_strategies::ProfileError) -> DataPathError {
-    policy_error(format!("strategy {} is invalid: {error}", config.id))
+/// Builds a composed profile from its typed steps.
+///
+/// This mirrors validation exactly: a steps list cannot be empty, cannot be
+/// combined with legacy parameters, cannot repeat a step kind, and only names
+/// parameters of the step that owns them. The builder runs on its own so a
+/// caller that skipped validation still gets a clear policy error instead of a
+/// silently ignored parameter.
+fn build_composite_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
+    if !config.parameters.is_empty() {
+        return Err(policy_error(format!(
+            "strategy {} mixes typed steps with legacy [strategies.parameters]; keep only one form",
+            config.id
+        )));
+    }
+    let steps = config.steps.as_deref().unwrap_or_default();
+    if steps.is_empty() {
+        return Err(policy_error(format!(
+            "strategy {} declares an empty steps list; add a fake step, a split step or both",
+            config.id
+        )));
+    }
+
+    let mut fake: Option<FakeTlsProfile> = None;
+    let mut split: Option<TlsRecordSplitProfile> = None;
+    for (index, step) in steps.iter().enumerate() {
+        let params = ParameterSet::step(config, step, index);
+        reject_unknown_step_parameters(&params, step.kind.as_str())?;
+        match step.kind.as_str() {
+            "fake" => {
+                if fake.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                fake = Some(build_fake_step(&params)?);
+            }
+            "split" => {
+                if split.is_some() {
+                    return Err(duplicate_step(&params));
+                }
+                split = Some(build_split_step(&params)?);
+            }
+            other => {
+                return Err(policy_error(format!(
+                    "{} has unknown step kind {other:?}; expected fake or split",
+                    params.owner
+                )));
+            }
+        }
+    }
+
+    let profile = CompositeProfile::new(fake, split)
+        .map_err(|error| profile_error(&format!("strategy {}", config.id), error))?;
+    Ok(Strategy::new(
+        config.id.clone(),
+        StrategyProfile::Composite(profile),
+    ))
+}
+
+fn duplicate_step(params: &ParameterSet<'_>) -> DataPathError {
+    policy_error(format!(
+        "{} repeats a step kind; at most one of each kind is allowed",
+        params.owner
+    ))
+}
+
+/// Rejects a step parameter that belongs to the other step or does not exist.
+///
+/// The allowed names come from the configuration validator, so the builder and
+/// validation reject the same set from one list.
+fn reject_unknown_step_parameters(
+    params: &ParameterSet<'_>,
+    kind: &str,
+) -> Result<(), DataPathError> {
+    let Some(allowed) = adpi_config::strategy_step_parameter_names(kind) else {
+        return Err(policy_error(format!(
+            "{} has unknown step kind {kind:?}; expected fake or split",
+            params.owner
+        )));
+    };
+    for name in params.parameters.keys() {
+        if !allowed.contains(&name.as_str()) {
+            return Err(policy_error(format!(
+                "{} parameter {name} is not supported by a {kind} step; expected {}",
+                params.owner,
+                allowed.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Builds the fake step. Split parameters are rejected before this function
+/// runs; the constructed profile therefore has no real split.
+fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfile, DataPathError> {
+    reject_fake_sni_conflicts(params)?;
+    let host = match optional_domain_parameter(params, "sni")? {
+        Some(sni) => sni,
+        None => domain_parameter(params, "fake_host")?,
+    };
+    let repeats = optional_integer_parameter(params, "repeats")?.unwrap_or(1);
+    let repeats = u8::try_from(repeats).map_err(|_| {
+        policy_error(format!(
+            "{} parameter repeats does not fit a byte",
+            params.owner
+        ))
+    })?;
+    let seq_offset = optional_integer_parameter(params, "seq_offset")?.unwrap_or(0);
+    let seq_offset = u32::try_from(seq_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter seq_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let ack_offset = optional_signed_integer_parameter(params, "ack_offset")?.unwrap_or(0);
+    let ack_offset = i32::try_from(ack_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter ack_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    FakeTlsProfile::with_options(FakeTlsOptions {
+        sni: host,
+        ttl: u8_parameter(params, "ttl")?,
+        repeats,
+        seq_offset,
+        split_at: 0,
+        split_positions: Vec::new(),
+        disorder: false,
+        seqovl: 0,
+        rnd: optional_boolean_parameter(params, "rnd")?,
+        dupsid: optional_boolean_parameter(params, "dupsid")?,
+        rndsni: domain_list_parameter(params, "rndsni")?,
+        tcp_md5: optional_boolean_parameter(params, "tcp_md5")?,
+        tcp_ts_up: optional_boolean_parameter(params, "tcp_ts_up")?,
+        ack_offset,
+    })
+    .map_err(|error| profile_error(&params.owner, error))
+}
+
+/// Builds the split step, including the M5 disorder/seqovl pair.
+fn build_split_step(params: &ParameterSet<'_>) -> Result<TlsRecordSplitProfile, DataPathError> {
+    let split_positions = split_positions_parameter(params, "split_positions")?;
+    let profile = if split_positions.is_empty() {
+        let offset = usize_parameter(params, "split_offset")?;
+        TlsRecordSplitProfile::new(offset)
+    } else {
+        reject_both_split_forms(params)?;
+        TlsRecordSplitProfile::with_positions(split_positions)
+    }
+    .map_err(|error| profile_error(&params.owner, error))?;
+    profile
+        .with_desync(
+            optional_boolean_parameter(params, "disorder")?,
+            seqovl_parameter(params)?,
+        )
+        .map_err(|error| profile_error(&params.owner, error))
+}
+
+fn reject_fake_sni_conflicts(params: &ParameterSet<'_>) -> Result<(), DataPathError> {
+    if params.parameters.contains_key("fake_host") && params.parameters.contains_key("sni") {
+        return Err(policy_error(format!(
+            "{} sets both fake_host and sni; keep exactly one",
+            params.owner
+        )));
+    }
+    if params.parameters.contains_key("sni") && params.parameters.contains_key("rndsni") {
+        return Err(policy_error(format!(
+            "{} sets both sni and rndsni; keep exactly one fake SNI source",
+            params.owner
+        )));
+    }
+    Ok(())
+}
+
+/// Parameter map plus the owner label used in operator-facing errors.
+///
+/// Legacy profiles read [StrategyConfig::parameters]; a composed profile reads
+/// one step's parameters. Both paths share these readers so validation and the
+/// runtime cannot drift apart.
+struct ParameterSet<'a> {
+    owner: String,
+    parameters: &'a adpi_config::StrategyParameters,
+}
+
+impl<'a> ParameterSet<'a> {
+    fn strategy(config: &'a StrategyConfig) -> Self {
+        Self {
+            owner: format!("strategy {}", config.id),
+            parameters: &config.parameters,
+        }
+    }
+
+    fn step(config: &StrategyConfig, step: &'a StrategyStep, index: usize) -> Self {
+        Self {
+            owner: format!("strategy {} step {index} ({})", config.id, step.kind),
+            parameters: &step.parameters,
+        }
+    }
+}
+
+/// Builds the TLS record split profile, including opt-in desync parameters.
+///
+/// `disorder` and `seqovl` map onto the profile so the builder rejects an
+/// invalid overlap exactly like validation does; defaults keep the emitted
+/// bytes identical to the earlier split.
+fn build_tls_record_split_strategy(
+    params: &ParameterSet<'_>,
+    id: StrategyId,
+) -> Result<Strategy, DataPathError> {
+    let profile = build_split_step(params)?;
+    Ok(Strategy::new(id, StrategyProfile::TlsRecordSplit(profile)))
+}
+
+/// Builds the fake TLS profile from every supported parameter.
+///
+/// split_positions and split_offset are mutually exclusive; split_at stays 0
+/// when semantic positions are present. The caller supplies an already
+/// validated bundle, and the mapping below fails closed instead of silently
+/// dropping a parameter this build cannot honour.
+fn build_fake_tls_strategy(
+    params: &ParameterSet<'_>,
+    id: StrategyId,
+) -> Result<Strategy, DataPathError> {
+    reject_fake_sni_conflicts(params)?;
+    let host = match optional_domain_parameter(params, "sni")? {
+        Some(sni) => sni,
+        None => domain_parameter(params, "fake_host")?,
+    };
+    let split_positions = split_positions_parameter(params, "split_positions")?;
+    let split_at = if split_positions.is_empty() {
+        match optional_integer_parameter(params, "split_offset")? {
+            Some(0) => {
+                return Err(policy_error(format!(
+                    "{} parameter split_offset must be between 1 and {} when present",
+                    params.owner,
+                    adpi_strategies::TlsRecordSplitProfile::MAX_SPLIT_AT
+                )));
+            }
+            Some(split_at) => usize::try_from(split_at).map_err(|_| {
+                policy_error(format!(
+                    "{} parameter split_offset does not fit the platform size",
+                    params.owner
+                ))
+            })?,
+            None => 0,
+        }
+    } else {
+        reject_both_split_forms(params)?;
+        0
+    };
+    let repeats = optional_integer_parameter(params, "repeats")?.unwrap_or(1);
+    let seq_offset = optional_integer_parameter(params, "seq_offset")?.unwrap_or(0);
+    let repeats = u8::try_from(repeats).map_err(|_| {
+        policy_error(format!(
+            "{} parameter repeats does not fit a byte",
+            params.owner
+        ))
+    })?;
+    let seq_offset = u32::try_from(seq_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter seq_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let ack_offset = optional_signed_integer_parameter(params, "ack_offset")?.unwrap_or(0);
+    let ack_offset = i32::try_from(ack_offset).map_err(|_| {
+        policy_error(format!(
+            "{} parameter ack_offset does not fit 32 bits",
+            params.owner
+        ))
+    })?;
+    let seqovl = seqovl_parameter(params)?;
+    if seqovl > 0 && split_at == 0 && split_positions.is_empty() {
+        return Err(policy_error(format!(
+            "{} parameter seqovl requires split_offset or split_positions",
+            params.owner
+        )));
+    }
+
+    let options = FakeTlsOptions {
+        sni: host,
+        ttl: u8_parameter(params, "ttl")?,
+        repeats,
+        seq_offset,
+        split_at,
+        split_positions,
+        disorder: optional_boolean_parameter(params, "disorder")?,
+        seqovl,
+        rnd: optional_boolean_parameter(params, "rnd")?,
+        dupsid: optional_boolean_parameter(params, "dupsid")?,
+        rndsni: domain_list_parameter(params, "rndsni")?,
+        tcp_md5: optional_boolean_parameter(params, "tcp_md5")?,
+        tcp_ts_up: optional_boolean_parameter(params, "tcp_ts_up")?,
+        ack_offset,
+    };
+    Strategy::fake_tls_with_options(id, options)
+        .map_err(|error| profile_error(&params.owner, error))
+}
+
+/// Rejects a profile that names both split forms before either is used.
+fn reject_both_split_forms(params: &ParameterSet<'_>) -> Result<(), DataPathError> {
+    if params.parameters.contains_key("split_offset")
+        && params.parameters.contains_key("split_positions")
+    {
+        return Err(policy_error(format!(
+            "{} sets both split_offset and split_positions; keep exactly one",
+            params.owner
+        )));
+    }
+    Ok(())
+}
+
+fn profile_error(owner: &str, error: adpi_strategies::ProfileError) -> DataPathError {
+    policy_error(format!("{owner} is invalid: {error}"))
 }
 
 fn policy_error(message: impl Into<String>) -> DataPathError {
     DataPathError::Policy(message.into())
 }
 
+/// Reads `seqovl` and rejects values the profile cannot represent.
+///
+/// Zero means "no overlap" and is the default; the profile also rejects an
+/// overlap without a real split.
+fn seqovl_parameter(params: &ParameterSet<'_>) -> Result<usize, DataPathError> {
+    let seqovl = optional_integer_parameter(params, "seqovl")?.unwrap_or(0);
+    let seqovl = usize::try_from(seqovl).map_err(|_| {
+        policy_error(format!(
+            "{} parameter seqovl must not be negative",
+            params.owner
+        ))
+    })?;
+    if seqovl > TlsRecordSplitProfile::MAX_SEQOVL {
+        return Err(policy_error(format!(
+            "{} parameter seqovl must be between 0 and {}",
+            params.owner,
+            TlsRecordSplitProfile::MAX_SEQOVL
+        )));
+    }
+    Ok(seqovl)
+}
+
+fn optional_boolean_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<bool, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(false);
+    };
+    value.as_bool().ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter {name} must be a boolean",
+            params.owner
+        ))
+    })
+}
+
+fn optional_signed_integer_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Option<i64>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(None);
+    };
+    value.as_integer().map(Some).ok_or_else(|| {
+        policy_error(format!(
+            "{} parameter {name} must be an integer",
+            params.owner
+        ))
+    })
+}
+
+fn optional_domain_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Option<DomainName>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be a domain string",
+            params.owner
+        )));
+    };
+    DomainName::parse(text).map(Some).map_err(|error| {
+        policy_error(format!(
+            "{} parameter {name} is not a valid domain: {error}",
+            params.owner
+        ))
+    })
+}
+
+/// Mirrors the validator's rndsni bound.
+const MAX_RNDSNI_NAMES: usize = 8;
+
+fn domain_list_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Vec<DomainName>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be an array of domains",
+            params.owner
+        )));
+    };
+    if items.is_empty() {
+        return Err(policy_error(format!(
+            "{} parameter {name} must contain at least one domain",
+            params.owner
+        )));
+    }
+    if items.len() > MAX_RNDSNI_NAMES {
+        return Err(policy_error(format!(
+            "{} parameter {name} accepts at most {MAX_RNDSNI_NAMES} domains, found {}",
+            params.owner,
+            items.len()
+        )));
+    }
+    let mut domains = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(text) = item.as_str() else {
+            return Err(policy_error(format!(
+                "{} parameter {name}[{index}] must be a domain string",
+                params.owner
+            )));
+        };
+        let domain = DomainName::parse(text).map_err(|error| {
+            policy_error(format!(
+                "{} parameter {name}[{index}] is not a valid domain: {error}",
+                params.owner
+            ))
+        })?;
+        domains.push(domain);
+    }
+    Ok(domains)
+}
+
+fn split_positions_parameter(
+    params: &ParameterSet<'_>,
+    name: &str,
+) -> Result<Vec<TlsSplitPosition>, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(policy_error(format!(
+            "{} parameter {name} must be an array of split position names",
+            params.owner
+        )));
+    };
+    if items.is_empty() {
+        return Err(policy_error(format!(
+            "{} parameter {name} must list at least one split position",
+            params.owner
+        )));
+    }
+    let mut positions = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(text) = item.as_str() else {
+            return Err(policy_error(format!(
+                "{} parameter {name}[{index}] must be a split position string",
+                params.owner
+            )));
+        };
+        let Some(position) = TlsSplitPosition::from_name(text) else {
+            return Err(policy_error(format!(
+                "{} parameter {name}[{index}] has unknown split position {text:?}",
+                params.owner
+            )));
+        };
+        if !seen.insert(text) {
+            return Err(policy_error(format!(
+                "{} parameter {name}[{index}] repeats split position {text}",
+                params.owner
+            )));
+        }
+        positions.push(position);
+    }
+    Ok(positions)
+}
+
 fn optional_integer_parameter(
-    config: &StrategyConfig,
+    params: &ParameterSet<'_>,
     name: &str,
 ) -> Result<Option<u64>, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+    let Some(value) = params.parameters.get(name) else {
         return Ok(None);
     };
     let Some(number) = value.as_integer() else {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must be an integer",
-            config.id
+            "{} parameter {name} must be an integer",
+            params.owner
         )));
     };
     let number = u64::try_from(number).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter {name} must not be negative",
-            config.id
+            "{} parameter {name} must not be negative",
+            params.owner
         ))
     })?;
     Ok(Some(number))
 }
 
-fn integer_parameter(config: &StrategyConfig, name: &str) -> Result<u64, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+fn integer_parameter(params: &ParameterSet<'_>, name: &str) -> Result<u64, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
         return Err(policy_error(format!(
-            "strategy {} is missing the required parameter {name}",
-            config.id
+            "{} is missing the required parameter {name}",
+            params.owner
         )));
     };
     let Some(number) = value.as_integer() else {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must be an integer",
-            config.id
+            "{} parameter {name} must be an integer",
+            params.owner
         )));
     };
     u64::try_from(number).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter {name} must not be negative",
-            config.id
+            "{} parameter {name} must not be negative",
+            params.owner
         ))
     })
 }
 
-fn usize_parameter(config: &StrategyConfig, name: &str) -> Result<usize, DataPathError> {
-    let value = integer_parameter(config, name)?;
+fn usize_parameter(params: &ParameterSet<'_>, name: &str) -> Result<usize, DataPathError> {
+    let value = integer_parameter(params, name)?;
     usize::try_from(value).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter {name} does not fit the platform size",
-            config.id
+            "{} parameter {name} does not fit the platform size",
+            params.owner
         ))
     })
 }
 
-fn u8_parameter(config: &StrategyConfig, name: &str) -> Result<u8, DataPathError> {
-    let value = integer_parameter(config, name)?;
+fn u8_parameter(params: &ParameterSet<'_>, name: &str) -> Result<u8, DataPathError> {
+    let value = integer_parameter(params, name)?;
     u8::try_from(value).map_err(|_| {
         policy_error(format!(
-            "strategy {} parameter {name} is larger than 255",
-            config.id
+            "{} parameter {name} is larger than 255",
+            params.owner
         ))
     })
 }
 
-fn domain_parameter(config: &StrategyConfig, name: &str) -> Result<DomainName, DataPathError> {
-    let Some(value) = config.parameters.get(name) else {
+fn domain_parameter(params: &ParameterSet<'_>, name: &str) -> Result<DomainName, DataPathError> {
+    let Some(value) = params.parameters.get(name) else {
         return Err(policy_error(format!(
-            "strategy {} is missing the required parameter {name}",
-            config.id
+            "{} is missing the required parameter {name}",
+            params.owner
         )));
     };
     let Some(text) = value.as_str() else {
         return Err(policy_error(format!(
-            "strategy {} parameter {name} must be a domain string",
-            config.id
+            "{} parameter {name} must be a domain string",
+            params.owner
         )));
     };
     DomainName::parse(text).map_err(|error| {
         policy_error(format!(
-            "strategy {} parameter {name} is not a valid domain: {error}",
-            config.id
+            "{} parameter {name} is not a valid domain: {error}",
+            params.owner
         ))
     })
 }
 
 /// Turns exact allow rules into the selector candidate map.
 ///
-/// The allow stage keeps only exact patterns the selector can look up; a
-/// wildcard allow is recorded in the diagnostics and stays direct, because
-/// expanding it would silently widen transformation. Each allow rule is
+/// Wildcard and IPv4 CIDR allow patterns are skipped here because they are
+/// compiled into [RuleIndex] without enumerating DNS. Every exact allow rule is
 /// evaluated through [DomainRule::matches], so the rule's own exclusions also
-/// remove a candidate.
-///
-/// Every exclude rule - exact or wildcard - is then applied to the collected
-/// exact domains through the same [DomainRule::matches] semantics. Exclusions
-/// always win over allow rules, independent of file order: transforming a
-/// domain the operator excluded would violate the allowlist boundary.
+/// remove its candidate. Global exclude rules are applied to the collected
+/// exact domains as before: an exclusion always wins over an allow.
 fn build_candidates(
     rules: &[DomainRule],
     strategies: &[Strategy],
@@ -1773,9 +2306,12 @@ fn build_candidates(
 ) -> BTreeMap<DomainName, Vec<StrategyId>> {
     let mut candidates = BTreeMap::new();
     for rule in rules.iter().filter(|rule| rule.action == RuleAction::Allow) {
+        if wildcard_suffix(&rule.pattern).is_some() || rule.pattern.contains('/') {
+            continue;
+        }
         let Some(domain) = exact_domain(&rule.pattern) else {
             skipped.push(format!(
-                "{}: wildcard allow rules are not represented by the exact-domain selector; the affected traffic stays direct",
+                "{}: rule pattern is not representable by the selector; the affected traffic stays direct",
                 rule.pattern
             ));
             continue;
@@ -1787,19 +2323,7 @@ fn build_candidates(
             ));
             continue;
         }
-        let mut enabled = Vec::new();
-        for candidate in &rule.strategy_candidates {
-            if strategies.iter().any(|strategy| strategy.id == *candidate) {
-                if !enabled.contains(candidate) {
-                    enabled.push(candidate.clone());
-                }
-            } else {
-                skipped.push(format!(
-                    "{}: candidate {} is not an enabled strategy; it is not selectable",
-                    rule.pattern, candidate
-                ));
-            }
-        }
+        let enabled = enabled_candidates(rule, strategies, skipped);
         if enabled.is_empty() {
             skipped.push(format!(
                 "{}: allow rule has no enabled strategy candidate; the domain stays direct",
@@ -1815,15 +2339,219 @@ fn build_candidates(
         .iter()
         .filter(|rule| rule.action == RuleAction::Exclude)
     {
+        // A per-rule exclusion on an exclude rule would carve names back into
+        // the allowlist. Validation rejects it; the builder reports it once in
+        // build_rule_index and does not apply the rule at all, which stays
+        // fail-open.
+        if !rule.exclusions.is_empty() {
+            continue;
+        }
         candidates.retain(|domain, _| !rule.matches(domain));
     }
     candidates
 }
 
-fn exact_domain(pattern: &str) -> Option<DomainName> {
-    if pattern.starts_with("*.") {
+/// Compiles wildcard-suffix, IPv4 CIDR and every exclude rule into [RuleIndex].
+///
+/// A suffix or CIDR allow is represented directly: no DNS name is enumerated
+/// and no rule is expanded into the exact map. The rule's own domain exclusions
+/// stay attached to a suffix rule and are checked only when that rule matches,
+/// so a sibling subdomain keeps its candidate.
+///
+/// Exclude rules of every kind are compiled into the same index. Lookup checks
+/// them before an allow, so an exclude wins independent of file order.
+fn build_rule_index(
+    rules: &[DomainRule],
+    strategies: &[Strategy],
+    skipped: &mut Vec<String>,
+) -> RuleIndex {
+    let mut index = RuleIndex::default();
+    for rule in rules.iter().filter(|rule| rule.action == RuleAction::Allow) {
+        if let Some(suffix) = wildcard_suffix(&rule.pattern) {
+            let Ok(apex) = DomainName::parse(suffix) else {
+                skipped.push(format!(
+                    "{}: wildcard suffix is not a valid domain; the affected subdomains stay direct",
+                    rule.pattern
+                ));
+                continue;
+            };
+            let Some(exclusions) = compile_exclusions(rule, skipped) else {
+                continue;
+            };
+            let enabled = enabled_candidates(rule, strategies, skipped);
+            if enabled.is_empty() {
+                skipped.push(format!(
+                    "{}: wildcard allow rule has no enabled strategy candidate; the affected subdomains stay direct",
+                    rule.pattern
+                ));
+                continue;
+            }
+            index.insert_suffix(apex, enabled, exclusions);
+        } else if rule.pattern.contains('/') {
+            if !rule.exclusions.is_empty() {
+                skipped.push(format!(
+                    "{}: an IPv4 CIDR rule cannot list domain exclusions; the affected addresses stay direct",
+                    rule.pattern
+                ));
+                continue;
+            }
+            let Ok(cidr) = Ipv4Cidr::parse(&rule.pattern) else {
+                skipped.push(format!(
+                    "{}: IPv4 CIDR pattern is not canonical; the affected addresses stay direct",
+                    rule.pattern
+                ));
+                continue;
+            };
+            let enabled = enabled_candidates(rule, strategies, skipped);
+            if enabled.is_empty() {
+                skipped.push(format!(
+                    "{}: IPv4 allow rule has no enabled strategy candidate; the affected addresses stay direct",
+                    rule.pattern
+                ));
+                continue;
+            }
+            index.insert_ipv4(cidr, enabled);
+        }
+    }
+
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.action == RuleAction::Exclude)
+    {
+        if !rule.exclusions.is_empty() {
+            skipped.push(format!(
+                "{}: exclude rules cannot list exclusions; the pattern is not represented and stays direct",
+                rule.pattern
+            ));
+            continue;
+        }
+        if let Some(suffix) = wildcard_suffix(&rule.pattern) {
+            match DomainName::parse(suffix) {
+                Ok(apex) => index.exclude_subdomains(apex),
+                Err(_) => skipped.push(format!(
+                    "{}: wildcard exclusion is not a valid domain; it is not represented",
+                    rule.pattern
+                )),
+            }
+        } else if rule.pattern.contains('/') {
+            match Ipv4Cidr::parse(&rule.pattern) {
+                Ok(cidr) => index.exclude_ipv4(cidr),
+                Err(_) => skipped.push(format!(
+                    "{}: IPv4 exclusion is not canonical; it is not represented",
+                    rule.pattern
+                )),
+            }
+        } else {
+            match DomainName::parse(&rule.pattern) {
+                Ok(domain) => index.exclude_exact(domain),
+                Err(_) => skipped.push(format!(
+                    "{}: exclusion pattern is not a valid domain; it is not represented",
+                    rule.pattern
+                )),
+            }
+        }
+    }
+    index
+}
+
+/// Builds the opt-in QUIC pipeline settings from the service section.
+///
+/// Any inconsistency leaves UDP direct instead of failing startup: capture must
+/// be enabled deliberately, both filter switches must agree, the fake host must
+/// parse, and TTL/repeats must fit the profile ranges. Validation rejects the
+/// same cases earlier with a precise diagnostic; this builder is the runtime
+/// fail-closed backstop for a bundle assembled without validation.
+fn build_quic_policy(
+    service: &ServiceConfig,
+    candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
+    rule_index: &RuleIndex,
+) -> Option<QuicPipelineConfig> {
+    if !quic_capture_enabled(service) {
         return None;
     }
+    let config = service.quic.fake.as_ref()?;
+    let host = DomainName::parse(&config.fake_host).ok()?;
+    let ttl = u8::try_from(config.ttl).ok()?;
+    let repeats = u8::try_from(config.repeats).ok()?;
+    let fake = QuicFakeProfile::new(host, ttl, repeats).ok()?;
+    Some(QuicPipelineConfig {
+        fake,
+        allowlist: RuleCandidates::new(candidates.clone(), rule_index.clone()),
+        // Copied as configured: the packet layer validates the position again
+        // and keeps the whole datagram when it cannot split, so an unvalidated
+        // bundle cannot distort traffic here.
+        fragment_bytes: service.quic.fragment_bytes,
+    })
+}
+
+/// Collects the enabled, deduplicated strategy candidates of one allow rule.
+///
+/// A candidate that this build did not construct is recorded in skipped_rules;
+/// silently dropping it would hide that the rule selects fewer strategies.
+fn enabled_candidates(
+    rule: &DomainRule,
+    strategies: &[Strategy],
+    skipped: &mut Vec<String>,
+) -> Vec<StrategyId> {
+    let mut enabled = Vec::new();
+    for candidate in &rule.strategy_candidates {
+        if strategies.iter().any(|strategy| strategy.id == *candidate) {
+            if !enabled.contains(candidate) {
+                enabled.push(candidate.clone());
+            }
+        } else {
+            skipped.push(format!(
+                "{}: candidate {} is not an enabled strategy; it is not selectable",
+                rule.pattern, candidate
+            ));
+        }
+    }
+    enabled
+}
+
+/// Compiles one rule's domain exclusions.
+///
+/// Returns None when an exclusion cannot be parsed; the whole rule is then left
+/// out so an unknown exclusion cannot silently widen transformation.
+fn compile_exclusions(
+    rule: &DomainRule,
+    skipped: &mut Vec<String>,
+) -> Option<Vec<DomainExclusion>> {
+    let mut compiled = Vec::with_capacity(rule.exclusions.len());
+    for exclusion in &rule.exclusions {
+        if let Some(suffix) = wildcard_suffix(exclusion) {
+            match DomainName::parse(suffix) {
+                Ok(apex) => compiled.push(DomainExclusion::Subdomains(apex)),
+                Err(_) => {
+                    skipped.push(format!(
+                        "{}: exclusion {} is not a valid wildcard suffix; the rule stays direct",
+                        rule.pattern, exclusion
+                    ));
+                    return None;
+                }
+            }
+        } else {
+            match DomainName::parse(exclusion) {
+                Ok(domain) => compiled.push(DomainExclusion::Exact(domain)),
+                Err(_) => {
+                    skipped.push(format!(
+                        "{}: exclusion {} is not a valid domain; the rule stays direct",
+                        rule.pattern, exclusion
+                    ));
+                    return None;
+                }
+            }
+        }
+    }
+    Some(compiled)
+}
+
+/// Returns the suffix apex of a leading-wildcard pattern.
+fn wildcard_suffix(pattern: &str) -> Option<&str> {
+    pattern.strip_prefix("*.")
+}
+
+fn exact_domain(pattern: &str) -> Option<DomainName> {
     DomainName::parse(pattern).ok()
 }
 
@@ -1892,8 +2620,31 @@ impl AdapterHandle for SinkAdapter {
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_domain, selection_policy};
-    use adpi_config::ServiceConfig;
+    use super::{build_runtime_policy, exact_domain, selection_policy};
+    use adpi_config::{ConfigBundle, ServiceConfig};
+
+    #[test]
+    fn runtime_policy_carries_the_flow_cutoff_limit() {
+        let mut service = ServiceConfig::default();
+        service.limits.max_data_packets = 7;
+        let bundle = ConfigBundle {
+            service,
+            domains: Vec::new(),
+            strategies: Vec::new(),
+        };
+
+        let policy = build_runtime_policy(&bundle).expect("the default policy builds");
+
+        assert_eq!(
+            policy.pipeline.max_data_packets, 7,
+            "the configured cutoff must reach the pipeline"
+        );
+        assert_eq!(
+            ServiceConfig::default().limits.max_data_packets,
+            0,
+            "the shipped default keeps the cutoff disabled"
+        );
+    }
 
     #[test]
     fn wildcard_patterns_are_not_exact_domains() {
@@ -1907,6 +2658,7 @@ mod tests {
         let mut service = ServiceConfig::default();
         service.limits.min_dwell_seconds = 5;
         service.limits.max_switches_per_domain_per_hour = 3;
+        service.limits.max_probes_per_domain_per_hour = 7;
         service.breaker.failures = 4;
         service.breaker.window_seconds = 11;
         service.breaker.cooldown_seconds = 13;
@@ -1919,6 +2671,7 @@ mod tests {
             "the 60 s dwell floor is a hard safety bound"
         );
         assert_eq!(policy.max_switches_per_domain_per_hour, 3);
+        assert_eq!(policy.max_probes_per_domain_per_hour, 7);
         assert_eq!(policy.breaker.failures, 4);
         assert_eq!(policy.breaker.window, std::time::Duration::from_secs(11));
         assert_eq!(
@@ -1932,12 +2685,14 @@ mod tests {
     fn selection_policy_clamps_unsafe_switch_and_dwell_values() {
         let mut service = ServiceConfig::default();
         service.limits.max_switches_per_domain_per_hour = 60;
+        service.limits.max_probes_per_domain_per_hour = 600;
         service.limits.min_dwell_seconds = 10;
         service.breaker.cooldown_seconds = 1;
 
         let policy = selection_policy(&service);
 
         assert_eq!(policy.max_switches_per_domain_per_hour, 6);
+        assert_eq!(policy.max_probes_per_domain_per_hour, 60);
         assert_eq!(policy.min_dwell, std::time::Duration::from_secs(60));
         assert_eq!(policy.breaker.cooldown, std::time::Duration::from_secs(60));
     }
@@ -2029,6 +2784,8 @@ mod tests {
                 pipeline: PipelineConfig::default(),
                 selection: SelectionPolicy::default(),
                 candidates: BTreeMap::new(),
+                rule_index: super::RuleIndex::default(),
+                quic: None,
                 skipped_rules: Vec::new(),
             }
         }
@@ -2056,7 +2813,7 @@ mod tests {
             live.version = None;
             live.generation = 3;
         }
-        live.mark_applied(3, None, Vec::new());
+        live.mark_applied(3, None, Vec::new(), super::RuleCounts::default());
 
         assert!(
             matches!(
@@ -2102,6 +2859,8 @@ mod tests {
                 pipeline: PipelineConfig::default(),
                 selection: SelectionPolicy::default(),
                 candidates: BTreeMap::new(),
+                rule_index: super::RuleIndex::default(),
+                quic: None,
                 skipped_rules: Vec::new(),
             }
         }
@@ -2131,7 +2890,7 @@ mod tests {
             live.version = Some(3);
             live.generation = 3;
         }
-        live.mark_applied(3, Some(3), Vec::new());
+        live.mark_applied(3, Some(3), Vec::new(), super::RuleCounts::default());
 
         assert!(
             matches!(
@@ -2210,6 +2969,8 @@ mod tests {
             pipeline: pipeline_config.clone(),
             selection: SelectionPolicy::default(),
             candidates: initial_candidates,
+            rule_index: super::RuleIndex::default(),
+            quic: None,
             skipped_rules: Vec::new(),
         });
         let mut replacement_candidates = BTreeMap::new();
@@ -2220,6 +2981,8 @@ mod tests {
                 pipeline: pipeline_config,
                 selection: SelectionPolicy::default(),
                 candidates: replacement_candidates,
+                rule_index: super::RuleIndex::default(),
+                quic: None,
                 skipped_rules: vec!["replaced".to_owned()],
             };
             live.version = Some(9);
@@ -2233,6 +2996,7 @@ mod tests {
             crate::policy_types::PolicySnapshot {
                 version: live.active_version,
                 skipped_rules: live.active_skipped_rules.clone(),
+                rule_counts: live.active_rule_counts,
             }
         };
         assert_eq!(snapshot.version, Some(9));
@@ -2306,6 +3070,8 @@ mod tests {
             pipeline: PipelineConfig::default(),
             selection: SelectionPolicy::default(),
             candidates: BTreeMap::new(),
+            rule_index: super::RuleIndex::default(),
+            quic: None,
             skipped_rules: Vec::new(),
         };
         let (control, live) = build_control(policy.clone());

@@ -12,15 +12,25 @@
 //!
 //! # Отклонения от спеки (осознанные, не забытые)
 //!
-//! - `Decision::Quarantine` пока не выдаётся. Спека требует не переключать
-//!   домен «в quarantine», но не задаёт длительность и момент выхода. Пока
-//!   домен недоступен, селектор возвращает Direct на время cooldown breaker'а,
-//!   а pipeline обрабатывает Direct и Quarantine одинаково (fail-open).
-//!   Отдельный карантинный дедлайн требует продуктового решения, поэтому
-//!   отклонение зафиксировано здесь, а не спрятано в молчаливом маппинге
-//!   Quarantine → Direct.
 //! - Breaker срабатывает на серию отказов, а не на буквальный счётчик
 //!   «3 отказа за 60 s»: успех очищает окно. Подробности в breaker.rs.
+//!
+//! # Карантин
+//!
+//! Карантин — не отдельное состояние и не второй источник истины. Он читается
+//! из Open-состояния доменных breaker'ов: стратегия карантинирована ровно до
+//! cooldown deadline, и снять карантин может только сам breaker. Если все
+//! кандидаты домена в Open, селектор возвращает Decision::Quarantine с остатком
+//! ближайшего cooldown; pipeline обрабатывает Quarantine так же, как Direct.
+//!
+//! # Бюджет проб
+//!
+//! Каждая выдача пробы (exploration, recovering fallback и half-open
+//! восстановление) расходует одну попытку из rolling-бюджета домена. Когда
+//! бюджет исчерпан, Probe не выдаётся: селектор применяет здоровую текущую
+//! стратегию или возвращает Direct/Quarantine, но никогда не обходит лимит.
+//! Окно совпадает с switch_window, а config apply меняет лимит, не стирая
+//! записанные попытки.
 //!
 //! # Завершение handshake
 //!
@@ -41,10 +51,10 @@
 //! которые больше не соответствуют коду: глобальный breaker считает сырые
 //! отказы, а не trip-события доменов; pin-карта имеет TTL и capacity; а
 //! `Decision::Probe` действительно эмитится. Актуальными остаются только
-//! задокументированные отклонения M8 (серия отказов вместо буквального окна) и
-//! M10 (quarantine).
+//! задокументированное отклонение M8 (серия отказов вместо буквального окна).
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -52,7 +62,10 @@ use std::time::Duration;
 use adpi_model::{AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 
 use crate::metric_names::STRATEGY_SWITCH_METRIC;
-use crate::traits::{Controller, FlowProbeOwnership, HandshakeOutcome, MetricsDebug};
+use crate::rules::{RuleCandidates, RuleKey};
+use crate::traits::{
+    Controller, FlowProbeOwnership, HandshakeOutcome, IpFlowDecision, MetricsDebug,
+};
 
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
@@ -68,6 +81,43 @@ pub const DEFAULT_HYSTERESIS: f64 = 0.05;
 
 /// Minimum dwell time по умолчанию: стратегия живёт не меньше минуты.
 pub const DEFAULT_MIN_DWELL: Duration = Duration::from_secs(60);
+
+/// Бюджет проб на домен в окне по умолчанию.
+pub const DEFAULT_MAX_PROBES_PER_DOMAIN_PER_HOUR: u32 = 12;
+
+/// Жёсткий верхний предел бюджета проб независимо от конфигурации.
+pub const MAX_PROBES_PER_DOMAIN_PER_HOUR: u32 = 60;
+
+/// Вердикт последней доменной пробы.
+///
+/// None — пробы ещё не было или она была снята без вердикта (complete_handshake
+/// не является отказом). Timeout отделён от Failure, чтобы status показывал
+/// именно истечение probe deadline, а не любой отказ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// Проба ещё не дала вердикта.
+    #[default]
+    None,
+    /// Handshake завершился успешно.
+    Success,
+    /// Handshake завершился явным отказом (RST/retransmit).
+    Failure,
+    /// Probe deadline истёк без исхода.
+    Timeout,
+}
+
+impl ProbeOutcome {
+    /// Возвращает машинное имя для status/JSON.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Timeout => "timeout",
+        }
+    }
+}
 
 /// Число суммарных отказов, открывающих глобальный breaker.
 pub const DEFAULT_GLOBAL_BREAKER_FAILURES: u32 = 12;
@@ -116,13 +166,31 @@ impl SwitchReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainSelection {
     /// Домен, к которому относится состояние.
+    ///
+    /// Для IPv4-правила это display-label `ip-<address>`; поле
+    /// [`DomainSelection::ipv4`] отличает его от реального домена с тем же
+    /// именем.
     pub domain: DomainName,
+    /// IPv4-адрес, когда состояние создано CIDR-правилом.
+    ///
+    /// None для обычного домена, даже если его текст выглядит как
+    /// `ip-203.0.113.7`. Поле additive: старые потребители status
+    /// продолжают читать `domain`.
+    pub ipv4: Option<Ipv4Addr>,
     /// Активная стратегия домена; None, пока домен не выбрал кандидата.
     pub active_strategy: Option<StrategyId>,
     /// Причина последней настоящей смены стратегии.
     pub last_switch_reason: Option<SwitchReason>,
     /// Число настоящих смен стратегии за всё время жизни состояния.
     pub switches: u64,
+    /// Число проб, израсходованных в текущем rolling-окне.
+    pub probe_attempts: u32,
+    /// Остаток бюджета проб в текущем окне.
+    pub probe_budget_remaining: u32,
+    /// Стратегии в карантине и остаток cooldown в детерминированном порядке.
+    pub quarantined: Vec<(StrategyId, Duration)>,
+    /// Вердикт последней доменной пробы.
+    pub last_probe_outcome: ProbeOutcome,
 }
 
 /// Снимок адаптивного выбора для status/doctor.
@@ -138,6 +206,22 @@ pub struct SelectionStatus {
 struct PublishedSelection {
     generation: u64,
     status: SelectionStatus,
+}
+
+/// Дешёвый маркер полей status, меняющихся помимо switches.
+///
+/// В отличие от первых версий он включает time-derived значения: остаток
+/// cooldown в целых секундах и остаток бюджета проб в текущем окне. Иначе
+/// публикация замирала бы на последнем событии: breaker истёк, окно проб
+/// провернулось, а generation осталась прежней. Секундная гранулярность
+/// ограничивает копирование списка доменов одним разом в секунду, а не на
+/// каждом пакете.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StatusMarker {
+    probe_attempts: u32,
+    probe_budget_remaining: u32,
+    last_probe_outcome: ProbeOutcome,
+    quarantined: Vec<(StrategyId, u64)>,
 }
 
 /// Потокобезопасный снимок выбора, разделяемый data path и control plane.
@@ -230,8 +314,10 @@ pub struct SelectionPolicy {
     pub min_samples: u64,
     /// Максимум переключений на домен за окно.
     pub max_switches_per_domain_per_hour: u32,
-    /// Окно бюджета переключений.
+    /// Окно бюджета переключений; оно же окно бюджета проб.
     pub switch_window: Duration,
+    /// Максимум проб на домен за окно.
+    pub max_probes_per_domain_per_hour: u32,
     /// Пороги breaker отдельной стратегии.
     pub breaker: BreakerConfig,
     /// Пороги глобального breaker.
@@ -257,6 +343,7 @@ impl Default for SelectionPolicy {
             min_samples: MIN_SCORE_SAMPLES,
             max_switches_per_domain_per_hour: DEFAULT_MAX_SWITCHES_PER_HOUR,
             switch_window: DEFAULT_SWITCH_WINDOW,
+            max_probes_per_domain_per_hour: DEFAULT_MAX_PROBES_PER_DOMAIN_PER_HOUR,
             breaker: BreakerConfig::default(),
             global_breaker: BreakerConfig {
                 failures: DEFAULT_GLOBAL_BREAKER_FAILURES,
@@ -273,7 +360,7 @@ impl Default for SelectionPolicy {
 #[derive(Clone, Debug)]
 struct FlowPin {
     strategy: StrategyId,
-    domain: DomainName,
+    key: RuleKey,
     /// Поток исполняет пробу и должен получать Decision::Probe.
     probe: bool,
     /// Доменная проба и её breaker-токен, выданные именно этому потоку.
@@ -301,12 +388,14 @@ struct FlowPin {
 pub struct Selector {
     policy: SelectionPolicy,
     global: Breaker,
-    domains: BTreeMap<DomainName, DomainState>,
+    domains: BTreeMap<RuleKey, DomainState>,
     pins: HashMap<FlowKey, FlowPin>,
-    /// Последний момент, с которым принималось решение.
+    /// Последний наблюдённый момент: решение или handshake-исход.
     ///
     /// Нужен для TTL-проверки при чтении pinned_strategy: read-API не получает
-    /// now параметром и не должен возвращать истёкшую привязку.
+    /// now параметром и не должен возвращать истёкшую привязку. Исходы
+    /// двигают его только вперёд (max), потому что их время приходит из того же
+    /// монотонного clock и не может «вернуть» статус карантина назад.
     last_now: Duration,
     /// Необязательный приёмник strategy.switches.
     ///
@@ -315,11 +404,17 @@ pub struct Selector {
     metrics: Option<Arc<dyn MetricsDebug>>,
     /// Версия наблюдаемого снимка выбора.
     ///
-    /// Растёт только при изменении активной стратегии или состава доменов.
+    /// Растёт при изменении активной стратегии, состава доменов, карантина,
+    /// бюджета или вердикта пробы.
     /// Контроллер публикует снимок в [SelectionRuntime] лишь тогда, когда
     /// generation разошлась с опубликованной, поэтому горячий путь не копирует
     /// все домены на каждом пакете.
     status_generation: u64,
+    /// Ближайшее time-derived изменение status по всем доменам.
+    ///
+    /// Хранится, чтобы решения и исходы проверяли наступление cooldown/probe
+    /// window O(1), а не обходили все домены на каждом событии.
+    next_status_event: Option<Duration>,
 }
 
 impl Selector {
@@ -348,6 +443,7 @@ impl Selector {
             last_now: Duration::ZERO,
             metrics,
             status_generation: 1,
+            next_status_event: None,
         }
     }
 
@@ -381,6 +477,48 @@ impl Selector {
 
     fn bump_status_generation(&mut self) {
         self.status_generation = self.status_generation.wrapping_add(1);
+        self.next_status_event = self.compute_next_status_event();
+    }
+
+    /// Возвращает маркер status-полей домена, не копируя остаток cooldown.
+    fn status_marker(&self, key: &RuleKey, now: Duration) -> Option<StatusMarker> {
+        let state = self.domains.get(key)?;
+        Some(StatusMarker {
+            probe_attempts: state.probe_attempts(now),
+            probe_budget_remaining: state.probe_budget_remaining(now),
+            last_probe_outcome: state.last_probe_outcome(),
+            quarantined: state
+                .quarantined(now)
+                .into_iter()
+                .map(|(strategy, remaining)| (strategy, remaining.as_secs()))
+                .collect(),
+        })
+    }
+
+    /// Возвращает true, если наблюдаемые поля домена изменились.
+    ///
+    /// None в before означает, что домена не было: его создание уже подняло
+    /// generation в ensure_domain, поэтому второй bump не нужен.
+    fn status_changed(&self, key: &RuleKey, before: &Option<StatusMarker>) -> bool {
+        before.is_some() && self.status_marker(key, self.last_now) != *before
+    }
+
+    /// Возвращает true, когда наступило запланированное time-derived событие.
+    ///
+    /// Расписание поддерживается в bump_status_generation и покрывает все
+    /// домены сразу: cooldown deadline/секунда карантина и истечение записи
+    /// бюджета проб. Проверка O(1), поэтому горячий путь не обходит домены.
+    fn take_due_status_event(&self) -> bool {
+        self.next_status_event
+            .is_some_and(|deadline| self.last_now >= deadline)
+    }
+
+    /// Пересчитывает ближайшее time-derived status событие по всем доменам.
+    fn compute_next_status_event(&self) -> Option<Duration> {
+        self.domains
+            .values()
+            .filter_map(|state| state.next_status_event(self.last_now))
+            .min()
     }
 
     /// Возвращает снимок активных стратегий и причин смен.
@@ -389,16 +527,27 @@ impl Selector {
     /// стратегии), а не на каждом пакете. Домены отсортированы BTreeMap.
     #[must_use]
     pub fn selection_status(&self, auto_switch: bool) -> SelectionStatus {
+        // Status reads time from the last decision. Selector does not own a
+        // clock, and status is diagnostic: it must not invent time that the
+        // packet thread has not observed. Quarantine remaining is therefore
+        // relative to the last decision, and an expired Open window is already
+        // filtered out by DomainState::quarantined.
+        let now = self.last_now;
         SelectionStatus {
             auto_switch,
             domains: self
                 .domains
                 .iter()
-                .map(|(domain, state)| DomainSelection {
-                    domain: domain.clone(),
+                .map(|(key, state)| DomainSelection {
+                    domain: key.display_domain(),
+                    ipv4: key.as_ipv4(),
                     active_strategy: state.current().cloned(),
                     last_switch_reason: state.last_switch_reason(),
                     switches: state.switches(),
+                    probe_attempts: state.probe_attempts(now),
+                    probe_budget_remaining: state.probe_budget_remaining(now),
+                    quarantined: state.quarantined(now),
+                    last_probe_outcome: state.last_probe_outcome(),
                 })
                 .collect(),
         }
@@ -413,7 +562,13 @@ impl Selector {
     /// Возвращает состояние домена, если домен уже встречался.
     #[must_use]
     pub fn domain_state(&self, domain: &DomainName) -> Option<&DomainState> {
-        self.domains.get(domain)
+        self.rule_state(&RuleKey::domain(domain.clone()))
+    }
+
+    /// Возвращает состояние по полному ключу правила.
+    #[must_use]
+    pub fn rule_state(&self, key: &RuleKey) -> Option<&DomainState> {
+        self.domains.get(key)
     }
 
     /// Возвращает привязанную стратегию потока, пока handshake не завершён.
@@ -452,14 +607,14 @@ impl Selector {
     /// восстанавливается наблюдениями, а не хранится вечно.
     fn prune_domains(&mut self, now: Duration) {
         let ttl = self.policy.domain_ttl;
-        let expired: Vec<DomainName> = self
+        let expired: Vec<RuleKey> = self
             .domains
             .iter()
             .filter(|(_, state)| now.saturating_sub(state.last_seen()) >= ttl)
-            .map(|(domain, _)| domain.clone())
+            .map(|(key, _)| key.clone())
             .collect();
-        for domain in expired {
-            self.evict_domain(&domain);
+        for key in expired {
+            self.evict_domain(&key);
         }
 
         let capacity = self.policy.domain_capacity.max(1);
@@ -468,7 +623,7 @@ impl Selector {
                 .domains
                 .iter()
                 .min_by_key(|(_, state)| state.last_seen())
-                .map(|(domain, _)| domain.clone())
+                .map(|(key, _)| key.clone())
             else {
                 break;
             };
@@ -480,17 +635,17 @@ impl Selector {
     ///
     /// Пин без домена применял бы стратегию, не видя её breaker, поэтому
     /// вытеснение домена освобождает и связанные привязки (включая пробы).
-    fn evict_domain(&mut self, domain: &DomainName) {
+    fn evict_domain(&mut self, key: &RuleKey) {
         let flows: Vec<FlowKey> = self
             .pins
             .iter()
-            .filter(|(_, pin)| &pin.domain == domain)
+            .filter(|(_, pin)| &pin.key == key)
             .map(|(flow, _)| *flow)
             .collect();
         for flow in flows {
             self.release_pin(&flow);
         }
-        self.domains.remove(domain);
+        self.domains.remove(key);
     }
 
     /// Приводит состояния доменов в соответствие с новым набором кандидатов.
@@ -505,37 +660,47 @@ impl Selector {
         candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
         now: Duration,
     ) {
-        let removed: Vec<DomainName> = self
+        let rules = RuleCandidates::from_exact(candidates.clone());
+        self.reconcile_rules(&rules, now);
+    }
+
+    /// Приводит состояния доменов в соответствие с полным набором правил.
+    ///
+    /// Отличие от [Self::reconcile_candidates] только в источнике кандидатов:
+    /// суффиксное правило сохраняет состояние своего домена, а
+    /// [`RuleKey::Ipv4`] сверяется с CIDR-индексом и никогда с доменным.
+    pub fn reconcile_rules(&mut self, rules: &RuleCandidates, now: Duration) {
+        let removed: Vec<RuleKey> = self
             .domains
             .keys()
-            .filter(|domain| {
-                candidates
-                    .get(*domain)
+            .filter(|key| {
+                rules
+                    .candidates_for_rule_key(key)
                     .is_none_or(|strategies| strategies.is_empty())
             })
             .cloned()
             .collect();
         let removed_any = !removed.is_empty();
-        for domain in removed {
-            self.evict_domain(&domain);
+        for key in removed {
+            self.evict_domain(&key);
         }
 
         // Repair only domains that already exist. A configured domain with no
         // traffic yet is created lazily by its first decision, so a large config
         // apply cannot evict active domains through domain_capacity.
-        let existing: Vec<(DomainName, Vec<StrategyId>)> = self
+        let existing: Vec<(RuleKey, Vec<StrategyId>)> = self
             .domains
             .keys()
-            .filter_map(|domain| {
-                candidates
-                    .get(domain)
+            .filter_map(|key| {
+                rules
+                    .candidates_for_rule_key(key)
                     .filter(|strategies| !strategies.is_empty())
-                    .map(|strategies| (domain.clone(), strategies.clone()))
+                    .map(|strategies| (key.clone(), strategies.to_vec()))
             })
             .collect();
         let mut repaired_any = false;
-        for (domain, strategies) in existing {
-            let Some(state) = self.domains.get_mut(&domain) else {
+        for (key, strategies) in existing {
+            let Some(state) = self.domains.get_mut(&key) else {
                 continue;
             };
             state.touch(now);
@@ -559,8 +724,18 @@ impl Selector {
         candidates: &[StrategyId],
         now: Duration,
     ) -> &mut DomainState {
+        self.ensure_key(RuleKey::domain(domain.clone()), candidates, now)
+    }
+
+    /// Возвращает состояние по ключу правила, создавая его при необходимости.
+    pub fn ensure_key(
+        &mut self,
+        key: RuleKey,
+        candidates: &[StrategyId],
+        now: Duration,
+    ) -> &mut DomainState {
         let policy = self.policy;
-        let created = !self.domains.contains_key(domain);
+        let created = !self.domains.contains_key(&key);
         if created {
             self.prune_domains(now);
             self.bump_status_generation();
@@ -568,8 +743,8 @@ impl Selector {
         let repaired = {
             let state = self
                 .domains
-                .entry(domain.clone())
-                .or_insert_with(|| DomainState::new(domain.clone(), &[], policy, now));
+                .entry(key.clone())
+                .or_insert_with(|| DomainState::new(key.clone(), &[], policy, now));
             state.touch(now);
             let before = state.current().cloned();
             state.ensure_candidates(candidates, now);
@@ -583,8 +758,8 @@ impl Selector {
             self.bump_status_generation();
         }
         self.domains
-            .get_mut(domain)
-            .expect("domain state exists after ensure_domain")
+            .get_mut(&key)
+            .expect("domain state exists after ensure_key")
     }
 
     /// Принимает решение по пакету потока.
@@ -633,15 +808,44 @@ impl Selector {
         now: Duration,
         adaptive: bool,
     ) -> Decision {
-        let before = self.switch_count(domain);
-        let decision = self.decide_flow(flow, domain, candidates, now, adaptive);
-        // A new domain is bumped by ensure_domain. A decision for an unknown
-        // domain without candidates returns Direct before any state exists, so
-        // it must not publish a snapshot on every handshake.
-        if self.switch_count(domain) != before {
+        self.decide_key_adaptive(
+            flow,
+            &RuleKey::domain(domain.clone()),
+            candidates,
+            now,
+            adaptive,
+        )
+    }
+
+    /// Принимает решение для полного ключа правила.
+    ///
+    /// Domain-ключ приходит из SNI/Host, IPv4-ключ — из CIDR-правила. Вариант
+    /// ключа участвует в идентичности состояния, поэтому одноимённый домен и
+    /// адрес не делят оценки, breaker'ы и текущую стратегию.
+    pub fn decide_key_adaptive(
+        &mut self,
+        flow: &FlowKey,
+        key: &RuleKey,
+        candidates: &[StrategyId],
+        now: Duration,
+        adaptive: bool,
+    ) -> Decision {
+        let before = self.switch_count(key);
+        // Snapshot the previous observed time before decide_flow advances
+        // last_now. Otherwise a cooldown that expired between two decisions is
+        // filtered out by both markers and the published status freezes.
+        let before_status = self.status_marker(key, self.last_now);
+        let decision = self.decide_flow(flow, key, candidates, now, adaptive);
+        // A new key is bumped by ensure_key. A decision for an unknown key
+        // without candidates returns Direct before any state exists, so it must
+        // not publish a snapshot on every handshake. Probe reservations and
+        // quarantine transitions are status-visible too, not only switches.
+        let status_changed =
+            self.take_due_status_event() || self.status_changed(key, &before_status);
+        if self.switch_count(key) != before || status_changed {
             self.bump_status_generation();
         }
-        self.publish_switches(domain, before);
+        self.publish_switches(key, before);
         decision
     }
 
@@ -649,12 +853,12 @@ impl Selector {
     fn decide_flow(
         &mut self,
         flow: &FlowKey,
-        domain: &DomainName,
+        key: &RuleKey,
         candidates: &[StrategyId],
         now: Duration,
         adaptive: bool,
     ) -> Decision {
-        self.last_now = now;
+        self.last_now = self.last_now.max(now);
 
         if self
             .pins
@@ -669,12 +873,12 @@ impl Selector {
             pin.last_seen = now;
             // Pinned-поток — тоже активность домена: иначе живой поток не
             // обновлял бы TTL и домен мог быть вытеснен вместе с breaker.
-            if let Some(state) = self.domains.get_mut(domain) {
+            if let Some(state) = self.domains.get_mut(key) {
                 state.touch(now);
             }
             let domain_blocked = self
                 .domains
-                .get(domain)
+                .get(key)
                 .is_some_and(|state| state.strategy_blocked(&pin.strategy, now));
             let strategy = pin.strategy.clone();
             let probe = pin.probe;
@@ -705,7 +909,7 @@ impl Selector {
 
         let policy = self.policy;
         let (decision, domain_probe) = {
-            let state = self.ensure_domain(domain, candidates, now);
+            let state = self.ensure_key(key.clone(), candidates, now);
             let decision = if adaptive {
                 state.choose_decision(candidates, &policy, now)
             } else {
@@ -729,7 +933,7 @@ impl Selector {
                     // иначе она истечёт и даст ложный отказ. Освобождаем только
                     // ту пробу, которой владеет это решение.
                     if let Some(ownership) = domain_probe {
-                        self.cancel_domain_probe(domain, &strategy, ownership);
+                        self.cancel_domain_probe(key, &strategy, ownership);
                     }
                     return Decision::Direct;
                 }
@@ -743,7 +947,7 @@ impl Selector {
                     *flow,
                     FlowPin {
                         strategy: strategy.clone(),
-                        domain: domain.clone(),
+                        key: key.clone(),
                         probe,
                         domain_probe,
                         global_probe,
@@ -756,13 +960,13 @@ impl Selector {
                     Decision::Apply(strategy)
                 }
             }
-            Decision::Quarantine(_) => Decision::Direct,
+            Decision::Quarantine(remaining) => Decision::Quarantine(remaining),
         }
     }
 
     /// Возвращает опубликованное число смен стратегии домена.
-    fn switch_count(&self, domain: &DomainName) -> u64 {
-        self.domains.get(domain).map_or(0, DomainState::switches)
+    fn switch_count(&self, key: &RuleKey) -> u64 {
+        self.domains.get(key).map_or(0, DomainState::switches)
     }
 
     /// Публикует прирост strategy.switches ровно один раз за решение.
@@ -772,11 +976,11 @@ impl Selector {
     /// состоянию, а не по намерению, поэтому новая генерация домена публикует
     /// собственный счётчик целиком (см. switch_delta). Паника приёмника не
     /// разворачивает селектор.
-    fn publish_switches(&self, domain: &DomainName, before: u64) {
+    fn publish_switches(&self, key: &RuleKey, before: u64) {
         let Some(metrics) = &self.metrics else {
             return;
         };
-        let after = self.domains.get(domain).map_or(0, DomainState::switches);
+        let after = self.domains.get(key).map_or(0, DomainState::switches);
         let delta = switch_delta(before, after);
         if delta == 0 {
             return;
@@ -790,7 +994,7 @@ impl Selector {
     fn release_pin(&mut self, flow: &FlowKey) -> Option<FlowPin> {
         let pin = self.pins.remove(flow)?;
         if let Some(ownership) = pin.domain_probe {
-            if let Some(state) = self.domains.get_mut(&pin.domain) {
+            if let Some(state) = self.domains.get_mut(&pin.key) {
                 state.cancel_probe(&pin.strategy, ownership);
             }
         }
@@ -802,11 +1006,11 @@ impl Selector {
 
     fn cancel_domain_probe(
         &mut self,
-        domain: &DomainName,
+        key: &RuleKey,
         strategy: &StrategyId,
         ownership: ProbeOwnership,
     ) {
-        if let Some(state) = self.domains.get_mut(domain) {
+        if let Some(state) = self.domains.get_mut(key) {
             state.cancel_probe(strategy, ownership);
         }
     }
@@ -863,14 +1067,30 @@ impl Selector {
         latency: Duration,
         now: Duration,
     ) {
-        // Обратная связь не создаёт домен: стратегия применяется только для
-        // известного домена, поэтому feedback для неизвестного — шум/ошибка
+        self.record_success_key(&RuleKey::domain(domain.clone()), strategy, latency, now);
+    }
+
+    /// Учитывает успех для полного ключа правила.
+    fn record_success_key(
+        &mut self,
+        key: &RuleKey,
+        strategy: &StrategyId,
+        latency: Duration,
+        now: Duration,
+    ) {
+        // Обратная связь не создаёт состояние: стратегия применяется только
+        // для известного ключа, поэтому feedback для неизвестного — шум/ошибка
         // вызывающего и не должен расти в карте состояний.
-        if let Some(state) = self.domains.get_mut(domain) {
+        let before_status = self.status_marker(key, self.last_now);
+        self.last_now = self.last_now.max(now);
+        if let Some(state) = self.domains.get_mut(key) {
             if state.score(strategy).is_some() {
                 state.observe(strategy, AttemptOutcome::Success, latency, now);
             }
             state.touch(now);
+        }
+        if self.take_due_status_event() || self.status_changed(key, &before_status) {
+            self.bump_status_generation();
         }
 
         self.global.record_success(now);
@@ -888,7 +1108,13 @@ impl Selector {
         latency: Duration,
         now: Duration,
     ) {
-        self.record_failure_internal(domain, strategy, latency, now, true);
+        self.record_failure_internal(
+            &RuleKey::domain(domain.clone()),
+            strategy,
+            latency,
+            now,
+            true,
+        );
     }
 
     /// Учитывает отказ конкретного потока.
@@ -913,32 +1139,55 @@ impl Selector {
                 (pin.domain_probe.is_some(), pin.global_probe.is_some())
             });
         let count_global = global_probe || !domain_probe;
-        self.record_failure_internal(domain, strategy, latency, now, count_global);
+        self.record_failure_internal(
+            &RuleKey::domain(domain.clone()),
+            strategy,
+            latency,
+            now,
+            count_global,
+        );
     }
 
     /// Учитывает исход вместе с токеном пробы, зафиксированным pipeline-ом.
     ///
     /// Доменный probe-исход проходит через observe_owned: истёкшая или более
     /// новая проба не меняет breaker и не снимается поздним исходом.
-    fn record_outcome_owned(
+    pub(crate) fn record_outcome_owned(
         &mut self,
-        domain: &DomainName,
+        key: &RuleKey,
         strategy: &StrategyId,
         outcome: HandshakeOutcome,
         latency: Duration,
         now: Duration,
         ownership: FlowProbeOwnership,
     ) {
-        if let Some(state) = self.domains.get_mut(domain) {
+        let before_status = self.status_marker(key, self.last_now);
+        self.last_now = self.last_now.max(now);
+        if let Some(state) = self.domains.get_mut(key) {
             if state.score(strategy).is_some() {
                 let attempt = if outcome.is_success() {
                     AttemptOutcome::Success
                 } else {
                     AttemptOutcome::Failure
                 };
-                state.observe_owned(strategy, attempt, latency, now, ownership.domain_probe);
+                let probe_settled =
+                    state.observe_owned(strategy, attempt, latency, now, ownership.domain_probe);
+                if probe_settled {
+                    // The explicit outcome is the probe verdict. Timeout is
+                    // distinct from a reset/retransmit failure for status.
+                    state.set_last_probe_outcome(match outcome {
+                        HandshakeOutcome::Success => ProbeOutcome::Success,
+                        HandshakeOutcome::Timeout => ProbeOutcome::Timeout,
+                        HandshakeOutcome::Reset | HandshakeOutcome::Retransmit => {
+                            ProbeOutcome::Failure
+                        }
+                    });
+                }
             }
             state.touch(now);
+        }
+        if self.take_due_status_event() || self.status_changed(key, &before_status) {
+            self.bump_status_generation();
         }
 
         if outcome.is_success() {
@@ -950,17 +1199,22 @@ impl Selector {
 
     fn record_failure_internal(
         &mut self,
-        domain: &DomainName,
+        key: &RuleKey,
         strategy: &StrategyId,
         latency: Duration,
         now: Duration,
         count_global: bool,
     ) {
-        if let Some(state) = self.domains.get_mut(domain) {
+        let before_status = self.status_marker(key, self.last_now);
+        self.last_now = self.last_now.max(now);
+        if let Some(state) = self.domains.get_mut(key) {
             if state.score(strategy).is_some() {
                 let _ = state.observe(strategy, AttemptOutcome::Failure, latency, now);
             }
             state.touch(now);
+        }
+        if self.take_due_status_event() || self.status_changed(key, &before_status) {
+            self.bump_status_generation();
         }
 
         if count_global {
@@ -996,7 +1250,7 @@ fn switch_delta(before: u64, after: u64) -> u64 {
 #[derive(Debug)]
 pub struct SelectorController {
     selector: Mutex<Selector>,
-    candidates: Mutex<BTreeMap<DomainName, Vec<StrategyId>>>,
+    candidates: Mutex<RuleCandidates>,
     last_now: Mutex<Option<Duration>>,
     runtime: Arc<SelectionRuntime>,
 }
@@ -1009,7 +1263,22 @@ impl SelectorController {
     /// безопасное поведение для тестов и старых композиций.
     #[must_use]
     pub fn new(policy: SelectionPolicy, candidates: BTreeMap<DomainName, Vec<StrategyId>>) -> Self {
-        Self::build(policy, candidates, None, Arc::new(SelectionRuntime::new()))
+        Self::build(
+            policy,
+            RuleCandidates::from_exact(candidates),
+            None,
+            Arc::new(SelectionRuntime::new()),
+        )
+    }
+
+    /// Создаёт adapter с полным набором exact/suffix/IPv4 правил.
+    ///
+    /// Compatibility-конструкторы выше принимают только exact-карту; этот
+    /// вариант нужен production-композиции, где suffix и CIDR правила уже
+    /// скомпилированы в [RuleCandidates].
+    #[must_use]
+    pub fn with_rules(policy: SelectionPolicy, rules: RuleCandidates) -> Self {
+        Self::build(policy, rules, None, Arc::new(SelectionRuntime::new()))
     }
 
     /// Создаёт adapter, который публикует strategy.switches из селектора.
@@ -1024,7 +1293,7 @@ impl SelectorController {
     ) -> Self {
         Self::build(
             policy,
-            candidates,
+            RuleCandidates::from_exact(candidates),
             Some(metrics),
             Arc::new(SelectionRuntime::new()),
         )
@@ -1041,7 +1310,12 @@ impl SelectorController {
         candidates: BTreeMap<DomainName, Vec<StrategyId>>,
         runtime: Arc<SelectionRuntime>,
     ) -> Self {
-        Self::build(policy, candidates, None, runtime)
+        Self::build(
+            policy,
+            RuleCandidates::from_exact(candidates),
+            None,
+            runtime,
+        )
     }
 
     /// Создаёт adapter с метриками и общим runtime.
@@ -1052,12 +1326,32 @@ impl SelectorController {
         metrics: Arc<dyn MetricsDebug>,
         runtime: Arc<SelectionRuntime>,
     ) -> Self {
-        Self::build(policy, candidates, Some(metrics), runtime)
+        Self::build(
+            policy,
+            RuleCandidates::from_exact(candidates),
+            Some(metrics),
+            runtime,
+        )
+    }
+
+    /// Создаёт production-adapter с полным набором правил, метриками и общим
+    /// runtime.
+    ///
+    /// Единственный конструктор, который получает suffix и IPv4 CIDR правила,
+    /// уже скомпилированные в [RuleCandidates].
+    #[must_use]
+    pub fn with_metrics_and_runtime_rules(
+        policy: SelectionPolicy,
+        rules: RuleCandidates,
+        metrics: Arc<dyn MetricsDebug>,
+        runtime: Arc<SelectionRuntime>,
+    ) -> Self {
+        Self::build(policy, rules, Some(metrics), runtime)
     }
 
     fn build(
         policy: SelectionPolicy,
-        candidates: BTreeMap<DomainName, Vec<StrategyId>>,
+        candidates: RuleCandidates,
         metrics: Option<Arc<dyn MetricsDebug>>,
         runtime: Arc<SelectionRuntime>,
     ) -> Self {
@@ -1082,7 +1376,8 @@ impl SelectorController {
         *self
             .candidates
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = candidates;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            RuleCandidates::from_exact(candidates);
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1104,18 +1399,27 @@ impl SelectorController {
         candidates: BTreeMap<DomainName, Vec<StrategyId>>,
         now: Duration,
     ) {
+        self.replace_rules(policy, RuleCandidates::from_exact(candidates), now);
+    }
+
+    /// Применяет новые пороги и полный набор правил, сохраняя активные pins.
+    ///
+    /// Production-путь замены snapshot: suffix и IPv4 CIDR правила входят в
+    /// тот же атомарный swap, что и exact-карта. Уже привязанные потоки
+    /// доигрывают стратегию до complete_handshake или pin TTL.
+    pub fn replace_rules(&mut self, policy: SelectionPolicy, rules: RuleCandidates, now: Duration) {
         {
             let mut selector = self
                 .selector
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             selector.set_policy(policy);
-            selector.reconcile_candidates(&candidates, now);
+            selector.reconcile_rules(&rules, now);
         }
         *self
             .candidates
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = candidates;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rules;
         self.publish_selection_status(true);
     }
 
@@ -1175,11 +1479,23 @@ impl SelectorController {
     /// Возвращает состояние домена.
     #[must_use]
     pub fn domain_state(&self, domain: &DomainName) -> Option<DomainState> {
+        self.rule_state(&RuleKey::domain(domain.clone()))
+    }
+
+    /// Возвращает состояние по полному ключу правила.
+    #[must_use]
+    pub fn rule_state(&self, key: &RuleKey) -> Option<DomainState> {
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .domain_state(domain)
+            .rule_state(key)
             .cloned()
+    }
+
+    /// Возвращает состояние IPv4-правила.
+    #[must_use]
+    pub fn ipv4_state(&self, ip: Ipv4Addr) -> Option<DomainState> {
+        self.rule_state(&RuleKey::ipv4(ip))
     }
 
     /// Возвращает снимок глобального breaker'а.
@@ -1218,20 +1534,55 @@ impl SelectorController {
         let Some(domain) = domain else {
             return Decision::Direct;
         };
+        let key = RuleKey::domain(domain.clone());
         let candidates = self
             .candidates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let empty = Vec::new();
-        let candidates = candidates.get(domain).unwrap_or(&empty);
+        let candidates = candidates.candidates_for_rule_key(&key).unwrap_or(&empty);
         let adaptive = self.runtime.auto_switch();
         let decision = self
             .selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .decide_adaptive(flow, domain, candidates, now, adaptive);
+            .decide_key_adaptive(flow, &key, candidates, now, adaptive);
         self.publish_selection_status(false);
         decision
+    }
+
+    /// Принимает решение для потока без домена по IPv4 назначения.
+    ///
+    /// CIDR-правила живут только в [SelectorController], поэтому pipeline не
+    /// видит список адресов. Состояние адресуется [RuleKey::Ipv4], а не
+    /// DomainName: клиентский SNI вида `ip-<address>` остаётся обычным
+    /// доменным ключом и не делит состояние с правилом по адресу. None
+    /// означает, что правило не совпало: вызывающий обязан остаться direct.
+    #[must_use]
+    pub fn decide_ip(&self, flow: &FlowKey, ip: Ipv4Addr, now: Duration) -> Option<IpFlowDecision> {
+        let candidates = self
+            .candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let candidates = candidates.candidates_for_ip(ip)?;
+        if candidates.is_empty() {
+            return None;
+        }
+        let key = RuleKey::ipv4(ip);
+        let mut last_now = self
+            .last_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last_now = Some(last_now.map_or(now, |previous| previous.max(now)));
+        drop(last_now);
+        let adaptive = self.runtime.auto_switch();
+        let decision = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .decide_key_adaptive(flow, &key, candidates, now, adaptive);
+        self.publish_selection_status(false);
+        Some(IpFlowDecision::new(ip, decision))
     }
 }
 
@@ -1253,11 +1604,17 @@ impl Controller for SelectorController {
         domain: Option<&DomainName>,
         now: Duration,
     ) -> Decision {
-        *self
+        let mut last_now = self
             .last_now
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last_now = Some(last_now.map_or(now, |previous| previous.max(now)));
+        drop(last_now);
         self.decide_with_now(flow, domain, now)
+    }
+
+    fn decide_ip(&mut self, flow: &FlowKey, ip: Ipv4Addr, now: Duration) -> Option<IpFlowDecision> {
+        SelectorController::decide_ip(self, flow, ip, now)
     }
 
     fn observe(&self, _event: &AuditEvent) {}
@@ -1351,7 +1708,43 @@ impl Controller for SelectorController {
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_outcome_owned(domain, strategy, outcome, latency, now, ownership);
+            .record_outcome_owned(
+                &RuleKey::domain(domain.clone()),
+                strategy,
+                outcome,
+                latency,
+                now,
+                ownership,
+            );
+        // Probe verdicts and quarantine transitions are status-visible. The
+        // publication is generation-gated, so ordinary outcomes that change
+        // nothing observable do not copy the domain list.
+        self.publish_selection_status(false);
+    }
+
+    /// Передаёт исход для полного ключа правила.
+    ///
+    /// Pipeline фиксирует ключ при создании pending handshake, поэтому исход
+    /// IPv4-правила не может попасть в состояние одноимённого домена.
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_for_key_with_probe(
+        &mut self,
+        _flow: &FlowKey,
+        key: &RuleKey,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        ownership: FlowProbeOwnership,
+    ) {
+        if !self.auto_switch() {
+            return;
+        }
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_outcome_owned(key, strategy, outcome, latency, now, ownership);
+        self.publish_selection_status(false);
     }
 }
 

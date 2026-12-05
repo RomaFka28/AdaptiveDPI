@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use adpi_model::{Decision, DomainName, StrategyId};
 
-use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, SwitchBudget};
+use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, ProbeBudget, SwitchBudget};
+use crate::rules::RuleKey;
 use crate::scoring::{AttemptOutcome, StrategyScore};
-use crate::selection::{SelectionPolicy, SwitchReason};
+use crate::selection::{ProbeOutcome, SelectionPolicy, SwitchReason};
 use crate::traits::ProbeToken;
 
 /// Проба, которой владеет конкретный поток.
@@ -45,13 +46,15 @@ impl ProbeOwnership {
 /// снова станет лучше.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DomainState {
-    domain: DomainName,
+    key: RuleKey,
     current: Option<StrategyId>,
     scores: BTreeMap<StrategyId, StrategyScore>,
     last_switch: Duration,
     last_switch_reason: Option<SwitchReason>,
     last_probe: Duration,
     budget: SwitchBudget,
+    probe_budget: ProbeBudget,
+    last_probe_outcome: ProbeOutcome,
     breaker_config: BreakerConfig,
     breakers: BTreeMap<StrategyId, Breaker>,
     probe_deadlines: BTreeMap<StrategyId, ProbeToken>,
@@ -70,7 +73,7 @@ impl DomainState {
     /// состояние, а не смена. Пустой список кандидатов оставляет домен в Direct.
     #[must_use]
     pub fn new(
-        domain: DomainName,
+        key: RuleKey,
         candidates: &[StrategyId],
         policy: SelectionPolicy,
         now: Duration,
@@ -84,7 +87,7 @@ impl DomainState {
         }
 
         Self {
-            domain,
+            key,
             current,
             scores,
             last_switch: now,
@@ -94,6 +97,11 @@ impl DomainState {
                 policy.max_switches_per_domain_per_hour,
                 policy.switch_window,
             ),
+            probe_budget: ProbeBudget::new(
+                policy.max_probes_per_domain_per_hour,
+                policy.switch_window,
+            ),
+            last_probe_outcome: ProbeOutcome::None,
             breaker_config: policy.breaker,
             breakers,
             probe_deadlines: BTreeMap::new(),
@@ -115,6 +123,8 @@ impl DomainState {
             policy.max_switches_per_domain_per_hour,
             policy.switch_window,
         );
+        self.probe_budget
+            .set_config(policy.max_probes_per_domain_per_hour, policy.switch_window);
         for breaker in self.breakers.values_mut() {
             breaker.set_config(policy.breaker);
         }
@@ -141,10 +151,18 @@ impl DomainState {
         self.switches
     }
 
-    /// Возвращает домен, которому принадлежит состояние.
+    /// Возвращает ключ, которому принадлежит состояние.
+    ///
+    /// [`RuleKey::Domain`] — обычный домен, [`RuleKey::Ipv4`] — IPv4-правило.
     #[must_use]
-    pub const fn domain(&self) -> &DomainName {
-        &self.domain
+    pub const fn key(&self) -> &RuleKey {
+        &self.key
+    }
+
+    /// Возвращает домен для доменного ключа; для IPv4-ключа — None.
+    #[must_use]
+    pub fn domain(&self) -> Option<&DomainName> {
+        self.key.as_domain()
     }
 
     /// Возвращает текущую стратегию, если она выбрана.
@@ -172,6 +190,79 @@ impl DomainState {
     #[must_use]
     pub const fn switch_budget(&self) -> &SwitchBudget {
         &self.budget
+    }
+
+    /// Возвращает бюджет проб домена.
+    #[must_use]
+    pub const fn probe_budget(&self) -> &ProbeBudget {
+        &self.probe_budget
+    }
+
+    /// Возвращает число проб, израсходованных в текущем окне.
+    #[must_use]
+    pub fn probe_attempts(&self, now: Duration) -> u32 {
+        self.probe_budget.count(now)
+    }
+
+    /// Возвращает остаток проб в текущем окне.
+    #[must_use]
+    pub fn probe_budget_remaining(&self, now: Duration) -> u32 {
+        self.probe_budget.remaining(now)
+    }
+
+    /// Возвращает исход последней учтённой доменной пробы.
+    ///
+    /// None означает, что доменная проба ещё не дала вердикта: отменённая или
+    /// всё ещё ожидающая исхода проба не является ни успехом, ни отказом.
+    #[must_use]
+    pub const fn last_probe_outcome(&self) -> ProbeOutcome {
+        self.last_probe_outcome
+    }
+
+    /// Записывает вердикт пробы, уже признанный owned-путём единственным.
+    pub(crate) fn set_last_probe_outcome(&mut self, outcome: ProbeOutcome) {
+        self.last_probe_outcome = outcome;
+    }
+
+    /// Возвращает стратегии, заблокированные breaker'ом, и остаток cooldown.
+    ///
+    /// Это read-only проекция состояния breaker'а: отдельного карантинного
+    /// дедлайна нет, и снять блокировку может только сам breaker. Порядок
+    /// детерминирован (BTreeMap по StrategyId).
+    #[must_use]
+    pub fn quarantined(&self, now: Duration) -> Vec<(StrategyId, Duration)> {
+        let mut quarantined = Vec::new();
+        for (strategy, breaker) in &self.breakers {
+            if let CircuitBreaker::Open(until) = breaker.state() {
+                let remaining = until.saturating_sub(now);
+                if !remaining.is_zero() {
+                    quarantined.push((strategy.clone(), remaining));
+                }
+            }
+        }
+        quarantined
+    }
+
+    /// Возвращает ближайший момент, когда time-derived status поля изменятся.
+    ///
+    /// Это не новое состояние, а расписание для status generation: карантин
+    /// убывает по секундам до cooldown deadline, а запись бюджета проб
+    /// покидает rolling-окно по времени. Selector сверяет расписание на
+    /// решениях и исходах, поэтому снимок не замерзает, но и не копируется на
+    /// каждом пакете.
+    pub(crate) fn next_status_event(&self, now: Duration) -> Option<Duration> {
+        let mut next = self.probe_budget.next_expiry(now);
+        for breaker in self.breakers.values() {
+            if let CircuitBreaker::Open(until) = breaker.state() {
+                if until > now {
+                    // Remaining seconds are rendered with as_secs(): tick once
+                    // per second, and land exactly on the cooldown deadline.
+                    let tick = now.saturating_add(Duration::from_secs(1)).min(until);
+                    next = Some(next.map_or(tick, |current| current.min(tick)));
+                }
+            }
+        }
+        next
     }
 
     /// Возвращает момент последней смены стратегии.
@@ -247,6 +338,13 @@ impl DomainState {
         if let Some(token) = self.probe_deadlines.remove(strategy) {
             self.settled_probes
                 .insert(strategy.clone(), token.generation);
+            // Legacy-путь без токена: исход, пришедший на выданную пробу, и
+            // есть её вердикт. Точный timeout различает owned-путь.
+            self.last_probe_outcome = if outcome.is_success() {
+                ProbeOutcome::Success
+            } else {
+                ProbeOutcome::Failure
+            };
         }
         self.update_breaker(strategy, outcome, now)
     }
@@ -257,6 +355,9 @@ impl DomainState {
     /// текущая проба новее, поздний исход обновляет только score и не трогает
     /// breaker и чужой дедлайн. Так Timeout после pin release не даёт второго
     /// breaker-failure и не удаляет новую пробу.
+    ///
+    /// Возвращает true, только когда этот исход и есть вердикт живой доменной
+    /// пробы: поздний или чужой исход не должен перезаписывать last_probe_outcome.
     pub(crate) fn observe_owned(
         &mut self,
         strategy: &StrategyId,
@@ -271,13 +372,15 @@ impl DomainState {
             .record(outcome, latency, now);
 
         let mut record_breaker = true;
+        let mut probe_settled = false;
         if let Some(token) = probe {
-            let settled = self.settled_probes.get(strategy).copied().unwrap_or(0);
+            let settled_generation = self.settled_probes.get(strategy).copied().unwrap_or(0);
             match self.probe_deadlines.get(strategy).copied() {
                 Some(current) if current == token => {
                     self.probe_deadlines.remove(strategy);
                     self.settled_probes
                         .insert(strategy.clone(), token.generation);
+                    probe_settled = true;
                 }
                 Some(current) if current.generation > token.generation => {
                     // A newer probe owns the strategy; the late outcome is stale.
@@ -286,7 +389,7 @@ impl DomainState {
                 Some(_) => {
                     record_breaker = false;
                 }
-                None if token.generation <= settled => {
+                None if token.generation <= settled_generation => {
                     // Expiry already produced the single verdict.
                     record_breaker = false;
                 }
@@ -294,15 +397,15 @@ impl DomainState {
                     // Cancelled probe with an explicit outcome still settles.
                     self.settled_probes
                         .insert(strategy.clone(), token.generation);
+                    probe_settled = true;
                 }
             }
         }
 
         if record_breaker {
-            self.update_breaker(strategy, outcome, now)
-        } else {
-            false
+            let _ = self.update_breaker(strategy, outcome, now);
         }
+        probe_settled
     }
 
     fn update_breaker(
@@ -456,7 +559,34 @@ impl DomainState {
                 return Decision::Probe(candidate.clone());
             }
         }
+        // Distinguish "nothing is available right now" from "every candidate is
+        // quarantined". Both fail open in the pipeline, but status and audit can
+        // only tell them apart here. The breaker remains the source of truth:
+        // this branch only projects its Open deadline.
+        if let Some(remaining) = self.quarantine_remaining(candidates, now) {
+            return Decision::Quarantine(remaining);
+        }
         Decision::Direct
+    }
+
+    /// Возвращает остаток карантина, когда все кандидаты заблокированы.
+    ///
+    /// None означает, что хотя бы один кандидат не в Open: тогда Direct — это
+    /// обычное отсутствие готового выбора, а не карантин всего домена.
+    fn quarantine_remaining(&self, candidates: &[StrategyId], now: Duration) -> Option<Duration> {
+        let mut remaining: Option<Duration> = None;
+        for candidate in candidates {
+            let breaker = self.breakers.get(candidate)?;
+            let CircuitBreaker::Open(until) = breaker.state() else {
+                return None;
+            };
+            let left = until.saturating_sub(now);
+            if left.is_zero() {
+                return None;
+            }
+            remaining = Some(remaining.map_or(left, |current| current.min(left)));
+        }
+        remaining
     }
 
     /// Резервирует одну half-open пробу стратегии.
@@ -471,6 +601,11 @@ impl DomainState {
         policy: &SelectionPolicy,
         now: Duration,
     ) -> bool {
+        // Budget is checked before the breaker issues a half-open token: an
+        // exhausted budget must not leave a probe in flight that nobody owns.
+        if !self.probe_budget.allows(now) {
+            return false;
+        }
         if self.probe_deadlines.contains_key(strategy) {
             return false;
         }
@@ -478,6 +613,9 @@ impl DomainState {
             return false;
         };
         if !breaker.permits(now) {
+            return false;
+        }
+        if !self.probe_budget.record(now) {
             return false;
         }
         self.next_probe_generation = self.next_probe_generation.wrapping_add(1);
@@ -576,6 +714,7 @@ impl DomainState {
         };
         self.settled_probes
             .insert(strategy.clone(), token.generation);
+        self.last_probe_outcome = ProbeOutcome::Timeout;
         if let Some(breaker) = self.breakers.get_mut(strategy) {
             breaker.record_failure(now);
         }
@@ -687,8 +826,17 @@ impl DomainState {
         if self.scores.get(&best).map_or(0, StrategyScore::successes) == 0 {
             return None;
         }
+        // A half-open promotion is a probe reservation. Refuse before the
+        // breaker issues its token when the probe budget is exhausted: a
+        // promotion must never bypass the budget by riding on Apply.
+        if self.breaker_is_half_open(&best) && !self.probe_budget.allows(now) {
+            return None;
+        }
         let half_open = self.permit_strategy(&best, now)?;
         if !self.budget.record(now) {
+            return None;
+        }
+        if half_open && !self.probe_budget.record(now) {
             return None;
         }
         self.current = Some(best.clone());
@@ -735,7 +883,7 @@ impl DomainState {
 
 #[cfg(test)]
 mod tests {
-    use super::{DomainState, SelectionPolicy};
+    use super::{DomainState, RuleKey, SelectionPolicy};
     use adpi_model::{DomainName, StrategyId};
     use std::time::Duration;
 
@@ -744,7 +892,7 @@ mod tests {
         let current = StrategyId::new("tcp_split");
         let candidate = StrategyId::new("fake_tls");
         let mut state = DomainState::new(
-            DomainName::parse("example.com").expect("valid domain"),
+            RuleKey::domain(DomainName::parse("example.com").expect("valid domain")),
             &[current.clone(), candidate.clone()],
             SelectionPolicy::default(),
             Duration::ZERO,

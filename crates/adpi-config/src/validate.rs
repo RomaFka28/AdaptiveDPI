@@ -4,14 +4,16 @@
 //! versions, unsafe MVP settings, out-of-range thresholds, an empty allowlist
 //! and domain rules that reference unknown or disabled strategies.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use adpi_model::DomainName;
 
 use crate::schema::{
-    valid_domain_pattern, ConfigBundle, DomainRule, StrategyConfig, UpdateMode, UpdateSource,
-    MVP_TCP_PORTS, SCHEMA_VERSION,
+    valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig,
+    StrategyStep, UpdateMode, UpdateSource, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS,
+    QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES, QUIC_FRAGMENT_UNIT_BYTES,
+    SCHEMA_VERSION,
 };
 use crate::{ConfigWarning, RuleAction, StartMode};
 
@@ -24,8 +26,10 @@ pub enum ValidationCode {
     ThresholdOutOfRange,
     /// The filter or queue settings would widen capture beyond the MVP.
     InvalidFilter,
-    /// IPv4 TCP only is required; UDP, QUIC or IPv6 were requested.
+    /// IPv4 TCP capture is required, or IPv6 was requested.
     UnsafeTransport,
+    /// The opt-in QUIC section is incomplete or names an invalid value.
+    InvalidQuicConfig,
     /// The service was configured to start automatically.
     UnsafeStartMode,
     /// Automatic strategy switching was requested in configuration.
@@ -52,6 +56,9 @@ pub enum ValidationCode {
     UnknownStrategyParameter,
     /// A parameter has the wrong type, an invalid value or a value out of range.
     InvalidStrategyParameter,
+    /// The typed `steps` list has an invalid shape (empty, unknown or duplicate
+    /// kind, or mixed with legacy flat parameters).
+    InvalidStrategySteps,
 }
 
 /// One rejected property of a candidate configuration.
@@ -152,14 +159,15 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             "the MVP requires IPv4 TCP capture",
         );
     }
-    if filter.ipv6 || filter.udp || filter.quic {
+    if filter.ipv6 {
         push(
             issues,
             ValidationCode::UnsafeTransport,
             "service.filter",
-            "IPv6, UDP and QUIC are excluded from the MVP",
+            "IPv6 is excluded from the MVP",
         );
     }
+    validate_quic(service, issues);
     if filter.ports.is_empty() {
         push(
             issues,
@@ -249,6 +257,15 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             6,
         );
     }
+    if !(1..=60).contains(&limits.max_probes_per_domain_per_hour) {
+        push_threshold(
+            issues,
+            "service.limits.max_probes_per_domain_per_hour",
+            limits.max_probes_per_domain_per_hour,
+            1,
+            60,
+        );
+    }
     if !(60..=3_600).contains(&limits.min_dwell_seconds) {
         push_threshold(
             issues,
@@ -265,6 +282,15 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             limits.handshake_budget_micros,
             100,
             50_000,
+        );
+    }
+    if limits.max_data_packets > 4_096 {
+        push_threshold(
+            issues,
+            "service.limits.max_data_packets",
+            limits.max_data_packets,
+            0,
+            4_096,
         );
     }
 
@@ -288,6 +314,101 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             breaker.cooldown_seconds,
             60,
             3_600,
+        );
+    }
+}
+
+/// Validates the opt-in UDP/QUIC capture switches together.
+///
+/// Capture is accepted only when both filter switches agree, the quic section
+/// is enabled, and the fake profile is complete. Every inconsistency is
+/// rejected instead of silently leaving one side enabled, so a typo cannot
+/// turn capture on without the operator asking for it.
+fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<ValidationIssue>) {
+    let filter = &service.filter;
+    let quic = &service.quic;
+
+    if filter.udp != filter.quic {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.filter",
+            "udp and quic must be enabled together: QUIC is the only UDP protocol this build handles",
+        );
+    }
+    if filter.udp && filter.quic && !quic.enabled {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.quic.enabled",
+            "UDP/QUIC capture requires service.quic.enabled = true",
+        );
+    }
+    if quic.enabled && (!filter.udp || !filter.quic) {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.filter",
+            "service.quic.enabled requires filter.udp = true and filter.quic = true",
+        );
+    }
+    if quic.fragment_bytes != 0
+        && (!(QUIC_FRAGMENT_MIN_BYTES..=QUIC_FRAGMENT_MAX_BYTES).contains(&quic.fragment_bytes)
+            || quic.fragment_bytes % QUIC_FRAGMENT_UNIT_BYTES != 0)
+    {
+        push(
+            issues,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fragment_bytes",
+            format!(
+                "fragment_bytes {} must be 0 (off) or a multiple of {} between {} and {}",
+                quic.fragment_bytes,
+                QUIC_FRAGMENT_UNIT_BYTES,
+                QUIC_FRAGMENT_MIN_BYTES,
+                QUIC_FRAGMENT_MAX_BYTES
+            ),
+        );
+    }
+    if !quic.enabled {
+        // A fake section without enablement is inert and accepted: an operator
+        // can prepare the parameters before turning capture on.
+        return;
+    }
+
+    let Some(fake) = quic.fake.as_ref() else {
+        push(
+            issues,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fake",
+            "service.quic.enabled requires a [quic.fake] section",
+        );
+        return;
+    };
+    if let Err(error) = DomainName::parse(&fake.fake_host) {
+        push(
+            issues,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fake.fake_host",
+            format!("fake_host is not a valid domain: {error}"),
+        );
+    }
+    if !(1..=QUIC_FAKE_MAX_TTL).contains(&fake.ttl) {
+        push(
+            issues,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fake.ttl",
+            format!("ttl {} must be between 1 and {QUIC_FAKE_MAX_TTL}", fake.ttl),
+        );
+    }
+    if !(1..=QUIC_FAKE_MAX_REPEATS).contains(&fake.repeats) {
+        push(
+            issues,
+            ValidationCode::InvalidQuicConfig,
+            "service.quic.fake.repeats",
+            format!(
+                "repeats {} must be between 1 and {QUIC_FAKE_MAX_REPEATS}",
+                fake.repeats
+            ),
         );
     }
 }
@@ -329,20 +450,277 @@ fn validate_strategies(
             );
         }
         if valid_strategy_id(strategy.id.as_str()) {
-            match parameter_specs(strategy.id.as_str()) {
-                Some(specs) => validate_parameters(index, strategy, specs, issues, warnings),
-                None => {
-                    let mut message = format!(
-                        "strategy id {} has no registered parameter schema",
-                        strategy.id
-                    );
-                    if let Some(hint) = retired_strategy_hint(strategy.id.as_str()) {
-                        message.push_str(": ");
-                        message.push_str(hint);
+            if strategy.steps.is_some() {
+                validate_strategy_steps(index, strategy, issues, warnings);
+            } else {
+                match parameter_specs(strategy.id.as_str()) {
+                    Some(specs) => validate_parameters(index, strategy, specs, issues, warnings),
+                    None => {
+                        let mut message = format!(
+                            "strategy id {} has no registered parameter schema",
+                            strategy.id
+                        );
+                        if let Some(hint) = retired_strategy_hint(strategy.id.as_str()) {
+                            message.push_str(": ");
+                            message.push_str(hint);
+                        }
+                        push(issues, ValidationCode::UnknownStrategyId, field, message);
                     }
-                    push(issues, ValidationCode::UnknownStrategyId, field, message);
                 }
             }
+        }
+    }
+}
+
+/// Validates a composed profile expressed as typed steps.
+///
+/// A present list must contain one or two steps: at most one `fake` and at most
+/// one `split`, in any order. It cannot be combined with the legacy flat
+/// parameter table, because the two spellings would otherwise disagree about
+/// which parameters are active. Every step parameter is checked against that
+/// step's own schema, so fake parameters on the split step (and vice versa) are
+/// rejected instead of silently ignored.
+fn validate_strategy_steps(
+    index: usize,
+    strategy: &StrategyConfig,
+    issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let steps = strategy.steps.as_deref().unwrap_or_default();
+    if !strategy.parameters.is_empty() {
+        push(
+            issues,
+            ValidationCode::InvalidStrategySteps,
+            format!("strategies[{index}].parameters"),
+            format!(
+                "strategy {} mixes typed steps with legacy [strategies.parameters]; keep only one form",
+                strategy.id
+            ),
+        );
+    }
+    if steps.is_empty() {
+        push(
+            issues,
+            ValidationCode::InvalidStrategySteps,
+            format!("strategies[{index}].steps"),
+            format!(
+                "strategy {} declares an empty steps list; add a fake step, a split step or both",
+                strategy.id
+            ),
+        );
+        return;
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut fake_parameters: Option<&BTreeMap<String, toml::Value>> = None;
+    let mut has_split = false;
+    for (step_index, step) in steps.iter().enumerate() {
+        let kind_field = format!("strategies[{index}].steps[{step_index}].kind");
+        let Some(specs) = step_parameter_specs(step.kind.as_str()) else {
+            push(
+                issues,
+                ValidationCode::InvalidStrategySteps,
+                kind_field,
+                format!(
+                    "unknown step kind {:?}; expected a fake or a split step",
+                    step.kind
+                ),
+            );
+            continue;
+        };
+        if !seen.insert(step.kind.as_str()) {
+            push(
+                issues,
+                ValidationCode::InvalidStrategySteps,
+                kind_field,
+                format!(
+                    "step kind {} is declared more than once; at most one of each kind is allowed",
+                    step.kind
+                ),
+            );
+            continue;
+        }
+        if step.kind == "fake" {
+            fake_parameters = Some(&step.parameters);
+        } else {
+            has_split = true;
+        }
+        validate_step_parameters(index, step_index, strategy, step, specs, issues, warnings);
+    }
+
+    // The decoy alone only helps the first packets; without a split step the
+    // real ClientHello stays whole and a reassembling DPI keeps its SNI.
+    if !has_split {
+        if let Some(parameters) = fake_parameters {
+            let repeats = parameters
+                .get("repeats")
+                .and_then(toml::Value::as_integer)
+                .unwrap_or(1);
+            let seq_offset = parameters
+                .get("seq_offset")
+                .and_then(toml::Value::as_integer)
+                .unwrap_or(0);
+            if repeats > 1 || seq_offset > 0 {
+                warnings.push(ConfigWarning::new(
+                    "strategy.fake_tls_without_split",
+                    format!(
+                        "strategy {} enables repeats/seq_offset without a split step; the real ClientHello stays whole, so a reassembling DPI still reads its SNI",
+                        strategy.id
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn validate_step_parameters(
+    index: usize,
+    step_index: usize,
+    strategy: &StrategyConfig,
+    step: &StrategyStep,
+    specs: &[ParameterSpec],
+    issues: &mut Vec<ValidationIssue>,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let prefix = format!("strategies[{index}].steps[{step_index}]");
+    for (name, value) in &step.parameters {
+        if contains_non_finite(value) {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                format!("{prefix}.{name}"),
+                format!("parameter {name} must be a finite value"),
+            );
+        }
+        if !specs.iter().any(|spec| spec.name == name) {
+            let expected: Vec<&str> = specs.iter().map(|spec| spec.name).collect();
+            push(
+                issues,
+                ValidationCode::UnknownStrategyParameter,
+                format!("{prefix}.{name}"),
+                format!(
+                    "parameter {name} is not supported by the {} step of strategy {}; expected {}",
+                    step.kind,
+                    strategy.id,
+                    expected.join(", ")
+                ),
+            );
+        }
+    }
+
+    validate_step_cross_fields(index, step_index, strategy, step, issues);
+
+    // Only split offsets need the MTU advisory; a fake step has no split.
+    let offset_kind = if step.kind == "split" {
+        "tls_split"
+    } else {
+        "tls_fake_sni"
+    };
+    for spec in specs {
+        match step.parameters.get(spec.name) {
+            None if spec.required => push(
+                issues,
+                ValidationCode::MissingStrategyParameter,
+                format!("{prefix}.{}", spec.name),
+                format!(
+                    "required parameter {} is missing for the {} step of strategy {}",
+                    spec.name, step.kind, strategy.id
+                ),
+            ),
+            None => {}
+            Some(value) => validate_parameter_value(
+                format!("{prefix}.{}", spec.name),
+                strategy.id.as_str(),
+                SplitAdvisory {
+                    kind: offset_kind,
+                    emits_fakes: strategy
+                        .steps
+                        .as_deref()
+                        .is_some_and(|steps| steps.iter().any(|step| step.kind == "fake")),
+                },
+                spec,
+                value,
+                issues,
+                warnings,
+            ),
+        }
+    }
+}
+
+/// Applies rules that span more than one parameter of the same step.
+fn validate_step_cross_fields(
+    index: usize,
+    step_index: usize,
+    strategy: &StrategyConfig,
+    step: &StrategyStep,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let prefix = format!("strategies[{index}].steps[{step_index}]");
+    let has = |name: &str| step.parameters.contains_key(name);
+    match step.kind.as_str() {
+        "fake" if strategy.enabled => match (has("fake_host"), has("sni")) {
+            (false, false) => push(
+                issues,
+                ValidationCode::MissingStrategyParameter,
+                format!("{prefix}.fake_host"),
+                format!(
+                    "the fake step of strategy {} requires exactly one of fake_host or sni",
+                    strategy.id
+                ),
+            ),
+            (true, true) => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                format!("{prefix}.sni"),
+                "fake_host and sni are mutually exclusive; keep only one fake SNI source",
+            ),
+            _ => {}
+        },
+        "split" => {
+            let both = has("split_offset") && has("split_positions");
+            if both {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    format!("{prefix}.split_positions"),
+                    "split_offset and split_positions are mutually exclusive; keep only one split form",
+                );
+            } else if !has("split_offset") && !has("split_positions") {
+                push(
+                    issues,
+                    ValidationCode::MissingStrategyParameter,
+                    format!("{prefix}.split_offset"),
+                    format!(
+                        "the split step of strategy {} requires either split_offset or split_positions",
+                        strategy.id
+                    ),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    if has("sni") && has("rndsni") {
+        push(
+            issues,
+            ValidationCode::InvalidStrategyParameter,
+            format!("{prefix}.rndsni"),
+            "sni and rndsni are mutually exclusive; rndsni already supplies every fake name",
+        );
+    }
+    if step.kind == "split" {
+        let seqovl = step
+            .parameters
+            .get("seqovl")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(0);
+        if seqovl > 0 && !has("split_offset") && !has("split_positions") {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                format!("{prefix}.seqovl"),
+                "seqovl requires a real split (split_offset or split_positions); without one the ClientHello stays whole",
+            );
         }
     }
 }
@@ -357,9 +735,21 @@ const TCP_SPLIT_MAX: u64 = 65_495;
 const FAKE_TLS_MAX_TTL: u64 = 8;
 const FAKE_TLS_MAX_REPEATS: u64 = 8;
 const FAKE_TLS_MAX_SEQ_OFFSET: u64 = 65_535;
+const FAKE_TLS_MAX_ACK_OFFSET: i64 = 65_535;
+/// Mirrors TlsRecordSplitProfile::MAX_SPLIT_POSITIONS.
+const MAX_SPLIT_POSITIONS: usize = 8;
+/// Mirrors TlsRecordSplitProfile::MAX_SEQOVL.
+const MAX_SEQOVL: u64 = 1_024;
+/// Mirrors TlsSplitPosition::NAMES.
+const SPLIT_POSITION_NAMES: [&str; 3] = ["sni", "midsld", "endhost"];
+/// Upper bound on the rndsni rotation list. Eight names cover a repeat burst
+/// (FakeTlsProfile::MAX_REPEATS) without turning one profile into an
+/// unbounded allocation from user input.
+const MAX_RNDSNI_NAMES: usize = 8;
 /// Split offsets above the payload of one ordinary 1500-byte IPv4 frame are
-/// accepted, because a large ClientHello or HTTP head can exceed it, but on
-/// normal paths the profile never sees that much data and falls back to direct.
+/// accepted, because a large ClientHello or HTTP head can exceed it. On normal
+/// paths the split becomes inert; whether that also means a direct packet
+/// depends on the profile shape, because a fake step still emits copies.
 ///
 /// `1_448 = 1500 MTU - 20 IPv4 header - 32 TCP header with timestamp options`
 /// is the largest TCP payload a single segment normally has.
@@ -376,7 +766,7 @@ const TLS_SPLIT_OFFSET_USEFUL_MAX: u64 = 1_442;
 /// tail; `http_host_split` counts from the TCP payload and uses the payload
 /// boundary.
 fn typical_split_offset_max(id: &str) -> u64 {
-    if id == "tls_split" || id == "tls_fake_sni" {
+    if matches!(id, "tls_split" | "tls_multidisorder" | "tls_fake_sni") {
         TLS_SPLIT_OFFSET_USEFUL_MAX
     } else {
         TYPICAL_SPLIT_OFFSET_MAX
@@ -385,7 +775,11 @@ fn typical_split_offset_max(id: &str) -> u64 {
 
 enum ParameterKind {
     Integer { min: u64, max: u64 },
+    SignedInteger { min: i64, max: i64 },
+    Boolean,
     Domain,
+    DomainList { max: usize },
+    SplitPositionList,
 }
 
 struct ParameterSpec {
@@ -394,20 +788,47 @@ struct ParameterSpec {
     required: bool,
 }
 
-const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
-    name: "split_offset",
-    kind: ParameterKind::Integer {
-        min: 1,
-        max: TLS_RECORD_SPLIT_MAX,
+const TLS_SPLIT_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "split_offset",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: TLS_RECORD_SPLIT_MAX,
+        },
+        // Exactly one split form is required; the cross-field rule below
+        // reports a missing pair, so neither field is individually required.
+        required: false,
     },
-    required: true,
-}];
+    ParameterSpec {
+        name: "split_positions",
+        kind: ParameterKind::SplitPositionList,
+        required: false,
+    },
+    ParameterSpec {
+        name: "disorder",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "seqovl",
+        kind: ParameterKind::Integer {
+            min: 0,
+            max: MAX_SEQOVL,
+        },
+        required: false,
+    },
+];
 
 const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
     ParameterSpec {
         name: "fake_host",
         kind: ParameterKind::Domain,
-        required: true,
+        required: false,
+    },
+    ParameterSpec {
+        name: "sni",
+        kind: ParameterKind::Domain,
+        required: false,
     },
     ParameterSpec {
         name: "ttl",
@@ -441,6 +862,59 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         },
         required: false,
     },
+    ParameterSpec {
+        name: "split_positions",
+        kind: ParameterKind::SplitPositionList,
+        required: false,
+    },
+    ParameterSpec {
+        name: "disorder",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "seqovl",
+        kind: ParameterKind::Integer {
+            min: 0,
+            max: MAX_SEQOVL,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "rnd",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "dupsid",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "rndsni",
+        kind: ParameterKind::DomainList {
+            max: MAX_RNDSNI_NAMES,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_md5",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_ts_up",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "ack_offset",
+        kind: ParameterKind::SignedInteger {
+            min: -FAKE_TLS_MAX_ACK_OFFSET,
+            max: FAKE_TLS_MAX_ACK_OFFSET,
+        },
+        required: false,
+    },
 ];
 
 const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
@@ -452,6 +926,103 @@ const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
     required: true,
 }];
 
+/// Parameters accepted by one typed `fake` step.
+///
+/// The legacy `tls_fake_sni` profile may also carry split parameters; in a
+/// composed profile those belong to the `split` step, so they are reported as
+/// unknown here instead of silently disabling a parameter.
+const FAKE_STEP_PARAMETERS: &[ParameterSpec] = &[
+    ParameterSpec {
+        name: "fake_host",
+        kind: ParameterKind::Domain,
+        required: false,
+    },
+    ParameterSpec {
+        name: "sni",
+        kind: ParameterKind::Domain,
+        required: false,
+    },
+    ParameterSpec {
+        name: "ttl",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_TTL,
+        },
+        required: true,
+    },
+    ParameterSpec {
+        name: "repeats",
+        kind: ParameterKind::Integer {
+            min: 1,
+            max: FAKE_TLS_MAX_REPEATS,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "seq_offset",
+        kind: ParameterKind::Integer {
+            min: 0,
+            max: FAKE_TLS_MAX_SEQ_OFFSET,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "rnd",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "dupsid",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "rndsni",
+        kind: ParameterKind::DomainList {
+            max: MAX_RNDSNI_NAMES,
+        },
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_md5",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "tcp_ts_up",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "ack_offset",
+        kind: ParameterKind::SignedInteger {
+            min: -FAKE_TLS_MAX_ACK_OFFSET,
+            max: FAKE_TLS_MAX_ACK_OFFSET,
+        },
+        required: false,
+    },
+];
+
+/// Returns the parameter schema of one typed step kind.
+fn step_parameter_specs(kind: &str) -> Option<&'static [ParameterSpec]> {
+    match kind {
+        "fake" => Some(FAKE_STEP_PARAMETERS),
+        // A split step carries exactly the TLS record split parameters,
+        // including the M5 disorder/seqovl pair.
+        "split" => Some(TLS_SPLIT_PARAMETERS),
+        _ => None,
+    }
+}
+
+/// Returns the parameter names accepted by one typed strategy step kind.
+///
+/// The runtime builder uses the same list as validation, so a step parameter
+/// unknown to the validator is also rejected before it can be ignored.
+#[must_use]
+pub fn strategy_step_parameter_names(kind: &str) -> Option<Vec<&'static str>> {
+    step_parameter_specs(kind).map(|specs| specs.iter().map(|spec| spec.name).collect())
+}
+
 /// Registry of profiles implemented by the adpi-strategies crate.
 ///
 /// An id outside this list fails validation instead of being accepted and then
@@ -460,7 +1031,9 @@ const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
 /// the retired-name hints below.
 fn parameter_specs(id: &str) -> Option<&'static [ParameterSpec]> {
     match id {
-        "tls_split" => Some(TLS_SPLIT_PARAMETERS),
+        // tls_multidisorder is the same wire transform as tls_split; only the
+        // disorder parameter differs, and it lives in the shared parameter set.
+        "tls_split" | "tls_multidisorder" => Some(TLS_SPLIT_PARAMETERS),
         "tls_fake_sni" => Some(TLS_FAKE_SNI_PARAMETERS),
         "http_host_split" => Some(HTTP_HOST_SPLIT_PARAMETERS),
         _ => None,
@@ -537,6 +1110,8 @@ fn validate_parameters(
         }
     }
 
+    validate_cross_field_parameters(index, strategy, issues);
+
     if strategy.id.as_str() == "tls_fake_sni" {
         // The decoy alone only helps the first packets; without a split the
         // real ClientHello stays whole and a reassembling DPI keeps its SNI.
@@ -550,11 +1125,13 @@ fn validate_parameters(
             .get("seq_offset")
             .and_then(toml::Value::as_integer)
             .unwrap_or(0);
-        if (repeats > 1 || seq_offset > 0) && !strategy.parameters.contains_key("split_offset") {
+        let has_split = strategy.parameters.contains_key("split_offset")
+            || strategy.parameters.contains_key("split_positions");
+        if (repeats > 1 || seq_offset > 0) && !has_split {
             warnings.push(ConfigWarning::new(
                 "strategy.fake_tls_without_split",
                 format!(
-                    "strategy {} enables repeats/seq_offset without split_offset; the real ClientHello stays whole, so a reassembling DPI still reads its SNI",
+                    "strategy {} enables repeats/seq_offset without split_offset or split_positions; the real ClientHello stays whole, so a reassembling DPI still reads its SNI",
                     strategy.id
                 ),
             ));
@@ -574,21 +1151,138 @@ fn validate_parameters(
             ),
             None => {}
             Some(value) => {
-                validate_parameter_value(index, strategy, spec, value, issues, warnings);
+                validate_parameter_value(
+                    parameter_field(index, spec.name),
+                    strategy.id.as_str(),
+                    SplitAdvisory {
+                        kind: strategy.id.as_str(),
+                        emits_fakes: strategy.id.as_str() == "tls_fake_sni",
+                    },
+                    spec,
+                    value,
+                    issues,
+                    warnings,
+                );
             }
         }
     }
 }
 
-fn validate_parameter_value(
+/// Applies rules that span more than one parameter of the same profile.
+///
+/// The split forms are mutually exclusive because both describe the same real
+/// ClientHello boundary. tls_split and tls_multidisorder need exactly one of
+/// them; tls_fake_sni
+/// accepts neither, but its enabled profile needs exactly one fake SNI source
+/// and cannot combine the explicit sni with the rndsni rotation list.
+fn validate_cross_field_parameters(
     index: usize,
     strategy: &StrategyConfig,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    let has = |name: &str| strategy.parameters.contains_key(name);
+    let both_splits = has("split_offset") && has("split_positions");
+
+    match strategy.id.as_str() {
+        "tls_split" | "tls_multidisorder" => {
+            if both_splits {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    parameter_field(index, "split_positions"),
+                    "split_offset and split_positions are mutually exclusive; keep only one split form",
+                );
+            } else if !has("split_offset") && !has("split_positions") {
+                push(
+                    issues,
+                    ValidationCode::MissingStrategyParameter,
+                    parameter_field(index, "split_offset"),
+                    format!(
+                        "strategy {} requires either split_offset or split_positions",
+                        strategy.id
+                    ),
+                );
+            }
+        }
+        "tls_fake_sni" => {
+            if both_splits {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    parameter_field(index, "split_positions"),
+                    "split_offset and split_positions are mutually exclusive; keep only one split form",
+                );
+            }
+            if strategy.enabled {
+                match (has("fake_host"), has("sni")) {
+                    (false, false) => push(
+                        issues,
+                        ValidationCode::MissingStrategyParameter,
+                        parameter_field(index, "fake_host"),
+                        "strategy tls_fake_sni requires exactly one of fake_host or sni",
+                    ),
+                    (true, true) => push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        parameter_field(index, "sni"),
+                        "fake_host and sni are mutually exclusive; keep only one fake SNI source",
+                    ),
+                    _ => {}
+                }
+            }
+            if has("sni") && has("rndsni") {
+                push(
+                    issues,
+                    ValidationCode::InvalidStrategyParameter,
+                    parameter_field(index, "rndsni"),
+                    "sni and rndsni are mutually exclusive; rndsni already supplies every fake name",
+                );
+            }
+        }
+        _ => {}
+    }
+
+    // Sequence overlap only makes sense when the real ClientHello is actually
+    // fragmented; a profile without a split would accept the parameter and
+    // then send a whole segment, silently dropping the configured overlap.
+    if matches!(
+        strategy.id.as_str(),
+        "tls_split" | "tls_multidisorder" | "tls_fake_sni"
+    ) {
+        let seqovl = strategy
+            .parameters
+            .get("seqovl")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(0);
+        if seqovl > 0 && !has("split_offset") && !has("split_positions") {
+            push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                parameter_field(index, "seqovl"),
+                "seqovl requires a real split (split_offset or split_positions); without one the ClientHello stays whole",
+            );
+        }
+    }
+}
+
+/// What a split-offset advisory may promise about the profile output.
+#[derive(Clone, Copy)]
+struct SplitAdvisory<'a> {
+    /// Offset kind used to pick the advisory MTU.
+    kind: &'a str,
+    /// Whether a fake step still runs when the split offset is inert.
+    emits_fakes: bool,
+}
+
+fn validate_parameter_value(
+    field: String,
+    strategy_id: &str,
+    advisory: SplitAdvisory<'_>,
     spec: &ParameterSpec,
     value: &toml::Value,
     issues: &mut Vec<ValidationIssue>,
     warnings: &mut Vec<ConfigWarning>,
 ) {
-    let field = parameter_field(index, spec.name);
     match &spec.kind {
         ParameterKind::Integer { min, max } => match value {
             toml::Value::Integer(number) => {
@@ -606,10 +1300,13 @@ fn validate_parameter_value(
                     );
                 } else if spec.name == "split_offset"
                     && u64::try_from(*number)
-                        .is_ok_and(|offset| offset > typical_split_offset_max(strategy.id.as_str()))
+                        .is_ok_and(|offset| offset > typical_split_offset_max(advisory.kind))
                 {
-                    let limit = typical_split_offset_max(strategy.id.as_str());
-                    let effect = if strategy.id.as_str() == "tls_fake_sni" {
+                    let limit = typical_split_offset_max(advisory.kind);
+                    // A composed profile can carry a fake step next to the
+                    // split, so the advisory must follow the profile shape and
+                    // not the split kind alone.
+                    let effect = if advisory.emits_fakes {
                         "on ordinary paths only the split is inert; the fake ClientHello copies are still emitted"
                     } else {
                         "on ordinary paths the offset is inert and the strategy falls back to direct"
@@ -617,8 +1314,7 @@ fn validate_parameter_value(
                     warnings.push(ConfigWarning::new(
                         "strategy.split_offset_above_typical_mtu",
                         format!(
-                            "strategy {} split_offset {number} exceeds the {limit}-byte limit for one ordinary 1500-byte MTU payload; {effect}",
-                            strategy.id
+                            "strategy {strategy_id} split_offset {number} exceeds the {limit}-byte limit for one ordinary 1500-byte MTU payload; {effect}"
                         ),
                     ));
                 }
@@ -629,6 +1325,176 @@ fn validate_parameter_value(
                 field,
                 format!(
                     "parameter {} must be an integer between {min} and {max}, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::SignedInteger { min, max } => match value {
+            toml::Value::Integer(number) => {
+                if !(*min..=*max).contains(number) {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field,
+                        format!(
+                            "parameter {} must be an integer between {min} and {max}, found {number}",
+                            spec.name
+                        ),
+                    );
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be an integer between {min} and {max}, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::Boolean => match value {
+            toml::Value::Boolean(_) => {}
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be a boolean, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::DomainList { max } => match value {
+            toml::Value::Array(items) => {
+                if items.is_empty() {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field.clone(),
+                        format!("parameter {} must contain at least one domain", spec.name),
+                    );
+                } else if items.len() > *max {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field.clone(),
+                        format!(
+                            "parameter {} accepts at most {max} domains, found {}",
+                            spec.name,
+                            items.len()
+                        ),
+                    );
+                }
+                for (position, item) in items.iter().enumerate() {
+                    let element_field = format!("{field}[{position}]");
+                    match item {
+                        toml::Value::String(text) => {
+                            if let Err(error) = DomainName::parse(text) {
+                                push(
+                                    issues,
+                                    ValidationCode::InvalidStrategyParameter,
+                                    element_field,
+                                    format!(
+                                        "parameter {} domain {position} is not valid: {error}",
+                                        spec.name
+                                    ),
+                                );
+                            }
+                        }
+                        other => push(
+                            issues,
+                            ValidationCode::InvalidStrategyParameter,
+                            element_field,
+                            format!(
+                                "parameter {} must contain domain strings, found {}",
+                                spec.name,
+                                toml_type(other)
+                            ),
+                        ),
+                    }
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be an array of domains, found {}",
+                    spec.name,
+                    toml_type(other)
+                ),
+            ),
+        },
+        ParameterKind::SplitPositionList => match value {
+            toml::Value::Array(items) => {
+                if items.is_empty() {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field.clone(),
+                        format!(
+                            "parameter {} must list at least one split position",
+                            spec.name
+                        ),
+                    );
+                } else if items.len() > MAX_SPLIT_POSITIONS {
+                    push(
+                        issues,
+                        ValidationCode::InvalidStrategyParameter,
+                        field.clone(),
+                        format!(
+                            "parameter {} accepts at most {MAX_SPLIT_POSITIONS} positions, found {}",
+                            spec.name,
+                            items.len()
+                        ),
+                    );
+                }
+                let mut seen = BTreeSet::new();
+                for (position, item) in items.iter().enumerate() {
+                    let element_field = format!("{field}[{position}]");
+                    match item {
+                        toml::Value::String(name) => {
+                            if !SPLIT_POSITION_NAMES.contains(&name.as_str()) {
+                                push(
+                                    issues,
+                                    ValidationCode::InvalidStrategyParameter,
+                                    element_field,
+                                    format!(
+                                        "split position {name:?} is unknown; expected {}",
+                                        SPLIT_POSITION_NAMES.join(", ")
+                                    ),
+                                );
+                            } else if !seen.insert(name.as_str()) {
+                                push(
+                                    issues,
+                                    ValidationCode::InvalidStrategyParameter,
+                                    element_field,
+                                    format!("split position {name} is listed more than once"),
+                                );
+                            }
+                        }
+                        other => push(
+                            issues,
+                            ValidationCode::InvalidStrategyParameter,
+                            element_field,
+                            format!(
+                                "split position must be a string, found {}",
+                                toml_type(other)
+                            ),
+                        ),
+                    }
+                }
+            }
+            other => push(
+                issues,
+                ValidationCode::InvalidStrategyParameter,
+                field,
+                format!(
+                    "parameter {} must be an array of split position names, found {}",
                     spec.name,
                     toml_type(other)
                 ),
@@ -698,12 +1564,31 @@ fn validate_domains(
 
     let mut allow_rules = 0_usize;
     for (index, rule) in domains.iter().enumerate() {
-        if !valid_domain_pattern(&rule.pattern) {
+        if !valid_rule_pattern(&rule.pattern) {
             push(
                 issues,
                 ValidationCode::InvalidPattern,
                 format!("domains[{index}].pattern"),
-                format!("domain pattern {:?} is not valid", rule.pattern),
+                format!(
+                    "rule pattern {:?} is not an exact domain, a leading wildcard suffix or an IPv4 CIDR",
+                    rule.pattern
+                ),
+            );
+        }
+        if rule.pattern.contains('/') && !rule.exclusions.is_empty() {
+            push(
+                issues,
+                ValidationCode::InvalidPattern,
+                format!("domains[{index}].exclusions"),
+                "an IPv4 CIDR rule cannot list domain exclusions; add a separate exclude rule with a CIDR pattern",
+            );
+        }
+        if rule.action == RuleAction::Exclude && !rule.exclusions.is_empty() {
+            push(
+                issues,
+                ValidationCode::InvalidPattern,
+                format!("domains[{index}].exclusions"),
+                "an exclude rule cannot list exclusions; list every excluded pattern as its own rule",
             );
         }
 
@@ -743,11 +1628,16 @@ fn validate_domains(
 
         for (exclusion_index, exclusion) in rule.exclusions.iter().enumerate() {
             if !valid_domain_pattern(exclusion) {
+                let message = if exclusion.contains('/') {
+                    "exclusion patterns must be exact domains or leading wildcards; add a separate exclude rule with a CIDR pattern".to_owned()
+                } else {
+                    format!("domain pattern {exclusion:?} is not valid")
+                };
                 push(
                     issues,
                     ValidationCode::InvalidPattern,
                     format!("domains[{index}].exclusions[{exclusion_index}]"),
-                    format!("domain pattern {exclusion:?} is not valid"),
+                    message,
                 );
             }
         }

@@ -632,6 +632,7 @@ pub fn run_with_streams_timeout(
         let deadline = Instant::now() + budget;
         return match exchange(&request, transport, deadline, budget) {
             Ok(value) => {
+                let warnings = merge_service_warnings(warnings, &value);
                 if cli.json {
                     return RunResult::ok(
                         ExitCode::Ok,
@@ -795,6 +796,34 @@ fn render_valid_config(warnings: &[ConfigWarning], json: bool) -> String {
     "configuration valid\n".to_owned()
 }
 
+/// Adds the warnings the service attached to a config-apply response.
+///
+/// Local validation and the service both report warnings. A service-side one
+/// says that the capture filter changed and only a restart installs it, so the
+/// operator must see it instead of a silent applied=true.
+fn merge_service_warnings(local: Vec<ConfigWarning>, value: &Value) -> Vec<ConfigWarning> {
+    let mut merged = local;
+    let Some(entries) = value.get("warnings").and_then(Value::as_array) else {
+        return merged;
+    };
+    for entry in entries {
+        let Some(code) = entry.get("code").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(message) = entry.get("message").and_then(Value::as_str) else {
+            continue;
+        };
+        if merged
+            .iter()
+            .any(|warning| warning.code == code && warning.message == message)
+        {
+            continue;
+        }
+        merged.push(ConfigWarning::new(code, message));
+    }
+    merged
+}
+
 fn config_warning_text(warnings: &[ConfigWarning]) -> String {
     let mut text = String::new();
     for warning in warnings {
@@ -839,6 +868,7 @@ fn render_status(value: &Value, text: &mut String) {
         "fatal",
         "pipeline_version",
         "skipped_rules",
+        "rule_counts",
         "maintenance_scope",
     ] {
         if let Some(field) = value.get(key) {

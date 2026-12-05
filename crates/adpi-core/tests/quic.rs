@@ -1,0 +1,1434 @@
+//! End-to-end tests for the opt-in UDP/QUIC pipeline branch.
+//!
+//! The real captured datagram is itself a valid QUIC Initial produced by the
+//! fake builder; the parser decrypts it, and the pipeline takes the UDP branch
+//! before the TCP-only guard. No network, driver or adaptive scoring is used.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use adpi_core::pipeline::{
+    Pipeline, PipelineConfig, PipelineError, PipelineStep, SinkDelivery, METRIC_DIRECT,
+    METRIC_FAIL_OPEN, METRIC_INJECTED, METRIC_SINK_ERRORS, METRIC_UDP_CAPTURED,
+    METRIC_UDP_FAIL_OPEN, METRIC_UDP_FAKE_SENT, METRIC_UDP_FRAGMENTED, METRIC_UDP_INITIAL,
+    METRIC_UDP_NOT_ALLOWED, METRIC_UDP_NO_SNI, METRIC_UDP_REASSEMBLED, METRIC_UDP_TRANSFORMED,
+};
+use adpi_core::resolver::InMemoryResolver;
+use adpi_core::rules::RuleCandidates;
+use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+use adpi_core::QuicPipelineConfig;
+use adpi_model::{DomainName, PacketAddr, PacketRecord, StrategyId};
+use adpi_packet::quic_crypto::{
+    aes128_gcm_seal, aes128_header_protection_mask, quic_nonce, quic_v1_initial_keys,
+};
+use adpi_packet::{checksum16, parse_quic_initial, sum16, PacketView};
+use adpi_strategies::quic_fake::{fake_initial, QuicFakeProfile};
+
+const CLIENT_IP: [u8; 4] = [192, 0, 2, 10];
+const SERVER_IP: [u8; 4] = [198, 51, 100, 20];
+const CLIENT_PORT: u16 = 51_515;
+const QUIC_PORT: u16 = 443;
+const DECOY_HOST: &str = "decoy.example.org";
+const CONNECTION_ID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+
+/// Writes a two-byte QUIC variable-length integer (values below 16384).
+fn write_varint(buffer: &mut Vec<u8>, value: usize) {
+    assert!(value < 16_384);
+    buffer.push(0x40 | ((value >> 8) as u8 & 0x3f));
+    buffer.push(value as u8);
+}
+
+/// Builds one client Initial carrying the given CRYPTO fragments.
+///
+/// Offsets are explicit so a test can split a handshake across datagrams with
+/// holes, exactly like Chrome does. The packet number defaults to one; use
+/// [`initial_with_pn`] when a test needs a retransmission or a new attempt.
+fn initial_with_fragments(fragments: &[(u64, &[u8])]) -> Vec<u8> {
+    initial_with_pn(fragments, 1)
+}
+
+/// Builds one client Initial with an explicit QUIC packet number.
+///
+/// The packet number is what separates a retransmission of the same Initial
+/// (same number) from a new handshake attempt (fresh number).
+fn initial_with_pn(fragments: &[(u64, &[u8])], packet_number: u64) -> Vec<u8> {
+    let (keys, _) = quic_v1_initial_keys(&CONNECTION_ID);
+    assert!(packet_number < 1 << 32, "fixture encodes four PN bytes");
+    let packet_number_len = 4usize;
+
+    let mut header = vec![0xc3, 0x00, 0x00, 0x00, 0x01, CONNECTION_ID.len() as u8];
+    header.extend_from_slice(&CONNECTION_ID);
+    header.push(0); // source connection id length
+    header.push(0); // token length
+
+    let mut frames = Vec::new();
+    for (offset, data) in fragments {
+        frames.push(0x06);
+        write_varint(&mut frames, *offset as usize);
+        write_varint(&mut frames, data.len());
+        frames.extend_from_slice(data);
+    }
+    let overhead = header.len() + 2 + packet_number_len + 16;
+    // At least one minimum-size Initial; larger fixtures grow with the frames.
+    let datagram_len = (frames.len() + overhead).max(1200);
+    let plaintext_len = datagram_len - overhead;
+    frames.resize(plaintext_len, 0x00);
+
+    write_varint(&mut header, packet_number_len + plaintext_len + 16);
+    let packet_number_offset = header.len();
+    header.extend_from_slice(&packet_number.to_be_bytes()[4..]);
+
+    let nonce = quic_nonce(&keys.iv, packet_number);
+    let ciphertext = aes128_gcm_seal(&keys.key, &nonce, &header, &frames);
+    let mut datagram = header;
+    datagram.extend_from_slice(&ciphertext);
+    let sample: [u8; 16] = datagram[packet_number_offset + 4..packet_number_offset + 20]
+        .try_into()
+        .expect("sample is present");
+    let mask = aes128_header_protection_mask(&keys.hp, &sample);
+    datagram[0] ^= mask[0] & 0x0f;
+    for index in 0..packet_number_len {
+        datagram[packet_number_offset + index] ^= mask[1 + index];
+    }
+    datagram
+}
+
+/// Builds a ClientHello handshake with a padding extension before the SNI, so
+/// the name starts after the first split point used by the tests.
+fn client_hello(host: &str, padding: usize) -> Vec<u8> {
+    let mut extensions = Vec::new();
+    if padding > 0 {
+        extensions.extend_from_slice(&[0x00, 0x15]);
+        extensions.extend_from_slice(&(padding as u16).to_be_bytes());
+        extensions.extend(std::iter::repeat_n(0u8, padding));
+    }
+    let mut list = vec![0u8];
+    list.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    list.extend_from_slice(host.as_bytes());
+    let mut server_name = Vec::new();
+    server_name.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    server_name.extend_from_slice(&list);
+    extensions.extend_from_slice(&[0x00, 0x00]);
+    extensions.extend_from_slice(&(server_name.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(&server_name);
+    // One extension after the SNI keeps the name away from the end of the
+    // message, so the split fixtures can put it in the middle datagram.
+    extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x42; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let mut message = vec![0x01];
+    message.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    message.extend_from_slice(&body);
+    message
+}
+
+/// Builds a well-formed IPv4/UDP datagram with correct checksums.
+fn udp_packet(dst_port: u16, payload: &[u8]) -> PacketRecord {
+    udp_packet_from(CLIENT_PORT, dst_port, payload)
+}
+
+fn udp_packet_from(client_port: u16, dst_port: u16, payload: &[u8]) -> PacketRecord {
+    let udp_len = 8 + payload.len();
+    let total_len = 20 + udp_len;
+    let mut bytes = vec![0u8; total_len];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    bytes[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+    bytes[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+    bytes[8] = 64;
+    bytes[9] = 17;
+    bytes[12..16].copy_from_slice(&CLIENT_IP);
+    bytes[16..20].copy_from_slice(&SERVER_IP);
+    let header = checksum16(&bytes[..20]);
+    bytes[10..12].copy_from_slice(&header.to_be_bytes());
+    bytes[20..22].copy_from_slice(&client_port.to_be_bytes());
+    bytes[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    bytes[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    bytes[28..].copy_from_slice(payload);
+    let mut pseudo = Vec::with_capacity(12 + udp_len);
+    pseudo.extend_from_slice(&CLIENT_IP);
+    pseudo.extend_from_slice(&SERVER_IP);
+    pseudo.push(0);
+    pseudo.push(17);
+    pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&bytes[20..]);
+    let checksum = checksum16(&pseudo);
+    let checksum = if checksum == 0 { u16::MAX } else { checksum };
+    bytes[26..28].copy_from_slice(&checksum.to_be_bytes());
+    PacketRecord::new(bytes, PacketAddr::outbound())
+}
+
+fn domain(name: &str) -> DomainName {
+    DomainName::parse(name).expect("valid test domain")
+}
+
+/// Builds a valid QUIC Initial datagram that carries the given SNI.
+fn quic_capture(sni: &str) -> PacketRecord {
+    let placeholder = udp_packet(QUIC_PORT, &[0u8; 1200]);
+    let address = PacketAddr::outbound();
+    let view = PacketView::parse(&placeholder.bytes, &address).expect("placeholder parses");
+    let profile = QuicFakeProfile::new(domain(sni), 3, 1).expect("valid profile");
+    let fakes = fake_initial(&view, &profile);
+    assert_eq!(fakes.len(), 1);
+    PacketRecord::new(fakes[0].bytes.clone(), address)
+}
+
+/// Pipeline config with QUIC enabled for exactly one allowlisted domain.
+fn quic_config(allowed: &str, ttl: u8, repeats: u8) -> PipelineConfig {
+    let mut exact = BTreeMap::new();
+    exact.insert(domain(allowed), vec![StrategyId::new("direct")]);
+    PipelineConfig {
+        quic: Some(QuicPipelineConfig {
+            fake: QuicFakeProfile::new(domain(DECOY_HOST), ttl, repeats)
+                .expect("valid fake profile"),
+            allowlist: RuleCandidates::from_exact(exact),
+            fragment_bytes: 0,
+        }),
+        ..PipelineConfig::default()
+    }
+}
+
+/// Pipeline config that enables fragmentation at `fragment_bytes`.
+fn fragmented_quic_config(allowed: &str, fragment_bytes: u32) -> PipelineConfig {
+    let mut config = quic_config(allowed, 3, 1);
+    let quic = config.quic.as_mut().expect("QUIC is enabled");
+    quic.fragment_bytes = fragment_bytes;
+    config
+}
+
+fn pipeline_with_packets(
+    config: PipelineConfig,
+    packets: Vec<PacketRecord>,
+    sink: FakePacketSink,
+) -> (
+    Pipeline<
+        FakePacketSource,
+        FakePacketSink,
+        FakeClock,
+        FakeMetrics,
+        InMemoryResolver,
+        adpi_core::pipeline::DirectController,
+    >,
+    FakeMetrics,
+) {
+    let metrics = FakeMetrics::new();
+    let pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(packets),
+        sink,
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    (pipeline, metrics)
+}
+
+fn pipeline_with(
+    config: PipelineConfig,
+    packet: PacketRecord,
+    sink: FakePacketSink,
+) -> (
+    Pipeline<
+        FakePacketSource,
+        FakePacketSink,
+        FakeClock,
+        FakeMetrics,
+        InMemoryResolver,
+        adpi_core::pipeline::DirectController,
+    >,
+    FakeMetrics,
+) {
+    let metrics = FakeMetrics::new();
+    let pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new([packet]),
+        sink,
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    (pipeline, metrics)
+}
+
+#[test]
+fn allowlisted_sni_sends_fakes_then_the_original_once() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        quic_config("blocked.example", 4, 3),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("allowed UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 4, "three fakes and one original");
+    for fake in &sent[..3] {
+        assert!(fake.addr.impostor, "fakes are impostor packets");
+        let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
+        assert_eq!(view.ipv4().ttl, 4);
+        let initial = parse_quic_initial(view.udp().expect("UDP").payload).expect("fake decrypts");
+        assert_eq!(initial.sni.as_deref(), Some(DECOY_HOST));
+    }
+    assert_eq!(
+        sent[3], original,
+        "the original datagram is last and unchanged"
+    );
+    assert!(!sent[3].addr.impostor);
+
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 3);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 0);
+    assert_eq!(
+        metrics.counter(METRIC_UDP_REASSEMBLED),
+        0,
+        "the name came from a single datagram"
+    );
+}
+
+#[test]
+fn unknown_sni_stays_direct_without_fakes() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        quic_config("other.example", 3, 2),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("unknown UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[original]);
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 0);
+}
+
+#[test]
+fn a_datagram_without_a_quic_initial_stays_direct() {
+    let packet = udp_packet(QUIC_PORT, &[0xde_u8; 1200]);
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        quic_config("blocked.example", 3, 2),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("garbage UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[original]);
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(
+        metrics.counter(METRIC_FAIL_OPEN),
+        0,
+        "UDP fail-open is separate"
+    );
+
+    // A structurally valid Initial whose ciphertext was altered must fail
+    // authentication and keep the original only.
+    let mut tampered = quic_capture("blocked.example");
+    tampered.bytes[200] ^= 0x80;
+    let tampered_original = tampered.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        quic_config("blocked.example", 3, 2),
+        tampered,
+        FakePacketSink::new(),
+    );
+    assert_eq!(
+        pipeline.run_next().expect("tampered UDP is processed"),
+        PipelineStep::Forwarded(tampered_original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[tampered_original]);
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+}
+
+#[test]
+fn short_udp_443_never_reaches_the_parser() {
+    let packet = udp_packet(QUIC_PORT, &[0u8; 64]);
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        quic_config("blocked.example", 3, 2),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("short UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[original]);
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+}
+
+#[test]
+fn disabled_quic_keeps_udp_byte_identical() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    let (mut pipeline, metrics) =
+        pipeline_with(PipelineConfig::default(), packet, FakePacketSink::new());
+
+    assert_eq!(
+        pipeline.run_next().expect("UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[original]);
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 0);
+}
+
+#[test]
+fn inbound_udp_443_and_other_ports_are_not_captured() {
+    let mut inbound = quic_capture("blocked.example");
+    inbound.addr = PacketAddr::inbound();
+    let original = inbound.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        quic_config("blocked.example", 3, 2),
+        inbound,
+        FakePacketSink::new(),
+    );
+    assert_eq!(
+        pipeline.run_next().expect("inbound UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 0);
+
+    let dns = udp_packet(53, &[0u8; 1200]);
+    let (mut pipeline, metrics) = pipeline_with(
+        quic_config("blocked.example", 3, 2),
+        dns,
+        FakePacketSink::new(),
+    );
+    pipeline.run_next().expect("DNS is processed");
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 0);
+}
+
+#[test]
+fn a_failed_fake_delivery_still_delivers_the_original_exactly_once() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        quic_config("blocked.example", 3, 2),
+        packet,
+        FakePacketSink::failing_after(0),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("failed fake falls back"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(
+        pipeline.sink().sent(),
+        &[original],
+        "the original is delivered once and the abandoned fake is not"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+}
+
+#[test]
+fn a_second_fake_failure_keeps_the_first_fake_and_the_original() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        quic_config("blocked.example", 3, 2),
+        packet,
+        FakePacketSink::failing_after(1),
+    );
+
+    pipeline.run_next().expect("second fake fails open");
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].addr.impostor);
+    assert_eq!(sent[1], original);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+}
+
+#[test]
+fn replace_config_enables_the_udp_branch_for_later_datagrams() {
+    let first = quic_capture("blocked.example");
+    let second = quic_capture("blocked.example");
+    let first_original = first.clone();
+    let second_original = second.clone();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig::default(),
+        FakePacketSource::new([first, second]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("disabled QUIC is processed"),
+        PipelineStep::Forwarded(first_original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[first_original]);
+
+    pipeline.replace_config(quic_config("blocked.example", 3, 2));
+    assert_eq!(
+        pipeline.run_next().expect("enabled QUIC is processed"),
+        PipelineStep::Forwarded(second_original.clone())
+    );
+    let sent = pipeline.sink().sent();
+    assert_eq!(
+        sent.len(),
+        4,
+        "one original, then two fakes and one original"
+    );
+    assert!(sent[1].addr.impostor && sent[2].addr.impostor);
+    assert_eq!(sent[3], second_original);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+}
+
+/// Splits a ClientHello across two Initials the way Chrome does: the first
+/// datagram holds the start and the tail, the second the SNI-carrying middle.
+fn split_initial_pair(host: &str) -> (PacketRecord, PacketRecord) {
+    split_initial_pair_with_pn(host, 1)
+}
+
+/// Same split as [`split_initial_pair`] with an explicit packet number, so a
+/// test can replay the attempt or start a new one.
+fn split_initial_pair_with_pn(host: &str, packet_number: u64) -> (PacketRecord, PacketRecord) {
+    let hello = client_hello(host, 40);
+    assert!(hello.len() > 118, "fixture is long enough for three parts");
+    let first = udp_packet(
+        QUIC_PORT,
+        &initial_with_pn(&[(0, &hello[..70]), (118, &hello[118..])], packet_number),
+    );
+    let second = udp_packet(
+        QUIC_PORT,
+        &initial_with_pn(&[(70, &hello[70..118])], packet_number),
+    );
+    (first, second)
+}
+
+#[test]
+fn a_split_client_hello_is_reassembled_and_faked_once() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![first.clone(), second.clone()],
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("the start datagram is processed"),
+        PipelineStep::Forwarded(first.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("the middle datagram is processed"),
+        PipelineStep::Forwarded(second.clone())
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 4, "start, two fakes, middle");
+    assert_eq!(sent[0], first);
+    assert!(sent[1].addr.impostor && sent[2].addr.impostor);
+    assert_eq!(sent[3], second);
+}
+
+#[test]
+fn reassembly_converges_when_the_middle_arrives_first() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 1),
+        vec![second.clone(), first.clone()],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("middle first");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    pipeline
+        .run_next()
+        .expect("start last completes the prefix");
+
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(pipeline.sink().sent().len(), 3);
+}
+
+#[test]
+fn a_reassembled_domain_outside_the_allowlist_stays_direct() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("other.example", 3, 2),
+        vec![first, second],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    pipeline.run_next().expect("middle");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    // The name was assembled across datagrams even though the allowlist
+    // rejected it, so the diagnostic still records the reassembly.
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+}
+
+#[test]
+fn reassembly_expires_after_its_ttl() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("blocked.example", 3, 2),
+        FakePacketSource::new(vec![first, second]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    clock.advance(Duration::from_secs(3));
+    pipeline.run_next().expect("middle after the TTL");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 2);
+}
+
+#[test]
+fn a_retransmitted_initial_does_not_repeat_the_fake() {
+    let packet = quic_capture("blocked.example");
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![packet.clone(), packet.clone()],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("first copy");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    pipeline.run_next().expect("retransmission");
+
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        2,
+        "the burst follows the packet number, not the datagram"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+    assert_eq!(
+        pipeline.sink().sent().len(),
+        4,
+        "fake burst, original, original"
+    );
+}
+
+#[test]
+fn a_new_handshake_attempt_gets_its_own_fake_burst() {
+    let hello = client_hello("blocked.example", 40);
+    let first = udp_packet(QUIC_PORT, &initial_with_pn(&[(0, &hello)], 1));
+    let second = udp_packet(QUIC_PORT, &initial_with_pn(&[(0, &hello)], 2));
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![first, second],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("the first attempt is faked");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+
+    pipeline.run_next().expect("the new attempt is faked too");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        4,
+        "a fresh packet number is a new attempt, not a retransmission"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 2);
+    assert_eq!(
+        pipeline.sink().sent().len(),
+        6,
+        "two bursts and two originals"
+    );
+}
+
+#[test]
+fn a_new_attempt_after_sixty_seconds_is_faked_again() {
+    let hello = client_hello("blocked.example", 40);
+    let attempt = udp_packet(QUIC_PORT, &initial_with_pn(&[(0, &hello)], 1));
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("blocked.example", 3, 2),
+        FakePacketSource::new(vec![attempt.clone(), attempt]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("the first attempt is faked");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+
+    clock.advance(Duration::from_secs(61));
+    pipeline
+        .run_next()
+        .expect("the same packet number after the idle gap");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        4,
+        "the idle gap forgets the faked packet number, so the flow starts clean"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+}
+
+#[test]
+fn a_new_reassembled_attempt_gets_its_own_fake_burst() {
+    let (first, second) = split_initial_pair_with_pn("blocked.example", 1);
+    let (retry_first, retry_second) = split_initial_pair_with_pn("blocked.example", 2);
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![first, second, retry_first, retry_second],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    pipeline.run_next().expect("middle completes the prefix");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+
+    pipeline.run_next().expect("the new attempt starts");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        4,
+        "the buffered prefix answers the new packet number immediately"
+    );
+
+    pipeline
+        .run_next()
+        .expect("and its middle is a retransmission");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        4,
+        "the faked packet number is the second attempt's, not the first's"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 4);
+}
+
+#[test]
+fn a_refused_attempt_does_not_remember_its_packet_number() {
+    // A live config swap can allow the domain while the client is still
+    // retransmitting the same Initial. The refusal must not be remembered as a
+    // faked packet number, or that retransmission would go direct without a
+    // fake it never got.
+    let hello = client_hello("blocked.example", 40);
+    let attempt = udp_packet(QUIC_PORT, &initial_with_pn(&[(0, &hello)], 1));
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("other.example", 3, 2),
+        FakePacketSource::new(vec![attempt.clone(), attempt]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline
+        .run_next()
+        .expect("the refused attempt is forwarded");
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+
+    pipeline.replace_config(quic_config("blocked.example", 3, 2));
+    pipeline
+        .run_next()
+        .expect("the retransmission is now allowed");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        2,
+        "a refusal is not a faked packet number"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+}
+
+#[test]
+fn a_refused_reassembled_attempt_does_not_remember_its_packet_number() {
+    // Same swap as on the direct path, but the name arrives from the second
+    // datagram, so the reassembly guard is the one that must stay silent.
+    let (first, second) = split_initial_pair("blocked.example");
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("other.example", 3, 2),
+        FakePacketSource::new(vec![first, second.clone(), second]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    pipeline
+        .run_next()
+        .expect("the middle completes the prefix");
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAIL_OPEN),
+        2,
+        "the start has no SNI yet, the middle is refused"
+    );
+
+    pipeline.replace_config(quic_config("blocked.example", 3, 2));
+    pipeline
+        .run_next()
+        .expect("the retransmission is now allowed");
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        2,
+        "a refusal is not a faked packet number on the reassembled path"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+    assert_eq!(
+        metrics.counter(METRIC_UDP_INITIAL),
+        3,
+        "two Initials before the swap and one after"
+    );
+}
+
+#[test]
+fn overlapping_fragments_still_form_the_prefix() {
+    let hello = client_hello("blocked.example", 40);
+    let packet = udp_packet(
+        QUIC_PORT,
+        &initial_with_fragments(&[(0, &hello[..70]), (60, &hello[60..])]),
+    );
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![packet],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("overlapping fragments");
+
+    // The single-datagram parser already merges overlaps, so the name is found
+    // without the cross-datagram path.
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+}
+
+#[test]
+fn the_fragment_budget_is_enforced() {
+    let hello = client_hello("blocked.example", 40);
+    let chunk = 7usize;
+    let fragments: Vec<(u64, &[u8])> = (0..hello.len())
+        .step_by(chunk)
+        .map(|start| {
+            let end = (start + chunk).min(hello.len());
+            (start as u64, &hello[start..end])
+        })
+        .collect();
+    assert!(
+        fragments.len() > 16,
+        "fixture needs more than the fragment budget"
+    );
+    // The first datagram fills the buffer without completing the handshake;
+    // the second one carries the SNI chunk but has no slot left.
+    let head = udp_packet(QUIC_PORT, &initial_with_fragments(&fragments[..16]));
+    let tail = udp_packet(QUIC_PORT, &initial_with_fragments(&fragments[16..]));
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![head, tail],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("head fragments");
+    pipeline.run_next().expect("tail fragments");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 2);
+}
+
+#[test]
+fn a_retransmission_after_the_fragment_ttl_does_not_repeat_the_fake() {
+    let packet = quic_capture("blocked.example");
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("blocked.example", 3, 2),
+        FakePacketSource::new(vec![packet.clone(), packet]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("first copy");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+
+    // Longer than the fragment TTL but within the flow memory: the fake must
+    // not be repeated on a delayed retransmission.
+    clock.advance(Duration::from_secs(5));
+    pipeline.run_next().expect("delayed retransmission");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+}
+
+#[test]
+fn the_flow_budget_is_observable_and_bounded() {
+    let hello = client_hello("blocked.example", 40);
+    let middle = initial_with_fragments(&[(70, &hello[70..118])]);
+    let start = initial_with_fragments(&[(0, &hello[..70]), (118, &hello[118..])]);
+    let mut packets = Vec::new();
+    for index in 0..300u16 {
+        packets.push(udp_packet_from(40_000 + index, QUIC_PORT, &middle));
+    }
+    for index in 0..300u16 {
+        packets.push(udp_packet_from(40_000 + index, QUIC_PORT, &start));
+    }
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 1),
+        packets,
+        FakePacketSink::new(),
+    );
+
+    for _ in 0..600 {
+        pipeline.run_next().expect("budget datagrams");
+    }
+
+    // Only the MAX_QUIC_FLOWS flows that fit complete their prefix; the
+    // rejected ones see a start with a hole and never fake.
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 256);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 256);
+}
+
+#[test]
+fn the_byte_budget_is_enforced() {
+    let hello = client_hello("blocked.example", 8_900);
+    assert!(hello.len() > 8_192, "fixture exceeds the byte budget");
+    let head = udp_packet(QUIC_PORT, &initial_with_fragments(&[(0, &hello[..5_000])]));
+    let tail = udp_packet(
+        QUIC_PORT,
+        &initial_with_fragments(&[(5_000, &hello[5_000..])]),
+    );
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![head, tail],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("head over budget");
+    pipeline.run_next().expect("tail over budget");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 2);
+}
+
+#[test]
+fn the_flow_memory_resets_after_sixty_seconds_of_idle() {
+    let packet = quic_capture("blocked.example");
+    let config = quic_config("blocked.example", 3, 2);
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        config,
+        FakePacketSource::new(vec![packet.clone(), packet]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("first packet is processed");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+
+    clock.advance(Duration::from_secs(61));
+    pipeline.run_next().expect("second packet is processed");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 4);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 2);
+}
+
+#[test]
+fn a_reassembled_flow_does_not_repeat_the_fake() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        vec![first, second.clone(), second],
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    pipeline.run_next().expect("middle completes the prefix");
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+    pipeline.run_next().expect("retransmitted middle");
+
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        2,
+        "the reassembled path keeps one fake per packet number"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 3);
+}
+
+#[test]
+fn a_full_map_still_sends_the_direct_sni_fake() {
+    let hello = client_hello("blocked.example", 40);
+    let middle = initial_with_fragments(&[(70, &hello[70..118])]);
+    let mut packets = Vec::new();
+    for index in 0..256u16 {
+        packets.push(udp_packet_from(40_000 + index, QUIC_PORT, &middle));
+    }
+    let direct = quic_capture("blocked.example");
+    packets.push(direct);
+    let (mut pipeline, metrics) = pipeline_with_packets(
+        quic_config("blocked.example", 3, 2),
+        packets,
+        FakePacketSink::new(),
+    );
+
+    for _ in 0..257 {
+        pipeline.run_next().expect("budget datagrams");
+    }
+
+    assert_eq!(metrics.counter(METRIC_UDP_NO_SNI), 256);
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        2,
+        "a full reassembly map must not cost the direct-SNI fake"
+    );
+}
+
+#[test]
+fn slots_are_reclaimed_after_the_flow_ttl() {
+    let hello = client_hello("blocked.example", 40);
+    let middle = initial_with_fragments(&[(70, &hello[70..118])]);
+    let start = initial_with_fragments(&[(0, &hello[..70]), (118, &hello[118..])]);
+    let mut packets = Vec::new();
+    for index in 0..256u16 {
+        packets.push(udp_packet_from(40_000 + index, QUIC_PORT, &middle));
+    }
+    // A new flow after the idle gap must find a freed slot and complete.
+    packets.push(udp_packet_from(41_000, QUIC_PORT, &middle));
+    packets.push(udp_packet_from(41_000, QUIC_PORT, &start));
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("blocked.example", 3, 1),
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    for _ in 0..256 {
+        pipeline.run_next().expect("filler middles");
+    }
+    clock.advance(Duration::from_secs(61));
+    pipeline.run_next().expect("new flow middle");
+    pipeline.run_next().expect("new flow start");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+}
+
+#[test]
+fn fragments_survive_one_second_of_idle() {
+    let (first, second) = split_initial_pair("blocked.example");
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        quic_config("blocked.example", 3, 1),
+        FakePacketSource::new(vec![first, second]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+
+    pipeline.run_next().expect("start");
+    clock.advance(Duration::from_secs(1));
+    pipeline.run_next().expect("middle within the fragment ttl");
+
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_REASSEMBLED), 1);
+}
+
+#[test]
+fn the_original_datagram_is_never_mutated() {
+    let packet = quic_capture("blocked.example");
+    let original_bytes = packet.bytes.clone();
+    let original = packet.clone();
+    let (mut pipeline, _metrics) = pipeline_with(
+        quic_config("blocked.example", 3, 2),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    pipeline.run_next().expect("processed");
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.last(), Some(&original));
+    assert_eq!(sent.last().expect("original").bytes, original_bytes);
+}
+
+/// Decodes one IPv4 fragment and asserts that its header is independently valid.
+fn fragment_header(bytes: &[u8]) -> (u16, u16, u8, u8) {
+    assert_eq!(bytes[0] >> 4, 4, "fragment has an IPv4 header");
+    let header_len = usize::from(bytes[0] & 0x0f) * 4;
+    assert_eq!(header_len, 20, "fragments must not carry IP options");
+    let total_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+    assert_eq!(total_len, bytes.len(), "declared length matches the buffer");
+    assert_eq!(
+        sum16(&bytes[..header_len]),
+        u16::MAX,
+        "IPv4 header checksum verifies"
+    );
+    (
+        u16::from_be_bytes([bytes[4], bytes[5]]),
+        u16::from_be_bytes([bytes[6], bytes[7]]),
+        bytes[8],
+        bytes[9],
+    )
+}
+
+/// Reassembles two fragments by their own offset and more-fragments fields.
+fn reassemble_fragments(first: &[u8], second: &[u8]) -> Vec<u8> {
+    let (_, first_flags, _, first_protocol) = fragment_header(first);
+    let (_, second_flags, _, second_protocol) = fragment_header(second);
+    assert_eq!(
+        first_protocol, 17,
+        "the first fragment keeps the UDP header"
+    );
+    assert_eq!(second_protocol, 17);
+    assert_eq!(
+        first_flags & 0x2000,
+        0x2000,
+        "the first fragment has MF set"
+    );
+    assert_eq!(
+        first_flags & 0x1fff,
+        0,
+        "the first fragment starts at offset 0"
+    );
+    assert_eq!(
+        second_flags & 0x2000,
+        0,
+        "the second fragment is the last one"
+    );
+    let first_payload = &first[20..];
+    let second_payload = &second[20..];
+    let offset = usize::from(second_flags & 0x1fff) * 8;
+    assert_eq!(
+        offset,
+        first_payload.len(),
+        "the offset continues exactly where the first fragment ends"
+    );
+    let mut restored = vec![0u8; offset + second_payload.len()];
+    restored[..first_payload.len()].copy_from_slice(first_payload);
+    restored[offset..].copy_from_slice(second_payload);
+    restored
+}
+
+#[test]
+fn fragmentation_replaces_the_initial_with_two_fragments() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        fragmented_quic_config("blocked.example", 8),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    assert!(
+        matches!(
+            pipeline.run_next().expect("fragmentation is applied"),
+            PipelineStep::Injected(_)
+        ),
+        "two fragments replace the whole datagram"
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 3, "one fake and two fragments");
+    assert!(sent[0].addr.impostor, "the fake stays an impostor packet");
+    assert!(
+        sent.iter().all(|packet| packet.bytes != original.bytes),
+        "the whole original is never delivered"
+    );
+    assert!(!sent[1].addr.impostor, "fragments are real packets");
+    assert!(!sent[2].addr.impostor);
+
+    let (first_id, first_flags, first_ttl, _) = fragment_header(&sent[1].bytes);
+    let (second_id, second_flags, second_ttl, _) = fragment_header(&sent[2].bytes);
+    assert_ne!(first_id, 0, "the identification is non-zero");
+    assert_eq!(
+        first_id, second_id,
+        "both fragments share the identification"
+    );
+    assert_eq!(
+        first_flags & 0x4000,
+        0,
+        "the don't-fragment flag is cleared"
+    );
+    assert_eq!(second_flags & 0x4000, 0);
+    assert_eq!(first_ttl, original.bytes[8]);
+    assert_eq!(second_ttl, original.bytes[8]);
+    assert_eq!(first_flags & 0x1fff, 0);
+    assert_eq!(
+        usize::from(second_flags & 0x1fff) * 8,
+        16usize,
+        "the second fragment starts after the UDP header and eight payload bytes"
+    );
+    assert_eq!(
+        &sent[1].bytes[26..28],
+        &original.bytes[26..28],
+        "the UDP checksum is copied unchanged"
+    );
+    assert_eq!(
+        &sent[1].bytes[28..36],
+        &original.bytes[28..36],
+        "the first fragment carries the first eight payload bytes"
+    );
+    assert_eq!(
+        reassemble_fragments(&sent[1].bytes, &sent[2].bytes),
+        original.bytes[20..].to_vec(),
+        "the fragments reassemble into the captured transport bytes"
+    );
+
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_INITIAL), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 1);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 0);
+}
+
+#[test]
+fn a_failed_split_delivers_the_whole_original_exactly_once() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    // The Initial payload is 1200 bytes, so 1400 cannot split it.
+    let (mut pipeline, metrics) = pipeline_with(
+        fragmented_quic_config("blocked.example", 1400),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("a failed split falls back"),
+        PipelineStep::Forwarded(original.clone())
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 2, "one fake and the whole original");
+    assert_eq!(sent.iter().filter(|packet| **packet == original).count(), 1);
+    assert_eq!(
+        sent.last(),
+        Some(&original),
+        "the original is delivered unchanged and last"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 1);
+}
+
+#[test]
+fn a_rejected_second_fragment_is_not_retried_as_the_whole_original() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    // The fake is send #1, the first fragment #2, the second fragment #3.
+    let (mut pipeline, metrics) = pipeline_with(
+        fragmented_quic_config("blocked.example", 8),
+        packet,
+        FakePacketSink::failing_after(2),
+    );
+
+    match pipeline.run_next() {
+        Err(PipelineError::Sink { delivery, .. }) => {
+            assert_eq!(
+                delivery,
+                SinkDelivery::Partial(1),
+                "the first fragment was already delivered"
+            );
+        }
+        other => panic!("expected a partial sink failure, got {other:?}"),
+    }
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 2, "the fake and the first fragment went out");
+    assert!(sent[0].addr.impostor);
+    assert!(!sent[1].addr.impostor);
+    assert!(
+        sent.iter().all(|packet| packet.bytes != original.bytes),
+        "the whole original is not retried after a partial delivery"
+    );
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 1);
+}
+
+#[test]
+fn fragmentation_leaves_non_initial_udp_direct() {
+    let packet = udp_packet(QUIC_PORT, &[0xde_u8; 1200]);
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        fragmented_quic_config("blocked.example", 8),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("garbage UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[original]);
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+}
+
+#[test]
+fn fragmentation_does_not_touch_tcp_traffic() {
+    // IPv4/TCP SYN: 192.0.2.10:51515 -> 93.184.216.34:443, TTL 64.
+    const TCP_SYN: [u8; 40] = [
+        0x45, 0x00, 0x00, 0x28, 0x12, 0x34, 0x40, 0x00, 0x40, 0x06, 0x30, 0xb7, 0xc0, 0x00, 0x02,
+        0x0a, 0x5d, 0xb8, 0xd8, 0x22, 0xc9, 0x3b, 0x01, 0xbb, 0x11, 0x22, 0x33, 0x44, 0x00, 0x00,
+        0x00, 0x00, 0x50, 0x02, 0xfa, 0xf0, 0xad, 0xaf, 0x00, 0x00,
+    ];
+    let packet = PacketRecord::new(TCP_SYN.to_vec(), PacketAddr::outbound());
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        fragmented_quic_config("blocked.example", 8),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("TCP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[original]);
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+}
+
+#[test]
+fn a_rejected_first_fragment_delivers_the_whole_original() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        fragmented_quic_config("blocked.example", 8),
+        packet,
+        FakePacketSink::failing_after(1),
+    );
+
+    assert_eq!(
+        pipeline
+            .run_next()
+            .expect("rejected first fragment falls back"),
+        PipelineStep::Forwarded(original.clone())
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 2, "fake and whole original");
+    assert!(sent[0].addr.impostor, "the fake was delivered");
+    assert_eq!(
+        sent[1], original,
+        "the whole original is delivered unchanged"
+    );
+    assert_eq!(
+        sent.iter().filter(|packet| **packet == original).count(),
+        1,
+        "original delivered exactly once"
+    );
+
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_TRANSFORMED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+}
+
+#[test]
+fn a_not_allowed_initial_is_not_fragmented() {
+    let packet = quic_capture("blocked.example");
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(
+        fragmented_quic_config("other.example", 8),
+        packet,
+        FakePacketSink::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("not-allowed UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 1, "only the original is delivered");
+    assert_eq!(sent, &[original]);
+    assert_eq!(
+        sent.iter().filter(|packet| packet.addr.impostor).count(),
+        0,
+        "no fakes are sent"
+    );
+
+    assert_eq!(metrics.counter(METRIC_UDP_FRAGMENTED), 0);
+    assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+}

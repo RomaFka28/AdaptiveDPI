@@ -15,13 +15,14 @@ pub mod flow_table;
 pub mod metric_names;
 pub mod pipeline;
 pub mod resolver;
+pub mod rules;
 pub mod scoring;
 pub mod selection;
 pub mod testing;
 pub mod traits;
 
 pub use breaker::{
-    Breaker, BreakerConfig, CircuitBreaker, SwitchBudget, DEFAULT_BREAKER_COOLDOWN,
+    Breaker, BreakerConfig, CircuitBreaker, ProbeBudget, SwitchBudget, DEFAULT_BREAKER_COOLDOWN,
     DEFAULT_BREAKER_FAILURES, DEFAULT_BREAKER_WINDOW, DEFAULT_MAX_SWITCHES_PER_HOUR,
     DEFAULT_PROBE_TIMEOUT, DEFAULT_SWITCH_WINDOW,
 };
@@ -30,8 +31,8 @@ pub use classify::{
     DomainMatch, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
 pub use decision::{
-    PipelineConfig, PipelineStep, DEFAULT_HANDSHAKE_CAPACITY, MAX_FLOW_CAPACITY,
-    MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL,
+    PipelineConfig, PipelineStep, QuicPipelineConfig, DEFAULT_HANDSHAKE_CAPACITY, MAX_DATA_PACKETS,
+    MAX_FLOW_CAPACITY, MAX_HANDSHAKE_CAPACITY, MIN_FLOW_TTL,
 };
 pub use domain_state::DomainState;
 pub use flow_table::{
@@ -43,16 +44,18 @@ pub use metric_names::{
 };
 pub use pipeline::{Pipeline, PipelineError, SinkDelivery};
 pub use resolver::InMemoryResolver;
+pub use rules::{DomainExclusion, RuleCandidates, RuleIndex, RuleKey, SuffixRule};
 pub use scoring::{
     AttemptOutcome, StrategyScore, LATENCY_BUDGET, LATENCY_PENALTY_WEIGHT, MIN_SCORE_SAMPLES,
     WILSON_Z,
 };
 pub use selection::{
-    DomainSelection, SelectionPolicy, SelectionRuntime, SelectionStatus, Selector,
+    DomainSelection, ProbeOutcome, SelectionPolicy, SelectionRuntime, SelectionStatus, Selector,
     SelectorController, SwitchReason, DEFAULT_DOMAIN_CAPACITY, DEFAULT_DOMAIN_TTL,
-    DEFAULT_HYSTERESIS, DEFAULT_MIN_DWELL,
+    DEFAULT_HYSTERESIS, DEFAULT_MAX_PROBES_PER_DOMAIN_PER_HOUR, DEFAULT_MIN_DWELL,
+    MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
 pub use traits::{
-    Clock, ConfigStore, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics,
-    MetricsDebug, PacketSink, PacketSource, ProbeToken,
+    Clock, ConfigStore, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome,
+    IpFlowDecision, Metrics, MetricsDebug, PacketSink, PacketSource, ProbeToken,
 };
