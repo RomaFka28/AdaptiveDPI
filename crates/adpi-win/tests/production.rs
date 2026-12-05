@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use adpi_config::{validate_bundle, ConfigBundle};
+use adpi_config::{validate_bundle, ConfigBundle, RuleAction};
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
 use adpi_core::{PacketSink, PacketSource, Pipeline, PipelineStep};
@@ -3093,6 +3093,23 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
                 rule.pattern
             );
         }
+    }
+
+    // A rule flipped to exclude, or a stray exclusion, silently turns the
+    // bypass off; validation accepts both, so pin them here.
+    for rule in &bundle.domains {
+        assert_eq!(
+            rule.action,
+            RuleAction::Allow,
+            "config/domains.toml: {} must stay an allow rule",
+            rule.pattern
+        );
+        assert!(
+            rule.exclusions.is_empty(),
+            "config/domains.toml: {} must not exclude anything, got {:?}",
+            rule.pattern,
+            rule.exclusions
+        );
     }
 
     // The allowlist itself is part of the contract: a new pattern must be
