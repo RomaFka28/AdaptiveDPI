@@ -217,7 +217,7 @@ extern "C" fn mock_open(filter: *const c_char, layer: Layer, priority: i16, flag
             .to_string_lossy()
             .into_owned()
     };
-    let narrow = filter.contains("PayloadLength");
+    let narrow = filter.contains("tcp.PayloadLength");
     let mut state = mock();
     state.events.push(Event::Open {
         layer,

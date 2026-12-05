@@ -691,11 +691,11 @@ impl WindowsPacketSource {
         let (filter, channel) = match open_channel(ffi, &narrow, config, metrics.clone()) {
             Ok(channel) => (narrow, channel),
             Err(DivertError::Open { code }) => {
-                // A driver that rejects the narrowed predicate must not leave
-                // the product without capture: retry with the legacy filter
-                // that shipped before M7. The fallback is observable through
-                // filter(), so status keeps telling the truth about what the
-                // handle actually captures.
+                // Any open failure is retried once with the legacy filter that
+                // shipped before M7: a rejected predicate must not leave the
+                // product without capture. filter() returns the filter that
+                // was actually passed to the driver, for diagnostics and
+                // tests; the fallback itself is not otherwise reported.
                 let legacy = build_legacy_filter(config);
                 if legacy == narrow {
                     return Err(DivertError::Open { code });
