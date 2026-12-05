@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use adpi_core::metric_names::STRATEGY_SWITCH_METRIC;
+use adpi_core::selection::SELECTION_STATUS_MAX_STRATEGIES;
 use adpi_core::testing::FakeMetrics;
 use adpi_core::{
     AttemptOutcome, Breaker, BreakerConfig, CircuitBreaker, Controller, DomainState, MetricsDebug,
@@ -2973,5 +2974,68 @@ fn an_earlier_ip_decision_does_not_rewind_the_controller_clock() {
         state.last_seen(),
         Duration::from_secs(10),
         "decide() must use the monotonic controller clock, not the earlier IP time"
+    );
+}
+#[test]
+fn selection_status_reports_per_strategy_success_and_latency() {
+    let example = domain("metrics.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    let mut selector = Selector::new(SelectionPolicy::default());
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    selector.record_success(&example, &candidates[0], millis(20), Duration::from_secs(1));
+    selector.record_success(&example, &candidates[0], millis(30), Duration::from_secs(2));
+    selector.record_failure(&example, &candidates[1], millis(10), Duration::from_secs(2));
+
+    let status = selector.selection_status(false);
+    let row = status
+        .domains
+        .iter()
+        .find(|row| row.domain.as_str() == "metrics.example")
+        .expect("domain row");
+    assert!(!row.strategies_truncated);
+    assert_eq!(row.strategies.len(), 2, "both candidates stay visible");
+
+    let split = row
+        .strategies
+        .iter()
+        .find(|entry| entry.strategy.as_str() == "tcp_split")
+        .expect("successful strategy");
+    assert_eq!((split.attempts, split.successes), (2, 2));
+    assert_eq!(split.success_ppm, Some(1_000_000));
+    assert!(split.ttfb_micros.is_some_and(|micros| micros > 0));
+
+    let fake = row
+        .strategies
+        .iter()
+        .find(|entry| entry.strategy.as_str() == "fake_tls")
+        .expect("failed strategy");
+    assert_eq!((fake.attempts, fake.successes), (1, 0));
+    assert_eq!(fake.success_ppm, Some(0));
+    assert!(fake.ttfb_micros.is_some());
+}
+
+#[test]
+fn selection_status_truncates_the_strategy_list_per_domain() {
+    let example = domain("many-strategies.example");
+    let candidates: Vec<StrategyId> = (0..10)
+        .map(|index| strategy(&format!("s{index}")))
+        .collect();
+    let mut selector = Selector::new(SelectionPolicy::default());
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    for candidate in &candidates {
+        selector.record_success(&example, candidate, millis(5), Duration::from_secs(1));
+    }
+
+    let status = selector.selection_status(false);
+    let row = status
+        .domains
+        .iter()
+        .find(|row| row.domain.as_str() == "many-strategies.example")
+        .expect("domain row");
+    assert_eq!(row.strategies.len(), SELECTION_STATUS_MAX_STRATEGIES);
+    assert!(
+        row.strategies_truncated,
+        "the omitted candidates are reported"
     );
 }

@@ -341,6 +341,8 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
                 remaining_seconds: 40,
             }],
             last_probe_outcome: "failure".to_owned(),
+            strategies: Vec::new(),
+            strategies_truncated: false,
         }],
     );
 
@@ -867,6 +869,8 @@ fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
                 probe_budget_remaining: 12,
                 quarantined: Vec::new(),
                 last_probe_outcome: "none".to_owned(),
+                strategies: Vec::new(),
+                strategies_truncated: false,
             })
             .collect::<Vec<_>>();
         *control

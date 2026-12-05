@@ -286,6 +286,18 @@ impl DataPathStatus for DataPathControl {
                         })
                         .collect(),
                     last_probe_outcome: domain.last_probe_outcome.label().to_owned(),
+                    strategies: domain
+                        .strategies
+                        .into_iter()
+                        .map(|entry| StrategySelectionView {
+                            strategy: entry.strategy.as_str().to_owned(),
+                            attempts: entry.attempts,
+                            successes: entry.successes,
+                            success_ppm: entry.success_ppm,
+                            ttfb_micros: entry.ttfb_micros,
+                        })
+                        .collect(),
+                    strategies_truncated: domain.strategies_truncated,
                 })
                 .collect(),
         ))
@@ -800,6 +812,25 @@ pub struct DomainSelectionView {
     pub quarantined: Vec<QuarantinedStrategyView>,
     /// Machine label of the last domain probe verdict.
     pub last_probe_outcome: String,
+    /// Per-strategy handshake counters, bounded by the core snapshot.
+    pub strategies: Vec<StrategySelectionView>,
+    /// True when the per-domain strategy list was truncated.
+    pub strategies_truncated: bool,
+}
+
+/// Handshake counters for one strategy of one domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrategySelectionView {
+    /// Strategy id.
+    pub strategy: String,
+    /// Recorded handshake attempts.
+    pub attempts: u64,
+    /// Successful handshake attempts.
+    pub successes: u64,
+    /// Success rate in parts-per-million; None before the first attempt.
+    pub success_ppm: Option<u32>,
+    /// EWMA handshake latency in microseconds; None before the first attempt.
+    pub ttfb_micros: Option<u64>,
 }
 
 /// One quarantined strategy and the remaining cooldown in whole seconds.
@@ -845,6 +876,11 @@ impl SelectionView {
                     .iter()
                     .map(|entry| entry.strategy.len() + 48)
                     .sum::<usize>()
+                + domain
+                    .strategies
+                    .iter()
+                    .map(|entry| entry.strategy.len() + 64)
+                    .sum::<usize>()
                 + 96;
             if kept.len() >= SELECTION_STATUS_MAX_DOMAINS
                 || used.saturating_add(cost) > SELECTION_STATUS_MAX_BYTES
@@ -883,6 +919,18 @@ impl SelectionView {
                         }))
                         .collect::<Vec<_>>(),
                     "last_probe_outcome": domain.last_probe_outcome,
+                    "strategies": domain
+                        .strategies
+                        .iter()
+                        .map(|entry| json!({
+                            "strategy": entry.strategy,
+                            "attempts": entry.attempts,
+                            "successes": entry.successes,
+                            "success_ppm": entry.success_ppm,
+                            "ttfb_micros": entry.ttfb_micros,
+                        }))
+                        .collect::<Vec<_>>(),
+                    "strategies_truncated": domain.strategies_truncated,
                 }))
                 .collect::<Vec<_>>(),
             "total_domains": self.total_domains,
@@ -2227,6 +2275,8 @@ mod tests {
                 probe_budget_remaining: 12,
                 quarantined: Vec::new(),
                 last_probe_outcome: "none".to_owned(),
+                strategies: Vec::new(),
+                strategies_truncated: false,
             }],
         )
         .summary_json();
@@ -2238,5 +2288,43 @@ mod tests {
             "an intentionally empty confirmation list is not truncation"
         );
         assert_eq!(populated["details_omitted"], json!(true));
+    }
+
+    #[test]
+    fn selection_json_includes_per_strategy_counters() {
+        let view = SelectionView::new(
+            false,
+            vec![DomainSelectionView {
+                domain: "example.com".to_owned(),
+                ipv4: None,
+                active_strategy: Some("tls_split".to_owned()),
+                last_switch_reason: None,
+                switches: 0,
+                probe_attempts: 0,
+                probe_budget_remaining: 12,
+                quarantined: Vec::new(),
+                last_probe_outcome: "none".to_owned(),
+                strategies: vec![super::StrategySelectionView {
+                    strategy: "tls_split".to_owned(),
+                    attempts: 4,
+                    successes: 3,
+                    success_ppm: Some(750_000),
+                    ttfb_micros: Some(12_500),
+                }],
+                strategies_truncated: true,
+            }],
+        );
+        let value = view.to_json();
+        assert_eq!(value["domains"][0]["strategies_truncated"], json!(true));
+        assert_eq!(
+            value["domains"][0]["strategies"][0],
+            json!({
+                "strategy": "tls_split",
+                "attempts": 4,
+                "successes": 3,
+                "success_ppm": 750_000,
+                "ttfb_micros": 12_500,
+            })
+        );
     }
 }

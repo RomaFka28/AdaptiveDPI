@@ -16,7 +16,7 @@ use adpi_model::{Decision, DomainName, StrategyId};
 use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, ProbeBudget, SwitchBudget};
 use crate::rules::RuleKey;
 use crate::scoring::{AttemptOutcome, StrategyScore};
-use crate::selection::{ProbeOutcome, SelectionPolicy, SwitchReason};
+use crate::selection::{ProbeOutcome, SelectionPolicy, StrategySelection, SwitchReason};
 use crate::traits::ProbeToken;
 
 /// Проба, которой владеет конкретный поток.
@@ -318,6 +318,35 @@ impl DomainState {
             // stale and must not be reported for the new strategy.
             self.last_switch_reason = None;
         }
+    }
+
+    /// Возвращает счётчики стратегий для status и флаг усечения.
+    ///
+    /// История намеренно переживает смену активной стратегии и config apply:
+    /// счётчики нужны, чтобы видеть деградацию до жалобы пользователя. Ошибки
+    /// доступа к метрикам здесь невозможны: это диагностическое чтение.
+    #[must_use]
+    pub fn strategy_metrics(&self, limit: usize) -> (Vec<StrategySelection>, bool) {
+        let total = self.scores.len();
+        let mut strategies = Vec::with_capacity(total.min(limit));
+        for (strategy, score) in self.scores.iter().take(limit) {
+            let attempts = score.attempts();
+            let successes = score.successes();
+            let success_ppm = (attempts > 0).then(|| {
+                u32::try_from(successes.saturating_mul(1_000_000) / attempts).unwrap_or(u32::MAX)
+            });
+            let ttfb_micros = (attempts > 0)
+                .then(|| u64::try_from(score.ewma_latency().as_micros()).unwrap_or(u64::MAX));
+            strategies.push(StrategySelection {
+                strategy: strategy.clone(),
+                attempts,
+                successes,
+                success_ppm,
+                ttfb_micros,
+            });
+        }
+        let truncated = total > strategies.len();
+        (strategies, truncated)
     }
 
     /// Учитывает исход попытки и сообщает, открылся ли breaker этим вызовом.

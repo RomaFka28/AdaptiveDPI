@@ -191,7 +191,32 @@ pub struct DomainSelection {
     pub quarantined: Vec<(StrategyId, Duration)>,
     /// Вердикт последней доменной пробы.
     pub last_probe_outcome: ProbeOutcome,
+    /// Накопленные счётчики по кандидатам, отсортированные по strategy id.
+    pub strategies: Vec<StrategySelection>,
+    /// True, когда список strategies ограничен для status.
+    pub strategies_truncated: bool,
 }
+
+/// Счётчики одной стратегии домена для status/doctor.
+///
+/// Имена доменов в телеметрию не попадают: запись существует только внутри
+/// снимка выбора, который и так содержит домен.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrategySelection {
+    /// Идентификатор стратегии.
+    pub strategy: StrategyId,
+    /// Число учтённых handshake-попыток.
+    pub attempts: u64,
+    /// Число успешных попыток.
+    pub successes: u64,
+    /// Успешность в parts-per-million; None, пока попыток не было.
+    pub success_ppm: Option<u32>,
+    /// EWMA задержки handshake в микросекундах; None без попыток.
+    pub ttfb_micros: Option<u64>,
+}
+
+/// Максимум стратегий одного домена в status.
+pub const SELECTION_STATUS_MAX_STRATEGIES: usize = 8;
 
 /// Снимок адаптивного выбора для status/doctor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -222,6 +247,8 @@ struct StatusMarker {
     probe_budget_remaining: u32,
     last_probe_outcome: ProbeOutcome,
     quarantined: Vec<(StrategyId, u64)>,
+    strategies: Vec<StrategySelection>,
+    strategies_truncated: bool,
 }
 
 /// Потокобезопасный снимок выбора, разделяемый data path и control plane.
@@ -483,6 +510,8 @@ impl Selector {
     /// Возвращает маркер status-полей домена, не копируя остаток cooldown.
     fn status_marker(&self, key: &RuleKey, now: Duration) -> Option<StatusMarker> {
         let state = self.domains.get(key)?;
+        let (strategies, strategies_truncated) =
+            state.strategy_metrics(SELECTION_STATUS_MAX_STRATEGIES);
         Some(StatusMarker {
             probe_attempts: state.probe_attempts(now),
             probe_budget_remaining: state.probe_budget_remaining(now),
@@ -492,6 +521,8 @@ impl Selector {
                 .into_iter()
                 .map(|(strategy, remaining)| (strategy, remaining.as_secs()))
                 .collect(),
+            strategies,
+            strategies_truncated,
         })
     }
 
@@ -538,16 +569,22 @@ impl Selector {
             domains: self
                 .domains
                 .iter()
-                .map(|(key, state)| DomainSelection {
-                    domain: key.display_domain(),
-                    ipv4: key.as_ipv4(),
-                    active_strategy: state.current().cloned(),
-                    last_switch_reason: state.last_switch_reason(),
-                    switches: state.switches(),
-                    probe_attempts: state.probe_attempts(now),
-                    probe_budget_remaining: state.probe_budget_remaining(now),
-                    quarantined: state.quarantined(now),
-                    last_probe_outcome: state.last_probe_outcome(),
+                .map(|(key, state)| {
+                    let (strategies, strategies_truncated) =
+                        state.strategy_metrics(SELECTION_STATUS_MAX_STRATEGIES);
+                    DomainSelection {
+                        domain: key.display_domain(),
+                        ipv4: key.as_ipv4(),
+                        active_strategy: state.current().cloned(),
+                        last_switch_reason: state.last_switch_reason(),
+                        switches: state.switches(),
+                        probe_attempts: state.probe_attempts(now),
+                        probe_budget_remaining: state.probe_budget_remaining(now),
+                        quarantined: state.quarantined(now),
+                        last_probe_outcome: state.last_probe_outcome(),
+                        strategies,
+                        strategies_truncated,
+                    }
                 })
                 .collect(),
         }
