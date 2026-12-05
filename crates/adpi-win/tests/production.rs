@@ -2953,6 +2953,19 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
         "media.discordapp.net",
     ];
 
+    // Subdomain rules added after the live run; the one exact host is listed
+    // with the wildcards because it must keep the same ordered profile.
+    const ORDERED_SUBDOMAINS: [&str; 8] = [
+        "*.x.com",
+        "*.twimg.com",
+        "*.discord.com",
+        "remote-auth-gateway.discord.gg",
+        "*.discord.gg",
+        "*.discordapp.com",
+        "*.discordapp.net",
+        "*.discord.media",
+    ];
+
     let config_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
     let bundle = ConfigBundle::load(&config_dir).expect("the shipped config loads");
     validate_bundle(&bundle).expect("the shipped config validates");
@@ -3018,6 +3031,24 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
                 .iter()
                 .map(|id| id.as_str())
                 .collect::<Vec<_>>()
+        );
+    }
+
+    for pattern in ORDERED_SUBDOMAINS {
+        let rule = bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        let candidates: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert_eq!(
+            candidates.as_slice(),
+            ["tls_split", "tls_fake_sni"],
+            "config/domains.toml: {pattern} must keep the ordered split first, got {candidates:?}"
         );
     }
 
