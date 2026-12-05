@@ -335,6 +335,8 @@ pub enum ConfigProblem {
     MissingStrategyCandidates,
     /// Шаблон домена недопустим.
     InvalidPattern,
+    /// Шаблон домена объявлен дважды.
+    DuplicatePattern,
     /// Идентификатор стратегии отсутствует в реестре схем.
     UnknownStrategyId,
     /// Обязательный параметр стратегии отсутствует.
@@ -372,6 +374,7 @@ impl ConfigProblem {
             Self::InvalidStrategyId => "invalid_strategy_id",
             Self::MissingStrategyCandidates => "missing_strategy_candidates",
             Self::InvalidPattern => "invalid_pattern",
+            Self::DuplicatePattern => "duplicate_pattern",
             Self::UnknownStrategyId => "unknown_strategy_id",
             Self::MissingStrategyParameter => "missing_strategy_parameter",
             Self::UnknownStrategyParameter => "unknown_strategy_parameter",
@@ -1023,6 +1026,7 @@ fn validation_problems(issues: &[ValidationIssue]) -> Vec<ConfigProblem> {
             ValidationCode::InvalidStrategyId => ConfigProblem::InvalidStrategyId,
             ValidationCode::MissingStrategyCandidates => ConfigProblem::MissingStrategyCandidates,
             ValidationCode::InvalidPattern => ConfigProblem::InvalidPattern,
+            ValidationCode::DuplicatePattern => ConfigProblem::DuplicatePattern,
             ValidationCode::UnknownStrategyId => ConfigProblem::UnknownStrategyId,
             ValidationCode::MissingStrategyParameter => ConfigProblem::MissingStrategyParameter,
             ValidationCode::UnknownStrategyParameter => ConfigProblem::UnknownStrategyParameter,

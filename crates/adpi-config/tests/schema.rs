@@ -607,6 +607,24 @@ fn duplicate_strategy_ids_are_rejected() {
 }
 
 #[test]
+fn duplicate_domain_patterns_are_rejected() {
+    let domains = format!(
+        "{DOMAINS}\n[[rules]]\npattern = \"discord.com\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n"
+    );
+    let bundle = parse(SERVICE, &domains, STRATEGIES);
+    let error = validate_bundle(&bundle).unwrap_err();
+    assert_issue(
+        &error,
+        ValidationCode::DuplicatePattern,
+        "domains[3].pattern",
+    );
+    assert!(
+        error.to_string().contains("discord.com"),
+        "duplicate error must name the pattern, got {error}"
+    );
+}
+
+#[test]
 fn malformed_domain_patterns_are_rejected() {
     for pattern in [
         "exa mple.com",

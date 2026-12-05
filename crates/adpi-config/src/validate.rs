@@ -48,6 +48,8 @@ pub enum ValidationCode {
     MissingStrategyCandidates,
     /// A domain pattern is not a valid exact domain or wildcard suffix.
     InvalidPattern,
+    /// Two domain rules share one pattern.
+    DuplicatePattern,
     /// A strategy identifier has no registered parameter schema.
     UnknownStrategyId,
     /// A required parameter is absent from a strategy profile.
@@ -1563,7 +1565,16 @@ fn validate_domains(
         .collect();
 
     let mut allow_rules = 0_usize;
+    let mut seen_patterns: BTreeSet<&str> = BTreeSet::new();
     for (index, rule) in domains.iter().enumerate() {
+        if !seen_patterns.insert(rule.pattern.as_str()) {
+            push(
+                issues,
+                ValidationCode::DuplicatePattern,
+                format!("domains[{index}].pattern"),
+                format!("rule pattern {:?} is declared more than once", rule.pattern),
+            );
+        }
         if !valid_rule_pattern(&rule.pattern) {
             push(
                 issues,

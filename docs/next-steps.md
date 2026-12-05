@@ -27,6 +27,10 @@ release-notes/checklist, runbooks, installer README, `docs/status.md`; удал�
 Приёмка: `config validate` возвращает ошибку с именем паттерна; shipped-конфиг
 по-прежнему valid.
 
+**Статус (2026-12-05):** выполнено. `ValidationCode::DuplicatePattern`,
+поле `domains[N].pattern`, маппинг `doctor` → `duplicate_pattern`, тест
+`duplicate_domain_patterns_are_rejected`; pin-тест 27 правил зелёный.
+
 ## 3. Отложенные minor'ы M8 (C)
 
 Список: TFO SYN+payload уходит в hold; `flushed` растёт на штатном Direct;
