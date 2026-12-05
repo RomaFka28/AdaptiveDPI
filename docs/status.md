@@ -47,11 +47,16 @@
 - GitHub: не фильтруется, оставлен на `tls_split`.
 - Отдельные свежие видео YouTube зависают на SABR-потоке; воспроизводится и без
   обхода — к пакетному обходу не относится.
+- Повторный прогон на сборке `3ea155f` (после TFO/flushed/options/randomize/
+  status): x.com — лента (7 articles), discord.com — форма входа и QR,
+  YouTube — видео играет (readyState 4); `fail_open=0`, `queue_drops=0`,
+  `released>0`, `flushed` отсутствует (0), вкладки закрыты.
 
 ## Проверки и гейты
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace --locked` — зелёные при остановленной службе.
+  `cargo test --workspace --locked` — зелёные при остановленной службе
+  (2026-12-05, после коммитов до `3ea155f`).
 - GitHub CI на PR #6 и на main: fmt, clippy, MSRV 1.83, test, live-mode, build
   gnu/msvc — зелёные.
 - Ревью: A (тесты/доки) и B (конфиг без поведения) — один Hy4 по дельте;
