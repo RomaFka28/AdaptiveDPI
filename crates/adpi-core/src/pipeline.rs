@@ -1820,8 +1820,8 @@ where
     /// Отдаёт не больше одного пакета из внутренней FIFO.
     ///
     /// None означает пустую очередь: вызывающий читает источник. Ошибка sink
-    /// прерывает вызов, но уже снятый пакет не возвращается в очередь, чтобы
-    /// не отправить его дважды.
+    /// прерывает вызов, но снятый пакет возвращается в голову FIFO и будет
+    /// доставлен при следующем вызове — ровно один раз.
     fn drain_pending(
         &mut self,
     ) -> Result<Option<PipelineStep>, PipelineError<Source::Error, Sink::Error>> {
@@ -2835,6 +2835,12 @@ where
         if classified {
             return;
         }
+        // Control-сегмент не может стать частью удержанного ClientHello: не
+        // создаём для него tracked-запись, иначе она до flow TTL занимает слот
+        // и считается abandoned, хотя удержания не было.
+        if flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST) != 0 {
+            return;
+        }
 
         let should_track = if offset == 0 {
             matches!(segment, SegmentOutcome::Incomplete)
@@ -3404,8 +3410,6 @@ fn held_release_plan(
             }
             // Опции остаются на первом выданном сегменте. При disorder порядок
             // выдачи обратный, поэтому это последняя логическая часть.
-            // Опции остаются на первом выданном сегменте. При disorder порядок
-            // выдачи обратный, поэтому это последняя логическая часть.
             let keep_options = if disorder {
                 piece_end == payload.len()
             } else {
@@ -3654,6 +3658,10 @@ mod tests {
         assert!(
             !pipeline.has_held_flows(),
             "a TFO SYN must not keep a held flight"
+        );
+        assert!(
+            pipeline.segmented_client_hellos.is_empty(),
+            "a TFO SYN must not create a tracked reassembly entry"
         );
     }
 
