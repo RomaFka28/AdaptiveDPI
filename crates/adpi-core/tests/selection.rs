@@ -3039,3 +3039,51 @@ fn selection_status_truncates_the_strategy_list_per_domain() {
         "the omitted candidates are reported"
     );
 }
+#[test]
+fn strategy_counters_survive_an_adaptive_switch() {
+    let example = domain("switch-metrics.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    let unused = strategy("unused");
+    let mut selector = Selector::new(SelectionPolicy::default());
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+    for _ in 0..20 {
+        selector.record_success(&example, &candidates[0], millis(10), Duration::ZERO);
+        selector.record_success(&example, &candidates[1], millis(1), Duration::ZERO);
+    }
+
+    assert_eq!(
+        selector.decide(&flow(400), &example, &candidates, Duration::from_secs(60)),
+        Decision::Apply(candidates[1].clone()),
+        "the lower latency switches the active strategy"
+    );
+
+    selector.ensure_domain(
+        &example,
+        &[candidates[0].clone(), candidates[1].clone(), unused.clone()],
+        Duration::from_secs(60),
+    );
+    let status = selector.selection_status(false);
+    let row = status
+        .domains
+        .iter()
+        .find(|row| row.domain.as_str() == "switch-metrics.example")
+        .expect("domain row");
+    assert_eq!(row.active_strategy.as_ref(), Some(&candidates[1]));
+    assert_eq!(row.strategies.len(), 3);
+    for id in [&candidates[0], &candidates[1]] {
+        let entry = row
+            .strategies
+            .iter()
+            .find(|entry| &entry.strategy == id)
+            .expect("recorded strategy");
+        assert_eq!((entry.attempts, entry.successes), (20, 20));
+    }
+    let unused = row
+        .strategies
+        .iter()
+        .find(|entry| entry.strategy == unused)
+        .expect("untouched strategy");
+    assert_eq!(unused.attempts, 0);
+    assert_eq!(unused.success_ppm, None);
+    assert_eq!(unused.ttfb_micros, None);
+}

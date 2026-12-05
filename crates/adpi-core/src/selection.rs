@@ -247,8 +247,6 @@ struct StatusMarker {
     probe_budget_remaining: u32,
     last_probe_outcome: ProbeOutcome,
     quarantined: Vec<(StrategyId, u64)>,
-    strategies: Vec<StrategySelection>,
-    strategies_truncated: bool,
 }
 
 /// Потокобезопасный снимок выбора, разделяемый data path и control plane.
@@ -510,8 +508,6 @@ impl Selector {
     /// Возвращает маркер status-полей домена, не копируя остаток cooldown.
     fn status_marker(&self, key: &RuleKey, now: Duration) -> Option<StatusMarker> {
         let state = self.domains.get(key)?;
-        let (strategies, strategies_truncated) =
-            state.strategy_metrics(SELECTION_STATUS_MAX_STRATEGIES);
         Some(StatusMarker {
             probe_attempts: state.probe_attempts(now),
             probe_budget_remaining: state.probe_budget_remaining(now),
@@ -521,8 +517,6 @@ impl Selector {
                 .into_iter()
                 .map(|(strategy, remaining)| (strategy, remaining.as_secs()))
                 .collect(),
-            strategies,
-            strategies_truncated,
         })
     }
 
@@ -1120,13 +1114,16 @@ impl Selector {
         // вызывающего и не должен расти в карте состояний.
         let before_status = self.status_marker(key, self.last_now);
         self.last_now = self.last_now.max(now);
+        let mut score_updated = false;
         if let Some(state) = self.domains.get_mut(key) {
             if state.score(strategy).is_some() {
                 state.observe(strategy, AttemptOutcome::Success, latency, now);
+                score_updated = true;
             }
             state.touch(now);
         }
-        if self.take_due_status_event() || self.status_changed(key, &before_status) {
+        if score_updated || self.take_due_status_event() || self.status_changed(key, &before_status)
+        {
             self.bump_status_generation();
         }
 
@@ -1200,8 +1197,10 @@ impl Selector {
     ) {
         let before_status = self.status_marker(key, self.last_now);
         self.last_now = self.last_now.max(now);
+        let mut score_updated = false;
         if let Some(state) = self.domains.get_mut(key) {
             if state.score(strategy).is_some() {
+                score_updated = true;
                 let attempt = if outcome.is_success() {
                     AttemptOutcome::Success
                 } else {
@@ -1223,7 +1222,8 @@ impl Selector {
             }
             state.touch(now);
         }
-        if self.take_due_status_event() || self.status_changed(key, &before_status) {
+        if score_updated || self.take_due_status_event() || self.status_changed(key, &before_status)
+        {
             self.bump_status_generation();
         }
 
@@ -1244,13 +1244,16 @@ impl Selector {
     ) {
         let before_status = self.status_marker(key, self.last_now);
         self.last_now = self.last_now.max(now);
+        let mut score_updated = false;
         if let Some(state) = self.domains.get_mut(key) {
             if state.score(strategy).is_some() {
                 let _ = state.observe(strategy, AttemptOutcome::Failure, latency, now);
+                score_updated = true;
             }
             state.touch(now);
         }
-        if self.take_due_status_event() || self.status_changed(key, &before_status) {
+        if score_updated || self.take_due_status_event() || self.status_changed(key, &before_status)
+        {
             self.bump_status_generation();
         }
 

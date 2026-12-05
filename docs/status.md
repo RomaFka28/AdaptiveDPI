@@ -77,8 +77,10 @@
 
 Status/selection отдаёт по каждому домену `strategies[]`: `attempts`,
 `successes`, `success_ppm`, `ttfb_micros` (EWMA handshake-задержки) и
-`strategies_truncated` (не более 8 стратегий на домен). Счётчики копятся только
-при включённом auto-switch и переживают смену стратегии.
+`strategies_truncated` (не более 8 стратегий на домен). В production-пути
+исходы пишутся только при включённом auto-switch (SelectorController гейтит);
+прямые вызовы `Selector::record_success/record_failure` пишут всегда. Счётчики
+переживают смену стратегии.
 
 Minor'ы M8 закрыты: TFO SYN+payload не удерживается; `flushed` считает только
 fail-open флаш; `count_fail_open` учитывает исход после фактической доставки;

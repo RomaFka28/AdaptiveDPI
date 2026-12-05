@@ -17,7 +17,9 @@ use std::time::Duration;
 use adpi_config::{FileConfigStore, SystemClock};
 use adpi_ipc::{Command, ConfigCommand, Request, MAX_FRAME_SIZE, PROTOCOL_VERSION};
 use adpi_service::app::dispatch;
-use adpi_service::app::{DomainSelectionView, QuarantinedStrategyView, SelectionView};
+use adpi_service::app::{
+    DomainSelectionView, QuarantinedStrategyView, SelectionView, StrategySelectionView,
+};
 use adpi_service::{
     App, DataPathAttachError, DataPathOwner, DataPathStatus, ServiceApp, ServiceError,
 };
@@ -869,8 +871,16 @@ fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
                 probe_budget_remaining: 12,
                 quarantined: Vec::new(),
                 last_probe_outcome: "none".to_owned(),
-                strategies: Vec::new(),
-                strategies_truncated: false,
+                strategies: (0..8)
+                    .map(|strategy_index| StrategySelectionView {
+                        strategy: format!("strategy-{strategy_index}"),
+                        attempts: 3,
+                        successes: 2,
+                        success_ppm: Some(666_666),
+                        ttfb_micros: Some(12_345),
+                    })
+                    .collect(),
+                strategies_truncated: true,
             })
             .collect::<Vec<_>>();
         *control
