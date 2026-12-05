@@ -16,9 +16,9 @@
 
 | Домен | Код | Комментарий |
 |-------|-----|-------------|
-| discord.com | 200 | fake TLS + split |
-| www.youtube.com | 200 | fake TLS + split |
-| x.com | 200 | fake TLS + split |
+| discord.com | 200 | ordered split + fake SNI |
+| www.youtube.com | 200 | multidisorder split + fake SNI |
+| x.com | 200 | ordered split + fake SNI |
 | github.com | 200 | доступен и без обхода, не является доказательством |
 
 ## Как это работает
