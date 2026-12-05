@@ -20,9 +20,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use adpi_config::ConfigBundle;
-use adpi_core::{PacketSink, PacketSource};
-use adpi_model::{DomainName, PacketRecord};
+use adpi_config::{validate_bundle, ConfigBundle, RuleAction};
+use adpi_core::resolver::InMemoryResolver;
+use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+use adpi_core::{PacketSink, PacketSource, Pipeline, PipelineStep};
+use adpi_model::{DomainName, PacketAddr, PacketRecord};
+use adpi_packet::{checksum16, parse_quic_initial, PacketView};
+use adpi_strategies::quic_fake::{fake_initial, QuicFakeProfile};
 use adpi_win::divert::{AdapterStats, CloseOutcome, DivertError, WinDivertBinding};
 use adpi_win::metrics::{
     LocalMetrics, CLOSE_TIMEOUT_METRIC, LOST_PACKET_METRIC, SHUTDOWN_FAILURE_METRIC,
@@ -32,6 +36,7 @@ use adpi_win::production::{
     DataPathFactory, DataPathLoader, OpenedAdapter, RuntimePolicy,
 };
 use adpi_win::windivert_loader::LoaderError;
+use adpi_win::RuleCounts;
 
 #[allow(dead_code)]
 #[path = "../../../tests/fixtures/generate.rs"]
@@ -1218,9 +1223,10 @@ fn the_data_path_exposes_the_policy_skip_list() {
     let domains = r#"version = 1
 
 [[rules]]
-pattern = "*.doubleclick.net"
+pattern = "api.example.com"
 action = "allow"
 strategy_candidates = ["tls_split"]
+exclusions = ["api.example.com"]
 "#;
     let mut data_path_config = config();
     data_path_config.config = bundle(STRATEGIES, domains);
@@ -1233,8 +1239,8 @@ strategy_candidates = ["tls_split"]
         policy
             .skipped_rules
             .iter()
-            .any(|rule| rule.contains("*.doubleclick.net")),
-        "the wildcard allow must be visible in the policy snapshot: {:?}",
+            .any(|rule| rule.contains("api.example.com")),
+        "the excluded allow must be visible in the policy snapshot: {:?}",
         policy.skipped_rules
     );
     assert!(policy.candidates.is_empty());
@@ -1397,6 +1403,158 @@ fn runtime_policy_uses_the_allowlist_and_strategy_registry() {
     assert!(!policy.candidates.contains_key(&unlisted));
 }
 
+/// Builds a valid QUIC Initial capture carrying `sni` as an outbound datagram.
+fn quic_capture(sni: &str) -> PacketRecord {
+    const CLIENT_IP: [u8; 4] = [192, 0, 2, 10];
+    const SERVER_IP: [u8; 4] = [198, 51, 100, 20];
+
+    let payload = vec![0u8; 1200];
+    let udp_len = 8 + payload.len();
+    let total_len = 20 + udp_len;
+    let mut bytes = vec![0u8; total_len];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    bytes[8] = 64;
+    bytes[9] = 17;
+    bytes[12..16].copy_from_slice(&CLIENT_IP);
+    bytes[16..20].copy_from_slice(&SERVER_IP);
+    let header = checksum16(&bytes[..20]);
+    bytes[10..12].copy_from_slice(&header.to_be_bytes());
+    bytes[20..22].copy_from_slice(&51_515u16.to_be_bytes());
+    bytes[22..24].copy_from_slice(&443u16.to_be_bytes());
+    bytes[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    bytes[28..].copy_from_slice(&payload);
+
+    let mut pseudo = Vec::with_capacity(12 + udp_len);
+    pseudo.extend_from_slice(&CLIENT_IP);
+    pseudo.extend_from_slice(&SERVER_IP);
+    pseudo.push(0);
+    pseudo.push(17);
+    pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    pseudo.extend_from_slice(&bytes[20..]);
+    let checksum = checksum16(&pseudo);
+    let checksum = if checksum == 0 { u16::MAX } else { checksum };
+    bytes[26..28].copy_from_slice(&checksum.to_be_bytes());
+
+    let placeholder = PacketRecord::new(bytes, PacketAddr::outbound());
+    let view = PacketView::parse(&placeholder.bytes, &placeholder.addr)
+        .expect("placeholder datagram parses");
+    let profile = QuicFakeProfile::new(DomainName::parse(sni).expect("valid SNI"), 3, 1)
+        .expect("valid fake profile");
+    let fakes = fake_initial(&view, &profile);
+    assert_eq!(fakes.len(), 1);
+    PacketRecord::new(fakes[0].bytes.clone(), PacketAddr::outbound())
+}
+
+/// Service document with the opt-in QUIC switches and fake section.
+fn quic_service(ttl: u32, repeats: u32, host: &str) -> String {
+    format!(
+        "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = true\nquic = true\nports = [80, 443]\n\n[quic]\nenabled = true\n\n[quic.fake]\nfake_host = \"{host}\"\nttl = {ttl}\nrepeats = {repeats}\n"
+    )
+}
+
+#[test]
+fn quic_policy_is_built_only_from_a_complete_opt_in() {
+    let bundle = ConfigBundle::from_toml_strs(
+        &quic_service(4, 2, "decoy.example.org"),
+        DOMAINS,
+        STRATEGIES,
+    )
+    .expect("quic service parses");
+    let policy = build_runtime_policy(&bundle).expect("quic policy builds");
+    assert!(
+        policy.pipeline.quic.is_some(),
+        "build_runtime_policy must put the opt-in settings into PipelineConfig"
+    );
+    let quic = policy.quic.as_ref().expect("QUIC is enabled");
+    assert_eq!(quic.fake.fake_host().as_str(), "decoy.example.org");
+    assert_eq!(quic.fake.ttl(), 4);
+    assert_eq!(quic.fake.repeats(), 2);
+    assert!(
+        quic.allowlist
+            .candidates_for(&DomainName::parse("discord.com").expect("valid domain"))
+            .is_some(),
+        "the TCP allowlist is the UDP allowlist"
+    );
+    assert!(quic
+        .allowlist
+        .candidates_for(&DomainName::parse("example.net").expect("valid domain"))
+        .is_none());
+}
+
+#[test]
+fn quic_runtime_policy_reaches_the_pipeline_udp_branch() {
+    let bundle = ConfigBundle::from_toml_strs(
+        &quic_service(4, 2, "decoy.example.org"),
+        DOMAINS,
+        STRATEGIES,
+    )
+    .expect("quic service parses");
+    let policy = build_runtime_policy(&bundle).expect("quic policy builds");
+
+    let capture = quic_capture("discord.com");
+    let original = capture.clone();
+    let mut pipeline = Pipeline::new(
+        policy.pipeline,
+        FakePacketSource::new([capture]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+
+    assert_eq!(
+        pipeline.run_next().expect("packet is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 3, "two fakes and the original");
+    for fake in &sent[..2] {
+        assert!(fake.addr.impostor, "fakes must be impostor packets");
+        let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
+        assert_eq!(view.ipv4().ttl, 4);
+        let initial =
+            parse_quic_initial(view.udp().expect("fake is UDP").payload).expect("fake decrypts");
+        assert_eq!(initial.sni.as_deref(), Some("decoy.example.org"));
+    }
+    assert_eq!(sent[2], original, "the original datagram is delivered last");
+}
+
+#[test]
+fn an_incomplete_or_malformed_quic_section_leaves_udp_direct() {
+    let disabled = ConfigBundle::from_toml_strs("version = 1\n", DOMAINS, STRATEGIES)
+        .expect("default service parses");
+    assert!(build_runtime_policy(&disabled)
+        .expect("default policy builds")
+        .quic
+        .is_none());
+
+    for service in [
+        quic_service(9, 2, "decoy.example.org"),
+        quic_service(4, 0, "decoy.example.org"),
+        quic_service(4, 2, "not a domain"),
+    ] {
+        let bundle = ConfigBundle::from_toml_strs(&service, DOMAINS, STRATEGIES)
+            .expect("invalid values still parse");
+        let policy = build_runtime_policy(&bundle).expect("runtime policy stays fail-closed");
+        assert!(
+            policy.quic.is_none() && policy.pipeline.quic.is_none(),
+            "a malformed QUIC profile must leave UDP direct"
+        );
+    }
+
+    let missing_fake = ConfigBundle::from_toml_strs(
+        "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = true\nquic = true\nports = [80, 443]\n\n[quic]\nenabled = true\n",
+        DOMAINS,
+        STRATEGIES,
+    )
+    .expect("missing fake section parses");
+    assert!(build_runtime_policy(&missing_fake)
+        .expect("policy builds")
+        .quic
+        .is_none());
+}
+
 #[test]
 fn shipped_config_builds_the_fake_tls_profile() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1409,6 +1567,16 @@ fn shipped_config_builds_the_fake_tls_profile() {
     let bundle = ConfigBundle::from_toml_strs(&service, &domains, &strategies)
         .expect("shipped configuration parses");
     let policy = build_runtime_policy(&bundle).expect("shipped configuration builds");
+    assert!(
+        policy.skipped_rules.is_empty(),
+        "every shipped rule must be representable: {:?}",
+        policy.skipped_rules
+    );
+    assert!(policy.rule_counts().exact > 0);
+    assert!(
+        policy.quic.is_none(),
+        "the shipped configuration must not enable QUIC"
+    );
 
     let id = adpi_model::StrategyId::new("tls_fake_sni");
     let strategy = policy
@@ -1475,7 +1643,7 @@ handshake_budget_micros = 900
 }
 
 #[test]
-fn runtime_policy_skips_rules_it_cannot_represent_instead_of_widening() {
+fn runtime_policy_represents_a_wildcard_allow_instead_of_skipping_it() {
     let domains = r#"version = 1
 
 [[rules]]
@@ -1487,9 +1655,222 @@ strategy_candidates = ["tls_split"]
 
     let policy = build_runtime_policy(&bundle).expect("wildcard allow is not fatal");
 
-    assert!(policy.candidates.is_empty());
-    assert_eq!(policy.skipped_rules.len(), 1);
-    assert!(policy.skipped_rules[0].contains("*.doubleclick.net"));
+    assert!(
+        policy.skipped_rules.is_empty(),
+        "a wildcard allow is representable: {:?}",
+        policy.skipped_rules
+    );
+    assert!(
+        policy.candidates.is_empty(),
+        "the exact map keeps exact rules only"
+    );
+    assert_eq!(policy.rule_counts().suffix, 1);
+    let rules = policy.rule_candidates();
+    let subdomain = DomainName::parse("cdn.doubleclick.net").expect("valid domain");
+    assert!(rules.candidates_for(&subdomain).is_some());
+    let apex = DomainName::parse("doubleclick.net").expect("valid domain");
+    assert!(
+        rules.candidates_for(&apex).is_none(),
+        "a wildcard never matches the bare suffix"
+    );
+}
+
+#[test]
+fn runtime_policy_counts_suffix_and_ipv4_rules() {
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.example.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "203.0.113.0/24"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, domains)).expect("policy builds");
+
+    assert_eq!(
+        policy.rule_counts(),
+        RuleCounts {
+            exact: 0,
+            suffix: 1,
+            ipv4: 1,
+        }
+    );
+    assert!(
+        policy.skipped_rules.is_empty(),
+        "both kinds are representable: {:?}",
+        policy.skipped_rules
+    );
+}
+
+#[test]
+fn a_wildcard_allow_transforms_subdomains_but_not_the_apex() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "*.discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("cdn.discord.com", 51_720, 1);
+    factory.source.push(syn);
+    factory.source.push(hello);
+    wait_for_counter(&metrics, "pipeline.injected", 1);
+
+    let (syn, hello) = tls_flow("discord.com", 51_721, 2);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+    wait_for_sent(&factory, &hello);
+    assert_eq!(
+        counter(&metrics, "pipeline.injected"),
+        1,
+        "the bare suffix must stay direct"
+    );
+
+    drop(data_path);
+}
+
+#[test]
+fn an_ipv4_cidr_rule_decides_a_flow_without_a_domain() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "198.51.100.0/24"
+action = "allow"
+strategy_candidates = ["http_host_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(HTTP_STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, data) = ip_only_flow(51_722, 1);
+    factory.source.push(syn);
+    factory.source.push(data);
+
+    wait_for_counter(&metrics, "pipeline.injected", 1);
+    let status = data_path.control().selection_status();
+    let row = status
+        .domains
+        .iter()
+        .find(|row| row.domain.as_str() == "ip-198.51.100.20")
+        .unwrap_or_else(|| {
+            panic!(
+                "status must show the IPv4 rule display key: {:?}",
+                status
+                    .domains
+                    .iter()
+                    .map(|row| row.domain.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        row.ipv4,
+        Some("198.51.100.20".parse().expect("IPv4")),
+        "the additive ipv4 field must mark the row as an IPv4 rule"
+    );
+
+    drop(data_path);
+}
+
+#[test]
+fn sni_wins_over_an_ipv4_rule() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "198.51.100.0/24"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    // The SNI names a domain with no rule. If the pipeline ignored it and fell
+    // back to the destination CIDR, this ClientHello would be split.
+    let (syn, hello) = tls_flow("unlisted.example.net", 51_723, 1);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+    wait_for_sent(&factory, &hello);
+
+    assert_eq!(counter(&metrics, "pipeline.injected"), 0);
+    let status = data_path.control().selection_status();
+    assert!(
+        !status
+            .domains
+            .iter()
+            .any(|row| row.domain.as_str().starts_with("ip-")),
+        "a known SNI must not create an IPv4 rule key"
+    );
+
+    drop(data_path);
+}
+
+#[test]
+fn a_resolver_observation_wins_over_an_ipv4_rule() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "198.51.100.0/24"
+action = "allow"
+strategy_candidates = ["http_host_split"]
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["http_host_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(HTTP_STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+    let control = data_path.control();
+
+    assert!(control.observe_dns(
+        IpAddr::V4(generate::SERVER_IP.into()),
+        DomainName::parse("discord.com").expect("valid domain"),
+        Duration::from_secs(60),
+    ));
+
+    let (syn, data) = ip_only_flow(51_724, 1);
+    factory.source.push(syn);
+    factory.source.push(data);
+    wait_for_counter(&metrics, "pipeline.injected", 1);
+
+    let status = control.selection_status();
+    assert!(
+        status
+            .domains
+            .iter()
+            .any(|row| row.domain.as_str() == "discord.com"),
+        "the resolver domain must own the decision"
+    );
+    assert!(
+        !status
+            .domains
+            .iter()
+            .any(|row| row.domain.as_str().starts_with("ip-")),
+        "the IPv4 rule must not run when the resolver knows the domain"
+    );
+
+    drop(data_path);
 }
 
 #[test]
@@ -2238,9 +2619,10 @@ fn policy_snapshot_never_mixes_version_and_skipped_rules() {
     let skipped_domains = r#"version = 1
 
 [[rules]]
-pattern = "*.doubleclick.net"
+pattern = "api.example.com"
 action = "allow"
 strategy_candidates = ["tls_split"]
+exclusions = ["api.example.com"]
 "#;
     let skipped_policy = replacement_policy(skipped_domains);
     let skipped_count = skipped_policy.skipped_rules.len();
@@ -2392,4 +2774,904 @@ fn a_dns_observation_never_overrides_an_ip_literal_sni() {
         "the IP-literal SNI flow must stay byte-identical direct"
     );
     drop(data_path);
+}
+
+#[test]
+fn semantic_split_positions_and_fake_modifiers_map_into_runtime_profiles() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["midsld", "endhost"]
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "cover.example"
+ttl = 4
+repeats = 2
+split_positions = ["sni"]
+rndsni = ["a.example", "b.example"]
+rnd = true
+dupsid = true
+tcp_md5 = true
+tcp_ts_up = true
+ack_offset = -7
+"#;
+    const DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+
+    let split_id = adpi_model::StrategyId::new("tls_split");
+    let split = policy
+        .pipeline
+        .strategy(&split_id)
+        .expect("tls_split is built");
+    match &split.profile {
+        adpi_strategies::StrategyProfile::TlsRecordSplit(profile) => {
+            assert_eq!(
+                profile.positions(),
+                &[
+                    adpi_strategies::TlsSplitPosition::EndHost,
+                    adpi_strategies::TlsSplitPosition::MidSld,
+                ],
+                "semantic positions reach the profile in a deterministic order"
+            );
+            assert_eq!(profile.split_at(), 0);
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+
+    let fake_id = adpi_model::StrategyId::new("tls_fake_sni");
+    let fake = policy
+        .pipeline
+        .strategy(&fake_id)
+        .expect("tls_fake_sni is built");
+    match &fake.profile {
+        adpi_strategies::StrategyProfile::FakeTls(profile) => {
+            assert_eq!(profile.ttl(), 4);
+            assert_eq!(profile.repeats(), 2);
+            assert_eq!(profile.split_at(), 0);
+            assert_eq!(
+                profile.split_positions(),
+                &[adpi_strategies::TlsSplitPosition::Sni]
+            );
+            assert!(profile.rnd());
+            assert!(profile.dupsid());
+            assert!(profile.tcp_md5());
+            assert!(profile.tcp_ts_up());
+            assert_eq!(profile.ack_offset(), -7);
+            assert_eq!(
+                profile
+                    .rndsni()
+                    .iter()
+                    .map(adpi_model::DomainName::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["a.example", "b.example"]
+            );
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+}
+
+#[test]
+fn disorder_and_seqovl_map_into_runtime_profiles() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 16
+disorder = true
+seqovl = 8
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "cover.example"
+ttl = 3
+repeats = 2
+split_positions = ["sni"]
+disorder = true
+seqovl = 4
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+
+    let split = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_split"))
+        .expect("tls_split is built");
+    match &split.profile {
+        adpi_strategies::StrategyProfile::TlsRecordSplit(profile) => {
+            assert_eq!(profile.split_at(), 16);
+            assert!(profile.disorder());
+            assert_eq!(profile.seqovl(), 8);
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+
+    let fake = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_fake_sni"))
+        .expect("tls_fake_sni is built");
+    match &fake.profile {
+        adpi_strategies::StrategyProfile::FakeTls(profile) => {
+            assert_eq!(
+                profile.split_positions(),
+                &[adpi_strategies::TlsSplitPosition::Sni]
+            );
+            assert!(profile.disorder());
+            assert_eq!(profile.seqovl(), 4);
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+}
+
+#[test]
+fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
+    const YOUTUBE: [&str; 9] = [
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "i.ytimg.com",
+        "yt3.ggpht.com",
+        "*.youtube.com",
+        "*.googlevideo.com",
+        "*.ytimg.com",
+        "*.ggpht.com",
+    ];
+    // X and Discord are reassembled and reset under the ordered split on this
+    // ISP, so they ship the disordered profile too.
+    const DISORDER_X_DISCORD: [&str; 8] = [
+        "x.com",
+        "www.x.com",
+        "api.x.com",
+        "pbs.twimg.com",
+        "discord.com",
+        "gateway.discord.gg",
+        "cdn.discordapp.com",
+        "media.discordapp.net",
+    ];
+
+    // Subdomain rules added after the live run; the one exact host is listed
+    // with the wildcards because it must keep the same disordered profile.
+    const DISORDER_SUBDOMAINS: [&str; 8] = [
+        "*.x.com",
+        "*.twimg.com",
+        "*.discord.com",
+        "remote-auth-gateway.discord.gg",
+        "*.discord.gg",
+        "*.discordapp.com",
+        "*.discordapp.net",
+        "*.discord.media",
+    ];
+
+    let config_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+    let bundle = ConfigBundle::load(&config_dir).expect("the shipped config loads");
+    validate_bundle(&bundle).expect("the shipped config validates");
+
+    for (id, expected_disorder) in [("tls_split", false), ("tls_multidisorder", true)] {
+        let strategy = bundle
+            .strategies
+            .iter()
+            .find(|strategy| strategy.id.as_str() == id)
+            .unwrap_or_else(|| panic!("config/strategies.toml must declare {id}"));
+        let disorder = strategy
+            .parameters
+            .get("disorder")
+            .and_then(|value| value.as_bool());
+        assert_eq!(
+            disorder,
+            Some(expected_disorder),
+            "config/strategies.toml: {id}.disorder must be {expected_disorder}"
+        );
+        let positions: Vec<&str> = strategy
+            .parameters
+            .get("split_positions")
+            .and_then(|value| value.as_array())
+            .map(|values| values.iter().filter_map(|value| value.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            positions,
+            ["sni", "midsld"],
+            "config/strategies.toml: {id}.split_positions must be [sni, midsld]"
+        );
+    }
+
+    for pattern in YOUTUBE {
+        let rule = bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        let candidates: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert_eq!(
+            candidates.as_slice(),
+            ["tls_multidisorder", "tls_fake_sni"],
+            "config/domains.toml: {pattern} must start with tls_multidisorder, got {candidates:?}"
+        );
+    }
+
+    for pattern in DISORDER_X_DISCORD {
+        let rule = bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        let candidates: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert_eq!(
+            candidates.as_slice(),
+            ["tls_multidisorder", "tls_fake_sni"],
+            "config/domains.toml: {pattern} must start with tls_multidisorder, got {candidates:?}"
+        );
+    }
+
+    for pattern in DISORDER_SUBDOMAINS {
+        let rule = bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        let candidates: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert_eq!(
+            candidates.as_slice(),
+            ["tls_multidisorder", "tls_fake_sni"],
+            "config/domains.toml: {pattern} must keep tls_multidisorder first, got {candidates:?}"
+        );
+    }
+
+    // GitHub is not filtered; keep it on the ordered split so the shipped
+    // allowlist stays explicit about what does not need the disordered profile.
+    for pattern in ["github.com", "objects.githubusercontent.com"] {
+        let rule = bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        let candidates: Vec<&str> = rule
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert_eq!(
+            candidates.as_slice(),
+            ["tls_split", "http_host_split"],
+            "config/domains.toml: {pattern} must stay on the ordered split, got {candidates:?}"
+        );
+    }
+
+    // The disordered profile must not leak onto an unrelated rule.
+    let disorder_patterns: Vec<&str> = YOUTUBE
+        .iter()
+        .chain(DISORDER_X_DISCORD.iter())
+        .chain(DISORDER_SUBDOMAINS.iter())
+        .copied()
+        .collect();
+    for rule in &bundle.domains {
+        if rule
+            .strategy_candidates
+            .iter()
+            .any(|id| id.as_str() == "tls_multidisorder")
+        {
+            assert!(
+                disorder_patterns.contains(&rule.pattern.as_str()),
+                "config/domains.toml: {} carries tls_multidisorder but is not a blocked-site rule",
+                rule.pattern
+            );
+        }
+    }
+
+    // A rule flipped to exclude, or a stray exclusion, silently turns the
+    // bypass off; validation accepts both, so pin them here.
+    for rule in &bundle.domains {
+        assert_eq!(
+            rule.action,
+            RuleAction::Allow,
+            "config/domains.toml: {} must stay an allow rule",
+            rule.pattern
+        );
+        assert!(
+            rule.exclusions.is_empty(),
+            "config/domains.toml: {} must not exclude anything, got {:?}",
+            rule.pattern,
+            rule.exclusions
+        );
+    }
+
+    // The allowlist itself is part of the contract: a new pattern must be
+    // added here together with its expected profile.
+    assert_eq!(
+        bundle.domains.len(),
+        27,
+        "config/domains.toml must keep exactly the pinned set of rules, got {}",
+        bundle.domains.len()
+    );
+
+    // Every pattern must be declared once: a duplicate silently replaces the
+    // earlier rule in file order for wildcard apexes.
+    let mut seen: Vec<&str> = Vec::new();
+    for rule in &bundle.domains {
+        assert!(
+            !seen.contains(&rule.pattern.as_str()),
+            "config/domains.toml: duplicate rule pattern {}",
+            rule.pattern
+        );
+        seen.push(rule.pattern.as_str());
+    }
+}
+
+#[test]
+fn tls_multidisorder_maps_into_the_split_profile_with_disorder() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = false
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+
+    for (id, expected_disorder) in [("tls_split", false), ("tls_multidisorder", true)] {
+        let strategy = policy
+            .pipeline
+            .strategy(&adpi_model::StrategyId::new(id))
+            .unwrap_or_else(|| panic!("{id} is built"));
+        match &strategy.profile {
+            adpi_strategies::StrategyProfile::TlsRecordSplit(profile) => {
+                assert_eq!(
+                    profile.positions(),
+                    &[
+                        adpi_strategies::TlsSplitPosition::MidSld,
+                        adpi_strategies::TlsSplitPosition::Sni,
+                    ],
+                    "{id} keeps the same semantic split positions"
+                );
+                assert_eq!(
+                    profile.disorder(),
+                    expected_disorder,
+                    "{id} must carry disorder from its own parameters"
+                );
+            }
+            other => panic!("unexpected profile for {id}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn youtube_rules_release_disordered_segments_while_x_stays_ordered() {
+    use adpi_core::selection::SelectorController;
+
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = false
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "cover.example"
+ttl = 3
+"#;
+    const DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "x.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+"#;
+
+    // Runs the shipped selection path for one TLS flow and returns the TCP
+    // sequence numbers of the released ClientHello segments in delivery order.
+    fn released_sequences(host: &str, port: u16) -> Vec<u32> {
+        let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+        let rules = policy.rule_candidates();
+        let selection = policy.selection;
+        let (syn, hello) = tls_flow(host, port, 1);
+        let mut pipeline = Pipeline::new(
+            policy.pipeline,
+            FakePacketSource::new([syn, hello]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(SelectorController::with_rules(selection, rules));
+
+        assert!(
+            matches!(
+                pipeline.run_next().expect("SYN is processed"),
+                PipelineStep::Forwarded(_)
+            ),
+            "the SYN opens the flow"
+        );
+        assert!(
+            matches!(
+                pipeline.run_next().expect("ClientHello is processed"),
+                PipelineStep::Injected(_)
+            ),
+            "{host} must be transformed by its first candidate"
+        );
+        pipeline
+            .sink()
+            .sent()
+            .iter()
+            .skip(1)
+            .map(|packet| {
+                PacketView::parse(&packet.bytes, &packet.addr)
+                    .expect("released segment parses")
+                    .tcp()
+                    .expect("released segment has TCP")
+                    .header
+                    .seq
+            })
+            .collect()
+    }
+
+    let youtube = released_sequences("youtube.com", 51_515);
+    assert!(
+        youtube.len() > 1,
+        "the semantic split releases several segments: {youtube:?}"
+    );
+    assert!(
+        youtube.windows(2).all(|pair| pair[0] > pair[1]),
+        "tls_multidisorder must release segments in reverse sequence order: {youtube:?}"
+    );
+
+    let x = released_sequences("x.com", 51_516);
+    assert!(
+        x.len() > 1,
+        "the ordered split still releases several segments: {x:?}"
+    );
+    assert!(
+        x.windows(2).all(|pair| pair[0] < pair[1]),
+        "tls_split must release segments in ascending sequence order: {x:?}"
+    );
+}
+
+#[test]
+fn explicit_fake_sni_maps_into_the_profile() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+sni = "cover.example"
+ttl = 3
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+    let fake = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_fake_sni"))
+        .expect("tls_fake_sni is built");
+    match &fake.profile {
+        adpi_strategies::StrategyProfile::FakeTls(profile) => {
+            assert_eq!(profile.sni().as_str(), "cover.example");
+            assert_eq!(profile.split_at(), 0);
+            assert!(profile.split_positions().is_empty());
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+}
+
+#[test]
+fn both_split_forms_are_a_clear_policy_error_even_without_validation() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+split_positions = ["sni"]
+"#;
+    let error = build_runtime_policy(&bundle(STRATEGIES, DOMAINS))
+        .expect_err("both split forms must not build");
+    let DataPathError::Policy(message) = error else {
+        panic!("expected a policy error");
+    };
+    assert!(
+        message.contains("split_offset") && message.contains("split_positions"),
+        "the error must name both forms: {message}"
+    );
+}
+
+#[test]
+fn unvalidated_fake_and_split_parameters_fail_closed_in_the_builder() {
+    const FAKE_DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni"]
+"#;
+    let nine_domains = (0..9)
+        .map(|index| format!("\"host-{index}.example\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cases = [
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nrndsni = []\n".to_owned(),
+            FAKE_DOMAINS,
+            "rndsni",
+        ),
+        (
+            "tls_fake_sni",
+            format!("fake_host = \"example.org\"\nttl = 3\nrndsni = [{nine_domains}]\n"),
+            FAKE_DOMAINS,
+            "rndsni",
+        ),
+        (
+            "tls_split",
+            "split_positions = [\"sni\", \"sni\"]\n".to_owned(),
+            DOMAINS,
+            "split_positions",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nsplit_offset = 0\n".to_owned(),
+            FAKE_DOMAINS,
+            "split_offset",
+        ),
+        (
+            "tls_fake_sni",
+            "fake_host = \"example.org\"\nttl = 3\nseqovl = 1\n".to_owned(),
+            FAKE_DOMAINS,
+            "seqovl",
+        ),
+        (
+            "tls_split",
+            "seqovl = 4\n".to_owned(),
+            DOMAINS,
+            "split_offset",
+        ),
+    ];
+
+    for (id, parameters, domains, field) in cases {
+        let strategies = format!(
+            "version = 1\n\n[[strategies]]\nid = \"{id}\"\nenabled = true\nrisk = \"medium\"\ncost = 20\n\n[strategies.parameters]\n{parameters}"
+        );
+        let bundle = ConfigBundle::from_toml_strs("version = 1\n", domains, &strategies)
+            .expect("the unvalidated fixture still parses");
+        assert!(
+            validate_bundle(&bundle).is_err(),
+            "{id} with {field} must fail validation"
+        );
+        let error = build_runtime_policy(&bundle)
+            .expect_err("the builder must mirror validation instead of normalizing");
+        let DataPathError::Policy(message) = error else {
+            panic!("expected a policy error for {field}");
+        };
+        assert!(
+            message.contains(field),
+            "the builder error must name {field}: {message}"
+        );
+    }
+}
+
+#[test]
+fn an_ip_shaped_domain_and_cidr_rule_keep_separate_state() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    // The exact rule matches a client-controlled SNI that looks like the IPv4
+    // display label. The CIDR rule must decide only the no-SNI flow, and both
+    // states must stay independent.
+    const BOTH_STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+
+[[strategies]]
+id = "http_host_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+"#;
+    let domains = r#"version = 1
+
+[[rules]]
+pattern = "ip-198.51.100.20"
+action = "allow"
+strategy_candidates = ["tls_split"]
+
+[[rules]]
+pattern = "198.51.100.0/24"
+action = "allow"
+strategy_candidates = ["http_host_split"]
+"#;
+    let mut data_path_config = config();
+    data_path_config.config = bundle(BOTH_STRATEGIES, domains);
+    let data_path = start_with_factory(&factory, data_path_config, metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("ip-198.51.100.20", 51_730, 10);
+    factory.source.push(syn);
+    factory.source.push(hello);
+    wait_for_counter(&metrics, "pipeline.injected", 1);
+
+    let (syn, data) = ip_only_flow(51_731, 20);
+    factory.source.push(syn);
+    factory.source.push(data);
+    wait_for_counter(&metrics, "pipeline.injected", 2);
+
+    let status = data_path.control().selection_status();
+    let rows: Vec<_> = status
+        .domains
+        .iter()
+        .filter(|row| row.domain.as_str() == "ip-198.51.100.20")
+        .collect();
+    assert_eq!(
+        rows.len(),
+        2,
+        "a same-named domain and IPv4 rule must keep two states: {:?}",
+        status
+            .domains
+            .iter()
+            .map(|row| (
+                row.domain.as_str(),
+                row.ipv4,
+                row.active_strategy.as_ref().map(|s| s.as_str())
+            ))
+            .collect::<Vec<_>>()
+    );
+    let strategies: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.active_strategy.as_ref().map(|s| s.as_str()))
+        .collect();
+    assert!(strategies.contains(&"tls_split"));
+    assert!(strategies.contains(&"http_host_split"));
+    assert!(rows.iter().any(|row| row.ipv4.is_none()));
+    assert!(rows
+        .iter()
+        .any(|row| row.ipv4 == Some("198.51.100.20".parse().expect("IPv4"))));
+
+    drop(data_path);
+}
+
+const COMPOSITE_DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["composite_shipped"]
+"#;
+
+fn composite_strategy_doc(steps: &str) -> String {
+    format!(
+        "version = 1\n\n[[strategies]]\nid = \"composite_shipped\"\nenabled = true\nrisk = \"medium\"\ncost = 20\n\n{steps}"
+    )
+}
+
+#[test]
+fn composite_steps_build_the_same_plan_as_the_flat_fake_and_split() {
+    const FLAT: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "www.google.com"
+ttl = 8
+repeats = 6
+seq_offset = 1000
+split_offset = 1
+"#;
+    const FLAT_DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_fake_sni"]
+"#;
+    let flat_policy = build_runtime_policy(&bundle(FLAT, FLAT_DOMAINS)).expect("flat policy");
+    let flat = flat_policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("tls_fake_sni"))
+        .expect("flat strategy");
+
+    let steps = r#"[[strategies.steps]]
+kind = "fake"
+fake_host = "www.google.com"
+ttl = 8
+repeats = 6
+seq_offset = 1000
+
+[[strategies.steps]]
+kind = "split"
+split_offset = 1"#;
+    let doc = composite_strategy_doc(steps);
+    let composite_policy =
+        build_runtime_policy(&bundle(&doc, COMPOSITE_DOMAINS)).expect("composite policy");
+    let composite = composite_policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("composite_shipped"))
+        .expect("composite strategy");
+
+    match &composite.profile {
+        adpi_strategies::StrategyProfile::Composite(profile) => {
+            assert_eq!(profile.fake().map(|fake| fake.ttl()), Some(8));
+            assert_eq!(profile.split().map(|split| split.split_at()), Some(1));
+        }
+        other => panic!("unexpected profile: {other:?}"),
+    }
+    assert_eq!(composite.chain(), vec!["fake", "split"]);
+
+    let packet = generate::tls_client_hello("discord.com", 2_000);
+    let expected = flat.apply_bytes(&packet.bytes, &packet.addr);
+    let actual = composite.apply_bytes(&packet.bytes, &packet.addr);
+    assert_eq!(actual, expected);
+    assert_eq!(actual.fake_packets.len(), 6);
+    assert_eq!(actual.outputs.len(), 2);
+}
+
+#[test]
+fn composite_step_shape_and_parameter_errors_fail_validation_and_the_builder() {
+    let cases = [
+        ("steps = []", "empty steps list"),
+        (
+            "[[strategies.steps]]\nkind = \"teleport\"\n",
+            "unknown step kind",
+        ),
+        (
+            "[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"a.example\"\nttl = 3\n\n[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"b.example\"\nttl = 3\n",
+            "repeats a step kind",
+        ),
+        (
+            "[strategies.parameters]\nsplit_offset = 1\n\n[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"a.example\"\nttl = 3\n",
+            "mixes typed steps",
+        ),
+        (
+            "[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"a.example\"\nttl = 3\nsplit_offset = 1\n",
+            "not supported by a fake step",
+        ),
+        (
+            "[[strategies.steps]]\nkind = \"split\"\nsplit_offset = 1\nfake_host = \"a.example\"\n",
+            "not supported by a split step",
+        ),
+        (
+            "[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"a.example\"\nttl = 3\nbogus = 1\n",
+            "bogus",
+        ),
+    ];
+
+    for (steps, expected) in cases {
+        let doc = composite_strategy_doc(steps);
+        let bundle = bundle(&doc, COMPOSITE_DOMAINS);
+        assert!(
+            validate_bundle(&bundle).is_err(),
+            "validation must reject: {steps}"
+        );
+        let error = build_runtime_policy(&bundle).expect_err("the builder must reject the same");
+        let DataPathError::Policy(message) = error else {
+            panic!("expected a policy error for {steps}");
+        };
+        assert!(
+            message.contains(expected),
+            "builder error must mention {expected:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn split_only_and_fake_only_composites_build() {
+    let packet = generate::tls_client_hello("discord.com", 2_000);
+
+    let fake_only = composite_strategy_doc(
+        "[[strategies.steps]]\nkind = \"fake\"\nfake_host = \"www.google.com\"\nttl = 3\n",
+    );
+    let policy = build_runtime_policy(&bundle(&fake_only, COMPOSITE_DOMAINS)).expect("fake only");
+    let strategy = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("composite_shipped"))
+        .expect("fake-only composite");
+    let plan = strategy.apply_bytes(&packet.bytes, &packet.addr);
+    assert_eq!(strategy.chain(), vec!["fake"]);
+    assert_eq!(plan.fake_packets.len(), 1);
+    assert_eq!(plan.outputs.len(), 1);
+
+    let split_only =
+        composite_strategy_doc("[[strategies.steps]]\nkind = \"split\"\nsplit_offset = 1\n");
+    let policy = build_runtime_policy(&bundle(&split_only, COMPOSITE_DOMAINS)).expect("split only");
+    let strategy = policy
+        .pipeline
+        .strategy(&adpi_model::StrategyId::new("composite_shipped"))
+        .expect("split-only composite");
+    let plan = strategy.apply_bytes(&packet.bytes, &packet.addr);
+    assert_eq!(strategy.chain(), vec!["split"]);
+    assert!(plan.fake_packets.is_empty());
+    assert_eq!(plan.outputs.len(), 2);
 }

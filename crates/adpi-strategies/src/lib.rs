@@ -10,9 +10,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod composite;
 pub mod direct;
 pub mod fake_tls;
+pub mod mss;
 pub mod plan;
+pub mod quic_fake;
+pub mod split_position;
 pub mod tcp_split;
 pub mod tls_record_split;
 
@@ -21,8 +25,11 @@ use std::fmt;
 use adpi_model::{PacketAddr, StrategyId};
 use adpi_packet::PacketView;
 
-pub use fake_tls::FakeTlsProfile;
+pub use composite::CompositeProfile;
+pub use fake_tls::{FakeTlsOptions, FakeTlsProfile};
 pub use plan::{OutPacket, OutPacketKind, TransformPlan};
+pub use quic_fake::QuicFakeProfile;
+pub use split_position::TlsSplitPosition;
 pub use tcp_split::TcpSplitProfile;
 pub use tls_record_split::TlsRecordSplitProfile;
 
@@ -46,6 +53,22 @@ pub enum ProfileError {
     RepeatsTooLarge,
     /// Сдвиг sequence больше `FakeTlsProfile::MAX_SEQ_OFFSET`.
     SeqOffsetTooLarge,
+    /// Список семантических позиций пуст.
+    SplitPositionsEmpty,
+    /// Семантических позиций больше `TlsRecordSplitProfile::MAX_SPLIT_POSITIONS`.
+    SplitPositionsTooMany,
+    /// Одновременно заданы числовое смещение и семантические позиции.
+    SplitConflict,
+    /// Перекрытие sequence больше `TlsRecordSplitProfile::MAX_SEQOVL`.
+    SeqOvlTooLarge,
+    /// Перекрытие sequence задано без реального split.
+    SeqOvlWithoutSplit,
+    /// `ack_offset` больше `FakeTlsProfile::MAX_ACK_OFFSET` по модулю.
+    AckOffsetTooLarge,
+    /// Композиция не содержит ни одного шага.
+    EmptyComposite,
+    /// Fake-шаг несёт параметры реального split.
+    FakeStepHasSplit,
 }
 
 impl fmt::Display for ProfileError {
@@ -59,6 +82,18 @@ impl fmt::Display for ProfileError {
             Self::RepeatsTooLarge => "fake packet repeats are larger than the profile maximum",
             Self::SeqOffsetTooLarge => {
                 "fake packet sequence offset is larger than the profile maximum"
+            }
+            Self::SplitPositionsEmpty => "split positions must not be empty",
+            Self::SplitPositionsTooMany => "split positions are more than the profile maximum",
+            Self::SplitConflict => "split offset and split positions are mutually exclusive",
+            Self::SeqOvlTooLarge => "sequence overlap is larger than the profile maximum",
+            Self::SeqOvlWithoutSplit => {
+                "sequence overlap requires a split offset or split positions"
+            }
+            Self::AckOffsetTooLarge => "fake packet ACK offset is larger than the profile maximum",
+            Self::EmptyComposite => "a composite profile requires at least one step",
+            Self::FakeStepHasSplit => {
+                "the fake step must not carry split parameters; add a split step instead"
             }
         };
         f.write_str(message)
@@ -79,6 +114,8 @@ pub enum StrategyProfile {
     /// Добавляется синтетический ClientHello с impostor-меткой; профиль может
     /// также фрагментировать настоящий ClientHello (`split_at != 0`).
     FakeTls(FakeTlsProfile),
+    /// Типизированная композиция шагов `fake` и/или `split`.
+    Composite(CompositeProfile),
 }
 
 /// Одна стратегия: стабильный идентификатор и проверенный профиль.
@@ -112,6 +149,21 @@ impl Strategy {
         Ok(Self::new(
             id,
             StrategyProfile::TlsRecordSplit(TlsRecordSplitProfile::new(split_at)?),
+        ))
+    }
+
+    /// Создаёт стратегию TLS record split по семантическим позициям.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку профиля для пустого или слишком длинного списка.
+    pub fn tls_record_split_positions(
+        id: StrategyId,
+        positions: Vec<TlsSplitPosition>,
+    ) -> Result<Self, ProfileError> {
+        Ok(Self::new(
+            id,
+            StrategyProfile::TlsRecordSplit(TlsRecordSplitProfile::with_positions(positions)?),
         ))
     }
 
@@ -176,6 +228,22 @@ impl Strategy {
         ))
     }
 
+    /// Создаёт стратегию fake TLS из полного набора параметров.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку профиля для недопустимых TTL, повторов, сдвига,
+    /// смещения разделения или ack_offset.
+    pub fn fake_tls_with_options(
+        id: StrategyId,
+        options: FakeTlsOptions,
+    ) -> Result<Self, ProfileError> {
+        Ok(Self::new(
+            id,
+            StrategyProfile::FakeTls(FakeTlsProfile::with_options(options)?),
+        ))
+    }
+
     /// Применяет стратегию к разобранному пакету.
     ///
     /// Никогда не паникует и не возвращает пустой план: неподдерживаемый
@@ -190,6 +258,23 @@ impl Strategy {
             StrategyProfile::TlsRecordSplit(profile) => tls_record_split::apply(profile, packet),
             StrategyProfile::TcpSplit(profile) => tcp_split::apply(profile, packet),
             StrategyProfile::FakeTls(profile) => fake_tls::apply(profile, packet),
+            StrategyProfile::Composite(profile) => composite::apply(profile, packet),
+        }
+    }
+
+    /// Возвращает виды шагов профиля в порядке применения.
+    ///
+    /// Описание только для диагностики и evidence и не меняет IPC-контракт:
+    /// композиция возвращает `["fake", "split"]`, `["fake"]` или
+    /// `["split"]`; плоские профили — один элемент.
+    #[must_use]
+    pub fn chain(&self) -> Vec<&'static str> {
+        match &self.profile {
+            StrategyProfile::Direct => vec!["direct"],
+            StrategyProfile::TlsRecordSplit(_) => vec!["split"],
+            StrategyProfile::TcpSplit(_) => vec!["tcp_split"],
+            StrategyProfile::FakeTls(_) => vec!["fake"],
+            StrategyProfile::Composite(profile) => profile.chain(),
         }
     }
 

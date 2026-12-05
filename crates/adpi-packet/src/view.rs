@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use adpi_model::{FlowKey, PacketAddr, Protocol};
 
 use crate::ip::{parse_ipv4, Ipv4Header, IPPROTO_TCP, IPPROTO_UDP};
-use crate::tcp::{parse_tcp, TcpSegment};
+use crate::tcp::{mss_option, parse_tcp, TcpSegment, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN};
 use crate::udp::{parse_udp, UdpDatagram};
 
 /// Reason a captured packet could not be viewed.
@@ -144,6 +144,24 @@ impl<'a> PacketView<'a> {
     #[must_use]
     pub const fn is_tcp(&self) -> bool {
         matches!(self.transport, TransportView::Tcp(_))
+    }
+
+    /// Returns the MSS announced by a SYN or SYN-ACK, when present.
+    ///
+    /// The value comes from the TCP option area (kind 2, length 4). Segments
+    /// without SYN and malformed option areas return None, so the caller keeps
+    /// its default instead of trusting a broken header. The method is pure and
+    /// cannot panic.
+    #[must_use]
+    pub fn tcp_mss(&self) -> Option<u16> {
+        let tcp = self.tcp()?;
+        if tcp.header.flags & TCP_FLAG_SYN == 0 {
+            return None;
+        }
+        let options_start = usize::from(self.ipv4.header_len).checked_add(TCP_MIN_HEADER_LEN)?;
+        let options_end =
+            usize::from(self.ipv4.header_len).checked_add(usize::from(tcp.header.header_len))?;
+        mss_option(self.bytes.get(options_start..options_end)?)
     }
 
     /// Returns the TCP payload when the packet is TCP.

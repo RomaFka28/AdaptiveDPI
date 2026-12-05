@@ -858,12 +858,20 @@ fn reassembled_tail_split_observes_success_without_false_retransmit() {
         let step = pipeline
             .run_next()
             .unwrap_or_else(|error| panic!("segment {index}: {error}"));
-        if index + 1 == segments.len() {
-            assert!(
-                matches!(step, PipelineStep::Injected(_)),
-                "the final fragment is tail-split"
-            );
-        }
+        assert_eq!(
+            step,
+            PipelineStep::Held,
+            "segment {index} is held until the record is complete"
+        );
+    }
+    for index in 0..2 {
+        assert!(
+            matches!(
+                pipeline.run_next().expect("released piece"),
+                PipelineStep::Injected(_)
+            ),
+            "released piece {index} is injected"
+        );
     }
     assert!(matches!(
         pipeline.run_next().expect("retransmitted tail"),

@@ -41,11 +41,13 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 ## Fail-open и границы мутации
 
 - Неизвестный домен, malformed packet, IP-литерал и исключённый трафик идут direct.
-- MVP изменяет только IPv4 TCP 80/443; UDP, QUIC, IPv6 и игровой трафик не изменяются.
+- По умолчанию изменяется только IPv4 TCP 80/443. Опциональный QUIC-контур (полный opt-in) не переписывает UDP на месте: он отправляет синтетический fake Initial и оставляет оригинальную датаграмму байт-в-байт, а с `fragment_bytes` вместо неё уходят два IPv4-фрагмента. IPv6 и игровой трафик не изменяются.
+- Фильтр WinDivert и длина очереди фиксируются при открытии адаптера; apply, меняющий capture, предупреждает `capture.restart_required`, но не расширяет захват молча.
+- Ограниченный активный подбор работает только на реальных новых потоках, имеет бюджет попыток и по умолчанию выключен.
 - Ошибка парсинга, стратегии, controller или sink не должна ронять соединение; паника учитывается в fail-open metrics/audit.
 - `pipeline.direct` считает только успешно доставленные direct-пакеты; `pipeline.fail_open` считает попытки, `pipeline.fail_open.failed` — неудачный fallback.
-- Непрерывный TLS ClientHello может быть преобразован только TCP split последнего фрагмента; `split_at` отсчитывается от начала ClientHello и должен попадать внутрь tail. Успех отмечается `strategy_applied_reassembled_tail`.
-- Небезопасные пересобранные формы с известным доменом уходят direct с packet-level `pipeline.fail_open.reassembled`; split point в отправленном префиксе — `transform_unavailable_reassembled_prefix`. Незавершённые пересборки без packet decision считаются отдельно flow-level `pipeline.reassembly.abandoned` и не увеличивают parent/adapter fail-open счётчики.
+- TLS ClientHello, размазанный по сегментам, удерживается ограниченно (8 KiB / 16 пакетов / 60 мс на поток, 256 KiB глобально) и после сборки переписывается целиком. Удержание не выполняет классификацию, не продлевает дедлайн новыми пакетами и никогда не теряет пакеты: любой отказ (таймаут, лимит, разрыв, чужой флаг, reuse, pause/shutdown, смена конфига) сначала выталкивает оригиналы в FIFO в порядке захвата. `run_next` отдаёт по одному пакету и читает источник только при пустой FIFO.
+- Точная ретрансмиссия удержанного сегмента отбрасывается без дублирования; любое другое перекрытие или несовпадение seq флашит поток и делает его Direct до конца рукопожатия. Небезопасные пересобранные формы с известным доменом уходят direct с packet-level `pipeline.fail_open.reassembled`; split point в отправленном префиксе — `transform_unavailable_reassembled_prefix`. Незавершённые пересборки без packet decision считаются отдельно flow-level `pipeline.reassembly.abandoned` и не увеличивают parent/adapter fail-open счётчики.
 - Мутации состояния службы доступны только администратору; повышение прав выполняет пользователь.
 
 ## IPC / ACL / service identity

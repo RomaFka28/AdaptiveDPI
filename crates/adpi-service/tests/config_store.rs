@@ -10,7 +10,7 @@ use adpi_ipc::{Command, ConfigCommand, DomainCommand, Request, PROTOCOL_VERSION}
 use adpi_service::app::{dispatch, SelectionView};
 use adpi_service::{App, DataPathOwner, DataPathStatus, ServiceApp};
 use adpi_win::doctor::{ConfigCheck, DoctorReport};
-use adpi_win::{CloseOutcome, PolicySnapshot};
+use adpi_win::{CloseOutcome, PolicySnapshot, RuleCounts};
 use serde_json::{json, Value};
 
 const SERVICE: &str = "version = 1\n";
@@ -61,6 +61,25 @@ strategy_candidates = ["tls_split"]
 
 const INVALID_DOMAINS: &str = "version = 1\n";
 
+/// Service document that turns UDP/QUIC capture on, which changes the
+/// WinDivert filter the adapter builds when it opens.
+const QUIC_SERVICE: &str = r#"version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = true
+quic = true
+ports = [80, 443]
+
+[quic]
+enabled = true
+
+[quic.fake]
+fake_host = "www.google.com"
+"#;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct TestDir(PathBuf);
@@ -87,6 +106,15 @@ impl TestDir {
         fs::write(directory.join("service.toml"), SERVICE).expect("write service config");
         fs::write(directory.join("domains.toml"), domains).expect("write domains config");
         fs::write(directory.join("strategies.toml"), strategies).expect("write strategies config");
+        directory
+    }
+
+    fn sources_with_service(&self, name: &str, service: &str, domains: &str) -> PathBuf {
+        let directory = self.0.join(name);
+        fs::create_dir_all(&directory).expect("create configuration directory");
+        fs::write(directory.join("service.toml"), service).expect("write service config");
+        fs::write(directory.join("domains.toml"), domains).expect("write domains config");
+        fs::write(directory.join("strategies.toml"), STRATEGIES).expect("write strategies config");
         directory
     }
 
@@ -156,6 +184,7 @@ impl OpenStatus {
             snapshot: Mutex::new(PolicySnapshot {
                 version: None,
                 skipped_rules: Vec::new(),
+                rule_counts: RuleCounts::default(),
             }),
             selection: Mutex::new(SelectionView::new(false, Vec::new())),
             apply_policy,
@@ -406,6 +435,7 @@ impl WriteOnceVersionStatus {
             snapshot: Mutex::new(PolicySnapshot {
                 version: None,
                 skipped_rules: Vec::new(),
+                rule_counts: RuleCounts::default(),
             }),
             recorded: AtomicBool::new(false),
         }
@@ -491,6 +521,7 @@ impl TransitionStatus {
             snapshot: Mutex::new(PolicySnapshot {
                 version: None,
                 skipped_rules: Vec::new(),
+                rule_counts: RuleCounts::default(),
             }),
             state: Mutex::new(None),
             target,
@@ -697,6 +728,224 @@ fn valid_apply_increments_version_and_replaces_the_domain_view() {
         .result
         .expect("status succeeds");
     assert_eq!(status["config"]["version"], json!(2));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_reordered_port_list_does_not_ask_for_a_restart() {
+    let directory = TestDir::new("capture-port-order");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The filter builder sorts and deduplicates ports, so the same set in a
+    // different order produces the same WinDivert string and no restart.
+    let reordered = "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = false\nquic = false\nports = [443, 80]\n";
+    let candidate = directory.sources_with_service("reordered", reordered, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the reordered candidate applies");
+
+    assert_eq!(
+        response["warnings"],
+        json!([]),
+        "the same port set in another order is not a capture change: {}",
+        response["warnings"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn changing_only_the_quic_fake_profile_does_not_ask_for_a_restart() {
+    let directory = TestDir::new("capture-fake-profile");
+    let store = directory.store("active", INITIAL_DOMAINS);
+    let first = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    first
+        .attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let enabled = directory.sources_with_service("enabled", QUIC_SERVICE, APPLIED_DOMAINS);
+    apply(&first, &enabled).expect("enabling QUIC applies");
+
+    // A restart reopens the adapter; afterwards only fake parameters change,
+    // and those are hot-swapped without touching the filter.
+    let restarted = ServiceApp::new(None).with_config_store(store);
+    let (owner, _status) = OpenOwner::new();
+    restarted
+        .attach_owned_data_path(Box::new(owner))
+        .expect("a restarted data path attaches");
+
+    let other_ttl = QUIC_SERVICE.replace(
+        "fake_host = \"www.google.com\"",
+        "fake_host = \"www.google.com\"\nttl = 4",
+    );
+    let candidate = directory.sources_with_service("other-ttl", &other_ttl, SECOND_APPLIED_DOMAINS);
+    let response = apply(&restarted, &candidate).expect("the fake profile change applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("capture.restart_required")),
+        "fake Initial parameters are hot-swappable: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_rejected_attach_keeps_the_open_capture_signature() {
+    let directory = TestDir::new("capture-rejected-attach");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let rejected = app.attach_control_only(Arc::new(OpenStatus::new()));
+    assert!(
+        rejected.is_err(),
+        "a second attach while an owner is live must be rejected"
+    );
+
+    // The rejected attach must not clear the signature of the live adapter, so
+    // the next capture change still warns.
+    let candidate = directory.sources_with_service("quic", QUIC_SERVICE, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the QUIC candidate applies");
+    assert!(
+        response["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings
+                .iter()
+                .any(|warning| warning["code"] == json!("capture.restart_required"))),
+        "capture is still the pre-restart filter: {}",
+        response["warnings"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_capture_filter_change_warns_that_a_restart_is_required() {
+    let directory = TestDir::new("capture-restart");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate = directory.sources_with_service("candidate", QUIC_SERVICE, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("candidate applies");
+
+    assert_eq!(response["applied"], json!(true));
+    let warnings = response["warnings"]
+        .as_array()
+        .expect("the apply response keeps a warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("capture.restart_required")),
+        "a filter change must not look fully applied: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|warning| warning["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("restart"))),
+        "the warning must tell the operator what to do: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_strategy_only_change_does_not_ask_for_a_restart() {
+    let directory = TestDir::new("capture-unchanged");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate = directory.sources("candidate", APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("candidate applies");
+
+    assert_eq!(response["applied"], json!(true));
+    assert_eq!(
+        response["warnings"],
+        json!([]),
+        "unrelated changes must not ask for a restart"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_queue_capacity_change_warns_and_a_restart_clears_the_warning() {
+    let directory = TestDir::new("capture-queue");
+    let store = directory.store("active", INITIAL_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The WinDivert queue length is set when the adapter opens, exactly like
+    // the filter, so a capacity change cannot take effect on apply either.
+    // Everything else keeps the shipped defaults, so only the queue differs.
+    let queue_service =
+        "version = 1\n\n[queue]\ncapacity = 8192\nbatch_size = 64\nmax_wait_micros = 2000\n";
+    let candidate = directory.sources_with_service("queue", queue_service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the queue change applies");
+    assert!(
+        response["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings
+                .iter()
+                .any(|warning| warning["code"] == json!("capture.restart_required"))),
+        "a queue length change is also baked into the open adapter: {}",
+        response["warnings"]
+    );
+
+    // A restart builds fresh service state from the same store: the adapter
+    // opens with the active configuration, so the same candidate is clean.
+    let restarted = ServiceApp::new(None).with_config_store(store);
+    let (owner, _status) = OpenOwner::new();
+    restarted
+        .attach_owned_data_path(Box::new(owner))
+        .expect("a restarted data path attaches");
+    let response = apply(&restarted, &candidate).expect("the same candidate applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("capture.restart_required")),
+        "after the restart capture matches the configuration again: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unrelated_change_keeps_warning_until_the_service_restarts() {
+    let directory = TestDir::new("capture-restart-pending");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let enabled = directory.sources_with_service("enabled", QUIC_SERVICE, APPLIED_DOMAINS);
+    let first = apply(&app, &enabled).expect("enabling QUIC applies");
+    assert!(
+        first["warnings"].as_array().is_some_and(|warnings| warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("capture.restart_required"))),
+        "the first filter change warns: {}",
+        first["warnings"]
+    );
+
+    // The open filter is still TCP-only, so every later apply compares against
+    // it: an unrelated domain change must keep warning until the restart.
+    let later = directory.sources_with_service("later", QUIC_SERVICE, SECOND_APPLIED_DOMAINS);
+    let second = apply(&app, &later).expect("the later candidate applies");
+    assert!(
+        second["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings
+                .iter()
+                .any(|warning| warning["code"] == json!("capture.restart_required"))),
+        "capture is still the old filter until the service restarts: {}",
+        second["warnings"]
+    );
 }
 
 #[cfg(windows)]
@@ -1370,9 +1619,10 @@ fn concurrent_status_and_apply_never_mix_pipeline_fields() {
     let skipped_domains = r#"version = 1
 
 [[rules]]
-pattern = "*.example.com"
+pattern = "api.example.com"
 action = "allow"
 strategy_candidates = ["tls_split"]
+exclusions = ["api.example.com"]
 "#;
     let skipped = directory.sources("skipped", skipped_domains);
     let applied = directory.sources("applied", APPLIED_DOMAINS);
@@ -1413,10 +1663,11 @@ strategy_candidates = ["tls_split"]
 }
 
 #[test]
-fn skipped_wildcard_rules_are_visible_and_mark_the_snapshot_partial() {
+fn skipped_rules_are_visible_and_mark_the_snapshot_partial() {
     let directory = TestDir::new("skipped-rules");
     let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
-    let skipped = "*.example.com: wildcard allow rules are not represented by the exact-domain selector; the affected traffic stays direct";
+    let skipped =
+        "api.example.com: the allowed domain is removed by the rule exclusions; it stays direct";
     app.attach_owned_data_path(Box::new(SkippedOwner {
         skipped_rules: vec![skipped.to_owned()],
     }))
@@ -1449,7 +1700,7 @@ fn skipped_wildcard_rules_are_visible_and_mark_the_snapshot_partial() {
         listed["reason"]
             .as_str()
             .expect("reason")
-            .contains("wildcard"),
+            .contains("exclusions"),
         "the reason must name the skipped rule: {listed}"
     );
 }

@@ -12,10 +12,11 @@ use adpi_core::metric_names::STRATEGY_SWITCH_METRIC;
 use adpi_core::testing::FakeMetrics;
 use adpi_core::{
     AttemptOutcome, Breaker, BreakerConfig, CircuitBreaker, Controller, DomainState, MetricsDebug,
-    SelectionPolicy, Selector, SelectorController, StrategyScore, SwitchBudget, DEFAULT_HYSTERESIS,
-    LATENCY_BUDGET, MIN_SCORE_SAMPLES, WILSON_Z,
+    ProbeOutcome, SelectionPolicy, Selector, SelectorController, StrategyScore, SwitchBudget,
+    DEFAULT_HYSTERESIS, LATENCY_BUDGET, MIN_SCORE_SAMPLES, WILSON_Z,
 };
-use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
+use adpi_core::{RuleCandidates, RuleIndex, RuleKey};
+use adpi_model::{Decision, DomainName, FlowKey, Ipv4Cidr, Protocol, StrategyId};
 
 fn domain(name: &str) -> DomainName {
     DomainName::parse(name).expect("valid test domain")
@@ -230,6 +231,7 @@ fn selection_policy_defaults_match_the_starting_hypothesis() {
     assert_eq!(policy.min_dwell, Duration::from_secs(60));
     assert_eq!(policy.max_switches_per_domain_per_hour, 6);
     assert_eq!(policy.switch_window, Duration::from_secs(3_600));
+    assert_eq!(policy.max_probes_per_domain_per_hour, 12);
     assert_eq!(policy.min_samples, MIN_SCORE_SAMPLES);
     assert!(policy.hysteresis > 0.0);
     assert_eq!(policy.breaker, BreakerConfig::default());
@@ -519,7 +521,8 @@ fn circuit_breaker_forces_direct_until_a_successful_probe() {
     );
     assert_eq!(
         selector.decide(&flow(8), &example, &candidates, Duration::from_secs(10)),
-        Decision::Direct
+        Decision::Quarantine(Duration::from_secs(53)),
+        "a fully quarantined domain reports quarantine instead of plain Direct"
     );
     assert_eq!(
         selector.decide(&flow(9), &example, &candidates, Duration::from_secs(63)),
@@ -1139,7 +1142,7 @@ fn a_blocked_domain_does_not_consume_the_global_probe() {
 
     assert_eq!(
         selector.decide(&flow(20), &late, &candidates, Duration::from_secs(162)),
-        Decision::Direct,
+        Decision::Quarantine(Duration::from_secs(10)),
         "the late strategy is still inside its own cooldown"
     );
 
@@ -1225,7 +1228,7 @@ fn expired_probe_reopens_instead_of_retrying() {
     );
     assert_eq!(
         selector.decide(&flow(31), &example, &candidates, Duration::from_secs(73)),
-        Decision::Direct,
+        Decision::Quarantine(Duration::from_secs(60)),
         "an expired probe reopens the strategy instead of retrying"
     );
     assert_eq!(
@@ -1873,7 +1876,7 @@ fn stale_domain_probe_pin_does_not_release_a_newer_probe() {
     );
     assert_eq!(
         selector.decide(&flow(201), &example, &candidates, Duration::from_secs(80)),
-        Decision::Direct,
+        Decision::Quarantine(Duration::from_secs(60)),
         "the unanswered probe times out and reopens the strategy"
     );
 
@@ -2239,6 +2242,277 @@ fn stale_candidate_score_is_reverified_by_probe() {
 }
 
 // ---------------------------------------------------------------------------
+// Probe budget, timeout and quarantine
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_budget_bounds_candidate_experiments() {
+    let policy = SelectionPolicy {
+        max_probes_per_domain_per_hour: 2,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("probe-budget.example");
+    let candidates = [
+        strategy("tcp_split"),
+        strategy("fake_tls"),
+        strategy("tls_record_split"),
+    ];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    // A opens its breaker at t=3; B becomes the only untested alternative.
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    let first = flow(401);
+    assert_eq!(
+        selector.decide(&first, &example, &candidates, Duration::from_secs(3)),
+        Decision::Probe(candidates[1].clone())
+    );
+    selector.record_success(&example, &candidates[1], millis(1), Duration::from_secs(3));
+    selector.complete_handshake(&first);
+
+    let second = flow(402);
+    assert_eq!(
+        selector.decide(&second, &example, &candidates, Duration::from_secs(4)),
+        Decision::Probe(candidates[1].clone())
+    );
+    selector.record_success(&example, &candidates[1], millis(1), Duration::from_secs(4));
+    selector.complete_handshake(&second);
+
+    let third = flow(403);
+    assert_eq!(
+        selector.decide(&third, &example, &candidates, Duration::from_secs(5)),
+        Decision::Direct,
+        "an exhausted probe budget must never be bypassed by another experiment"
+    );
+    let state = selector.domain_state(&example).expect("domain state");
+    assert_eq!(state.probe_attempts(Duration::from_secs(5)), 2);
+    assert_eq!(state.probe_budget_remaining(Duration::from_secs(5)), 0);
+    assert_eq!(
+        state.current(),
+        Some(&candidates[0]),
+        "the initial strategy stays active while the budget blocks experiments"
+    );
+    assert_eq!(
+        state.score(&candidates[2]).map(StrategyScore::attempts),
+        Some(0),
+        "no probe of the third candidate"
+    );
+}
+
+#[test]
+fn probe_timeout_expiry_consumes_exactly_one_attempt() {
+    let policy = SelectionPolicy {
+        max_probes_per_domain_per_hour: 1,
+        breaker: BreakerConfig {
+            probe_timeout: Duration::from_secs(1),
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("probe-timeout.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(411), &example, &candidates, Duration::from_secs(3)),
+        Decision::Probe(candidates[1].clone())
+    );
+
+    // The probe deadline was 4 s. At t=4 expiry records the single breaker
+    // verdict, but it must not charge a second probe attempt.
+    assert_eq!(
+        selector.decide(&flow(412), &example, &candidates, Duration::from_secs(4)),
+        Decision::Direct
+    );
+    let state = selector.domain_state(&example).expect("domain state");
+    assert_eq!(state.probe_attempts(Duration::from_secs(4)), 1);
+    assert_eq!(state.probe_budget_remaining(Duration::from_secs(4)), 0);
+    assert_eq!(state.last_probe_outcome(), ProbeOutcome::Timeout);
+    assert_eq!(
+        state
+            .breaker(&candidates[1])
+            .expect("candidate breaker")
+            .failures_in_window(Duration::from_secs(4)),
+        1,
+        "expiry must produce exactly one breaker failure"
+    );
+}
+
+#[test]
+fn expired_half_open_probe_reopens_the_breaker_without_recharging_budget() {
+    let policy = SelectionPolicy {
+        min_dwell: Duration::from_secs(5),
+        max_probes_per_domain_per_hour: 3,
+        breaker: BreakerConfig {
+            cooldown: Duration::from_secs(10),
+            probe_timeout: Duration::from_secs(1),
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("half-open-expiry.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    // B opens at t=3 and its cooldown ends at t=13.
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[1],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(421), &example, &candidates, Duration::from_secs(14)),
+        Decision::Probe(candidates[1].clone()),
+        "a cooled-down strategy is re-verified by one probe"
+    );
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .expect("domain state")
+            .probe_attempts(Duration::from_secs(14)),
+        1
+    );
+
+    // At t=16 exploration is still paced by min_dwell, so the decision reaches
+    // the score comparison, which expires the probe and reopens the breaker.
+    assert_eq!(
+        selector.decide(&flow(422), &example, &candidates, Duration::from_secs(16)),
+        Decision::Apply(candidates[0].clone())
+    );
+    let state = selector.domain_state(&example).expect("domain state");
+    assert_eq!(
+        state
+            .breaker(&candidates[1])
+            .expect("candidate breaker")
+            .state(),
+        CircuitBreaker::Open(Duration::from_secs(26))
+    );
+    assert_eq!(state.probe_attempts(Duration::from_secs(16)), 1);
+    assert_eq!(state.last_probe_outcome(), ProbeOutcome::Timeout);
+}
+
+#[test]
+fn all_quarantined_candidates_return_an_explicit_quarantine() {
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let example = domain("quarantine.example");
+    let candidates = [strategy("tcp_split")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+
+    assert_eq!(
+        selector.decide(&flow(431), &example, &candidates, Duration::from_secs(10)),
+        Decision::Quarantine(Duration::from_secs(53)),
+        "a fully quarantined domain is distinguishable from ordinary Direct"
+    );
+    let status = selector.selection_status(false);
+    let selection = status
+        .domains
+        .iter()
+        .find(|entry| entry.domain == example)
+        .expect("domain in selection status");
+    assert_eq!(
+        selection.quarantined,
+        vec![(candidates[0].clone(), Duration::from_secs(53))]
+    );
+    assert_eq!(selection.probe_attempts, 0);
+    assert_eq!(selection.probe_budget_remaining, 12);
+    assert_eq!(selection.last_probe_outcome, ProbeOutcome::None);
+
+    // The breaker remains the only unblocking state: once its cooldown passes,
+    // the quarantine view is empty because the same breaker is half-open.
+    assert_eq!(
+        selector.decide(&flow(432), &example, &candidates, Duration::from_secs(63)),
+        Decision::Probe(candidates[0].clone())
+    );
+    let status = selector.selection_status(false);
+    assert!(status.domains[0].quarantined.is_empty());
+}
+
+#[test]
+fn config_apply_keeps_recorded_probe_attempts() {
+    let policy = SelectionPolicy {
+        max_probes_per_domain_per_hour: 2,
+        ..SelectionPolicy::default()
+    };
+    let mut selector = Selector::new(policy);
+    let example = domain("probe-budget-config.example");
+    let candidates = [strategy("tcp_split"), strategy("fake_tls")];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            millis(5),
+            Duration::from_secs(second),
+        );
+    }
+    for second in 3..=4 {
+        let probe = flow(440 + second as u16);
+        assert_eq!(
+            selector.decide(&probe, &example, &candidates, Duration::from_secs(second)),
+            Decision::Probe(candidates[1].clone())
+        );
+        selector.record_success(
+            &example,
+            &candidates[1],
+            millis(1),
+            Duration::from_secs(second),
+        );
+        selector.complete_handshake(&probe);
+    }
+
+    selector.set_policy(SelectionPolicy {
+        max_probes_per_domain_per_hour: 5,
+        ..SelectionPolicy::default()
+    });
+    let state = selector.domain_state(&example).expect("domain state");
+    assert_eq!(
+        state.probe_attempts(Duration::from_secs(4)),
+        2,
+        "config apply must not erase recorded attempts"
+    );
+    assert_eq!(state.probe_budget_remaining(Duration::from_secs(4)), 3);
+
+    assert_eq!(
+        selector.decide(&flow(445), &example, &candidates, Duration::from_secs(5)),
+        Decision::Probe(candidates[1].clone()),
+        "the raised limit allows the next experiment"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Typed switch metrics
 // ---------------------------------------------------------------------------
 
@@ -2445,4 +2719,259 @@ fn selector_controller_emits_switch_metric_through_decide_with_now() {
         Decision::Apply(candidates[1].clone())
     );
     assert_eq!(metrics.counter(STRATEGY_SWITCH_METRIC), 1);
+}
+
+#[test]
+fn selector_controller_applies_exact_then_longest_suffix() {
+    let mut index = RuleIndex::default();
+    index.insert_suffix(domain("example.com"), vec![strategy("suffix")], Vec::new());
+    index.insert_suffix(domain("b.example.com"), vec![strategy("long")], Vec::new());
+    let mut exact = BTreeMap::new();
+    exact.insert(domain("a.example.com"), vec![strategy("exact")]);
+    let mut controller = SelectorController::with_rules(
+        SelectionPolicy::default(),
+        RuleCandidates::new(exact, index),
+    );
+
+    assert_eq!(
+        controller.decide_at(&flow(350), Some(&domain("a.example.com")), Duration::ZERO),
+        Decision::Apply(strategy("exact")),
+        "exact wins over a matching suffix"
+    );
+    assert_eq!(
+        controller.decide_at(&flow(351), Some(&domain("a.b.example.com")), Duration::ZERO),
+        Decision::Apply(strategy("long")),
+        "the longest suffix wins"
+    );
+    assert_eq!(
+        controller.decide_at(
+            &flow(352),
+            Some(&domain("other.example.com")),
+            Duration::ZERO
+        ),
+        Decision::Apply(strategy("suffix"))
+    );
+    assert_eq!(
+        controller.decide_at(&flow(353), Some(&domain("example.com")), Duration::ZERO),
+        Decision::Direct,
+        "a wildcard never matches its bare suffix"
+    );
+}
+
+#[test]
+fn selector_controller_decides_an_ipv4_flow_with_a_synthetic_key() {
+    let mut index = RuleIndex::default();
+    index.insert_ipv4(
+        Ipv4Cidr::parse("203.0.113.0/24").expect("canonical CIDR"),
+        vec![strategy("cidr")],
+    );
+    index.insert_ipv4(
+        Ipv4Cidr::parse("203.0.113.7/32").expect("canonical CIDR"),
+        vec![strategy("host")],
+    );
+    index.exclude_ipv4(Ipv4Cidr::parse("203.0.113.9/32").expect("canonical CIDR"));
+    let controller = SelectorController::with_rules(
+        SelectionPolicy::default(),
+        RuleCandidates::new(BTreeMap::new(), index),
+    );
+
+    let first = controller
+        .decide_ip(
+            &flow(360),
+            "203.0.113.7".parse().expect("IPv4"),
+            Duration::ZERO,
+        )
+        .expect("the /32 rule matches");
+    assert_eq!(
+        first.key(),
+        &RuleKey::Ipv4("203.0.113.7".parse().expect("IPv4"))
+    );
+    assert_eq!(first.key().display_domain().as_str(), "ip-203.0.113.7");
+    assert_eq!(first.decision, Decision::Apply(strategy("host")));
+    assert_eq!(
+        controller
+            .selection_status()
+            .domains
+            .iter()
+            .map(|row| row.domain.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ip-203.0.113.7"],
+        "status reports the IPv4 rule key as an IP-rule key"
+    );
+
+    assert_eq!(
+        controller
+            .decide_ip(
+                &flow(361),
+                "203.0.113.8".parse().expect("IPv4"),
+                Duration::ZERO
+            )
+            .map(|decision| decision.decision),
+        Some(Decision::Apply(strategy("cidr"))),
+        "a sibling address uses the wider prefix"
+    );
+    assert_eq!(
+        controller.decide_ip(
+            &flow(362),
+            "203.0.113.9".parse().expect("IPv4"),
+            Duration::ZERO
+        ),
+        None,
+        "the exclude prefix wins over the allow"
+    );
+    assert_eq!(
+        controller.decide_ip(
+            &flow(363),
+            "198.51.100.1".parse().expect("IPv4"),
+            Duration::ZERO
+        ),
+        None
+    );
+}
+
+#[test]
+fn selector_controller_reconciles_state_created_by_a_suffix_rule() {
+    let mut index = RuleIndex::default();
+    index.insert_suffix(domain("example.com"), vec![strategy("suffix")], Vec::new());
+    let mut controller = SelectorController::with_rules(
+        SelectionPolicy::default(),
+        RuleCandidates::new(BTreeMap::new(), index),
+    );
+    let subdomain = domain("a.example.com");
+    assert_eq!(
+        controller.decide_at(&flow(370), Some(&subdomain), Duration::ZERO),
+        Decision::Apply(strategy("suffix"))
+    );
+
+    let mut index = RuleIndex::default();
+    index.insert_suffix(domain("example.com"), vec![strategy("renamed")], Vec::new());
+    controller.replace_rules(
+        SelectionPolicy::default(),
+        RuleCandidates::new(BTreeMap::new(), index),
+        Duration::from_secs(1),
+    );
+
+    assert!(
+        controller.domain_state(&subdomain).is_some(),
+        "a rule that still matches must keep its domain state"
+    );
+    assert_eq!(
+        controller.decide_at(&flow(371), Some(&subdomain), Duration::from_secs(2)),
+        Decision::Apply(strategy("renamed")),
+        "the new suffix candidate is used"
+    );
+}
+
+#[test]
+fn an_ip_shaped_domain_and_ipv4_rule_never_share_state() {
+    let ip: Ipv4Addr = "203.0.113.7".parse().expect("IPv4");
+    let ip_shaped = domain("ip-203.0.113.7");
+    let mut index = RuleIndex::default();
+    index.insert_ipv4(
+        Ipv4Cidr::parse("203.0.113.0/24").expect("canonical CIDR"),
+        vec![strategy("cidr")],
+    );
+    let mut exact = BTreeMap::new();
+    exact.insert(ip_shaped.clone(), vec![strategy("domain")]);
+    let rules = RuleCandidates::new(exact, index);
+    let mut controller = SelectorController::with_rules(SelectionPolicy::default(), rules.clone());
+
+    assert_eq!(
+        controller.decide_at(&flow(380), Some(&ip_shaped), Duration::ZERO),
+        Decision::Apply(strategy("domain"))
+    );
+    let ip_decision = controller
+        .decide_ip(&flow(381), ip, Duration::ZERO)
+        .expect("the CIDR rule matches");
+    assert_eq!(ip_decision.key(), &RuleKey::Ipv4(ip));
+    assert_eq!(ip_decision.decision, Decision::Apply(strategy("cidr")));
+
+    let domain_state = controller.domain_state(&ip_shaped).expect("domain state");
+    let ip_state = controller.ipv4_state(ip).expect("IPv4 state");
+    assert_eq!(domain_state.current(), Some(&strategy("domain")));
+    assert_eq!(ip_state.current(), Some(&strategy("cidr")));
+    assert_ne!(domain_state, ip_state, "the states must not be shared");
+
+    controller.record_failure(
+        &flow(380),
+        &ip_shaped,
+        &strategy("domain"),
+        millis(1),
+        Duration::from_secs(1),
+    );
+    assert!(
+        controller
+            .ipv4_state(ip)
+            .expect("IPv4 state remains")
+            .score(&strategy("domain"))
+            .is_none(),
+        "a domain outcome must not enter the IPv4 state"
+    );
+
+    controller.replace_rules(SelectionPolicy::default(), rules, Duration::from_secs(2));
+    assert!(
+        controller.domain_state(&ip_shaped).is_some(),
+        "reconciliation must keep the domain state"
+    );
+    assert!(
+        controller.ipv4_state(ip).is_some(),
+        "reconciliation must keep the IPv4 state"
+    );
+
+    let status = controller.selection_status();
+    let rows: Vec<_> = status
+        .domains
+        .iter()
+        .filter(|row| row.domain == ip_shaped)
+        .collect();
+    assert_eq!(rows.len(), 2, "both states stay visible in status");
+    assert!(rows.iter().any(|row| row.ipv4 == Some(ip)));
+    assert!(rows.iter().any(|row| row.ipv4.is_none()));
+}
+
+#[test]
+fn an_earlier_ip_decision_does_not_rewind_the_controller_clock() {
+    let ip: Ipv4Addr = "203.0.113.7".parse().expect("IPv4");
+    let mut index = RuleIndex::default();
+    index.insert_ipv4(
+        Ipv4Cidr::parse("203.0.113.0/24").expect("canonical CIDR"),
+        vec![strategy("cidr")],
+    );
+    let mut exact = BTreeMap::new();
+    exact.insert(domain("first.example"), vec![strategy("domain")]);
+    exact.insert(domain("second.example"), vec![strategy("domain")]);
+    let mut controller = SelectorController::with_rules(
+        SelectionPolicy::default(),
+        RuleCandidates::new(exact, index),
+    );
+
+    assert_eq!(
+        controller.decide_at(
+            &flow(390),
+            Some(&domain("first.example")),
+            Duration::from_secs(10)
+        ),
+        Decision::Apply(strategy("domain"))
+    );
+
+    // This call is older than the previous decision. It must still apply the
+    // IP rule, but it must not move the controller clock backwards.
+    let ip_decision = controller
+        .decide_ip(&flow(391), ip, Duration::from_secs(5))
+        .expect("the CIDR rule matches");
+    assert_eq!(ip_decision.decision, Decision::Apply(strategy("cidr")));
+    assert_eq!(ip_decision.key(), &RuleKey::Ipv4(ip));
+
+    assert_eq!(
+        controller.decide(&flow(392), Some(&domain("second.example"))),
+        Decision::Apply(strategy("domain"))
+    );
+    let state = controller
+        .domain_state(&domain("second.example"))
+        .expect("the compatible decide created state");
+    assert_eq!(
+        state.last_seen(),
+        Duration::from_secs(10),
+        "decide() must use the monotonic controller clock, not the earlier IP time"
+    );
 }

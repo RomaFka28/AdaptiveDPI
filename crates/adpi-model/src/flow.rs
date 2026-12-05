@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 pub enum Protocol {
     /// Transmission Control Protocol. The only protocol the MVP may mutate.
     Tcp,
-    /// User Datagram Protocol. Parsed for exclusion only and never mutated.
+    /// User Datagram Protocol. Parsed for identification; the opt-in QUIC
+    /// branch may add fakes or send IPv4 fragments instead of the original.
     Udp,
 }
 

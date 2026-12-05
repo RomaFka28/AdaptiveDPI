@@ -4,13 +4,15 @@
 //! пакет без изменений. Pipeline не знает о Windows, драйвере, сети и времени
 //! ожидания: все порты приходят из traits, поэтому тесты полностью детерминированы.
 //!
-//! Классификация может собрать домен из нескольких TCP-сегментов. Для одного
-//! непрерывного TLS ClientHello безопасен только TCP split последнего фрагмента:
-//! предыдущие байты уже отправлены, поэтому стратегия не может переписать их или
-//! повторно отправить собранный handshake. `split_at` остаётся относительным к
-//! началу ClientHello и должен попадать внутрь последнего фрагмента. Остальные
-//! формы уходят direct с packet-level `pipeline.fail_open.reassembled`; брошенные
-//! пересборки без packet decision считает flow-level `pipeline.reassembly.abandoned`.
+//! Классификация может собрать домен из нескольких TCP-сегментов. Первый полёт
+//! outbound TLS:443 ClientHello удерживается ограниченно: сегменты не уходят на
+//! провод, пока запись не собрана, а затем сообщение переписывается целиком с
+//! корректными sequence numbers. Удержание не классифицирует пакеты и не
+//! продлевает 60-мс дедлайн. Любой отказ выталкивает оригиналы в FIFO в порядке
+//! захвата и делает поток Direct до конца рукопожатия; packet-level
+//! `pipeline.fail_open.reassembled` остаётся для форм, которые не удалось
+//! удержать или выпустить, а брошенные пересборки без packet decision считает
+//! flow-level `pipeline.reassembly.abandoned`.
 //!
 //! Исходящий ClientHello привязывает handshake, а входящий ServerHello или RST
 //! коррелируется по обратному FlowKey и pin TTL. Исход уходит в controller
@@ -36,7 +38,7 @@
 //! wall clock исключают fallback: явный адрес важнее кэша, а без времени
 //! свежесть записи неизвестна.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -47,11 +49,16 @@ use adpi_model::{
     PacketRecord, StrategyId,
 };
 use adpi_packet::{
-    fix_ipv4_checksum, fix_tcp_checksum,
-    tls::{client_hello_record_len, TLS_CONTENT_TYPE_HANDSHAKE},
-    PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
+    fix_ipv4_checksum, fix_tcp_checksum, fragment_udp_datagram,
+    quic::{parse_quic_initial, QuicCryptoFragment, QUIC_INITIAL_MIN_DATAGRAM_LEN},
+    tls::{
+        client_hello_record_len, extract_sni_from_partial_handshake, TLS_CONTENT_TYPE_HANDSHAKE,
+    },
+    PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
 };
-use adpi_strategies::{OutPacket, OutPacketKind, Strategy, StrategyProfile, TransformPlan};
+use adpi_strategies::{
+    mss::limit_plan, quic_fake, OutPacket, OutPacketKind, Strategy, StrategyProfile, TransformPlan,
+};
 
 use crate::classify::{
     classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
@@ -62,6 +69,7 @@ use crate::metric_names::{
     ADAPTER_FAIL_OPEN_METRIC, HANDSHAKE_FAILURE_METRIC, HANDSHAKE_LATENCY_METRIC,
     HANDSHAKE_SUCCESS_METRIC,
 };
+use crate::rules::RuleKey;
 use crate::traits::{
     Clock, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics, PacketSink,
     PacketSource,
@@ -69,6 +77,8 @@ use crate::traits::{
 
 /// Число байтов, достаточных для проверки framing одной TLS-записи.
 const CLIENT_HELLO_PREFIX_LEN: usize = 9;
+/// Destination port of the opt-in QUIC capture and UDP decoy branch.
+const QUIC_PORT: u16 = 443;
 /// Совпадает с жёстким пределом классификатора: дальнейшие фрагменты не
 /// могут завершить пересборку, а значит не должны считаться безопасными.
 const MAX_SEGMENTED_CLIENT_HELLO_FRAGMENTS: usize = 16;
@@ -87,6 +97,29 @@ const HANDSHAKE_SERVER_HELLO: u8 = 2;
 /// Минимальная длина начала ServerHello: TLS record header и handshake header
 /// с типом и длиной. Тело не разбирается.
 const SERVER_HELLO_PREFIX_LEN: usize = 9;
+/// MSS по умолчанию, когда SYN или SYN-ACK его не объявил.
+///
+/// 1460 — типичный payload Ethernet MTU без IPv4/TCP-заголовков. Значение
+/// действует только для TCP-потоков 80/443, которые уже идут через стратегию;
+/// без объявленного MSS сегментация ведёт себя как раньше.
+pub const DEFAULT_MSS: usize = 1460;
+
+/// Максимальное время удержания первого полёта segmented ClientHello.
+///
+/// Дедлайн считается от первого удержанного пакета и не продлевается
+/// следующими сегментами: поток либо успевает собрать запись, либо
+/// флашится unchanged.
+const HELD_CLIENT_HELLO_TIMEOUT: Duration = Duration::from_millis(60);
+/// Глобальный предел payload-байт, удержанных по всем потокам.
+///
+/// При превышении самый старый удерживаемый поток флашится полностью. Предел
+/// защищает память процесса от всплеска соединений.
+const MAX_HELD_BYTES: usize = 256 * 1024;
+/// Сколько частей выпущенного ClientHello может попасть в FIFO одной пачкой.
+///
+/// Совпадает с пределом плана: 8 KiB ClientHello при минимальном MSS умещается
+/// в меньшее число сегментов, но граница держит память и порядок явными.
+const MAX_HELD_RELEASE_PIECES: usize = 64;
 
 /// Состояние строго непрерывной пересборки одного TLS ClientHello.
 ///
@@ -104,6 +137,41 @@ struct SegmentedClientHello {
     fragments: usize,
     invalid: bool,
     last_seen: Duration,
+    /// Сырые пакеты первого полёта, пока поток удерживается.
+    held: Option<HeldClientHello>,
+}
+
+/// Один удержанный TCP-сегмент первого полёта ClientHello.
+#[derive(Debug)]
+struct HeldSegment {
+    packet: PacketRecord,
+    seq: u32,
+    flags: u8,
+    offset: usize,
+    len: usize,
+}
+
+/// Удержанный первый полёт ClientHello в порядке захвата.
+#[derive(Debug)]
+struct HeldClientHello {
+    segments: Vec<HeldSegment>,
+    payload: Vec<u8>,
+    started: Duration,
+}
+
+/// Итог наблюдения сегмента для удерживаемого потока.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentedObserve {
+    /// Поток не удерживается; решение остаётся обычному пути.
+    Tracked,
+    /// Сегмент добавлен, запись ещё не собрана.
+    Held,
+    /// Точная ретрансмиссия уже удержанного сегмента: байты не дублируются.
+    Duplicate,
+    /// Очередной сегмент завершил TLS-запись.
+    Complete,
+    /// Разрыв, перекрытие, флаг или предел: поток нужно флашнуть.
+    Broken,
 }
 
 impl SegmentedClientHello {
@@ -118,20 +186,87 @@ impl SegmentedClientHello {
             fragments: 0,
             invalid: false,
             last_seen: now,
+            held: None,
         }
     }
 
-    fn observe(&mut self, seq: u32, payload: &[u8], flags: u8, now: Duration) {
+    /// Начинает удержание с уже наблюдённого первого сегмента.
+    fn start_hold(&mut self, packet: &PacketRecord, payload: &[u8], flags: u8, now: Duration) {
+        self.held = Some(HeldClientHello {
+            segments: vec![HeldSegment {
+                packet: packet.clone(),
+                seq: self.origin,
+                flags,
+                offset: 0,
+                len: payload.len(),
+            }],
+            payload: payload.to_vec(),
+            started: now,
+        });
+    }
+
+    /// Возвращает объём удержанного payload.
+    fn held_payload_len(&self) -> usize {
+        self.held.as_ref().map_or(0, |held| held.payload.len())
+    }
+
+    /// Возвращает true, когда удержанный полёт покрывает TLS-запись целиком.
+    fn held_ready(&self) -> bool {
+        self.held.is_some()
+            && !self.invalid
+            && self.expected_len == Some(self.total_len)
+            && self
+                .held
+                .as_ref()
+                .is_some_and(|held| held.payload.len() == self.total_len)
+    }
+
+    /// Наблюдает сегмент и, если поток удерживается, добавляет сырые байты.
+    ///
+    /// Точная ретрансмиссия (тот же seq, длина и байты) отбрасывается до
+    /// проверки непрерывности, поэтому не инвалидирует удержание. Любое другое
+    /// расхождение делает удержание небезопасным.
+    fn observe(
+        &mut self,
+        packet: Option<&PacketRecord>,
+        seq: u32,
+        payload: &[u8],
+        flags: u8,
+        now: Duration,
+    ) -> SegmentedObserve {
         self.last_seen = now;
-        if self.invalid || payload.is_empty() {
-            return;
+        if payload.is_empty() {
+            return if self.held.is_some() {
+                SegmentedObserve::Duplicate
+            } else {
+                SegmentedObserve::Tracked
+            };
         }
-        if seq != self.next_seq
+        if let Some(held) = &self.held {
+            let duplicate = held.segments.iter().any(|segment| {
+                segment.seq == seq
+                    && segment.len == payload.len()
+                    && held
+                        .payload
+                        .get(segment.offset..segment.offset + segment.len)
+                        == Some(payload)
+            });
+            if duplicate {
+                return SegmentedObserve::Duplicate;
+            }
+        }
+        if self.invalid
             || flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST) != 0
             || self.fragments >= MAX_SEGMENTED_CLIENT_HELLO_FRAGMENTS
+            || seq != self.next_seq
+            || self.total_len.saturating_add(payload.len()) > MAX_HANDSHAKE_BYTES
         {
             self.invalid = true;
-            return;
+            return if self.held.is_some() {
+                SegmentedObserve::Broken
+            } else {
+                SegmentedObserve::Tracked
+            };
         }
 
         if self.prefix.len() < CLIENT_HELLO_PREFIX_LEN {
@@ -141,19 +276,59 @@ impl SegmentedClientHello {
         if self.prefix.len() == CLIENT_HELLO_PREFIX_LEN && self.expected_len.is_none() {
             match client_hello_record_len(&self.prefix) {
                 Ok(len) => self.expected_len = Some(len),
-                Err(_) => self.invalid = true,
+                Err(_) => {
+                    self.invalid = true;
+                    return if self.held.is_some() {
+                        SegmentedObserve::Broken
+                    } else {
+                        SegmentedObserve::Tracked
+                    };
+                }
             }
         }
 
-        self.total_len = self.total_len.saturating_add(payload.len());
-        self.next_seq = seq.wrapping_add(payload.len() as u32);
-        self.fragments += 1;
+        let offset = self.total_len;
+        let total_len = self.total_len.saturating_add(payload.len());
         if self
             .expected_len
-            .is_some_and(|expected| self.total_len > expected)
+            .is_some_and(|expected| total_len > expected)
         {
+            // Сегмент выходит за объявленную запись: он не становится частью
+            // удержания и уйдёт в fail-open отдельно, без дублирования.
             self.invalid = true;
+            return if self.held.is_some() {
+                SegmentedObserve::Broken
+            } else {
+                SegmentedObserve::Tracked
+            };
         }
+        self.total_len = total_len;
+        self.next_seq = seq.wrapping_add(payload.len() as u32);
+        self.fragments += 1;
+
+        if let Some(held) = &mut self.held {
+            let Some(packet) = packet else {
+                self.invalid = true;
+                return SegmentedObserve::Broken;
+            };
+            held.segments.push(HeldSegment {
+                packet: packet.clone(),
+                seq,
+                flags,
+                offset,
+                len: payload.len(),
+            });
+            held.payload.extend_from_slice(payload);
+            if !self.invalid && self.expected_len == Some(self.total_len) {
+                return SegmentedObserve::Complete;
+            }
+            return if self.invalid {
+                SegmentedObserve::Broken
+            } else {
+                SegmentedObserve::Held
+            };
+        }
+        SegmentedObserve::Tracked
     }
 
     fn is_safe(&self) -> bool {
@@ -223,7 +398,11 @@ struct PendingHandshake {
     first_seen: Duration,
     /// Момент последнего пакета pinned-потока.
     last_seen: Duration,
-    domain: DomainName,
+    /// Ключ состояния селектора, зафиксированный вместе с pin.
+    ///
+    /// Variant distinguishes a real domain from an IPv4 rule, so a late
+    /// outcome can never be applied to a same-named domain.
+    key: RuleKey,
     strategy: StrategyId,
     /// Наблюдается ли handshake. Только TLS: HTTP pin сохраняет прежнюю
     /// семантику без ServerHello и без timeout-исхода.
@@ -239,7 +418,7 @@ struct PendingHandshake {
 impl PendingHandshake {
     fn new(
         now: Duration,
-        domain: DomainName,
+        key: RuleKey,
         strategy: StrategyId,
         observes: bool,
         client_hello: Option<ClientHelloId>,
@@ -248,7 +427,7 @@ impl PendingHandshake {
         Self {
             first_seen: now,
             last_seen: now,
-            domain,
+            key,
             strategy,
             observes,
             client_hello,
@@ -286,6 +465,37 @@ impl PendingHandshake {
     }
 }
 
+/// Outcome of inspecting one captured UDP datagram for QUIC handling.
+struct QuicOutcome {
+    kind: QuicKind,
+    /// The SNI was assembled from more than one Initial datagram.
+    reassembled: bool,
+}
+
+impl QuicOutcome {
+    fn simple(kind: QuicKind) -> Self {
+        Self {
+            kind,
+            reassembled: false,
+        }
+    }
+}
+
+enum QuicKind {
+    /// The datagram is not a decryptable QUIC v1 Initial.
+    NotInitial,
+    /// A decrypted Initial without a usable SNI.
+    NoSni,
+    /// A decrypted Initial whose SNI the allowlist does not cover.
+    NotAllowed,
+    /// An allowlisted SNI for which the fake builder produced nothing.
+    FakeEmpty,
+    /// An allowlisted SNI with ready fake datagrams.
+    Fakes(Vec<OutPacket>),
+    /// This flow already got a fake for this packet number; stay direct.
+    Faked,
+}
+
 /// Что входящий пакет доказывает об ожидающем handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InboundEvidence {
@@ -319,6 +529,8 @@ pub const REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED: &str = "transform_unavailabl
 /// Причина аудита: ClientHello-relative split point уже находится в отправленном префиксе.
 pub const REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX: &str =
     "transform_unavailable_reassembled_prefix";
+/// Причина аудита: выход стратегии не удалось уложить в MSS потока.
+pub const REASON_TRANSFORM_SEGMENTATION: &str = "transform_segmentation_fail_open";
 /// Причина аудита: стратегия применена.
 pub const REASON_STRATEGY_APPLIED: &str = "strategy_applied";
 /// Причина аудита: безопасно разделён только последний фрагмент ClientHello.
@@ -329,10 +541,135 @@ pub const REASON_STRATEGY_PROBE: &str = "strategy_probe";
 pub const REASON_STRATEGY_PROBE_REASSEMBLED: &str = "strategy_probe_reassembled_tail";
 /// Причина аудита: policy controller запаниковал.
 pub const REASON_POLICY_PANIC: &str = "policy_panic";
+/// Причина аудита: IP-решение policy относится к другому адресу.
+pub const REASON_POLICY_KEY_MISMATCH: &str = "policy_key_mismatch";
 /// Причина аудита: стратегия преобразования запаниковала.
 pub const REASON_TRANSFORM_PANIC: &str = "transform_panic";
 /// Счётчик ошибок источника.
 pub const METRIC_SOURCE_ERRORS: &str = "pipeline.source_errors";
+
+/// Captured outbound UDP/443 datagrams while QUIC handling is enabled.
+pub const METRIC_UDP_CAPTURED: &str = "pipeline.udp.captured";
+/// Datagrams that decrypted as a QUIC v1 Initial.
+pub const METRIC_UDP_INITIAL: &str = "pipeline.udp.initial";
+/// Datagrams whose allowlisted SNI produced fakes and then the replacement.
+///
+/// Counted when the fakes are followed by a delivered replacement: the whole
+/// original or both IPv4 fragments. A fallback that delivers the original
+/// after the first fragment was rejected is fail-open, not a transform, and a
+/// failed delivery is a sink error.
+pub const METRIC_UDP_TRANSFORMED: &str = "pipeline.udp.transformed";
+/// Captured datagrams whose Initial decrypted but carried no usable SNI.
+///
+/// Chrome splits the ClientHello over several Initial datagrams; this counter
+/// shows when even the prefix parse did not reach the name.
+pub const METRIC_UDP_NO_SNI: &str = "pipeline.udp.no_sni";
+/// Initials whose SNI is not covered by the allowlist.
+pub const METRIC_UDP_NOT_ALLOWED: &str = "pipeline.udp.not_allowed";
+/// Allowlisted Initials for which no fake datagram could be built.
+pub const METRIC_UDP_FAKE_EMPTY: &str = "pipeline.udp.fake_empty";
+/// Initials whose SNI was assembled from several CRYPTO datagrams.
+pub const METRIC_UDP_REASSEMBLED: &str = "pipeline.udp.reassembled";
+/// Initials replaced on the wire by two IPv4 fragments; a split that cannot be
+/// built, or whose first fragment is rejected, falls back to the whole original
+/// and is not counted here. A rejected second fragment is a sink error.
+pub const METRIC_UDP_FRAGMENTED: &str = "pipeline.udp.fragmented";
+
+/// How long buffered CRYPTO fragments stay valid without a new datagram.
+const QUIC_FRAGMENT_TTL: Duration = Duration::from_secs(2);
+/// How long one flow remembers which Initial it faked last.
+///
+/// Longer than the fragment TTL on purpose: a delayed retransmission of the
+/// same Initial packet must not repeat the burst, while a new handshake
+/// attempt with a fresh packet number does, and a new connection on the same
+/// five-tuple after this idle gap starts clean.
+const QUIC_FLOW_TTL: Duration = Duration::from_secs(60);
+/// Maximum number of flows whose CRYPTO stream is buffered.
+const MAX_QUIC_FLOWS: usize = 256;
+/// Maximum CRYPTO bytes kept per flow.
+const MAX_QUIC_CRYPTO_BYTES: usize = 8 * 1024;
+/// Maximum CRYPTO fragments kept per flow.
+const MAX_QUIC_FRAGMENTS: usize = 16;
+
+/// Bounded reassembly of one QUIC flow's CRYPTO stream.
+///
+/// Chrome splits the ClientHello over several Initial datagrams, so the SNI is
+/// often absent from the first one. Fragments are buffered per flow, the
+/// contiguous prefix from offset zero is rebuilt on demand, and the entry is
+/// dropped by TTL or when the bounds above are reached.
+struct QuicReassembly {
+    fragments: BTreeMap<u64, Vec<u8>>,
+    bytes: usize,
+    last_seen: Duration,
+    /// Packet number of the Initial that last triggered a fake burst.
+    ///
+    /// A retransmission repeats the packet number, so it stays direct. A new
+    /// handshake attempt carries a fresh number and earns its own burst.
+    ///
+    /// Only the last number is kept: an older duplicate that arrives after a
+    /// newer burst is faked again. The original is still delivered once, so the
+    /// cost is one extra decoy burst, never a lost handshake.
+    last_faked_pn: Option<u64>,
+}
+
+impl QuicReassembly {
+    fn new(now: Duration) -> Self {
+        Self {
+            fragments: BTreeMap::new(),
+            bytes: 0,
+            last_seen: now,
+            last_faked_pn: None,
+        }
+    }
+
+    fn insert(&mut self, fragment: &QuicCryptoFragment) -> bool {
+        if fragment.data.is_empty()
+            || self.fragments.len() >= MAX_QUIC_FRAGMENTS
+            || self.bytes.saturating_add(fragment.data.len()) > MAX_QUIC_CRYPTO_BYTES
+            || self.fragments.contains_key(&fragment.offset)
+        {
+            return false;
+        }
+        self.bytes += fragment.data.len();
+        self.fragments
+            .insert(fragment.offset, fragment.data.clone());
+        true
+    }
+
+    /// Rebuilds the contiguous prefix that starts at offset zero.
+    fn prefix(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut next = 0u64;
+        for (offset, data) in &self.fragments {
+            if *offset > next {
+                break;
+            }
+            let Some(end) = offset.checked_add(data.len() as u64) else {
+                break;
+            };
+            if end <= next {
+                continue;
+            }
+            let start = usize::try_from(next - offset).unwrap_or(usize::MAX);
+            if let Some(tail) = data.get(start..) {
+                out.extend_from_slice(tail);
+                next = end;
+            }
+        }
+        out
+    }
+}
+/// Datagrams whose original was delivered unchanged: no Initial, no SNI, an
+/// unknown domain, a fake burst abandoned before delivery, or a requested
+/// fragmentation that could not be built.
+///
+/// The counter is raised before the direct retry, so a failed retry can still
+/// leave it set and the sink counters describe that failure. A fake burst that
+/// was followed by a failed original delivery may already have reached the
+/// wire, so it is not evidence that the datagram stayed untouched.
+pub const METRIC_UDP_FAIL_OPEN: &str = "pipeline.udp.fail_open";
+/// Individual fake datagrams accepted by the sink.
+pub const METRIC_UDP_FAKE_SENT: &str = "pipeline.udp.fake_sent";
 
 /// Счётчик обработанных захваченных пакетов.
 pub const METRIC_PACKETS: &str = "pipeline.packets";
@@ -352,6 +689,11 @@ pub const METRIC_CLOCK_ERRORS: &str = "pipeline.clock_errors";
 pub const METRIC_PARSE_ERRORS: &str = "pipeline.parse_errors";
 /// Счётчик пакетов, отправленных direct из-за sticky-решения потока.
 pub const METRIC_STICKY_DIRECT: &str = "pipeline.sticky_direct";
+/// Счётчик пакетов, отправленных direct после исчерпания лимита осмотра.
+///
+/// Сюда попадают только сегменты уже решённого потока (`max_data_packets` > 0):
+/// классификация, resolver, controller и стратегия для них не вызываются.
+pub const METRIC_FAST_DIRECT: &str = "pipeline.fast_direct";
 /// Счётчик переполнения таблицы потоков.
 pub const METRIC_FLOW_OVERFLOW: &str = "pipeline.flow_overflow";
 /// Счётчик превышений бюджета классификации.
@@ -383,12 +725,39 @@ pub const METRIC_FAIL_OPEN_REASSEMBLED: &str = "pipeline.fail_open.reassembled";
 /// Каждая abandoned reassembly считается ровно один раз при TTL, shutdown или
 /// reuse. Этот счётчик не входит в `pipeline.fail_open` и `adapter.fail_open`.
 pub const METRIC_REASSEMBLY_ABANDONED: &str = "pipeline.reassembly.abandoned";
+/// Пакеты, вынутые из обычного пути и удержанные до сборки ClientHello.
+pub const METRIC_REASSEMBLY_HELD: &str = "pipeline.reassembly.held";
+/// Пакеты, выпущенные успешным переписыванием удержанного ClientHello.
+pub const METRIC_REASSEMBLY_RELEASED: &str = "pipeline.reassembly.released";
+/// Пакеты, выпущенные неизменными при fail-open флаше удержания.
+pub const METRIC_REASSEMBLY_FLUSHED: &str = "pipeline.reassembly.flushed";
 /// Fail-open из-за паники policy controller.
 pub const METRIC_FAIL_OPEN_POLICY_PANIC: &str = "pipeline.fail_open.policy_panic";
+/// Fail-open из-за IP-решения policy с ключом другого адреса.
+pub const METRIC_FAIL_OPEN_POLICY_KEY_MISMATCH: &str = "pipeline.fail_open.policy_key_mismatch";
 /// Fail-open из-за паники стратегии преобразования.
 pub const METRIC_FAIL_OPEN_TRANSFORM_PANIC: &str = "pipeline.fail_open.transform_panic";
+/// Fail-open из-за того, что выход стратегии не удалось уложить в MSS.
+pub const METRIC_FAIL_OPEN_SEGMENTATION: &str = "pipeline.fail_open.segmentation";
 /// Fail-open попытка, в которой оригинал не удалось доставить.
 pub const METRIC_FAIL_OPEN_FAILED: &str = "pipeline.fail_open.failed";
+
+/// Один пакет из внутренней FIFO доставки.
+#[derive(Debug)]
+enum PendingDelivery {
+    /// Оригинал, сброшенный fail-open флашем удержания.
+    ///
+    /// held отмечает пакет, который действительно был удержан: только он
+    /// входит в метрику flushed, пакет-триггер перехода — нет.
+    Original { packet: PacketRecord, held: bool },
+    /// Кусок выпущенного ClientHello; index — сколько кусков плана уже
+    /// доставлено до этого. Он же даёт точный SinkDelivery::Partial при сбое.
+    Rewritten {
+        output: OutPacket,
+        original: PacketRecord,
+        index: usize,
+    },
+}
 
 /// Степень доставки перед ошибкой sink.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +843,16 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     /// them. They are removed as soon as the last such pin is released.
     retained_strategies: HashSet<StrategyId>,
     segmented_client_hellos: HashMap<FlowKey, SegmentedClientHello>,
+    /// Пакеты, которые нужно доставить раньше следующего чтения источника.
+    ///
+    /// Порядок внутри потока совпадает с порядком захвата. run_next снимает
+    /// ровно один элемент за вызов, поэтому один пакет никогда не превращает
+    /// один вызов в пачку.
+    pending_delivery: VecDeque<PendingDelivery>,
+    /// Суммарный payload-объём удержанных потоков.
+    held_bytes: usize,
+    /// Bounded CRYPTO reassembly for opt-in QUIC Initials, keyed by flow.
+    quic_flows: HashMap<FlowKey, QuicReassembly>,
     /// Последний фоновый проход timeout-проверки.
     last_handshake_reap: Option<Duration>,
     /// Последний периодический maintenance-проход packet loop.
@@ -535,6 +914,9 @@ where
             pinned_strategies: HashMap::new(),
             retained_strategies: HashSet::new(),
             segmented_client_hellos: HashMap::new(),
+            pending_delivery: VecDeque::new(),
+            held_bytes: 0,
+            quic_flows: HashMap::new(),
             last_handshake_reap: None,
             last_maintenance_prune: None,
             #[cfg(debug_assertions)]
@@ -588,6 +970,9 @@ where
             pinned_strategies: self.pinned_strategies,
             retained_strategies: self.retained_strategies,
             segmented_client_hellos: self.segmented_client_hellos,
+            pending_delivery: self.pending_delivery,
+            held_bytes: self.held_bytes,
+            quic_flows: self.quic_flows,
             last_handshake_reap: self.last_handshake_reap,
             last_maintenance_prune: self.last_maintenance_prune,
             #[cfg(debug_assertions)]
@@ -611,6 +996,22 @@ where
     pub fn replace_config(&mut self, config: PipelineConfig) {
         let startup_flow_capacity = self.config.flow_capacity;
         let startup_flow_ttl = self.config.flow_ttl;
+        // B1: смена конфига не должна потерять уже вынутые из драйвера пакеты.
+        let held: Vec<FlowKey> = self
+            .segmented_client_hellos
+            .iter()
+            .filter(|(_, state)| state.held.is_some())
+            .map(|(flow, _)| *flow)
+            .collect();
+        let now = self.clock_now();
+        for flow in held {
+            let origin =
+                now.and_then(|now| self.flows.lookup(&flow, now).and_then(FlowEntry::origin));
+            self.flush_held_flow(&flow);
+            if let Some(now) = now {
+                self.mark_direct(flow, origin, now);
+            }
+        }
         let mut config = config.sanitized();
         config.flow_capacity = startup_flow_capacity;
         config.flow_ttl = startup_flow_ttl;
@@ -631,7 +1032,25 @@ where
     }
 
     /// Включает maintenance direct mode.
+    ///
+    /// Удержанные пакеты сначала попадают в FIFO: смена режима не может
+    /// потерять уже вынутый из драйвера трафик.
     pub fn pause(&mut self) {
+        let held: Vec<FlowKey> = self
+            .segmented_client_hellos
+            .iter()
+            .filter(|(_, state)| state.held.is_some())
+            .map(|(flow, _)| *flow)
+            .collect();
+        let now = self.clock_now();
+        for flow in held {
+            let origin =
+                now.and_then(|now| self.flows.lookup(&flow, now).and_then(FlowEntry::origin));
+            self.flush_held_flow(&flow);
+            if let Some(now) = now {
+                self.mark_direct(flow, origin, now);
+            }
+        }
         self.paused = true;
     }
 
@@ -724,6 +1143,7 @@ where
     fn prune_at(&mut self, now: Duration, observed_only: bool) {
         self.last_handshake_reap = Some(now);
         self.last_maintenance_prune = Some(now);
+        self.flush_expired_held(now);
         self.prune_segmented_client_hellos(now);
         self.reap_expired_handshakes(now, observed_only);
     }
@@ -797,9 +1217,9 @@ where
         }
         self.observe(HANDSHAKE_LATENCY_METRIC, latency);
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.controller.record_outcome_with_probe(
+            self.controller.record_outcome_for_key_with_probe(
                 &flow,
-                &pending.domain,
+                &pending.key,
                 &pending.strategy,
                 outcome,
                 latency,
@@ -854,7 +1274,9 @@ where
         if let Some(strategy) = self.pinned_strategies.remove(flow) {
             self.release_retained_strategy(&strategy.id);
         }
-        self.segmented_client_hellos.remove(flow);
+        // B1: переход состояния сначала выталкивает удержанные пакеты в FIFO.
+        self.flush_held_flow(flow);
+        self.take_segmented(flow);
         let _ = catch_unwind(AssertUnwindSafe(|| self.controller.complete_flow(flow)));
     }
 
@@ -877,11 +1299,314 @@ where
     /// Завершает abandoned reassembly без packet-level fail-open счётчиков.
     ///
     /// Удаление записи до increment даёт exactly-once семантику при повторных
-    /// prune/shutdown/reuse вызовах.
+    /// prune/shutdown/reuse вызовах. Удержанный полёт сначала уходит в FIFO:
+    /// отказ от пересборки не теряет захваченные пакеты.
     fn abandon_segmented_client_hello(&mut self, flow: &FlowKey) {
-        if self.segmented_client_hellos.remove(flow).is_some() {
-            self.increment(METRIC_REASSEMBLY_ABANDONED, 1);
+        let Some(state) = self.take_segmented(flow) else {
+            return;
+        };
+        if let Some(held) = state.held {
+            self.enqueue_held(held);
         }
+        self.increment(METRIC_REASSEMBLY_ABANDONED, 1);
+    }
+
+    /// Убирает состояние потока, вычитая его удержанный payload из бюджета.
+    fn take_segmented(&mut self, flow: &FlowKey) -> Option<SegmentedClientHello> {
+        let state = self.segmented_client_hellos.remove(flow)?;
+        self.held_bytes = self.held_bytes.saturating_sub(state.held_payload_len());
+        Some(state)
+    }
+
+    /// Выталкивает удержанные пакеты потока в FIFO в порядке захвата.
+    ///
+    /// Возвращает true, если что-то было удержано. Состояние удаляется: после
+    /// флаша поток больше не удерживается (B13).
+    fn flush_held_flow(&mut self, flow: &FlowKey) -> bool {
+        let Some(state) = self.take_segmented(flow) else {
+            return false;
+        };
+        let Some(held) = state.held else {
+            return false;
+        };
+        self.enqueue_held(held);
+        true
+    }
+
+    /// Переводит удержанный полёт в FIFO по одному пакету.
+    fn enqueue_held(&mut self, held: HeldClientHello) {
+        for segment in held.segments {
+            self.pending_delivery.push_back(PendingDelivery::Original {
+                packet: segment.packet,
+                held: true,
+            });
+        }
+    }
+
+    /// Возвращает true, если хотя бы один поток удерживает первый полёт.
+    fn has_held_flows(&self) -> bool {
+        self.segmented_client_hellos
+            .values()
+            .any(|state| state.held.is_some())
+    }
+
+    /// Учитывает добавленные в удержание байты и сразу применяет глобальный
+    /// предел. Возвращает false, если вытеснен текущий поток: его пакеты уже
+    /// в FIFO, и классификацию продолжать нельзя.
+    fn account_held_bytes(&mut self, flow: &FlowKey, added: usize, now: Duration) -> bool {
+        if added == 0 {
+            return true;
+        }
+        self.held_bytes = self.held_bytes.saturating_add(added);
+        self.increment(METRIC_REASSEMBLY_HELD, 1);
+        self.evict_held_over_cap(flow, now)
+    }
+
+    /// Возвращает true, если поток сейчас удерживает первый полёт.
+    fn flow_is_holding(&self, flow: &FlowKey) -> bool {
+        self.segmented_client_hellos
+            .get(flow)
+            .is_some_and(|state| state.held.is_some())
+    }
+
+    /// Возвращает дедлайн удержания потока, если он удерживается.
+    fn held_deadline(&self, flow: &FlowKey) -> Option<Duration> {
+        self.segmented_client_hellos
+            .get(flow)
+            .and_then(|state| state.held.as_ref())
+            .map(|held| held.started.saturating_add(HELD_CLIENT_HELLO_TIMEOUT))
+    }
+
+    /// Флашит потоки, у которых истёк 60-мс дедлайн удержания.
+    ///
+    /// Вызывается периодическим maintenance, поэтому удержание не зависит от
+    /// прихода следующего пакета. После флаша поток становится Direct (B13).
+    fn flush_expired_held(&mut self, now: Duration) {
+        let expired: Vec<FlowKey> = self
+            .segmented_client_hellos
+            .iter()
+            .filter(|(_, state)| {
+                state.held.as_ref().is_some_and(|held| {
+                    now >= held.started.saturating_add(HELD_CLIENT_HELLO_TIMEOUT)
+                })
+            })
+            .map(|(flow, _)| *flow)
+            .collect();
+        for flow in expired {
+            let origin = self.flows.lookup(&flow, now).and_then(FlowEntry::origin);
+            self.flush_held_flow(&flow);
+            self.mark_direct(flow, origin, now);
+        }
+    }
+
+    /// Возвращает объём payload, удержанного потоком.
+    fn held_payload_len(&self, flow: &FlowKey) -> usize {
+        self.segmented_client_hellos
+            .get(flow)
+            .map_or(0, SegmentedClientHello::held_payload_len)
+    }
+
+    /// Добавляет сегмент в удержание потока.
+    fn observe_held_segment(
+        &mut self,
+        flow: &FlowKey,
+        packet: &PacketRecord,
+        seq: u32,
+        payload: &[u8],
+        flags: u8,
+        now: Duration,
+    ) -> SegmentedObserve {
+        let Some(state) = self.segmented_client_hellos.get_mut(flow) else {
+            return SegmentedObserve::Tracked;
+        };
+        state.observe(Some(packet), seq, payload, flags, now)
+    }
+
+    /// Начинает удержание первого неполного ClientHello.
+    ///
+    /// Классификация не выполняется: сохраняются только сырые пакеты и
+    /// framing-границы. Предел на поток и глобальный бюджет проверяются здесь
+    /// же, поэтому удержание не может вырасти неограниченно.
+    /// Возвращает true, когда удержание действительно начато. Слишком большой
+    /// первый сегмент не сохраняется и уходит обычным fail-open путём.
+    fn begin_hold(
+        &mut self,
+        flow: &FlowKey,
+        packet: &PacketRecord,
+        payload: &[u8],
+        flags: u8,
+        now: Duration,
+    ) -> bool {
+        if self.config.flow_capacity == 0 || payload.len() > MAX_HANDSHAKE_BYTES {
+            return false;
+        }
+        let Some(entry) = self.flows.lookup(flow, now) else {
+            return false;
+        };
+        let Some(origin) = entry.origin() else {
+            return false;
+        };
+        let flow_first_seen = entry.first_seen();
+        if self.segmented_client_hellos.len() >= self.config.flow_capacity {
+            self.prune_segmented_client_hellos(now);
+            if self.segmented_client_hellos.len() >= self.config.flow_capacity {
+                return false;
+            }
+        }
+
+        let mut state = SegmentedClientHello::new(origin, flow_first_seen, now);
+        let _ = state.observe(None, origin, payload, flags, now);
+        state.start_hold(packet, payload, flags, now);
+        self.held_bytes = self.held_bytes.saturating_add(payload.len());
+        self.segmented_client_hellos.insert(*flow, state);
+        self.increment(METRIC_REASSEMBLY_HELD, 1);
+        let _ = self.evict_held_over_cap(flow, now);
+        true
+    }
+
+    /// Возвращает удержанные сегменты в порядке захвата.
+    fn held_segments(&self, flow: &FlowKey) -> Vec<(u32, Vec<u8>)> {
+        self.segmented_client_hellos
+            .get(flow)
+            .and_then(|state| state.held.as_ref())
+            .map(|held| {
+                held.segments
+                    .iter()
+                    .filter_map(|segment| {
+                        held.payload
+                            .get(segment.offset..segment.offset.saturating_add(segment.len))
+                            .map(|payload| (segment.seq, payload.to_vec()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Вытесняет самый старый удерживаемый поток при глобальном пределе.
+    ///
+    /// Порядок детерминирован: сначала по времени первого удержания, затем по
+    /// ключу потока. Возвращает false, если вытеснен текущий поток: его пакеты
+    /// уже в FIFO, и вызывающий не должен продолжать классификацию.
+    fn evict_held_over_cap(&mut self, current: &FlowKey, now: Duration) -> bool {
+        while self.held_bytes > MAX_HELD_BYTES {
+            let oldest = oldest_held(self.segmented_client_hellos.iter());
+            let Some(flow) = oldest else {
+                self.held_bytes = 0;
+                break;
+            };
+            let origin = self.flows.lookup(&flow, now).and_then(FlowEntry::origin);
+            self.flush_held_flow(&flow);
+            self.mark_direct(flow, origin, now);
+            if flow == *current {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Флашит поток, который не удалось удержать или выпустить.
+    ///
+    /// Удержанные пакеты уходят в FIFO в порядке захвата, поток становится
+    /// Direct до конца рукопожатия (B13). Возвращает true, если что-то
+    /// флашнулось и текущий пакет уже в очереди.
+    fn flush_held_direct(&mut self, flow: &FlowKey) -> bool {
+        if !self.flow_is_holding(flow) {
+            return false;
+        }
+        let now = self.clock_now();
+        let origin = now.and_then(|now| self.flows.lookup(flow, now).and_then(FlowEntry::origin));
+        self.flush_held_flow(flow);
+        if let Some(now) = now {
+            self.mark_direct(*flow, origin, now);
+        }
+        true
+    }
+
+    /// Обрабатывает SYN/FLUSH-событие во время удержания.
+    ///
+    /// Сначала удержанные пакеты попадают в FIFO, затем текущий пакет: порядок
+    /// захвата сохраняется. Для нового SYN состояние пятикортежа сбрасывается,
+    /// чтобы следующее соединение снова могло классифицироваться.
+    fn interrupt_hold(
+        &mut self,
+        flow: &FlowKey,
+        packet: &PacketRecord,
+        seq: u32,
+        flags: u8,
+        mss: Option<u16>,
+        now: Duration,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        self.flush_held_flow(flow);
+        let origin = self.flows.lookup(flow, now).and_then(FlowEntry::origin);
+        if flags & TCP_FLAG_SYN != 0 {
+            self.reset_reused_flow(flow, seq.wrapping_add(1), now);
+            if let Some(entry) = self.flows.get_or_create(*flow, now) {
+                entry.observe_syn(seq);
+                entry.observe_client_mss(mss);
+            }
+        } else {
+            self.mark_direct(*flow, origin, now);
+        }
+        self.pending_delivery.push_back(PendingDelivery::Original {
+            packet: packet.clone(),
+            held: false,
+        });
+        Ok(PipelineStep::Held)
+    }
+
+    /// Флашит поток с нарушенной непрерывностью и уходит Direct.
+    fn held_invalid(
+        &mut self,
+        flow: &FlowKey,
+        packet: &PacketRecord,
+        now: Duration,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        let origin = self.flows.lookup(flow, now).and_then(FlowEntry::origin);
+        self.flush_held_flow(flow);
+        self.pending_delivery.push_back(PendingDelivery::Original {
+            packet: packet.clone(),
+            held: false,
+        });
+        self.mark_direct(*flow, origin, now);
+        self.count_fail_open(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED, true);
+        Ok(PipelineStep::Held)
+    }
+
+    /// Ставит куски выпущенного ClientHello в FIFO по одному.
+    fn enqueue_release(&mut self, plan: TransformPlan) -> PipelineStep {
+        let original = plan.original.clone();
+        for (index, output) in plan.outputs.into_iter().enumerate() {
+            self.pending_delivery.push_back(PendingDelivery::Rewritten {
+                output,
+                original: original.clone(),
+                index,
+            });
+        }
+        PipelineStep::Held
+    }
+
+    /// Строит план выпуска удержанного ClientHello по профилю стратегии.
+    fn held_release_plan(
+        &self,
+        flow: &FlowKey,
+        strategy: &Strategy,
+        mss: usize,
+    ) -> Option<TransformPlan> {
+        let state = self.segmented_client_hellos.get(flow)?;
+        if !state.held_ready() {
+            return None;
+        }
+        let held = state.held.as_ref()?;
+        let (boundaries, disorder, seqovl) = match &strategy.profile {
+            StrategyProfile::TcpSplit(profile) => (vec![profile.split_at()], false, 0),
+            StrategyProfile::TlsRecordSplit(profile) => (
+                profile.boundaries(&held.payload)?,
+                profile.disorder(),
+                profile.seqovl(),
+            ),
+            _ => return None,
+        };
+        held_release_plan(state.origin, held, &boundaries, disorder, seqovl, mss)
     }
 
     /// Считает незавершённые пересборки, у которых истёк flow TTL.
@@ -1029,6 +1754,18 @@ where
     where
         F: FnMut(&mut Self),
     {
+        // B9: дедлайн удержания проверяется на каждом вызове, поэтому он не
+        // зависит от cadence фонового maintenance.
+        if self.has_held_flows() {
+            if let Some(now) = self.clock_now() {
+                self.flush_expired_held(now);
+            }
+        }
+        // B10: сначала ровно один пакет из FIFO, источник читается только при
+        // пустой очереди. Один вызов не отправляет пачку.
+        if let Some(step) = self.drain_pending()? {
+            return Ok(step);
+        }
         if self.shutdown {
             return Ok(PipelineStep::Shutdown);
         }
@@ -1038,7 +1775,7 @@ where
             Ok(None) => {
                 self.shutdown = true;
                 self.release_all_pins();
-                return Ok(PipelineStep::Shutdown);
+                return self.drain_pending()?.map_or(Ok(PipelineStep::Shutdown), Ok);
             }
             Err(error) => {
                 self.increment(METRIC_SOURCE_ERRORS, 1);
@@ -1048,6 +1785,80 @@ where
         self.increment(METRIC_PACKETS, 1);
         after_recv(self);
         self.process(packet)
+    }
+
+    /// Отдаёт не больше одного пакета из внутренней FIFO.
+    ///
+    /// None означает пустую очередь: вызывающий читает источник. Ошибка sink
+    /// прерывает вызов, но уже снятый пакет не возвращается в очередь, чтобы
+    /// не отправить его дважды.
+    fn drain_pending(
+        &mut self,
+    ) -> Result<Option<PipelineStep>, PipelineError<Source::Error, Sink::Error>> {
+        let Some(item) = self.pending_delivery.pop_front() else {
+            return Ok(None);
+        };
+        match item {
+            PendingDelivery::Original { packet, held } => {
+                // Пакет снимается с очереди только после успешной доставки:
+                // ошибка sink возвращает его в голову FIFO, а счётчик flushed
+                // растёт лишь по факту выдачи.
+                if let Err(error) = self.deliver(&packet) {
+                    self.increment(METRIC_SINK_ERRORS, 1);
+                    self.pending_delivery
+                        .push_front(PendingDelivery::Original { packet, held });
+                    return Err(match error {
+                        DeliveryError::Failed(error) => PipelineError::Sink {
+                            error,
+                            delivery: SinkDelivery::None,
+                        },
+                        DeliveryError::Panicked => PipelineError::SinkPanic {
+                            delivery: SinkDelivery::None,
+                        },
+                    });
+                }
+                self.increment(METRIC_DIRECT, 1);
+                if held {
+                    self.increment(METRIC_REASSEMBLY_FLUSHED, 1);
+                }
+                Ok(Some(PipelineStep::Forwarded(packet)))
+            }
+            PendingDelivery::Rewritten {
+                output,
+                original,
+                index,
+            } => {
+                let packet = packet_from_output(&output);
+                if let Err(error) = self.deliver(&packet) {
+                    self.increment(METRIC_SINK_ERRORS, 1);
+                    self.pending_delivery
+                        .push_front(PendingDelivery::Rewritten {
+                            output,
+                            original,
+                            index,
+                        });
+                    return Err(match error {
+                        DeliveryError::Failed(error) => PipelineError::Sink {
+                            error,
+                            delivery: SinkDelivery::Partial(index),
+                        },
+                        DeliveryError::Panicked => PipelineError::SinkPanic {
+                            delivery: SinkDelivery::Partial(index),
+                        },
+                    });
+                }
+                self.increment(METRIC_REASSEMBLY_RELEASED, 1);
+                if index == 0 {
+                    self.increment(METRIC_INJECTED, 1);
+                }
+                Ok(Some(PipelineStep::Injected(TransformPlan {
+                    original,
+                    outputs: vec![output],
+                    fake_packets: Vec::new(),
+                    seq_delta: 0,
+                })))
+            }
+        }
     }
 
     fn process(
@@ -1067,7 +1878,25 @@ where
             }
         };
 
-        if self.paused || packet.addr.impostor || packet.addr.loopback || !view.is_tcp() {
+        if self.paused || packet.addr.impostor || packet.addr.loopback {
+            return self.forward(packet);
+        }
+
+        // Opt-in UDP/QUIC branch. It runs before the TCP-only guard and never
+        // rewrites the captured datagram in place: fakes are separate impostor
+        // packets and the original is delivered exactly once after them, unless
+        // `fragment_bytes` replaces it with two IPv4 fragments.
+        if let Some(datagram) = view.udp() {
+            if self.config.quic.is_some()
+                && packet.addr.direction == PacketDirection::Outbound
+                && datagram.header.dst_port == QUIC_PORT
+            {
+                return self.process_quic(packet);
+            }
+            return self.forward(packet);
+        }
+
+        if !view.is_tcp() {
             return self.forward(packet);
         }
 
@@ -1077,8 +1906,12 @@ where
             // задержать или потерять reinject. Очередь и pin не создаются.
             let evidence = inbound_evidence(&view);
             let flow = view.flow_key().reversed();
+            let mss = view.tcp_mss();
             let result = self.forward(packet);
             self.maybe_reap_handshakes(started);
+            if let Some(mss) = mss {
+                self.observe_inbound_mss(&flow, mss, started);
+            }
             if let Some(evidence) = evidence {
                 self.record_inbound_evidence(flow, evidence, started);
             }
@@ -1098,19 +1931,49 @@ where
             Some(tcp) => tcp,
             None => return self.forward(packet),
         };
+        let payload = tcp.payload;
+        // B9/B13: удержанный поток не классифицируется. Контрольный флаг или
+        // истёкший дедлайн сначала выталкивают удержание в FIFO.
+        if self.flow_is_holding(&key) {
+            let control = tcp.header.flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST) != 0;
+            let expired = self
+                .held_deadline(&key)
+                .is_some_and(|deadline| started >= deadline);
+            if control || expired {
+                return self.interrupt_hold(
+                    &key,
+                    &packet,
+                    tcp.header.seq,
+                    tcp.header.flags,
+                    view.tcp_mss(),
+                    started,
+                );
+            }
+        }
         if tcp.header.is_syn() {
             self.reset_reused_flow(&key, tcp.header.seq.wrapping_add(1), started);
         }
 
+        // Ограниченный осмотр потока: после лимита решённый поток уходит
+        // direct без классификации, resolver, controller и стратегии. Ноль
+        // отключает ветку и сохраняет прежнее поведение байт-в-байт.
+        if self.cutoff_allows_fast_direct(&key, tcp.header.flags, payload.len(), started) {
+            self.increment(METRIC_FAST_DIRECT, 1);
+            return self.forward(packet);
+        }
+
         if let Some(sticky) = self.direct_flows.get(&key).copied() {
             if sticky.until > started {
+                if self.flush_held_flow(&key) {
+                    self.increment(METRIC_STICKY_DIRECT, 1);
+                    return Ok(PipelineStep::Held);
+                }
                 self.increment(METRIC_STICKY_DIRECT, 1);
                 return self.forward(packet);
             }
             self.direct_flows.remove(&key);
         }
 
-        let payload = tcp.payload;
         if self.pending_handshakes.contains_key(&key) {
             let retransmit = self
                 .pending_handshakes
@@ -1131,18 +1994,95 @@ where
         } else {
             tcp.header.seq
         };
-        let mut update = match self.flows.get_or_create(key, started) {
-            Some(entry) => {
-                if tcp.header.is_syn() {
-                    entry.observe_syn(tcp.header.seq);
-                }
-                entry.observe_segment(seq, payload)
-            }
-            None => {
+        {
+            let Some(entry) = self.flows.get_or_create(key, started) else {
                 self.increment(METRIC_FLOW_OVERFLOW, 1);
                 return self.forward(packet);
+            };
+            if tcp.header.is_syn() {
+                entry.observe_syn(tcp.header.seq);
+                entry.observe_client_mss(view.tcp_mss());
             }
-        };
+        }
+
+        let classified;
+        let has_pending;
+        let origin;
+        {
+            let tracked = self.flows.lookup(&key, started);
+            origin = tracked.and_then(FlowEntry::origin);
+            classified = tracked.is_some_and(FlowEntry::is_classified);
+            has_pending = tracked.is_some_and(FlowEntry::has_pending_handshake);
+        }
+        // IP-литерал в Host или SNI — законченный ответ без домена: resolver
+        // fallback не должен подменить его кэшем по IP назначения.
+        let segment = segment_outcome(key.dst_port, payload);
+        let incomplete = matches!(segment, SegmentOutcome::Incomplete);
+        let non_domain = matches!(segment, SegmentOutcome::NonDomain);
+
+        // B9: пока поток удерживается, выполняется только добавление байт и
+        // проверки границ; классификация откладывается до полной записи.
+        let mut held_complete = false;
+        if self.flow_is_holding(&key) {
+            // Чистый ACK не является частью ClientHello и не должен теряться:
+            // он уходит сразу, а удержание данных продолжается.
+            if payload.is_empty() {
+                return self.forward(packet);
+            }
+            let before = self.held_payload_len(&key);
+            let observed =
+                self.observe_held_segment(&key, &packet, seq, payload, tcp.header.flags, started);
+            let added = self.held_payload_len(&key).saturating_sub(before);
+            if !self.account_held_bytes(&key, added, started) {
+                return Ok(PipelineStep::Held);
+            }
+            match observed {
+                SegmentedObserve::Duplicate
+                | SegmentedObserve::Held
+                | SegmentedObserve::Tracked => return Ok(PipelineStep::Held),
+                SegmentedObserve::Complete => {
+                    held_complete = self.flow_is_holding(&key);
+                    if !self.evict_held_over_cap(&key, started) {
+                        return Ok(PipelineStep::Held);
+                    }
+                }
+                SegmentedObserve::Broken => {
+                    return self.held_invalid(&key, &packet, started);
+                }
+            }
+        } else if key.dst_port == TLS_PORT
+            && !payload.is_empty()
+            && !classified
+            && !has_pending
+            && origin.is_some_and(|origin| seq.wrapping_sub(origin) == 0)
+            && incomplete
+            && self.begin_hold(&key, &packet, payload, tcp.header.flags, started)
+        {
+            return Ok(PipelineStep::Held);
+        }
+
+        let mut update = FlowUpdate::Unchanged;
+        if held_complete {
+            let segments = self.held_segments(&key);
+            if let Some(entry) = self.flows.entry_mut(&key, started) {
+                for (segment_seq, segment_payload) in segments {
+                    update = entry.observe_segment(segment_seq, &segment_payload);
+                }
+            }
+        } else if let Some(entry) = self.flows.entry_mut(&key, started) {
+            update = entry.observe_segment(seq, payload);
+        }
+
+        if !held_complete {
+            self.observe_segmented_client_hello(
+                &key,
+                seq,
+                payload,
+                tcp.header.flags,
+                started,
+                &segment,
+            );
+        }
 
         let tracked = self.flows.lookup(&key, started);
         let mut domain = tracked.and_then(|entry| entry.domain()).cloned();
@@ -1157,19 +2097,6 @@ where
                 .is_some_and(|origin| seq.wrapping_sub(origin) == 0)
                 && !entry.has_pending_handshake()
         });
-        // IP-литерал в Host или SNI — законченный ответ без домена: resolver
-        // fallback не должен подменить его кэшем по IP назначения.
-        let segment = segment_outcome(key.dst_port, payload);
-        let incomplete = matches!(segment, SegmentOutcome::Incomplete);
-        let non_domain = matches!(segment, SegmentOutcome::NonDomain);
-        self.observe_segmented_client_hello(
-            &key,
-            seq,
-            payload,
-            tcp.header.flags,
-            started,
-            &segment,
-        );
         if domain.is_none()
             && resolver_eligible
             && !payload.is_empty()
@@ -1188,10 +2115,69 @@ where
             }
         }
 
-        let Some(domain) = domain else {
-            return self.forward(packet);
+        // IPv4 CIDR rules are the last fallback: SNI/Host and a fresh resolver
+        // observation both win because this runs only while the domain is
+        // still unknown. A Host/SNI that is an IP literal is a final answer
+        // (`non_domain`), so it never selects a CIDR rule. The controller owns
+        // the CIDR index; the pipeline only passes the destination address and
+        // never holds a copy of the rule list.
+        let mut ip_decision = None;
+        if domain.is_none()
+            && resolver_eligible
+            && !payload.is_empty()
+            && !incomplete
+            && !non_domain
+        {
+            match catch_unwind(AssertUnwindSafe(|| {
+                self.controller.decide_ip(&key, view.ipv4().dst, started)
+            })) {
+                Ok(decision) => ip_decision = decision,
+                Err(_) => {
+                    // Same contract as the domain decide_at panic: release the
+                    // pin, drop the pending handshake, forward the original and
+                    // record the policy_panic decision. The key is known from
+                    // the destination even though the decision never returned.
+                    let rule_key = RuleKey::ipv4(view.ipv4().dst);
+                    let domain = rule_key.display_domain();
+                    return self.fail_open_direct(&key, &domain, None, REASON_POLICY_PANIC, packet);
+                }
+            }
+        }
+        let (domain, rule_key, ip_decision) = match (domain, ip_decision) {
+            (Some(domain), _) => {
+                let rule_key = RuleKey::domain(domain.clone());
+                (domain, rule_key, None)
+            }
+            (None, Some(ip_decision)) => {
+                // The key type is private and the constructor pins it to IPv4,
+                // but a custom controller can still name a different address.
+                // Never trust the returned key for state or audit: a mismatch
+                // is a policy contract violation and must fail open.
+                let destination = RuleKey::ipv4(view.ipv4().dst);
+                if ip_decision.key() != &destination {
+                    let domain = destination.display_domain();
+                    return self.fail_open_direct(
+                        &key,
+                        &domain,
+                        None,
+                        REASON_POLICY_KEY_MISMATCH,
+                        packet,
+                    );
+                }
+                let domain = destination.display_domain();
+                (domain, destination, Some(ip_decision.decision))
+            }
+            (None, None) => {
+                if self.flush_held_direct(&key) {
+                    return Ok(PipelineStep::Held);
+                }
+                return self.forward(packet);
+            }
         };
-        if update != FlowUpdate::Classified {
+        if ip_decision.is_none() && update != FlowUpdate::Classified {
+            if self.flush_held_direct(&key) {
+                return Ok(PipelineStep::Held);
+            }
             return self.forward(packet);
         }
 
@@ -1219,17 +2205,24 @@ where
             );
         }
 
-        let origin = self.flows.lookup(&key, started).and_then(FlowEntry::origin);
         let Some(now) = self.clock_now() else {
             self.flows.remove(&key);
+            let held = self.flush_held_flow(&key);
             self.mark_direct(key, origin, started);
+            if held {
+                return Ok(PipelineStep::Held);
+            }
             return self.forward(packet);
         };
         let elapsed = now.saturating_sub(started);
         if self.config.handshake_budget.is_zero() || elapsed > self.config.handshake_budget {
             self.increment(METRIC_TIME_BUDGET_EXCEEDED, 1);
             self.flows.remove(&key);
+            let held = self.flush_held_flow(&key);
             self.mark_direct(key, origin, started);
+            if held {
+                return Ok(PipelineStep::Held);
+            }
             return self.forward(packet);
         }
 
@@ -1249,22 +2242,33 @@ where
         }
         if self.pending_handshakes.len() >= handshake_capacity {
             self.increment(METRIC_HANDSHAKE_OVERFLOW, 1);
+            let held = self.flush_held_flow(&key);
             self.mark_direct(key, origin, started);
+            if held {
+                return Ok(PipelineStep::Held);
+            }
             return self.forward(packet);
         }
 
-        let decision = match catch_unwind(AssertUnwindSafe(|| {
-            self.controller.decide_at(&key, Some(&domain), started)
-        })) {
-            Ok(decision) => decision,
-            Err(_) => {
-                return self.fail_open_direct(&key, &domain, None, REASON_POLICY_PANIC, packet);
-            }
+        let decision = match ip_decision {
+            Some(decision) => decision,
+            None => match catch_unwind(AssertUnwindSafe(|| {
+                self.controller.decide_at(&key, Some(&domain), started)
+            })) {
+                Ok(decision) => decision,
+                Err(_) => {
+                    return self.fail_open_direct(&key, &domain, None, REASON_POLICY_PANIC, packet);
+                }
+            },
         };
         let is_probe = matches!(decision, Decision::Probe(_));
         let strategy_id = match decision {
             Decision::Direct | Decision::Quarantine(_) => {
-                self.segmented_client_hellos.remove(&key);
+                if self.flush_held_flow(&key) {
+                    self.mark_direct(key, origin, started);
+                    return Ok(PipelineStep::Held);
+                }
+                self.mark_direct(key, origin, started);
                 return self.forward(packet);
             }
             Decision::Apply(id) | Decision::Probe(id) => id,
@@ -1279,7 +2283,12 @@ where
                 Some(current) => current.clone(),
                 None => {
                     self.increment(METRIC_UNKNOWN_STRATEGY, 1);
+                    let held = self.flow_is_holding(&key);
                     self.complete_flow(&key);
+                    self.mark_direct(key, origin, started);
+                    if held {
+                        return Ok(PipelineStep::Held);
+                    }
                     return self.forward(packet);
                 }
             },
@@ -1289,7 +2298,29 @@ where
         #[cfg(debug_assertions)]
         let test_transform_panic = std::mem::take(&mut self.test_transform_panic);
 
-        let plan = if reassembled {
+        // MSS ограничивает выпущенные сегменты пересобранного ClientHello.
+        let mss = self
+            .flows
+            .lookup(&key, started)
+            .and_then(FlowEntry::mss)
+            .map_or(DEFAULT_MSS, usize::from);
+
+        let plan = if held_complete {
+            // Все сегменты первого полёта ещё в pipeline: можно переписать
+            // сообщение целиком по профилю стратегии.
+            match self.held_release_plan(&key, &strategy, mss) {
+                Some(plan) => plan,
+                None => {
+                    return self.fail_open_direct(
+                        &key,
+                        &domain,
+                        Some(&strategy_id),
+                        REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
+                        packet,
+                    );
+                }
+            }
+        } else if reassembled {
             // MVP-стратегии получают полный ClientHello в одном пакете. Для
             // последнего фрагмента безопасен только TCP split: он не меняет
             // TLS-bytes и не отправляет уже прошедшие фрагменты повторно.
@@ -1364,6 +2395,15 @@ where
             }
         };
         if plan.is_fail_open() {
+            if held_complete {
+                return self.fail_open_direct(
+                    &key,
+                    &domain,
+                    Some(&strategy_id),
+                    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
+                    packet,
+                );
+            }
             self.complete_flow(&key);
             self.pending_handshakes.remove(&key);
             let result = self.forward(plan.original);
@@ -1375,7 +2415,19 @@ where
             self.record_decision(&key, &domain, Some(&strategy_id), reason);
             return result;
         }
-        self.segmented_client_hellos.remove(&key);
+        let plan = match limit_plan(plan, mss) {
+            Some(plan) => plan,
+            None => {
+                return self.fail_open_direct(
+                    &key,
+                    &domain,
+                    Some(&strategy_id),
+                    REASON_TRANSFORM_SEGMENTATION,
+                    packet,
+                );
+            }
+        };
+        self.take_segmented(&key);
         // Пересобранный tail не имеет одиночной идентичности ClientHello,
         // поэтому ретрансмиссией не считается: только success/reset/timeout.
         let client_hello = if reassembled {
@@ -1393,15 +2445,27 @@ where
             key,
             PendingHandshake::new(
                 started,
-                domain.clone(),
+                rule_key,
                 strategy_id.clone(),
                 key.dst_port == TLS_PORT,
                 client_hello,
                 probe_ownership,
             ),
         );
-        let result = self.inject(plan);
+        let held_release = held_complete;
+        let result = if held_release {
+            Ok(self.enqueue_release(plan))
+        } else {
+            self.inject(plan)
+        };
         let reason = match &result {
+            Ok(PipelineStep::Held) if held_release => {
+                if is_probe {
+                    REASON_STRATEGY_PROBE_REASSEMBLED
+                } else {
+                    REASON_STRATEGY_APPLIED_REASSEMBLED
+                }
+            }
             Ok(PipelineStep::Injected(_)) if reassembled => {
                 if is_probe {
                     REASON_STRATEGY_PROBE_REASSEMBLED
@@ -1423,11 +2487,264 @@ where
         };
         self.count_fail_open(reason, result.is_ok());
         self.record_decision(&key, &domain, Some(&strategy_id), reason);
-        if !matches!(&result, Ok(PipelineStep::Injected(_))) {
+        let delivered = matches!(&result, Ok(PipelineStep::Injected(_))) || held_release;
+        if !delivered {
             self.complete_flow(&key);
             self.pending_handshakes.remove(&key);
         }
         result
+    }
+
+    /// Handles one opt-in outbound UDP/443 datagram.
+    ///
+    /// The original datagram is never modified in place. An allowlisted
+    /// decrypted SNI sends the configured fakes first and then the original
+    /// once, or, when fragmentation is configured, the two IPv4 fragments that
+    /// carry it. Any failure on the way keeps fail-open absolute: the original
+    /// is still delivered exactly once and the fake burst is abandoned, unless
+    /// a fragment already reached the sink, in which case the original is not
+    /// retried and the partial delivery is reported.
+    fn process_quic(
+        &mut self,
+        packet: PacketRecord,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        self.increment(METRIC_UDP_CAPTURED, 1);
+        let outcome = self.quic_outcome(&packet);
+        if outcome.reassembled {
+            self.increment(METRIC_UDP_REASSEMBLED, 1);
+        }
+        let fakes = match outcome.kind {
+            QuicKind::NotInitial => {
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            }
+            QuicKind::NoSni => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment(METRIC_UDP_NO_SNI, 1);
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            }
+            QuicKind::NotAllowed => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment(METRIC_UDP_NOT_ALLOWED, 1);
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            }
+            QuicKind::FakeEmpty => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment(METRIC_UDP_FAKE_EMPTY, 1);
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            }
+            QuicKind::Fakes(fakes) => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                fakes
+            }
+            QuicKind::Faked => {
+                self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            }
+        };
+
+        for output in &fakes {
+            let fake = packet_from_output(output);
+            match self.deliver(&fake) {
+                Ok(()) => self.increment(METRIC_UDP_FAKE_SENT, 1),
+                Err(DeliveryError::Failed(_)) => {
+                    self.increment(METRIC_SINK_ERRORS, 1);
+                    self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                    return self.forward(packet);
+                }
+                Err(DeliveryError::Panicked) => {
+                    self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                    return self.forward(packet);
+                }
+            }
+        }
+
+        // Opt-in fragmentation replaces the whole Initial on the wire with two
+        // IPv4 fragments so a stateless DPI never sees a complete QUIC header.
+        let fragment_bytes = self
+            .config
+            .quic
+            .as_ref()
+            .map_or(0, |config| config.fragment_bytes);
+        if fragment_bytes != 0 {
+            let Some(pair) = fragment_udp_datagram(&packet.bytes, fragment_bytes as usize) else {
+                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                return self.forward(packet);
+            };
+            let address = packet.addr;
+            let plan = TransformPlan {
+                original: packet,
+                outputs: vec![
+                    OutPacket {
+                        bytes: pair.first,
+                        kind: OutPacketKind::Rewritten,
+                        address,
+                        impostor: address.impostor,
+                    },
+                    OutPacket {
+                        bytes: pair.second,
+                        kind: OutPacketKind::Rewritten,
+                        address,
+                        impostor: address.impostor,
+                    },
+                ],
+                fake_packets: Vec::new(),
+                seq_delta: 0,
+            };
+            let result = self.inject(plan);
+            match &result {
+                Ok(PipelineStep::Injected(_)) => {
+                    self.increment(METRIC_UDP_TRANSFORMED, 1);
+                    self.increment(METRIC_UDP_FRAGMENTED, 1);
+                }
+                // inject fell back to the whole original after a fragment was
+                // rejected; the original was still delivered exactly once.
+                Ok(_) => self.increment(METRIC_UDP_FAIL_OPEN, 1),
+                // inject already counted the sink error; the first fragment may
+                // be on the wire, so the original is not retried.
+                Err(_) => {}
+            }
+            return result;
+        }
+
+        let result = self.forward(packet);
+        if result.is_ok() {
+            self.increment(METRIC_UDP_TRANSFORMED, 1);
+        }
+        result
+    }
+
+    /// Inspects one datagram for a decryptable, allowlisted QUIC Initial.
+    ///
+    /// Fragments that do not yet yield an SNI are buffered per flow, so the
+    /// call mutates the bounded reassembly map. The captured datagram itself is
+    /// never modified.
+    fn quic_outcome(&mut self, packet: &PacketRecord) -> QuicOutcome {
+        let Some(config) = self.config.quic.clone() else {
+            return QuicOutcome::simple(QuicKind::NotInitial);
+        };
+        let Ok(view) = PacketView::parse(&packet.bytes, &packet.addr) else {
+            return QuicOutcome::simple(QuicKind::NotInitial);
+        };
+        let Some(datagram) = view.udp() else {
+            return QuicOutcome::simple(QuicKind::NotInitial);
+        };
+        if datagram.payload.len() < QUIC_INITIAL_MIN_DATAGRAM_LEN {
+            return QuicOutcome::simple(QuicKind::NotInitial);
+        }
+        let Ok(initial) = parse_quic_initial(datagram.payload) else {
+            return QuicOutcome::simple(QuicKind::NotInitial);
+        };
+        if let Some(sni) = initial.sni.as_deref() {
+            let Some(now) = self.clock_now() else {
+                return QuicOutcome::simple(QuicKind::NoSni);
+            };
+            let key = view.flow_key();
+            // A full reassembly map must not cost the fake: without an entry
+            // the flow simply cannot deduplicate its retransmissions.
+            let retransmission = self
+                .quic_flow(key, now)
+                .is_some_and(|flow| flow.last_faked_pn == Some(initial.packet_number));
+            if retransmission {
+                return QuicOutcome::simple(QuicKind::Faked);
+            }
+            let outcome = Self::quic_decision(&config, &view, sni);
+            if matches!(outcome.kind, QuicKind::Fakes(_)) {
+                if let Some(flow) = self.quic_flows.get_mut(&key) {
+                    flow.last_faked_pn = Some(initial.packet_number);
+                }
+            }
+            return outcome;
+        }
+        // Chrome splits its ClientHello over several Initials, so the SNI is
+        // often in a fragment that does not start at offset zero. Buffer the
+        // fragments per flow and retry the name on every datagram.
+        let Some(now) = self.clock_now() else {
+            return QuicOutcome::simple(QuicKind::NoSni);
+        };
+        let key = view.flow_key();
+        let Some(entry) = self.quic_flow(key, now) else {
+            return QuicOutcome::simple(QuicKind::NoSni);
+        };
+        for fragment in &initial.crypto {
+            entry.insert(fragment);
+        }
+        // A repeated packet number is the same Initial retransmitted: the
+        // burst already went out for it. A fresh number means a new handshake
+        // attempt, which gets its own burst.
+        if entry.last_faked_pn == Some(initial.packet_number) {
+            return QuicOutcome::simple(QuicKind::Faked);
+        }
+        let prefix = entry.prefix();
+        let Some(sni) = extract_sni_from_partial_handshake(&prefix) else {
+            return QuicOutcome::simple(QuicKind::NoSni);
+        };
+        let mut outcome = Self::quic_decision(&config, &view, sni);
+        // The name came from more than one datagram, whatever the allowlist
+        // or the fake builder decide next.
+        outcome.reassembled = true;
+        if matches!(outcome.kind, QuicKind::Fakes(_)) {
+            if let Some(flow) = self.quic_flows.get_mut(&key) {
+                flow.last_faked_pn = Some(initial.packet_number);
+            }
+        }
+        outcome
+    }
+
+    /// Returns the bounded reassembly entry for a flow, pruning expired ones.
+    ///
+    /// Returns `None` when the map is full of live flows. The reassembly branch
+    /// then forwards the datagram without a fake; the direct-SNI branch still
+    /// sends its own, because without an entry it has nothing to deduplicate
+    /// against. Both are fail-open: the original is always delivered.
+    fn quic_flow(&mut self, key: FlowKey, now: Duration) -> Option<&mut QuicReassembly> {
+        if !self.quic_flows.contains_key(&key) && self.quic_flows.len() >= MAX_QUIC_FLOWS {
+            let ttl = QUIC_FLOW_TTL;
+            self.quic_flows
+                .retain(|_, flow| now.saturating_sub(flow.last_seen) < ttl);
+            if self.quic_flows.len() >= MAX_QUIC_FLOWS {
+                return None;
+            }
+        }
+        let entry = self
+            .quic_flows
+            .entry(key)
+            .or_insert_with(|| QuicReassembly::new(now));
+        let idle = now.saturating_sub(entry.last_seen);
+        if idle >= QUIC_FLOW_TTL {
+            *entry = QuicReassembly::new(now);
+        } else if idle >= QUIC_FRAGMENT_TTL {
+            // The handshake attempt is stale, but the flow still remembers the
+            // packet number it faked last, so a delayed retransmission cannot
+            // repeat the burst while a new attempt earns its own.
+            entry.fragments.clear();
+            entry.bytes = 0;
+        }
+        entry.last_seen = now;
+        Some(entry)
+    }
+
+    /// Maps an allowlisted SNI to fake datagrams or to the reason it has none.
+    fn quic_decision(
+        config: &crate::decision::QuicPipelineConfig,
+        view: &PacketView<'_>,
+        sni: &str,
+    ) -> QuicOutcome {
+        let Ok(domain) = DomainName::parse(sni) else {
+            return QuicOutcome::simple(QuicKind::NoSni);
+        };
+        if config.allowlist.candidates_for(&domain).is_none() {
+            return QuicOutcome::simple(QuicKind::NotAllowed);
+        }
+        let fakes = quic_fake::fake_initial(view, &config.fake);
+        if fakes.is_empty() {
+            return QuicOutcome::simple(QuicKind::FakeEmpty);
+        }
+        QuicOutcome::simple(QuicKind::Fakes(fakes))
     }
 
     /// Наблюдает только TLS-поток, который может быть собран из фрагментов.
@@ -1466,7 +2783,7 @@ where
             self.abandon_segmented_client_hello(key);
         }
         if let Some(state) = self.segmented_client_hellos.get_mut(key) {
-            state.observe(seq, payload, flags, now);
+            state.observe(None, seq, payload, flags, now);
             return;
         }
         if classified {
@@ -1489,8 +2806,19 @@ where
         }
 
         let mut state = SegmentedClientHello::new(origin, flow_first_seen, now);
-        state.observe(seq, payload, flags, now);
+        state.observe(None, seq, payload, flags, now);
         self.segmented_client_hellos.insert(*key, state);
+    }
+
+    /// Запоминает MSS из входящего SYN-ACK, не создавая запись потока.
+    ///
+    /// Вызывается только после фактической reinject: входящий пакет остаётся
+    /// direct-наблюдением, и метод меняет лишь уже отслеживаемую запись.
+    /// Неизвестный поток не создаёт ни записи, ни pin'а.
+    fn observe_inbound_mss(&mut self, flow: &FlowKey, mss: u16, now: Duration) {
+        if let Some(entry) = self.flows.entry_mut(flow, now) {
+            entry.observe_server_mss(Some(mss));
+        }
     }
 
     /// Сбрасывает состояние пятикортежа при новом SYN.
@@ -1526,6 +2854,60 @@ where
         self.increment(METRIC_FLOW_REUSE, 1);
     }
 
+    /// Проверяет, можно ли отправить сегмент уже решённого потока direct.
+    ///
+    /// Счётчик осмотра растёт только при ненулевом `max_data_packets`: ноль
+    /// сохраняет прежнее поведение и не трогает таблицу потоков. Быстрый путь
+    /// запрещён для SYN и сегментов без payload: управление соединением и
+    /// первый ClientHello/HTTP head обязаны пройти обычную обработку.
+    ///
+    /// Поток допускается на быстрый путь только когда решение уже принято
+    /// (известная классификация или sticky-direct) и не осталось работы по
+    /// наблюдению: незавершённая пересборка ClientHello и ожидаемое
+    /// TLS-свидетельство ServerHello/RST требуют прежней ветки. HTTP-pin
+    /// ничего не наблюдает (`observes == false`), поэтому он быстрый путь не
+    /// блокирует, но его last_seen освежается как в обычной ветке. Любое
+    /// недостающее состояние оставляет пакет на обычном пути: лимит никогда
+    /// не отменяет fail-open и не меняет байты.
+    fn cutoff_allows_fast_direct(
+        &mut self,
+        key: &FlowKey,
+        flags: u8,
+        payload_len: usize,
+        now: Duration,
+    ) -> bool {
+        let limit = self.config.max_data_packets;
+        if limit == 0 || payload_len == 0 || flags & TCP_FLAG_SYN != 0 {
+            return false;
+        }
+        let Some(entry) = self.flows.get_or_create(*key, now) else {
+            return false;
+        };
+        let counted = entry.observe_data_packet(payload_len);
+        if counted <= limit {
+            return false;
+        }
+        let settled = entry.is_classified()
+            || self
+                .direct_flows
+                .get(key)
+                .is_some_and(|sticky| sticky.until > now);
+        if !settled || entry.has_pending_handshake() {
+            return false;
+        }
+        match self.pending_handshakes.get_mut(key) {
+            None => true,
+            Some(pending) if pending.observes => false,
+            Some(pending) => {
+                // HTTP-pin ничего не наблюдает, но его liveness остаётся
+                // частью прежней бухгалтерии: освежаем last_seen, чтобы TTL
+                // не истекал раньше, чем поток закончит передачу.
+                pending.last_seen = now;
+                true
+            }
+        }
+    }
+
     /// Отправляет direct после паники policy/transform или недоступного
     /// преобразования пересобранного handshake.
     ///
@@ -1539,8 +2921,21 @@ where
         reason: &str,
         packet: PacketRecord,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        let held = self.flow_is_holding(key);
+        let now = self.clock_now();
+        let origin = now.and_then(|now| self.flows.lookup(key, now).and_then(FlowEntry::origin));
         self.complete_flow(key);
         self.pending_handshakes.remove(key);
+        if held {
+            // Текущий пакет уже в удержании: он уйдёт из FIFO вместе с
+            // остальными, отдельная пересылка продублировала бы байты.
+            if let Some(now) = now {
+                self.mark_direct(*key, origin, now);
+            }
+            self.count_fail_open(reason, true);
+            self.record_decision(key, domain, strategy, reason);
+            return Ok(PipelineStep::Held);
+        }
         let result = self.forward(packet);
         let delivered = result.is_ok();
         self.count_fail_open(reason, delivered);
@@ -1556,7 +2951,9 @@ where
             REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED
             | REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED_PREFIX => METRIC_FAIL_OPEN_REASSEMBLED,
             REASON_POLICY_PANIC => METRIC_FAIL_OPEN_POLICY_PANIC,
+            REASON_POLICY_KEY_MISMATCH => METRIC_FAIL_OPEN_POLICY_KEY_MISMATCH,
             REASON_TRANSFORM_PANIC => METRIC_FAIL_OPEN_TRANSFORM_PANIC,
+            REASON_TRANSFORM_SEGMENTATION => METRIC_FAIL_OPEN_SEGMENTATION,
             _ => return,
         };
         self.increment(METRIC_FAIL_OPEN, 1);
@@ -1580,7 +2977,10 @@ where
     }
 
     fn mark_direct(&mut self, key: FlowKey, origin: Option<u32>, now: Duration) {
-        self.segmented_client_hellos.remove(&key);
+        // B1/B13: любой переход сначала выталкивает удержание в FIFO, затем
+        // поток становится Direct до конца рукопожатия.
+        self.flush_held_flow(&key);
+        self.take_segmented(&key);
         if self.config.flow_capacity > 0
             && !self.direct_flows.contains_key(&key)
             && self.direct_flows.len() >= self.config.flow_capacity
@@ -1784,12 +3184,14 @@ fn split_final_tcp_fragment(packet: &PacketView<'_>, split_at: usize) -> Option<
         tcp.header.seq,
         tcp.header.flags & !TCP_FLAG_PSH,
         &payload[..split_at],
+        true,
     )?;
     let second = rebuild_tcp_payload(
         packet,
         tcp.header.seq.wrapping_add(seq_offset),
         tcp.header.flags,
         &payload[split_at..],
+        false,
     )?;
     let address = *packet.addr();
 
@@ -1814,16 +3216,26 @@ fn split_final_tcp_fragment(packet: &PacketView<'_>, split_at: usize) -> Option<
     })
 }
 
-/// Копирует IPv4/TCP-заголовки с опциями и пересобирает один сегмент.
+/// Копирует IPv4/TCP-заголовок и пересобирает один сегмент.
+///
+/// keep_options сохраняет область TCP-опций исходного пакета; для второго и
+/// последующих кусков одного выпущенного потока опции снимаются (B11), чтобы
+/// они не повторялись на каждом сегменте.
 fn rebuild_tcp_payload(
     packet: &PacketView<'_>,
     seq: u32,
     flags: u8,
     payload: &[u8],
+    keep_options: bool,
 ) -> Option<Vec<u8>> {
     let tcp = packet.tcp()?;
     let ip_header_len = usize::from(packet.ipv4().header_len);
-    let tcp_header_len = usize::from(tcp.header.header_len);
+    let full_header_len = usize::from(tcp.header.header_len);
+    let tcp_header_len = if keep_options {
+        full_header_len
+    } else {
+        TCP_MIN_HEADER_LEN
+    };
     let total_len = u16::try_from(ip_header_len + tcp_header_len + payload.len()).ok()?;
     let tcp_start = ip_header_len;
     let tcp_end = tcp_start.checked_add(tcp_header_len)?;
@@ -1832,6 +3244,9 @@ fn rebuild_tcp_payload(
     rebuilt.extend_from_slice(packet.bytes().get(..ip_header_len)?);
     rebuilt[2..4].copy_from_slice(&total_len.to_be_bytes());
     rebuilt.extend_from_slice(packet.bytes().get(tcp_start..tcp_end)?);
+    if !keep_options {
+        rebuilt[tcp_start + 12] = (rebuilt[tcp_start + 12] & 0x0f) | (5 << 4);
+    }
     rebuilt[tcp_start + 4..tcp_start + 8].copy_from_slice(&seq.to_be_bytes());
     rebuilt[tcp_start + 13] = flags;
     rebuilt[tcp_start + 16..tcp_start + 18].copy_from_slice(&[0, 0]);
@@ -1840,6 +3255,112 @@ fn rebuild_tcp_payload(
     fix_ipv4_checksum(&mut rebuilt).ok()?;
     fix_tcp_checksum(&mut rebuilt).ok()?;
     Some(rebuilt)
+}
+
+/// Выбирает самый старый удерживаемый поток.
+///
+/// Сначала сравнивается first_held_at, затем ключ потока: порядок не зависит
+/// от порядка обхода HashMap и одинаков для любого набора.
+fn oldest_held<'a>(
+    states: impl Iterator<Item = (&'a FlowKey, &'a SegmentedClientHello)>,
+) -> Option<FlowKey> {
+    states
+        .filter(|(_, state)| state.held.is_some())
+        .min_by_key(|(flow, state)| {
+            (
+                state
+                    .held
+                    .as_ref()
+                    .map_or(Duration::ZERO, |held| held.started),
+                **flow,
+            )
+        })
+        .map(|(flow, _)| *flow)
+}
+
+/// Строит выпуск удержанного ClientHello по готовым границам.
+///
+/// Байты сообщения не меняются: seq = origin + смещение, ACK/window/flags
+/// копируются из захваченного пакета, содержащего первый байт куска. TCP
+/// options остаются только на первом сегменте, PSH — только на последнем
+/// куске и только если последний захваченный пакет его нёс. Группы разделены
+/// boundaries; каждая группа дополнительно режется по MSS.
+fn held_release_plan(
+    origin: u32,
+    held: &HeldClientHello,
+    boundaries: &[usize],
+    disorder: bool,
+    seqovl: usize,
+    mss: usize,
+) -> Option<TransformPlan> {
+    let payload = &held.payload;
+    if mss == 0 || payload.is_empty() || boundaries.is_empty() {
+        return None;
+    }
+    let mut previous = 0_usize;
+    for boundary in boundaries {
+        if *boundary <= previous || *boundary >= payload.len() {
+            return None;
+        }
+        previous = *boundary;
+    }
+    if seqovl > 0 && boundaries[0] < seqovl {
+        return None;
+    }
+    let last_flags = held.segments.last()?.flags;
+
+    let mut outputs = Vec::new();
+    for (index, group_end) in boundaries
+        .iter()
+        .copied()
+        .chain(std::iter::once(payload.len()))
+        .enumerate()
+    {
+        let group_start = if index == 0 {
+            0
+        } else {
+            boundaries[index - 1].checked_sub(seqovl)?
+        };
+        let mut position = group_start;
+        while position < group_end {
+            let piece_end = position.saturating_add(mss).min(group_end);
+            let piece = payload.get(position..piece_end)?;
+            if piece.is_empty() {
+                return None;
+            }
+            let source = held.segments.iter().find(|segment| {
+                position >= segment.offset && position < segment.offset.saturating_add(segment.len)
+            })?;
+            let view = PacketView::parse(&source.packet.bytes, &source.packet.addr).ok()?;
+            let mut flags = source.flags & !TCP_FLAG_PSH;
+            if piece_end == payload.len() && last_flags & TCP_FLAG_PSH != 0 {
+                flags |= TCP_FLAG_PSH;
+            }
+            let keep_options = outputs.is_empty();
+            let seq = origin.wrapping_add(u32::try_from(position).ok()?);
+            let bytes = rebuild_tcp_payload(&view, seq, flags, piece, keep_options)?;
+            outputs.push(OutPacket {
+                bytes,
+                kind: OutPacketKind::Rewritten,
+                address: source.packet.addr,
+                impostor: source.packet.addr.impostor,
+            });
+            if outputs.len() > MAX_HELD_RELEASE_PIECES {
+                return None;
+            }
+            position = piece_end;
+        }
+    }
+    if disorder {
+        outputs.reverse();
+    }
+    let original = held.segments.first()?.packet.clone();
+    Some(TransformPlan {
+        original,
+        outputs,
+        fake_packets: Vec::new(),
+        seq_delta: 0,
+    })
 }
 
 fn packet_from_output(output: &OutPacket) -> PacketRecord {
@@ -1923,6 +3444,181 @@ mod tests {
             .len()
     }
 
+    fn key_with_client_port(port: u16) -> FlowKey {
+        FlowKey::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            port,
+            TLS_PORT,
+            Protocol::Tcp,
+        )
+    }
+
+    fn partial_tls_payload(record_len: u16, captured: usize) -> Vec<u8> {
+        let mut payload = vec![0x16, 0x03, 0x01];
+        payload.extend_from_slice(&record_len.to_be_bytes());
+        payload.push(0x01);
+        let handshake_len = record_len - 4;
+        payload.extend_from_slice(&[0, (handshake_len >> 8) as u8, handshake_len as u8]);
+        payload.resize(captured, 0);
+        payload
+    }
+
+    #[test]
+    fn oldest_held_tie_breaks_by_flow_key() {
+        let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
+        let mut low = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        low.start_hold(&packet, b"x", 0x18, Duration::ZERO);
+        let mut high = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        high.start_hold(&packet, b"x", 0x18, Duration::ZERO);
+        let low_key = key_with_client_port(100);
+        let high_key = key_with_client_port(200);
+        let states = [(high_key, high), (low_key, low)];
+        let oldest = oldest_held(states.iter().map(|(key, state)| (key, state)));
+        assert_eq!(oldest, Some(low_key));
+    }
+
+    #[test]
+    fn oldest_held_prefers_time_over_key() {
+        let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
+        let mut newer_small = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        newer_small.start_hold(&packet, b"x", 0x18, Duration::from_millis(10));
+        let mut older_large = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        older_large.start_hold(&packet, b"x", 0x18, Duration::ZERO);
+        let small_key = key_with_client_port(100);
+        let large_key = key_with_client_port(200);
+        let states = [(small_key, newer_small), (large_key, older_large)];
+        let oldest = oldest_held(states.iter().map(|(key, state)| (key, state)));
+        assert_eq!(
+            oldest,
+            Some(large_key),
+            "first_held_at wins even when its key is larger"
+        );
+    }
+
+    #[test]
+    fn append_respects_the_global_held_bytes_cap() {
+        let first_payload = partial_tls_payload(5_000, 2_000);
+        let second_payload = partial_tls_payload(5_000, 1_000);
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+
+        // First flight for every flow: 100 * 2000 = 200000 bytes, under the cap.
+        for index in 0..100u16 {
+            let port = 45_000 + index;
+            let base = 1_000 + u32::from(index) * 10_000;
+            let syn = with_source_port(generate::tcp_packet(TLS_PORT, base, 0x02, b""), port);
+            let first = with_source_port(
+                generate::tcp_packet(TLS_PORT, base + 1, 0x18, &first_payload),
+                port,
+            );
+            pipeline.process(syn).expect("SYN");
+            assert_eq!(pipeline.process(first).expect("first"), PipelineStep::Held);
+        }
+        assert!(pipeline.held_bytes <= MAX_HELD_BYTES);
+
+        // Second segments are appends: without eviction on append this reaches
+        // 300000 bytes and the cap assertion below fails.
+        for index in 0..100u16 {
+            let port = 45_000 + index;
+            let base = 1_000 + u32::from(index) * 10_000;
+            let second = with_source_port(
+                generate::tcp_packet(TLS_PORT, base + 1 + 2_000, 0x18, &second_payload),
+                port,
+            );
+            assert_eq!(
+                pipeline.process(second).expect("second"),
+                PipelineStep::Held
+            );
+        }
+
+        assert!(
+            pipeline.held_bytes <= MAX_HELD_BYTES,
+            "append must evict until the global cap holds, got {}",
+            pipeline.held_bytes
+        );
+        assert!(
+            !pipeline.pending_delivery.is_empty(),
+            "an evicted flow is queued for fail-open delivery"
+        );
+        assert!(
+            pipeline.segmented_client_hellos.len() < 100,
+            "at least one flow was evicted"
+        );
+    }
+
+    #[test]
+    fn mark_direct_flushes_a_held_flow_before_forgetting_it() {
+        let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"held");
+        let key = key_with_client_port(40_001);
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+        let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        state.start_hold(&packet, b"held", 0x18, Duration::ZERO);
+        pipeline.held_bytes = 4;
+        pipeline.segmented_client_hellos.insert(key, state);
+
+        pipeline.mark_direct(key, Some(2), Duration::ZERO);
+
+        assert_eq!(pipeline.held_bytes, 0);
+        assert!(!pipeline.segmented_client_hellos.contains_key(&key));
+        match pipeline.pending_delivery.front() {
+            Some(PendingDelivery::Original {
+                packet: queued,
+                held: true,
+            }) => assert_eq!(queued.bytes, packet.bytes),
+            other => panic!("held packet must be queued, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn global_cap_tie_breaks_by_flow_key() {
+        let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+        for port in [200u16, 100u16] {
+            let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+            state.start_hold(&packet, b"x", 0x18, Duration::ZERO);
+            pipeline
+                .segmented_client_hellos
+                .insert(key_with_client_port(port), state);
+        }
+        pipeline.held_bytes = MAX_HELD_BYTES + 1;
+
+        let current = key_with_client_port(300);
+        assert!(pipeline.evict_held_over_cap(&current, Duration::ZERO));
+
+        assert!(
+            !pipeline
+                .segmented_client_hellos
+                .contains_key(&key_with_client_port(100)),
+            "the smaller flow key wins the deterministic tie-break"
+        );
+        assert!(pipeline
+            .segmented_client_hellos
+            .contains_key(&key_with_client_port(200)));
+        assert_eq!(pipeline.pending_delivery.len(), 1);
+        assert_eq!(pipeline.held_bytes, MAX_HELD_BYTES);
+    }
+
     #[test]
     fn a_same_id_swap_keeps_the_pinned_profile_and_new_flows_use_the_new_one() {
         use std::collections::BTreeMap;
@@ -1978,10 +3674,11 @@ mod tests {
             pipeline.run_next().expect("first SYN"),
             PipelineStep::Forwarded(_)
         ));
-        assert!(matches!(
-            pipeline.run_next().expect("first ClientHello"),
-            PipelineStep::Injected(_)
-        ));
+        let step = pipeline.run_next().expect("first ClientHello");
+        assert!(
+            matches!(step, PipelineStep::Injected(_)),
+            "unexpected step: {step:?}"
+        );
         let sent = pipeline.sink().sent();
         assert_eq!(
             tcp_payload_len(&sent[sent.len() - 2]),

@@ -7,7 +7,9 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use adpi_core::{Breaker, BreakerConfig, CircuitBreaker, SelectionPolicy, Selector};
+use adpi_core::{
+    Breaker, BreakerConfig, CircuitBreaker, ProbeOutcome, SelectionPolicy, Selector, SwitchReason,
+};
 use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
 
 const ROUNDS: u16 = 40;
@@ -151,6 +153,90 @@ fn noisy_rst_retransmission_and_timeout_do_not_flap() {
     }
 
     assert_eq!(selector.global_breaker().state(), CircuitBreaker::Closed);
+}
+
+#[test]
+fn a_failed_first_candidate_converges_to_a_probed_alternative() {
+    // Deterministic bounded convergence: A fails three times, its breaker opens
+    // and the selector probes B. After five successful B probes (the minimum
+    // evidence) the recovering switch happens inside the switch budget, and C
+    // is never touched. No clock, socket or randomness is involved.
+    let mut selector = Selector::new(SelectionPolicy::default());
+    let example = domain("converge.example");
+    let candidates = [
+        strategy("tcp_split"),
+        strategy("fake_tls"),
+        strategy("tls_record_split"),
+    ];
+    selector.ensure_domain(&example, &candidates, Duration::ZERO);
+
+    for second in 1..=3 {
+        selector.record_failure(
+            &example,
+            &candidates[0],
+            Duration::from_millis(5),
+            Duration::from_secs(second),
+        );
+    }
+    assert_eq!(
+        selector
+            .domain_state(&example)
+            .and_then(|state| state.breaker(&candidates[0]))
+            .map(Breaker::state),
+        Some(CircuitBreaker::Open(Duration::from_secs(63)))
+    );
+
+    for second in 3..=7 {
+        let probe = flow(500 + second as u16);
+        assert_eq!(
+            selector.decide(&probe, &example, &candidates, Duration::from_secs(second)),
+            Decision::Probe(candidates[1].clone()),
+            "B is the only eligible experiment while A is open"
+        );
+        selector.record_success(
+            &example,
+            &candidates[1],
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+        selector.complete_handshake(&probe);
+    }
+
+    // Dwell (60 s from the initial choice) has elapsed by t=60 while A is still
+    // inside its cooldown; B already has the minimum sample count.
+    let switch = flow(520);
+    assert_eq!(
+        selector.decide(&switch, &example, &candidates, Duration::from_secs(60)),
+        Decision::Apply(candidates[1].clone())
+    );
+
+    let state = selector.domain_state(&example).expect("domain state");
+    assert_eq!(state.current(), Some(&candidates[1]));
+    assert_eq!(state.switches(), 1);
+    assert_eq!(
+        state.last_switch_reason(),
+        Some(SwitchReason::BreakerRecovery)
+    );
+    assert_eq!(
+        state.probe_attempts(Duration::from_secs(60)),
+        5,
+        "one attempt per real probe reservation"
+    );
+    assert!(
+        state.probe_budget_remaining(Duration::from_secs(60)) > 0,
+        "convergence must stay within the probe budget"
+    );
+    assert_eq!(state.last_probe_outcome(), ProbeOutcome::Success);
+    assert_eq!(
+        state.score(&candidates[2]).map(|score| score.attempts()),
+        Some(0),
+        "C must never be probed during convergence"
+    );
+    assert_eq!(
+        state.switch_budget().remaining(Duration::from_secs(60)),
+        5,
+        "the recovering switch consumes exactly one switch from the budget"
+    );
 }
 
 #[test]

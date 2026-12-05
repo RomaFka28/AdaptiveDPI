@@ -1,0 +1,166 @@
+//! Splitting one IPv4/UDP datagram into two IPv4 fragments.
+//!
+//! A stateless DPI analyses every packet on its own and never reassembles IPv4
+//! fragments, so an outbound QUIC Initial can be hidden by sending it as two
+//! fragments. The split keeps the IPv4 and UDP headers in the first fragment,
+//! which still exposes the ports, and copies the UDP checksum unchanged
+//! because it covers the whole reassembled datagram.
+//!
+//! The checksum is copied, not recomputed: WinDivert does not calculate
+//! checksums for packets with the more-fragments flag or a non-zero fragment
+//! offset, so a captured checksum-offload placeholder (zero) stays zero. That
+//! is legal for IPv4, where a zero UDP checksum means the sender did not
+//! compute one, and the peer still reassembles a valid datagram.
+//!
+//! Every rejection returns `None`; the caller then forwards the original
+//! datagram unchanged.
+
+use crate::checksum::checksum16;
+use crate::ip::{parse_ipv4, IPPROTO_UDP, IPV4_MIN_HEADER_LEN};
+use crate::udp::{parse_udp, UDP_MIN_HEADER_LEN};
+
+/// Smallest accepted split position, in bytes of the UDP payload.
+pub const IPV4_FRAGMENT_MIN_BYTES: usize = 8;
+
+/// Largest accepted split position, in bytes of the UDP payload.
+///
+/// The bound keeps the first fragment far below the IPv4 length limit and
+/// matches the range configuration validation accepts.
+pub const IPV4_FRAGMENT_MAX_BYTES: usize = 1_400;
+
+/// Flag bit of the IPv4 flags/fragment field that marks more fragments.
+const FLAG_MORE_FRAGMENTS: u16 = 0x2000;
+
+/// Mask of the fragment offset field, counted in eight-byte units.
+const FRAGMENT_OFFSET_MASK: u16 = 0x1fff;
+
+/// Size of one fragment offset unit: a non-last fragment payload is a multiple
+/// of it.
+const FRAGMENT_UNIT_BYTES: usize = 8;
+
+/// Offset of the IPv4 checksum field inside the header.
+const IPV4_CHECKSUM_OFFSET: usize = 10;
+
+/// FNV-1a offset basis for the identification fallback.
+const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
+
+/// FNV-1a prime for the identification fallback.
+const FNV_PRIME: u32 = 0x0100_0193;
+
+/// Two fragments that replace one IPv4/UDP datagram on the wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ipv4FragmentPair {
+    /// First fragment: IPv4 header, UDP header and the first payload bytes.
+    pub first: Vec<u8>,
+    /// Second fragment: IPv4 header and the remaining payload bytes.
+    pub second: Vec<u8>,
+}
+
+/// Returns true when `fragment_bytes` is an accepted UDP-payload split.
+#[must_use]
+pub const fn valid_fragment_bytes(fragment_bytes: usize) -> bool {
+    fragment_bytes >= IPV4_FRAGMENT_MIN_BYTES
+        && fragment_bytes <= IPV4_FRAGMENT_MAX_BYTES
+        && fragment_bytes % FRAGMENT_UNIT_BYTES == 0
+}
+
+/// Splits one IPv4/UDP datagram into two IPv4 fragments.
+///
+/// The split point is `fragment_bytes` bytes into the UDP payload. The first
+/// fragment carries the IPv4 header, the UDP header and those bytes, with the
+/// more-fragments flag set and offset zero. The second carries the remaining
+/// payload with the more-fragments flag clear and offset
+/// `(UDP header + fragment_bytes) / 8`, so reassembly at the peer reproduces
+/// the original datagram byte for byte.
+///
+/// Both fragments keep the captured TTL and protocol, use the same
+/// identification (the captured value, or a hash of the datagram when the
+/// capture carried zero, so the field is never zero and two Initials to one
+/// server cannot share it), clear the don't-fragment flag and recompute the
+/// IPv4 header checksum. The UDP checksum is copied unchanged because it covers the whole
+/// reassembled datagram while the first fragment carries only part of it; a zero
+/// placeholder left by checksum offload stays zero, which IPv4 permits.
+///
+/// Returns `None` when the position is outside `8..=1400` or not a multiple of
+/// eight, when it is at or beyond the payload, when the packet is not an
+/// unfragmented IPv4/UDP datagram, when the IPv4 header carries options, or
+/// when the UDP length field does not match the IPv4 payload.
+#[must_use]
+pub fn fragment_udp_datagram(packet: &[u8], fragment_bytes: usize) -> Option<Ipv4FragmentPair> {
+    if !valid_fragment_bytes(fragment_bytes) {
+        return None;
+    }
+    let (header, transport) = parse_ipv4(packet).ok()?;
+    if header.protocol != IPPROTO_UDP || usize::from(header.header_len) != IPV4_MIN_HEADER_LEN {
+        return None;
+    }
+    let udp = parse_udp(transport).ok()?;
+    if usize::from(udp.header.len) != transport.len() {
+        return None;
+    }
+    let payload = udp.payload;
+    if fragment_bytes >= payload.len() {
+        return None;
+    }
+
+    let identification = fragment_identification(packet, header.identification);
+    let first_len = IPV4_MIN_HEADER_LEN + UDP_MIN_HEADER_LEN + fragment_bytes;
+    let second_len = IPV4_MIN_HEADER_LEN + payload.len() - fragment_bytes;
+    let first_total = u16::try_from(first_len).ok()?;
+    let second_total = u16::try_from(second_len).ok()?;
+    let second_offset =
+        u16::try_from((UDP_MIN_HEADER_LEN + fragment_bytes) / FRAGMENT_UNIT_BYTES).ok()?;
+    if second_offset > FRAGMENT_OFFSET_MASK {
+        return None;
+    }
+    let base = packet.get(..IPV4_MIN_HEADER_LEN)?;
+
+    let mut first = Vec::with_capacity(first_len);
+    first.extend_from_slice(base);
+    first[2..4].copy_from_slice(&first_total.to_be_bytes());
+    first[4..6].copy_from_slice(&identification.to_be_bytes());
+    first[6..8].copy_from_slice(&FLAG_MORE_FRAGMENTS.to_be_bytes());
+    first[IPV4_CHECKSUM_OFFSET..IPV4_CHECKSUM_OFFSET + 2].copy_from_slice(&[0, 0]);
+    first.extend_from_slice(&transport[..UDP_MIN_HEADER_LEN]);
+    first.extend_from_slice(&payload[..fragment_bytes]);
+    let first_checksum = checksum16(&first[..IPV4_MIN_HEADER_LEN]);
+    first[IPV4_CHECKSUM_OFFSET..IPV4_CHECKSUM_OFFSET + 2]
+        .copy_from_slice(&first_checksum.to_be_bytes());
+
+    let mut second = Vec::with_capacity(second_len);
+    second.extend_from_slice(base);
+    second[2..4].copy_from_slice(&second_total.to_be_bytes());
+    second[4..6].copy_from_slice(&identification.to_be_bytes());
+    second[6..8].copy_from_slice(&second_offset.to_be_bytes());
+    second[IPV4_CHECKSUM_OFFSET..IPV4_CHECKSUM_OFFSET + 2].copy_from_slice(&[0, 0]);
+    second.extend_from_slice(&payload[fragment_bytes..]);
+    let second_checksum = checksum16(&second[..IPV4_MIN_HEADER_LEN]);
+    second[IPV4_CHECKSUM_OFFSET..IPV4_CHECKSUM_OFFSET + 2]
+        .copy_from_slice(&second_checksum.to_be_bytes());
+
+    Some(Ipv4FragmentPair { first, second })
+}
+
+/// Returns the identification both fragments share.
+///
+/// The captured value is kept when it is already non-zero. A zero field (some
+/// stacks use it for every don't-fragment datagram) is replaced by a hash of
+/// the datagram so two Initials to the same server do not collide in the
+/// receiver's reassembly table, which is keyed by addresses, protocol and
+/// identification.
+fn fragment_identification(packet: &[u8], captured: u16) -> u16 {
+    if captured != 0 {
+        return captured;
+    }
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in packet {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    let value = (hash ^ (hash >> 16)) as u16;
+    if value == 0 {
+        1
+    } else {
+        value
+    }
+}
