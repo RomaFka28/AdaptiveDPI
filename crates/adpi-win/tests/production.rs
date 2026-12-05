@@ -3231,6 +3231,35 @@ strategy_candidates = ["tls_split"]
 }
 
 #[test]
+fn randomize_split_fails_closed_without_an_sni_anchor() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+randomize_split = true
+"#;
+    const DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+    let bundle = bundle(STRATEGIES, DOMAINS);
+    let error = build_runtime_policy(&bundle).expect_err("the builder must fail closed");
+    assert!(
+        format!("{error}").contains("sni"),
+        "the error must explain the missing sni anchor: {error}"
+    );
+}
+
+#[test]
 fn youtube_rules_release_disordered_segments_while_x_stays_ordered() {
     use adpi_core::selection::SelectorController;
 
