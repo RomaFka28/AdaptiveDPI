@@ -1,13 +1,18 @@
 # AdaptiveDPI — каталог стратегий.
 # Параметры передаются в чистый transform стратегии; код из конфигурации не исполняется.
 # Wire-имя параметра всегда split_offset; смысл зависит от стратегии:
-# - tls_split: смещение от payload TLS-записи после 5-байтового record header;
-#   сегмент делится на границе 5 + split_offset.
+# - tls_split/tls_multidisorder: смещение от payload TLS-записи после 5-байтового record header;
+#   сегмент делится на границе 5 + split_offset. Вместо offset можно задать
+#   semantic-позиции split_positions (sni, midsld, endhost).
 # - http_host_split: смещение от начала TCP payload.
 # split_offset — верхняя граница: для tls_split и http_host_split, если она
 # не меньше фактической длины ClientHello/HTTP head, стратегия возвращает
 # direct (преобразование inert). У tls_fake_sni в этом случае инертным
 # становится только split, а подделки всё равно отправляются.
+# tls_split и tls_multidisorder — один и тот же transform разрезания записи;
+# tls_multidisorder отличается только disorder = true и отправляет сегменты
+# в обратном порядке. Параметры глобальны для id, поэтому два поведения
+# требуют двух id.
 # tls_fake_sni: fake_host — SNI поддельного ClientHello; ttl — TTL подделки
 # (1..8); repeats — сколько копий отправить (1..8); seq_offset — на сколько
 # байт назад от начала сегмента поставить подделку (0..65535): конец подделки
@@ -18,10 +23,11 @@
 # настоящего сегмента и эти ACK не подавляет. Подделка рассчитана на первый
 # ClientHello потока (сегмент начинается с ISN+1); пересобранный из нескольких
 # сегментов ClientHello стратегия не преобразует и уходит direct.
-# Реестр принимает только реализованные профили: tls_split, tls_fake_sni,
-# http_host_split. Параметр repeat не реализован и отклоняется, как и стратегия
-# tls_disorder из предыдущего alpha-снимка; диагностика объясняет, как
-# исправить конфигурацию (docs/release-notes.md, «Совместимость схемы v1»).
+# Реестр принимает только реализованные профили: tls_split, tls_multidisorder,
+# tls_fake_sni, http_host_split. Параметр repeat не реализован и отклоняется,
+# как и стратегия tls_disorder из предыдущего alpha-снимка; диагностика
+# объясняет, как исправить конфигурацию (docs/release-notes.md,
+# «Совместимость схемы v1»).
 version = 1
 
 [[strategies]]
@@ -31,7 +37,18 @@ risk = "low"
 cost = 10
 
 [strategies.parameters]
-split_offset = 1
+split_positions = ["sni", "midsld"]
+disorder = false
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
 
 [[strategies]]
 id = "tls_fake_sni"

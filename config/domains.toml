@@ -6,75 +6,95 @@
 # поддерживается). Исключения (action = "exclude") сильнее allow и
 # применяются к любому виду правил. Поле exclusions у allow-правила
 # принимает точные имена и wildcard; CIDR в exclusions не поддерживается.
-# У доменов обхода tls_fake_sni стоит
-# первым кандидатом (начальная стратегия — первый элемент списка); у
-# github.com правила остались на tls_split.
+# Первый кандидат — начальная стратегия. У YouTube это tls_multidisorder
+# (сегменты в обратном порядке), у X и Discord — упорядоченный tls_split;
+# у github.com правила остались на tls_split.
 version = 1
 
 [[rules]]
 pattern = "discord.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_split", "tls_fake_sni"]
 
 [[rules]]
 pattern = "gateway.discord.gg"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_split", "tls_fake_sni"]
 
 [[rules]]
 pattern = "cdn.discordapp.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_split", "tls_fake_sni"]
 
 [[rules]]
 pattern = "media.discordapp.net"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_split", "tls_fake_sni"]
 
 [[rules]]
 pattern = "youtube.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 
 [[rules]]
 pattern = "www.youtube.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 
 [[rules]]
 pattern = "m.youtube.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 
 [[rules]]
 pattern = "i.ytimg.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 
 [[rules]]
 pattern = "yt3.ggpht.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.youtube.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.googlevideo.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.ytimg.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.ggpht.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 
 [[rules]]
 pattern = "x.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_split", "tls_fake_sni"]
 
 [[rules]]
 pattern = "www.x.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_split", "tls_fake_sni"]
 
 [[rules]]
 pattern = "api.x.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_split", "tls_fake_sni"]
 
 [[rules]]
 pattern = "pbs.twimg.com"
 action = "allow"
-strategy_candidates = ["tls_fake_sni", "tls_split"]
+strategy_candidates = ["tls_split", "tls_fake_sni"]
 
 [[rules]]
 pattern = "github.com"

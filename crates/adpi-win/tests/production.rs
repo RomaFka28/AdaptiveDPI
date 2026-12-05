@@ -2930,6 +2930,175 @@ seqovl = 4
 }
 
 #[test]
+fn tls_multidisorder_maps_into_the_split_profile_with_disorder() {
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = false
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+"#;
+    let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+
+    for (id, expected_disorder) in [("tls_split", false), ("tls_multidisorder", true)] {
+        let strategy = policy
+            .pipeline
+            .strategy(&adpi_model::StrategyId::new(id))
+            .unwrap_or_else(|| panic!("{id} is built"));
+        match &strategy.profile {
+            adpi_strategies::StrategyProfile::TlsRecordSplit(profile) => {
+                assert_eq!(
+                    profile.positions(),
+                    &[
+                        adpi_strategies::TlsSplitPosition::MidSld,
+                        adpi_strategies::TlsSplitPosition::Sni,
+                    ],
+                    "{id} keeps the same semantic split positions"
+                );
+                assert_eq!(
+                    profile.disorder(),
+                    expected_disorder,
+                    "{id} must carry disorder from its own parameters"
+                );
+            }
+            other => panic!("unexpected profile for {id}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn youtube_rules_release_disordered_segments_while_x_stays_ordered() {
+    use adpi_core::selection::SelectorController;
+
+    const STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = false
+
+[[strategies]]
+id = "tls_multidisorder"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_positions = ["sni", "midsld"]
+disorder = true
+
+[[strategies]]
+id = "tls_fake_sni"
+enabled = true
+risk = "medium"
+cost = 20
+
+[strategies.parameters]
+fake_host = "cover.example"
+ttl = 3
+"#;
+    const DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "youtube.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "x.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+"#;
+
+    // Runs the shipped selection path for one TLS flow and returns the TCP
+    // sequence numbers of the released ClientHello segments in delivery order.
+    fn released_sequences(host: &str, port: u16) -> Vec<u32> {
+        let policy = build_runtime_policy(&bundle(STRATEGIES, DOMAINS)).expect("policy builds");
+        let rules = policy.rule_candidates();
+        let selection = policy.selection;
+        let (syn, hello) = tls_flow(host, port, 1);
+        let mut pipeline = Pipeline::new(
+            policy.pipeline,
+            FakePacketSource::new([syn, hello]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(SelectorController::with_rules(selection, rules));
+
+        assert!(
+            matches!(
+                pipeline.run_next().expect("SYN is processed"),
+                PipelineStep::Forwarded(_)
+            ),
+            "the SYN opens the flow"
+        );
+        assert!(
+            matches!(
+                pipeline.run_next().expect("ClientHello is processed"),
+                PipelineStep::Injected(_)
+            ),
+            "{host} must be transformed by its first candidate"
+        );
+        pipeline
+            .sink()
+            .sent()
+            .iter()
+            .skip(1)
+            .map(|packet| {
+                PacketView::parse(&packet.bytes, &packet.addr)
+                    .expect("released segment parses")
+                    .tcp()
+                    .expect("released segment has TCP")
+                    .header
+                    .seq
+            })
+            .collect()
+    }
+
+    let youtube = released_sequences("youtube.com", 51_515);
+    assert!(
+        youtube.len() > 1,
+        "the semantic split releases several segments: {youtube:?}"
+    );
+    assert!(
+        youtube.windows(2).all(|pair| pair[0] > pair[1]),
+        "tls_multidisorder must release segments in reverse sequence order: {youtube:?}"
+    );
+
+    let x = released_sequences("x.com", 51_516);
+    assert!(
+        x.len() > 1,
+        "the ordered split still releases several segments: {x:?}"
+    );
+    assert!(
+        x.windows(2).all(|pair| pair[0] < pair[1]),
+        "tls_split must release segments in ascending sequence order: {x:?}"
+    );
+}
+
+#[test]
 fn explicit_fake_sni_maps_into_the_profile() {
     const STRATEGIES: &str = r#"version = 1
 

@@ -1453,6 +1453,46 @@ seqovl = 8
 }
 
 #[test]
+fn tls_multidisorder_accepts_the_split_schema_and_requires_a_real_split() {
+    for parameters in [
+        "split_positions = [\"sni\", \"midsld\"]\ndisorder = true\n",
+        "split_offset = 16\ndisorder = true\nseqovl = 16\n",
+    ] {
+        let strategies = single_strategy("tls_multidisorder", parameters);
+        let bundle =
+            ConfigBundle::from_toml_strs(SERVICE, &domains_for("tls_multidisorder"), &strategies)
+                .expect("the multidisorder fixture parses");
+        validate_bundle(&bundle).expect("the split schema and disorder must validate");
+    }
+
+    let error = validate_strategy("tls_multidisorder", "disorder = true\n");
+    assert_issue(
+        &error,
+        ValidationCode::MissingStrategyParameter,
+        "split_offset",
+    );
+
+    let error = validate_strategy(
+        "tls_multidisorder",
+        "split_offset = 1\nsplit_positions = [\"sni\"]\ndisorder = true\n",
+    );
+    assert_issue(
+        &error,
+        ValidationCode::InvalidStrategyParameter,
+        "split_positions",
+    );
+
+    let error = validate_strategy("tls_multidisorder", "disorder = true\nseqovl = 8\n");
+    assert_issue(&error, ValidationCode::InvalidStrategyParameter, "seqovl");
+
+    let error = validate_strategy(
+        "tls_multidisorder",
+        "split_positions = [\"sni\"]\nbogus = 1\n",
+    );
+    assert_issue(&error, ValidationCode::UnknownStrategyParameter, "bogus");
+}
+
+#[test]
 fn invalid_semantic_split_and_fake_parameter_combinations_are_rejected() {
     let cases = [
         (

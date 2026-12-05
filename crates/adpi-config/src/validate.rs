@@ -766,7 +766,7 @@ const TLS_SPLIT_OFFSET_USEFUL_MAX: u64 = 1_442;
 /// tail; `http_host_split` counts from the TCP payload and uses the payload
 /// boundary.
 fn typical_split_offset_max(id: &str) -> u64 {
-    if id == "tls_split" || id == "tls_fake_sni" {
+    if matches!(id, "tls_split" | "tls_multidisorder" | "tls_fake_sni") {
         TLS_SPLIT_OFFSET_USEFUL_MAX
     } else {
         TYPICAL_SPLIT_OFFSET_MAX
@@ -1031,7 +1031,9 @@ pub fn strategy_step_parameter_names(kind: &str) -> Option<Vec<&'static str>> {
 /// the retired-name hints below.
 fn parameter_specs(id: &str) -> Option<&'static [ParameterSpec]> {
     match id {
-        "tls_split" => Some(TLS_SPLIT_PARAMETERS),
+        // tls_multidisorder is the same wire transform as tls_split; only the
+        // disorder parameter differs, and it lives in the shared parameter set.
+        "tls_split" | "tls_multidisorder" => Some(TLS_SPLIT_PARAMETERS),
         "tls_fake_sni" => Some(TLS_FAKE_SNI_PARAMETERS),
         "http_host_split" => Some(HTTP_HOST_SPLIT_PARAMETERS),
         _ => None,
@@ -1169,7 +1171,8 @@ fn validate_parameters(
 /// Applies rules that span more than one parameter of the same profile.
 ///
 /// The split forms are mutually exclusive because both describe the same real
-/// ClientHello boundary. tls_split needs exactly one of them; tls_fake_sni
+/// ClientHello boundary. tls_split and tls_multidisorder need exactly one of
+/// them; tls_fake_sni
 /// accepts neither, but its enabled profile needs exactly one fake SNI source
 /// and cannot combine the explicit sni with the rndsni rotation list.
 fn validate_cross_field_parameters(
@@ -1181,7 +1184,7 @@ fn validate_cross_field_parameters(
     let both_splits = has("split_offset") && has("split_positions");
 
     match strategy.id.as_str() {
-        "tls_split" => {
+        "tls_split" | "tls_multidisorder" => {
             if both_splits {
                 push(
                     issues,
@@ -1194,7 +1197,10 @@ fn validate_cross_field_parameters(
                     issues,
                     ValidationCode::MissingStrategyParameter,
                     parameter_field(index, "split_offset"),
-                    "strategy tls_split requires either split_offset or split_positions",
+                    format!(
+                        "strategy {} requires either split_offset or split_positions",
+                        strategy.id
+                    ),
                 );
             }
         }
@@ -1239,7 +1245,10 @@ fn validate_cross_field_parameters(
     // Sequence overlap only makes sense when the real ClientHello is actually
     // fragmented; a profile without a split would accept the parameter and
     // then send a whole segment, silently dropping the configured overlap.
-    if matches!(strategy.id.as_str(), "tls_split" | "tls_fake_sni") {
+    if matches!(
+        strategy.id.as_str(),
+        "tls_split" | "tls_multidisorder" | "tls_fake_sni"
+    ) {
         let seqovl = strategy
             .parameters
             .get("seqovl")

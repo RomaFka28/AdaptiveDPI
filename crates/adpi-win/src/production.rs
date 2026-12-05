@@ -1705,7 +1705,11 @@ fn build_strategy(config: &StrategyConfig) -> Result<Strategy, DataPathError> {
     }
     let params = ParameterSet::strategy(config);
     match config.id.as_str() {
-        "tls_split" => build_tls_record_split_strategy(&params, config.id.clone()),
+        // Both ids share one wire transform; the profile reads disorder (and
+        // the rest of the split parameters) from the strategy table.
+        "tls_split" | "tls_multidisorder" => {
+            build_tls_record_split_strategy(&params, config.id.clone())
+        }
         "http_host_split" => {
             let offset = usize_parameter(&params, "split_offset")?;
             Strategy::tcp_split(config.id.clone(), offset)
