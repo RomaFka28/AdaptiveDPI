@@ -2930,7 +2930,7 @@ seqovl = 4
 }
 
 #[test]
-fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
+fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
     const YOUTUBE: [&str; 9] = [
         "youtube.com",
         "www.youtube.com",
@@ -2942,7 +2942,9 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
         "*.ytimg.com",
         "*.ggpht.com",
     ];
-    const ORDERED: [&str; 8] = [
+    // X and Discord are reassembled and reset under the ordered split on this
+    // ISP, so they ship the disordered profile too.
+    const DISORDER_X_DISCORD: [&str; 8] = [
         "x.com",
         "www.x.com",
         "api.x.com",
@@ -2954,8 +2956,8 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
     ];
 
     // Subdomain rules added after the live run; the one exact host is listed
-    // with the wildcards because it must keep the same ordered profile.
-    const ORDERED_SUBDOMAINS: [&str; 8] = [
+    // with the wildcards because it must keep the same disordered profile.
+    const DISORDER_SUBDOMAINS: [&str; 8] = [
         "*.x.com",
         "*.twimg.com",
         "*.discord.com",
@@ -3011,7 +3013,7 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
         );
     }
 
-    for pattern in ORDERED {
+    for pattern in DISORDER_X_DISCORD {
         let rule = bundle
             .domains
             .iter()
@@ -3019,22 +3021,12 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
             .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
         assert_eq!(
             rule.strategy_candidates.first().map(|id| id.as_str()),
-            Some("tls_split"),
-            "config/domains.toml: {pattern} must start with the ordered tls_split"
-        );
-        assert!(
-            rule.strategy_candidates
-                .iter()
-                .all(|id| id.as_str() != "tls_multidisorder"),
-            "config/domains.toml: {pattern} must not carry tls_multidisorder anywhere, got {:?}",
-            rule.strategy_candidates
-                .iter()
-                .map(|id| id.as_str())
-                .collect::<Vec<_>>()
+            Some("tls_multidisorder"),
+            "config/domains.toml: {pattern} must start with tls_multidisorder"
         );
     }
 
-    for pattern in ORDERED_SUBDOMAINS {
+    for pattern in DISORDER_SUBDOMAINS {
         let rule = bundle
             .domains
             .iter()
@@ -3047,8 +3039,8 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
             .collect();
         assert_eq!(
             candidates.as_slice(),
-            ["tls_split", "tls_fake_sni"],
-            "config/domains.toml: {pattern} must keep the ordered split first, got {candidates:?}"
+            ["tls_multidisorder", "tls_fake_sni"],
+            "config/domains.toml: {pattern} must keep tls_multidisorder first, got {candidates:?}"
         );
     }
 
@@ -3070,7 +3062,13 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
             .collect::<Vec<_>>()
     );
 
-    // The disordered profile must not leak onto a rule outside YouTube.
+    // The disordered profile must not leak onto an unrelated rule.
+    let disorder_patterns: Vec<&str> = YOUTUBE
+        .iter()
+        .chain(DISORDER_X_DISCORD.iter())
+        .chain(DISORDER_SUBDOMAINS.iter())
+        .copied()
+        .collect();
     for rule in &bundle.domains {
         if rule
             .strategy_candidates
@@ -3078,8 +3076,8 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
             .any(|id| id.as_str() == "tls_multidisorder")
         {
             assert!(
-                YOUTUBE.contains(&rule.pattern.as_str()),
-                "config/domains.toml: {} carries tls_multidisorder but is not a YouTube rule",
+                disorder_patterns.contains(&rule.pattern.as_str()),
+                "config/domains.toml: {} carries tls_multidisorder but is not a blocked-site rule",
                 rule.pattern
             );
         }

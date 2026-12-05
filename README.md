@@ -16,10 +16,15 @@
 
 | Домен | Код | Комментарий |
 |-------|-----|-------------|
-| discord.com | 200 | ordered split + fake SNI |
+| discord.com | 200 | multidisorder split + fake SNI |
 | www.youtube.com | 200 | multidisorder split + fake SNI |
-| x.com | 200 | ordered split + fake SNI |
+| x.com | 200 | multidisorder split + fake SNI |
 | github.com | 200 | доступен и без обхода, не является доказательством |
+
+Коды сняты браузером (Brave), потому что фильтр этого провайдера собирает
+сегменты упорядоченного сплита и рвёт соединение: в браузере страницы
+discord.com и x.com открываются, а `curl` через Windows SChannel отдаёт `000` —
+это ограничение curl, а не обхода.
 
 ## Как это работает
 
