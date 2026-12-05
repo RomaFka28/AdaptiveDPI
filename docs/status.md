@@ -51,6 +51,10 @@
   status): x.com — лента (7 articles), discord.com — форма входа и QR,
   YouTube — видео играет (readyState 4); `fail_open=0`, `queue_drops=0`,
   `released>0`, `flushed` отсутствует (0), вкладки закрыты.
+- Прогон на сборке `c3ebe8d` с суженным захватом (M7 шаг 1): x.com — лента
+  (11 articles), discord.com — форма входа и QR, YouTube — видео играет;
+  `handshake.success=10`, `fail_open=0`, `queue_drops=0`; status отдаёт
+  `selection.domains[].strategies[]`; вкладки закрыты.
 
 ## Проверки и гейты
 
@@ -77,9 +81,10 @@
 
 ## Открытые долги
 
-1. M7 perf: шаг 1 сделан — исходящие чистые ACK больше не захватываются
-   (payload/SYN/FIN/RST), с fallback на прежний фильтр; входящая ветвь и замер
-   CPU — в окне владельца. Шаг 2 (сужение входящих) не начат.
+1. M7 perf: шаг 1 сделан и проверен живьём — исходящие чистые ACK больше не
+   захватываются (payload/SYN/FIN/RST), fallback на прежний фильтр; x.com,
+   discord.com и YouTube работают, `fail_open=0`, `queue_drops=0`. Не измерен
+   CPU до/после; шаг 2 (сужение входящих) не начат.
 
 Status/selection отдаёт по каждому домену `strategies[]`: `attempts`,
 `successes`, `success_ppm`, `ttfb_micros` (EWMA handshake-задержки) и
