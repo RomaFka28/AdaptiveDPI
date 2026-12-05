@@ -2930,6 +2930,118 @@ seqovl = 4
 }
 
 #[test]
+fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
+    const YOUTUBE: [&str; 9] = [
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "i.ytimg.com",
+        "yt3.ggpht.com",
+        "*.youtube.com",
+        "*.googlevideo.com",
+        "*.ytimg.com",
+        "*.ggpht.com",
+    ];
+    const ORDERED: [&str; 8] = [
+        "x.com",
+        "www.x.com",
+        "api.x.com",
+        "pbs.twimg.com",
+        "discord.com",
+        "gateway.discord.gg",
+        "cdn.discordapp.com",
+        "media.discordapp.net",
+    ];
+
+    let config_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+    let bundle = ConfigBundle::load(&config_dir).expect("the shipped config loads");
+    validate_bundle(&bundle).expect("the shipped config validates");
+
+    for (id, expected_disorder) in [("tls_split", false), ("tls_multidisorder", true)] {
+        let strategy = bundle
+            .strategies
+            .iter()
+            .find(|strategy| strategy.id.as_str() == id)
+            .unwrap_or_else(|| panic!("config/strategies.toml must declare {id}"));
+        let disorder = strategy
+            .parameters
+            .get("disorder")
+            .and_then(|value| value.as_bool());
+        assert_eq!(
+            disorder,
+            Some(expected_disorder),
+            "config/strategies.toml: {id}.disorder must be {expected_disorder}"
+        );
+        let positions: Vec<&str> = strategy
+            .parameters
+            .get("split_positions")
+            .and_then(|value| value.as_array())
+            .map(|values| values.iter().filter_map(|value| value.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            positions,
+            ["sni", "midsld"],
+            "config/strategies.toml: {id}.split_positions must be [sni, midsld]"
+        );
+    }
+
+    for pattern in YOUTUBE {
+        let rule = bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        assert_eq!(
+            rule.strategy_candidates.first().map(|id| id.as_str()),
+            Some("tls_multidisorder"),
+            "config/domains.toml: {pattern} must start with tls_multidisorder"
+        );
+    }
+
+    for pattern in ORDERED {
+        let rule = bundle
+            .domains
+            .iter()
+            .find(|rule| rule.pattern == pattern)
+            .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+        assert_eq!(
+            rule.strategy_candidates.first().map(|id| id.as_str()),
+            Some("tls_split"),
+            "config/domains.toml: {pattern} must start with the ordered tls_split"
+        );
+    }
+
+    let github = bundle
+        .domains
+        .iter()
+        .find(|rule| rule.pattern == "github.com")
+        .expect("config/domains.toml declares github.com");
+    assert!(
+        github
+            .strategy_candidates
+            .iter()
+            .all(|id| id.as_str() != "tls_multidisorder"),
+        "config/domains.toml: github.com must stay on the ordered split, got {:?}",
+        github
+            .strategy_candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // The disordered profile must not leak onto a rule outside YouTube.
+    for rule in &bundle.domains {
+        if rule.strategy_candidates.first().map(|id| id.as_str()) == Some("tls_multidisorder") {
+            assert!(
+                YOUTUBE.contains(&rule.pattern.as_str()),
+                "config/domains.toml: {} starts with tls_multidisorder but is not a YouTube rule",
+                rule.pattern
+            );
+        }
+    }
+}
+
+#[test]
 fn tls_multidisorder_maps_into_the_split_profile_with_disorder() {
     const STRATEGIES: &str = r#"version = 1
 

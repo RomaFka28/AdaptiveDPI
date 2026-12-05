@@ -43,7 +43,7 @@ AdaptiveDPI работает как выборочный DPI-менеджер:
 - Служба demand start, без автозапуска.
 - Пользовательский интерфейс — CLI без tray/GUI.
 - TLS ClientHello SNI и HTTP/1.1 Host.
-- Стратегии из конфигурации: `tls_split`, `tls_fake_sni`, `http_host_split` и типизированная композиция шагов.
+- Стратегии из конфигурации: `tls_split`, `tls_multidisorder` (те же позиции, но сегменты отправляются в обратном порядке), `tls_fake_sni`, `http_host_split` и типизированная композиция шагов.
 - Domain rule engine, исключения, flow table.
 - Fail-open при ошибках и остановке сервиса.
 - Локальный CLI и Windows-служба.
