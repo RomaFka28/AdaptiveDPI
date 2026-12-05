@@ -1,0 +1,95 @@
+# AdaptiveDPI — текущий статус (2026-12-05)
+
+Единая точка правды о состоянии кода и живых проверок. Остальные документы ссылаются
+сюда; при расхождении верен этот файл.
+
+## Репозиторий
+
+- `origin/main = 1f5162a` — squash-мёрж PR #6 «Data-path v2 milestones M0-M9 and live
+  DPI bypass». PR #3 — portable control plane MVP, PR #4 — WinDivert data path.
+- Локальная история до squash сохранена в `archive/local-history-2026-12-05`.
+- Перед каждым мёржем и перед пушем на GitHub обновлять текстовые документы
+  (правило владельца, 2026-12-05).
+
+## Вехи
+
+| Веха | Что закрыто |
+|---|---|
+| M0 | Безопасный uninstall: выгрузка принадлежащего продукту WinDivert перед удалением файлов |
+| M1 | Стратегии v2: семантические позиции сплита (sni/midsld/endhost), модификаторы фейка, fooling |
+| M2 | Ограниченный активный подбор: бюджет проб, quarantine, причина последней смены |
+| M3 | Opt-in UDP/QUIC: разбор Initial, fake Initial, фрагментация; на тестовом ISP не помогает |
+| M4 | Суффиксные (`*.suffix`) и IPv4 CIDR-правила, точный/длиннейший суффикс |
+| M5 | multidisorder и seqovl |
+| M6 | Типизированная композиция шагов fake → split |
+| M7 | Отсечение по числу пакетов (`max_data_packets`, по умолчанию 0) и MSS-сегментация |
+| M8 | Удержание и переписывание сегментированного ClientHello: FIFO, лимиты, release по midsld, fail-open, метрики held/released/flushed |
+| M9 | Отдельный id `tls_multidisorder`; после живого прогона YouTube, X и Discord на disordered split, GitHub — на `tls_split` |
+
+## Конфигурация
+
+- 27 правил в `config/domains.toml`: YouTube (9), X (6), Discord (10) начинаются с
+  `tls_multidisorder`; `github.com` и `objects.githubusercontent.com` — с `tls_split`.
+- `config/strategies.toml`: `tls_split` (позиции `sni`+`midsld`, `disorder=false`) и
+  `tls_multidisorder` (те же позиции, `disorder=true`), плюс `tls_fake_sni` и
+  `http_host_split`.
+- Pin-тест `shipped_config_uses_multidisorder_for_the_blocked_sites` держит состав
+  набора (ровно 27), полные пары кандидатов, `action = allow`, пустые exclusions и
+  отсутствие дублей.
+
+## Живой прогон 2026-12-05
+
+- YouTube: страницы и видео открываются, воспроизведение проверено (dQw4w9WgXcQ,
+  2560p, ~20 МБ к 46-й секунде).
+- X (x.com): лента грузится и листается.
+- Discord: страница входа и вход по QR-коду.
+- GitHub: не фильтруется, оставлен на `tls_split`.
+- Отдельные свежие видео YouTube зависают на SABR-потоке; воспроизводится и без
+  обхода — к пакетному обходу не относится.
+
+## Проверки и гейты
+
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace --locked` — зелёные при остановленной службе.
+- GitHub CI на PR #6 и на main: fmt, clippy, MSRV 1.83, test, live-mode, build
+  gnu/msvc — зелёные.
+- Ревью: A (тесты/доки) и B (конфиг без поведения) — один Hy4 по дельте;
+  C (рантайм-конфиг/код) — Hy4 до чистого, затем DeepSeek на том же коммите.
+
+## Живая процедура (кратко)
+
+1. `powershell -File live\build-live-pkg.ps1` — пакет из текущего main.
+2. `powershell -File live\preflight-package.ps1` — хеши и `config validate`.
+3. `live\adpi-control.bat`: `4` (stop+remove, дважды) → `1` (install/start) → `2` (status)
+   → `6` (smoke). Браузерная проверка: x.com, discord.com, YouTube.
+4. Либо привилегированный агент `live\agent\agent.ps1` (status/smoke/start/stop/
+   install/remove/apply) — запросы через `live\agent\request.json`.
+
+Ожидаемо: `state=running`, `pipeline=attached`, `applied=True`, `fail_open=0`.
+`curl` через Windows SChannel на x.com/discord.com даёт `000` даже когда браузер
+работает — это ограничение curl, не индикатор обхода.
+
+## Открытые долги
+
+1. `validate_bundle` не отвергает дубликаты `pattern` (сейчас ловит только pin-тест).
+2. M7 perf: меньше захватывать (не ловить чистые ACK и входящие данные) — меняет
+   контракт захвата, нужна живая проверка.
+3. Отложенные minor'ы M8: TFO SYN+payload в hold; `flushed` на штатном Direct;
+   `count_fail_open` до фактической доставки; options при disorder на последней части;
+   клиентский MSS игнорируется глобально; устаревший комментарий в `mss.rs`.
+
+## Релиз
+
+Заблокирован: пакет unsigned, `PINNED_RELEASE_PUBLIC_KEY = None`, update dispatch не
+подключён, публикация в `scripts/release.ps1` отключена. См. `docs/release-checklist.md`.
+
+## Карта документов
+
+- `docs/spec.md` — спецификация продукта и контрактов.
+- `docs/decisions.md` — журнал решений (ADR-уровень).
+- `docs/adr/0001-windivert-binding.md` — ADR по биндингу WinDivert.
+- `docs/security-review.md` — безопасность, fail-open, supply chain, gates.
+- `docs/rollback.md`, `docs/config-recovery.md` — откат и восстановление.
+- `docs/backlog.md` — что закрыто, что осталось, что вне рамок.
+- `docs/release-notes.md`, `docs/release-checklist.md` — релиз.
+- `docs/testing/*` — control plane, live-runbook, окно обслуживания.

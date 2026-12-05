@@ -6,10 +6,12 @@
 
 ## Статус
 
-- **Data path**: реализован и проверен в живом окне — install → start → attached → преобразование трафика → probe → stop → uninstall.
-- **Обход DPI**: подтверждён на тестовом провайдере для `discord.com`, `www.youtube.com` и `x.com` (HTTP 200 через фильтр).
+Кратко и всегда актуально: [docs/status.md](docs/status.md).
+
+- **Data path**: реализован и проверен живьём — install → start → attached → преобразование трафика → stop → uninstall. Сегментированный ClientHello удерживается, собирается и переписывается с release по midsld (M8).
+- **Обход DPI**: подтверждён на тестовом провайдере — YouTube (страницы и видео), x.com (лента), discord.com (вход и QR) открываются в браузере; GitHub не фильтруется.
 - **Release**: BLOCKED. Пакет unsigned, release public key не запинен, `adpi-cli update` отключён.
-- **Вехи M0–M7**: безопасный uninstall с выгрузкой драйвера, стратегии v2 (семантические позиции сплита, модификаторы фейка, fooling), ограниченный активный подбор, суффиксные и IPv4 CIDR-правила, multidisorder и seqovl, композиция шагов, отсечение по числу пакетов и MSS-сегментация.
+- **Вехи M0–M9**: безопасный uninstall с выгрузкой драйвера, стратегии v2 (семантические позиции сплита, модификаторы фейка, fooling), ограниченный активный подбор, суффиксные и IPv4 CIDR-правила, multidisorder и seqovl, композиция шагов, отсечение по числу пакетов и MSS-сегментация, hold-and-rewrite ClientHello, отдельный id `tls_multidisorder` для заблокированных сайтов.
 - **Ограничения**: IPv4; TCP 80/443 (набор портов фиксирован валидацией MVP), UDP/443 (QUIC) — опциональный контур; поддерживаемые стратегии — `tls_split`, `tls_multidisorder` (те же позиции сплита, но сегменты отправляются в обратном порядке), `tls_fake_sni` (с повторами, сдвигом sequence, модификаторами фейка, fooling и split реального ClientHello), `http_host_split` и композиция `steps`.
 
 Проверенный результат на тестовом ISP (штатный конфиг, фильтр активен):
@@ -179,7 +181,7 @@ split_offset = 1
 - [Решения](docs/decisions.md) и [ADR по WinDivert](docs/adr/0001-windivert-binding.md)
 - [Безопасность](docs/security-review.md), [rollback](docs/rollback.md), [recovery](docs/config-recovery.md)
 - [Live runbook](docs/testing/live-runbook.md) и [окно обслуживания](docs/testing/maintenance-window.md)
-- [Backlog](docs/backlog.md): что закрыто в M0–M7 и что осталось за рамками
+- [Backlog](docs/backlog.md): что закрыто в M0–M9 и что осталось за рамками
 
 ## Лицензия
 

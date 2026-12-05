@@ -18,18 +18,16 @@ planned -> assigned -> implementing -> review-1 -> fix-1 -> review-2 -> fix-2 ->
 
 ## 2. Models
 
-- Allowed: DeepSeek V4.1 Flash, Hy4 Flash (`opencode-go/hy4-flash`) and Muse Spark 1.3 Contributor. HungerG is no longer available and must not be used.
-- Reviewer order: DeepSeek -> Hy4 -> Muse -> DeepSeek -> Hy4 -> Muse.
-- Reviewers for one task run strictly sequentially, one at a time. Never run two reviewers on the same task concurrently.
-- Reviewer prompts are neutral: they are never told that this is review N or that another model already approved.
-- A fixer session never reviews its own fix. A different-model review is preferred; if only the fixer model remains available, a fresh independent session of that model may perform the review.
-- Model IDs: DeepSeek `opencode-go/deepseek-v4.1-flash`, Hy4 `opencode-go/hy4-flash` (not the `-free` variant and not the `opencode` provider), Muse `opencode-go/muse-spark-1.3-contributor`.
-- Fixer is chosen by bug type, not necessarily the original implementer:
-  - Windows/SCM/ACL/driver: DeepSeek or Hy4 by complexity.
-  - Integration/state machine: DeepSeek by default; Hy4 for simpler mechanical integration.
-  - Mechanical/docs/PowerShell: Hy4.
-- Escalation: rounds 1-3 normally return to the same implementer. After three unsuccessful fix rounds, repeated same-class findings, or clear model/domain mismatch, dispatch a fresh implementer session on another allowed model with the brief, report and full findings. Do not keep one model in an unbounded fix loop.
-- Task 6 is demoted to code-only/BLOCKED (branch 53c1dc3, never merged or executed); the live entrypoint comes from the Task 9 thin orchestrator.
+- Available: DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash`, main gate) and Hy4 Flash (`opencode-go/hy4-flash`, fast reviewer). Beam, Tinsel Alpha and Muse Spark are not available on this account (geo/quota); SubQ Savant is auxiliary only and never the final gate.
+- Reviewer order depends on the change class (section 3a):
+  - A (tests, docs, comments) and B (config without behaviour change): one Hy4 pass over the delta; mutations are mandatory for tests.
+  - C (runtime config such as strategy profiles or domain rules, or Rust code): Hy4 as a filter until clean, then DeepSeek full gate on the same final commit.
+- Hy4 is never the final gate for C.
+- Reviewers run strictly sequentially, one at a time. Never run two reviewers concurrently.
+- Reviewer prompts are neutral and delta-only: commit range, file list, what is claimed. Do not ask a reviewer to study the whole repository.
+- A fixer session never reviews its own fix.
+- Fixer is chosen by bug type: Windows/SCM/ACL/driver and integration/state machine — DeepSeek; mechanical/docs/PowerShell/tests — Hy4.
+- Do not keep one model in an unbounded fix loop.
 
 ## 3. Clean review definition
 
@@ -40,6 +38,15 @@ A review is clean only if:
 - Important = 0.
 
 Minor findings are recorded as deferred in the ledger and do not block the task.
+
+## 3a. Change classes
+
+- **A** — tests, documentation, comments only.
+- **B** — config without behaviour change (comments, ordering, formatting).
+- **C** — runtime config (strategy profiles, domain rules) or Rust code.
+
+A/B close after one Hy4 delta review with mutations where tests changed. C runs
+Hy4 until clean, then DeepSeek on the same final commit.
 
 ## 4. Task completion rule
 
@@ -126,22 +133,22 @@ Task N: Ruling: <decision> - <why> - <cost if wrong>
 - Clean = SPEC_COMPLIANT: yes, CRITICAL 0, IMPORTANT 0. Minor findings do not block.
 - Any fix after a review resets the count: two new clean reviews on the new commit are required.
 - Exception: documentation or comment-only changes may be checked by one review of the delta.
-- The primary reviewer is DeepSeek V4.1 Flash; Hy4 Flash and Muse Spark are secondary and do not replace its pass.
+- The final gate is DeepSeek V4.1 Flash for C; Hy4 alone closes A/B.
+- Before any merge and before any push to GitHub, refresh every text document
+  (README, docs/spec, decisions, security-review, backlog, release notes and
+  checklist, runbooks, installer README, PROGRESS.md) so it matches the code and
+  the live state. Do not publish stale docs. Current state lives in docs/status.md.
 - Force-push is forbidden without separate approval.
 - After merge, remove temporary worktrees/branches/target directories.
 
 ## 10. Current status
 
-- Control-plane MVP: done and live-tested.
-- WinDivert data path: implemented and live-tested on this branch (install, attach,
-  transform, probe, cleanup and uninstall). Machine-local evidence lives in
-  .superpowers/sdd/2026-11-29-windivert-data-path/evidence/ and is not tracked in
-  the repository.
-- DPI bypass: tls_fake_sni with repeats, a sequence offset behind the data and an
-  optional split of the real ClientHello returns HTTP 200 for discord.com,
-  www.youtube.com and x.com on the test ISP. Plain tls_split does not bypass these
-  three. github.com also returned 200, but it is reachable without any bypass, so
-  it is not evidence for the transform.
-- Open: UDP/QUIC is not filtered, the selector represents exact domains only, and
-  adpi-cli uninstall still fails when the WinDivert driver is loaded (the live
-  panel works around it by stopping the driver first).
+See docs/status.md for the canonical snapshot.
+
+- M0-M9 are merged (main = 1f5162a, PR #6). Data path, strategies v2, rules,
+  composition, hold-and-rewrite ClientHello and per-site disorder are in place.
+- Live 2026-12-05: YouTube pages and video, x.com feed and discord.com login/QR
+  load in the browser. GitHub is not filtered and keeps the ordered split.
+- Open: validate_bundle accepts duplicate patterns (only the pin test catches
+  them); M7 perf (capture less) is a separate task; deferred M8 minors; release
+  remains blocked (unsigned, no pinned key, update dispatch unwired).

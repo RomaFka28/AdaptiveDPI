@@ -29,9 +29,7 @@ dist/portable/
 ZIP содержит ту же папку `AdaptiveDPI`. `README.md` внутри пакета — копия этого
 файла; каталог `docs/` в ZIP не входит, поэтому ссылки на документы ниже даны
 абсолютными URL репозитория и работают также из распакованного пакета. Все они
-указывают на aggregate-ветку `feature/control-plane-mvp`: перечисленные
-документы существуют в ней, но ещё не в `main`; после слияния ссылки можно
-перевести на `main`.
+указывают на `main`: документы влиты PR #6 (main = 1f5162a).
 `checksums.txt` содержит по одной строке
 `<sha256>  <имя файла>` на каждый файл каталога, кроме самого
 `checksums.txt`. Драйверных файлов, DLL и WinDivert в пакете нет: копируются
@@ -104,7 +102,7 @@ Owner SID разрешается как `ADPI_OWNER_SID` → доверенны�
 
 Код выхода: `0` — успех, `1` — ошибка выполнения, `2` — ошибка аргументов.
 Флаг `--json` даёт один JSON-документ на запуск; ошибка сохраняет код в поле
-`code`. Подробности и ограничения — в [control-plane.md](https://github.com/RomaFka28/AdaptiveDPI/blob/feature/control-plane-mvp/docs/testing/control-plane.md).
+`code`. Подробности и ограничения — в [control-plane.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/testing/control-plane.md).
 
 ## Ограничение: live driver window
 
@@ -117,9 +115,8 @@ LICENSE/NOTICE/SOURCE-OFFER в install root. Поэтому `install` + `start` 
 При успешном старте `status` отдаёт `pipeline=attached`, `windivert=loaded`,
 `driver_composition=true`; `applied=true` только когда версия store совпадает с
 версией активного policy snapshot, `skipped_rules` пуст и сервис не находится в
-maintenance/paused. Реальный driver-level
-прогон на этой машине не выполнялся: driver window/soak остаются
-**NOT RUN / BLOCKED**.
+maintenance/paused. Driver-level прогон выполнен 2026-12-05 (пакет из 1f5162a, служба
+running/attached); soak и аварийный stop/kill остаются **NOT RUN / BLOCKED**.
 
 У `doctor` полей `pipeline`/`windivert` нет: его `DoctorReport` состоит из
 проверок `service`, `driver`, `config`, `conflicts`, `fail_open` и добавленного
@@ -143,10 +140,10 @@ NOTICE/SOURCE-OFFER — после сверки с hash/size записи; чу�
 сохраняются и перечисляются в `preserved_files`. WinDivert-компоненты, не
 записанные этой установкой, zapret/winws, маршруты и DNS не трогаются. Когда
 updater перестанет быть заблокирован, откат обновления выполняется по
-[docs/rollback.md](https://github.com/RomaFka28/AdaptiveDPI/blob/feature/control-plane-mvp/docs/rollback.md) и
+[docs/rollback.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/rollback.md) и
 `scripts/rollback-restore.ps1` (сначала с `-DryRun`). Аварийный порядок при
 живом прогоне описан в
-[maintenance-window.md](https://github.com/RomaFka28/AdaptiveDPI/blob/feature/control-plane-mvp/docs/testing/maintenance-window.md): сначала
+[maintenance-window.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/testing/maintenance-window.md): сначала
 остановить службу и тестовый процесс, восстановить zapret и проверить сеть;
 только потом разбирать причины.
 
@@ -156,13 +153,14 @@ updater перестанет быть заблокирован, откат об�
    повторная проверка `checksums.txt`, `--help`.
 2. Локальные mock/replay-тесты из репозитория; драйвер и сеть не используются.
 3. Live-шаги с драйвером выполняются только после явного approval владельца по
-   [maintenance-window.md](https://github.com/RomaFka28/AdaptiveDPI/blob/feature/control-plane-mvp/docs/testing/maintenance-window.md) и
-   [live-runbook.md](https://github.com/RomaFka28/AdaptiveDPI/blob/feature/control-plane-mvp/docs/testing/live-runbook.md):
+   [maintenance-window.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/testing/maintenance-window.md) и
+   [live-runbook.md](https://github.com/RomaFka28/AdaptiveDPI/blob/main/docs/testing/live-runbook.md):
    pre-check сети, пауза zapret, контроль сети, по отдельному разрешению install
    и start службы, `status`/`doctor`, синтетический loopback-тест, stop/uninstall,
    повторный контроль сети, восстановление zapret, post-check.
 4. При любом срабатывании порога остановки выполняется rollback немедленно, без
    дополнительных вопросов.
 
-Пока окно не согласовано и реальные SCM-действия не разрешены владельцем, все
-driver-level шаги остаются **NOT RUN / BLOCKED**, а не «пройдены».
+Повторные driver-level шаги выполняются только после явного approval владельца;
+без него они остаются **NOT RUN**, а не «пройдены». Soak и аварийный stop/kill пока
+**NOT RUN / BLOCKED**.

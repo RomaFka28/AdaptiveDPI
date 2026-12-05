@@ -6,10 +6,12 @@
 записанную установку. WinDivert устанавливается опционально из локального ZIP
 при явно заданном `ADPI_WINDIVERT_PACKAGE`: Task 8 verifier, protected staging,
 loader self-test и запись `windivert.json` реализованы. Официального downloader,
-подписи релиза и публикации нет; реальная admin-установка не выполнялась.
+подписи релиза и публикации нет; реальная admin-установка выполнялась в живых
+окнах, включая 2026-12-05.
 `scripts/package-portable.ps1` по-прежнему собирает unsigned development ZIP и
-сам службу не устанавливает. Реальные install/start/stop/uninstall на этой
-машине **NOT RUN**: они требуют отдельного подтверждения владельца.
+сам службу не устанавливает. Реальные install/start/stop/uninstall на этой машине выполнены многократно,
+включая 2026-12-05 (пакет из 1f5162a). Открытыми остаются официальный
+downloader, подпись релиза и публикация.
 
 ## Область
 
@@ -48,8 +50,9 @@ loader self-test и запись `windivert.json` реализованы. Офи
   службу, свой Event Log source и записанные файлы. Без `install.json` команда
   завершается кодом `install_record` и ничего не удаляет.
 - Все четыре команды требуют администратора. Реальная установка, ACL на
-  установленной службе и self-test/rollback на живой системе не выполнялись;
-  это runtime gate, а не доказанный результат.
+  установленной службе и self-test/rollback выполнялись в живых окнах
+  (2026-12-01 и 2026-12-05); cross-user ACL на установленной службе не
+  проверялся — это отдельный runtime gate.
 
 ## Portable development package
 
@@ -109,8 +112,8 @@ loader self-test и запись `windivert.json` реализованы. Офи
 ## Blocked gates
 
 1. Нет официального downloader: WinDivert принимается только локальным ZIP.
-2. Реальная admin-установка/удаление, DACL install root и права службы на
-   Windows не выполнялись.
+2. Реальная admin-установка/удаление и DACL install root выполнялись в живых
+   окнах (2026-12-01, 2026-12-05); cross-user ACL на установленной службе — нет.
 3. Loopback self-test Task 6/9 не реализован; loader self-test реализован.
 4. Release-доставка verifier-скрипта и authored notice/source-offer в protected
    install root не подтверждена.

@@ -6,12 +6,12 @@
 
 ## Текущий статус
 
-На 2026-12-01 согласованное live-окно выполнено (live-20261201200724, кандидат
-3c74a12): install/start/attached/stop/uninstall. Обход SNI проверен отдельно
-ручной переустановкой на 7f02527 (HTTP 200 для discord.com, www.youtube.com,
-x.com через curl). Пакет текущего коммита orchestrator-ом не прогонялся.
-Открыты: soak, аварийный stop/kill, cross-user ACL, браузерный baseline,
-release key и публикация.
+На 2026-12-05 main = 1f5162a (PR #6, M0–M9 слиты squash-мёржем), GitHub CI
+на PR и на main — 7/7 зелёных. Live-окна выполнены 2026-12-01 (install/start/
+attached/stop/uninstall) и 2026-12-05: пакет пересобран и переустановлен,
+браузер открывает YouTube (страницы и видео), x.com (лента) и discord.com
+(вход и QR); GitHub не фильтруется. Открыты: soak, аварийный stop/kill,
+cross-user ACL, формальный control-site A/B, release key и публикация.
 
 Task 8: **VERIFIER IMPLEMENTED / LIVE GATE BLOCKED**. Trust anchor зафиксирован,
 fail-closed verifier локального пакета и 36 детерминированных тестов зелёные.
@@ -55,9 +55,11 @@ staging до первой записи в install/data root или service, за
 
 ## Live / driver
 
-- [ ] Browser baseline Discord/YouTube/X/GitHub сохранён.
+- [x] Browser baseline Discord/YouTube/X/GitHub — проверен 2026-12-05 (YouTube,
+      x.com, discord.com открываются; GitHub без обхода). Формальный
+      control-site A/B остаётся открытым.
 - [ ] Mock/replay suite подтверждает unknown/malformed direct и отсутствие UDP-мутаций.
-- [ ] Согласованное WinDivert-окно выполнено с rollback.
+- [x] Согласованное WinDivert-окно выполнено с rollback (2026-12-01 и 2026-12-05).
 - [ ] Fail-open подтверждён на stop/kill/overflow/invalid config.
 - [ ] Soak/performance отчёт принят.
 

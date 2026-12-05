@@ -13,6 +13,13 @@
 > Закрыты только строки, которые это обновление называет закрытыми; остальное
 > (soak, аварийный stop/kill, cross-user ACL, browser A/B, release key,
 > публикация) открыто. Release gate остаётся BLOCKED.
+>
+> **Обновление 2026-12-05.** Код M0–M9 влит в main (PR #6, 1f5162a). Живой
+> прогон: YouTube (страницы и видео, 2560p), x.com (лента), discord.com (вход и
+> QR) открываются в браузере; service повторно установлен/удалён несколько раз.
+> Открытыми остаются soak, аварийный stop/kill, cross-user ACL, формальный
+> control-site A/B, release key и публикация. Текущее состояние — docs/status.md.
+
 Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-open pipeline, replay/mock soak, IPC protocol v2, Windows SCM/named-pipe/ACL code, CLI, doctor/privacy/audit, updater и release-gate scripts.
 Метод: независимые task reviews, scoped re-reviews, статический анализ диффов, Rust/PowerShell tests и GNU build evidence. На момент аудита (4f02e18) реальные WinDivert, установленная служба, cross-user ACL и браузерный baseline не проверялись; live-окно выполнено позже, см. обновление выше.
 
@@ -86,9 +93,9 @@ Scope: pure core, packet/flow/classifier, strategies, adaptive selector, fail-op
 |---|---|---|
 | Production WinDivert loader + pipeline composition | PARTIAL | loader, trust checks, service wiring, packet-thread close/join и status реализованы и покрыты mock-тестами; driver-level window выполнен (live-20261201200724, кандидат 3c74a12); soak и аварийный stop/kill-тест (C4) остаются BLOCKED |
 | Config apply / probe | PARTIAL / BLOCKED | config apply атомарно публикует и устанавливает новый policy snapshot; status различает config.version и установленный pipeline_version; синтетический probe окна выполнен, а IPC-команда probe по-прежнему возвращает probe_unavailable |
-| Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка и удаление выполнены (live-20261201200724, кандидат 3c74a12); LocalSystem/cross-user проверка не выполнялась |
+| Real SCM service | PARTIAL / BLOCKED | install/start/stop/uninstall, Event Log source registration реализованы и покрыты тестами; реальная установка и удаление выполнены (live-20261201200724, кандидат 3c74a12; повторно 2026-12-05 на 1f5162a); LocalSystem/cross-user проверка не выполнялась |
 | Cross-user ACL | BLOCKED | второй пользователь и установленная LocalSystem-служба |
-| Browser baseline / A/B | PARTIAL | обход подтверждён HTTP 200 через curl для discord.com, www.youtube.com и x.com; браузерная проверка и A/B-baseline не выполнялись |
+| Browser baseline / A/B | PARTIAL | браузерная проверка 2026-12-05: YouTube, x.com и discord.com открываются; curl через SChannel на x/discord даёт 000 и индикатором не является. Формальный control-site A/B и soak не выполнялись |
 | Driver soak/performance | BLOCKED | p50/p95, throughput, CPU, memory, queue drops, stop/kill/overflow |
 | Release signature | BLOCKED | pinned release key и подключение verifier к release.ps1/dispatch отсутствуют; transport и verifier подготовлены |
 | HTTPS release transport | BLOCKED | production client с pinned policy |

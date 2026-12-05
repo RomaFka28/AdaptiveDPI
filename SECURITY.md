@@ -2,7 +2,7 @@
 
 ## Поддерживаемые версии
 
-AdaptiveDPI находится в alpha. Публичного стабильного release нет; release-канал отключён до закрытия installer, signing/verifier, HTTPS transport, WinDivert trust anchor и runtime gates.
+AdaptiveDPI находится в alpha. Публичного стабильного release нет. Installer и WinDivert trust anchor реализованы и проверены живьём; release-канал отключён до закрытия signing/pinned key, production HTTPS transport, soak, cross-user ACL и owner approval. Текущее состояние — docs/status.md.
 
 ## Сообщение об уязвимости
 

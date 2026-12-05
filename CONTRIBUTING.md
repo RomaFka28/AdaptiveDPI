@@ -37,4 +37,4 @@ Merge выполняется владельцем после зелёных пр
 
 Реальные драйверные тесты допускаются только в изолированной VM со снапшотом и планом отката. Любые изменения системных маршрутов, DNS, firewall, Secure Boot или test-signing требуют отдельного согласования.
 
-Подробный процесс описан в [docs/parallel-workflow.md](docs/parallel-workflow.md).
+Подробный процесс описан в [docs/development-workflow.md](docs/development-workflow.md); текущее состояние проекта — [docs/status.md](docs/status.md).

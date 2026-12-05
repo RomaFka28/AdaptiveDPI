@@ -4,7 +4,7 @@
 выполнить browser A/B, не сохраняя пользовательские данные. Реальный WinDivert
 описан отдельно в [maintenance-window.md](maintenance-window.md).
 
-**Обновление 2026-12-01.** Драйверное окно live-20261201200724 выполнено на кандидате 3c74a12: install/start/attached/stop/uninstall и загрузка WinDivert. Browser baseline, journey и A/B в этом документе по-прежнему **NOT RUN**: их никто не снимал. Обход SNI проверен отдельно, ручной переустановкой на 7f02527 (curl 200 для discord.com, www.youtube.com, x.com), это не browser-доказательство.
+**Обновление 2026-12-05.** main = 1f5162a (PR #6). Пакет собран из него и переустановлен; живой браузерный прогон выполнен: YouTube (страницы и видео, 2560p), x.com (лента листается), discord.com (вход и QR) открываются. GitHub не фильтруется. `curl` через Windows SChannel на x/discord даёт 000 и индикатором не является. Формальный control-site A/B и soak остаются открытыми.
 
 ## Текущий статус
 
@@ -12,10 +12,10 @@
 
 | Шаг | Статус |
 |---|---|
-| Baseline Discord, YouTube, Twitter/X, GitHub через Browser MCP | **BLOCKED** — browser-прогон не выполнялся, доказательств нет |
-| Browser A/B с включённым AdaptiveDPI | **NOT RUN** — нужен согласованный драйверный прогон |
-| Control-site baseline (example.com, AdaptiveDPI выключен) | **BLOCKED** — живой прогон не выполнялся |
-| Journey: Discord connect/voice, YouTube playback, X feed, GitHub clone | **BLOCKED** — живой прогон не выполнялся |
+| Baseline Discord, YouTube, Twitter/X, GitHub через Browser MCP | **PARTIAL** — браузерный прогон 2026-12-05: YouTube (страницы и видео), x.com, discord.com открываются; GitHub без обхода |
+| Browser A/B с включённым AdaptiveDPI | **PARTIAL** — сравнение с включённым/выключенным фильтром и control-site остаётся открытым |
+| Control-site baseline (example.com, AdaptiveDPI выключен) | **BLOCKED** — формальный контрольный сайт не снимался |
+| Journey: Discord connect/voice, YouTube playback, X feed, GitHub clone | **PARTIAL** — YouTube playback, X feed и вход Discord проверены; voice и GitHub clone не снимались |
 | Journey/soak harness и схема JSON в коде | подготовлены, обычные тесты зелёные; live-кейсы ignored + env-gated |
 | IPC/CLI-контур (real named pipe, doctor producer) | выполнен локально: focused-тесты зелёные, реальная SCM-служба не устанавливалась |
 | Mock/replay suite | выполняется локально и в CI, команды ниже |
@@ -28,8 +28,8 @@ Browser-результат подтверждает только доступн�
 Поэтому строка `pass` в browser-отчёте никогда не закрывает driver-level gate.
 
 Состояние IPC/CLI на этом коммите описано честно: транспорт подключён,
-production data path входит в службу; реальный WinDivert загружался в окне
-live-20261201200724, а browser-прогон не выполнялся. Status показывает `pipeline=attached` только при
+production data path входит в службу; реальный WinDivert загружался в окнах
+live-20261201200724 и 2026-12-05, браузерный прогон выполнен 2026-12-05. Status показывает `pipeline=attached` только при
 успешно прикреплённом data path; `applied=true` только при совпадении
 `config.version` и `pipeline_version`, пустом списке skipped rules и отсутствии maintenance/paused.
 
@@ -162,8 +162,10 @@ cargo run -p adpi-cli -- --help
 - `update` и `update --check` заблокированы, потому что dispatch не подключён
   и production release public key не закреплён (`PINNED_RELEASE_PUBLIC_KEY =
   None`); transport и verifier в сборке есть: exit 1, `update_unavailable`.
-- Browser A/B, journey, soak и аварийный stop/kill остаются **NOT RUN /
-  BLOCKED**: локальные тесты IPC и драйверное окно этого не заменяют.
+- Браузерные проверки 2026-12-05 выполнены вручную (YouTube, x.com, discord.com).
+  Формальный control-site A/B, полный journey (voice, GitHub clone), soak и
+  аварийный stop/kill остаются **NOT RUN / BLOCKED**: локальные тесты IPC и
+  драйверное окно этого не заменяют.
 
 ### 2.3 Что проверяет служба
 
@@ -180,8 +182,8 @@ cargo run -p adpi-cli -- --help
 ## 3. Mock/replay suite
 
 Требования, которые проверяются без драйвера, закрываются конкретным тестом.
-Browser-доступность и driver-level поведение этими тестами не закрываются и
-остаются **BLOCKED / NOT RUN**. Полный набор:
+Browser-доступность проверена вручную 2026-12-05; формальный A/B и driver-level
+поведение этими тестами не закрываются и остаются **BLOCKED / NOT RUN**. Полный набор:
 
 ```powershell
 cargo test --workspace --all-targets --locked

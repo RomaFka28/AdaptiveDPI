@@ -1,6 +1,6 @@
 ## Задача
 
-Номер и название задачи из implementation-plan.md.
+Номер и название задачи из docs/backlog.md; текущее состояние — docs/status.md.
 
 ## Изменения
 
