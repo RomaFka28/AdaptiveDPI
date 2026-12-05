@@ -105,3 +105,45 @@ strategy_candidates = ["tls_split", "http_host_split"]
 pattern = "objects.githubusercontent.com"
 action = "allow"
 strategy_candidates = ["tls_split", "http_host_split"]
+
+# Subdomains seen in live traffic: Discord voice, QR remote auth, X assets.
+# A wildcard matches strict subdomains only; the apex stays on its exact rule.
+[[rules]]
+pattern = "*.x.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.twimg.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.discord.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+
+[[rules]]
+pattern = "remote-auth-gateway.discord.gg"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.discord.gg"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.discordapp.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.discordapp.net"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.discord.media"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_fake_sni"]
