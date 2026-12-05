@@ -2052,6 +2052,9 @@ where
             }
         } else if key.dst_port == TLS_PORT
             && !payload.is_empty()
+            // TFO SYN+payload несёт данные до установления соединения. Удержание
+            // переписало бы сам SYN-сегмент, поэтому такой пакет идёт direct.
+            && !tcp.header.is_syn()
             && !classified
             && !has_pending
             && origin.is_some_and(|origin| seq.wrapping_sub(origin) == 0)
@@ -3550,6 +3553,36 @@ mod tests {
         assert!(
             pipeline.segmented_client_hellos.len() < 100,
             "at least one flow was evicted"
+        );
+    }
+
+    #[test]
+    fn syn_with_fast_open_payload_is_not_held() {
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        );
+        let payload = partial_tls_payload(5_000, 100);
+        let syn = generate::tcp_packet(TLS_PORT, 1_000, 0x02, &payload);
+
+        let step = pipeline.process(syn).expect("SYN with payload");
+
+        assert!(
+            matches!(step, PipelineStep::Forwarded(_)),
+            "a TFO SYN must not be held, got {step:?}"
+        );
+        assert!(
+            pipeline.pending_delivery.is_empty(),
+            "a TFO SYN must not enqueue held bytes"
+        );
+        assert_eq!(pipeline.held_bytes, 0);
+        assert!(
+            !pipeline.has_held_flows(),
+            "a TFO SYN must not keep a held flight"
         );
     }
 
