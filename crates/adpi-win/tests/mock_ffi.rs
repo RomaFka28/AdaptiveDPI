@@ -25,7 +25,7 @@ use adpi_win::divert::{
     effective_queue_length, filter_cstring, win32_reason, AdapterStats, DivertError,
     WinDivertBinding, WindowsPacketSource, MAX_DIRECT_DRAIN, NO_WIN32_CODE,
 };
-use adpi_win::filter::build_filter;
+use adpi_win::filter::{build_filter, build_legacy_filter};
 use adpi_win::metrics::{CLOSE_TIMEOUT_METRIC, LOST_PACKET_METRIC, SHUTDOWN_FAILURE_METRIC};
 use adpi_win::watchdog::DEFAULT_FAILURE_LIMIT;
 
@@ -123,6 +123,8 @@ struct Plan {
     handle: usize,
     /// `WinDivertOpen` возвращает ошибку.
     open_fails: bool,
+    /// `WinDivertOpen` отвергает только суженный M7-фильтр.
+    narrow_filter_fails: bool,
     /// Пара (major, minor), которую сообщает `WinDivertGetParam`.
     version: (u64, u64),
     /// `WinDivertGetParam` возвращает FALSE.
@@ -150,6 +152,7 @@ impl Plan {
         Self {
             handle: MOCK_HANDLE,
             open_fails: false,
+            narrow_filter_fails: false,
             version: (2, 2),
             version_fails: false,
             set_param_fails: false,
@@ -214,6 +217,7 @@ extern "C" fn mock_open(filter: *const c_char, layer: Layer, priority: i16, flag
             .to_string_lossy()
             .into_owned()
     };
+    let narrow = filter.contains("PayloadLength");
     let mut state = mock();
     state.events.push(Event::Open {
         layer,
@@ -221,7 +225,7 @@ extern "C" fn mock_open(filter: *const c_char, layer: Layer, priority: i16, flag
         flags,
         filter,
     });
-    if state.plan.open_fails {
+    if state.plan.open_fails || (state.plan.narrow_filter_fails && narrow) {
         state.last_error = state.plan.fail_code;
         return usize::MAX as Handle;
     }
@@ -453,6 +457,32 @@ fn inbound_address(timestamp: i64) -> Address {
             },
         },
     }
+}
+
+#[test]
+fn a_rejected_narrow_filter_falls_back_to_the_legacy_capture() {
+    let _serial = reset();
+    {
+        let mut state = mock();
+        state.plan.narrow_filter_fails = true;
+    }
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("legacy fallback opens");
+
+    assert_eq!(source.filter(), build_legacy_filter(&config));
+    let state = mock();
+    let opens: Vec<&str> = state
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Open { filter, .. } => Some(filter.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opens.len(), 2, "the narrow filter is retried once");
+    assert!(opens[0].contains("PayloadLength"));
+    assert_eq!(opens[1], build_legacy_filter(&config));
 }
 
 fn sends(events: &[Event]) -> Vec<SentPacket> {

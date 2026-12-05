@@ -89,7 +89,7 @@ use crate::binding::{
     WinDivertOpenFn, WinDivertRecvFn, WinDivertSendFn, WinDivertSetParamFn, WinDivertShutdownFn,
 };
 use crate::checksum;
-use crate::filter::build_filter;
+use crate::filter::{build_filter, build_legacy_filter};
 use crate::watchdog::Watchdog;
 
 /// Максимальная длина IPv4-пакета, принимаемая за один `recv`.
@@ -687,8 +687,24 @@ impl WindowsPacketSource {
         config: &ServiceConfig,
         metrics: Option<Arc<dyn Metrics + Send + Sync>>,
     ) -> Result<Self, DivertError> {
-        let filter = build_filter(config);
-        let channel = open_channel(ffi, &filter, config, metrics)?;
+        let narrow = build_filter(config);
+        let (filter, channel) = match open_channel(ffi, &narrow, config, metrics.clone()) {
+            Ok(channel) => (narrow, channel),
+            Err(DivertError::Open { code }) => {
+                // A driver that rejects the narrowed predicate must not leave
+                // the product without capture: retry with the legacy filter
+                // that shipped before M7. The fallback is observable through
+                // filter(), so status keeps telling the truth about what the
+                // handle actually captures.
+                let legacy = build_legacy_filter(config);
+                if legacy == narrow {
+                    return Err(DivertError::Open { code });
+                }
+                let channel = open_channel(ffi, &legacy, config, metrics)?;
+                (legacy, channel)
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             shared: Arc::new(Shared {
                 inner: Mutex::new(channel),

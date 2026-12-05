@@ -6,9 +6,13 @@
 //! нужны только как observer-свидетельство handshake.
 
 use adpi_config::{QuicFakeConfig, ServiceConfig};
-use adpi_win::filter::build_filter;
+use adpi_win::filter::{build_filter, build_legacy_filter};
 
-const DEFAULT_FILTER: &str = "ip and tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443))) and !loopback and !impostor";
+const OUTBOUND_NARROW: &str = "(tcp.PayloadLength > 0 or tcp.Syn or tcp.Fin or tcp.Rst)";
+
+const DEFAULT_FILTER: &str = "ip and tcp and ((outbound and (tcp.PayloadLength > 0 or tcp.Syn or tcp.Fin or tcp.Rst) and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443))) and !loopback and !impostor";
+
+const LEGACY_FILTER: &str = "ip and tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443))) and !loopback and !impostor";
 
 /// Enables the full opt-in, including a usable fake profile.
 fn enable_quic(config: &mut ServiceConfig) {
@@ -61,7 +65,7 @@ fn single_custom_port_replaces_the_mvp_ports() {
     config.filter.ports = vec![8443];
     assert_eq!(
         build_filter(&config),
-        "ip and tcp and ((outbound and tcp.DstPort == 8443) or (inbound and tcp.SrcPort == 8443)) and !loopback and !impostor"
+        "ip and tcp and ((outbound and (tcp.PayloadLength > 0 or tcp.Syn or tcp.Fin or tcp.Rst) and tcp.DstPort == 8443) or (inbound and tcp.SrcPort == 8443)) and !loopback and !impostor"
     );
 }
 
@@ -104,6 +108,27 @@ fn empty_port_list_with_udp_never_adds_a_tcp_or_wide_udp_branch() {
         "the UDP branch must stay port-bounded: {filter}"
     );
     assert!(filter.contains("ip and ipv6"), "{filter}");
+}
+
+#[test]
+fn outbound_capture_skips_pure_acks_and_keeps_control_flags() {
+    let filter = build_filter(&ServiceConfig::default());
+    assert!(
+        filter.contains(OUTBOUND_NARROW),
+        "outbound must require payload, SYN, FIN or RST: {filter}"
+    );
+    assert!(
+        !build_legacy_filter(&ServiceConfig::default()).contains("PayloadLength"),
+        "the fallback filter must stay the pre-M7 wide predicate"
+    );
+}
+
+#[test]
+fn legacy_filter_is_the_pre_m7_string() {
+    assert_eq!(
+        build_legacy_filter(&ServiceConfig::default()),
+        LEGACY_FILTER
+    );
 }
 
 #[test]
@@ -186,7 +211,7 @@ fn quic_branch_is_outbound_udp_on_443_with_a_payload_floor() {
     enable_quic(&mut config);
     assert_eq!(
         build_filter(&config),
-        "ip and ((tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443)))) or (udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and outbound)) and !loopback and !impostor"
+        "ip and ((tcp and ((outbound and (tcp.PayloadLength > 0 or tcp.Syn or tcp.Fin or tcp.Rst) and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443)))) or (udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and outbound)) and !loopback and !impostor"
     );
 }
 
@@ -231,7 +256,7 @@ fn ipv6_is_added_only_when_enabled() {
     config.filter.ipv6 = true;
     assert_eq!(
         build_filter(&config),
-        "(ip or ipv6) and tcp and ((outbound and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443))) and !loopback and !impostor"
+        "(ip or ipv6) and tcp and ((outbound and (tcp.PayloadLength > 0 or tcp.Syn or tcp.Fin or tcp.Rst) and (tcp.DstPort == 80 or tcp.DstPort == 443)) or (inbound and (tcp.SrcPort == 80 or tcp.SrcPort == 443))) and !loopback and !impostor"
     );
 }
 

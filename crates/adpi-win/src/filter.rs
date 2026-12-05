@@ -58,6 +58,10 @@ const QUIC_CLAUSE: &str = "udp and udp.DstPort == 443 and udp.PayloadLength >= 1
 ///   не расширяется до «весь TCP».
 #[must_use]
 pub fn build_filter(config: &ServiceConfig) -> String {
+    build_filter_with(config, true)
+}
+
+fn build_filter_with(config: &ServiceConfig, narrow_outbound: bool) -> String {
     let filter = &config.filter;
     let mut clauses: Vec<String> = Vec::new();
 
@@ -71,7 +75,7 @@ pub fn build_filter(config: &ServiceConfig) -> String {
 
     let mut transports: Vec<String> = Vec::new();
     if filter.tcp {
-        transports.push(tcp_clause(&filter.ports));
+        transports.push(tcp_clause_with(&filter.ports, narrow_outbound));
     }
     // UDP is captured only for QUIC: the same fully-enabled predicate the
     // runtime policy uses must pass, including a complete fake profile. A lone
@@ -126,7 +130,14 @@ fn group<S: AsRef<str>>(terms: &[S]) -> String {
 ///
 /// Входящая ветвь нужна только observer'у handshake; она не разрешает
 /// трансформацию входящего пакета и не создаёт pin.
-fn tcp_clause(ports: &[u16]) -> String {
+/// Строит TCP-ветвь, opt-in сужая исходящий захват до пакетов с payload
+/// или control-флагами.
+///
+/// Чистый ACK не несёт данных и не участвует в классификации, MSS или
+/// evidence handshake. Его исключение не меняет сеть: WinDivert просто не
+/// изымает пакет из стека. SYN/FIN/RST остаются обязательными: SYN открывает
+/// поток и несёт MSS, FIN/RST прерывают удержание.
+fn tcp_clause_with(ports: &[u16], narrow_outbound: bool) -> String {
     let mut unique: Vec<u16> = Vec::with_capacity(ports.len());
     for port in ports {
         if !unique.contains(port) {
@@ -139,9 +150,27 @@ fn tcp_clause(ports: &[u16]) -> String {
 
     match unique.as_slice() {
         [] => MATCH_NOTHING.to_owned(),
+        [port] if narrow_outbound => format!(
+            "tcp and ((outbound and (tcp.PayloadLength > 0 or tcp.Syn or tcp.Fin or tcp.Rst) and tcp.DstPort == {port}) or (inbound and tcp.SrcPort == {port}))"
+        ),
         [port] => format!(
             "tcp and ((outbound and tcp.DstPort == {port}) or (inbound and tcp.SrcPort == {port}))"
         ),
+        many if narrow_outbound => {
+            let outbound: Vec<String> = many
+                .iter()
+                .map(|port| format!("tcp.DstPort == {port}"))
+                .collect();
+            let inbound: Vec<String> = many
+                .iter()
+                .map(|port| format!("tcp.SrcPort == {port}"))
+                .collect();
+            format!(
+                "tcp and ((outbound and (tcp.PayloadLength > 0 or tcp.Syn or tcp.Fin or tcp.Rst) and ({})) or (inbound and ({})))",
+                outbound.join(" or "),
+                inbound.join(" or ")
+            )
+        }
         many => {
             let outbound: Vec<String> = many
                 .iter()
@@ -158,4 +187,14 @@ fn tcp_clause(ports: &[u16]) -> String {
             )
         }
     }
+}
+
+/// Строит прежний широкий фильтр для fallback, если драйвер отверг сужение.
+///
+/// WinDivert не сообщает, какой именно предикат не принял: повтор открытия с
+/// проверенным широким фильтром сохраняет обход вместо тихого отключения
+/// захвата.
+#[must_use]
+pub fn build_legacy_filter(config: &ServiceConfig) -> String {
+    build_filter_with(config, false)
 }
