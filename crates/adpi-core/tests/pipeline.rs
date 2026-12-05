@@ -31,7 +31,7 @@ use adpi_packet::{
     fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum, tcp_checksum, PacketView,
     TCP_FLAG_PSH,
 };
-use adpi_strategies::{OutPacketKind, Strategy};
+use adpi_strategies::{OutPacketKind, Strategy, StrategyProfile, TlsRecordSplitProfile};
 use proptest::prelude::*;
 
 #[allow(dead_code)]
@@ -1177,6 +1177,13 @@ fn reordered_tls_tail_is_classified_but_cannot_transform() {
     );
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 1);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_FLUSHED),
+        1,
+        "the held packet was released unchanged by the fail-open flush"
+    );
+    assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 1);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 0);
     assert_eq!(
         metrics.counter(METRIC_FAIL_OPEN_TRANSFORM),
         0,
@@ -2911,7 +2918,11 @@ fn new_isn_abandons_old_reassembly_once_and_allows_new_flow() {
         }
     }
     assert_eq!(injected, 1, "the new ClientHello is split once");
-    assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 1);
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_FLUSHED),
+        0,
+        "a normal flow reuse flushes without fail-open accounting"
+    );
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_ABANDONED), 0);
     assert_eq!(metrics.counter(METRIC_FLOW_REUSE), 1);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
@@ -3053,6 +3064,88 @@ fn released_pieces_copy_ack_window_flags_and_options_per_captured_segment() {
 }
 
 #[test]
+fn held_release_with_disorder_keeps_options_on_the_first_emitted_piece() {
+    const FIRST: [u8; 8] = [1, 1, 1, 1, 1, 1, 1, 1];
+    const SECOND: [u8; 8] = [1, 1, 1, 1, 1, 1, 2, 2];
+    let hello = generate::tls_client_hello_payload("example.com");
+    assert!(hello.len() > 44);
+    let split_at = 30;
+    let first = tcp_packet_with_options(generate::HTTPS_PORT, 2, 0x18, &hello[..24], &FIRST);
+    let second = tcp_packet_with_options(generate::HTTPS_PORT, 26, 0x18, &hello[24..], &SECOND);
+    let profile = TlsRecordSplitProfile::new(split_at)
+        .unwrap()
+        .with_desync(true, 0)
+        .unwrap();
+    let strategy = Strategy::new(
+        StrategyId::new("disorder"),
+        StrategyProfile::TlsRecordSplit(profile),
+    );
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()],
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn, first, second]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    pipeline.run_next().expect("SYN");
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    let released = drain_release(&mut pipeline);
+    assert_eq!(released.len(), 2, "one numeric split yields two pieces");
+
+    let view = PacketView::parse(&released[0].bytes, &released[0].addr).unwrap();
+    let first_tcp = view.tcp().unwrap();
+    assert_eq!(
+        usize::from(first_tcp.header.header_len),
+        20 + SECOND.len(),
+        "the first emitted piece is the tail and keeps its options"
+    );
+    assert_ne!(
+        first_tcp.header.flags & TCP_FLAG_PSH,
+        0,
+        "PSH stays on the last logical piece"
+    );
+    assert!(
+        first_tcp.header.seq.wrapping_sub(2) > 0,
+        "disorder emits the tail before the head"
+    );
+
+    let second_view = PacketView::parse(&released[1].bytes, &released[1].addr).unwrap();
+    assert_eq!(
+        usize::from(second_view.tcp().unwrap().header.header_len),
+        20,
+        "the second emitted piece carries no options"
+    );
+    assert!(
+        second_view.tcp().unwrap().header.seq < first_tcp.header.seq,
+        "the head is emitted after the tail"
+    );
+
+    let mut ordered = released.clone();
+    ordered.sort_by_key(|packet| {
+        PacketView::parse(&packet.bytes, &packet.addr)
+            .unwrap()
+            .tcp()
+            .unwrap()
+            .header
+            .seq
+    });
+    let mut wire = Vec::new();
+    for packet in &ordered {
+        wire.extend_from_slice(packet_tcp_payload(packet));
+        assert_packet_checksums(packet);
+    }
+    assert_eq!(wire, hello);
+}
+
+#[test]
 fn two_and_sixteen_segments_are_released_in_mss_chunks() {
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
     for cuts in [vec![hello.len() / 2], (1..16).collect::<Vec<_>>()] {
@@ -3141,7 +3234,11 @@ fn hold_timeout_without_new_packets_flushes_in_capture_order() {
         PipelineStep::Forwarded(third.clone()),
         "the expired flow is Direct and the third packet is not held"
     );
-    assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 2);
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_FLUSHED),
+        0,
+        "the hold deadline is a normal direct transition"
+    );
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_HELD), 2);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
     assert_eq!(metrics.counter(METRIC_STICKY_DIRECT), 1);
@@ -3225,7 +3322,11 @@ fn reset_during_hold_flushes_before_the_control_packet_and_stays_direct() {
         pipeline.sink().sent(),
         [syn, first, reset, later].as_slice()
     );
-    assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 1);
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_FLUSHED),
+        0,
+        "a reset flush is a normal direct transition"
+    );
     assert_eq!(metrics.counter(METRIC_STICKY_DIRECT), 1);
 }
 
@@ -3304,7 +3405,11 @@ fn global_held_bytes_cap_evicts_the_oldest_flow_in_capture_order() {
         "the oldest held flow is flushed first"
     );
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_HELD), 33);
-    assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 1);
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_FLUSHED),
+        0,
+        "capacity eviction is not a fail-open flush"
+    );
 }
 
 #[test]
@@ -3434,25 +3539,27 @@ fn cutoff_applies_after_the_release_completes() {
 }
 
 #[test]
-fn flushed_counter_matches_partial_delivery() {
+fn fail_open_flush_counts_only_delivered_packets() {
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
     let first = generate::tcp_packet(generate::HTTPS_PORT, 2, 0x18, &hello[..25]);
     let second = generate::tcp_packet(generate::HTTPS_PORT, 27, 0x18, &hello[25..50]);
+    // An overlapping segment breaks continuity and turns the hold into a
+    // packet-level fail-open flush.
+    let overlap = generate::tcp_packet(generate::HTTPS_PORT, 7, 0x18, &hello[5..30]);
     let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
-    let clock = FakeClock::new();
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
             strategies: vec![split_strategy()],
             ..PipelineConfig::default()
         },
-        FakePacketSource::new([syn, first.clone(), second.clone()]),
+        FakePacketSource::new([syn, first.clone(), second.clone(), overlap.clone()]),
         FailAtSink {
             fail_at: 3,
             calls: 0,
             packets: Vec::new(),
         },
-        clock.clone(),
+        FakeClock::new(),
         metrics.clone(),
         InMemoryResolver::new(),
     )
@@ -3461,10 +3568,16 @@ fn flushed_counter_matches_partial_delivery() {
     pipeline.run_next().expect("SYN");
     assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
     assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
-    clock.advance(Duration::from_millis(61));
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Held,
+        "the breaking segment starts the fail-open flush"
+    );
 
     assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(first));
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 1);
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 1);
+    assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 0);
     assert!(pipeline.run_next().is_err(), "second delivery fails");
     assert_eq!(
         metrics.counter(METRIC_REASSEMBLY_FLUSHED),
@@ -3472,11 +3585,22 @@ fn flushed_counter_matches_partial_delivery() {
         "a failed delivery is not counted as flushed"
     );
     assert_eq!(
+        metrics.counter(METRIC_FAIL_OPEN_FAILED),
+        1,
+        "the deferred marker counts a failed fallback delivery"
+    );
+    assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 0);
+    assert_eq!(
         pipeline.run_next().unwrap(),
         PipelineStep::Forwarded(second),
         "the failed packet stays at the head of the FIFO and is retried"
     );
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 2);
+    assert_eq!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Forwarded(overlap),
+        "the breaking segment follows the held packets"
+    );
 }
 
 #[test]
@@ -3512,7 +3636,11 @@ fn replace_config_and_pause_flush_held_packets_in_order() {
             PipelineStep::Forwarded(first),
             "the transition flushes the held packet before reading the source"
         );
-        assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 1);
+        assert_eq!(
+            metrics.counter(METRIC_REASSEMBLY_FLUSHED),
+            0,
+            "pause and config replacement are normal transitions"
+        );
     }
 }
 

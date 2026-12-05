@@ -745,11 +745,17 @@ pub const METRIC_FAIL_OPEN_FAILED: &str = "pipeline.fail_open.failed";
 /// Один пакет из внутренней FIFO доставки.
 #[derive(Debug)]
 enum PendingDelivery {
-    /// Оригинал, сброшенный fail-open флашем удержания.
+    /// Оригинал, снятый с обычного пути или выпущенный из удержания.
     ///
-    /// held отмечает пакет, который действительно был удержан: только он
-    /// входит в метрику flushed, пакет-триггер перехода — нет.
-    Original { packet: PacketRecord, held: bool },
+    /// `flushed` входит в `pipeline.reassembly.flushed` только для fail-open
+    /// флаша: обычный Direct-переход счётчик не трогает. `fail_open` стоит
+    /// ровно на последнем пакете fail-open флаша, чтобы adapter.fail_open и
+    /// pipeline.fail_open.failed считались по фактической доставке.
+    Original {
+        packet: PacketRecord,
+        flushed: bool,
+        fail_open: Option<&'static str>,
+    },
     /// Кусок выпущенного ClientHello; index — сколько кусков плана уже
     /// доставлено до этого. Он же даёт точный SinkDelivery::Partial при сбое.
     Rewritten {
@@ -1306,7 +1312,7 @@ where
             return;
         };
         if let Some(held) = state.held {
-            self.enqueue_held(held);
+            self.enqueue_held(held, false, None);
         }
         self.increment(METRIC_REASSEMBLY_ABANDONED, 1);
     }
@@ -1329,16 +1335,38 @@ where
         let Some(held) = state.held else {
             return false;
         };
-        self.enqueue_held(held);
+        self.enqueue_held(held, false, None);
+        true
+    }
+
+    /// Флашит удержание как fail-open.
+    ///
+    /// Пакеты уходят неизменными, `flushed` растёт, а исход доставки
+    /// учитывается только после фактической выдачи последнего пакета.
+    fn flush_held_flow_fail_open(&mut self, flow: &FlowKey, reason: &'static str) -> bool {
+        let Some(state) = self.take_segmented(flow) else {
+            return false;
+        };
+        let Some(held) = state.held else {
+            return false;
+        };
+        self.enqueue_held(held, true, Some(reason));
         true
     }
 
     /// Переводит удержанный полёт в FIFO по одному пакету.
-    fn enqueue_held(&mut self, held: HeldClientHello) {
-        for segment in held.segments {
+    fn enqueue_held(
+        &mut self,
+        held: HeldClientHello,
+        flushed: bool,
+        fail_open: Option<&'static str>,
+    ) {
+        let last = held.segments.len().saturating_sub(1);
+        for (index, segment) in held.segments.into_iter().enumerate() {
             self.pending_delivery.push_back(PendingDelivery::Original {
                 packet: segment.packet,
-                held: true,
+                flushed,
+                fail_open: if index == last { fail_open } else { None },
             });
         }
     }
@@ -1549,7 +1577,8 @@ where
         }
         self.pending_delivery.push_back(PendingDelivery::Original {
             packet: packet.clone(),
-            held: false,
+            flushed: false,
+            fail_open: None,
         });
         Ok(PipelineStep::Held)
     }
@@ -1562,13 +1591,14 @@ where
         now: Duration,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         let origin = self.flows.lookup(flow, now).and_then(FlowEntry::origin);
-        self.flush_held_flow(flow);
+        self.flush_held_flow_fail_open(flow, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED);
         self.pending_delivery.push_back(PendingDelivery::Original {
             packet: packet.clone(),
-            held: false,
+            flushed: false,
+            fail_open: None,
         });
         self.mark_direct(*flow, origin, now);
-        self.count_fail_open(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED, true);
+        self.count_fail_open_attempt(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED);
         Ok(PipelineStep::Held)
     }
 
@@ -1799,14 +1829,24 @@ where
             return Ok(None);
         };
         match item {
-            PendingDelivery::Original { packet, held } => {
+            PendingDelivery::Original {
+                packet,
+                flushed,
+                fail_open,
+            } => {
                 // Пакет снимается с очереди только после успешной доставки:
-                // ошибка sink возвращает его в голову FIFO, а счётчик flushed
-                // растёт лишь по факту выдачи.
+                // ошибка sink возвращает его в голову FIFO, а счётчики
+                // flushed и fail-open растут лишь по факту выдачи.
                 if let Err(error) = self.deliver(&packet) {
                     self.increment(METRIC_SINK_ERRORS, 1);
-                    self.pending_delivery
-                        .push_front(PendingDelivery::Original { packet, held });
+                    if fail_open.is_some() {
+                        self.count_fail_open_delivery(false);
+                    }
+                    self.pending_delivery.push_front(PendingDelivery::Original {
+                        packet,
+                        flushed,
+                        fail_open: None,
+                    });
                     return Err(match error {
                         DeliveryError::Failed(error) => PipelineError::Sink {
                             error,
@@ -1818,8 +1858,11 @@ where
                     });
                 }
                 self.increment(METRIC_DIRECT, 1);
-                if held {
+                if flushed {
                     self.increment(METRIC_REASSEMBLY_FLUSHED, 1);
+                }
+                if fail_open.is_some() {
+                    self.count_fail_open_delivery(true);
                 }
                 Ok(Some(PipelineStep::Forwarded(packet)))
             }
@@ -2921,12 +2964,17 @@ where
         key: &FlowKey,
         domain: &DomainName,
         strategy: Option<&StrategyId>,
-        reason: &str,
+        reason: &'static str,
         packet: PacketRecord,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         let held = self.flow_is_holding(key);
         let now = self.clock_now();
         let origin = now.and_then(|now| self.flows.lookup(key, now).and_then(FlowEntry::origin));
+        if held {
+            // Удержанные пакеты уходят как fail-open флаш; complete_flow ниже
+            // уже не найдёт удержания.
+            self.flush_held_flow_fail_open(key, reason);
+        }
         self.complete_flow(key);
         self.pending_handshakes.remove(key);
         if held {
@@ -2935,7 +2983,7 @@ where
             if let Some(now) = now {
                 self.mark_direct(*key, origin, now);
             }
-            self.count_fail_open(reason, true);
+            self.count_fail_open_attempt(reason);
             self.record_decision(key, domain, strategy, reason);
             return Ok(PipelineStep::Held);
         }
@@ -2948,6 +2996,16 @@ where
 
     /// Считает fail-open только для причин, которые действительно им являются.
     fn count_fail_open(&self, reason: &str, delivered: bool) {
+        if self.count_fail_open_attempt(reason) {
+            self.count_fail_open_delivery(delivered);
+        }
+    }
+
+    /// Считает попытку fail-open; возвращает false для не-fail-open причин.
+    ///
+    /// Попытка фиксируется сразу, а исход доставки — отдельно, когда FIFO
+    /// действительно отдала fallback-пакеты в sink.
+    fn count_fail_open_attempt(&self, reason: &str) -> bool {
         let subtype = match reason {
             REASON_TRANSFORM_FAIL_OPEN => METRIC_FAIL_OPEN_TRANSFORM,
             REASON_TRANSFORM_SINK_ERROR => METRIC_FAIL_OPEN_SINK,
@@ -2957,10 +3015,15 @@ where
             REASON_POLICY_KEY_MISMATCH => METRIC_FAIL_OPEN_POLICY_KEY_MISMATCH,
             REASON_TRANSFORM_PANIC => METRIC_FAIL_OPEN_TRANSFORM_PANIC,
             REASON_TRANSFORM_SEGMENTATION => METRIC_FAIL_OPEN_SEGMENTATION,
-            _ => return,
+            _ => return false,
         };
         self.increment(METRIC_FAIL_OPEN, 1);
         self.increment(subtype, 1);
+        true
+    }
+
+    /// Учитывает фактический исход доставки fallback-оригинала.
+    fn count_fail_open_delivery(&self, delivered: bool) {
         if delivered {
             // Typed delivered-only counter: adapter.fail_open растёт, только
             // когда оригинал действительно ушёл в сеть. Попытки остаются в
@@ -3339,7 +3402,15 @@ fn held_release_plan(
             if piece_end == payload.len() && last_flags & TCP_FLAG_PSH != 0 {
                 flags |= TCP_FLAG_PSH;
             }
-            let keep_options = outputs.is_empty();
+            // Опции остаются на первом выданном сегменте. При disorder порядок
+            // выдачи обратный, поэтому это последняя логическая часть.
+            // Опции остаются на первом выданном сегменте. При disorder порядок
+            // выдачи обратный, поэтому это последняя логическая часть.
+            let keep_options = if disorder {
+                piece_end == payload.len()
+            } else {
+                outputs.is_empty()
+            };
             let seq = origin.wrapping_add(u32::try_from(position).ok()?);
             let bytes = rebuild_tcp_payload(&view, seq, flags, piece, keep_options)?;
             outputs.push(OutPacket {
@@ -3610,10 +3681,45 @@ mod tests {
         match pipeline.pending_delivery.front() {
             Some(PendingDelivery::Original {
                 packet: queued,
-                held: true,
+                flushed: false,
+                fail_open: None,
             }) => assert_eq!(queued.bytes, packet.bytes),
             other => panic!("held packet must be queued, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fail_open_flush_counts_only_after_fifo_delivery() {
+        let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"held");
+        let key = key_with_client_port(40_002);
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
+        let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        state.start_hold(&packet, b"held", 0x18, Duration::ZERO);
+        pipeline.held_bytes = 4;
+        pipeline.segmented_client_hellos.insert(key, state);
+
+        assert!(pipeline.flush_held_flow_fail_open(&key, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED));
+        pipeline.count_fail_open_attempt(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED);
+
+        assert_eq!(metrics.counter(METRIC_FAIL_OPEN), 1);
+        assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 0);
+        assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 0);
+
+        assert_eq!(
+            pipeline.run_next().unwrap(),
+            PipelineStep::Forwarded(packet)
+        );
+        assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 1);
+        assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 1);
+        assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 0);
     }
 
     #[test]
