@@ -3009,6 +3009,16 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
             Some("tls_split"),
             "config/domains.toml: {pattern} must start with the ordered tls_split"
         );
+        assert!(
+            rule.strategy_candidates
+                .iter()
+                .all(|id| id.as_str() != "tls_multidisorder"),
+            "config/domains.toml: {pattern} must not carry tls_multidisorder anywhere, got {:?}",
+            rule.strategy_candidates
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 
     let github = bundle
@@ -3031,13 +3041,29 @@ fn shipped_config_keeps_multidisorder_only_on_youtube_rules() {
 
     // The disordered profile must not leak onto a rule outside YouTube.
     for rule in &bundle.domains {
-        if rule.strategy_candidates.first().map(|id| id.as_str()) == Some("tls_multidisorder") {
+        if rule
+            .strategy_candidates
+            .iter()
+            .any(|id| id.as_str() == "tls_multidisorder")
+        {
             assert!(
                 YOUTUBE.contains(&rule.pattern.as_str()),
-                "config/domains.toml: {} starts with tls_multidisorder but is not a YouTube rule",
+                "config/domains.toml: {} carries tls_multidisorder but is not a YouTube rule",
                 rule.pattern
             );
         }
+    }
+
+    // Every pattern must be declared once: a duplicate silently replaces the
+    // earlier rule in file order for wildcard apexes.
+    let mut seen: Vec<&str> = Vec::new();
+    for rule in &bundle.domains {
+        assert!(
+            !seen.contains(&rule.pattern.as_str()),
+            "config/domains.toml: duplicate rule pattern {}",
+            rule.pattern
+        );
+        seen.push(rule.pattern.as_str());
     }
 }
 
