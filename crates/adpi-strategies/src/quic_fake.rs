@@ -149,7 +149,11 @@ fn build_datagram(packet: &PacketView<'_>, sni: &DomainName, ttl: u8) -> Option<
 }
 
 /// Builds one QUIC Initial packet padded to the minimum datagram size.
-fn build_initial(dcid: &[u8; QUIC_DCID_LEN], sni: &DomainName) -> Option<Vec<u8>> {
+///
+/// Shared with the voice decoy: a captured Discord packet cannot be replayed
+/// (its keys are session-specific), so the decoy is a locally generated Initial
+/// that is structurally identical to what zapret sends.
+pub(crate) fn build_initial(dcid: &[u8; QUIC_DCID_LEN], sni: &DomainName) -> Option<Vec<u8>> {
     let hello = build_client_hello(sni, expand_random(seed(dcid, sni)))?;
     let mut frames = Vec::new();
     write_varint(QUIC_CRYPTO_FRAME, &mut frames)?;

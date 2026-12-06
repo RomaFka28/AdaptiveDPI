@@ -230,7 +230,7 @@ pub struct VoiceConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceFakeConfig {
-    /// TTL of every fake datagram, 1..=8.
+    /// TTL of every fake datagram; zero keeps the captured packet TTL.
     #[serde(default = "default_voice_ttl")]
     pub ttl: u32,
     /// Number of fake datagrams sent before one real packet, 1..=8.

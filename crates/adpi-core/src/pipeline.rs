@@ -1939,7 +1939,11 @@ where
                     // Opt-in Discord voice branch: fakes are separate impostor
                     // datagrams and the captured packet is forwarded unchanged.
                     if let Some(profile) = config.voice {
-                        if voice_fake::is_voice_port(datagram.header.dst_port) {
+                        // Only discovery/STUN announcements are decoyed; media
+                        // keeps the direct path and is not a fail-open case.
+                        if voice_fake::is_voice_port(datagram.header.dst_port)
+                            && voice_fake::is_discovery_payload(datagram.payload)
+                        {
                             let fakes = voice_fake::fake_datagrams(&view, profile);
                             return self.process_voice(packet, fakes);
                         }

@@ -1466,7 +1466,8 @@ fn voice_branch_sends_fakes_then_the_original_once() {
         let udp = view.udp().expect("fake is UDP");
         assert_eq!(udp.header.dst_port, 50_000);
         assert_eq!(udp.payload.len(), 1200);
-        assert_eq!(udp.payload[0], 0xc5, "short-header form");
+        assert_eq!(udp.payload[0] & 0xc0, 0xc0, "QUIC long header");
+        assert_eq!(udp.payload[1..5], [0, 0, 0, 1], "QUIC v1 version");
     }
     assert_eq!(sent[6], original, "the original is last and unchanged");
     assert!(!sent[6].addr.impostor);
@@ -1577,6 +1578,31 @@ fn a_media_payload_is_not_faked() {
         0,
         "only discovery/STUN datagrams earn a decoy prefix"
     );
-    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAIL_OPEN),
+        0,
+        "media is direct, not a fail-open case"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 0);
     assert_eq!(metrics.counter(METRIC_DIRECT), 1);
+}
+
+#[test]
+fn voice_fake_copies_the_captured_ttl_and_identification() {
+    let packet = udp_packet(50_000, &voice_discovery());
+    let view = PacketView::parse(&packet.bytes, &packet.addr).expect("packet parses");
+    assert_eq!(view.ipv4().identification, 0x1234);
+    assert_eq!(view.ipv4().ttl, 64);
+
+    let profile = VoiceFakeProfile::new(0, 1).expect("ttl 0 is valid");
+    let fakes = adpi_strategies::voice_fake::fake_datagrams(&view, profile);
+    assert_eq!(fakes.len(), 1, "one fake datagram per repeat");
+
+    let fake = PacketView::parse(&fakes[0].bytes, &fakes[0].address).expect("fake parses");
+    assert_eq!(fake.ipv4().ttl, 64, "ttl 0 keeps the captured TTL");
+    assert_eq!(
+        fake.ipv4().identification,
+        0x1234,
+        "the decoy reuses the captured identification"
+    );
 }

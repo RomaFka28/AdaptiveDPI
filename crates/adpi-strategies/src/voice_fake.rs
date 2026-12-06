@@ -12,6 +12,7 @@
 //! addresses, so repeated packets of one call share the same shape while
 //! different calls differ.
 
+use adpi_model::DomainName;
 use adpi_packet::PacketView;
 
 use crate::plan::{self, OutPacket};
@@ -144,11 +145,38 @@ pub fn fake_datagrams(packet: &PacketView<'_>, profile: VoiceFakeProfile) -> Vec
 /// (`0xc5`); the rest is an FNV-1a stream over the flow tuple. A DPI that
 /// classifies by the QUIC header sees a valid short-header packet, while the
 /// bytes stay stateless and reproducible for the same flow.
+fn decoy_host() -> DomainName {
+    DomainName::parse("discord.com").expect("static decoy host")
+}
+
+/// Deterministic 8-byte connection ID for the fake Initial.
+fn flow_connection_id(packet: &PacketView<'_>) -> [u8; 8] {
+    let ipv4 = packet.ipv4();
+    let Some(udp) = packet.udp() else {
+        return [0; 8];
+    };
+    let mut seed = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in ipv4
+        .src
+        .octets()
+        .iter()
+        .chain(ipv4.dst.octets().iter())
+        .chain(udp.header.src_port.to_be_bytes().iter())
+        .chain(udp.header.dst_port.to_be_bytes().iter())
+    {
+        seed ^= u64::from(*byte);
+        seed = seed.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    seed.to_be_bytes()
+}
+
 fn short_header_datagram(packet: &PacketView<'_>) -> Vec<u8> {
-    if let Ok(blob) = std::fs::read(r"C:\Users\Public\voice-blob.bin") {
-        if !blob.is_empty() && blob.len() <= 1400 {
-            return blob;
-        }
+    // A QUIC v1 Initial built locally, with a per-flow destination connection
+    // ID and a decoy ClientHello. It is structurally the same shape zapret
+    // sends for Discord voice, without shipping a third-party blob.
+    let dcid = flow_connection_id(packet);
+    if let Some(initial) = crate::quic_fake::build_initial(&dcid, &decoy_host()) {
+        return initial;
     }
     let ipv4 = packet.ipv4();
     let Some(udp) = packet.udp() else {
