@@ -122,16 +122,26 @@ pub fn clear() -> Result<bool, hosts_pin::HostsPinError> {
 /// run and the caller may retry.
 fn pin_for(host: &str) -> Result<Option<HostPin>, ()> {
     let answer = doh::query_a(host, DOH_TIMEOUT).map_err(|_| ())?;
-    // NXDOMAIN is a definitive answer: the name is wrong, not the resolver.
-    // Treating it as transient would let one typo freeze every other pin.
+    let system = resolve_system(host);
+    decide_pin(host, &answer, &system)
+}
+
+/// Turns one DoH answer and the system answer into a pin decision.
+///
+/// NXDOMAIN is a definitive answer: the name is wrong, not the resolver.
+/// Treating it as transient would let one typo freeze every other pin.
+fn decide_pin(
+    host: &str,
+    answer: &doh::DohAnswer,
+    system: &[Ipv4Addr],
+) -> Result<Option<HostPin>, ()> {
     if answer.status == 3 {
         return Ok(None);
     }
     if answer.status != 0 || answer.addresses.is_empty() {
         return Err(());
     }
-    let system = resolve_system(host);
-    if shares_address(&system, &answer.addresses) {
+    if shares_address(system, &answer.addresses) {
         return Ok(None);
     }
     let address = *answer.addresses.first().ok_or(())?;
@@ -226,6 +236,26 @@ mod tests {
         assert!(outcome.changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nxdomain_is_a_definitive_no_pin() {
+        let answer = doh::DohAnswer {
+            status: 3,
+            addresses: Vec::new(),
+            min_ttl: None,
+        };
+        assert!(matches!(decide_pin("typo.example", &answer, &[]), Ok(None)));
+    }
+
+    #[test]
+    fn a_servfail_stays_transient() {
+        let answer = doh::DohAnswer {
+            status: 2,
+            addresses: Vec::new(),
+            min_ttl: None,
+        };
+        assert!(decide_pin("a.example", &answer, &[]).is_err());
     }
 
     #[test]
