@@ -1632,10 +1632,6 @@ fn run_packet_loop<Source, Sink, E>(
             }
         }
     }
-    // Whatever ended the loop, the remaining delivery queue cannot be sent
-    // any more; count it once here so a normal stop, a fatal source error and
-    // a panic are not silent. The sink-error path may already have emptied it.
-    pipeline.abandon_pending_delivery();
     if panicked {
         state.mark_fatal();
     }
@@ -1645,6 +1641,11 @@ fn run_packet_loop<Source, Sink, E>(
     if shutdown.is_err() {
         state.mark_fatal();
     }
+    // Shutdown releases every held handshake into the delivery queue, and no
+    // reader is left to send it. Counting after shutdown is what makes the
+    // metric cover a normal stop and a fatal source error, not only the
+    // closed-handle sink error whose queue was already emptied above.
+    pipeline.abandon_pending_delivery();
     let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
     if closed.is_err() {
         state.mark_fatal();

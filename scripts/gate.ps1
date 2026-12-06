@@ -43,11 +43,13 @@ function Invoke-Agent([string]$Action, [int]$TimeoutSeconds = 120) {
 }
 
 function Test-Agent {
-    # The directory survives a dead agent, so liveness needs a round trip.
+    # The directory survives a dead agent, so liveness needs a round trip. Any
+    # matching answer proves the loop is running; `status` itself fails when
+    # the service is down, which says nothing about the agent.
     if (-not (Test-Path $agentDir)) { return $false }
     try {
         $reply = Invoke-Agent 'status' 10
-        return ($reply.exit -eq 0)
+        return ($null -ne $reply)
     }
     catch {
         return $false
