@@ -1,0 +1,417 @@
+//! Bounded DNS-over-HTTPS A-record lookup through WinHTTP.
+//!
+//! The opt-in resolver needs current addresses for a small allowlist when the
+//! system resolver is poisoned. This module performs exactly one GET against
+//! `dns.google` with a fixed JSON accept header: no redirects, no cookies, no
+//! authentication and a hard body cap. Every failure is a `DohError`; the
+//! caller must then fail open with the original DNS query.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::net::Ipv4Addr;
+use std::ptr::{null, null_mut};
+use std::time::Duration;
+
+use serde_json::Value;
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Networking::WinHttp::{
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
+    WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+};
+
+/// Pinned DoH endpoint host.
+pub const DOH_HOST: &str = "dns.google";
+/// Pinned DoH JSON path prefix.
+pub const DOH_PATH: &str = "/resolve";
+/// Maximum JSON body accepted from one response.
+pub const DOH_MAX_BODY_BYTES: usize = 64 * 1024;
+/// Default per-phase WinHTTP timeout.
+pub const DOH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(6);
+
+const USER_AGENT: &str = "AdaptiveDPI-DNS/0.1";
+const ACCEPT_HEADER: &str = "Accept: application/dns-json\r\n";
+
+/// Failure of one DoH lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DohError {
+    /// The name is not a plain ASCII DNS name.
+    InvalidName,
+    /// The timeout is zero.
+    InvalidTimeout,
+    /// A WinHTTP call failed.
+    WinHttp {
+        /// Operation that failed.
+        operation: &'static str,
+        /// `GetLastError` value.
+        code: u32,
+    },
+    /// The server answered with a non-200 status.
+    Status(u16),
+    /// The JSON body exceeded the cap.
+    BodyTooLarge,
+    /// The body is not the expected DoH JSON.
+    InvalidJson,
+}
+
+impl std::fmt::Display for DohError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName => f.write_str("name is not a plain ASCII DNS name"),
+            Self::InvalidTimeout => f.write_str("timeout must be greater than zero"),
+            Self::WinHttp { operation, code } => {
+                write!(f, "WinHTTP {operation} failed with code {code}")
+            }
+            Self::Status(status) => write!(f, "DoH server returned HTTP {status}"),
+            Self::BodyTooLarge => f.write_str("DoH body is larger than the cap"),
+            Self::InvalidJson => f.write_str("DoH body is not valid JSON"),
+        }
+    }
+}
+
+impl std::error::Error for DohError {}
+
+/// Parsed DoH answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DohAnswer {
+    /// DNS RCODE from the JSON `Status` field (0 = NOERROR, 3 = NXDOMAIN).
+    pub status: u16,
+    /// A records in answer order.
+    pub addresses: Vec<Ipv4Addr>,
+    /// Smallest TTL across A answers, when present.
+    pub min_ttl: Option<u32>,
+}
+
+/// Resolves an IPv4 address list through `dns.google`.
+///
+/// # Errors
+///
+/// Returns `DohError` for an invalid name, a WinHTTP failure, a non-200
+/// status, an oversized body or malformed JSON.
+pub fn query_a(name: &str, timeout: Duration) -> Result<DohAnswer, DohError> {
+    let name = normalize_name(name)?;
+    if timeout.is_zero() {
+        return Err(DohError::InvalidTimeout);
+    }
+    let path = format!("{DOH_PATH}?name={name}&type=A");
+    let body = https_get(&path, timeout)?;
+    parse_json(&body)
+}
+
+/// Parses the DoH JSON body.
+fn parse_json(body: &[u8]) -> Result<DohAnswer, DohError> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| DohError::InvalidJson)?;
+    let status = value
+        .get("Status")
+        .and_then(Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok())
+        .ok_or(DohError::InvalidJson)?;
+    let mut addresses = Vec::new();
+    let mut min_ttl = u32::MAX;
+    if let Some(answers) = value.get("Answer").and_then(Value::as_array) {
+        for answer in answers {
+            let kind = answer.get("type").and_then(Value::as_u64);
+            let Some(data) = answer.get("data").and_then(Value::as_str) else {
+                continue;
+            };
+            if kind != Some(1) {
+                continue;
+            }
+            let Ok(address) = data.parse::<Ipv4Addr>() else {
+                continue;
+            };
+            addresses.push(address);
+            if let Some(ttl) = answer.get("TTL").and_then(Value::as_u64) {
+                if let Ok(ttl) = u32::try_from(ttl) {
+                    min_ttl = min_ttl.min(ttl);
+                }
+            }
+        }
+    }
+    let present = !addresses.is_empty();
+    Ok(DohAnswer {
+        status,
+        addresses,
+        min_ttl: present.then_some(min_ttl),
+    })
+}
+
+/// Validates a plain DNS name and lower-cases it.
+fn normalize_name(name: &str) -> Result<String, DohError> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.is_empty() || name.len() > 253 {
+        return Err(DohError::InvalidName);
+    }
+    let mut normalized = String::with_capacity(name.len());
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(DohError::InvalidName);
+        }
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(DohError::InvalidName);
+        }
+        if !normalized.is_empty() {
+            normalized.push('.');
+        }
+        normalized.push_str(&label.to_ascii_lowercase());
+    }
+    Ok(normalized)
+}
+
+/// One bounded HTTPS GET against the pinned host.
+fn https_get(path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
+    let timeout_ms = i32::try_from(timeout.as_millis())
+        .unwrap_or(i32::MAX)
+        .max(1);
+    let agent = wide(USER_AGENT);
+    // SAFETY: the agent string is NUL-terminated and no proxy arguments are
+    // passed; the returned session handle is checked and owned below.
+    let session = Session(unsafe {
+        WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return Err(last_winhttp("WinHttpOpen"));
+    }
+    // SAFETY: the session handle is live and every timeout is positive.
+    let applied =
+        unsafe { WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms) };
+    if applied == 0 {
+        return Err(last_winhttp("WinHttpSetTimeouts"));
+    }
+
+    let host = wide(DOH_HOST);
+    // SAFETY: the session is live, the host is NUL-terminated and the port is
+    // the documented HTTPS default.
+    let connect = Connect(unsafe {
+        WinHttpConnect(session.0, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
+    });
+    if connect.0.is_null() {
+        return Err(last_winhttp("WinHttpConnect"));
+    }
+
+    let verb = wide("GET");
+    let object = wide(path);
+    // SAFETY: both strings are NUL-terminated, no referrer or accept types are
+    // passed and the flag forces TLS.
+    let request = Request(unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            verb.as_ptr(),
+            object.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    });
+    if request.0.is_null() {
+        return Err(last_winhttp("WinHttpOpenRequest"));
+    }
+
+    let disabled =
+        WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES;
+    // SAFETY: the request handle is live and the option value is a live u32.
+    let applied = unsafe {
+        WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            (&disabled as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if applied == 0 {
+        return Err(last_winhttp("WinHttpSetOption"));
+    }
+    let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    // SAFETY: same as above; the redirect policy is an extra guard.
+    let applied = unsafe {
+        WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redirect_policy as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if applied == 0 {
+        return Err(last_winhttp("WinHttpSetOption"));
+    }
+
+    let headers = wide(ACCEPT_HEADER);
+    // SAFETY: the request handle is live, the header is NUL-terminated and the
+    // explicit length excludes the terminator.
+    let added = unsafe {
+        WinHttpAddRequestHeaders(
+            request.0,
+            headers.as_ptr(),
+            (headers.len() - 1) as u32,
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+        )
+    };
+    if added == 0 {
+        return Err(last_winhttp("WinHttpAddRequestHeaders"));
+    }
+
+    // SAFETY: the request handle is live; this is a body-less GET.
+    let sent = unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) };
+    if sent == 0 {
+        return Err(last_winhttp("WinHttpSendRequest"));
+    }
+    // SAFETY: the request handle is live and no context is needed.
+    let received = unsafe { WinHttpReceiveResponse(request.0, null_mut()) };
+    if received == 0 {
+        return Err(last_winhttp("WinHttpReceiveResponse"));
+    }
+
+    let status = query_status(&request)?;
+    if status != 200 {
+        return Err(DohError::Status(status));
+    }
+    read_body(&request)
+}
+
+/// Reads the response body with a hard cap.
+fn read_body(request: &Request) -> Result<Vec<u8>, DohError> {
+    let mut body = Vec::new();
+    loop {
+        let mut available: u32 = 0;
+        // SAFETY: the request handle is live and the output size is written
+        // only on success.
+        let queried = unsafe { WinHttpQueryDataAvailable(request.0, &mut available) };
+        if queried == 0 {
+            return Err(last_winhttp("WinHttpQueryDataAvailable"));
+        }
+        if available == 0 {
+            return Ok(body);
+        }
+        let remaining = DOH_MAX_BODY_BYTES.saturating_sub(body.len());
+        if remaining == 0 {
+            return Err(DohError::BodyTooLarge);
+        }
+        let wanted = usize::try_from(available)
+            .unwrap_or(usize::MAX)
+            .min(remaining);
+        let mut chunk = vec![0u8; wanted];
+        let mut read: u32 = 0;
+        // SAFETY: the request handle is live, the buffer holds exactly wanted
+        // bytes and the count is written only on success.
+        let loaded = unsafe {
+            WinHttpReadData(
+                request.0,
+                chunk.as_mut_ptr().cast(),
+                wanted as u32,
+                &mut read,
+            )
+        };
+        if loaded == 0 {
+            return Err(last_winhttp("WinHttpReadData"));
+        }
+        let read = usize::try_from(read).unwrap_or(0).min(wanted);
+        body.extend_from_slice(&chunk[..read]);
+        if read < wanted {
+            return Ok(body);
+        }
+    }
+}
+
+/// Reads the numeric HTTP status code.
+fn query_status(request: &Request) -> Result<u16, DohError> {
+    let mut status: u32 = 0;
+    let mut length = size_of::<u32>() as u32;
+    // SAFETY: the request handle is live, the query asks for a numeric status
+    // and the output buffer is a live u32 of the declared size.
+    let queried = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status as *mut u32).cast(),
+            &mut length,
+            null_mut(),
+        )
+    };
+    if queried == 0 {
+        return Err(last_winhttp("WinHttpQueryHeaders"));
+    }
+    u16::try_from(status).map_err(|_| DohError::InvalidJson)
+}
+
+fn last_winhttp(operation: &'static str) -> DohError {
+    // SAFETY: GetLastError has no preconditions.
+    let code = unsafe { GetLastError() };
+    DohError::WinHttp { operation, code }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct Session(*mut c_void);
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from WinHttpOpen and is closed once.
+        unsafe { WinHttpCloseHandle(self.0) };
+    }
+}
+
+struct Connect(*mut c_void);
+impl Drop for Connect {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from WinHttpConnect and is closed once.
+        unsafe { WinHttpCloseHandle(self.0) };
+    }
+}
+
+struct Request(*mut c_void);
+impl Drop for Request {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from WinHttpOpenRequest and is closed once.
+        unsafe { WinHttpCloseHandle(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_answers_and_ttl() {
+        let body = br#"{"Status":0,"Answer":[{"name":"example.com","type":1,"TTL":60,"data":"192.0.2.1"},{"name":"example.com","type":1,"TTL":30,"data":"192.0.2.2"},{"name":"example.com","type":28,"TTL":5,"data":"::1"}]}"#;
+        let answer = parse_json(body).expect("json");
+        assert_eq!(answer.status, 0);
+        assert_eq!(
+            answer.addresses,
+            vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)]
+        );
+        assert_eq!(answer.min_ttl, Some(30));
+    }
+
+    #[test]
+    fn parses_nxdomain_and_nodata() {
+        let nxdomain = parse_json(br#"{"Status":3}"#).expect("json");
+        assert_eq!(nxdomain.status, 3);
+        assert!(nxdomain.addresses.is_empty());
+        assert_eq!(nxdomain.min_ttl, None);
+    }
+
+    #[test]
+    fn rejects_invalid_json_and_names() {
+        assert_eq!(parse_json(b"not json"), Err(DohError::InvalidJson));
+        assert_eq!(parse_json(br#"{"Answer":[]}"#), Err(DohError::InvalidJson));
+        assert_eq!(normalize_name("bad name"), Err(DohError::InvalidName));
+        assert_eq!(normalize_name("bad..name"), Err(DohError::InvalidName));
+        assert_eq!(normalize_name("EXAMPLE.com."), Ok("example.com".to_owned()));
+    }
+}

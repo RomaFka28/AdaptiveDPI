@@ -132,6 +132,12 @@ fn parses_read_only_and_mutating_commands() {
         CliCommand::DomainsAdd("example.com".to_owned())
     );
     assert_eq!(
+        parse(["adpi", "dns", "check", "example.com"])
+            .unwrap()
+            .command,
+        CliCommand::DnsCheck("example.com".to_owned())
+    );
+    assert_eq!(
         parse(["adpi", "probe", "example.com"]).unwrap().command,
         CliCommand::Probe("example.com".to_owned())
     );
@@ -142,6 +148,9 @@ fn malformed_arguments_are_usage_errors() {
     assert!(parse(["adpi", "unknown"]).is_err());
     assert!(parse(["adpi", "config"]).is_err());
     assert!(parse(["adpi", "domains", "add"]).is_err());
+    assert!(parse(["adpi", "dns"]).is_err());
+    assert!(parse(["adpi", "dns", "check"]).is_err());
+    assert!(parse(["adpi", "dns", "check", "*.example.com"]).is_err());
     assert!(parse(["adpi", "log-tail", "not-a-number"]).is_err());
     assert!(parse(["adpi", "start", "extra"]).is_err());
     assert!(parse(["adpi", "stop", "extra"]).is_err());

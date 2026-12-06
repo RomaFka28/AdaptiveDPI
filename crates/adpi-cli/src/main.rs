@@ -75,6 +75,7 @@ fn requires_ipc(cli: &Cli) -> bool {
             &cli.command,
             CliCommand::Help
                 | CliCommand::ConfigValidate(_)
+                | CliCommand::DnsCheck(_)
                 | CliCommand::Install
                 | CliCommand::Start
                 | CliCommand::Stop

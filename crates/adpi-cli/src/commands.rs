@@ -4,6 +4,7 @@ pub mod service;
 pub mod update;
 
 use std::fmt;
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use adpi_ipc::{
 };
 use adpi_model::DomainName;
 use adpi_win::doctor::SystemProbes;
+use adpi_win::doh;
 use serde_json::{json, Value};
 
 const REQUEST_ID: u64 = 1;
@@ -198,6 +200,8 @@ pub enum CliCommand {
     Doctor,
     /// Локально проверить конфигурацию.
     ConfigValidate(String),
+    /// Сравнить системный DNS и DoH для домена.
+    DnsCheck(String),
     /// Применить конфигурацию через сервис.
     ConfigApply(String),
     /// Показать домены.
@@ -291,6 +295,9 @@ where
         }
         "config" if rest.first().map(String::as_str) == Some("apply") && rest.len() == 2 => {
             CliCommand::ConfigApply(rest[1].clone())
+        }
+        "dns" if rest.first().map(String::as_str) == Some("check") && rest.len() == 2 => {
+            CliCommand::DnsCheck(validate_exact_domain(&rest[1])?)
         }
         "domains" if rest.first().map(String::as_str) == Some("list") && rest.len() == 1 => {
             CliCommand::DomainsList
@@ -422,6 +429,111 @@ pub fn platform_unavailable(json: bool) -> RunResult {
     )
 }
 
+/// Classifies the system-vs-DoH comparison without touching the network.
+fn dns_verdict(
+    system: &Result<Vec<String>, String>,
+    doh: &Result<doh::DohAnswer, doh::DohError>,
+) -> &'static str {
+    match (system, doh) {
+        (Err(_), Ok(answer)) if answer.status == 0 && !answer.addresses.is_empty() => "dns_blocked",
+        (Ok(system), Ok(answer))
+            if system.is_empty() && answer.status == 0 && !answer.addresses.is_empty() =>
+        {
+            "dns_blocked"
+        }
+        (Ok(system), Ok(answer))
+            if !system.is_empty() && answer.status == 0 && !answer.addresses.is_empty() =>
+        {
+            let mut doh_addresses: Vec<String> =
+                answer.addresses.iter().map(ToString::to_string).collect();
+            doh_addresses.sort();
+            let mut system = system.clone();
+            system.sort();
+            if system == doh_addresses {
+                "match"
+            } else {
+                "mismatch"
+            }
+        }
+        (_, Ok(answer)) if answer.status == 3 => "doh_nxdomain",
+        _ => "inconclusive",
+    }
+}
+
+/// Runs a read-only system-vs-DoH DNS comparison.
+fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
+    let system = (domain, 0u16)
+        .to_socket_addrs()
+        .map(|addresses| {
+            let mut values: Vec<String> =
+                addresses.map(|address| address.ip().to_string()).collect();
+            values.sort();
+            values.dedup();
+            values
+        })
+        .map_err(|error| error.to_string());
+    let doh_answer = doh::query_a(domain, Duration::from_secs(6));
+
+    let system_addresses = system.clone().unwrap_or_default();
+    let doh_addresses: Vec<String> = doh_answer
+        .as_ref()
+        .map(|answer| answer.addresses.iter().map(ToString::to_string).collect())
+        .unwrap_or_default();
+    let verdict = dns_verdict(&system, &doh_answer);
+
+    let system_error = system.err();
+    let doh_error = doh_answer.as_ref().err().map(ToString::to_string);
+    let document = json!({
+        "domain": domain,
+        "system": {
+            "addresses": system_addresses,
+            "error": system_error,
+        },
+        "doh": {
+            "status": doh_answer.as_ref().ok().map(|answer| answer.status),
+            "addresses": doh_addresses,
+            "min_ttl": doh_answer.as_ref().ok().and_then(|answer| answer.min_ttl),
+            "error": doh_error,
+        },
+        "verdict": verdict,
+    });
+
+    let output = if json_output {
+        document.to_string()
+    } else {
+        let system_text = if let Some(error) = document["system"]["error"].as_str() {
+            format!("error: {error}")
+        } else {
+            document["system"]["addresses"]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default()
+        };
+        let doh_text = if let Some(error) = document["doh"]["error"].as_str() {
+            format!("error: {error}")
+        } else {
+            document["doh"]["addresses"]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default()
+        };
+        format!("domain: {domain}\nsystem: {system_text}\ndoh: {doh_text}\nverdict: {verdict}\n")
+    };
+    RunResult::ok(ExitCode::Ok, output)
+}
+
 /// Возвращает справку с реализованными и явно помеченными отложенными командами.
 ///
 /// Справка также фиксирует контракт потоков: результаты в stdout, ошибки и
@@ -436,6 +548,7 @@ pub fn render_help() -> String {
   doctor --local             local probes; cannot verify fail-open or a loaded driver
   config validate <dir>      local schema and semantic validation
   config apply <dir>         validate locally, then apply through the installed service
+  dns check <domain>         compare the system resolver with DoH; changes nothing
 
   domains list
   domains add <domain>       exact domain or canonical *.suffix pattern;
@@ -491,7 +604,10 @@ impl Cli {
         let command = match &self.command {
             CliCommand::Status => Command::Status,
             CliCommand::Doctor => Command::Doctor,
-            CliCommand::ConfigValidate(_) | CliCommand::ConfigApply(_) | CliCommand::Help => {
+            CliCommand::ConfigValidate(_)
+            | CliCommand::ConfigApply(_)
+            | CliCommand::DnsCheck(_)
+            | CliCommand::Help => {
                 return Err(CliError::Usage(
                     "command requires local validation or has no IPC request".to_owned(),
                 ))
@@ -587,6 +703,10 @@ pub fn run_with_streams_timeout(
             ExitCode::Runtime,
             error_output(cli.json, "update_unavailable", message),
         );
+    }
+
+    if let CliCommand::DnsCheck(domain) = &cli.command {
+        return run_dns_check(domain, cli.json);
     }
 
     if let CliCommand::ConfigValidate(path) | CliCommand::ConfigApply(path) = &cli.command {
@@ -1099,5 +1219,51 @@ impl ServiceUninstallPlan {
     #[must_use]
     pub const fn render(&self) -> &'static str {
         "uninstall plan: recorded AdaptiveDPI installation and recorded WinDivert files only; zapret/routes/DNS unchanged"
+    }
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+
+    fn answer(status: u16, addresses: &[&str]) -> doh::DohAnswer {
+        doh::DohAnswer {
+            status,
+            addresses: addresses
+                .iter()
+                .map(|value| value.parse().expect("IPv4"))
+                .collect(),
+            min_ttl: Some(60),
+        }
+    }
+
+    #[test]
+    fn classifies_system_and_doh_outcomes() {
+        let blocked = dns_verdict(&Ok(Vec::new()), &Ok(answer(0, &["192.0.2.1"])));
+        assert_eq!(blocked, "dns_blocked");
+
+        let errored = dns_verdict(&Err("nxdomain".to_owned()), &Ok(answer(0, &["192.0.2.1"])));
+        assert_eq!(errored, "dns_blocked");
+
+        let same = dns_verdict(
+            &Ok(vec!["192.0.2.1".to_owned()]),
+            &Ok(answer(0, &["192.0.2.1"])),
+        );
+        assert_eq!(same, "match");
+
+        let different = dns_verdict(
+            &Ok(vec!["198.51.100.1".to_owned()]),
+            &Ok(answer(0, &["192.0.2.1"])),
+        );
+        assert_eq!(different, "mismatch");
+
+        let nxdomain = dns_verdict(&Ok(vec!["198.51.100.1".to_owned()]), &Ok(answer(3, &[])));
+        assert_eq!(nxdomain, "doh_nxdomain");
+
+        let failed = dns_verdict(
+            &Ok(vec!["198.51.100.1".to_owned()]),
+            &Err(doh::DohError::InvalidJson),
+        );
+        assert_eq!(failed, "inconclusive");
     }
 }

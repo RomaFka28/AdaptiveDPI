@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checksum;
+pub mod dns;
 pub mod http;
 pub mod ip;
 pub mod ipfrag;
@@ -32,6 +33,10 @@ pub mod view;
 
 pub use checksum::{
     checksum16, fix_ipv4_checksum, fix_tcp_checksum, ipv4_header_checksum, sum16, tcp_checksum,
+};
+pub use dns::{
+    build_a_response, parse_a_response, parse_query, DnsQuery, DNS_CLASS_IN, DNS_HEADER_LEN,
+    DNS_MAX_NAME_LEN, DNS_MAX_POINTER_HOPS, DNS_TYPE_A,
 };
 pub use http::{extract_http_host, HttpError};
 pub use ip::{Ipv4Header, IPPROTO_TCP, IPPROTO_UDP, IPV4_MIN_HEADER_LEN};

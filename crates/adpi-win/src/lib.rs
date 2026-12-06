@@ -43,6 +43,8 @@ pub mod divert;
 pub mod dns_cache;
 pub mod doctor;
 #[allow(unsafe_code)]
+pub mod doh;
+#[allow(unsafe_code)]
 pub mod eventlog;
 pub mod filter;
 pub mod installer;
