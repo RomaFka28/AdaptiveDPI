@@ -1063,7 +1063,10 @@ fn checksum_flags_describe_the_sent_bytes() {
 fn a_badsum_fake_is_sent_with_the_checksum_directive_and_unchanged_bytes() {
     let _serial = reset();
     let mut broken = tcp_packet(443, b"payload");
-    broken[40] ^= 0xff; // corrupt only the TCP checksum, not the IPv4 checksum
+    // Byte 40 is the first payload byte of a 20-byte IPv4 + 20-byte TCP packet:
+    // flipping it leaves both header checksums untouched but makes the stored
+    // TCP checksum wrong.
+    broken[40] ^= 0xff;
     let fake = PacketRecord::new(
         broken.clone(),
         PacketAddr::outbound()
@@ -1096,7 +1099,10 @@ fn a_badsum_fake_is_sent_with_the_checksum_directive_and_unchanged_bytes() {
 fn send_parts_keeps_the_checksum_directive_for_a_badsum_fake() {
     let _serial = reset();
     let mut broken = tcp_packet(443, b"payload");
-    broken[40] ^= 0xff; // corrupt only the TCP checksum, not the IPv4 checksum
+    // Byte 40 is the first payload byte of a 20-byte IPv4 + 20-byte TCP packet:
+    // flipping it leaves both header checksums untouched but makes the stored
+    // TCP checksum wrong.
+    broken[40] ^= 0xff;
     let fake = PacketRecord::new(
         broken.clone(),
         PacketAddr::outbound()
@@ -1647,6 +1653,39 @@ fn impostor_fake_does_not_forget_the_pending_original() {
             .count(),
         1
     );
+}
+
+#[test]
+fn a_borrowed_fake_send_keeps_the_pending_original() {
+    let _serial = reset();
+    let original = tcp_packet(443, b"real-client-hello");
+    let fake = tcp_packet(443, b"fake-client-hello");
+    {
+        let mut state = mock();
+        state
+            .plan
+            .recv_queue
+            .push_back((original.clone(), capture_address(31, 0)));
+    }
+
+    let config = ServiceConfig::default();
+    let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let captured = source.recv().expect("recv").expect("packet");
+    let mut sink = source.sink();
+    sink.send_parts(&fake, &captured.addr.with_impostor(true))
+        .expect("borrowed fake send");
+
+    source.close();
+    assert_eq!(
+        source.stats().reinjected_on_close,
+        1,
+        "the borrowed fake path must not forget the original capture"
+    );
+    let state = mock();
+    let sent = sends(&state.events);
+    assert_eq!(sent.len(), 2, "fake then one reinjection");
+    assert_eq!(sent[0].bytes, fake);
+    assert_eq!(sent[1].bytes, original);
 }
 
 #[test]
