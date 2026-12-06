@@ -1547,7 +1547,7 @@ fn run_packet_loop<Source, Sink>(
                 if state.handle.close_failed_sticky() || !state.handle.is_open() {
                     // The failed output is back at the head of the FIFO and can
                     // never be delivered again. Drop it with the rest of the
-                    // queue so the counter names the abandoned outputs instead
+                    // queue so the counter names the abandoned queue instead
                     // of spinning on the same packet.
                     pipeline.abandon_pending_delivery();
                     break;

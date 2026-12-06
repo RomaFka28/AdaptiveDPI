@@ -251,6 +251,16 @@ impl PacketSink for FakeSink {
     type Error = DivertError;
 
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+        // The real adapter refuses every send once the watchdog closed the
+        // handle. Mirror that: a fake that recovers after one failure would
+        // let a retrying loop look healthy and hide the spin.
+        if self
+            .watchdog_close
+            .as_ref()
+            .is_some_and(|watchdog| watchdog.handle_closed.load(Ordering::SeqCst))
+        {
+            return Err(DivertError::Closed);
+        }
         if self.fail_next.swap(false, Ordering::SeqCst) {
             // Simulate the sink watchdog: it fails the send and, when
             // configured, an internal close attempt has already failed without
