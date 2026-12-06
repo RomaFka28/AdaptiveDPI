@@ -193,10 +193,11 @@ impl LocalMetrics {
             )
         };
         for id in CounterId::ALL {
-            // `add` stores the value before the touched flag, so a name that is
-            // already touched always carries at least the first delta. Reading
-            // the flag first is what keeps a concurrent increment from being
-            // published as a named zero.
+            // `add` publishes the value with a release store of the touched
+            // flag and `was_incremented` reads it with acquire, so observing the
+            // flag guarantees the first delta is visible. Reading the flag
+            // first is what keeps a concurrent increment from being published
+            // as a named zero.
             if self.was_incremented(id) {
                 counters.insert(id.name().to_owned(), self.value(id));
             }
@@ -262,7 +263,10 @@ impl LocalMetrics {
         if let Some(slot) = self.counters.get(id as usize) {
             slot.fetch_add(delta, Ordering::Relaxed);
             if let Some(touched) = self.touched.get(id as usize) {
-                touched.store(true, Ordering::Relaxed);
+                // Release pairs with the acquire load in `was_incremented`, so
+                // the flag makes the increment above visible to a snapshot on
+                // every target, not only on x86 TSO.
+                touched.store(true, Ordering::Release);
             }
             return;
         }
@@ -282,7 +286,7 @@ impl LocalMetrics {
     fn was_incremented(&self, id: CounterId) -> bool {
         self.touched
             .get(id as usize)
-            .is_some_and(|slot| slot.load(Ordering::Relaxed))
+            .is_some_and(|slot| slot.load(Ordering::Acquire))
     }
 
     fn lock(&self) -> MutexGuard<'_, MetricsState> {
@@ -539,12 +543,20 @@ mod tests {
                 writer.increment_id(CounterId::Packets, 1);
             }
         });
+        // Wait for the first increment so the assertion below is not skipped
+        // just because the writer was scheduled late.
+        while metrics.value(CounterId::Packets) == 0 {
+            std::hint::spin_loop();
+        }
+        let mut observed = 0_u32;
         for _ in 0..2_000 {
             let snapshot = metrics.snapshot();
             if let Some(value) = snapshot.counters.get(CounterId::Packets.name()) {
                 assert!(*value > 0, "a published counter must never be zero");
+                observed += 1;
             }
         }
+        assert!(observed > 0, "the snapshot must have observed the counter");
         handle.join().expect("writer thread");
     }
 

@@ -74,10 +74,11 @@ use crate::pipeline::{
 /// `adpi-win::metrics` relies on that when it indexes its counter array.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-/// Every variant must also be listed in [`CounterId::ALL`]. A missed one is
-/// still counted by name in the extras map instead of panicking past the fixed
-/// array, but that path takes the mutex, so the contiguous-ALL test is what
-/// keeps the hot path lock-free.
+/// Every variant must also be listed in [`CounterId::ALL`]. A discriminant
+/// beyond the fixed array is still counted by name through the extras map
+/// instead of panicking, but that path takes the mutex. A variant missing in
+/// the middle of `ALL` would index a valid slot of the wrong counter, so the
+/// contiguous-ALL test is the guard that keeps both mistakes out.
 pub enum CounterId {
     /// Captured packets processed by the pipeline.
     Packets,
