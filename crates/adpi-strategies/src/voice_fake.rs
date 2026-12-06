@@ -28,9 +28,6 @@ pub struct VoiceFakeProfile {
 }
 
 impl VoiceFakeProfile {
-    /// TTL used when a profile does not name one explicitly.
-    pub const DEFAULT_TTL: u8 = 3;
-
     /// Maximum number of fake datagrams sent before one real packet.
     pub const MAX_REPEATS: u8 = 8;
 
@@ -113,6 +110,9 @@ pub fn fake_datagrams(packet: &PacketView<'_>, profile: VoiceFakeProfile) -> Vec
         return Vec::new();
     }
     let body = decoy_initial_datagram(packet);
+    if body.is_empty() {
+        return Vec::new();
+    }
     let ttl = if profile.ttl() == 0 {
         packet.ipv4().ttl
     } else {

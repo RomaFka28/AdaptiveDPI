@@ -57,8 +57,8 @@ pub struct QuicPipelineConfig {
     /// Opt-in Discord voice fake burst.
     ///
     /// None keeps every voice-port datagram on the direct path. Some(..)
-    /// injects fake QUIC-looking datagrams before real media packets on the
-    /// fixed voice port ranges; the original datagram is never modified.
+    /// injects fake QUIC-looking datagrams before discovery/STUN packets on
+    /// the fixed voice port ranges; media and the original are untouched.
     pub voice: Option<VoiceFakeProfile>,
 }
 /// Жёсткий предел осмотра потока после первого пакета.

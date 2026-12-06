@@ -304,6 +304,21 @@ fn voice_enablement_requires_udp_and_a_valid_fake() {
     config.voice.fake = Some(VoiceFakeConfig { ttl: 3, repeats: 9 });
     assert_eq!(build_filter(&config), DEFAULT_FILTER, "invalid repeats");
 
+    // ttl = 0 keeps the captured TTL and must enable capture, not disable it;
+    // the old 1..=8 check silently turned the whole voice branch off.
+    config.voice.fake = Some(VoiceFakeConfig { ttl: 0, repeats: 6 });
+    assert!(
+        build_filter(&config).contains("19294"),
+        "ttl 0 must still enable voice capture"
+    );
+    config.voice.fake = Some(VoiceFakeConfig {
+        ttl: 255,
+        repeats: 6,
+    });
+    assert!(
+        build_filter(&config).contains("19294"),
+        "ttl 255 is the upper boundary"
+    );
     config.voice.fake = Some(VoiceFakeConfig { ttl: 3, repeats: 6 });
     assert!(build_filter(&config).contains("19294"));
 }
