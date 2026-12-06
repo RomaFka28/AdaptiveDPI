@@ -129,10 +129,12 @@ use adpi_strategies::{
     TlsRecordSplitProfile, TlsSplitPosition, VoiceFakeProfile,
 };
 
+use crate::audit::{AuditController, RollingFileLog, DEFAULT_MAX_LOG_BYTES};
 use crate::divert::{
     AdapterStats, CloseOutcome, DivertError, WindowsPacketSink, WindowsPacketSource,
 };
 use crate::dns_cache::{SharedDnsCache, DEFAULT_TTL_MS};
+use crate::eventlog::{EventLevel, EventLogError, EventLogSink, WindowsEventLog};
 use crate::metrics::LocalMetrics;
 use crate::policy_types::{PolicySnapshot, RuleCounts};
 use crate::windivert_loader::{load_from_install_root, LoadedWinDivert, LoaderError};
@@ -160,6 +162,33 @@ const POLICY_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 /// Nothing is reaped retroactively on the returning packet.
 pub const HANDSHAKE_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Event Log channel for audit records.
+///
+/// The service source is usually registered by the installer, but a local
+/// build or an uninstalled run may not have it. Audit writes are best effort:
+/// the rolling file is the source of truth for `log-tail`, so an unavailable
+/// Event Log degrades to a no-op instead of disabling the file log.
+enum ProductionEventLog {
+    /// The registered `AdaptiveDPI` source accepted the handle.
+    Windows(WindowsEventLog),
+    /// Registration failed or the source is absent; records are dropped here.
+    Discard,
+}
+
+impl EventLogSink for ProductionEventLog {
+    fn write(
+        &mut self,
+        level: EventLevel,
+        event_id: u32,
+        message: &str,
+    ) -> Result<(), EventLogError> {
+        match self {
+            Self::Windows(events) => events.write(level, event_id, message),
+            Self::Discard => Ok(()),
+        }
+    }
+}
+
 /// Caller-supplied production data path inputs.
 ///
 /// The install root is the directory that contains WinDivert.dll and
@@ -172,6 +201,13 @@ pub struct DataPathConfig {
     pub config: ConfigBundle,
     /// Directory that contains the official WinDivert DLL and driver.
     pub install_root: PathBuf,
+    /// Directory for the rolling audit log.
+    ///
+    /// The packet thread writes flow decisions here and `log-tail` reads the
+    /// same file, so the producer and the reader must never disagree about the
+    /// path. A test or a caller that supplies its own directory gets an
+    /// isolated log instead of touching ProgramData.
+    pub log_dir: PathBuf,
 }
 
 /// Why the production data path could not start or could not change state.
@@ -1377,6 +1413,9 @@ where
         }
     };
     let live = Arc::new(LivePolicyState::new(policy));
+    // The writer is built inside the packet thread below: WindowsEventLog and
+    // SelectorController are not Send, and neither outlives the thread anyway.
+    let log_dir = config.log_dir.clone();
     // The cache is shared, but empty at startup: the packet thread only reads
     // it and the control plane only publishes explicit observations.
     let resolver = SharedDnsCache::new(DEFAULT_TTL_MS);
@@ -1421,6 +1460,21 @@ where
                 Arc::new(metrics.clone()),
                 Arc::clone(&job_live.selection),
             );
+            // Flow decisions become audit records only when the selector is
+            // wrapped: the bare SelectorController has an empty observe. The
+            // writer lives on this thread, so a failing disk is counted by the
+            // controller and never changes the packet outcome.
+            //
+            // The append is synchronous on purpose. Decisions are recorded per
+            // classified handshake/flow decision, not per packet, so one open
+            // and one append stay bounded; a queue would trade that for silent
+            // drops and a join contract the data path does not need to carry.
+            let log = RollingFileLog::new(log_dir, DEFAULT_MAX_LOG_BYTES);
+            let events = match WindowsEventLog::open() {
+                Ok(events) => ProductionEventLog::Windows(events),
+                Err(_) => ProductionEventLog::Discard,
+            };
+            let controller = AuditController::new(controller, log, events);
             // The pipeline resolves through SharedDnsCache: no DNS query is
             // made here and the cache starts empty. Only an explicit
             // `DataPathControl::observe_dns` source publishes TTL-bounded
@@ -1490,14 +1544,14 @@ fn release_after_rollback<L>(
 }
 
 /// Body of the packet thread.
-fn run_packet_loop<Source, Sink>(
+fn run_packet_loop<Source, Sink, E>(
     pipeline: &mut Pipeline<
         Source,
         Sink,
         SystemClock,
         LocalMetrics,
         SharedDnsCache,
-        SelectorController,
+        AuditController<SelectorController, RollingFileLog, E>,
     >,
     state: &DataPathState,
     live: &LivePolicyState,
@@ -1505,6 +1559,7 @@ fn run_packet_loop<Source, Sink>(
     Source: PacketSource,
     Sink: PacketSink,
     Source::Error: RecoverableSourceError,
+    E: EventLogSink,
 {
     let mut panicked = false;
     loop {
@@ -1576,19 +1631,20 @@ fn run_packet_loop<Source, Sink>(
 /// outside it, so status readers never wait on pipeline work and the packet
 /// thread never holds the policy lock while transforming a packet. A newer
 /// replace published during the apply is left pending for the next packet.
-fn apply_pending_policy<Source, Sink>(
+fn apply_pending_policy<Source, Sink, E>(
     pipeline: &mut Pipeline<
         Source,
         Sink,
         SystemClock,
         LocalMetrics,
         SharedDnsCache,
-        SelectorController,
+        AuditController<SelectorController, RollingFileLog, E>,
     >,
     live: &LivePolicyState,
 ) where
     Source: PacketSource,
     Sink: PacketSink,
+    E: EventLogSink,
 {
     let Some((generation, version, skipped_rules, rule_counts, policy)) = live.pending() else {
         return;
@@ -1605,6 +1661,7 @@ fn apply_pending_policy<Source, Sink>(
     pipeline.replace_config(policy.pipeline);
     pipeline
         .controller_mut()
+        .inner_mut()
         .replace_rules(policy.selection, rules, now);
     live.mark_applied(generation, version, skipped_rules, rule_counts);
 }
@@ -2942,6 +2999,8 @@ mod tests {
         use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
         use adpi_strategies::Strategy;
 
+        use crate::audit::{AuditController, RollingFileLog};
+        use crate::eventlog::MemoryEventLog;
         use crate::metrics::LocalMetrics;
 
         let domain = DomainName::parse("discord.com").expect("valid domain");
@@ -2988,7 +3047,14 @@ mod tests {
             LocalMetrics::new(),
             crate::dns_cache::SharedDnsCache::default(),
         )
-        .with_controller(controller);
+        .with_controller(AuditController::new(
+            controller,
+            RollingFileLog::new(
+                std::env::temp_dir().join("adpi-production-policy-replace"),
+                crate::audit::DEFAULT_MAX_LOG_BYTES,
+            ),
+            MemoryEventLog::default(),
+        ));
 
         let live = super::LivePolicyState::new(super::RuntimePolicy {
             pipeline: pipeline_config.clone(),
@@ -3027,12 +3093,12 @@ mod tests {
         assert_eq!(snapshot.version, Some(9));
         assert_eq!(snapshot.skipped_rules, vec!["replaced".to_owned()]);
         assert_eq!(
-            pipeline.controller().pinned_strategy(&flow),
+            pipeline.controller().inner().pinned_strategy(&flow),
             Some(split),
             "the live swap must not clear an active flow pin"
         );
         assert_eq!(
-            pipeline.controller_mut().decide_at(
+            pipeline.controller_mut().inner_mut().decide_at(
                 &FlowKey::new(
                     IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
                     IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),

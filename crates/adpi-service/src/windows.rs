@@ -270,10 +270,13 @@ impl WindowsLifecycle {
             .ok_or_else(|| "service control handle is missing".to_owned())?;
 
         // log-tail reads the same rolling audit log the AuditLogger writes.
+        // One path is resolved here and used by both sides: the data path
+        // cannot drift from the reader.
+        let log_dir = adpi_win::audit::default_log_directory();
         let app = Arc::new(
             ServiceApp::new(Some(endpoint.pipe_name().to_owned()))
                 .with_config_store(config_store)
-                .with_log_dir(adpi_win::audit::default_log_directory()),
+                .with_log_dir(log_dir.clone()),
         );
         let metrics = app.metrics();
         let dns_pin = bundle.service.dns_pin.clone();
@@ -287,6 +290,7 @@ impl WindowsLifecycle {
                 let config = DataPathConfig {
                     config: bundle,
                     install_root,
+                    log_dir,
                 };
                 let path = production::start(config, metrics)
                     .map_err(|error| format!("data path: {error}"))?;
