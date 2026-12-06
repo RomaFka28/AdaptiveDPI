@@ -37,8 +37,10 @@ pub trait PacketSink {
     /// Отправляет один пакет по заимствованным байтам и адресу.
     ///
     /// Default implementation builds a [`PacketRecord`] and calls [`Self::send`],
-    /// so existing fakes keep compiling and behaving exactly as before. Adapters
-    /// that transmit immediately override this method to avoid copying bytes.
+    /// so every existing sink keeps its behaviour. An adapter may override it to
+    /// avoid the copy only for synthetic packets it injects immediately: the
+    /// override is not required to release a pending capture, so a real captured
+    /// or rewritten packet must go through [`Self::send`].
     fn send_parts(&mut self, bytes: &[u8], addr: &PacketAddr) -> Result<(), Self::Error> {
         self.send(&PacketRecord::new(bytes, *addr))
     }

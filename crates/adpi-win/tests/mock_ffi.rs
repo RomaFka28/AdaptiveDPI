@@ -1655,6 +1655,9 @@ fn impostor_fake_does_not_forget_the_pending_original() {
     );
 }
 
+/// A borrowed fake send must leave the capture in the pending queue so close
+/// re-injects it once. This does not pin the `forget_pending` skip itself: the
+/// impostor flag already prevents the fake from matching the capture.
 #[test]
 fn a_borrowed_fake_send_keeps_the_pending_original() {
     let _serial = reset();
