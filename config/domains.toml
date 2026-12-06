@@ -83,11 +83,6 @@ action = "allow"
 strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 
 [[rules]]
-pattern = "*.googleusercontent.com"
-action = "allow"
-strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
-
-[[rules]]
 pattern = "*.ytimg.com"
 action = "allow"
 strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]

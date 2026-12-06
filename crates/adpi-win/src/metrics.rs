@@ -193,8 +193,11 @@ impl LocalMetrics {
             )
         };
         for id in CounterId::ALL {
-            if self.was_incremented(id) {
-                counters.insert(id.name().to_owned(), self.value(id));
+            // Read the value first: `add` stores it before the touched flag, so
+            // a concurrent increment cannot publish a name with a stale zero.
+            let value = self.value(id);
+            if value > 0 || self.was_incremented(id) {
+                counters.insert(id.name().to_owned(), value);
             }
         }
         sorted.sort_unstable();
@@ -235,6 +238,11 @@ impl LocalMetrics {
     }
 
     /// Сбрасывает счётчики и окно задержки.
+    ///
+    /// A manual reset is not atomic with concurrent increments: the value and
+    /// its touched flag are two words, so an increment landing between them
+    /// can be lost or read back as zero. Nothing may treat the snapshot right
+    /// after a reset as a barrier.
     pub fn reset(&self) {
         for slot in self.counters.iter() {
             slot.store(0, Ordering::Relaxed);
@@ -247,16 +255,33 @@ impl LocalMetrics {
 
     /// Прибавляет delta к счётчику горячего пути.
     fn add(&self, id: CounterId, delta: u64) {
-        self.counters[id as usize].fetch_add(delta, Ordering::Relaxed);
-        self.touched[id as usize].store(true, Ordering::Relaxed);
+        // `fetch_add` wraps instead of saturating: the hot path must stay one
+        // instruction and 2^64 increments of one counter is unreachable.
+        // Unknown names keep the saturating map below.
+        if let Some(slot) = self.counters.get(id as usize) {
+            slot.fetch_add(delta, Ordering::Relaxed);
+            if let Some(touched) = self.touched.get(id as usize) {
+                touched.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        // A variant that is missing from `CounterId::ALL` must neither panic
+        // nor disappear: index by name in the extras map instead.
+        let mut state = self.lock();
+        let entry = state.extras.entry(id.name().to_owned()).or_default();
+        *entry = entry.saturating_add(delta);
     }
 
     fn value(&self, id: CounterId) -> u64 {
-        self.counters[id as usize].load(Ordering::Relaxed)
+        self.counters
+            .get(id as usize)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed))
     }
 
     fn was_incremented(&self, id: CounterId) -> bool {
-        self.touched[id as usize].load(Ordering::Relaxed)
+        self.touched
+            .get(id as usize)
+            .is_some_and(|slot| slot.load(Ordering::Relaxed))
     }
 
     fn lock(&self) -> MutexGuard<'_, MetricsState> {

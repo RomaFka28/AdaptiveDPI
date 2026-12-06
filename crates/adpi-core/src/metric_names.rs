@@ -74,6 +74,9 @@ use crate::pipeline::{
 /// `adpi-win::metrics` relies on that when it indexes its counter array.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Every variant must also be listed in [`CounterId::ALL`]; a missed one is
+/// still counted by name in the extras map instead of panicking, because
+/// `id as usize` would otherwise index past the fixed array.
 pub enum CounterId {
     /// Captured packets processed by the pipeline.
     Packets,

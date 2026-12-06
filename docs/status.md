@@ -73,9 +73,12 @@
 ## DNS
 
 - Аватарки YouTube: `yt3.googleusercontent.com` провайдер рвёт по SNI
-  (DNS совпадает с DoH, `curl` без обхода — таймаут). Добавлены правила
-  `yt3.googleusercontent.com` и `*.googleusercontent.com` → `tls_multidisorder`;
-  проверено: `curl` 200 за 0.43 с, в браузере 2/2 аватарки.
+  (DNS совпадает с DoH, `curl` без обхода — таймаут). Добавлено одно точное
+  правило `yt3.googleusercontent.com` → `tls_multidisorder`; проверено на нём
+  же: `curl` 200 за 0.34 с, в браузере 2/2 аватарки. Wildcard на весь
+  `*.googleusercontent.com` сознательно не добавлялся: семейство включает
+  Photos/Blogger/Drive, а disordered-сплит на незаблокированном узле уже давал
+  RST (прецедент `*.c.youtube.com`).
 - `adpi-cli dns check <domain>` — read-only сравнение системного резолвера и
   DoH; `gemini.google.com` даёт `dns_blocked` (system NXDOMAIN/NODATA или
   sinkhole 0.0.0.0/127.x, DoH 8 адресов). DNS wire codec и DoH-клиент покрыты
@@ -158,7 +161,12 @@ Status/selection отдаёт по каждому домену `strategies[]`: `
   медианы 14.53 % (off) и 14.14 % (on) одного ядра — разница в пределах шума,
   выигрыш не подтверждён.
 
-### Производительность (2026-12-07)
+Minor'ы M8 закрыты: TFO SYN+payload не удерживается; `flushed` считает только
+fail-open флаш; `count_fail_open` учитывает исход после фактической доставки;
+options при disorder остаются на первом выданном сегменте; doc в `mss.rs`
+исправлен; клиентский MSS намеренно не запоминается (см. `flow_table.rs`).
+
+## Производительность (2026-12-07)
 
 Пять изменений в горячем пути, все — без изменения поведения:
 
@@ -174,11 +182,6 @@ Status/selection отдаёт по каждому домену `strategies[]`: `
   клоны в очереди и плане больше не копируют MTU;
 - `pipeline.delivery.dropped` считает брошенную очередь при закрытом handle;
   busy-loop после успешного close устранён.
-
-Minor'ы M8 закрыты: TFO SYN+payload не удерживается; `flushed` считает только
-fail-open флаш; `count_fail_open` учитывает исход после фактической доставки;
-options при disorder остаются на первом выданном сегменте; doc в `mss.rs`
-исправлен; клиентский MSS намеренно не запоминается (см. `flow_table.rs`).
 
 ## Релиз
 

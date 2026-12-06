@@ -3158,7 +3158,7 @@ seqovl = 4
 
 #[test]
 fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
-    const YOUTUBE: [&str; 11] = [
+    const YOUTUBE: [&str; 10] = [
         "youtube.com",
         "www.youtube.com",
         "m.youtube.com",
@@ -3166,7 +3166,6 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
         "*.googlevideo.com",
         "yt3.ggpht.com",
         "yt3.googleusercontent.com",
-        "*.googleusercontent.com",
         "*.youtube.com",
         "*.ytimg.com",
         "*.ggpht.com",
@@ -3366,7 +3365,7 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
     // added here together with its expected profile.
     assert_eq!(
         bundle.domains.len(),
-        31,
+        30,
         "config/domains.toml must keep exactly the pinned set of rules, got {}",
         bundle.domains.len()
     );

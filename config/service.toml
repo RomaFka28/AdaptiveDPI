@@ -53,7 +53,7 @@ ports = [80, 443]
 # имён в нижнем регистре.
 # [dns_pin]
 # enabled = true
-# hosts = ["yt3.ggpht.com", "yt3.googleusercontent.com"]
+# hosts = ["yt3.ggpht.com"]
 
 [queue]
 # Длина очереди WinDivert фиксируется при открытии адаптера: изменение
