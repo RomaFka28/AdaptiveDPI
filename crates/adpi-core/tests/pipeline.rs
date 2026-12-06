@@ -1797,9 +1797,9 @@ fn trailing_dot_fqdn_still_beats_the_resolver_cache() {
 
 /// Копирует пакет на другой клиентский порт, сохраняя остальной пятикортеж.
 fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
-    packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
-    adpi_packet::fix_ipv4_checksum(&mut packet.bytes).expect("valid IPv4 header");
-    adpi_packet::fix_tcp_checksum(&mut packet.bytes).expect("valid TCP segment");
+    packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
+    adpi_packet::fix_ipv4_checksum(packet.bytes_mut()).expect("valid IPv4 header");
+    adpi_packet::fix_tcp_checksum(packet.bytes_mut()).expect("valid TCP segment");
     packet
 }
 
@@ -2247,7 +2247,8 @@ fn server_syn_ack(mss: u16) -> PacketRecord {
         b"",
         &[2, 4, (mss >> 8) as u8, mss as u8],
     )
-    .bytes;
+    .bytes()
+    .to_vec();
     let (src_ip, dst_ip) = (bytes[12..16].to_vec(), bytes[16..20].to_vec());
     bytes[12..16].copy_from_slice(&dst_ip);
     bytes[16..20].copy_from_slice(&src_ip);
@@ -2944,10 +2945,10 @@ fn segmented_client_hello_with_trailing_record_is_counted_and_unchanged() {
 fn tune_tcp(mut packet: PacketRecord, ack: u32, window: u16) -> PacketRecord {
     let view = PacketView::parse(&packet.bytes, &packet.addr).unwrap();
     let start = usize::from(view.ipv4().header_len);
-    packet.bytes[start + 8..start + 12].copy_from_slice(&ack.to_be_bytes());
-    packet.bytes[start + 14..start + 16].copy_from_slice(&window.to_be_bytes());
-    adpi_packet::fix_ipv4_checksum(&mut packet.bytes).unwrap();
-    adpi_packet::fix_tcp_checksum(&mut packet.bytes).unwrap();
+    packet.bytes_mut()[start + 8..start + 12].copy_from_slice(&ack.to_be_bytes());
+    packet.bytes_mut()[start + 14..start + 16].copy_from_slice(&window.to_be_bytes());
+    adpi_packet::fix_ipv4_checksum(packet.bytes_mut()).unwrap();
+    adpi_packet::fix_tcp_checksum(packet.bytes_mut()).unwrap();
     packet
 }
 
@@ -4199,12 +4200,12 @@ fn a_mismatched_ip_decision_key_fails_open_without_outcome() {
 /// Builds a SYN-ACK from the server with the given TCP option area.
 fn inbound_syn_ack(seq: u32, options: &[u8]) -> PacketRecord {
     let mut packet = tcp_packet_with_options(generate::HTTPS_PORT, seq, 0x12, b"", options);
-    packet.bytes[12..16].copy_from_slice(&generate::SERVER_IP);
-    packet.bytes[16..20].copy_from_slice(&generate::CLIENT_IP);
-    packet.bytes[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
-    packet.bytes[22..24].copy_from_slice(&generate::CLIENT_PORT.to_be_bytes());
-    fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
-    fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.bytes_mut()[12..16].copy_from_slice(&generate::SERVER_IP);
+    packet.bytes_mut()[16..20].copy_from_slice(&generate::CLIENT_IP);
+    packet.bytes_mut()[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
+    packet.bytes_mut()[22..24].copy_from_slice(&generate::CLIENT_PORT.to_be_bytes());
+    fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
     packet.addr = PacketAddr::inbound();
     packet
 }

@@ -1,5 +1,7 @@
 //! Packet bytes and capture metadata exchanged through the packet ports.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// Direction in which a packet was observed.
@@ -177,10 +179,20 @@ impl PacketAddr {
 }
 
 /// One captured packet and the metadata needed to interpret and reinject it.
+///
+/// A packet travels through the pipeline as a clone at every hop: the adapter
+/// queues a copy for loss tracking, the pipeline queues one per pending
+/// delivery, and every strategy plan carries the original. The bytes are
+/// therefore stored behind an Arc: cloning the record shares one buffer, and
+/// the first mutation copies it. Equality stays content-based, so two records
+/// compare equal whenever their bytes and metadata are equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PacketRecord {
     /// Raw IP packet bytes as captured, including the IP header.
-    pub bytes: Vec<u8>,
+    ///
+    /// Shared between clones. Mutate only through bytes_mut, which detaches
+    /// the buffer when it is still shared.
+    pub bytes: Arc<Vec<u8>>,
     /// Capture metadata attached to the bytes.
     pub addr: PacketAddr,
 }
@@ -189,9 +201,23 @@ impl PacketRecord {
     /// Creates a record from packet bytes and capture metadata.
     pub fn new(bytes: impl Into<Vec<u8>>, addr: PacketAddr) -> Self {
         Self {
-            bytes: bytes.into(),
+            bytes: Arc::new(bytes.into()),
             addr,
         }
+    }
+
+    /// Returns the packet bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Returns the packet bytes for mutation.
+    ///
+    /// The buffer is copied only when another record still shares it, so a
+    /// clone never observes a mutation made through this handle.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        Arc::make_mut(&mut self.bytes).as_mut_slice()
     }
 
     /// Returns the packet length in bytes.
@@ -204,5 +230,43 @@ impl PacketRecord {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_shares_bytes_until_one_side_mutates() {
+        let original = PacketRecord::new(vec![1, 2, 3, 4], PacketAddr::outbound());
+        let mut clone = original.clone();
+
+        assert!(
+            Arc::ptr_eq(&original.bytes, &clone.bytes),
+            "a clone must share the captured buffer, not copy it"
+        );
+        assert_eq!(clone.bytes(), &[1, 2, 3, 4]);
+
+        clone.bytes_mut()[0] = 9;
+
+        assert!(
+            !Arc::ptr_eq(&original.bytes, &clone.bytes),
+            "mutation must detach the shared buffer"
+        );
+        assert_eq!(original.bytes(), &[1, 2, 3, 4]);
+        assert_eq!(clone.bytes(), &[9, 2, 3, 4]);
+        assert_ne!(original, clone);
+    }
+
+    #[test]
+    fn equality_compares_bytes_not_storage() {
+        let left = PacketRecord::new(vec![0x45, 0x00, 0x00, 0x14], PacketAddr::outbound());
+        let right = PacketRecord::new(vec![0x45, 0x00, 0x00, 0x14], PacketAddr::outbound());
+
+        assert!(!Arc::ptr_eq(&left.bytes, &right.bytes));
+        assert_eq!(left, right);
+        assert_eq!(left.len(), 4);
+        assert!(!left.is_empty());
     }
 }

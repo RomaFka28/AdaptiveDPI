@@ -79,7 +79,7 @@ impl ReplayHandler for StandInPipeline {
 
         let at = find(&packet.bytes, host.as_bytes()).expect("the host token is in the packet");
         let mut mutated = packet.clone();
-        mutated.bytes[at] = b'x';
+        mutated.bytes_mut()[at] = b'x';
         assert_ne!(mutated.bytes, packet.bytes, "mutation must change bytes");
 
         context.metrics().increment("stand_in.injections", 1);
@@ -129,7 +129,7 @@ impl ReplayHandler for ForwardWithMutation {
         context: &mut ReplayContext<'_>,
     ) -> ReplayDisposition {
         let mut mutated = packet.clone();
-        mutated.bytes[0] ^= 0xff;
+        mutated.bytes_mut()[0] ^= 0xff;
         context
             .inject(&mutated)
             .expect("the clean sink accepts the write");
@@ -161,9 +161,9 @@ impl ReplayHandler for SplitEmission {
     ) -> ReplayDisposition {
         let mut first = packet.clone();
         let last = first.bytes.len() - 1;
-        first.bytes[last] ^= 0x01;
+        first.bytes_mut()[last] ^= 0x01;
         let mut second = packet.clone();
-        second.bytes[last] ^= 0x02;
+        second.bytes_mut()[last] ^= 0x02;
         context
             .inject(&first)
             .expect("the clean sink accepts the first output");
@@ -184,7 +184,7 @@ impl ReplayHandler for DroppedWithEgress {
         context: &mut ReplayContext<'_>,
     ) -> ReplayDisposition {
         let mut mutated = packet.clone();
-        mutated.bytes[0] ^= 0xff;
+        mutated.bytes_mut()[0] ^= 0xff;
         context
             .inject(&mutated)
             .expect("the clean sink accepts the write");
@@ -203,7 +203,7 @@ impl ReplayHandler for InjectOrForward {
         context: &mut ReplayContext<'_>,
     ) -> ReplayDisposition {
         let mut mutated = packet.clone();
-        mutated.bytes[0] ^= 0xff;
+        mutated.bytes_mut()[0] ^= 0xff;
         match context.inject(&mutated) {
             Ok(()) => ReplayDisposition::Injected,
             Err(_) => ReplayDisposition::Forwarded,

@@ -2683,9 +2683,9 @@ fn failed_close_while_a_swap_waits_reports_close_failed() {
 
 /// Rewrites the TCP source port and repairs both checksums.
 fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
-    packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
-    adpi_packet::fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
-    adpi_packet::fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
+    adpi_packet::fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    adpi_packet::fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
     packet
 }
 

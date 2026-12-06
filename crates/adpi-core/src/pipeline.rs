@@ -3580,9 +3580,9 @@ mod tests {
     mod generate;
 
     fn with_source_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
-        packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
-        fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
-        fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+        packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
+        fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+        fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
         packet
     }
 
@@ -3596,9 +3596,9 @@ mod tests {
             packet.bytes[27],
         ]);
         let mut syn = generate::tcp_packet(destination_port, seq.wrapping_sub(1), 0x02, b"");
-        syn.bytes[20..22].copy_from_slice(&source_port.to_be_bytes());
-        fix_ipv4_checksum(&mut syn.bytes).expect("IPv4 checksum");
-        fix_tcp_checksum(&mut syn.bytes).expect("TCP checksum");
+        syn.bytes_mut()[20..22].copy_from_slice(&source_port.to_be_bytes());
+        fix_ipv4_checksum(syn.bytes_mut()).expect("IPv4 checksum");
+        fix_tcp_checksum(syn.bytes_mut()).expect("TCP checksum");
         (syn, packet)
     }
 

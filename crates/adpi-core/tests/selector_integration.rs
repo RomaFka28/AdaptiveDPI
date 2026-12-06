@@ -52,9 +52,9 @@ impl Clock for SharedClock {
 }
 
 fn with_source_port(mut packet: adpi_model::PacketRecord, port: u16) -> adpi_model::PacketRecord {
-    packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
-    adpi_packet::fix_ipv4_checksum(&mut packet.bytes).unwrap();
-    adpi_packet::fix_tcp_checksum(&mut packet.bytes).unwrap();
+    packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
+    adpi_packet::fix_ipv4_checksum(packet.bytes_mut()).unwrap();
+    adpi_packet::fix_tcp_checksum(packet.bytes_mut()).unwrap();
     packet
 }
 
@@ -70,9 +70,9 @@ fn handshake(
         packet.bytes[27],
     ]);
     let mut syn = generate::tcp_packet(destination_port, seq.wrapping_sub(1), 0x02, b"");
-    syn.bytes[20..22].copy_from_slice(&source_port.to_be_bytes());
-    adpi_packet::fix_ipv4_checksum(&mut syn.bytes).unwrap();
-    adpi_packet::fix_tcp_checksum(&mut syn.bytes).unwrap();
+    syn.bytes_mut()[20..22].copy_from_slice(&source_port.to_be_bytes());
+    adpi_packet::fix_ipv4_checksum(syn.bytes_mut()).unwrap();
+    adpi_packet::fix_tcp_checksum(syn.bytes_mut()).unwrap();
     (syn, packet)
 }
 
@@ -863,12 +863,12 @@ fn tls_split_strategy() -> Strategy {
 
 fn inbound_on(client_port: u16, seq: u32, flags: u8, payload: &[u8]) -> PacketRecord {
     let mut packet = generate::tcp_packet(generate::HTTPS_PORT, seq, flags, payload);
-    packet.bytes[12..16].copy_from_slice(&generate::SERVER_IP);
-    packet.bytes[16..20].copy_from_slice(&generate::CLIENT_IP);
-    packet.bytes[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
-    packet.bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
-    fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
-    fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.bytes_mut()[12..16].copy_from_slice(&generate::SERVER_IP);
+    packet.bytes_mut()[16..20].copy_from_slice(&generate::CLIENT_IP);
+    packet.bytes_mut()[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
+    packet.bytes_mut()[22..24].copy_from_slice(&client_port.to_be_bytes());
+    fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
     packet.addr = PacketAddr::inbound();
     packet
 }

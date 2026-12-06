@@ -77,8 +77,8 @@ impl PacketSource for QueueSource {
 fn allowed_packet(index: usize, seq: u32) -> PacketRecord {
     let mut record = generate::http_get(generate::ALLOWED_HOST, seq);
     let source_port = 20_000 + u16::try_from(index / 10).expect("source port fits u16");
-    record.bytes[20..22].copy_from_slice(&source_port.to_be_bytes());
-    fix_tcp_checksum(&mut record.bytes).expect("fixture TCP segment is valid");
+    record.bytes_mut()[20..22].copy_from_slice(&source_port.to_be_bytes());
+    fix_tcp_checksum(record.bytes_mut()).expect("fixture TCP segment is valid");
     record
 }
 
@@ -86,9 +86,9 @@ fn allowed_packet(index: usize, seq: u32) -> PacketRecord {
 fn syn_packet(index: usize, seq: u32) -> PacketRecord {
     let mut record = generate::tcp_packet(80, seq.wrapping_sub(1), 0x02, b"");
     let source_port = 20_000 + u16::try_from(index / 10).expect("source port fits u16");
-    record.bytes[20..22].copy_from_slice(&source_port.to_be_bytes());
-    fix_ipv4_checksum(&mut record.bytes).expect("fixture IPv4 header is valid");
-    fix_tcp_checksum(&mut record.bytes).expect("fixture TCP segment is valid");
+    record.bytes_mut()[20..22].copy_from_slice(&source_port.to_be_bytes());
+    fix_ipv4_checksum(record.bytes_mut()).expect("fixture IPv4 header is valid");
+    fix_tcp_checksum(record.bytes_mut()).expect("fixture TCP segment is valid");
     record
 }
 

@@ -324,7 +324,7 @@ fn direct_leaves_bytes_unchanged() {
 
     let plan = direct().apply(&view);
 
-    assert_eq!(plan.original.bytes, bytes);
+    assert_eq!(plan.original.bytes(), bytes.as_slice());
     assert_eq!(plan.outputs.len(), 1);
     assert_eq!(plan.outputs[0].bytes, bytes);
     assert_eq!(plan.outputs[0].kind, OutPacketKind::Original);
@@ -345,7 +345,7 @@ fn tls_record_split_returns_two_contiguous_outputs() {
     assert_eq!(plan.outputs.len(), 2);
     assert!(plan.fake_packets.is_empty());
     assert_eq!(plan.seq_delta, 0);
-    assert_eq!(plan.original.bytes, bytes);
+    assert_eq!(plan.original.bytes(), bytes.as_slice());
 
     let first = &plan.outputs[0];
     let second = &plan.outputs[1];
@@ -841,7 +841,8 @@ fn every_strategy_returns_a_valid_plan() {
             strategy.id
         );
         assert_eq!(
-            plan.original.bytes, bytes,
+            plan.original.bytes(),
+            bytes.as_slice(),
             "{} must retain the original",
             strategy.id
         );
@@ -1079,7 +1080,7 @@ fn malformed_bytes_fail_open_without_drop() {
         assert!(plan.is_fail_open(), "{} must fail open", strategy.id);
         assert_eq!(plan.outputs.len(), 1);
         assert_eq!(plan.outputs[0].bytes, malformed);
-        assert_eq!(plan.original.bytes, malformed);
+        assert_eq!(plan.original.bytes(), &malformed[..]);
     }
 
     let ipv6 = [0x60_u8; 40];
@@ -2244,7 +2245,7 @@ fn composite_fails_open_without_dropping_the_original() {
         let plan = composite.apply_bytes(bytes, &addr);
         assert!(plan.is_fail_open(), "malformed input must fail open");
         assert_eq!(plan.outputs[0].bytes, bytes);
-        assert_eq!(plan.original.bytes, bytes);
+        assert_eq!(plan.original.bytes(), bytes);
     }
 
     let http = tcp_packet(b"GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n");

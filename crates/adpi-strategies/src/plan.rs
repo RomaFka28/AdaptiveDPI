@@ -85,7 +85,7 @@ impl TransformPlan {
         self.fake_packets.is_empty()
             && self.outputs.len() == 1
             && self.outputs[0].kind == OutPacketKind::Original
-            && self.outputs[0].bytes == self.original.bytes
+            && self.outputs[0].bytes.as_slice() == self.original.bytes()
     }
 }
 

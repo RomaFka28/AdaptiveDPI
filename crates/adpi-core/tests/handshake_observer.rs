@@ -197,12 +197,12 @@ fn server_hello_payload() -> Vec<u8> {
 
 fn inbound_packet_on(client_port: u16, seq: u32, flags: u8, payload: &[u8]) -> PacketRecord {
     let mut packet = generate::tcp_packet(generate::HTTPS_PORT, seq, flags, payload);
-    packet.bytes[12..16].copy_from_slice(&generate::SERVER_IP);
-    packet.bytes[16..20].copy_from_slice(&generate::CLIENT_IP);
-    packet.bytes[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
-    packet.bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
-    fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
-    fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.bytes_mut()[12..16].copy_from_slice(&generate::SERVER_IP);
+    packet.bytes_mut()[16..20].copy_from_slice(&generate::CLIENT_IP);
+    packet.bytes_mut()[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
+    packet.bytes_mut()[22..24].copy_from_slice(&client_port.to_be_bytes());
+    fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
     packet.addr = PacketAddr::inbound();
     packet
 }
@@ -212,9 +212,9 @@ fn inbound_packet(seq: u32, flags: u8, payload: &[u8]) -> PacketRecord {
 }
 
 fn with_client_port(mut packet: PacketRecord, port: u16) -> PacketRecord {
-    packet.bytes[20..22].copy_from_slice(&port.to_be_bytes());
-    fix_ipv4_checksum(&mut packet.bytes).expect("IPv4 checksum");
-    fix_tcp_checksum(&mut packet.bytes).expect("TCP checksum");
+    packet.bytes_mut()[20..22].copy_from_slice(&port.to_be_bytes());
+    fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
     packet
 }
 

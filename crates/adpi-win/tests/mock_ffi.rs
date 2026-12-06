@@ -540,7 +540,7 @@ fn open_configures_handle_then_recv_send_and_idempotent_close() {
     let captured = PacketSource::recv(&mut source)
         .expect("recv")
         .expect("one packet");
-    assert_eq!(captured.bytes, packet);
+    assert_eq!(captured.bytes(), packet.as_slice());
     assert_eq!(captured.addr.direction, PacketDirection::Outbound);
     assert_eq!(captured.addr.if_idx, 7);
     assert_eq!(captured.addr.timestamp, 11);
@@ -670,7 +670,7 @@ fn impostor_and_loopback_packets_are_reinjected_direct() {
     let config = ServiceConfig::default();
     let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
     let packet = source.recv().expect("recv").expect("real packet");
-    assert_eq!(packet.bytes, real);
+    assert_eq!(packet.bytes(), real.as_slice());
 
     let stats = source.stats();
     assert_eq!(stats.captured, 3);
@@ -723,7 +723,7 @@ fn inbound_packets_reach_the_pipeline_without_adapter_direct_send() {
     let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
     let captured = source.recv().expect("recv").expect("inbound packet");
 
-    assert_eq!(captured.bytes, packet);
+    assert_eq!(captured.bytes(), packet.as_slice());
     assert_eq!(captured.addr.direction, PacketDirection::Inbound);
     let stats = source.stats();
     assert_eq!(stats.captured, 1);
@@ -761,7 +761,7 @@ fn close_reinjects_an_in_flight_inbound_packet_instead_of_dropping_it() {
     let config = ServiceConfig::default();
     let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
     let captured = source.recv().expect("recv").expect("inbound packet");
-    assert_eq!(captured.bytes, packet);
+    assert_eq!(captured.bytes(), packet.as_slice());
     assert_eq!(captured.addr.direction, PacketDirection::Inbound);
 
     // The packet is still in flight: the pipeline has not sent it yet. Close
@@ -806,7 +806,7 @@ fn queue_limit_reinjects_the_overflow_packet_direct() {
     let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
 
     let held = source.recv().expect("recv").expect("first packet");
-    assert_eq!(held.bytes, first);
+    assert_eq!(held.bytes(), first.as_slice());
 
     // Второй пакет не помещается в очередь in-flight и уходит direct, после
     // чего mock сообщает, что пакетов больше нет.
@@ -885,7 +885,7 @@ fn overflow_direct_is_not_a_queue_drop_with_opt_in_metrics() {
             .expect("open");
 
     let held = source.recv().expect("recv").expect("first packet");
-    assert_eq!(held.bytes, first);
+    assert_eq!(held.bytes(), first.as_slice());
     assert_eq!(
         source.recv(),
         Err(DivertError::Recv {
@@ -930,7 +930,7 @@ fn a_failed_overflow_direct_send_counts_one_queue_drop() {
             .expect("open");
 
     let held = source.recv().expect("recv").expect("first packet");
-    assert_eq!(held.bytes, first);
+    assert_eq!(held.bytes(), first.as_slice());
     assert_eq!(
         source.recv(),
         Err(DivertError::Recv {
@@ -1012,7 +1012,7 @@ fn send_failure_falls_back_to_the_original_packet() {
     let captured = source.recv().expect("recv").expect("packet");
 
     let mut modified = captured.clone();
-    modified.bytes[40] ^= 0xff;
+    modified.bytes_mut()[40] ^= 0xff;
 
     let mut sink = source.sink();
     sink.send_with_fallback(&captured, &modified)
@@ -1021,8 +1021,8 @@ fn send_failure_falls_back_to_the_original_packet() {
     let state = mock();
     let attempts = sends(&state.events);
     assert_eq!(attempts.len(), 2, "failed attempt plus original");
-    assert_eq!(attempts[0].bytes, modified.bytes);
-    assert_eq!(attempts[1].bytes, original);
+    assert_eq!(attempts[0].bytes.as_slice(), modified.bytes());
+    assert_eq!(attempts[1].bytes.as_slice(), original.as_slice());
     assert_eq!(source.stats().sent, 1);
     assert!(source.is_open(), "one failure must not trip the watchdog");
 }

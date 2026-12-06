@@ -223,8 +223,8 @@ fn pending_packets_are_reinjected_before_shutdown_and_close() {
     let mut source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
     let held_first = source.recv().expect("recv").expect("first");
     let held_second = source.recv().expect("recv").expect("second");
-    assert_eq!(held_first.bytes, first);
-    assert_eq!(held_second.bytes, second);
+    assert_eq!(held_first.bytes(), first.as_slice());
+    assert_eq!(held_second.bytes(), second.as_slice());
 
     source.close();
 
@@ -1550,7 +1550,7 @@ fn recv_returning_after_the_close_timeout_finishes_the_close() {
     }
     let mut receiver = source;
     let first = receiver.recv().expect("recv").expect("held packet");
-    assert_eq!(first.bytes, held);
+    assert_eq!(first.bytes(), held.as_slice());
 
     {
         let mut state = late_state();

@@ -358,7 +358,7 @@ fn a_datagram_without_a_quic_initial_stays_direct() {
     // A structurally valid Initial whose ciphertext was altered must fail
     // authentication and keep the original only.
     let mut tampered = quic_capture("blocked.example");
-    tampered.bytes[200] ^= 0x80;
+    tampered.bytes_mut()[200] ^= 0x80;
     let tampered_original = tampered.clone();
     let (mut pipeline, metrics) = pipeline_with(
         quic_config("blocked.example", 3, 2),
