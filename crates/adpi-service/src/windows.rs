@@ -250,6 +250,8 @@ impl WindowsLifecycle {
                 .with_log_dir(adpi_win::audit::default_log_directory()),
         );
         let metrics = app.metrics();
+        let dns_pin = bundle.service.dns_pin.clone();
+        let pin_app = Arc::clone(&app);
         self.start_bound_with_data_path(
             app,
             server,
@@ -261,6 +263,7 @@ impl WindowsLifecycle {
                 };
                 let path = production::start(config, metrics)
                     .map_err(|error| format!("data path: {error}"))?;
+                report_dns_pin(&pin_app, &dns_pin);
                 Ok(Some((
                     Box::new(path) as Box<dyn DataPathOwner>,
                     Some(bundle_version),
@@ -340,6 +343,7 @@ impl WindowsLifecycle {
         // pause/resume, and both transitions fail.
         if let Err(error) = app.service_start() {
             let cleanup = app.service_stop();
+            clear_dns_pin(&app);
             return Err(match cleanup {
                 Ok(()) => format!("service state: {error}"),
                 Err(cleanup) => format!("service state: {error}; {cleanup}"),
@@ -388,6 +392,7 @@ impl WindowsLifecycle {
                 // error is reported: a failed transport must not leave capture
                 // running behind a Stopped service.
                 let cleanup = app.service_stop();
+                clear_dns_pin(&app);
                 let mut message = format!("IPC server thread failed: {error}");
                 if let Err(cleanup) = cleanup {
                     message.push_str(&format!("; {cleanup}"));
@@ -395,6 +400,82 @@ impl WindowsLifecycle {
                 Err(message)
             }
         }
+    }
+}
+
+/// Applies the opt-in hosts pin and records the outcome.
+///
+/// A pin failure never fails the service start: the packet path already works
+/// and the hosts block is an independent repair.
+fn report_dns_pin(app: &Arc<ServiceApp>, config: &adpi_config::DnsPinConfig) {
+    let outcome = match crate::dns_pin::apply(config) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            app.record(format!("dns pin skipped: {error}"));
+            return;
+        }
+    };
+    app.record(format!(
+        "dns pin: checked {} host(s), pinned {}, failed {}, block {}",
+        outcome.checked,
+        outcome.pinned,
+        outcome.failed,
+        if outcome.changed {
+            "updated"
+        } else {
+            "unchanged"
+        }
+    ));
+    if outcome.failed == 0 {
+        return;
+    }
+    // The first start after an install can race WinHTTP proxy discovery: the
+    // DoH lookup then times out and the name stays unpinned until the next
+    // restart. Retry in the background while the service stays up; the
+    // shutdown signal ends the thread without writing after a stop.
+    let app = Arc::clone(app);
+    let log_app = Arc::clone(&app);
+    let config = config.clone();
+    let shutdown = app.shutdown_signal();
+    let spawned = std::thread::Builder::new()
+        .name("adpi-dns-pin".to_owned())
+        .spawn(move || {
+            for delay in [10_u64, 45] {
+                if shutdown.wait_timeout(std::time::Duration::from_secs(delay)) {
+                    return;
+                }
+                match crate::dns_pin::apply(&config) {
+                    Ok(outcome) => {
+                        app.record(format!(
+                            "dns pin retry: checked {}, pinned {}, failed {}, block {}",
+                            outcome.checked,
+                            outcome.pinned,
+                            outcome.failed,
+                            if outcome.changed {
+                                "updated"
+                            } else {
+                                "unchanged"
+                            }
+                        ));
+                        if outcome.failed == 0 {
+                            return;
+                        }
+                    }
+                    Err(error) => app.record(format!("dns pin retry failed: {error}")),
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        log_app.record(format!("dns pin retry thread failed: {error}"));
+    }
+}
+
+/// Removes the hosts block so a stopped service leaves the file as it found it.
+fn clear_dns_pin(app: &Arc<ServiceApp>) {
+    match crate::dns_pin::clear() {
+        Ok(true) => app.record("dns pin: hosts block removed"),
+        Ok(false) => {}
+        Err(error) => app.record(format!("dns pin: hosts block removal failed: {error}")),
     }
 }
 
@@ -418,6 +499,7 @@ impl Lifecycle for WindowsLifecycle {
         let data_path_error = app.close_data_path();
         self.stop_server();
         let stop_result = app.service_stop();
+        clear_dns_pin(&app);
         if let Some(message) = data_path_error {
             return Err(message);
         }
@@ -435,6 +517,7 @@ impl Lifecycle for WindowsLifecycle {
         let data_path_error = app.close_data_path();
         self.stop_server();
         let shutdown_result = app.service_shutdown();
+        clear_dns_pin(&app);
         if let Some(message) = data_path_error {
             return Err(message);
         }

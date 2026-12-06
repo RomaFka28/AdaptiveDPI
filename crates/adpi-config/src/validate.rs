@@ -11,7 +11,7 @@ use adpi_model::DomainName;
 
 use crate::schema::{
     valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig,
-    StrategyParameters, StrategyStep, UpdateMode, UpdateSource, MVP_TCP_PORTS,
+    StrategyParameters, StrategyStep, UpdateMode, UpdateSource, DNS_PIN_MAX_HOSTS, MVP_TCP_PORTS,
     QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES,
     QUIC_FRAGMENT_UNIT_BYTES, SCHEMA_VERSION, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
 };
@@ -32,6 +32,8 @@ pub enum ValidationCode {
     InvalidQuicConfig,
     /// The opt-in voice section is incomplete or names an invalid value.
     InvalidVoiceConfig,
+    /// The opt-in hosts pin section is incomplete or names an invalid host.
+    InvalidDnsPin,
     /// The service was configured to start automatically.
     UnsafeStartMode,
     /// Automatic strategy switching was requested in configuration.
@@ -173,6 +175,7 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
     }
     validate_quic(service, issues);
     validate_voice(service, issues);
+    validate_dns_pin(service, issues);
     if filter.ports.is_empty() {
         push(
             issues,
@@ -426,6 +429,72 @@ fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valida
             ),
         );
     }
+}
+
+/// The hosts pin section mutates the system hosts file, so an enabled section
+/// must list a small set of plain lower-case DNS names without duplicates.
+fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<ValidationIssue>) {
+    let pin = &service.dns_pin;
+    if !pin.enabled {
+        return;
+    }
+    if pin.hosts.is_empty() {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.hosts",
+            "service.dns_pin.enabled requires at least one host name",
+        );
+        return;
+    }
+    if pin.hosts.len() > DNS_PIN_MAX_HOSTS {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.hosts",
+            format!(
+                "at most {DNS_PIN_MAX_HOSTS} host names are accepted, found {}",
+                pin.hosts.len()
+            ),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    for (index, host) in pin.hosts.iter().enumerate() {
+        if !valid_pin_host(host) {
+            push(
+                issues,
+                ValidationCode::InvalidDnsPin,
+                format!("service.dns_pin.hosts[{index}]"),
+                format!("{host:?} is not a plain lower-case DNS name"),
+            );
+        } else if !seen.insert(host.as_str()) {
+            push(
+                issues,
+                ValidationCode::InvalidDnsPin,
+                format!("service.dns_pin.hosts[{index}]"),
+                format!("{host:?} is listed twice"),
+            );
+        }
+    }
+}
+
+/// Accepted shape of one pinned host: lower-case labels of ASCII letters,
+/// digits, hyphen or underscore.
+fn valid_pin_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'-'
+                        || byte == b'_'
+                })
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
 }
 
 /// Voice capture follows the same fail-closed rules as QUIC: every switch and

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use adpi_config::{
     migrate_service_toml, quic_capture_enabled, validate_bundle, ConfigBundle, ConfigError,
     ConfigWarning, RuleAction, StartMode, UpdateMode, UpdateSource, ValidationCode,
-    ValidationError, SCHEMA_VERSION,
+    ValidationError, DNS_PIN_MAX_HOSTS, SCHEMA_VERSION,
 };
 use adpi_model::DomainName;
 
@@ -2016,6 +2016,57 @@ fn voice_section_requires_udp_and_a_complete_fake() {
             "service.voice.fake",
         );
     }
+}
+
+#[test]
+fn dns_pin_requires_hosts_and_plain_names() {
+    let valid = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\n");
+    validate_bundle(&bundle_with_service(&valid)).expect("dns pin config must validate");
+
+    let missing = format!("{SERVICE}\n[dns_pin]\nenabled = true\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&missing)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.hosts",
+    );
+
+    let wildcard = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"*.ggpht.com\"]\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&wildcard)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.hosts[0]",
+    );
+
+    let upper = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"YT3.ggpht.com\"]\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&upper)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.hosts[0]",
+    );
+
+    let duplicate =
+        format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"a.example\", \"a.example\"]\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&duplicate)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.hosts[1]",
+    );
+
+    let many: Vec<String> = (0..=DNS_PIN_MAX_HOSTS)
+        .map(|index| format!("\"h{index}.example\""))
+        .collect();
+    let too_many = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [{}]\n",
+        many.join(", ")
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&too_many)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.hosts",
+    );
+
+    let disabled = format!("{SERVICE}\n[dns_pin]\nenabled = false\n");
+    validate_bundle(&bundle_with_service(&disabled)).expect("a disabled pin needs no hosts");
 }
 
 #[test]

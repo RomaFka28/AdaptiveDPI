@@ -267,7 +267,13 @@ impl ServiceCommandRunner for WindowsServiceRunner {
         // Uninstall does not need the package or verifier: the record drives
         // which files are removed.
         let host = adpi_win::WindowsInstallerHost::new()?;
-        adpi_win::Installer::new(&host).uninstall(&options)
+        let report = adpi_win::Installer::new(&host).uninstall(&options)?;
+        // The service removes the block on a clean stop; an installation taken
+        // out without one must not leave a stale mapping behind.
+        if let Err(error) = adpi_win::hosts_pin::clear() {
+            eprintln!("dns pin: hosts block removal failed: {error}");
+        }
+        Ok(report)
     }
 }
 

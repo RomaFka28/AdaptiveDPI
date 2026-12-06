@@ -53,6 +53,12 @@ pub struct ServiceConfig {
     /// without voice support can still read one written here.
     #[serde(default, skip_serializing_if = "voice_is_default")]
     pub voice: VoiceConfig,
+    /// Opt-in hosts pin for names the provider's resolver hijacks.
+    ///
+    /// A default section is omitted from persisted snapshots, so a build
+    /// without hosts pinning can still read one written here.
+    #[serde(default, skip_serializing_if = "dns_pin_is_default")]
+    pub dns_pin: DnsPinConfig,
     /// Capture queue sizing.
     #[serde(default)]
     pub queue: QueueConfig,
@@ -71,6 +77,7 @@ impl Default for ServiceConfig {
             filter: FilterConfig::default(),
             quic: QuicConfig::default(),
             voice: VoiceConfig::default(),
+            dns_pin: DnsPinConfig::default(),
             queue: QueueConfig::default(),
             limits: LimitsConfig::default(),
             breaker: BreakerConfig::default(),
@@ -86,6 +93,11 @@ fn quic_is_default(quic: &QuicConfig) -> bool {
 /// Returns true when the voice section holds no operator settings.
 fn voice_is_default(voice: &VoiceConfig) -> bool {
     !voice.enabled && voice.fake.is_none()
+}
+
+/// Returns true when the hosts pin section holds no operator settings.
+fn dns_pin_is_default(pin: &DnsPinConfig) -> bool {
+    !pin.enabled && pin.hosts.is_empty()
 }
 
 /// Packet capture filter.
@@ -253,6 +265,26 @@ pub const VOICE_FAKE_MAX_TTL: u32 = 255;
 
 /// Maximum accepted number of fake voice datagrams.
 pub const VOICE_FAKE_MAX_REPEATS: u32 = 8;
+
+/// Opt-in hosts pin for names answered by the provider instead of the site.
+///
+/// The section is absent from the shipped document: pinning rewrites one
+/// marked block in the system hosts file, so it stays an explicit choice. The
+/// service resolves every listed name through the pinned DoH endpoint and
+/// pins only the names whose system answer differs from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsPinConfig {
+    /// Whether the service maintains the hosts block while it runs.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Host names to check against DoH and pin when they differ.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+}
+
+/// Maximum accepted number of pinned host names.
+pub const DNS_PIN_MAX_HOSTS: usize = 8;
 
 /// Returns true only when voice capture and the fake profile are fully enabled.
 ///

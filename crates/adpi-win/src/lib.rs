@@ -47,6 +47,8 @@ pub mod doh;
 #[allow(unsafe_code)]
 pub mod eventlog;
 pub mod filter;
+#[allow(unsafe_code)]
+pub mod hosts_pin;
 pub mod installer;
 #[cfg(windows)]
 #[allow(unsafe_code)]

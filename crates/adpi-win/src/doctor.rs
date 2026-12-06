@@ -1015,7 +1015,8 @@ fn validation_problems(issues: &[ValidationIssue]) -> Vec<ConfigProblem> {
             ValidationCode::ThresholdOutOfRange => ConfigProblem::ThresholdOutOfRange,
             ValidationCode::InvalidFilter
             | ValidationCode::InvalidQuicConfig
-            | ValidationCode::InvalidVoiceConfig => ConfigProblem::InvalidFilter,
+            | ValidationCode::InvalidVoiceConfig
+            | ValidationCode::InvalidDnsPin => ConfigProblem::InvalidFilter,
             ValidationCode::UnsafeTransport => ConfigProblem::UnsafeTransport,
             ValidationCode::UnsafeStartMode => ConfigProblem::UnsafeStartMode,
             ValidationCode::UnsafeAutoSwitch => ConfigProblem::UnsafeAutoSwitch,
