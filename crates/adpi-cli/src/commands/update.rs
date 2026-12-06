@@ -125,9 +125,19 @@ pub const UPDATE_TOKEN_ENV: &str = "ADPI_UPDATE_TOKEN";
 /// before the Windows transport is entered, so a foreign or malformed URL is
 /// refused without creating a socket. An optional bearer token is sent only to
 /// api.github.com, which keeps a private repository's releases readable.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct WinHttpReleaseTransport {
     token: Option<String>,
+}
+
+/// Debug output never prints the bearer token: a stray log line or panic
+/// payload would otherwise leak it into the service log.
+impl std::fmt::Debug for WinHttpReleaseTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinHttpReleaseTransport")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl WinHttpReleaseTransport {
