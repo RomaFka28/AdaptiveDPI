@@ -38,7 +38,8 @@
 //! wall clock исключают fallback: явный адрес важнее кэша, а без времени
 //! свежесть записи неизвестна.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -866,6 +867,13 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     pending_delivery: VecDeque<PendingDelivery>,
     /// Суммарный payload-объём удержанных потоков.
     held_bytes: usize,
+    /// Число потоков с активным удержанием первого полёта.
+    held_count: usize,
+    /// Дедлайны удержаний в порядке возрастания (время, затем ключ).
+    ///
+    /// Устаревшие записи — снятое удержание или заменённый дедлайн —
+    /// отбрасываются при чтении вершины; счётчик не зависит от их числа.
+    held_deadlines: BinaryHeap<Reverse<(Duration, FlowKey)>>,
     /// Bounded CRYPTO reassembly for opt-in QUIC Initials, keyed by flow.
     quic_flows: HashMap<FlowKey, QuicReassembly>,
     /// Последний фоновый проход timeout-проверки.
@@ -931,6 +939,8 @@ where
             segmented_client_hellos: HashMap::new(),
             pending_delivery: VecDeque::new(),
             held_bytes: 0,
+            held_count: 0,
+            held_deadlines: BinaryHeap::new(),
             quic_flows: HashMap::new(),
             last_handshake_reap: None,
             last_maintenance_prune: None,
@@ -987,6 +997,8 @@ where
             segmented_client_hellos: self.segmented_client_hellos,
             pending_delivery: self.pending_delivery,
             held_bytes: self.held_bytes,
+            held_count: self.held_count,
+            held_deadlines: self.held_deadlines,
             quic_flows: self.quic_flows,
             last_handshake_reap: self.last_handshake_reap,
             last_maintenance_prune: self.last_maintenance_prune,
@@ -1359,6 +1371,9 @@ where
     fn take_segmented(&mut self, flow: &FlowKey) -> Option<SegmentedClientHello> {
         let state = self.segmented_client_hellos.remove(flow)?;
         self.held_bytes = self.held_bytes.saturating_sub(state.held_payload_len());
+        if state.held.is_some() {
+            self.held_count = self.held_count.saturating_sub(1);
+        }
         Some(state)
     }
 
@@ -1411,9 +1426,7 @@ where
 
     /// Возвращает true, если хотя бы один поток удерживает первый полёт.
     fn has_held_flows(&self) -> bool {
-        self.segmented_client_hellos
-            .values()
-            .any(|state| state.held.is_some())
+        self.held_count > 0
     }
 
     /// Учитывает добавленные в удержание байты и сразу применяет глобальный
@@ -1443,22 +1456,53 @@ where
             .map(|held| held.started.saturating_add(HELD_CLIENT_HELLO_TIMEOUT))
     }
 
+    /// Регистрирует начало удержания в счётчике и индексе дедлайнов.
+    fn track_hold(&mut self, flow: FlowKey, started: Duration) {
+        self.held_count += 1;
+        self.note_hold_deadline(flow, started.saturating_add(HELD_CLIENT_HELLO_TIMEOUT));
+    }
+
+    /// Добавляет дедлайн удержания. При продлении дедлайна предыдущая запись
+    /// остаётся в куче, но становится устаревшей и отбрасывается при чтении.
+    fn note_hold_deadline(&mut self, flow: FlowKey, deadline: Duration) {
+        self.held_deadlines.push(Reverse((deadline, flow)));
+    }
+
+    /// Возвращает самый старый активный hold: сначала дедлайн, затем ключ.
+    ///
+    /// При фиксированном таймауте этот порядок совпадает с порядком времени
+    /// первого удержания. Устаревшие записи сверху кучи отбрасываются; живая
+    /// вершина остаётся в куче, чтобы повторный вызов вернул тот же поток.
+    fn oldest_held(&mut self) -> Option<FlowKey> {
+        loop {
+            let top = self.held_deadlines.peek().map(|Reverse(entry)| *entry);
+            let (deadline, flow) = top?;
+            if self.held_deadline(&flow) == Some(deadline) {
+                return Some(flow);
+            }
+            self.held_deadlines.pop();
+        }
+    }
+
     /// Флашит потоки, у которых истёк 60-мс дедлайн удержания.
     ///
     /// Вызывается периодическим maintenance, поэтому удержание не зависит от
     /// прихода следующего пакета. После флаша поток становится Direct (B13).
+    /// Потоки выходят в порядке дедлайнов; записи снятых или изменённых
+    /// удержаний игнорируются.
     fn flush_expired_held(&mut self, now: Duration) {
-        let expired: Vec<FlowKey> = self
-            .segmented_client_hellos
-            .iter()
-            .filter(|(_, state)| {
-                state.held.as_ref().is_some_and(|held| {
-                    now >= held.started.saturating_add(HELD_CLIENT_HELLO_TIMEOUT)
-                })
-            })
-            .map(|(flow, _)| *flow)
-            .collect();
-        for flow in expired {
+        loop {
+            let top = self.held_deadlines.peek().map(|Reverse(entry)| *entry);
+            let Some((deadline, flow)) = top else {
+                return;
+            };
+            if deadline > now {
+                return;
+            }
+            self.held_deadlines.pop();
+            if self.held_deadline(&flow) != Some(deadline) {
+                continue;
+            }
             let origin = self.flows.lookup(&flow, now).and_then(FlowEntry::origin);
             self.flush_held_flow(&flow);
             self.mark_direct(flow, origin, now);
@@ -1525,6 +1569,7 @@ where
         state.start_hold(packet, payload, flags, now);
         self.held_bytes = self.held_bytes.saturating_add(payload.len());
         self.segmented_client_hellos.insert(*flow, state);
+        self.track_hold(*flow, now);
         self.increment_id(CounterId::ReassemblyHeld, 1);
         let _ = self.evict_held_over_cap(flow, now);
         true
@@ -1555,7 +1600,7 @@ where
     /// уже в FIFO, и вызывающий не должен продолжать классификацию.
     fn evict_held_over_cap(&mut self, current: &FlowKey, now: Duration) -> bool {
         while self.held_bytes > MAX_HELD_BYTES {
-            let oldest = oldest_held(self.segmented_client_hellos.iter());
+            let oldest = self.oldest_held();
             let Some(flow) = oldest else {
                 self.held_bytes = 0;
                 break;
@@ -3425,27 +3470,6 @@ fn rebuild_tcp_payload(
     Some(rebuilt)
 }
 
-/// Выбирает самый старый удерживаемый поток.
-///
-/// Сначала сравнивается first_held_at, затем ключ потока: порядок не зависит
-/// от порядка обхода HashMap и одинаков для любого набора.
-fn oldest_held<'a>(
-    states: impl Iterator<Item = (&'a FlowKey, &'a SegmentedClientHello)>,
-) -> Option<FlowKey> {
-    states
-        .filter(|(_, state)| state.held.is_some())
-        .min_by_key(|(flow, state)| {
-            (
-                state
-                    .held
-                    .as_ref()
-                    .map_or(Duration::ZERO, |held| held.started),
-                **flow,
-            )
-        })
-        .map(|(flow, _)| *flow)
-}
-
 /// Строит выпуск удержанного ClientHello по готовым границам.
 ///
 /// Байты сообщения не меняются: seq = origin + смещение, ACK/window/flags
@@ -3638,36 +3662,181 @@ mod tests {
         payload
     }
 
+    type TestPipeline = Pipeline<
+        FakePacketSource,
+        FakePacketSink,
+        FakeClock,
+        FakeMetrics,
+        InMemoryResolver,
+        DirectController,
+    >;
+
+    fn empty_pipeline() -> TestPipeline {
+        Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        )
+    }
+
+    fn seed_hold(
+        pipeline: &mut TestPipeline,
+        flow: FlowKey,
+        packet: &PacketRecord,
+        payload: &[u8],
+        started: Duration,
+    ) {
+        let mut state = SegmentedClientHello::new(2, Duration::ZERO, started);
+        state.start_hold(packet, payload, 0x18, started);
+        pipeline.segmented_client_hellos.insert(flow, state);
+        pipeline.track_hold(flow, started);
+    }
+
     #[test]
     fn oldest_held_tie_breaks_by_flow_key() {
         let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
-        let mut low = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
-        low.start_hold(&packet, b"x", 0x18, Duration::ZERO);
-        let mut high = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
-        high.start_hold(&packet, b"x", 0x18, Duration::ZERO);
         let low_key = key_with_client_port(100);
         let high_key = key_with_client_port(200);
-        let states = [(high_key, high), (low_key, low)];
-        let oldest = oldest_held(states.iter().map(|(key, state)| (key, state)));
-        assert_eq!(oldest, Some(low_key));
+        let mut pipeline = empty_pipeline();
+        seed_hold(&mut pipeline, high_key, &packet, b"x", Duration::ZERO);
+        seed_hold(&mut pipeline, low_key, &packet, b"x", Duration::ZERO);
+
+        assert_eq!(pipeline.oldest_held(), Some(low_key));
     }
 
     #[test]
     fn oldest_held_prefers_time_over_key() {
         let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"x");
-        let mut newer_small = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
-        newer_small.start_hold(&packet, b"x", 0x18, Duration::from_millis(10));
-        let mut older_large = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
-        older_large.start_hold(&packet, b"x", 0x18, Duration::ZERO);
         let small_key = key_with_client_port(100);
         let large_key = key_with_client_port(200);
-        let states = [(small_key, newer_small), (large_key, older_large)];
-        let oldest = oldest_held(states.iter().map(|(key, state)| (key, state)));
+        let mut pipeline = empty_pipeline();
+        seed_hold(
+            &mut pipeline,
+            small_key,
+            &packet,
+            b"x",
+            Duration::from_millis(10),
+        );
+        seed_hold(&mut pipeline, large_key, &packet, b"x", Duration::ZERO);
+
         assert_eq!(
-            oldest,
+            pipeline.oldest_held(),
             Some(large_key),
             "first_held_at wins even when its key is larger"
         );
+    }
+
+    #[test]
+    fn flush_expired_held_releases_holds_in_deadline_order() {
+        let mut pipeline = empty_pipeline();
+        let first = generate::tcp_packet(TLS_PORT, 1, 0x18, b"first");
+        let middle = generate::tcp_packet(TLS_PORT, 1, 0x18, b"middle");
+        let later = generate::tcp_packet(TLS_PORT, 1, 0x18, b"later");
+        seed_hold(
+            &mut pipeline,
+            key_with_client_port(30_003),
+            &later,
+            b"later",
+            Duration::from_millis(40),
+        );
+        seed_hold(
+            &mut pipeline,
+            key_with_client_port(30_001),
+            &first,
+            b"first",
+            Duration::ZERO,
+        );
+        seed_hold(
+            &mut pipeline,
+            key_with_client_port(30_002),
+            &middle,
+            b"middle",
+            Duration::from_millis(20),
+        );
+        assert!(pipeline.has_held_flows());
+        assert_eq!(pipeline.held_count, 3);
+
+        // Only the 60 ms deadline is due; the other two stay held.
+        pipeline.flush_expired_held(Duration::from_millis(60));
+        assert!(pipeline.has_held_flows());
+        assert_eq!(pipeline.held_count, 2);
+        assert_eq!(pipeline.pending_delivery.len(), 1);
+
+        pipeline.flush_expired_held(Duration::from_millis(100));
+        assert!(!pipeline.has_held_flows());
+        assert_eq!(pipeline.held_count, 0);
+
+        let queued: Vec<Vec<u8>> = pipeline
+            .pending_delivery
+            .iter()
+            .map(|item| match item {
+                PendingDelivery::Original { packet, .. } => packet.bytes.to_vec(),
+                other => panic!("an expired hold must queue an original, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            queued,
+            vec![
+                first.bytes.to_vec(),
+                middle.bytes.to_vec(),
+                later.bytes.to_vec()
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_hold_deadlines_are_ignored() {
+        let mut pipeline = empty_pipeline();
+        let stale = generate::tcp_packet(TLS_PORT, 1, 0x18, b"stale");
+        let live = generate::tcp_packet(TLS_PORT, 1, 0x18, b"live");
+        let stale_key = key_with_client_port(40_001);
+        let live_key = key_with_client_port(40_002);
+        seed_hold(&mut pipeline, stale_key, &stale, b"stale", Duration::ZERO);
+        seed_hold(
+            &mut pipeline,
+            live_key,
+            &live,
+            b"live",
+            Duration::from_millis(20),
+        );
+
+        // The released hold leaves a deadline entry behind.
+        assert!(pipeline.flush_held_flow(&stale_key));
+        assert!(pipeline.has_held_flows());
+        assert_eq!(pipeline.held_count, 1);
+        pipeline.pending_delivery.clear();
+
+        // An extended deadline supersedes the original entry for the live hold.
+        pipeline
+            .segmented_client_hellos
+            .get_mut(&live_key)
+            .expect("live hold")
+            .held
+            .as_mut()
+            .expect("held flight")
+            .started = Duration::from_millis(100);
+        pipeline.note_hold_deadline(live_key, Duration::from_millis(160));
+
+        // Both old entries are due at 80 ms, but neither belongs to a live hold.
+        pipeline.flush_expired_held(Duration::from_millis(80));
+        assert!(pipeline.has_held_flows());
+        assert_eq!(pipeline.held_count, 1);
+        assert!(pipeline.pending_delivery.is_empty());
+        assert!(pipeline.segmented_client_hellos.contains_key(&live_key));
+
+        pipeline.flush_expired_held(Duration::from_millis(160));
+        assert!(!pipeline.has_held_flows());
+        assert_eq!(pipeline.held_count, 0);
+        assert_eq!(pipeline.pending_delivery.len(), 1);
+        match pipeline.pending_delivery.front() {
+            Some(PendingDelivery::Original { packet, .. }) => {
+                assert_eq!(packet.bytes, live.bytes)
+            }
+            other => panic!("the live hold must be released once, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3777,6 +3946,7 @@ mod tests {
         state.start_hold(&packet, b"held", 0x18, Duration::ZERO);
         pipeline.held_bytes = 4;
         pipeline.segmented_client_hellos.insert(key, state);
+        pipeline.track_hold(key, Duration::ZERO);
 
         pipeline.mark_direct(key, Some(2), Duration::ZERO);
 
@@ -3809,6 +3979,7 @@ mod tests {
         state.start_hold(&packet, b"held", 0x18, Duration::ZERO);
         pipeline.held_bytes = 4;
         pipeline.segmented_client_hellos.insert(key, state);
+        pipeline.track_hold(key, Duration::ZERO);
 
         assert!(pipeline.flush_held_flow_fail_open(&key, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED));
         pipeline.count_fail_open_attempt(REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED);
@@ -3915,6 +4086,7 @@ mod tests {
             pipeline
                 .segmented_client_hellos
                 .insert(key_with_client_port(port), state);
+            pipeline.track_hold(key_with_client_port(port), Duration::ZERO);
         }
         pipeline.held_bytes = MAX_HELD_BYTES + 1;
 
