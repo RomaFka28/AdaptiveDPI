@@ -1796,6 +1796,7 @@ kind = "fake"
 fake_host = "www.google.com"
 ttl = 8
 repeats = 6
+badsum = true
 seq_offset = 1000
 
 [[strategies.steps]]
@@ -1827,6 +1828,7 @@ fn typed_fake_and_split_steps_validate() {
     assert_eq!(steps.len(), 2);
     assert_eq!(steps[0].kind, "fake");
     assert_eq!(steps[0].parameters["ttl"].as_integer(), Some(8));
+    assert_eq!(steps[0].parameters["badsum"].as_bool(), Some(true));
     assert_eq!(steps[1].kind, "split");
     assert_eq!(
         steps[1].parameters["split_positions"]

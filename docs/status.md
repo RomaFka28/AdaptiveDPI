@@ -131,6 +131,9 @@ Status/selection отдаёт по каждому домену `strategies[]`: `
   Сдвиг, выводящий границу за payload, оставляет сегмент целым (direct).
 - `ip_id_zero = true` у `tls_fake_sni` обнуляет IPv4 Identification поддельных
   копий; настоящий сегмент и его split-выходы сохраняют исходный ID.
+- `badsum = true` у `tls_fake_sni` портит TCP-контрольную сумму подделки:
+  DPI видит сегмент, получатель отбрасывает его как битый; IP-сумма и реальный
+  сегмент не меняются.
 - `[voice]` включает opt-in обход Discord voice: захват исходящего UDP
   `19294-19344` и `50000-50100`; фейки (QUIC v1 Initial, 6 копий) уходят только
   перед discovery/STUN-пакетом, медиа идёт direct. TTL и IPv4 Identification

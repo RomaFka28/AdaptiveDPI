@@ -2487,3 +2487,29 @@ fn badsum_corrupts_only_the_fake_tcp_checksum() {
         "the real segment is untouched"
     );
 }
+
+#[test]
+fn badsum_uses_the_ipv4_header_length_with_options() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet_with_options(&payload, SEQ, TCP_PSH_ACK, &IP_NOP_OPTIONS, &[]);
+
+    let mut options = fake_options("decoy.example");
+    options.badsum = true;
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+
+    let fake = &plan.fake_packets[0].bytes;
+    let header_len = usize::from(
+        PacketView::parse(fake, &outbound_addr())
+            .expect("fake parses")
+            .ipv4()
+            .header_len,
+    );
+    assert_eq!(header_len, 24, "the fixture carries IPv4 options");
+
+    let expected_tcp = tcp_checksum(fake).expect("tcp segment");
+    assert_ne!(
+        &fake[header_len + 16..header_len + 18],
+        &expected_tcp.to_be_bytes(),
+        "the corrupt checksum must sit after the IPv4 options"
+    );
+}

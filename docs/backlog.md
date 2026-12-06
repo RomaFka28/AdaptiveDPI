@@ -33,8 +33,8 @@
   Остальные видео играют с локального кэша.
 - **Релиз:** updater, подпись и публикация заблокированы до реального ключа,
   custody и owner approval.
-- **Zapret-техники (2026-12-06):** сделаны `ip_id_zero` у fake-копий и
-  offset-позиции `sld+N`/`midsld-N`/`endhost-N`; оба opt-in. Добавлен
+- **Zapret-техники (2026-12-06):** сделаны `ip_id_zero` у fake-копий,
+  `badsum` и offset-позиции `sld+N`/`midsld-N`/`endhost-N`; все opt-in. Добавлен
   opt-in `[voice]` для Discord voice (UDP-фейки), живой прогон в канале
   остаётся. Не начаты `seqovl_pattern` и `hostfakesplit` — сначала живой A/B.
 
