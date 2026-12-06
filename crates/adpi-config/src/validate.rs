@@ -173,6 +173,17 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             "IPv6 is excluded from the MVP",
         );
     }
+    // The narrow inbound predicate is part of the TCP clause, so enabling it
+    // while TCP capture is off would silently do nothing. The MVP switches are
+    // already rejected above; this issue names the inert field itself.
+    if filter.narrow_inbound && (!filter.ipv4 || !filter.tcp) {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.filter.narrow_inbound",
+            "narrow inbound capture requires IPv4 TCP capture",
+        );
+    }
     validate_quic(service, issues);
     validate_voice(service, issues);
     validate_dns_pin(service, issues);
