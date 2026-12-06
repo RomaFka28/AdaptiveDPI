@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
 use std::time::Duration;
 
 use adpi_model::{
@@ -853,10 +854,11 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     /// Exact strategy profile captured for each active flow pin.
     ///
     /// A same-id strategy reconfiguration must not change the transform of a
-    /// flow that is already pinned. The clone keeps the old immutable profile
+    /// flow that is already pinned. The `Arc` keeps the old immutable profile
     /// alive until the pin is released; new flows resolve from the current
-    /// config.
-    pinned_strategies: HashMap<FlowKey, Strategy>,
+    /// config. Capturing and sharing a pin costs one refcount bump, not a
+    /// deep `Strategy` clone.
+    pinned_strategies: HashMap<FlowKey, Arc<Strategy>>,
     /// Strategy ids kept in the registry only because a pin snapshot needs
     /// them. They are removed as soon as the last such pin is released.
     retained_strategies: HashSet<StrategyId>,
@@ -1034,14 +1036,16 @@ where
         config.flow_capacity = startup_flow_capacity;
         config.flow_ttl = startup_flow_ttl;
         let mut retained = HashSet::new();
-        for old in &self.config.strategies {
+        for old in self.config.strategies.iter() {
             let removed = !config.strategies.iter().any(|new| new.id == old.id);
             let pinned = self
                 .pinned_strategies
                 .values()
                 .any(|strategy| strategy.id == old.id);
             if removed && pinned {
-                config.strategies.push(old.clone());
+                // Sharing the profile keeps the pin snapshot alive without a
+                // deep copy; the registry entry is dropped with the last pin.
+                config.strategies.push(Arc::clone(old));
                 retained.insert(old.id.clone());
             }
         }
@@ -2374,11 +2378,12 @@ where
         // An active pin keeps the exact strategy object it captured. A
         // same-id config apply replaces the registry entry but must not change
         // the profile used by this flow; new flows resolve from the new
-        // registry. The strategy is immutable and cloned, never mutated.
+        // registry. The strategy is immutable and shared by `Arc`, never
+        // cloned or mutated.
         let strategy = match self.pinned_strategies.get(&key) {
-            Some(pinned) if pinned.id == strategy_id => pinned.clone(),
+            Some(pinned) if pinned.id == strategy_id => Arc::clone(pinned),
             _ => match self.config.strategy(&strategy_id) {
-                Some(current) => current.clone(),
+                Some(current) => Arc::clone(current),
                 None => {
                     self.increment(METRIC_UNKNOWN_STRATEGY, 1);
                     let held = self.flow_is_holding(&key);
@@ -2391,7 +2396,7 @@ where
                 }
             },
         };
-        self.pinned_strategies.insert(key, strategy.clone());
+        self.pinned_strategies.insert(key, Arc::clone(&strategy));
 
         #[cfg(debug_assertions)]
         let test_transform_panic = std::mem::take(&mut self.test_transform_panic);
@@ -3934,7 +3939,8 @@ mod tests {
 
         fn config(split_at: usize, id: &StrategyId) -> PipelineConfig {
             PipelineConfig {
-                strategies: vec![Strategy::tcp_split(id.clone(), split_at).expect("split profile")],
+                strategies: vec![Strategy::tcp_split(id.clone(), split_at).expect("split profile")]
+                    .into(),
                 ..PipelineConfig::default()
             }
         }
@@ -4041,6 +4047,94 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_flow_keeps_its_old_strategy_arc_across_a_same_id_swap() {
+        use std::collections::BTreeMap;
+
+        use crate::selection::{SelectionPolicy, SelectorController};
+
+        fn config(split_at: usize, id: &StrategyId) -> PipelineConfig {
+            PipelineConfig {
+                strategies: vec![Strategy::tcp_split(id.clone(), split_at).expect("split profile")]
+                    .into(),
+                ..PipelineConfig::default()
+            }
+        }
+
+        let domain = DomainName::parse(generate::ALLOWED_HOST).expect("valid domain");
+        let id = StrategyId::new("split");
+        let mut candidates = BTreeMap::new();
+        candidates.insert(domain, vec![id.clone()]);
+
+        let first = generate::http_get(generate::ALLOWED_HOST, 1);
+        let (first_syn, first_input) = handshake(first);
+        let first_flow = PacketView::parse(&first_input.bytes, &first_input.addr)
+            .expect("parse")
+            .flow_key();
+
+        let mut pipeline = Pipeline::new(
+            config(1, &id),
+            FakePacketSource::new([first_syn, first_input]),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(SelectorController::new(
+            SelectionPolicy::default(),
+            candidates,
+        ));
+
+        assert!(matches!(
+            pipeline.run_next().expect("SYN"),
+            PipelineStep::Forwarded(_)
+        ));
+        assert!(matches!(
+            pipeline.run_next().expect("ClientHello"),
+            PipelineStep::Injected(_)
+        ));
+
+        let old = Arc::clone(
+            pipeline
+                .config
+                .strategy(&id)
+                .expect("the startup strategy is registered"),
+        );
+        let pinned = pipeline
+            .pinned_strategies
+            .get(&first_flow)
+            .expect("the applied flow captured a pin");
+        assert!(
+            Arc::ptr_eq(pinned, &old),
+            "the pin shares the registry profile instead of copying it"
+        );
+
+        pipeline.pending_handshakes.clear();
+        pipeline.flows.remove(&first_flow);
+        pipeline.replace_config(config(10, &id));
+
+        let new = pipeline
+            .config
+            .strategy(&id)
+            .expect("the swap installs the same id");
+        assert!(
+            !Arc::ptr_eq(&old, new),
+            "the same-id swap installs a new profile object"
+        );
+        let pinned = pipeline
+            .pinned_strategies
+            .get(&first_flow)
+            .expect("the pin survives the config swap");
+        assert!(
+            Arc::ptr_eq(pinned, &old),
+            "the pinned flow still sees the old profile object"
+        );
+        assert_eq!(pinned.profile, old.profile);
+
+        pipeline.complete_handshake(&first_flow);
+        assert!(!pipeline.pinned_strategies.contains_key(&first_flow));
+    }
+
+    #[test]
     fn a_removed_strategy_is_retained_only_while_a_pin_references_it() {
         use std::collections::BTreeMap;
 
@@ -4065,7 +4159,7 @@ mod tests {
         let (late_syn, late_input) = handshake(late_flow);
 
         let initial = PipelineConfig {
-            strategies: vec![Strategy::tcp_split(split.clone(), 1).expect("split profile")],
+            strategies: vec![Strategy::tcp_split(split.clone(), 1).expect("split profile")].into(),
             ..PipelineConfig::default()
         };
         let mut pipeline = Pipeline::new(
@@ -4102,7 +4196,7 @@ mod tests {
         pipeline.pending_handshakes.clear();
         pipeline.flows.remove(&first_flow);
         let replacement = PipelineConfig {
-            strategies: vec![Strategy::tcp_split(other, 5).expect("other split profile")],
+            strategies: vec![Strategy::tcp_split(other, 5).expect("other split profile")].into(),
             ..PipelineConfig::default()
         };
         pipeline.replace_config(replacement.clone());

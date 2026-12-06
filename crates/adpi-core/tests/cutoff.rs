@@ -90,7 +90,8 @@ type CutoffPipeline = Pipeline<
 fn config(max_data_packets: u32) -> PipelineConfig {
     PipelineConfig {
         max_data_packets,
-        strategies: vec![Strategy::tcp_split(StrategyId::new("split"), 5).expect("split profile")],
+        strategies: vec![Strategy::tcp_split(StrategyId::new("split"), 5).expect("split profile")]
+            .into(),
         ..PipelineConfig::default()
     }
 }

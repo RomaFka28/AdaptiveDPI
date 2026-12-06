@@ -100,7 +100,7 @@ fn tcp_tail_split(split_at: usize) -> Strategy {
 fn config(strategies: Vec<Strategy>, ttl: Duration) -> PipelineConfig {
     PipelineConfig {
         flow_ttl: ttl,
-        strategies,
+        strategies: strategies.into(),
         ..PipelineConfig::default()
     }
 }

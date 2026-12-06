@@ -56,7 +56,7 @@ proptest! {
         let id = selected.id.clone();
         let mut pipeline = Pipeline::new(
             PipelineConfig {
-                strategies: vec![selected],
+                strategies: vec![selected].into(),
                 ..PipelineConfig::default()
             },
             FakePacketSource::new([syn, input]),
