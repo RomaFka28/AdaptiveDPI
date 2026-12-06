@@ -75,6 +75,9 @@ pub enum ServiceControlError {
     StartTimeout(ServiceState),
     /// Служба не дошла до [`ServiceState::Stopped`] за отведённое время.
     StopTimeout(ServiceState),
+    /// The service object is marked for deletion and disappears once its last
+    /// handle closes. It cannot be queried, stopped or deleted any more.
+    MarkedForDeletion,
     /// The service object stayed registered after a successful delete.
     ///
     /// `DeleteService` only marks the object for deletion; it disappears once
@@ -115,6 +118,9 @@ impl fmt::Display for ServiceControlError {
                     "service did not reach Stopped; current state is {actual:?}"
                 )
             }
+            Self::MarkedForDeletion => f.write_str(
+                "the service is marked for deletion and will disappear when its handles close",
+            ),
             Self::DeleteTimeout => {
                 f.write_str("the service stayed registered after delete; retry the uninstall")
             }

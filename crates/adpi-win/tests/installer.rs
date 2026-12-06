@@ -94,6 +94,8 @@ struct FakeScm {
     pending_delete: Mutex<usize>,
     fail_create: bool,
     fail_stop: bool,
+    /// When set, every query and delete answers `MarkedForDeletion`.
+    marked_for_deletion: Mutex<bool>,
     calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -106,8 +108,13 @@ impl FakeScm {
             pending_delete: Mutex::new(0),
             fail_create: false,
             fail_stop: false,
+            marked_for_deletion: Mutex::new(false),
             calls,
         }
+    }
+
+    fn set_marked_for_deletion(&self, marked: bool) {
+        *self.marked_for_deletion.lock().expect("marked lock") = marked;
     }
 
     fn set_state(&self, state: ServiceState) {
@@ -130,6 +137,9 @@ impl Scm for FakeScm {
 
     fn query(&self) -> Result<ServiceState, ServiceControlError> {
         self.calls.lock().expect("call log").push("query".into());
+        if *self.marked_for_deletion.lock().expect("marked lock") {
+            return Err(ServiceControlError::MarkedForDeletion);
+        }
         let mut pending = self.pending_delete.lock().expect("pending lock");
         if *pending > 0 {
             *pending -= 1;
@@ -179,6 +189,9 @@ impl Scm for FakeScm {
 
     fn delete(&self) -> Result<(), ServiceControlError> {
         self.calls.lock().expect("call log").push("delete".into());
+        if *self.marked_for_deletion.lock().expect("marked lock") {
+            return Err(ServiceControlError::MarkedForDeletion);
+        }
         let mut state = self.state.lock().expect("state lock");
         if *state == ServiceState::NotInstalled {
             return Err(ServiceControlError::NotFound);
@@ -1276,6 +1289,28 @@ fn a_second_uninstall_on_an_absent_install_succeeds() {
     // The single allowed SCM read proves that no service entry survived: a
     // leftover entry is the one artifact an absent install still removes.
     assert_eq!(calls.iter().filter(|call| *call == "query").count(), 1);
+}
+
+#[test]
+fn an_absent_install_accepts_a_marked_for_deletion_entry() {
+    let fixture = Fixture::new("uninstall-marked");
+    let mut host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the first uninstall succeeds");
+    host.clear_calls();
+    host.scm_mut().set_marked_for_deletion(true);
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("an entry that is already being deleted is not a failure");
+
+    let calls = host.calls();
+    assert!(
+        !calls.iter().any(|call| call == "delete"),
+        "nothing can be deleted once the SCM marked the entry: {calls:?}"
+    );
 }
 
 #[test]

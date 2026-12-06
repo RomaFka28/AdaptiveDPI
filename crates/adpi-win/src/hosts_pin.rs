@@ -607,6 +607,14 @@ mod tests {
             "74.125.131.198".parse::<Ipv4Addr>().unwrap()
         );
         assert!(read_pins(&dir.join("missing")).unwrap().is_empty());
+        assert!(matches!(
+            read_pins(&{
+                let broken = dir.join("broken");
+                fs::write(&broken, "# BEGIN AdaptiveDPI DNS pin\n1.1.1.1 a.example\n").unwrap();
+                broken
+            }),
+            Err(HostsPinError::MalformedBlock)
+        ));
         let _ = fs::remove_dir_all(dir);
     }
 

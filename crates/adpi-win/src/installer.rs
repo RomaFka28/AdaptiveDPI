@@ -391,7 +391,10 @@ fn wait_for_service_deleted(scm: &dyn Scm, timeout: Duration) -> Result<(), Serv
     let started = Instant::now();
     loop {
         match scm.query() {
-            Ok(ServiceState::NotInstalled) | Err(ServiceControlError::NotFound) => return Ok(()),
+            Ok(ServiceState::NotInstalled)
+            | Err(ServiceControlError::NotFound | ServiceControlError::MarkedForDeletion) => {
+                return Ok(());
+            }
             Ok(_) => {}
             Err(error) => return Err(error),
         }
@@ -733,15 +736,20 @@ impl<'a> Installer<'a> {
                 }
                 // A missing entry is the desired end state.
                 Err(ServiceControlError::NotFound) => {}
-                // The SCM could not describe the entry: it may be marked for
-                // deletion (it then disappears once its handles close) or the
-                // query itself may be refused. Every install artifact is gone
-                // already, so the uninstall still tries to delete the entry and
-                // does not fail on an SCM the caller cannot repair; a hard
-                // failure here would block reinstalling forever.
-                Err(_) => {
-                    let _ = self.host.scm().delete();
-                }
+                // A marked-for-deletion entry is already gone for the SCM and
+                // disappears once its handles close; nothing can be deleted.
+                Err(ServiceControlError::MarkedForDeletion) => {}
+                // Any other query failure may hide a stuck entry. Deleting it
+                // is still worth one attempt, but a refused delete is reported:
+                // leaving it behind would make the next install fail.
+                Err(_query_error) => match self.host.scm().delete() {
+                    Ok(()) => {
+                        wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
+                    }
+                    Err(ServiceControlError::NotFound | ServiceControlError::MarkedForDeletion) => {
+                    }
+                    Err(delete_error) => return Err(delete_error),
+                },
             }
             return Ok(UninstallReport {
                 install_root,

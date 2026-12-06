@@ -19,7 +19,9 @@ use std::ptr::null_mut;
 use windows_service::service::{Service, ServiceAccess};
 use windows_service::service_manager::ServiceManager;
 use windows_service::Error as ScmError;
-use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+use windows_sys::Win32::Foundation::{
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
+};
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid, SECURITY_MAX_SID_SIZE,
 };
@@ -187,6 +189,9 @@ pub(crate) fn map_scm_error(error: ScmError) -> ServiceControlError {
             Some(code) if code == ERROR_SERVICE_DOES_NOT_EXIST as i32 => {
                 ServiceControlError::NotFound
             }
+            Some(code) if code == ERROR_SERVICE_MARKED_FOR_DELETE as i32 => {
+                ServiceControlError::MarkedForDeletion
+            }
             Some(code) => ServiceControlError::Scm(format!("win32 error {code}: {source}")),
             None => ServiceControlError::Scm(format!("winapi error: {source}")),
         },
@@ -243,6 +248,7 @@ mod tests {
     use windows_service::Error as ScmError;
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+        ERROR_SERVICE_MARKED_FOR_DELETE,
     };
 
     use super::map_scm_error;
@@ -250,6 +256,14 @@ mod tests {
 
     fn winapi_error(code: u32) -> ScmError {
         ScmError::Winapi(io::Error::from_raw_os_error(code as i32))
+    }
+
+    #[test]
+    fn a_marked_for_deletion_service_maps_to_its_own_variant() {
+        assert_eq!(
+            map_scm_error(winapi_error(ERROR_SERVICE_MARKED_FOR_DELETE)),
+            ServiceControlError::MarkedForDeletion
+        );
     }
 
     #[test]

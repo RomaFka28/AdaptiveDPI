@@ -191,6 +191,7 @@ fn error_code(error: &ServiceControlError) -> &'static str {
         ServiceControlError::InvalidState { .. } => "invalid_state",
         ServiceControlError::StartTimeout(_) => "start_timeout",
         ServiceControlError::StopTimeout(_) => "stop_timeout",
+        ServiceControlError::MarkedForDeletion => "marked_for_deletion",
         ServiceControlError::DeleteTimeout => "delete_timeout",
         ServiceControlError::Io(_) => "io",
         ServiceControlError::Scm(_) => "scm",
