@@ -461,6 +461,7 @@ fn dns_verdict(
             let mut doh_addresses: Vec<String> =
                 answer.addresses.iter().map(ToString::to_string).collect();
             doh_addresses.sort();
+            doh_addresses.dedup();
             let mut system = system.clone();
             system.sort();
             if system == doh_addresses {
@@ -1302,6 +1303,16 @@ mod dns_tests {
             &Ok(answer(0, &["192.0.2.1"])),
         );
         assert_eq!(same, "match");
+
+        let duplicate = dns_verdict(
+            &Ok(vec!["192.0.2.1".to_owned()]),
+            false,
+            &Ok(answer(0, &["192.0.2.1", "192.0.2.1"])),
+        );
+        assert_eq!(
+            duplicate, "match",
+            "duplicate DoH answers must compare as a set"
+        );
 
         let different = dns_verdict(
             &Ok(vec!["198.51.100.1".to_owned()]),

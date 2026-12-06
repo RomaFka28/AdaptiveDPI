@@ -334,6 +334,27 @@ mod tests {
     }
 
     #[test]
+    fn enforces_the_255_octet_wire_name_limit() {
+        let allowed = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        assert!(parse_query(&query(&allowed)).is_ok());
+
+        let too_long = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63),
+        ]
+        .join(".");
+        assert_eq!(parse_query(&query(&too_long)), Err(ParseError::Malformed));
+    }
+
+    #[test]
     fn parse_rejects_error_rcodes() {
         let query = parse_query(&query("example.com")).expect("query");
         let mut response =
