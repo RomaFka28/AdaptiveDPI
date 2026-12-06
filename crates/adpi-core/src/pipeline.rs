@@ -68,7 +68,7 @@ use crate::classify::{
 pub use crate::decision::{PipelineConfig, PipelineStep};
 use crate::flow_table::{FlowEntry, FlowTable, FlowTableConfig, FlowUpdate};
 use crate::metric_names::{
-    ADAPTER_FAIL_OPEN_METRIC, HANDSHAKE_FAILURE_METRIC, HANDSHAKE_LATENCY_METRIC,
+    CounterId, ADAPTER_FAIL_OPEN_METRIC, HANDSHAKE_FAILURE_METRIC, HANDSHAKE_LATENCY_METRIC,
     HANDSHAKE_SUCCESS_METRIC,
 };
 use crate::rules::RuleKey;
@@ -1107,8 +1107,8 @@ where
             return 0;
         }
         self.pending_delivery.clear();
-        self.increment(
-            METRIC_DELIVERY_DROPPED,
+        self.increment_id(
+            CounterId::DeliveryDropped,
             u64::try_from(dropped).unwrap_or(u64::MAX),
         );
         dropped
@@ -1357,7 +1357,7 @@ where
         if let Some(held) = state.held {
             self.enqueue_held(held, false, None);
         }
-        self.increment(METRIC_REASSEMBLY_ABANDONED, 1);
+        self.increment_id(CounterId::ReassemblyAbandoned, 1);
     }
 
     /// Убирает состояние потока, вычитая его удержанный payload из бюджета.
@@ -1429,7 +1429,7 @@ where
             return true;
         }
         self.held_bytes = self.held_bytes.saturating_add(added);
-        self.increment(METRIC_REASSEMBLY_HELD, 1);
+        self.increment_id(CounterId::ReassemblyHeld, 1);
         self.evict_held_over_cap(flow, now)
     }
 
@@ -1530,7 +1530,7 @@ where
         state.start_hold(packet, payload, flags, now);
         self.held_bytes = self.held_bytes.saturating_add(payload.len());
         self.segmented_client_hellos.insert(*flow, state);
-        self.increment(METRIC_REASSEMBLY_HELD, 1);
+        self.increment_id(CounterId::ReassemblyHeld, 1);
         let _ = self.evict_held_over_cap(flow, now);
         true
     }
@@ -1851,11 +1851,11 @@ where
                 return self.drain_pending()?.map_or(Ok(PipelineStep::Shutdown), Ok);
             }
             Err(error) => {
-                self.increment(METRIC_SOURCE_ERRORS, 1);
+                self.increment_id(CounterId::SourceErrors, 1);
                 return Err(PipelineError::Source(error));
             }
         };
-        self.increment(METRIC_PACKETS, 1);
+        self.increment_id(CounterId::Packets, 1);
         after_recv(self);
         self.process(packet)
     }
@@ -1881,7 +1881,7 @@ where
                 // ошибка sink возвращает его в голову FIFO, а счётчики
                 // flushed и fail-open растут лишь по факту выдачи.
                 if let Err(error) = self.deliver(&packet) {
-                    self.increment(METRIC_SINK_ERRORS, 1);
+                    self.increment_id(CounterId::SinkErrors, 1);
                     if fail_open.is_some() {
                         self.count_fail_open_delivery(false);
                     }
@@ -1900,9 +1900,9 @@ where
                         },
                     });
                 }
-                self.increment(METRIC_DIRECT, 1);
+                self.increment_id(CounterId::Direct, 1);
                 if flushed {
-                    self.increment(METRIC_REASSEMBLY_FLUSHED, 1);
+                    self.increment_id(CounterId::ReassemblyFlushed, 1);
                 }
                 if fail_open.is_some() {
                     self.count_fail_open_delivery(true);
@@ -1916,7 +1916,7 @@ where
             } => {
                 let packet = packet_from_output(&output);
                 if let Err(error) = self.deliver(&packet) {
-                    self.increment(METRIC_SINK_ERRORS, 1);
+                    self.increment_id(CounterId::SinkErrors, 1);
                     self.pending_delivery
                         .push_front(PendingDelivery::Rewritten {
                             output,
@@ -1933,9 +1933,9 @@ where
                         },
                     });
                 }
-                self.increment(METRIC_REASSEMBLY_RELEASED, 1);
+                self.increment_id(CounterId::ReassemblyReleased, 1);
                 if index == 0 {
-                    self.increment(METRIC_INJECTED, 1);
+                    self.increment_id(CounterId::Injected, 1);
                 }
                 Ok(Some(PipelineStep::Injected(TransformPlan {
                     original,
@@ -1959,7 +1959,7 @@ where
         let view = match PacketView::parse(&packet.bytes, &packet.addr) {
             Ok(view) => view,
             Err(_) => {
-                self.increment(METRIC_PARSE_ERRORS, 1);
+                self.increment_id(CounterId::ParseErrors, 1);
                 return self.forward(packet);
             }
         };
@@ -2057,17 +2057,17 @@ where
         // direct без классификации, resolver, controller и стратегии. Ноль
         // отключает ветку и сохраняет прежнее поведение байт-в-байт.
         if self.cutoff_allows_fast_direct(&key, tcp.header.flags, payload.len(), started) {
-            self.increment(METRIC_FAST_DIRECT, 1);
+            self.increment_id(CounterId::FastDirect, 1);
             return self.forward(packet);
         }
 
         if let Some(sticky) = self.direct_flows.get(&key).copied() {
             if sticky.until > started {
                 if self.flush_held_flow(&key) {
-                    self.increment(METRIC_STICKY_DIRECT, 1);
+                    self.increment_id(CounterId::StickyDirect, 1);
                     return Ok(PipelineStep::Held);
                 }
-                self.increment(METRIC_STICKY_DIRECT, 1);
+                self.increment_id(CounterId::StickyDirect, 1);
                 return self.forward(packet);
             }
             self.direct_flows.remove(&key);
@@ -2095,7 +2095,7 @@ where
         };
         {
             let Some(entry) = self.flows.get_or_create(key, started) else {
-                self.increment(METRIC_FLOW_OVERFLOW, 1);
+                self.increment_id(CounterId::FlowOverflow, 1);
                 return self.forward(packet);
             };
             if tcp.header.is_syn() {
@@ -2611,41 +2611,41 @@ where
         &mut self,
         packet: PacketRecord,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
-        self.increment(METRIC_UDP_CAPTURED, 1);
+        self.increment_id(CounterId::UdpCaptured, 1);
         let outcome = self.quic_outcome(&packet);
         if outcome.reassembled {
-            self.increment(METRIC_UDP_REASSEMBLED, 1);
+            self.increment_id(CounterId::UdpReassembled, 1);
         }
         let fakes = match outcome.kind {
             QuicKind::NotInitial => {
-                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                self.increment_id(CounterId::UdpFailOpen, 1);
                 return self.forward(packet);
             }
             QuicKind::NoSni => {
-                self.increment(METRIC_UDP_INITIAL, 1);
-                self.increment(METRIC_UDP_NO_SNI, 1);
-                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                self.increment_id(CounterId::UdpInitial, 1);
+                self.increment_id(CounterId::UdpNoSni, 1);
+                self.increment_id(CounterId::UdpFailOpen, 1);
                 return self.forward(packet);
             }
             QuicKind::NotAllowed => {
-                self.increment(METRIC_UDP_INITIAL, 1);
-                self.increment(METRIC_UDP_NOT_ALLOWED, 1);
-                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                self.increment_id(CounterId::UdpInitial, 1);
+                self.increment_id(CounterId::UdpNotAllowed, 1);
+                self.increment_id(CounterId::UdpFailOpen, 1);
                 return self.forward(packet);
             }
             QuicKind::FakeEmpty => {
-                self.increment(METRIC_UDP_INITIAL, 1);
-                self.increment(METRIC_UDP_FAKE_EMPTY, 1);
-                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                self.increment_id(CounterId::UdpInitial, 1);
+                self.increment_id(CounterId::UdpFakeEmpty, 1);
+                self.increment_id(CounterId::UdpFailOpen, 1);
                 return self.forward(packet);
             }
             QuicKind::Fakes(fakes) => {
-                self.increment(METRIC_UDP_INITIAL, 1);
+                self.increment_id(CounterId::UdpInitial, 1);
                 fakes
             }
             QuicKind::Faked => {
-                self.increment(METRIC_UDP_INITIAL, 1);
-                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                self.increment_id(CounterId::UdpInitial, 1);
+                self.increment_id(CounterId::UdpFailOpen, 1);
                 return self.forward(packet);
             }
         };
@@ -2653,14 +2653,14 @@ where
         for output in &fakes {
             let fake = packet_from_output(output);
             match self.deliver(&fake) {
-                Ok(()) => self.increment(METRIC_UDP_FAKE_SENT, 1),
+                Ok(()) => self.increment_id(CounterId::UdpFakeSent, 1),
                 Err(DeliveryError::Failed(_)) => {
-                    self.increment(METRIC_SINK_ERRORS, 1);
-                    self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                    self.increment_id(CounterId::SinkErrors, 1);
+                    self.increment_id(CounterId::UdpFailOpen, 1);
                     return self.forward(packet);
                 }
                 Err(DeliveryError::Panicked) => {
-                    self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                    self.increment_id(CounterId::UdpFailOpen, 1);
                     return self.forward(packet);
                 }
             }
@@ -2675,7 +2675,7 @@ where
             .map_or(0, |config| config.fragment_bytes);
         if fragment_bytes != 0 {
             let Some(pair) = fragment_udp_datagram(&packet.bytes, fragment_bytes as usize) else {
-                self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                self.increment_id(CounterId::UdpFailOpen, 1);
                 return self.forward(packet);
             };
             let address = packet.addr;
@@ -2701,12 +2701,12 @@ where
             let result = self.inject(plan);
             match &result {
                 Ok(PipelineStep::Injected(_)) => {
-                    self.increment(METRIC_UDP_TRANSFORMED, 1);
-                    self.increment(METRIC_UDP_FRAGMENTED, 1);
+                    self.increment_id(CounterId::UdpTransformed, 1);
+                    self.increment_id(CounterId::UdpFragmented, 1);
                 }
                 // inject fell back to the whole original after a fragment was
                 // rejected; the original was still delivered exactly once.
-                Ok(_) => self.increment(METRIC_UDP_FAIL_OPEN, 1),
+                Ok(_) => self.increment_id(CounterId::UdpFailOpen, 1),
                 // inject already counted the sink error; the first fragment may
                 // be on the wire, so the original is not retried.
                 Err(_) => {}
@@ -2716,7 +2716,7 @@ where
 
         let result = self.forward(packet);
         if result.is_ok() {
-            self.increment(METRIC_UDP_TRANSFORMED, 1);
+            self.increment_id(CounterId::UdpTransformed, 1);
         }
         result
     }
@@ -2731,22 +2731,22 @@ where
         packet: PacketRecord,
         fakes: Vec<OutPacket>,
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
-        self.increment(METRIC_UDP_CAPTURED, 1);
+        self.increment_id(CounterId::UdpCaptured, 1);
         if fakes.is_empty() {
-            self.increment(METRIC_UDP_FAIL_OPEN, 1);
+            self.increment_id(CounterId::UdpFailOpen, 1);
             return self.forward(packet);
         }
         for output in &fakes {
             let fake = packet_from_output(output);
             match self.deliver(&fake) {
-                Ok(()) => self.increment(METRIC_UDP_FAKE_SENT, 1),
+                Ok(()) => self.increment_id(CounterId::UdpFakeSent, 1),
                 Err(DeliveryError::Failed(_)) => {
-                    self.increment(METRIC_SINK_ERRORS, 1);
-                    self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                    self.increment_id(CounterId::SinkErrors, 1);
+                    self.increment_id(CounterId::UdpFailOpen, 1);
                     return self.forward(packet);
                 }
                 Err(DeliveryError::Panicked) => {
-                    self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                    self.increment_id(CounterId::UdpFailOpen, 1);
                     return self.forward(packet);
                 }
             }
@@ -3129,12 +3129,20 @@ where
             // pipeline.fail_open, а недоставленные — в pipeline.fail_open.failed.
             self.increment(ADAPTER_FAIL_OPEN_METRIC, 1);
         } else {
-            self.increment(METRIC_FAIL_OPEN_FAILED, 1);
+            self.increment_id(CounterId::FailOpenFailed, 1);
         }
     }
 
     fn increment(&self, metric: &str, delta: u64) {
         let _ = catch_unwind(AssertUnwindSafe(|| self.metrics.increment(metric, delta)));
+    }
+
+    /// Горячий путь: счётчик по идентификатору, без поиска по строке.
+    ///
+    /// Политика catch_unwind та же, что у [`Self::increment`]: паника sink'а
+    /// метрик не должна разворачивать обработку пакета.
+    fn increment_id(&self, id: CounterId, delta: u64) {
+        let _ = catch_unwind(AssertUnwindSafe(|| self.metrics.increment_id(id, delta)));
     }
 
     fn observe(&self, metric: &str, value: Duration) {
@@ -3174,7 +3182,7 @@ where
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(DeliveryError::Failed(error)),
             Err(_) => {
-                self.increment(METRIC_SINK_PANICS, 1);
+                self.increment_id(CounterId::SinkPanics, 1);
                 Err(DeliveryError::Panicked)
             }
         }
@@ -3188,11 +3196,11 @@ where
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         match self.deliver(&original) {
             Ok(()) => {
-                self.increment(METRIC_DIRECT, 1);
+                self.increment_id(CounterId::Direct, 1);
                 Ok(PipelineStep::Forwarded(original))
             }
             Err(DeliveryError::Failed(error)) => {
-                self.increment(METRIC_SINK_ERRORS, 1);
+                self.increment_id(CounterId::SinkErrors, 1);
                 Err(PipelineError::Sink { error, delivery })
             }
             Err(DeliveryError::Panicked) => Err(PipelineError::SinkPanic { delivery }),
@@ -3210,11 +3218,11 @@ where
     ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
         match self.deliver(&packet) {
             Ok(()) => {
-                self.increment(METRIC_DIRECT, 1);
+                self.increment_id(CounterId::Direct, 1);
                 Ok(PipelineStep::Forwarded(packet))
             }
             Err(DeliveryError::Failed(error)) => {
-                self.increment(METRIC_SINK_ERRORS, 1);
+                self.increment_id(CounterId::SinkErrors, 1);
                 Err(PipelineError::Sink {
                     error,
                     delivery: SinkDelivery::None,
@@ -3239,7 +3247,7 @@ where
             match self.deliver(&packet) {
                 Ok(()) => {}
                 Err(DeliveryError::Failed(_)) => {
-                    self.increment(METRIC_SINK_ERRORS, 1);
+                    self.increment_id(CounterId::SinkErrors, 1);
                     return self.forward_after_failure(plan.original, SinkDelivery::None);
                 }
                 Err(DeliveryError::Panicked) => {
@@ -3253,7 +3261,7 @@ where
             match self.deliver(&packet) {
                 Ok(()) => {}
                 Err(DeliveryError::Failed(error)) => {
-                    self.increment(METRIC_SINK_ERRORS, 1);
+                    self.increment_id(CounterId::SinkErrors, 1);
                     if index == 0 {
                         return self.forward_after_failure(plan.original, SinkDelivery::None);
                     }
@@ -3273,7 +3281,7 @@ where
             }
         }
 
-        self.increment(METRIC_INJECTED, 1);
+        self.increment_id(CounterId::Injected, 1);
         Ok(PipelineStep::Injected(plan))
     }
 
