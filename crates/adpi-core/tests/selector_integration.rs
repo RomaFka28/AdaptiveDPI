@@ -93,7 +93,7 @@ fn candidates(domain: &DomainName, ids: &[&str]) -> BTreeMap<DomainName, Vec<Str
 
 fn config() -> PipelineConfig {
     PipelineConfig {
-        strategies: vec![Strategy::tcp_split(StrategyId::new("split"), 5).unwrap()],
+        strategies: vec![Strategy::tcp_split(StrategyId::new("split"), 5).unwrap()].into(),
         ..PipelineConfig::default()
     }
 }
@@ -828,7 +828,7 @@ fn noop_strategy_releases_the_pin_and_counts_fail_open() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy],
+            strategies: vec![strategy].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn.clone(), input.clone()]),
@@ -1145,7 +1145,7 @@ fn pipeline_success_outcome_reaches_the_selector() {
     let server = inbound_server_hello(generate::CLIENT_PORT);
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![tls_split_strategy()],
+            strategies: vec![tls_split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, hello, server.clone()]),
@@ -1218,7 +1218,7 @@ fn pipeline_reset_outcomes_open_the_breaker_and_force_direct() {
 
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![tls_split_strategy()],
+            strategies: vec![tls_split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets),
@@ -1979,7 +1979,8 @@ fn pipeline_domain_probe_timeout_after_pin_expiry_stays_local() {
             strategies: vec![
                 Strategy::tls_record_split(StrategyId::new("a"), 5).unwrap(),
                 Strategy::tls_record_split(StrategyId::new("b"), 5).unwrap(),
-            ],
+            ]
+            .into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, hello, other_syn]),

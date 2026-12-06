@@ -210,7 +210,7 @@ fn split_strategy() -> Strategy {
 
 fn config() -> PipelineConfig {
     PipelineConfig {
-        strategies: vec![split_strategy()],
+        strategies: vec![split_strategy()].into(),
         ..PipelineConfig::default()
     }
 }
@@ -919,7 +919,7 @@ fn fail_open_plan_is_forwarded_once_without_applied_audit() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn.clone(), input]),
@@ -1055,7 +1055,7 @@ fn tls_client_hello_is_transformed_end_to_end() {
     let strategy = Strategy::tls_record_split(StrategyId::new("tls-split"), 5).unwrap();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, input]),
@@ -1086,7 +1086,7 @@ fn fake_packets_are_sent_before_real_outputs() {
     .unwrap();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, input]),
@@ -1114,7 +1114,7 @@ fn duplicate_tls_segment_is_forwarded_without_second_mutation() {
     let strategy = Strategy::tls_record_split(StrategyId::new("tls-split"), 5).unwrap();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, input.clone(), input]),
@@ -1153,7 +1153,7 @@ fn reordered_tls_tail_is_classified_but_cannot_transform() {
     ];
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(expected.clone()),
@@ -1467,7 +1467,7 @@ fn segmented_client_hello_keeps_sni_over_resolver_for_the_same_ip() {
     packets.extend(segments);
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![Strategy::tcp_split(StrategyId::new("split"), 55).unwrap()],
+            strategies: vec![Strategy::tcp_split(StrategyId::new("split"), 55).unwrap()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets),
@@ -1518,7 +1518,7 @@ fn segmented_client_hello_keeps_sni_without_resolver_cache() {
     packets.extend(segments);
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![Strategy::tcp_split(StrategyId::new("split"), 55).unwrap()],
+            strategies: vec![Strategy::tcp_split(StrategyId::new("split"), 55).unwrap()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets),
@@ -1945,7 +1945,7 @@ fn fake_packet_failure_falls_back_to_the_original_once() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn.clone(), input]),
@@ -1986,7 +1986,7 @@ fn noop_forward_failure_is_reported_as_a_sink_error() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, input]),
@@ -2298,7 +2298,7 @@ fn assert_segmented_client_hello_flushed(
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(expected.clone()),
@@ -2331,7 +2331,7 @@ fn assert_abandoned_segmented_client_hello(segments: Vec<PacketRecord>) {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(expected.clone()),
@@ -2401,7 +2401,7 @@ fn segmented_client_hello_is_released_whole_at_midsld() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets),
@@ -2525,7 +2525,7 @@ fn duplicate_segmented_client_hello_is_not_buffered_twice() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets),
@@ -2569,7 +2569,7 @@ fn abandoned_reassembly_ttl_is_counted_once_without_packet_fail_open() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, first]),
@@ -2603,7 +2603,7 @@ fn periodic_prune_runs_on_bounded_cadence_and_counts_abandonment_once() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, first]),
@@ -2699,7 +2699,7 @@ fn periodic_prune_after_idle_applies_on_next_call_with_fresh_clock() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, first]),
@@ -2744,7 +2744,7 @@ fn periodic_segmented_prune_is_not_starved_by_the_per_packet_reap_gate() {
     packets.extend(std::iter::repeat_n(inbound, 8));
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             flow_ttl: Duration::from_secs(10),
             ..PipelineConfig::default()
         },
@@ -2891,7 +2891,7 @@ fn new_isn_abandons_old_reassembly_once_and_allows_new_flow() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([old_syn, old_first, new_syn.clone(), new_hello, new_syn]),
@@ -2995,7 +2995,7 @@ fn released_pieces_copy_ack_window_flags_and_options_per_captured_segment() {
     packets.extend(segments.iter().cloned());
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets),
@@ -3084,7 +3084,7 @@ fn held_release_with_disorder_keeps_options_on_the_first_emitted_piece() {
     let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, first, second]),
@@ -3159,7 +3159,7 @@ fn two_and_sixteen_segments_are_released_in_mss_chunks() {
         let metrics = FakeMetrics::new();
         let mut pipeline = Pipeline::new(
             PipelineConfig {
-                strategies: vec![strategy.clone()],
+                strategies: vec![strategy.clone()].into(),
                 ..PipelineConfig::default()
             },
             FakePacketSource::new(packets),
@@ -3201,7 +3201,7 @@ fn hold_timeout_without_new_packets_flushes_in_capture_order() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, first.clone(), second.clone(), third.clone()]),
@@ -3255,7 +3255,7 @@ fn pure_ack_during_hold_is_forwarded_and_hold_continues() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, first, ack.clone(), second]),
@@ -3292,7 +3292,7 @@ fn reset_during_hold_flushes_before_the_control_packet_and_stays_direct() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn.clone(), first.clone(), reset.clone(), later.clone()]),
@@ -3383,7 +3383,7 @@ fn global_held_bytes_cap_evicts_the_oldest_flow_in_capture_order() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets),
@@ -3421,7 +3421,7 @@ fn a_first_segment_above_the_handshake_cap_is_not_held() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, first.clone()]),
@@ -3452,7 +3452,7 @@ fn release_sink_error_reports_already_delivered_pieces() {
     packets.extend(segments);
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets),
@@ -3509,7 +3509,7 @@ fn cutoff_applies_after_the_release_completes() {
     let mut pipeline = Pipeline::new(
         PipelineConfig {
             max_data_packets: 2,
-            strategies: vec![strategy.clone()],
+            strategies: vec![strategy.clone()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets),
@@ -3551,7 +3551,7 @@ fn fail_open_flush_counts_only_delivered_packets() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![split_strategy()],
+            strategies: vec![split_strategy()].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, first.clone(), second.clone(), overlap.clone()]),
@@ -3613,7 +3613,7 @@ fn replace_config_and_pause_flush_held_packets_in_order() {
         let metrics = FakeMetrics::new();
         let mut pipeline = Pipeline::new(
             PipelineConfig {
-                strategies: vec![split_strategy()],
+                strategies: vec![split_strategy()].into(),
                 ..PipelineConfig::default()
             },
             FakePacketSource::new([syn, first.clone()]),
@@ -3647,7 +3647,7 @@ fn replace_config_and_pause_flush_held_packets_in_order() {
 
 fn pipeline_config_for_test() -> PipelineConfig {
     PipelineConfig {
-        strategies: vec![split_strategy()],
+        strategies: vec![split_strategy()].into(),
         ..PipelineConfig::default()
     }
 }
@@ -3679,7 +3679,7 @@ proptest! {
         let metrics = FakeMetrics::new();
         let mut pipeline = Pipeline::new(
             PipelineConfig {
-                strategies: vec![strategy.clone()],
+                strategies: vec![strategy.clone()].into(),
                 ..PipelineConfig::default()
             },
             FakePacketSource::new(packets),
@@ -4256,7 +4256,7 @@ fn plan_outputs_are_segmented_to_the_syn_mss() {
     let syn = tcp_packet_with_options(generate::HTTPS_PORT, 0, 0x02, b"", &[2, 4, 0, 100]);
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy],
+            strategies: vec![strategy].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, server_syn_ack(100), hello]),
@@ -4318,7 +4318,7 @@ fn default_mss_keeps_a_small_fake_whole() {
     let hello = generate::tls_client_hello(generate::ALLOWED_HOST, 1);
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy],
+            strategies: vec![strategy].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([
@@ -4352,7 +4352,7 @@ fn a_syn_ack_mss_overrides_the_client_value() {
     let syn_ack = inbound_syn_ack(1_000, &[2, 4, 0, 64]);
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy],
+            strategies: vec![strategy].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, syn_ack, hello]),
@@ -4387,7 +4387,7 @@ fn a_segmentation_failure_falls_open_with_its_own_reason() {
     let metrics = FakeMetrics::new();
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy],
+            strategies: vec![strategy].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new([syn, server_syn_ack(1), hello]),

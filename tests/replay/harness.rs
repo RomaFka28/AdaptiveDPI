@@ -292,7 +292,7 @@ fn measure_real_pipeline(
     };
     let mut pipeline = Pipeline::new(
         PipelineConfig {
-            strategies: vec![strategy],
+            strategies: vec![strategy].into(),
             ..PipelineConfig::default()
         },
         FakePacketSource::new(packets.iter().cloned()),

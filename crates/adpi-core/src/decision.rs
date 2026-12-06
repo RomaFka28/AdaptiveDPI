@@ -5,9 +5,11 @@
 //! SelectorController (Task 7) реализует Controller, не создавая циклическую
 //! зависимость adpi-core → config.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use adpi_model::PacketRecord;
+use adpi_model::{PacketRecord, StrategyId};
 use adpi_strategies::{QuicFakeProfile, Strategy, TransformPlan, VoiceFakeProfile};
 
 use crate::rules::RuleCandidates;
@@ -68,6 +70,88 @@ pub struct QuicPipelineConfig {
 /// числа клиентских сегментов с данными.
 pub const MAX_DATA_PACKETS: u32 = 4_096;
 
+/// Проверенные стратегии pipeline с индексом по стабильному идентификатору.
+///
+/// Профиль хранится в [`Arc`]: pin и решение потока делят один неизменяемый
+/// объект, поэтому горячий путь не копирует [`Strategy`] (позиции split,
+/// домен и список доменов). Поиск идёт по [`BTreeMap`], а не линейным
+/// перебором: набор стратегий меняется только при сборке конфига и его
+/// замене.
+///
+/// Индекс строится в [`StrategySet::from`] и пересобирается при
+/// `push`/`retain`, поэтому он всегда согласован с вектором: внешние поля
+/// закрыты.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StrategySet {
+    entries: Vec<Arc<Strategy>>,
+    index: BTreeMap<StrategyId, usize>,
+}
+
+impl StrategySet {
+    /// Возвращает стратегию по идентификатору за O(log n).
+    ///
+    /// При дубликате id возвращается первая запись — та же семантика, что был
+    /// у линейного поиска.
+    #[must_use]
+    pub fn get(&self, id: &StrategyId) -> Option<&Arc<Strategy>> {
+        let position = *self.index.get(id)?;
+        self.entries.get(position)
+    }
+
+    /// Итерирует стратегии в порядке конфигурации.
+    pub fn iter(&self) -> std::slice::Iter<'_, Arc<Strategy>> {
+        self.entries.iter()
+    }
+
+    /// Число стратегий в наборе.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Истинно, если набор пуст.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Добавляет стратегию, не меняя уже записанную позицию дубликата id.
+    pub fn push(&mut self, strategy: Arc<Strategy>) {
+        let position = self.entries.len();
+        self.index.entry(strategy.id.clone()).or_insert(position);
+        self.entries.push(strategy);
+    }
+
+    /// Оставляет стратегии, для которых `keep` вернул true, и пересобирает
+    /// индекс.
+    pub fn retain(&mut self, keep: impl FnMut(&Arc<Strategy>) -> bool) {
+        self.entries.retain(keep);
+        self.rebuild_index();
+    }
+
+    /// Пересобирает индекс по текущему вектору.
+    ///
+    /// Вызывается после любого изменения набора; [`PipelineConfig::sanitized`]
+    /// делает это ещё раз, чтобы индекс гарантированно соответствовал
+    /// конфигу, который получил pipeline.
+    pub(crate) fn rebuild_index(&mut self) {
+        self.index.clear();
+        for (position, strategy) in self.entries.iter().enumerate() {
+            self.index.entry(strategy.id.clone()).or_insert(position);
+        }
+    }
+}
+
+impl From<Vec<Strategy>> for StrategySet {
+    fn from(strategies: Vec<Strategy>) -> Self {
+        let mut set = Self::default();
+        for strategy in strategies {
+            set.push(Arc::new(strategy));
+        }
+        set
+    }
+}
+
 /// Настройки одного pure pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipelineConfig {
@@ -93,7 +177,10 @@ pub struct PipelineConfig {
     /// прежнее поведение; значение ограничено [`MAX_DATA_PACKETS`].
     pub max_data_packets: u32,
     /// Проверенные стратегии, доступные для выбора controller.
-    pub strategies: Vec<Strategy>,
+    ///
+    /// Профили общие (`Arc`) и проиндексированы по id: решение потока не
+    /// копирует `Strategy` и не перебирает набор.
+    pub strategies: StrategySet,
     /// Opt-in UDP/QUIC handling, disabled by default.
     ///
     /// None keeps every UDP datagram on the original direct path, which is the
@@ -110,7 +197,7 @@ impl Default for PipelineConfig {
             handshake_capacity: DEFAULT_HANDSHAKE_CAPACITY,
             handshake_budget: Duration::from_millis(5),
             max_data_packets: 0,
-            strategies: vec![Strategy::direct()],
+            strategies: vec![Strategy::direct()].into(),
             quic: None,
         }
     }
@@ -118,9 +205,12 @@ impl Default for PipelineConfig {
 
 impl PipelineConfig {
     /// Возвращает стратегию по стабильному идентификатору.
+    ///
+    /// Профиль отдаётся как [`Arc`]: вызывающий не копирует `Strategy`, а
+    /// делит неизменяемый объект с реестром и pin-снимком.
     #[must_use]
-    pub fn strategy(&self, id: &adpi_model::StrategyId) -> Option<&Strategy> {
-        self.strategies.iter().find(|strategy| &strategy.id == id)
+    pub fn strategy(&self, id: &StrategyId) -> Option<&Arc<Strategy>> {
+        self.strategies.get(id)
     }
 
     /// Нормализует значения, которые иначе отключили бы классификацию.
@@ -131,6 +221,9 @@ impl PipelineConfig {
     /// потолком.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
+        // Индекс уже построен конструктором набора; повторная сборка здесь
+        // привязывает инвариант к тому же месту, где нормализуется конфиг.
+        self.strategies.rebuild_index();
         self.flow_capacity = self.flow_capacity.min(MAX_FLOW_CAPACITY);
         self.handshake_capacity = self.handshake_capacity.min(MAX_HANDSHAKE_CAPACITY);
         self.max_data_packets = self.max_data_packets.min(MAX_DATA_PACKETS);
@@ -153,4 +246,93 @@ pub enum PipelineStep {
     Held,
     /// Источник штатно завершился или pipeline остановлен.
     Shutdown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split(id: &str, split_at: usize) -> Strategy {
+        Strategy::tcp_split(StrategyId::new(id), split_at).expect("valid split profile")
+    }
+
+    #[test]
+    fn strategy_lookup_goes_through_the_id_index() {
+        let ids: Vec<StrategyId> = (0..64)
+            .map(|index| StrategyId::new(format!("s{index}")))
+            .collect();
+        let set: StrategySet = ids
+            .iter()
+            .enumerate()
+            .map(|(position, id)| split(id.as_str(), position + 1))
+            .collect::<Vec<_>>()
+            .into();
+
+        assert_eq!(set.len(), ids.len());
+        assert_eq!(
+            set.index.len(),
+            ids.len(),
+            "the id index covers every configured strategy"
+        );
+        for (position, id) in ids.iter().enumerate() {
+            assert_eq!(
+                set.index.get(id),
+                Some(&position),
+                "the index records the entry position instead of a scan"
+            );
+            let found = set.get(id).expect("indexed strategy");
+            assert!(
+                Arc::ptr_eq(found, &set.entries[position]),
+                "lookup returns the shared entry the index points at"
+            );
+        }
+        assert!(set.get(&StrategyId::new("absent")).is_none());
+    }
+
+    #[test]
+    fn a_duplicate_id_resolves_to_the_first_entry_like_the_linear_scan() {
+        let id = StrategyId::new("split");
+        let first = split("split", 1);
+        let second = split("split", 5);
+        let config = PipelineConfig {
+            strategies: vec![first.clone(), second].into(),
+            ..PipelineConfig::default()
+        };
+
+        let found = config.strategy(&id).expect("first duplicate wins");
+        assert_eq!(**found, first);
+        assert_eq!(config.strategies.len(), 2);
+    }
+
+    #[test]
+    fn retain_rebuilds_the_index_and_keeps_the_remaining_entries_addressable() {
+        let mut set: StrategySet = vec![split("a", 1), split("b", 2), split("c", 3)].into();
+        set.retain(|strategy| strategy.id != StrategyId::new("b"));
+
+        assert_eq!(set.len(), 2);
+        assert!(set.get(&StrategyId::new("b")).is_none());
+        assert_eq!(set.index.get(&StrategyId::new("c")), Some(&1));
+        assert!(Arc::ptr_eq(
+            set.get(&StrategyId::new("c")).expect("c survives"),
+            &set.entries[1]
+        ));
+
+        set.push(Arc::new(split("d", 4)));
+        assert_eq!(set.index.get(&StrategyId::new("d")), Some(&2));
+    }
+
+    #[test]
+    fn sanitized_keeps_the_index_consistent() {
+        let config = PipelineConfig {
+            strategies: vec![split("a", 1), split("b", 2)].into(),
+            ..PipelineConfig::default()
+        }
+        .sanitized();
+
+        assert_eq!(
+            config.strategy(&StrategyId::new("b")).map(|s| s.id.clone()),
+            Some(StrategyId::new("b"))
+        );
+        assert_eq!(config.strategies.index.len(), config.strategies.len());
+    }
 }

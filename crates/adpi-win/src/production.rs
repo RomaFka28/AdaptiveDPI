@@ -1707,7 +1707,7 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // change semantics.
             handshake_budget: Duration::from_micros(service.limits.handshake_budget_micros),
             max_data_packets: service.limits.max_data_packets,
-            strategies,
+            strategies: strategies.into(),
             // Both the startup pipeline and the hot-reload path consume only
             // policy.pipeline, so the opt-in settings must live here too. The
             // RuntimePolicy field below is the same value for diagnostics and
@@ -3021,7 +3021,8 @@ mod tests {
                     3,
                 )
                 .expect("fake tls profile"),
-            ],
+            ]
+            .into(),
             ..PipelineConfig::default()
         };
         let mut initial_candidates = BTreeMap::new();

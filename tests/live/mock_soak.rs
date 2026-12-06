@@ -138,7 +138,8 @@ fn run_accounting() -> AccountingReport {
     let config = PipelineConfig {
         strategies: vec![
             Strategy::tcp_split(StrategyId::new(STRATEGY), 5).expect("valid split profile")
-        ],
+        ]
+        .into(),
         ..PipelineConfig::default()
     };
     let mut pipeline = Pipeline::new(
