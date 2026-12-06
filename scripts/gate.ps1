@@ -1,0 +1,86 @@
+# Local gate: fmt, clippy, workspace tests, optional review diff.
+#
+# The AdaptiveDPI service must be stopped while the workspace tests run: the
+# CLI contract tests expect an unreachable service. When the elevated agent is
+# alive this script stops and restarts it around the gate; pass -NoService to
+# skip that and run against the current state.
+#
+#   powershell -File scripts\gate.ps1
+#   powershell -File scripts\gate.ps1 -NoService
+#   powershell -File scripts\gate.ps1 -Range d6250c8..HEAD
+param(
+    [switch]$NoService,
+    [string]$Range = ''
+)
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+$agentDir = Join-Path $root 'live\agent'
+$request = Join-Path $agentDir 'request.json'
+$result = Join-Path $agentDir 'result.json'
+
+function Invoke-Agent([string]$Action) {
+    if (-not (Test-Path $result)) { throw "agent result file is missing: $result" }
+    $before = (Get-Item $result).LastWriteTimeUtc.Ticks
+    $payload = @{ action = $Action } | ConvertTo-Json -Compress
+    Set-Content -Path $request -Value $payload -Encoding utf8
+    for ($i = 0; $i -lt 60; $i++) {
+        Start-Sleep -Seconds 2
+        if ((Get-Item $result).LastWriteTimeUtc.Ticks -gt $before) {
+            $text = Get-Content $result -Raw
+            try { $parsed = $text | ConvertFrom-Json } catch { continue }
+            return $parsed
+        }
+    }
+    throw "agent did not answer '$Action' in 120 s"
+}
+
+$service = Get-Service AdaptiveDPI -ErrorAction SilentlyContinue
+$serviceWasRunning = $service -and $service.Status -eq 'Running'
+$agentAvailable = (Test-Path $request) -and (Test-Path $result)
+$stopAttempted = $false
+
+$failed = @()
+try {
+    if ($serviceWasRunning -and -not $NoService) {
+        if (-not $agentAvailable) {
+            throw 'service is running and the elevated agent is not available; stop it or pass -NoService'
+        }
+        Write-Host 'gate: stopping the service'
+        $null = Invoke-Agent 'stop'
+        $stopAttempted = $true
+    }
+
+    Write-Host 'gate: cargo fmt --check'
+    cargo fmt --all -- --check
+    if ($LASTEXITCODE -ne 0) { $failed += 'fmt' }
+
+    Write-Host 'gate: cargo clippy -D warnings'
+    cargo clippy --workspace --all-targets --offline -- -D warnings
+    if ($LASTEXITCODE -ne 0) { $failed += 'clippy' }
+
+    Write-Host 'gate: cargo test --workspace'
+    cargo test --workspace --offline
+    if ($LASTEXITCODE -ne 0) { $failed += 'test' }
+
+    if ($Range) {
+        $diff = Join-Path $env:TEMP ('adpi-review-' + ($Range -replace '[^0-9A-Za-z]', '-') + '.diff')
+        python (Join-Path $env:USERPROFILE '.local\share\opencode\scripts\git_diff.py') $root $Range $diff
+        if ($LASTEXITCODE -ne 0) { $failed += 'diff' } else { Write-Host "gate: review diff $diff" }
+    }
+}
+finally {
+    if ($stopAttempted -and $agentAvailable) {
+        Write-Host 'gate: starting the service'
+        try { $null = Invoke-Agent 'start' } catch { Write-Warning "service start failed: $_" }
+    }
+}
+
+if ($failed.Count -gt 0) {
+    Write-Host ('gate: FAILED ' + ($failed -join ', '))
+    exit 1
+}
+Write-Host 'gate: OK'
+exit 0
