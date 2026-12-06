@@ -70,6 +70,18 @@
   YouTube открываются (`handshake.success=5`), затем возвращён shipped-конфиг
   (version 3, `applied=true`).
 
+## DNS
+
+- `adpi-cli dns check <domain>` — read-only сравнение системного резолвера и
+  DoH; `gemini.google.com` даёт `dns_blocked` (system 0.0.0.0/NXDOMAIN, DoH 8
+  адресов). DNS wire codec и DoH-клиент покрыты тестами.
+- Смена системного DNS оставлена live-инструментом привилегированного агента
+  (preflight, backup, watchdog-откат 30 с), не входит в релизный пакет.
+  Проверено: с `1.1.1.1` Gemini открывается, затем DNS возвращается к
+  провайдеру.
+- Перехват 53 и DoT не делаем: риск для packet path и слабая защита от
+  блокировки 853.
+
 ## Проверки и гейты
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
