@@ -49,8 +49,10 @@ try {
             throw 'service is running and the elevated agent is not available; stop it or pass -NoService'
         }
         Write-Host 'gate: stopping the service'
-        $null = Invoke-Agent 'stop'
+        # The flag is set before the call: if the agent stops the service but
+        # the answer is lost, the finally block must still try to restart it.
         $stopAttempted = $true
+        $null = Invoke-Agent 'stop'
     }
 
     Write-Host 'gate: cargo fmt --check'
@@ -74,7 +76,17 @@ try {
 finally {
     if ($stopAttempted -and $agentAvailable) {
         Write-Host 'gate: starting the service'
-        try { $null = Invoke-Agent 'start' } catch { Write-Warning "service start failed: $_" }
+        try {
+            $null = Invoke-Agent 'start'
+            $state = Get-Service AdaptiveDPI -ErrorAction SilentlyContinue
+            if (-not $state -or $state.Status -ne 'Running') {
+                throw 'service is not running after start'
+            }
+        }
+        catch {
+            Write-Warning "service start failed: $_"
+            $failed += 'service-restart'
+        }
     }
 }
 
