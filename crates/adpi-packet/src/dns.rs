@@ -21,6 +21,7 @@ pub const DNS_MAX_NAME_LEN: usize = 255;
 pub const DNS_MAX_POINTER_HOPS: usize = 16;
 
 const FLAG_RESPONSE: u16 = 0x8000;
+const DNS_RCODE_MASK: u16 = 0x000F;
 const FLAG_RECURSION_DESIRED: u16 = 0x0100;
 const FLAG_RECURSION_AVAILABLE: u16 = 0x0080;
 const OPCODE_MASK: u16 = 0x7800;
@@ -85,8 +86,9 @@ pub fn parse_query(payload: &[u8]) -> Result<DnsQuery, ParseError> {
 /// Builds a NOERROR A response for the query.
 ///
 /// `addresses` may be empty: the result is a valid NODATA response with zero
-/// answers. `ttl` is applied to every answer. The response is capped at
-/// [`u16::MAX`] bytes; larger plans are rejected so the caller can fail open.
+/// answers. `ttl` is applied to every answer. Returns None for a query that is
+/// not A/IN, because an A response would not answer it. The response is capped
+/// at [`u16::MAX`] bytes; larger plans are rejected so the caller can fail open.
 #[must_use]
 pub fn build_a_response(query: &DnsQuery, addresses: &[Ipv4Addr], ttl: u32) -> Option<Vec<u8>> {
     if query.qtype != DNS_TYPE_A || query.qclass != DNS_CLASS_IN {
@@ -123,14 +125,15 @@ pub fn build_a_response(query: &DnsQuery, addresses: &[Ipv4Addr], ttl: u32) -> O
 /// # Errors
 ///
 /// Returns `ParseError::Truncated` for short input and
-/// `ParseError::Malformed` for bad counts, names or record lengths.
+/// `ParseError::Malformed` for a query (QR=0), a non-zero RCODE, bad counts,
+/// names or record lengths.
 pub fn parse_a_response(payload: &[u8]) -> Result<(Vec<Ipv4Addr>, u32), ParseError> {
     let header = payload.get(..DNS_HEADER_LEN).ok_or(ParseError::Truncated)?;
     let flags = u16::from_be_bytes([header[2], header[3]]);
     if flags & FLAG_RESPONSE == 0 {
         return Err(ParseError::Malformed);
     }
-    if flags & 0x000F != 0 {
+    if flags & DNS_RCODE_MASK != 0 {
         return Err(ParseError::Malformed);
     }
     let qdcount = u16::from_be_bytes([header[4], header[5]]);
@@ -343,6 +346,16 @@ mod tests {
         ]
         .join(".");
         assert!(parse_query(&query(&allowed)).is_ok());
+
+        let wire_256 = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62),
+        ]
+        .join(".");
+        // Label bytes plus length octets sum to 255; the wire name is 256.
+        assert_eq!(parse_query(&query(&wire_256)), Err(ParseError::Malformed));
 
         let too_long = [
             "a".repeat(63),

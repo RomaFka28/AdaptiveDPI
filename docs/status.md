@@ -73,8 +73,9 @@
 ## DNS
 
 - `adpi-cli dns check <domain>` — read-only сравнение системного резолвера и
-  DoH; `gemini.google.com` даёт `dns_blocked` (system 0.0.0.0/NXDOMAIN, DoH 8
-  адресов). DNS wire codec и DoH-клиент покрыты тестами.
+  DoH; `gemini.google.com` даёт `dns_blocked` (system NXDOMAIN/NODATA или
+  sinkhole 0.0.0.0/127.x, DoH 8 адресов). DNS wire codec и DoH-клиент покрыты
+  тестами.
 - Смена системного DNS оставлена live-инструментом привилегированного агента
   (preflight, backup, watchdog-откат 30 с), не входит в релизный пакет.
   Проверено: с `1.1.1.1` Gemini открывается, затем DNS возвращается к

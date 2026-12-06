@@ -164,8 +164,8 @@ shipped-конфиг version 3 (`applied=true`).
 **Что есть.** `adpi-cli dns check <domain>` сравнивает системный A-ответ с DoH
 (`dns.google`) и возвращает `dns_blocked` / `match` / `mismatch` /
 `doh_nxdomain` / `inconclusive`; ничего не меняет. Живой пример:
-`gemini.google.com` — системный ответ `0.0.0.0`/NXDOMAIN, DoH — 8 адресов,
-verdict `dns_blocked`.
+`gemini.google.com` — системный ответ NXDOMAIN/NODATA или sinkhole
+`0.0.0.0`/`127.x`, DoH — 8 адресов, verdict `dns_blocked`.
 
 **Что решено не делать сейчас.** Перехват UDP/TCP 53 внутри packet thread и
 собственный DoH-резолвер: второй DNS-стек рядом с пакетным путём, риск сломать

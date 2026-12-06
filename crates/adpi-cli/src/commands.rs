@@ -434,16 +434,24 @@ pub fn platform_unavailable(json: bool) -> RunResult {
     )
 }
 
+/// Returns true when every system answer is a sinkhole address.
+fn system_is_sinkhole(values: &[String]) -> bool {
+    !values.is_empty()
+        && values
+            .iter()
+            .all(|value| value == "0.0.0.0" || value.starts_with("127."))
+}
+
 /// Classifies the system-vs-DoH comparison without touching the network.
 fn dns_verdict(
     system: &Result<Vec<String>, String>,
-    system_had_ipv6: bool,
+    ipv6_only: bool,
     doh: &Result<doh::DohAnswer, doh::DohError>,
 ) -> &'static str {
     match (system, doh) {
         (Ok(system), Ok(answer))
             if system.is_empty()
-                && system_had_ipv6
+                && ipv6_only
                 && answer.status == 0
                 && !answer.addresses.is_empty() =>
         {
@@ -505,6 +513,9 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
             .collect::<Vec<_>>()
     });
     let ipv6_only = system_had_ipv6 && system.as_ref().is_ok_and(Vec::is_empty);
+    let system_sinkhole = system
+        .as_ref()
+        .is_ok_and(|values| system_is_sinkhole(values));
     let doh_answer = doh::query_a(domain, Duration::from_secs(6));
 
     let system_addresses = system.clone().unwrap_or_default();
@@ -514,7 +525,12 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
         .unwrap_or_default();
     doh_addresses.sort();
     doh_addresses.dedup();
-    let verdict = dns_verdict(&system, ipv6_only, &doh_answer);
+    let verdict_system = if system_sinkhole {
+        Ok(Vec::new())
+    } else {
+        system.clone()
+    };
+    let verdict = dns_verdict(&verdict_system, ipv6_only, &doh_answer);
 
     let system_error = system.err();
     let doh_error = doh_answer.as_ref().err().map(ToString::to_string);
@@ -524,6 +540,7 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
             "addresses": system_addresses,
             "error": system_error,
             "ipv6_only": ipv6_only,
+            "sinkhole": system_sinkhole,
         },
         "doh": {
             "status": doh_answer.as_ref().ok().map(|answer| answer.status),
@@ -1284,6 +1301,14 @@ mod dns_tests {
 
     #[test]
     fn classifies_system_and_doh_outcomes() {
+        assert!(system_is_sinkhole(&["0.0.0.0".to_owned()]));
+        assert!(system_is_sinkhole(&[
+            "0.0.0.0".to_owned(),
+            "127.0.0.1".to_owned()
+        ]));
+        assert!(!system_is_sinkhole(&["192.0.2.1".to_owned()]));
+        assert!(!system_is_sinkhole(&[]));
+
         let blocked = dns_verdict(&Ok(Vec::new()), false, &Ok(answer(0, &["192.0.2.1"])));
         assert_eq!(blocked, "dns_blocked");
 
