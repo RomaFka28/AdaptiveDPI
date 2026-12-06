@@ -196,9 +196,12 @@ impl WindowsLifecycle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
-        }
+        // No pin pass ran in this lifecycle, so nothing was written and the
+        // real hosts file must not be touched (unit tests rely on this).
+        let Some(handle) = handle else {
+            return;
+        };
+        let _ = handle.join();
         clear_dns_pin(app);
     }
 
@@ -287,7 +290,7 @@ impl WindowsLifecycle {
                 };
                 let path = production::start(config, metrics)
                     .map_err(|error| format!("data path: {error}"))?;
-                if let Some(handle) = report_dns_pin(&pin_app, &dns_pin) {
+                if let Some(handle) = spawn_dns_pin(&pin_app, &dns_pin) {
                     *pin_thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
                 }
                 Ok(Some((
@@ -440,39 +443,17 @@ impl WindowsLifecycle {
     }
 }
 
-/// Applies the opt-in hosts pin and records the outcome.
+/// Starts the opt-in hosts pin in the background and records each pass.
 ///
-/// A pin failure never fails the service start: the packet path already works
-/// and the hosts block is an independent repair.
-fn report_dns_pin(
+/// The whole DoH pass runs off the SCM thread: a filtered `dns.google` or a
+/// stalled proxy discovery must never push `Lifecycle::start` past the SCM
+/// start window. A failed lookup keeps the block and is retried after 10 s and
+/// 45 s; the shutdown signal ends the thread, which checks it between hosts so
+/// a stop waits for at most one in-flight lookup.
+fn spawn_dns_pin(
     app: &Arc<ServiceApp>,
     config: &adpi_config::DnsPinConfig,
 ) -> Option<JoinHandle<()>> {
-    let outcome = match crate::dns_pin::apply(config) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            app.record(format!("dns pin skipped: {error}"));
-            return None;
-        }
-    };
-    app.record(format!(
-        "dns pin: checked {} host(s), pinned {}, failed {}, block {}",
-        outcome.checked,
-        outcome.pinned,
-        outcome.failed,
-        if outcome.changed {
-            "updated"
-        } else {
-            "unchanged"
-        }
-    ));
-    if outcome.failed == 0 {
-        return None;
-    }
-    // The first start after an install can race WinHTTP proxy discovery: the
-    // DoH lookup then times out and the name stays unpinned until the next
-    // restart. Retry in the background while the service stays up; the
-    // shutdown signal ends the thread without writing after a stop.
     let app = Arc::clone(app);
     let log_app = Arc::clone(&app);
     let config = config.clone();
@@ -480,14 +461,17 @@ fn report_dns_pin(
     let spawned = std::thread::Builder::new()
         .name("adpi-dns-pin".to_owned())
         .spawn(move || {
-            for delay in [10_u64, 45] {
-                if shutdown.wait_timeout(std::time::Duration::from_secs(delay)) {
+            for delay in [0_u64, 10, 45] {
+                if delay > 0 && shutdown.wait_timeout(std::time::Duration::from_secs(delay)) {
                     return;
                 }
-                match crate::dns_pin::apply(&config) {
+                if shutdown.is_requested() {
+                    return;
+                }
+                match crate::dns_pin::apply(&config, &|| shutdown.is_requested()) {
                     Ok(outcome) => {
                         app.record(format!(
-                            "dns pin retry: checked {}, pinned {}, failed {}, block {}",
+                            "dns pin: checked {} host(s), pinned {}, failed {}, block {}",
                             outcome.checked,
                             outcome.pinned,
                             outcome.failed,
@@ -501,7 +485,7 @@ fn report_dns_pin(
                             return;
                         }
                     }
-                    Err(error) => app.record(format!("dns pin retry failed: {error}")),
+                    Err(error) => app.record(format!("dns pin skipped: {error}")),
                 }
             }
         });

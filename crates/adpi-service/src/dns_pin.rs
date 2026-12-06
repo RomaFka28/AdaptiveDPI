@@ -48,8 +48,11 @@ pub struct PinOutcome {
 /// # Errors
 ///
 /// Returns the hosts file error; the caller logs it and keeps running.
-pub fn apply(config: &DnsPinConfig) -> Result<PinOutcome, hosts_pin::HostsPinError> {
-    apply_at(config, Path::new(hosts_pin::HOSTS_FILE), pin_for)
+pub fn apply(
+    config: &DnsPinConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PinOutcome, hosts_pin::HostsPinError> {
+    apply_at(config, &hosts_pin::system_hosts_path(), &pin_for, cancelled)
 }
 
 /// Applies the configuration to one hosts file with an injectable resolver.
@@ -59,13 +62,22 @@ pub fn apply(config: &DnsPinConfig) -> Result<PinOutcome, hosts_pin::HostsPinErr
 fn apply_at(
     config: &DnsPinConfig,
     path: &Path,
-    resolve: impl Fn(&str) -> Result<Option<HostPin>, ()>,
+    resolve: &dyn Fn(&str) -> Result<Option<HostPin>, ()>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<PinOutcome, hosts_pin::HostsPinError> {
     let mut pins = Vec::new();
     let mut checked = 0;
     let mut failed = 0;
     if config.enabled {
         for host in &config.hosts {
+            if cancelled() {
+                return Ok(PinOutcome {
+                    checked,
+                    pinned: 0,
+                    failed: 0,
+                    changed: false,
+                });
+            }
             checked += 1;
             match resolve(host) {
                 Ok(Some(pin)) => pins.push(pin),
@@ -74,7 +86,7 @@ fn apply_at(
             }
         }
     }
-    if failed > 0 {
+    if failed > 0 || cancelled() {
         // Nothing is written: the block on disk is the last known-good
         // mapping, and a name that a successful lookup would have dropped
         // keeps its entry until the retry sees a clean answer.
@@ -110,6 +122,11 @@ pub fn clear() -> Result<bool, hosts_pin::HostsPinError> {
 /// run and the caller may retry.
 fn pin_for(host: &str) -> Result<Option<HostPin>, ()> {
     let answer = doh::query_a(host, DOH_TIMEOUT).map_err(|_| ())?;
+    // NXDOMAIN is a definitive answer: the name is wrong, not the resolver.
+    // Treating it as transient would let one typo freeze every other pin.
+    if answer.status == 3 {
+        return Ok(None);
+    }
     if answer.status != 0 || answer.addresses.is_empty() {
         return Err(());
     }
@@ -161,7 +178,7 @@ mod tests {
             enabled: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(&config, &path, |_| Err(())).unwrap();
+        let outcome = apply_at(&config, &path, &|_| Err(()), &|| false).unwrap();
         assert_eq!(outcome.failed, 1);
         assert!(
             !outcome.changed,
@@ -179,11 +196,16 @@ mod tests {
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
         let address = Ipv4Addr::new(173, 194, 221, 198);
-        let outcome = apply_at(&config, &path, move |_| {
-            HostPin::new("yt3.ggpht.com", address)
-                .map(Some)
-                .map_err(|_| ())
-        })
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_| {
+                HostPin::new("yt3.ggpht.com", address)
+                    .map(Some)
+                    .map_err(|_| ())
+            },
+            &|| false,
+        )
         .unwrap();
         assert_eq!(outcome.pinned, 1);
         assert!(outcome.changed);
@@ -199,10 +221,57 @@ mod tests {
             enabled: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(&config, &path, |_| Ok(None)).unwrap();
+        let outcome = apply_at(&config, &path, &|_| Ok(None), &|| false).unwrap();
         assert_eq!(outcome.pinned, 0);
         assert!(outcome.changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_bad_name_does_not_freeze_the_others() {
+        let (dir, path) = temp_hosts("mixed", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
+        };
+        // The first name resolves, the second fails: nothing may be written,
+        // so the pass is repeated by the caller instead of guessing.
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|host| {
+                if host == "a.example" {
+                    HostPin::new(host, Ipv4Addr::new(1, 1, 1, 1))
+                        .map(Some)
+                        .map_err(|_| ())
+                } else {
+                    Err(())
+                }
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.pinned, 0);
+        assert!(!outcome.changed);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "127.0.0.1 localhost\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cancelled_pass_leaves_the_file_alone() {
+        let (dir, path) = temp_hosts("cancelled", BLOCK);
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["yt3.ggpht.com".to_owned()],
+        };
+        let outcome = apply_at(&config, &path, &|_| Ok(None), &|| true).unwrap();
+        assert!(!outcome.changed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BLOCK);
         let _ = std::fs::remove_dir_all(dir);
     }
 
