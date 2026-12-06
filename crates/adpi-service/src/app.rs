@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
-    canonical_domain_pattern, quic_capture_enabled, ConfigBundle, ConfigError, ConfigStore,
-    ConfigWarning, FileConfigStore, RuleAction, ServiceConfig,
+    canonical_domain_pattern, quic_capture_enabled, voice_capture_enabled, ConfigBundle,
+    ConfigError, ConfigStore, ConfigWarning, FileConfigStore, RuleAction, ServiceConfig,
 };
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
@@ -1021,6 +1021,8 @@ struct CaptureFilterSignature {
     ports: Vec<u16>,
     /// Full QUIC opt-in; the raw udp/quic flags alone widen nothing.
     quic: bool,
+    /// Full voice opt-in; enabling it widens UDP capture to the voice ranges.
+    voice: bool,
     /// Configured queue capacity (at least 1); the adapter clamps it to the
     /// driver range when it opens.
     queue_capacity: u32,
@@ -1037,6 +1039,7 @@ impl CaptureFilterSignature {
             tcp: service.filter.tcp,
             ports,
             quic: quic_capture_enabled(service),
+            voice: voice_capture_enabled(service),
             queue_capacity: service.queue.capacity.max(1),
         }
     }
@@ -1962,8 +1965,8 @@ impl App for ServiceApp {
                 let runtime_policy = adpi_win::build_runtime_policy(&candidate)
                     .map_err(|failure| error("invalid_config", failure.to_string()))?;
                 // Capture is rebuilt only when the data path opens. The store
-                // still advances, but the operator must know that UDP/QUIC or
-                // port changes stay dormant until the service restarts.
+                // still advances, but the operator must know that UDP/QUIC,
+                // voice or port changes stay dormant until the service restarts.
                 let candidate_capture = CaptureFilterSignature::of(&candidate.service);
                 let restart_required = lock(&self.opened_capture)
                     .as_ref()

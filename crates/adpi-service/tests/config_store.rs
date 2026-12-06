@@ -1915,3 +1915,24 @@ fn doctor_reports_a_connected_config_store_as_valid() {
 
     assert_eq!(report.config, ConfigCheck::Valid);
 }
+
+#[cfg(windows)]
+#[test]
+fn enabling_voice_asks_for_a_restart_because_it_widens_capture() {
+    let directory = TestDir::new("capture-voice");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let voice_service = "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = true\nquic = false\nports = [80, 443]\n\n[voice]\nenabled = true\n\n[voice.fake]\nttl = 3\nrepeats = 6\n";
+    let candidate = directory.sources_with_service("voice", voice_service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the voice candidate applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| { warning["code"] == json!("capture.restart_required") }),
+        "enabling voice changes the WinDivert filter: {warnings:?}"
+    );
+}

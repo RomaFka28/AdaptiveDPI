@@ -2945,11 +2945,12 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
     ];
     // X and Discord are reassembled and reset under the ordered split on this
     // ISP, so they ship the disordered profile too.
-    const DISORDER_X_DISCORD: [&str; 8] = [
+    const DISORDER_X_DISCORD: [&str; 9] = [
         "x.com",
         "www.x.com",
         "api.x.com",
         "pbs.twimg.com",
+        "t.co",
         "discord.com",
         "gateway.discord.gg",
         "cdn.discordapp.com",
@@ -3117,7 +3118,7 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
     // added here together with its expected profile.
     assert_eq!(
         bundle.domains.len(),
-        27,
+        28,
         "config/domains.toml must keep exactly the pinned set of rules, got {}",
         bundle.domains.len()
     );

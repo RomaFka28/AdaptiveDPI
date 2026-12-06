@@ -81,6 +81,13 @@ pattern = "x.com"
 action = "allow"
 strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 
+# t.co — редиректор X; без правила TLS-хендшейк виснет и короткие ссылки
+# не открываются.
+[[rules]]
+pattern = "t.co"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
 [[rules]]
 pattern = "www.x.com"
 action = "allow"

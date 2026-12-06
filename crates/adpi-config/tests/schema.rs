@@ -2009,3 +2009,15 @@ fn voice_section_requires_udp_and_a_complete_fake() {
         );
     }
 }
+
+#[test]
+fn voice_requires_ipv4_only_capture() {
+    let udp_on = SERVICE.replace("udp = false", "udp = true");
+    let text = format!("{udp_on}\n[voice]\nenabled = true\n[voice.fake]\nttl = 3\nrepeats = 6\n");
+    let ipv6 = text.replace("ipv6 = false", "ipv6 = true");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&ipv6)).unwrap_err(),
+        ValidationCode::InvalidFilter,
+        "service.filter",
+    );
+}
