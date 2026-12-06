@@ -498,6 +498,7 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
             })
             .collect::<Vec<_>>()
     });
+    let ipv6_only = system_had_ipv6 && system.as_ref().is_ok_and(Vec::is_empty);
     let doh_answer = doh::query_a(domain, Duration::from_secs(6));
 
     let system_addresses = system.clone().unwrap_or_default();
@@ -505,7 +506,7 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
         .as_ref()
         .map(|answer| answer.addresses.iter().map(ToString::to_string).collect())
         .unwrap_or_default();
-    let verdict = dns_verdict(&system, system_had_ipv6, &doh_answer);
+    let verdict = dns_verdict(&system, ipv6_only, &doh_answer);
 
     let system_error = system.err();
     let doh_error = doh_answer.as_ref().err().map(ToString::to_string);
@@ -514,7 +515,7 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
         "system": {
             "addresses": system_addresses,
             "error": system_error,
-            "ipv6_only": system_had_ipv6,
+            "ipv6_only": ipv6_only,
         },
         "doh": {
             "status": doh_answer.as_ref().ok().map(|answer| answer.status),
