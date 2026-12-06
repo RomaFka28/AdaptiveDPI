@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -660,10 +660,20 @@ action = "allow"
 strategy_candidates = ["http_host_split"]
 "#;
 
+fn test_log_dir() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    std::env::temp_dir().join(format!(
+        "adpi-production-audit-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn ip_only_config() -> DataPathConfig {
     DataPathConfig {
         config: bundle(HTTP_STRATEGIES, HTTP_DOMAINS),
         install_root: PathBuf::from(r"C:\fake\windivert"),
+        log_dir: test_log_dir(),
     }
 }
 
@@ -671,6 +681,7 @@ fn config() -> DataPathConfig {
     DataPathConfig {
         config: bundle(STRATEGIES, DOMAINS),
         install_root: PathBuf::from(r"C:\fake\windivert"),
+        log_dir: test_log_dir(),
     }
 }
 
@@ -854,6 +865,7 @@ fn a_transform_fail_open_delivers_the_original_exactly_once() {
         DataPathConfig {
             config: bundle(INERT_TLS_STRATEGIES, DOMAINS),
             install_root: config().install_root,
+            log_dir: test_log_dir(),
         },
         metrics.clone(),
     )
@@ -895,6 +907,94 @@ fn a_transform_fail_open_delivers_the_original_exactly_once() {
     assert_eq!(counter(&metrics, "pipeline.injected"), 0);
     assert_eq!(counter(&metrics, "pipeline.fail_open.failed"), 0);
     drop(data_path);
+}
+
+#[test]
+fn a_flow_decision_is_written_to_the_rolling_audit_log() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let log_dir = test_log_dir();
+    let data_path = start_with_factory(
+        &factory,
+        DataPathConfig {
+            config: bundle(INERT_TLS_STRATEGIES, DOMAINS),
+            install_root: config().install_root,
+            log_dir: log_dir.clone(),
+        },
+        metrics.clone(),
+    )
+    .expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("discord.com", 51_515, 1);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+    wait_for_sent(&factory, &hello);
+
+    let path = log_dir.join(adpi_win::audit::DEFAULT_LOG_FILE);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut recorded = String::new();
+    while Instant::now() < deadline {
+        recorded = std::fs::read_to_string(&path).unwrap_or_default();
+        if recorded.contains("\"category\":\"decision\"") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        recorded.contains("\"category\":\"decision\""),
+        "the decision must reach {path:?}: {recorded:?}"
+    );
+    assert!(
+        !recorded.contains("discord.com"),
+        "the production policy is redacted: {recorded}"
+    );
+
+    drop(data_path);
+    let _ = std::fs::remove_dir_all(&log_dir);
+}
+
+#[test]
+fn an_unwritable_audit_log_directory_does_not_drop_the_packet() {
+    let factory = FakeFactory::new();
+    let metrics = LocalMetrics::new();
+    let log_dir = test_log_dir();
+    let _ = std::fs::remove_dir_all(&log_dir);
+    std::fs::write(&log_dir, b"a regular file blocks create_dir_all").expect("blocker file");
+    let data_path = start_with_factory(
+        &factory,
+        DataPathConfig {
+            config: bundle(INERT_TLS_STRATEGIES, DOMAINS),
+            install_root: config().install_root,
+            log_dir: log_dir.clone(),
+        },
+        metrics.clone(),
+    )
+    .expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    let (syn, hello) = tls_flow("discord.com", 51_515, 2);
+    factory.source.push(syn);
+    factory.source.push(hello.clone());
+    wait_for_sent(&factory, &hello);
+
+    assert_eq!(
+        factory
+            .sent()
+            .iter()
+            .filter(|packet| packet.bytes == hello.bytes)
+            .count(),
+        1,
+        "a failed audit write must keep the fail-open delivery exactly once"
+    );
+    assert_eq!(counter(&metrics, "pipeline.fail_open"), 1);
+    assert!(
+        data_path.control().is_open(),
+        "a failed audit write must not close the data path"
+    );
+
+    drop(data_path);
+    let _ = std::fs::remove_file(&log_dir);
 }
 
 #[cfg(debug_assertions)]

@@ -13,12 +13,14 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use adpi_core::traits::{Controller, FlowProbeOwnership, HandshakeOutcome};
+use adpi_core::{IpFlowDecision, RuleKey};
 use adpi_model::{AuditCategory, AuditEvent, Decision, DomainName, FlowKey, StrategyId};
 use serde::Serialize;
 
@@ -724,6 +726,19 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
         read(self.lock().events())
     }
 
+    /// Возвращает вложенный controller для чтения состояния селектора.
+    pub fn inner(&self) -> &C {
+        &self.inner
+    }
+
+    /// Возвращает вложенный controller для замены правил.
+    ///
+    /// Меняются только данные селектора; журнал и его политика остаются
+    /// прежними, поэтому hot-reload не открывает второй writer.
+    pub fn inner_mut(&mut self) -> &mut C {
+        &mut self.inner
+    }
+
     /// Возвращает число событий, которые не удалось записать в аудит.
     ///
     /// Значение соответствует метрике [`AUDIT_FAILURE_METRIC`] и не сбрасывается
@@ -750,6 +765,10 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
         now: Duration,
     ) -> Decision {
         self.inner.decide_at(flow, domain, now)
+    }
+
+    fn decide_ip(&mut self, flow: &FlowKey, ip: Ipv4Addr, now: Duration) -> Option<IpFlowDecision> {
+        self.inner.decide_ip(flow, ip, now)
     }
 
     fn observe(&self, event: &AuditEvent) {
@@ -819,6 +838,22 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
     ) {
         self.inner
             .record_outcome_with_probe(flow, domain, strategy, outcome, latency, now, ownership);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_for_key_with_probe(
+        &mut self,
+        flow: &FlowKey,
+        key: &RuleKey,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        latency: Duration,
+        now: Duration,
+        ownership: FlowProbeOwnership,
+    ) {
+        self.inner.record_outcome_for_key_with_probe(
+            flow, key, strategy, outcome, latency, now, ownership,
+        );
     }
 }
 

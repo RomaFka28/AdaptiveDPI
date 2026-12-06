@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use adpi_core::selection::{SelectionPolicy, SelectorController};
 use adpi_core::traits::Controller;
-use adpi_core::{FlowProbeOwnership, HandshakeOutcome, ProbeToken};
+use adpi_core::{FlowProbeOwnership, HandshakeOutcome, IpFlowDecision, ProbeToken, RuleKey};
 use adpi_model::{AuditCategory, AuditEvent, Decision, DomainName, FlowKey, Protocol, StrategyId};
 use adpi_win::audit::{
     audit_event_id, bound_tail, read_tail, AuditController, AuditLogger, LogSink, PrivacyPolicy,
@@ -235,6 +235,8 @@ struct Counters {
     successes: AtomicUsize,
     outcomes: AtomicUsize,
     probe_queries: AtomicUsize,
+    decided_ip: AtomicUsize,
+    outcome_keys: Mutex<Vec<RuleKey>>,
     outcome_ownership: Mutex<Vec<FlowProbeOwnership>>,
     decided_at: Mutex<Vec<Duration>>,
     last_success: Mutex<Option<(String, String, Duration)>>,
@@ -262,6 +264,16 @@ impl Controller for RecordingController {
             .expect("decided_at lock")
             .push(now);
         Decision::Probe(StrategyId::new("tls_split"))
+    }
+
+    fn decide_ip(
+        &mut self,
+        _flow: &FlowKey,
+        _ip: Ipv4Addr,
+        _now: Duration,
+    ) -> Option<IpFlowDecision> {
+        self.counters.decided_ip.fetch_add(1, Ordering::Relaxed);
+        None
     }
 
     fn observe(&self, _event: &AuditEvent) {
@@ -338,6 +350,24 @@ impl Controller for RecordingController {
             .expect("ownership lock")
             .push(ownership);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome_for_key_with_probe(
+        &mut self,
+        _flow: &FlowKey,
+        key: &RuleKey,
+        _strategy: &StrategyId,
+        _outcome: HandshakeOutcome,
+        _latency: Duration,
+        _now: Duration,
+        _ownership: FlowProbeOwnership,
+    ) {
+        self.counters
+            .outcome_keys
+            .lock()
+            .expect("outcome keys lock")
+            .push(key.clone());
+    }
 }
 
 #[test]
@@ -368,10 +398,31 @@ fn audit_controller_forwards_every_controller_call() {
         Duration::from_millis(3),
         Duration::from_secs(1),
     );
+    let ip = Ipv4Addr::new(198, 51, 100, 20);
+    assert_eq!(adapter.decide_ip(&sample_flow(), ip, Duration::ZERO), None);
+    adapter.record_outcome_for_key_with_probe(
+        &sample_flow(),
+        &RuleKey::ipv4(ip),
+        &strategy,
+        HandshakeOutcome::Timeout,
+        Duration::from_millis(4),
+        Duration::from_secs(2),
+        FlowProbeOwnership::default(),
+    );
 
     assert_eq!(counters.observed.load(Ordering::Relaxed), 1);
     assert_eq!(counters.completed.load(Ordering::Relaxed), 1);
     assert_eq!(counters.failures.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        counters.decided_ip.load(Ordering::Relaxed),
+        1,
+        "the wrapper must not swallow the IPv4 decision path"
+    );
+    assert_eq!(
+        *counters.outcome_keys.lock().expect("outcome keys lock"),
+        vec![RuleKey::ipv4(ip)],
+        "the wrapper must preserve the exact selector key"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -541,6 +592,46 @@ fn audit_failures_are_counted_and_do_not_block_the_inner_controller() {
     assert_eq!(counters.observed.load(Ordering::Relaxed), 1);
     assert_eq!(adapter.with_events(|events| events.records().len()), 1);
     assert_eq!(adpi_win::audit::AUDIT_FAILURE_METRIC, "audit.failures");
+}
+
+#[test]
+fn an_unwritable_log_directory_counts_a_failure_and_keeps_the_decision() {
+    let dir = temp_dir("unwritable");
+    // A regular file at the log path makes RollingFileLog::create_dir_all fail
+    // with a real I/O error instead of a mock.
+    let blocked = dir.join("not-a-directory");
+    std::fs::write(&blocked, b"blocked").unwrap();
+    let counters = Arc::new(Counters::default());
+    let inner = RecordingController {
+        counters: Arc::clone(&counters),
+    };
+    let adapter = AuditController::new(
+        inner,
+        RollingFileLog::new(&blocked, DEFAULT_MAX_LOG_BYTES),
+        MemoryEventLog::default(),
+    );
+
+    assert_eq!(adapter.decide(&sample_flow(), None), Decision::Direct);
+    adapter.observe(&sample_event(1, AuditCategory::Decision));
+
+    assert_eq!(adapter.audit_failures(), 1);
+    assert_eq!(
+        counters.observed.load(Ordering::Relaxed),
+        1,
+        "the inner controller must still see the event"
+    );
+    assert_eq!(
+        adapter.decide(&sample_flow(), None),
+        Decision::Direct,
+        "a failed audit write must not change the packet decision"
+    );
+    assert_eq!(
+        adapter.with_events(|events| events.records().len()),
+        1,
+        "the Event Log channel still receives the record"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn assert_send_sync<T: Send + Sync>() {}

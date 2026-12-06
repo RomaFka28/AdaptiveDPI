@@ -166,6 +166,34 @@ fn log_tail_reads_the_same_rolling_log_as_the_audit_logger() {
 }
 
 #[test]
+fn log_tail_reports_a_written_decision_line() {
+    let dir = temp_dir("rolling-decision");
+    let mut logger = AuditLogger::new(
+        RollingFileLog::new(&dir, DEFAULT_MAX_LOG_BYTES),
+        MemoryEventLog::default(),
+        PrivacyPolicy::redacted(),
+    );
+    logger
+        .record(&AuditEvent::new(1_700_000_000_123, AuditCategory::Decision))
+        .unwrap();
+
+    let app = ServiceApp::new(None).with_log_dir(&dir);
+    let tail = dispatch(&app, &request(9, Command::LogTail { lines: 5 }))
+        .result
+        .unwrap();
+
+    assert_eq!(tail["source"], serde_json::json!("rolling_log"));
+    let lines = tail["lines"].as_array().expect("lines array");
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0]
+        .as_str()
+        .unwrap()
+        .contains("\"category\":\"decision\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn ipc_pause_and_resume_are_routed_through_the_attached_control() {
     let app = ServiceApp::new(None);
     app.service_start().expect("service starts");
