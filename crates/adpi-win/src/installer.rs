@@ -733,9 +733,15 @@ impl<'a> Installer<'a> {
                 }
                 // A missing entry is the desired end state.
                 Err(ServiceControlError::NotFound) => {}
-                // Access denied or a manager failure is not "clean": report it
-                // instead of leaving the entry that blocks the next install.
-                Err(error) => return Err(error),
+                // The SCM could not describe the entry: it may be marked for
+                // deletion (it then disappears once its handles close) or the
+                // query itself may be refused. Every install artifact is gone
+                // already, so the uninstall still tries to delete the entry and
+                // does not fail on an SCM the caller cannot repair; a hard
+                // failure here would block reinstalling forever.
+                Err(_) => {
+                    let _ = self.host.scm().delete();
+                }
             }
             return Ok(UninstallReport {
                 install_root,

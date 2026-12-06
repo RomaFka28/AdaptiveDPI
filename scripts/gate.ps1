@@ -31,6 +31,9 @@ function Invoke-Agent([string]$Action) {
         if ((Get-Item $result).LastWriteTimeUtc.Ticks -gt $before) {
             $text = Get-Content $result -Raw
             try { $parsed = $text | ConvertFrom-Json } catch { continue }
+            # The agent is a shared channel: ignore an answer to a request
+            # another console sent while this gate was waiting.
+            if ($parsed.action -ne $Action) { continue }
             return $parsed
         }
     }
@@ -52,7 +55,8 @@ try {
         # The flag is set before the call: if the agent stops the service but
         # the answer is lost, the finally block must still try to restart it.
         $stopAttempted = $true
-        $null = Invoke-Agent 'stop'
+        $reply = Invoke-Agent 'stop'
+        if ($reply.exit -ne 0) { throw "service stop failed: $($reply.output)" }
     }
 
     Write-Host 'gate: cargo fmt --check'
@@ -77,7 +81,8 @@ finally {
     if ($stopAttempted -and $agentAvailable) {
         Write-Host 'gate: starting the service'
         try {
-            $null = Invoke-Agent 'start'
+            $reply = Invoke-Agent 'start'
+            if ($reply.exit -ne 0) { throw "service start failed: $($reply.output)" }
             $state = Get-Service AdaptiveDPI -ErrorAction SilentlyContinue
             if (-not $state -or $state.Status -ne 'Running') {
                 throw 'service is not running after start'
