@@ -919,6 +919,21 @@ impl PacketSink for WindowsPacketSink {
         }
         result
     }
+
+    fn send_parts(&mut self, bytes: &[u8], addr: &PacketAddr) -> Result<(), Self::Error> {
+        let (result, watchdog_close) = {
+            let mut channel = self.shared.lock();
+            let result = send_parts_one(&mut channel, bytes, addr);
+            let watchdog_close = std::mem::take(&mut channel.close_requested);
+            self.shared.settled.notify_all();
+            (result, watchdog_close)
+        };
+        if watchdog_close {
+            // Сторож требует закрыть handle: общий барьер recv, без мьютекса.
+            self.shared.close_shared();
+        }
+        result
+    }
 }
 
 fn open_channel(
@@ -1221,18 +1236,21 @@ fn receive_ffi(
 }
 
 /// Отправляет один пакет без учёта ошибок и очереди.
-fn transmit(channel: &Channel, packet: &PacketRecord) -> Result<(), DivertError> {
+///
+/// Байты и адрес заимствуются: мгновенный inject не должен выделять
+/// `PacketRecord` только для того, чтобы сразу отдать пакет драйверу.
+fn transmit(channel: &Channel, bytes: &[u8], addr: &PacketAddr) -> Result<(), DivertError> {
     if channel.handle == 0 {
         return Err(DivertError::Closed);
     }
 
-    let len = u32::try_from(packet.bytes.len()).map_err(|_| DivertError::Send {
+    let len = u32::try_from(bytes.len()).map_err(|_| DivertError::Send {
         code: NO_WIN32_CODE,
     })?;
     // Флаги описывают именно эти байты: снятый флаг заставит драйвер
     // пересчитать сумму при отправке, выставленный — оставит её как есть.
-    let checksums = checksum::inspect(&packet.bytes);
-    let address = addr::from_packet_addr(&packet.addr, checksums);
+    let checksums = checksum::inspect(bytes);
+    let address = addr::from_packet_addr(addr, checksums);
     let mut send_len: u32 = 0;
 
     // SAFETY: bytes доступны только для чтения на len байт, address — валидный
@@ -1240,7 +1258,7 @@ fn transmit(channel: &Channel, packet: &PacketRecord) -> Result<(), DivertError>
     let ok = unsafe {
         (channel.ffi.send)(
             channel.handle as Handle,
-            packet.bytes.as_ptr().cast(),
+            bytes.as_ptr().cast(),
             len,
             &mut send_len,
             &address,
@@ -1259,15 +1277,31 @@ fn transmit(channel: &Channel, packet: &PacketRecord) -> Result<(), DivertError>
 }
 
 fn send_one(channel: &mut Channel, packet: &PacketRecord) -> Result<(), DivertError> {
+    let result = send_parts_one(channel, &packet.bytes, &packet.addr);
+    if result.is_ok() {
+        forget_pending(channel, packet);
+    }
+    result
+}
+
+/// Отправляет заимствованные байты, не трогая очередь in-flight.
+///
+/// Мгновенный inject отправляет синтетический пакет, которого нет в очереди,
+/// поэтому снимать захват через `forget_pending` здесь нельзя: это могло бы
+/// снять чужой оригинал. Статистика и watchdog ведутся так же, как в `send`.
+fn send_parts_one(
+    channel: &mut Channel,
+    bytes: &[u8],
+    addr: &PacketAddr,
+) -> Result<(), DivertError> {
     if channel.closed || channel.closing || channel.close_failed {
         return Err(DivertError::Closed);
     }
 
-    match transmit(channel, packet) {
+    match transmit(channel, bytes, addr) {
         Ok(()) => {
             channel.watchdog.feed(true);
             channel.stats.sent += 1;
-            forget_pending(channel, packet);
             Ok(())
         }
         Err(error) => {
@@ -1353,7 +1387,7 @@ fn close_channel(channel: &mut Channel, already_shut_down: bool) -> bool {
 /// мьютекса, чтобы разбудить блокирующий recv: тогда второй shutdown не нужен.
 fn finish_close(channel: &mut Channel, already_shut_down: bool) {
     for packet in std::mem::take(&mut channel.pending) {
-        if transmit(channel, &packet).is_ok() {
+        if transmit(channel, &packet.bytes, &packet.addr).is_ok() {
             channel.stats.reinjected_on_close += 1;
         } else {
             channel.stats.errors += 1;

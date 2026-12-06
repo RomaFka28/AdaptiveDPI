@@ -7,7 +7,9 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use adpi_model::{AuditEvent, ConfigVersion, Decision, DomainName, FlowKey, PacketRecord};
+use adpi_model::{
+    AuditEvent, ConfigVersion, Decision, DomainName, FlowKey, PacketAddr, PacketRecord,
+};
 
 use crate::metric_names::CounterId;
 use crate::rules::RuleKey;
@@ -31,6 +33,15 @@ pub trait PacketSink {
 
     /// Отправляет один пакет.
     fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error>;
+
+    /// Отправляет один пакет по заимствованным байтам и адресу.
+    ///
+    /// Default implementation builds a [`PacketRecord`] and calls [`Self::send`],
+    /// so existing fakes keep compiling and behaving exactly as before. Adapters
+    /// that transmit immediately override this method to avoid copying bytes.
+    fn send_parts(&mut self, bytes: &[u8], addr: &PacketAddr) -> Result<(), Self::Error> {
+        self.send(&PacketRecord::new(bytes, *addr))
+    }
 }
 
 /// Источник времени с раздельными monotonic и wall-clock представлениями.
@@ -325,5 +336,46 @@ pub trait Controller {
                 flow, domain, strategy, outcome, latency, now, ownership,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        sent: Vec<PacketRecord>,
+    }
+
+    impl PacketSink for RecordingSink {
+        type Error = std::convert::Infallible;
+
+        fn send(&mut self, packet: &PacketRecord) -> Result<(), Self::Error> {
+            self.sent.push(packet.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn default_send_parts_builds_the_packet_a_caller_would_send() {
+        let bytes = b"borrowed datagram bytes";
+        let addr = PacketAddr::outbound()
+            .with_impostor(true)
+            .with_preserve_tcp_checksum(true)
+            .with_timestamp(42);
+        let expected = PacketRecord::new(bytes, addr);
+
+        let mut sent_directly = RecordingSink::default();
+        sent_directly.send(&expected).expect("send");
+
+        let mut sent_in_parts = RecordingSink::default();
+        sent_in_parts
+            .send_parts(expected.bytes(), &expected.addr)
+            .expect("send_parts");
+
+        assert_eq!(sent_in_parts.sent, sent_directly.sent);
+        assert_eq!(sent_in_parts.sent[0].bytes(), bytes);
+        assert_eq!(sent_in_parts.sent[0].addr, addr);
     }
 }

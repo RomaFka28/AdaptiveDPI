@@ -2700,8 +2700,8 @@ where
         };
 
         for output in &fakes {
-            let fake = packet_from_output(output);
-            match self.deliver(&fake) {
+            let address = output_address(output);
+            match self.deliver_parts(&output.bytes, &address) {
                 Ok(()) => self.increment_id(CounterId::UdpFakeSent, 1),
                 Err(DeliveryError::Failed(_)) => {
                     self.increment_id(CounterId::SinkErrors, 1);
@@ -2786,8 +2786,8 @@ where
             return self.forward(packet);
         }
         for output in &fakes {
-            let fake = packet_from_output(output);
-            match self.deliver(&fake) {
+            let address = output_address(output);
+            match self.deliver_parts(&output.bytes, &address) {
                 Ok(()) => self.increment_id(CounterId::UdpFakeSent, 1),
                 Err(DeliveryError::Failed(_)) => {
                     self.increment_id(CounterId::SinkErrors, 1);
@@ -3237,6 +3237,25 @@ where
         }
     }
 
+    /// Отправляет заимствованный output сразу, без копии в `PacketRecord`.
+    ///
+    /// Паника и ошибка обрабатываются так же, как в `deliver`: immediate-inject
+    /// остаётся fail-open и не меняет счётчики.
+    fn deliver_parts(
+        &mut self,
+        bytes: &[u8],
+        address: &PacketAddr,
+    ) -> Result<(), DeliveryError<Sink::Error>> {
+        match catch_unwind(AssertUnwindSafe(|| self.sink.send_parts(bytes, address))) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(DeliveryError::Failed(error)),
+            Err(_) => {
+                self.increment_id(CounterId::SinkPanics, 1);
+                Err(DeliveryError::Panicked)
+            }
+        }
+    }
+
     /// Отправляет оригинал после отказа преобразования.
     fn forward_after_failure(
         &mut self,
@@ -3292,8 +3311,8 @@ where
         }
 
         for output in &plan.fake_packets {
-            let packet = packet_from_output(output);
-            match self.deliver(&packet) {
+            let address = output_address(output);
+            match self.deliver_parts(&output.bytes, &address) {
                 Ok(()) => {}
                 Err(DeliveryError::Failed(_)) => {
                     self.increment_id(CounterId::SinkErrors, 1);
@@ -3570,10 +3589,15 @@ fn held_release_plan(
     })
 }
 
-fn packet_from_output(output: &OutPacket) -> PacketRecord {
+/// Адрес, с которым output уходит на провод: флаг impostor задаёт output.
+fn output_address(output: &OutPacket) -> PacketAddr {
     let mut address: PacketAddr = output.address;
     address.impostor = output.impostor;
-    PacketRecord::new(output.bytes.clone(), address)
+    address
+}
+
+fn packet_from_output(output: &OutPacket) -> PacketRecord {
+    PacketRecord::new(output.bytes.clone(), output_address(output))
 }
 
 /// Безопасная политика по умолчанию: весь трафик идёт direct.

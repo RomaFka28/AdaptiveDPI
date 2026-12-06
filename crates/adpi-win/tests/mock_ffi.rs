@@ -1093,6 +1093,37 @@ fn a_badsum_fake_is_sent_with_the_checksum_directive_and_unchanged_bytes() {
 }
 
 #[test]
+fn send_parts_keeps_the_checksum_directive_for_a_badsum_fake() {
+    let _serial = reset();
+    let mut broken = tcp_packet(443, b"payload");
+    broken[40] ^= 0xff; // corrupt only the TCP checksum, not the IPv4 checksum
+    let fake = PacketRecord::new(
+        broken.clone(),
+        PacketAddr::outbound()
+            .with_impostor(true)
+            .with_preserve_tcp_checksum(true),
+    );
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let mut sink = source.sink();
+    sink.send_parts(fake.bytes(), &fake.addr)
+        .expect("send_parts");
+
+    let state = mock();
+    let attempts = sends(&state.events);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].bytes, broken);
+    assert!(attempts[0].outbound);
+    assert!(attempts[0].impostor);
+    assert!(attempts[0].ip_checksum);
+    assert!(
+        attempts[0].tcp_checksum,
+        "the borrowed path must keep the same checksum directive as send"
+    );
+}
+
+#[test]
 fn open_failure_is_reported_without_close() {
     let _serial = reset();
     mock().plan.open_fails = true;
