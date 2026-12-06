@@ -1500,3 +1500,53 @@ fn a_udp_port_outside_the_voice_ranges_stays_direct() {
     assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
     assert_eq!(metrics.counter(METRIC_DIRECT), 1);
 }
+
+fn voice_config() -> PipelineConfig {
+    PipelineConfig {
+        quic: Some(QuicPipelineConfig {
+            fake: None,
+            allowlist: RuleCandidates::from_exact(BTreeMap::new()),
+            fragment_bytes: 0,
+            voice: Some(VoiceFakeProfile::new(3, 6).expect("voice profile")),
+        }),
+        ..PipelineConfig::default()
+    }
+}
+
+#[test]
+fn a_failed_voice_fake_still_delivers_the_original_exactly_once() {
+    let packet = udp_packet(50_000, &[0u8; 74]);
+    let original = packet.clone();
+    let (mut pipeline, metrics) =
+        pipeline_with(voice_config(), packet, FakePacketSink::failing_after(0));
+
+    assert_eq!(
+        pipeline.run_next().expect("failed voice fake falls back"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(
+        pipeline.sink().sent(),
+        &[original],
+        "the original is delivered once and no fake is kept"
+    );
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+}
+
+#[test]
+fn a_second_voice_fake_failure_keeps_the_first_fake_and_the_original() {
+    let packet = udp_packet(50_000, &[0u8; 74]);
+    let original = packet.clone();
+    let (mut pipeline, metrics) =
+        pipeline_with(voice_config(), packet, FakePacketSink::failing_after(2));
+
+    pipeline.run_next().expect("second voice fake fails open");
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 3, "two fakes, then the original");
+    assert!(sent[0].addr.impostor);
+    assert!(sent[1].addr.impostor);
+    assert_eq!(sent[2], original);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+}

@@ -36,7 +36,14 @@ staging до первой записи в install/data root или service, за
 
 Порядок для владельца; агент не генерирует и не хранит release-ключ.
 
-1. Сгенерировать пару (P-256) в отдельный каталог:
+В текущей сборке ключ **уже закреплён** (отпечаток ниже), поэтому шаги 1–4
+нужны только для ротации. При ротации новый public hex обязан совпасть с
+константой, иначе подписанный релиз будет отвергнут fail-closed.
+
+Отпечаток закреплённого ключа (uncompressed P-256):
+`04 70 b6 65 4d f8 e7 38 cf a9 2b 11 e8 7b 1b 6a 27 1e 3b cf 50 2f e3 a3 5b a4 20 5a bf 93 4b 1f 9f 92 c4 5b 07 77 4d da e1 40 a3 fb fe 86 2d a1 d8 be 1e e6 86 db 30 22 97 4a 87 d0 57 66 1c 66 0c`
+
+1. Только для ротации — сгенерировать новую пару (P-256) в отдельный каталог:
 
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-keygen.ps1 -OutDirectory D:\adpi-release-key
 

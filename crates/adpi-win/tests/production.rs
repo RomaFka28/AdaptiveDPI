@@ -1484,6 +1484,18 @@ fn quic_policy_is_built_only_from_a_complete_opt_in() {
 }
 
 #[test]
+fn voice_runtime_policy_reaches_the_udp_pipeline_config() {
+    let service = "version = 1\n\n[filter]\nipv4 = true\nipv6 = false\ntcp = true\nudp = true\nquic = false\nports = [80, 443]\n\n[voice]\nenabled = true\n\n[voice.fake]\nttl = 3\nrepeats = 6\n";
+    let bundle =
+        ConfigBundle::from_toml_strs(service, DOMAINS, STRATEGIES).expect("voice service parses");
+    let policy = build_runtime_policy(&bundle).expect("voice policy builds");
+    let udp = policy.quic.as_ref().expect("voice enables the UDP config");
+    assert!(udp.fake.is_none(), "QUIC stays off");
+    let voice = udp.voice.expect("voice profile");
+    assert_eq!(voice.ttl(), 3);
+    assert_eq!(voice.repeats(), 6);
+}
+#[test]
 fn quic_runtime_policy_reaches_the_pipeline_udp_branch() {
     let bundle = ConfigBundle::from_toml_strs(
         &quic_service(4, 2, "decoy.example.org"),
@@ -2937,9 +2949,9 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
         "www.youtube.com",
         "m.youtube.com",
         "i.ytimg.com",
+        "*.googlevideo.com",
         "yt3.ggpht.com",
         "*.youtube.com",
-        "*.googlevideo.com",
         "*.ytimg.com",
         "*.ggpht.com",
     ];
@@ -3076,11 +3088,31 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
         );
     }
 
+    // YouTube service nodes keep the ordered split first: a disordered burst
+    // to generate_204 was reset by the ISP and stalled SABR playback.
+    let pattern = "*.c.youtube.com";
+    let rule = bundle
+        .domains
+        .iter()
+        .find(|rule| rule.pattern == pattern)
+        .unwrap_or_else(|| panic!("config/domains.toml must declare the rule {pattern}"));
+    let candidates: Vec<&str> = rule
+        .strategy_candidates
+        .iter()
+        .map(|id| id.as_str())
+        .collect();
+    assert_eq!(
+        candidates.as_slice(),
+        ["tls_split", "tls_multidisorder"],
+        "config/domains.toml: {pattern} must try the ordered split first"
+    );
+
     // The disordered profile must not leak onto an unrelated rule.
     let disorder_patterns: Vec<&str> = YOUTUBE
         .iter()
         .chain(DISORDER_X_DISCORD.iter())
         .chain(DISORDER_SUBDOMAINS.iter())
+        .chain(["*.c.youtube.com"].iter())
         .copied()
         .collect();
     for rule in &bundle.domains {
@@ -3118,7 +3150,7 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
     // added here together with its expected profile.
     assert_eq!(
         bundle.domains.len(),
-        28,
+        29,
         "config/domains.toml must keep exactly the pinned set of rules, got {}",
         bundle.domains.len()
     );

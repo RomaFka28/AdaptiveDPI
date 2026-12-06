@@ -372,13 +372,13 @@ try {
 
     $blockedLines = @(
         "AdaptiveDPI $Version release candidate. Publication is disabled.",
-        'UNSIGNED: release.json carries the placeholder attestation signature; no release key exists and no signature is verified anywhere.',
+        'UNSIGNED: release.json carries the placeholder attestation signature; run scripts/release-sign.ps1 with the owner key before publishing.',
         'BLOCKED: official WinDivert package downloader is not implemented; installation accepts only a local ZIP supplied through ADPI_WINDIVERT_PACKAGE.',
-        'BLOCKED: release signing and publication are not enabled: no pinned release public key exists and publication stays disabled.',
+        'BLOCKED: publication stays disabled; signing is a manual owner step (scripts/release-sign.ps1) with the pinned P-256 key.',
         'Assets: the release build is limited to -p adpi-cli -p adpi-service; executable names are limited to adpi-cli.exe (required) and adpi-service.exe, and the set is whatever the current cargo build reports, plus service.toml, domains.toml, strategies.toml and verify-windivert-package.ps1.',
         'BLOCKED: real admin install/uninstall and live driver gates have not run on a real service.',
         'BLOCKED: loopback self-test, queue overflow and runtime/soak gates have not run.',
-        'BLOCKED: HTTPS release transport and production attestation trust are FailClosedTrust stubs.',
+        'BLOCKED: publication is manual; the HTTPS transport and the pinned P-256 trust are implemented in the client.',
         'See docs/security-review.md and docs/release-checklist.md.'
     )
     [System.IO.File]::WriteAllText(

@@ -61,6 +61,14 @@ pattern = "*.youtube.com"
 action = "allow"
 strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 
+# Служебные узлы c.youtube.com (generate_204): disordered split на них
+# иногда даёт RST, из-за чего YouTube считает узел мёртвым и SABR виснет.
+# Пробуем упорядоченный split первым.
+[[rules]]
+pattern = "*.c.youtube.com"
+action = "allow"
+strategy_candidates = ["tls_split", "tls_multidisorder"]
+
 [[rules]]
 pattern = "*.googlevideo.com"
 action = "allow"
