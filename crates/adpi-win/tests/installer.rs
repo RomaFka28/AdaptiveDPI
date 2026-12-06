@@ -1268,11 +1268,37 @@ fn a_second_uninstall_on_an_absent_install_succeeds() {
         !calls
             .iter()
             .any(|call| call.starts_with("detach_windivert_driver:")
-                || call == "query"
                 || call == "stop"
                 || call == "delete"
                 || call.starts_with("unregister_event_log:")),
-        "an absent install triggers no cleanup: {calls:?}"
+        "an absent install triggers no file or driver cleanup: {calls:?}"
+    );
+    // The single allowed SCM read proves that no service entry survived: a
+    // leftover entry is the one artifact an absent install still removes.
+    assert_eq!(calls.iter().filter(|call| *call == "query").count(), 1);
+}
+
+#[test]
+fn uninstall_of_an_absent_install_removes_a_leftover_service_entry() {
+    let fixture = Fixture::new("uninstall-leftover-service");
+    let mut host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("the first uninstall succeeds");
+    host.clear_calls();
+    // Simulate an uninstall that removed every file but left the SCM entry,
+    // which is what blocks a later install with `already_installed`.
+    host.scm_mut().set_state(ServiceState::Stopped);
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("a leftover service entry is removed by the next uninstall");
+
+    let calls = host.calls();
+    assert!(
+        calls.iter().any(|call| call == "delete"),
+        "the leftover entry must be deleted: {calls:?}"
     );
 }
 

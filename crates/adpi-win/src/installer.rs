@@ -717,6 +717,20 @@ impl<'a> Installer<'a> {
             // A fully absent install is the successful end state. Repeating
             // the command must not demand a record this uninstall removed;
             // any root that still exists is handled by the strict path below.
+            //
+            // A service entry that survived an earlier delete is still this
+            // install's artifact. Leaving it makes every later install fail
+            // with `already_installed`, so it is removed here as well; the
+            // driver is left alone because its ownership record is gone.
+            if let Ok(state) = self.host.scm().query() {
+                if state != ServiceState::NotInstalled {
+                    if state != ServiceState::Stopped {
+                        ServiceControl::new(self.host.scm()).stop(SERVICE_WAIT_TIMEOUT)?;
+                    }
+                    self.host.scm().delete()?;
+                    wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
+                }
+            }
             return Ok(UninstallReport {
                 install_root,
                 data_root,
