@@ -72,6 +72,10 @@
 
 ## DNS
 
+- Аватарки YouTube: `yt3.googleusercontent.com` провайдер рвёт по SNI
+  (DNS совпадает с DoH, `curl` без обхода — таймаут). Добавлены правила
+  `yt3.googleusercontent.com` и `*.googleusercontent.com` → `tls_multidisorder`;
+  проверено: `curl` 200 за 0.43 с, в браузере 2/2 аватарки.
 - `adpi-cli dns check <domain>` — read-only сравнение системного резолвера и
   DoH; `gemini.google.com` даёт `dns_blocked` (system NXDOMAIN/NODATA или
   sinkhole 0.0.0.0/127.x, DoH 8 адресов). DNS wire codec и DoH-клиент покрыты
@@ -147,6 +151,29 @@ Status/selection отдаёт по каждому домену `strategies[]`: `
   перед discovery/STUN-пакетом, медиа идёт direct. TTL и IPv4 Identification
   копируются у оригинала, сам пакет не меняется. Требует `filter.udp = true`
   и IPv4-only. Живой прогон: голос поднялся на ТСПУ-провайдере.
+
+- `filter.narrow_inbound = true` не поднимает входящие чистые ACK в user
+  space (`tcp.PayloadLength > 0 or tcp.Syn or tcp.Rst or tcp.Fin`); ServerHello,
+  MSS из SYN и RST/FIN остаются. По умолчанию выключено: замер 3×50 МБ дал
+  медианы 14.53 % (off) и 14.14 % (on) одного ядра — разница в пределах шума,
+  выигрыш не подтверждён.
+
+### Производительность (2026-12-07)
+
+Пять изменений в горячем пути, все — без изменения поведения:
+
+- контрольные суммы и FNV считаются 8-байтовыми полосами (`u128`-аккумулятор,
+  иначе теряются переносы; FNV нельзя свернуть через `P^8` — чередуются XOR и
+  умножение). Standalone: 1500 B 224 → 74 нс, 64 KB 9.8 → 3.0 мкс;
+  `packet_seed` фейка считается один раз на план, а не на копию;
+- метрики: `CounterId` + `[AtomicU64]` вместо мьютекса и `String` на инкремент,
+  имена и снимок сохранены, незнакомые имена — в extras-карте;
+- стратегии: `Vec<Arc<Strategy>>` + индекс по id, pinned-поток держит `Arc`
+  старого профиля (семантика swap сохранена);
+- `PacketRecord` хранит байты в `Arc<Vec<u8>>` с `bytes_mut()`/`Arc::make_mut`:
+  клоны в очереди и плане больше не копируют MTU;
+- `pipeline.delivery.dropped` считает брошенную очередь при закрытом handle;
+  busy-loop после успешного close устранён.
 
 Minor'ы M8 закрыты: TFO SYN+payload не удерживается; `flushed` считает только
 fail-open флаш; `count_fail_open` учитывает исход после фактической доставки;

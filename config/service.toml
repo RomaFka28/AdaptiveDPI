@@ -10,6 +10,10 @@ ipv6 = false
 tcp = true
 udp = false
 quic = false
+# Opt-in: не поднимать входящие чистые ACK в user space. Замер на 3×50 МБ:
+# медианы 14.53 % (off) и 14.14 % (on) одного ядра — в пределах шума, поэтому
+# по умолчанию выключено. Включать после собственного A/B на своём канале.
+narrow_inbound = false
 ports = [80, 443]
 
 # Захват QUIC выключен. Включение требует одновременно udp = true,
@@ -49,7 +53,7 @@ ports = [80, 443]
 # имён в нижнем регистре.
 # [dns_pin]
 # enabled = true
-# hosts = ["yt3.ggpht.com"]
+# hosts = ["yt3.ggpht.com", "yt3.googleusercontent.com"]
 
 [queue]
 # Длина очереди WinDivert фиксируется при открытии адаптера: изменение

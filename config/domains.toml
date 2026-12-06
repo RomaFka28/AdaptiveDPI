@@ -74,6 +74,19 @@ pattern = "*.googlevideo.com"
 action = "allow"
 strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
 
+# Аватарки YouTube отдаются с yt3.googleusercontent.com; провайдер рвёт
+# соединение по SNI (DNS совпадает с DoH, пакетная стратегия — единственный
+# рычаг).
+[[rules]]
+pattern = "yt3.googleusercontent.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
+[[rules]]
+pattern = "*.googleusercontent.com"
+action = "allow"
+strategy_candidates = ["tls_multidisorder", "tls_fake_sni"]
+
 [[rules]]
 pattern = "*.ytimg.com"
 action = "allow"
