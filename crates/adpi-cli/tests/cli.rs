@@ -151,6 +151,7 @@ fn malformed_arguments_are_usage_errors() {
     assert!(parse(["adpi", "dns"]).is_err());
     assert!(parse(["adpi", "dns", "check"]).is_err());
     assert!(parse(["adpi", "dns", "check", "*.example.com"]).is_err());
+    assert!(parse(["adpi", "dns", "check", "1.1.1.1"]).is_err());
     assert!(parse(["adpi", "log-tail", "not-a-number"]).is_err());
     assert!(parse(["adpi", "start", "extra"]).is_err());
     assert!(parse(["adpi", "stop", "extra"]).is_err());

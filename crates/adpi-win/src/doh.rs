@@ -111,7 +111,7 @@ fn parse_json(body: &[u8]) -> Result<DohAnswer, DohError> {
         .and_then(|status| u16::try_from(status).ok())
         .ok_or(DohError::InvalidJson)?;
     let mut addresses = Vec::new();
-    let mut min_ttl = u32::MAX;
+    let mut min_ttl: Option<u32> = None;
     if let Some(answers) = value.get("Answer").and_then(Value::as_array) {
         for answer in answers {
             let kind = answer.get("type").and_then(Value::as_u64);
@@ -127,16 +127,16 @@ fn parse_json(body: &[u8]) -> Result<DohAnswer, DohError> {
             addresses.push(address);
             if let Some(ttl) = answer.get("TTL").and_then(Value::as_u64) {
                 if let Ok(ttl) = u32::try_from(ttl) {
-                    min_ttl = min_ttl.min(ttl);
+                    min_ttl = Some(min_ttl.map_or(ttl, |current| current.min(ttl)));
                 }
             }
         }
     }
-    let present = !addresses.is_empty();
+    let min_ttl = if addresses.is_empty() { None } else { min_ttl };
     Ok(DohAnswer {
         status,
         addresses,
-        min_ttl: present.then_some(min_ttl),
+        min_ttl,
     })
 }
 
@@ -396,6 +396,13 @@ mod tests {
             vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)]
         );
         assert_eq!(answer.min_ttl, Some(30));
+    }
+
+    #[test]
+    fn reports_no_ttl_when_answers_omit_it() {
+        let body = br#"{"Status":0,"Answer":[{"type":1,"data":"192.0.2.1"}]}"#;
+        let answer = parse_json(body).expect("json");
+        assert_eq!(answer.min_ttl, None);
     }
 
     #[test]

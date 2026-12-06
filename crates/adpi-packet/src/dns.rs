@@ -89,6 +89,9 @@ pub fn parse_query(payload: &[u8]) -> Result<DnsQuery, ParseError> {
 /// [`u16::MAX`] bytes; larger plans are rejected so the caller can fail open.
 #[must_use]
 pub fn build_a_response(query: &DnsQuery, addresses: &[Ipv4Addr], ttl: u32) -> Option<Vec<u8>> {
+    if query.qtype != DNS_TYPE_A || query.qclass != DNS_CLASS_IN {
+        return None;
+    }
     let answer_count = u16::try_from(addresses.len()).ok()?;
     let mut flags = FLAG_RESPONSE | FLAG_RECURSION_AVAILABLE;
     if query.recursion_desired {
@@ -125,6 +128,9 @@ pub fn parse_a_response(payload: &[u8]) -> Result<(Vec<Ipv4Addr>, u32), ParseErr
     let header = payload.get(..DNS_HEADER_LEN).ok_or(ParseError::Truncated)?;
     let flags = u16::from_be_bytes([header[2], header[3]]);
     if flags & FLAG_RESPONSE == 0 {
+        return Err(ParseError::Malformed);
+    }
+    if flags & 0x000F != 0 {
         return Err(ParseError::Malformed);
     }
     let qdcount = u16::from_be_bytes([header[4], header[5]]);
@@ -208,7 +214,8 @@ fn parse_name(payload: &[u8], mut offset: usize) -> Result<(String, usize), Pars
         let end = start.checked_add(length).ok_or(ParseError::Truncated)?;
         let label = payload.get(start..end).ok_or(ParseError::Truncated)?;
         total = total.checked_add(length + 1).ok_or(ParseError::Malformed)?;
-        if total > DNS_MAX_NAME_LEN {
+        // The 255-octet wire limit includes the terminating root byte.
+        if total > DNS_MAX_NAME_LEN - 1 {
             return Err(ParseError::Malformed);
         }
         let text = std::str::from_utf8(label).map_err(|_| ParseError::Malformed)?;
@@ -314,5 +321,24 @@ mod tests {
         let mut truncated = query("example.com");
         truncated.truncate(14);
         assert_eq!(parse_query(&truncated), Err(ParseError::Truncated));
+    }
+
+    #[test]
+    fn build_requires_an_a_in_query() {
+        let mut parsed = parse_query(&query("example.com")).expect("query");
+        parsed.qtype = 28;
+        assert!(build_a_response(&parsed, &[Ipv4Addr::new(192, 0, 2, 1)], 60).is_none());
+        parsed.qtype = DNS_TYPE_A;
+        parsed.qclass = 3;
+        assert!(build_a_response(&parsed, &[Ipv4Addr::new(192, 0, 2, 1)], 60).is_none());
+    }
+
+    #[test]
+    fn parse_rejects_error_rcodes() {
+        let query = parse_query(&query("example.com")).expect("query");
+        let mut response =
+            build_a_response(&query, &[Ipv4Addr::new(192, 0, 2, 1)], 60).expect("response");
+        response[3] = 3;
+        assert_eq!(parse_a_response(&response), Err(ParseError::Malformed));
     }
 }

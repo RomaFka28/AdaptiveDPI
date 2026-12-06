@@ -297,6 +297,11 @@ where
             CliCommand::ConfigApply(rest[1].clone())
         }
         "dns" if rest.first().map(String::as_str) == Some("check") && rest.len() == 2 => {
+            if rest[1].parse::<std::net::IpAddr>().is_ok() {
+                return Err(CliError::Usage(
+                    "dns check expects a DNS name, not an IP literal".to_owned(),
+                ));
+            }
             CliCommand::DnsCheck(validate_exact_domain(&rest[1])?)
         }
         "domains" if rest.first().map(String::as_str) == Some("list") && rest.len() == 1 => {
@@ -502,10 +507,12 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
     let doh_answer = doh::query_a(domain, Duration::from_secs(6));
 
     let system_addresses = system.clone().unwrap_or_default();
-    let doh_addresses: Vec<String> = doh_answer
+    let mut doh_addresses: Vec<String> = doh_answer
         .as_ref()
         .map(|answer| answer.addresses.iter().map(ToString::to_string).collect())
         .unwrap_or_default();
+    doh_addresses.sort();
+    doh_addresses.dedup();
     let verdict = dns_verdict(&system, ipv6_only, &doh_answer);
 
     let system_error = system.err();
@@ -557,7 +564,14 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
                 })
                 .unwrap_or_default()
         };
-        format!("domain: {domain}\nsystem: {system_text}\ndoh: {doh_text}\nverdict: {verdict}\n")
+        let note = if verdict == "mismatch" {
+            "note: address sets differ; CDNs may return different edges\n"
+        } else {
+            ""
+        };
+        format!(
+            "domain: {domain}\nsystem: {system_text}\ndoh: {doh_text}\nverdict: {verdict}\n{note}"
+        )
     };
     RunResult::ok(ExitCode::Ok, output)
 }
@@ -577,6 +591,8 @@ pub fn render_help() -> String {
   config validate <dir>      local schema and semantic validation
   config apply <dir>         validate locally, then apply through the installed service
   dns check <domain>         compare the system resolver with DoH; changes nothing
+                             mismatch means answer sets differ (CDN/round-robin),
+                             not necessarily a block
 
   domains list
   domains add <domain>       exact domain or canonical *.suffix pattern;
