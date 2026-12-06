@@ -722,14 +722,20 @@ impl<'a> Installer<'a> {
             // install's artifact. Leaving it makes every later install fail
             // with `already_installed`, so it is removed here as well; the
             // driver is left alone because its ownership record is gone.
-            if let Ok(state) = self.host.scm().query() {
-                if state != ServiceState::NotInstalled {
+            match self.host.scm().query() {
+                Ok(ServiceState::NotInstalled) => {}
+                Ok(state) => {
                     if state != ServiceState::Stopped {
                         ServiceControl::new(self.host.scm()).stop(SERVICE_WAIT_TIMEOUT)?;
                     }
                     self.host.scm().delete()?;
                     wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
                 }
+                // A missing entry is the desired end state.
+                Err(ServiceControlError::NotFound) => {}
+                // Access denied or a manager failure is not "clean": report it
+                // instead of leaving the entry that blocks the next install.
+                Err(error) => return Err(error),
             }
             return Ok(UninstallReport {
                 install_root,
