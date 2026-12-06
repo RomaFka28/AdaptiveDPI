@@ -66,3 +66,6 @@ Desktop.ini
 # Machine-local live tooling and agent plan documents
 /live/
 /docs/superpowers/
+
+# Local work journal
+/PROGRESS.md

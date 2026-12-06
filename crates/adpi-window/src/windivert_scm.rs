@@ -690,7 +690,7 @@ mod tests {
         // arguments, a relative path, an 8.3 alias, an empty path or a
         // different file must never be deleted.
         for image in [
-            r"C:\Users\Roman\Desktop\zapret-discord-youtube-1.10.4\bin\WinDivert64.sys",
+            r"D:\tools\zapret\bin\WinDivert64.sys",
             r"C:\Program Files\AdaptiveDPI\payload\WinDivert64.sys",
             r"C:\Program Files\AdaptiveDPI\WinDivert64.sys --quiet",
             r"Program Files\AdaptiveDPI\WinDivert64.sys",

@@ -17,9 +17,9 @@
 
 - **Data path**: реализован и проверен живьём — install → start → attached → преобразование трафика → stop → uninstall. Сегментированный ClientHello удерживается, собирается и переписывается с release по midsld (M8).
 - **Обход DPI**: подтверждён на тестовом провайдере — YouTube (страницы и видео), x.com (лента), discord.com (вход и QR) открываются в браузере; GitHub не фильтруется.
-- **Release**: BLOCKED. Пакет unsigned, release public key не запинен, `adpi-cli update` отключён.
-- **Вехи M0–M9**: безопасный uninstall с выгрузкой драйвера, стратегии v2 (семантические позиции сплита, модификаторы фейка, fooling), ограниченный активный подбор, суффиксные и IPv4 CIDR-правила, multidisorder и seqovl, композиция шагов, отсечение по числу пакетов и MSS-сегментация, hold-and-rewrite ClientHello, отдельный id `tls_multidisorder` для заблокированных сайтов.
-- **Ограничения**: IPv4; TCP 80/443 (набор портов фиксирован валидацией MVP), UDP/443 (QUIC) — опциональный контур; поддерживаемые стратегии — `tls_split`, `tls_multidisorder` (те же позиции сплита, но сегменты отправляются в обратном порядке), `tls_fake_sni` (с повторами, сдвигом sequence, модификаторами фейка, fooling и split реального ClientHello), `http_host_split` и композиция `steps`.
+- **Release**: пакет не подписан, публикация отключена. Release-ключ закреплён, `adpi-cli update` подключён и требует `ADPI_INSTALL_ROOT`.
+- **Вехи M0–M9**: безопасный uninstall с выгрузкой драйвера, стратегии v2 (семантические позиции сплита, модификаторы фейка, fooling), ограниченный активный подбор, суффиксные и IPv4 CIDR-правила, multidisorder и seqovl, композиция шагов, отсечение по числу пакетов и MSS-сегментация, hold-and-rewrite ClientHello, отдельный id `tls_multidisorder` для заблокированных сайтов. Дополнительно: opt-in Discord voice (UDP-фейки только перед discovery/STUN), `ip_id_zero`, `badsum` и offset-позиции `sld+N`/`midsld-N`/`endhost-N`.
+- **Ограничения**: IPv4; TCP 80/443 (набор портов фиксирован валидацией MVP), UDP/443 (QUIC) и голосовые порты Discord — опциональные контуры; поддерживаемые стратегии — `tls_split`, `tls_multidisorder` (те же позиции сплита, но сегменты отправляются в обратном порядке), `tls_fake_sni` (с повторами, сдвигом sequence, модификаторами фейка, fooling и split реального ClientHello), `http_host_split` и композиция `steps`.
 
 Проверенный результат на тестовом ISP (штатный конфиг, фильтр активен):
 
