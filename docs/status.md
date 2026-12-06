@@ -28,14 +28,15 @@
 
 ## Конфигурация
 
-- 27 правил в `config/domains.toml`: YouTube (9), X (6), Discord (10) начинаются с
+- 30 правил в `config/domains.toml`: YouTube и его CDN (11, включая
+  `yt3.googleusercontent.com`), X (7), Discord (10) начинаются с
   `tls_multidisorder`; `github.com` и `objects.githubusercontent.com` — с `tls_split`.
 - `config/strategies.toml`: `tls_split` (позиции `sni`+`midsld`, `disorder=false`) и
   `tls_multidisorder` (те же позиции, `disorder=true`), плюс `tls_fake_sni` и
   `http_host_split`. Доступен opt-in `randomize_split` (по умолчанию выключен):
   сдвигает границу `sni` внутри имени детерминированно по байтам ClientHello.
 - Pin-тест `shipped_config_uses_multidisorder_for_the_blocked_sites` держит состав
-  набора (ровно 27), полные пары кандидатов, `action = allow`, пустые exclusions и
+  набора (ровно 30), полные пары кандидатов, `action = allow`, пустые exclusions и
   отсутствие дублей.
 
 ## Живой прогон 2026-12-05
