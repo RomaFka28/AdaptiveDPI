@@ -4,7 +4,7 @@
 //! то есть от первого байта TLS-записи, а не от начала записи или расширения.
 //! Такое смещение напрямую задаёт границу TCP-сегмента.
 
-use adpi_packet::ClientHelloInfo;
+use adpi_packet::{fnv1a64, ClientHelloInfo};
 
 /// Базовая семантическая точка разделения ClientHello.
 ///
@@ -211,11 +211,6 @@ fn mid_sld_offset(payload: &[u8], info: &ClientHelloInfo) -> Option<usize> {
         .checked_add(label_len / 2)
 }
 
-/// FNV-1a offset basis for the per-ClientHello split seed.
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-/// FNV-1a prime.
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
 /// Разрешает набор семантических позиций в абсолютные смещения.
 ///
 /// При `randomize` граница `sni` сдвигается в детерминированную точку между
@@ -244,12 +239,7 @@ pub(crate) fn resolve_positions(
 
 /// FNV-1a по полному payload TLS-записи ClientHello.
 fn payload_seed(payload: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET_BASIS;
-    for byte in payload {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
+    fnv1a64(payload)
 }
 
 /// Возвращает точку в `[sni_start, mid_sld)`.

@@ -10,7 +10,9 @@
 //! заданы.
 
 use adpi_model::DomainName;
-use adpi_packet::{client_hello_info, PacketView, TCP_FLAG_ACK, TCP_FLAG_PSH, TCP_MIN_HEADER_LEN};
+use adpi_packet::{
+    client_hello_info, fnv1a64, PacketView, TCP_FLAG_ACK, TCP_FLAG_PSH, TCP_MIN_HEADER_LEN,
+};
 
 use crate::plan::{self, TcpOverrides, TransformPlan};
 use crate::split_position::TlsSplitPosition;
@@ -456,15 +458,19 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         &[]
     };
 
+    // The seed hashes the whole captured packet, so it is computed once here
+    // and shared by every copy: the bytes stay identical, the hash does not run
+    // once per fake.
+    let seed = packet_seed(packet);
     let mut fake_packets = Vec::with_capacity(usize::from(profile.repeats()));
     for copy in 0..profile.repeats() {
         let random = if profile.rnd() {
-            client_random_for_copy(packet, copy)
+            client_random_for_copy(seed, copy)
         } else {
-            client_random(packet)
+            expand_random(seed)
         };
         // rndsni, when present, replaces the fixed SNI for every copy.
-        let sni = fake_sni(profile, packet, copy);
+        let sni = fake_sni(profile, copy, seed);
         let Some(fake_payload) = build_client_hello(sni, random, session_id) else {
             return TransformPlan::direct_view(packet);
         };
@@ -491,7 +497,7 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         } else {
             None
         };
-        let options = match fake_tcp_options(packet, profile, copy) {
+        let options = match fake_tcp_options(packet, profile, copy, seed) {
             FakeTcpOptions::Unchanged => None,
             FakeTcpOptions::Replace(options) => Some(options),
             FakeTcpOptions::Unrepresentable => return TransformPlan::direct_view(packet),
@@ -548,41 +554,30 @@ fn real_split(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> TransformPla
 }
 
 /// Выбирает имя хоста для очередной копии.
-fn fake_sni<'a>(profile: &'a FakeTlsProfile, packet: &PacketView<'_>, copy: u8) -> &'a DomainName {
+fn fake_sni(profile: &FakeTlsProfile, copy: u8, seed: u64) -> &DomainName {
     if profile.rndsni().is_empty() {
         return profile.sni();
     }
-    let index = usize::try_from(copy_seed(packet, copy) % profile.rndsni().len() as u64)
+    let index = usize::try_from(copy_seed_from(seed, copy) % profile.rndsni().len() as u64)
         .unwrap_or_default();
     &profile.rndsni()[index]
 }
 
-/// Выводит ClientHello random из байтов исходного пакета.
+/// Выводит ClientHello random конкретной копии из seed пакета.
 ///
 /// FNV-1a по захваченным байтам (адреса, порты, sequence, payload) задаёт seed
 /// для xorshift-развёртки: разные соединения получают разный fake random, а
 /// одинаковый вход всегда даёт одинаковый план. Константный шаблон позволил бы
-/// связать все fake ClientHello с одним отпечатком.
-fn client_random(packet: &PacketView<'_>) -> [u8; 32] {
-    expand_random(packet_seed(packet))
-}
-
-/// Возвращает random конкретной копии.
-///
-/// Разные номера копий дают разные seed, а xorshift-развёртка с умножением
-/// биективна на 64-битном состоянии, поэтому весь random у двух копий одного
-/// плана различается.
-fn client_random_for_copy(packet: &PacketView<'_>, copy: u8) -> [u8; 32] {
-    expand_random(copy_seed(packet, copy))
+/// связать все fake ClientHello с одним отпечатком. Разные номера копий дают
+/// разные seed, а xorshift-развёртка с умножением биективна на 64-битном
+/// состоянии, поэтому весь random у двух копий одного плана различается.
+fn client_random_for_copy(seed: u64, copy: u8) -> [u8; 32] {
+    expand_random(copy_seed_from(seed, copy))
 }
 
 /// FNV-1a по полным байтам пакета.
 fn packet_seed(packet: &PacketView<'_>) -> u64 {
-    let mut state = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in packet.bytes() {
-        state ^= u64::from(*byte);
-        state = state.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let mut state = fnv1a64(packet.bytes());
     if state == 0 {
         state = 0x9e37_79b9_7f4a_7c15;
     }
@@ -590,8 +585,8 @@ fn packet_seed(packet: &PacketView<'_>) -> u64 {
 }
 
 /// Смешивает seed пакета с номером копии.
-fn copy_seed(packet: &PacketView<'_>, copy: u8) -> u64 {
-    packet_seed(packet) ^ (u64::from(copy) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+fn copy_seed_from(seed: u64, copy: u8) -> u64 {
+    seed ^ (u64::from(copy) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 /// Разворачивает 64-битное состояние в 32 байта.
@@ -677,7 +672,12 @@ fn missing_md5_options(profile: &FakeTlsProfile) -> FakeTcpOptions {
 /// выключенных параметрах (и при отсутствии timestamp) заголовок копируется
 /// побайтово, как раньше. Если `tcp_md5` запрошен, но опция не помещается в
 /// 40-байтовую область, результат — [FakeTcpOptions::Unrepresentable].
-fn fake_tcp_options(packet: &PacketView<'_>, profile: &FakeTlsProfile, copy: u8) -> FakeTcpOptions {
+fn fake_tcp_options(
+    packet: &PacketView<'_>,
+    profile: &FakeTlsProfile,
+    copy: u8,
+    seed: u64,
+) -> FakeTcpOptions {
     if !profile.tcp_md5() && !profile.tcp_ts_up() {
         return FakeTcpOptions::Unchanged;
     }
@@ -706,7 +706,7 @@ fn fake_tcp_options(packet: &PacketView<'_>, profile: &FakeTlsProfile, copy: u8)
         }
     }
     if profile.tcp_md5() {
-        let digest = fake_md5_digest(packet, copy);
+        let digest = fake_md5_digest(seed, copy);
         let Some(appended) = append_md5_option(&options, digest) else {
             return FakeTcpOptions::Unrepresentable;
         };
@@ -826,8 +826,8 @@ fn pad_options(mut options: Vec<u8>) -> Vec<u8> {
 /// Ключа нет: RFC 2385 здесь не аутентифицирует сегмент, а заполняет опцию
 /// стабильным значением, зависящим от захваченного пакета и номера копии.
 /// Новая криптографическая зависимость для этого не нужна.
-fn fake_md5_digest(packet: &PacketView<'_>, copy: u8) -> [u8; 16] {
-    let random = expand_random(copy_seed(packet, copy) ^ 0x6d64_3573_0000_0001);
+fn fake_md5_digest(seed: u64, copy: u8) -> [u8; 16] {
+    let random = expand_random(copy_seed_from(seed, copy) ^ 0x6d64_3573_0000_0001);
     let mut digest = [0_u8; 16];
     digest.copy_from_slice(&random[..16]);
     digest
