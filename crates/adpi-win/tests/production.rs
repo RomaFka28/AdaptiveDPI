@@ -512,6 +512,10 @@ impl DataPathFactory for FakeFactory {
     type Source = FakeSource;
     type Sink = FakeSink;
 
+    fn audit_event_log(&self) -> bool {
+        false
+    }
+
     fn transform_panic_for_test(&self) -> bool {
         self.transform_panic
     }
@@ -1012,6 +1016,9 @@ fn an_unwritable_audit_log_directory_does_not_drop_the_packet() {
         "a failed audit write must keep the fail-open delivery exactly once"
     );
     assert_eq!(counter(&metrics, "pipeline.fail_open"), 1);
+    // The hook publishes the failure, so an operator sees a broken audit path
+    // in status instead of silently losing records.
+    wait_for_counter(&metrics, adpi_win::audit::AUDIT_FAILURE_METRIC, 1);
     assert!(
         data_path.control().is_open(),
         "a failed audit write must not close the data path"

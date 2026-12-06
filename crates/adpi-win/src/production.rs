@@ -523,6 +523,14 @@ pub trait DataPathFactory {
         Box::new(|| ())
     }
 
+    /// Whether the packet thread opens the real Windows Event Log for audit.
+    ///
+    /// Production returns true. Tests return false so a source registered on
+    /// the machine is never written by the suite.
+    fn audit_event_log(&self) -> bool {
+        true
+    }
+
     /// Test-only seam: makes the next strategy transform panic.
     ///
     /// Production returns false and never reads it. Tests override it to drive
@@ -1431,6 +1439,7 @@ where
     } = opened;
     let shutdown = Arc::clone(&state);
     let hook = factory.packet_thread_hook();
+    let audit_event_log = factory.audit_event_log();
     #[cfg(debug_assertions)]
     let transform_panic_for_test = factory.transform_panic_for_test();
     let job_live = Arc::clone(&live);
@@ -1470,11 +1479,20 @@ where
             // and one append stay bounded; a queue would trade that for silent
             // drops and a join contract the data path does not need to carry.
             let log = RollingFileLog::new(log_dir, DEFAULT_MAX_LOG_BYTES);
-            let events = match WindowsEventLog::open() {
-                Ok(events) => ProductionEventLog::Windows(events),
-                Err(_) => ProductionEventLog::Discard,
+            let events = if audit_event_log {
+                match WindowsEventLog::open() {
+                    Ok(events) => ProductionEventLog::Windows(events),
+                    Err(_) => ProductionEventLog::Discard,
+                }
+            } else {
+                ProductionEventLog::Discard
             };
-            let controller = AuditController::new(controller, log, events);
+            let audit_metrics = metrics.clone();
+            let controller = AuditController::new(controller, log, events).with_failure_hook(
+                Box::new(move |_total| {
+                    audit_metrics.increment(crate::audit::AUDIT_FAILURE_METRIC, 1);
+                }),
+            );
             // The pipeline resolves through SharedDnsCache: no DNS query is
             // made here and the cache starts empty. Only an explicit
             // `DataPathControl::observe_dns` source publishes TTL-bounded
@@ -1614,6 +1632,10 @@ fn run_packet_loop<Source, Sink, E>(
             }
         }
     }
+    // Whatever ended the loop, the remaining delivery queue cannot be sent
+    // any more; count it once here so a normal stop, a fatal source error and
+    // a panic are not silent. The sink-error path may already have emptied it.
+    pipeline.abandon_pending_delivery();
     if panicked {
         state.mark_fatal();
     }

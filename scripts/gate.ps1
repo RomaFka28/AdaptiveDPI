@@ -21,13 +21,14 @@ $agentDir = Join-Path $root 'live\agent'
 $request = Join-Path $agentDir 'request.json'
 $result = Join-Path $agentDir 'result.json'
 
-function Invoke-Agent([string]$Action) {
+function Invoke-Agent([string]$Action, [int]$TimeoutSeconds = 120) {
     # A freshly started agent has no result file yet; the request itself is
     # enough, and any answer newer than the previous one counts.
     $before = if (Test-Path $result) { (Get-Item $result).LastWriteTimeUtc.Ticks } else { 0 }
     $payload = @{ action = $Action } | ConvertTo-Json -Compress
     Set-Content -Path $request -Value $payload -Encoding utf8
-    for ($i = 0; $i -lt 60; $i++) {
+    $attempts = [math]::Max(1, [math]::Ceiling($TimeoutSeconds / 2))
+    for ($i = 0; $i -lt $attempts; $i++) {
         Start-Sleep -Seconds 2
         if ((Test-Path $result) -and (Get-Item $result).LastWriteTimeUtc.Ticks -gt $before) {
             $text = Get-Content $result -Raw
@@ -38,12 +39,24 @@ function Invoke-Agent([string]$Action) {
             return $parsed
         }
     }
-    throw "agent did not answer '$Action' in 120 s"
+    throw "agent did not answer '$Action' in $TimeoutSeconds s"
+}
+
+function Test-Agent {
+    # The directory survives a dead agent, so liveness needs a round trip.
+    if (-not (Test-Path $agentDir)) { return $false }
+    try {
+        $reply = Invoke-Agent 'status' 10
+        return ($reply.exit -eq 0)
+    }
+    catch {
+        return $false
+    }
 }
 
 $service = Get-Service AdaptiveDPI -ErrorAction SilentlyContinue
 $serviceWasRunning = $service -and $service.Status -eq 'Running'
-$agentAvailable = Test-Path $agentDir
+$agentAvailable = Test-Agent
 $stopAttempted = $false
 
 $failed = @()

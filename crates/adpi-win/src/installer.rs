@@ -776,6 +776,13 @@ impl<'a> Installer<'a> {
         let installed = match self.host.scm().query() {
             Ok(state) => Some(state),
             Err(ServiceControlError::NotFound) => None,
+            // A concurrent uninstall already marked the object for deletion:
+            // it disappears once its handles close, so wait that window out
+            // instead of failing this uninstall with a race.
+            Err(ServiceControlError::MarkedForDeletion) => {
+                wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
+                None
+            }
             Err(error) => return Err(error),
         };
         if let Some(state) = installed {

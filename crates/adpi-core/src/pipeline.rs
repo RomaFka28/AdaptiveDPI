@@ -691,6 +691,15 @@ pub const METRIC_SINK_PANICS: &str = "pipeline.sink_panics";
 /// Не складывать с `pipeline.sink_errors`: тот считает неудачные попытки
 /// доставки, а этот — очередь, брошенную при закрытии. Их сумма не является
 /// числом потерянных пакетов и на дашборде должна читаться отдельно.
+/// Counts queued deliveries abandoned when the packet loop stops.
+///
+/// The queue is dropped on every exit (sink error with a closed handle, normal
+/// stop, fatal source error, panic), so this is not a lost-capture counter:
+/// the adapter re-injects the original capture when the handle closes. After a
+/// **partial** delivery, though, the successful output already removed the
+/// capture from the adapter queue, so a dropped tail can be real payload loss.
+/// Do not add this to `pipeline.sink_errors` as one loss figure: that counter
+/// counts failed attempts.
 pub const METRIC_DELIVERY_DROPPED: &str = "pipeline.delivery.dropped";
 /// Счётчик паник clock.
 pub const METRIC_CLOCK_ERRORS: &str = "pipeline.clock_errors";

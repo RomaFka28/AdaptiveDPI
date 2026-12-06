@@ -690,6 +690,9 @@ pub struct AuditController<C, L: LogSink, E: EventLogSink> {
     inner: C,
     logger: Mutex<AuditLogger<L, E>>,
     failures: AtomicU64,
+    /// Called after every failed write with the running failure count, so the
+    /// production composition can publish [`AUDIT_FAILURE_METRIC`].
+    on_failure: Option<Box<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
@@ -709,6 +712,7 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
             inner,
             logger: Mutex::new(AuditLogger::new(log, events, policy)),
             failures: AtomicU64::new(0),
+            on_failure: None,
         }
     }
 
@@ -748,6 +752,17 @@ impl<C, L: LogSink, E: EventLogSink> AuditController<C, L, E> {
         self.failures.load(Ordering::Relaxed)
     }
 
+    /// Publishes every failed write to `hook` with the running count.
+    ///
+    /// The composition root uses it to increment [`AUDIT_FAILURE_METRIC`]; a
+    /// failing log directory or Event Log must be visible in `status`, not
+    /// only inside a thread that owns the controller.
+    #[must_use]
+    pub fn with_failure_hook(mut self, hook: Box<dyn Fn(u64) + Send + Sync>) -> Self {
+        self.on_failure = Some(hook);
+        self
+    }
+
     fn lock(&self) -> MutexGuard<'_, AuditLogger<L, E>> {
         self.logger.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -775,7 +790,10 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
         // Fail-open: сбой аудита не останавливает обработку трафика, но
         // учитывается счётчиком, а не проглатывается молча.
         if self.record(event).is_err() {
-            self.failures.fetch_add(1, Ordering::Relaxed);
+            let total = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(hook) = self.on_failure.as_ref() {
+                hook(total);
+            }
         }
         self.inner.observe(event);
     }
