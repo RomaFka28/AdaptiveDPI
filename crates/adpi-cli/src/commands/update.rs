@@ -4,12 +4,11 @@
 //! own executable. Network access and signature verification are injected by
 //! [`WinHttpReleaseTransport`] and [`P256AttestationTrust`].
 //!
-//! The production release public key is a source constant that is deliberately
-//! empty until the owner supplies it: [`P256AttestationTrust::production`]
-//! fails closed while [`PINNED_RELEASE_PUBLIC_KEY`] is None, so no update can be
-//! activated with a test key or a key supplied through the environment, the
-//! command line or a configuration file. The command still reports that the
-//! update path is unavailable instead of reaching the network.
+//! The production release public key is a source constant pinned by the
+//! owner: [`P256AttestationTrust::production`] builds the trust anchor from it
+//! and fails closed while [`PINNED_RELEASE_PUBLIC_KEY`] is None, so no update
+//! can be activated with a test key or a key supplied through the environment,
+//! the command line or a configuration file.
 //!
 //! The install root comes from ADPI_INSTALL_ROOT and drives both the installer
 //! and the staging directory. Staging defaults to a subdirectory of that
