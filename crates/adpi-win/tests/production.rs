@@ -32,8 +32,8 @@ use adpi_win::metrics::{
     LocalMetrics, CLOSE_TIMEOUT_METRIC, LOST_PACKET_METRIC, SHUTDOWN_FAILURE_METRIC,
 };
 use adpi_win::production::{
-    build_runtime_policy, start_with_factory, DataPathConfig, DataPathControl, DataPathError,
-    DataPathFactory, DataPathLoader, OpenedAdapter, RuntimePolicy,
+    build_runtime_policy, capture_filter, start_with_factory, DataPathConfig, DataPathControl,
+    DataPathError, DataPathFactory, DataPathLoader, OpenedAdapter, RuntimePolicy,
 };
 use adpi_win::windivert_loader::LoaderError;
 use adpi_win::RuleCounts;
@@ -683,6 +683,30 @@ fn config() -> DataPathConfig {
         install_root: PathBuf::from(r"C:\fake\windivert"),
         log_dir: test_log_dir(),
     }
+}
+
+#[test]
+fn the_narrow_inbound_opt_in_reaches_the_production_filter() {
+    let inbound = "(inbound and (tcp.PayloadLength > 0 or tcp.Syn or tcp.Rst or tcp.Fin)";
+    let mut data_path_config = config();
+
+    let wide = capture_filter(&data_path_config);
+    assert!(
+        !wide.contains(inbound),
+        "the default composition must keep every inbound ACK: {wide}"
+    );
+
+    data_path_config.config.service.filter.narrow_inbound = true;
+    let narrow = capture_filter(&data_path_config);
+    assert_eq!(
+        narrow.matches(inbound).count(),
+        1,
+        "the bundle flag must reach the filter builder exactly once: {narrow}"
+    );
+    assert!(
+        narrow.contains("tcp.SrcPort == 80"),
+        "the inbound ports must stay bounded: {narrow}"
+    );
 }
 
 #[test]

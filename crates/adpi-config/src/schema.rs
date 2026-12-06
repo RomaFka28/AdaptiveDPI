@@ -100,6 +100,14 @@ fn dns_pin_is_default(pin: &DnsPinConfig) -> bool {
     !pin.enabled && pin.hosts.is_empty()
 }
 
+/// Returns true for an optional boolean that is still off.
+///
+/// A default switch is omitted from persisted snapshots so a build that does
+/// not know the field can still read them, which keeps rollback possible.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Packet capture filter.
 ///
 /// The MVP captures outbound IPv4 TCP only; the remaining switches exist so
@@ -119,6 +127,15 @@ pub struct FilterConfig {
     pub udp: bool,
     /// Whether QUIC traffic is captured.
     pub quic: bool,
+    /// Whether inbound capture also requires payload or a control flag.
+    ///
+    /// Off by default: the inbound branch then keeps every server ACK, which
+    /// is the pre-opt-in behaviour. When on, the inbound clause additionally
+    /// requires `tcp.PayloadLength > 0 or tcp.Syn or tcp.Rst or tcp.Fin`, so a
+    /// pure ACK stays in the driver. The setting is only meaningful for IPv4
+    /// TCP capture and changes nothing else in the filter.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub narrow_inbound: bool,
     /// TCP destination ports included in the filter.
     pub ports: Vec<u16>,
 }
@@ -131,6 +148,7 @@ impl Default for FilterConfig {
             tcp: true,
             udp: false,
             quic: false,
+            narrow_inbound: false,
             ports: MVP_TCP_PORTS.to_vec(),
         }
     }

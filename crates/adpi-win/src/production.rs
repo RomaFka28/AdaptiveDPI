@@ -2643,6 +2643,17 @@ fn exact_domain(pattern: &str) -> Option<DomainName> {
     DomainName::parse(pattern).ok()
 }
 
+/// Builds the WinDivert filter the production factory opens for a bundle.
+///
+/// The filter comes from the same [DataPathConfig::config] the factory hands to
+/// the adapter, so an opt-in such as `filter.narrow_inbound` cannot be dropped
+/// between the configuration bundle and `WinDivertOpen`. Tests use this to
+/// prove that the flag reaches the filter builder without a real driver.
+#[must_use]
+pub fn capture_filter(config: &DataPathConfig) -> String {
+    crate::filter::build_filter(&config.config.service)
+}
+
 /// Production factory: the real loader and the real WinDivert adapter.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsDataPathFactory;
@@ -2667,9 +2678,14 @@ impl DataPathFactory for WindowsDataPathFactory {
         // whole adapter lifetime and closes the adapter before releasing it.
         let table = unsafe { DataPathLoader::binding(loader) };
         let sink_metrics: Arc<dyn Metrics + Send + Sync> = Arc::new(metrics.clone());
-        let source =
-            WindowsPacketSource::open_with_metrics(table, &config.config.service, sink_metrics)
-                .map_err(DataPathError::Adapter)?;
+        let filter = capture_filter(config);
+        let source = WindowsPacketSource::open_with_filter(
+            table,
+            &config.config.service,
+            filter,
+            sink_metrics,
+        )
+        .map_err(DataPathError::Adapter)?;
         let sink = source.sink();
         let handle: Arc<dyn AdapterHandle> = Arc::new(SinkAdapter {
             sink: source.sink(),

@@ -659,7 +659,7 @@ impl WindowsPacketSource {
     /// `DivertError::Param` — параметр не принят (с кодом Win32);
     /// `DivertError::FilterNul` — в фильтре есть NUL.
     pub fn open(ffi: WinDivertBinding, config: &ServiceConfig) -> Result<Self, DivertError> {
-        Self::open_inner(ffi, config, None)
+        Self::open_inner(ffi, config, build_filter(config), None)
     }
 
     /// Открывает handle и публикует настоящие потери очереди в metrics.
@@ -679,15 +679,30 @@ impl WindowsPacketSource {
         config: &ServiceConfig,
         metrics: Arc<dyn Metrics + Send + Sync>,
     ) -> Result<Self, DivertError> {
-        Self::open_inner(ffi, config, Some(metrics))
+        Self::open_inner(ffi, config, build_filter(config), Some(metrics))
+    }
+
+    /// Открывает handle с фильтром, который уже построил composition root.
+    ///
+    /// Production-фабрика строит фильтр из того же `ServiceConfig`, который
+    /// передаёт сюда, поэтому opt-in `filter.narrow_inbound` не может
+    /// потеряться между бандлом и `WinDivertOpen`. Fallback на широкий
+    /// фильтр по-прежнему выводится из `config`.
+    pub(crate) fn open_with_filter(
+        ffi: WinDivertBinding,
+        config: &ServiceConfig,
+        filter: String,
+        metrics: Arc<dyn Metrics + Send + Sync>,
+    ) -> Result<Self, DivertError> {
+        Self::open_inner(ffi, config, filter, Some(metrics))
     }
 
     fn open_inner(
         ffi: WinDivertBinding,
         config: &ServiceConfig,
+        narrow: String,
         metrics: Option<Arc<dyn Metrics + Send + Sync>>,
     ) -> Result<Self, DivertError> {
-        let narrow = build_filter(config);
         let (filter, channel) = match open_channel(ffi, &narrow, config, metrics.clone()) {
             Ok(channel) => (narrow, channel),
             Err(DivertError::Open { code }) => {

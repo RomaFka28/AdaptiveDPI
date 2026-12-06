@@ -469,6 +469,31 @@ fn unsafe_mvp_settings_are_rejected() {
 }
 
 #[test]
+fn narrow_inbound_is_opt_in_and_requires_ipv4_tcp_capture() {
+    let bundle = valid_bundle();
+    assert!(
+        !bundle.service.filter.narrow_inbound,
+        "the shipped default keeps the wide inbound clause"
+    );
+
+    let service = SERVICE.replace(
+        "ports = [80, 443]",
+        "narrow_inbound = true\nports = [80, 443]",
+    );
+    let bundle = bundle_with_service(&service);
+    validate_bundle(&bundle).expect("the opt-in is valid with IPv4 TCP capture");
+    assert!(bundle.service.filter.narrow_inbound);
+
+    let without_tcp = service.replace("tcp = true", "tcp = false");
+    let error = validate_bundle(&bundle_with_service(&without_tcp)).unwrap_err();
+    assert_issue(
+        &error,
+        ValidationCode::InvalidFilter,
+        "service.filter.narrow_inbound",
+    );
+}
+
+#[test]
 fn quic_capture_requires_both_switches_and_the_opt_in_section() {
     let udp_only = SERVICE.replace("udp = false", "udp = true");
     let quic_only = SERVICE.replace("quic = false", "quic = true");
@@ -800,6 +825,30 @@ fn a_default_quic_section_is_omitted_from_persisted_snapshots() {
     let parsed: adpi_config::ServiceConfig =
         toml::from_str(&text).expect("the enabled document round-trips");
     assert_eq!(parsed, enabled);
+}
+
+#[test]
+fn a_default_narrow_inbound_is_omitted_from_persisted_snapshots() {
+    let service = adpi_config::ServiceConfig::default();
+    let text = toml::to_string(&service).expect("the service document serializes");
+    assert!(
+        !text.contains("narrow_inbound"),
+        "an off switch must not break rollback to a build that predates it: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("a persisted service document round-trips");
+    assert_eq!(parsed, service);
+
+    let mut narrowed = service.clone();
+    narrowed.filter.narrow_inbound = true;
+    let text = toml::to_string(&narrowed).expect("the opt-in is persisted");
+    assert!(
+        text.contains("narrow_inbound = true"),
+        "an operator-enabled switch must survive a snapshot: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("the narrowed document round-trips");
+    assert_eq!(parsed, narrowed);
 }
 
 #[test]
