@@ -230,6 +230,59 @@ pub fn clear_at(path: &Path) -> Result<bool, HostsPinError> {
     apply_at(path, &[])
 }
 
+/// Reads the pin block that is currently in the hosts file at `path`.
+///
+/// Lines outside the block and malformed lines inside it are ignored; a
+/// missing file is an empty list. The caller uses this to tell a real hijack
+/// from its own earlier mapping: a name the block already pins answers with
+/// that address, which must not be mistaken for a clean system answer.
+///
+/// # Errors
+///
+/// Returns [`HostsPinError::NotUtf8`] for a file that is not UTF-8 and
+/// [`HostsPinError::MalformedBlock`] for an unterminated block.
+pub fn read_pins(path: &Path) -> Result<Vec<HostPin>, HostsPinError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(HostsPinError::Io(error)),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| HostsPinError::NotUtf8)?;
+    let mut pins = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let content = line.trim();
+        if !inside {
+            if content == BLOCK_BEGIN {
+                inside = true;
+            }
+            continue;
+        }
+        if content == BLOCK_END {
+            inside = false;
+            continue;
+        }
+        if content.starts_with('#') {
+            continue;
+        }
+        let mut fields = content.split_whitespace();
+        let (Some(address), Some(host)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(address) = address.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let Ok(host) = normalize_host(host) else {
+            continue;
+        };
+        pins.push(HostPin { host, address });
+    }
+    if inside {
+        return Err(HostsPinError::MalformedBlock);
+    }
+    Ok(pins)
+}
+
 fn validate_pins(pins: &[HostPin]) -> Result<(), HostsPinError> {
     if pins.len() > MAX_PINS {
         return Err(HostsPinError::TooManyPins(pins.len()));
@@ -318,10 +371,13 @@ fn discard_restored_backup(path: &Path, current: &[u8]) {
     // A file without a final newline got one when the block was appended, and
     // that newline survives the removal. Restore the exact original instead of
     // leaving a backup that would never match again.
-    let mut repaired = original.clone();
-    repaired.push(b'\n');
-    if repaired == current && write_atomic(path, &original).is_ok() {
-        let _ = fs::remove_file(&backup);
+    for suffix in [&b"\n"[..], &b"\r\n"[..]] {
+        let mut repaired = original.clone();
+        repaired.extend_from_slice(suffix);
+        if repaired == current && write_atomic(path, &original).is_ok() {
+            let _ = fs::remove_file(&backup);
+            return;
+        }
     }
 }
 
@@ -530,6 +586,27 @@ mod tests {
             "the backup is dropped once the file is restored"
         );
         assert!(!clear_at(&path).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_pins_parses_the_managed_block_only() {
+        let dir = temp_dir("read");
+        let path = dir.join("hosts");
+        fs::write(
+            &path,
+            "1.2.3.4 outside.example\n# BEGIN AdaptiveDPI DNS pin\n# comment\n74.125.131.198 YT3.GGPHT.COM\nbad line\n# END AdaptiveDPI DNS pin\n",
+        )
+        .unwrap();
+
+        let pins = read_pins(&path).unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].host, "yt3.ggpht.com");
+        assert_eq!(
+            pins[0].address,
+            "74.125.131.198".parse::<Ipv4Addr>().unwrap()
+        );
+        assert!(read_pins(&dir.join("missing")).unwrap().is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 

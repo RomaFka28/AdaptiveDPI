@@ -25,6 +25,8 @@ use adpi_win::hosts_pin::{self, HostPin};
 
 /// Time budget for one DoH lookup during service start.
 pub const DOH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time budget for the system resolver, which has no timeout of its own.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Summary of one pin pass, written to the service log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,12 +61,20 @@ pub fn apply(
 ///
 /// Production calls it with the system file and the real DoH lookup; tests use
 /// a temporary file so the fail-open rule is checked without network access.
+/// Resolver seam: returns a pin for one name; `keep` says the block already
+/// pins that name.
+type Resolver<'a> = dyn Fn(&str, bool) -> Result<Option<HostPin>, ()> + 'a;
+
 fn apply_at(
     config: &DnsPinConfig,
     path: &Path,
-    resolve: &dyn Fn(&str) -> Result<Option<HostPin>, ()>,
+    resolve: &Resolver<'_>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<PinOutcome, hosts_pin::HostsPinError> {
+    // A name the block already pins answers with that mapping, so the system
+    // resolver would confirm our own write. The flag tells the resolver to
+    // trust DoH instead of treating that answer as clean.
+    let existing: Vec<HostPin> = hosts_pin::read_pins(path).unwrap_or_default();
     let mut pins = Vec::new();
     let mut checked = 0;
     let mut failed = 0;
@@ -79,7 +89,8 @@ fn apply_at(
                 });
             }
             checked += 1;
-            match resolve(host) {
+            let keep = existing.iter().any(|pin| pin.host == *host);
+            match resolve(host, keep) {
                 Ok(Some(pin)) => pins.push(pin),
                 Ok(None) => {}
                 Err(()) => failed += 1,
@@ -120,15 +131,22 @@ pub fn clear() -> Result<bool, hosts_pin::HostsPinError> {
 ///
 /// `Ok(None)` means "checked, no hijack"; `Err(())` means the check could not
 /// run and the caller may retry.
-fn pin_for(host: &str) -> Result<Option<HostPin>, ()> {
+fn pin_for(host: &str, keep: bool) -> Result<Option<HostPin>, ()> {
     let answer = doh::query_a(host, DOH_TIMEOUT).map_err(|_| ())?;
     // An answer that carries no usable address needs no system lookup: it is
     // either NXDOMAIN (definitive) or a transient error the caller retries.
     if answer.status != 0 || answer.addresses.is_empty() {
-        return decide_pin(host, &answer, &[]);
+        return decide_pin(host, &answer, &[], keep);
     }
-    let system = resolve_system(host);
-    decide_pin(host, &answer, &system)
+    // When the block already pins this name, the system answer is our own
+    // mapping. DoH alone decides, which also avoids an untimed resolver call
+    // on every pass after the first.
+    let system = if keep {
+        Vec::new()
+    } else {
+        resolve_system(host)
+    };
+    decide_pin(host, &answer, &system, keep)
 }
 
 /// Turns one DoH answer and the system answer into a pin decision.
@@ -139,6 +157,7 @@ fn decide_pin(
     host: &str,
     answer: &doh::DohAnswer,
     system: &[Ipv4Addr],
+    keep: bool,
 ) -> Result<Option<HostPin>, ()> {
     if answer.status == 3 {
         return Ok(None);
@@ -146,7 +165,7 @@ fn decide_pin(
     if answer.status != 0 || answer.addresses.is_empty() {
         return Err(());
     }
-    if shares_address(system, &answer.addresses) {
+    if !keep && shares_address(system, &answer.addresses) {
         return Ok(None);
     }
     let address = *answer.addresses.first().ok_or(())?;
@@ -159,7 +178,26 @@ fn shares_address(system: &[Ipv4Addr], doh: &[Ipv4Addr]) -> bool {
 }
 
 /// Returns the IPv4 addresses the system resolver reports for `host`.
+///
+/// `getaddrinfo` has no timeout, so the lookup runs on a short-lived helper
+/// thread and only [`RESOLVE_TIMEOUT`] is awaited: a resolver that stalls
+/// cannot hold a service stop past its window. A timed-out lookup answers
+/// empty, which the caller treats like a mismatching answer.
 fn resolve_system(host: &str) -> Vec<Ipv4Addr> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let name = host.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("adpi-dns-lookup".to_owned())
+        .spawn(move || {
+            let _ = sender.send(resolve_system_blocking(&name));
+        });
+    if spawned.is_err() {
+        return Vec::new();
+    }
+    receiver.recv_timeout(RESOLVE_TIMEOUT).unwrap_or_default()
+}
+
+fn resolve_system_blocking(host: &str) -> Vec<Ipv4Addr> {
     let Ok(addresses) = (host, 0_u16).to_socket_addrs() else {
         return Vec::new();
     };
@@ -193,7 +231,7 @@ mod tests {
             enabled: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(&config, &path, &|_| Err(()), &|| false).unwrap();
+        let outcome = apply_at(&config, &path, &|_, _| Err(()), &|| false).unwrap();
         assert_eq!(outcome.failed, 1);
         assert!(
             !outcome.changed,
@@ -214,7 +252,7 @@ mod tests {
         let outcome = apply_at(
             &config,
             &path,
-            &|_| {
+            &|_, _| {
                 HostPin::new("yt3.ggpht.com", address)
                     .map(Some)
                     .map_err(|_| ())
@@ -236,7 +274,7 @@ mod tests {
             enabled: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(&config, &path, &|_| Ok(None), &|| false).unwrap();
+        let outcome = apply_at(&config, &path, &|_, _| Ok(None), &|| false).unwrap();
         assert_eq!(outcome.pinned, 0);
         assert!(outcome.changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
@@ -250,7 +288,10 @@ mod tests {
             addresses: Vec::new(),
             min_ttl: None,
         };
-        assert!(matches!(decide_pin("typo.example", &answer, &[]), Ok(None)));
+        assert!(matches!(
+            decide_pin("typo.example", &answer, &[], false),
+            Ok(None)
+        ));
     }
 
     #[test]
@@ -260,7 +301,30 @@ mod tests {
             addresses: Vec::new(),
             min_ttl: None,
         };
-        assert!(decide_pin("a.example", &answer, &[]).is_err());
+        assert!(decide_pin("a.example", &answer, &[], false).is_err());
+    }
+
+    #[test]
+    fn an_existing_pin_is_not_confirmed_by_itself() {
+        let answer = doh::DohAnswer {
+            status: 0,
+            addresses: vec![Ipv4Addr::new(74, 125, 131, 198)],
+            min_ttl: None,
+        };
+        // The system resolver answers with the address from our own block.
+        let system = answer.addresses.clone();
+        assert!(
+            decide_pin("yt3.ggpht.com", &answer, &system, true)
+                .unwrap()
+                .is_some(),
+            "a name the block pins must stay pinned"
+        );
+        assert!(
+            decide_pin("yt3.ggpht.com", &answer, &system, false)
+                .unwrap()
+                .is_none(),
+            "without a block the same answer is a clean match"
+        );
     }
 
     #[test]
@@ -275,7 +339,7 @@ mod tests {
         let outcome = apply_at(
             &config,
             &path,
-            &|host| {
+            &|host, _| {
                 if host == "a.example" {
                     HostPin::new(host, Ipv4Addr::new(1, 1, 1, 1))
                         .map(Some)
@@ -304,7 +368,7 @@ mod tests {
             enabled: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(&config, &path, &|_| Ok(None), &|| true).unwrap();
+        let outcome = apply_at(&config, &path, &|_, _| Ok(None), &|| true).unwrap();
         assert!(!outcome.changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), BLOCK);
         let _ = std::fs::remove_dir_all(dir);
@@ -323,7 +387,7 @@ mod tests {
     #[ignore = "live network probe: needs DoH and the system resolver"]
     fn live_probe_pins_a_hijacked_name() {
         let system = resolve_system("yt3.ggpht.com");
-        let pin = pin_for("yt3.ggpht.com").expect("DoH must answer");
+        let pin = pin_for("yt3.ggpht.com", false).expect("DoH must answer");
         eprintln!("system={system:?} pin={pin:?}");
         assert!(pin.is_some(), "the hijacked name must be pinned");
     }
