@@ -2,10 +2,11 @@
 //!
 //! The selector never enumerates DNS names and never scans every rule on the
 //! hot path. Exact names live in a [`BTreeMap`], wildcard suffixes in a
-//! reverse-label [`BTreeMap`] (the longest matching suffix wins) and IPv4
-//! prefixes in a prefix-keyed [`BTreeMap`] (the longest prefix wins, at most
-//! 33 probes). Exclusions are compiled into the same indexes, so an exclude
-//! removes a candidate regardless of file order.
+//! reverse-label [`BTreeMap`] at compile time and in an arena trie for lookup
+//! (the longest matching suffix wins), and IPv4 prefixes in a prefix-keyed
+//! [`BTreeMap`] (the longest prefix wins, at most 33 probes). Exclusions are
+//! compiled into the same indexes, so an exclude removes a candidate
+//! regardless of file order.
 //!
 //! # Selector state keys
 //!
@@ -20,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::Ipv4Addr;
+use std::ops::Range;
 
 use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 
@@ -144,12 +146,153 @@ impl SuffixRule {
     }
 }
 
+/// One node of an [`ArenaTrie`].
+///
+/// `label` is the edge label from the parent, stored in the trie's shared
+/// `labels` arena. Children are sorted by label, so lookup is a binary search
+/// over byte slices and never builds a key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Node {
+    label: Range<u32>,
+    children: Vec<u32>,
+    rule: Option<u32>,
+}
+
+/// Label-keyed trie with an arena layout.
+///
+/// Keys are dotted reverse-label names (`com.example` for `example.com`) and
+/// every node is one label. Values live in `rules` and a node references one
+/// through `rule`. Lookup compares one label at a time: no `String` is built
+/// and nothing is hashed per probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArenaTrie<T> {
+    nodes: Vec<Node>,
+    labels: Vec<u8>,
+    rules: Vec<T>,
+}
+
+impl<T> Default for ArenaTrie<T> {
+    fn default() -> Self {
+        Self {
+            nodes: vec![Node::default()],
+            labels: Vec::new(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl<T> ArenaTrie<T> {
+    /// Builds a trie from entries sorted by key.
+    ///
+    /// Callers pass a [`BTreeMap`] or [`BTreeSet`] iterator, so consecutive
+    /// keys usually share a prefix and the path stack only pops back to it.
+    /// Sharing is an optimisation, not a requirement: `-` sorts before the
+    /// `.` separator, so a sibling label may appear between two keys of the
+    /// same prefix and every child is looked up before it is created.
+    fn build<'a>(entries: impl IntoIterator<Item = (&'a str, T)>) -> Self {
+        let mut trie = Self::default();
+        let mut previous: Vec<&'a str> = Vec::new();
+        let mut path: Vec<u32> = vec![0];
+        for (key, value) in entries {
+            let labels: Vec<&'a str> = key.split('.').collect();
+            let common = previous
+                .iter()
+                .zip(&labels)
+                .take_while(|(left, right)| left == right)
+                .count();
+            path.truncate(common + 1);
+            for label in &labels[common..] {
+                let parent = *path.last().expect("the root is always on the path");
+                let child = trie.child_or_insert(parent, label.as_bytes());
+                path.push(child);
+            }
+            let node = *path.last().expect("every key has at least one label");
+            trie.nodes[node as usize].rule = Some(trie.rules.len() as u32);
+            trie.rules.push(value);
+            previous = labels;
+        }
+        trie
+    }
+
+    /// Returns the child of `parent` labelled `label`, creating it in sorted
+    /// position when absent.
+    fn child_or_insert(&mut self, parent: u32, label: &[u8]) -> u32 {
+        let position = {
+            let node = &self.nodes[parent as usize];
+            node.children.binary_search_by(|child| {
+                self.label_bytes(&self.nodes[*child as usize].label)
+                    .cmp(label)
+            })
+        };
+        match position {
+            Ok(position) => self.nodes[parent as usize].children[position],
+            Err(position) => {
+                let start = self.labels.len() as u32;
+                self.labels.extend_from_slice(label);
+                let end = self.labels.len() as u32;
+                let child = self.nodes.len() as u32;
+                self.nodes.push(Node {
+                    label: start..end,
+                    children: Vec::new(),
+                    rule: None,
+                });
+                self.nodes[parent as usize].children.insert(position, child);
+                child
+            }
+        }
+    }
+
+    /// Returns the bytes of one edge label.
+    fn label_bytes(&self, label: &Range<u32>) -> &[u8] {
+        &self.labels[label.start as usize..label.end as usize]
+    }
+
+    /// Returns the child of `node` reached by exactly `label`, if any.
+    fn child(&self, node: u32, label: &[u8]) -> Option<u32> {
+        let node = &self.nodes[node as usize];
+        node.children
+            .binary_search_by(|child| {
+                self.label_bytes(&self.nodes[*child as usize].label)
+                    .cmp(label)
+            })
+            .ok()
+            .map(|position| node.children[position])
+    }
+
+    /// Returns the value of the deepest rule that is a proper suffix of
+    /// `domain`.
+    ///
+    /// The domain's own node is never a match: a wildcard applies to strict
+    /// subdomains only. A missing child stops the walk because no longer
+    /// suffix can exist without it, while an already matched shorter suffix
+    /// is kept.
+    fn lookup(&self, domain: &DomainName) -> Option<&T> {
+        let bytes = domain.as_str().as_bytes();
+        let mut end = bytes.len();
+        let mut node = 0;
+        let mut matched = None;
+        while let Some(dot) = bytes[..end].iter().rposition(|byte| *byte == b'.') {
+            let Some(child) = self.child(node, &bytes[dot + 1..end]) else {
+                break;
+            };
+            node = child;
+            if let Some(rule) = self.nodes[node as usize].rule {
+                matched = Some(&self.rules[rule as usize]);
+            }
+            end = dot;
+        }
+        matched
+    }
+}
+
 /// Compiled non-exact rules: wildcard suffixes, IPv4 prefixes and exclusions.
 ///
 /// The exact allow map stays in [`RuleCandidates`] so the existing exact
 /// lookup path is unchanged. This index owns every pattern that the exact map
 /// cannot express and every exclude pattern that must suppress a candidate at
-/// match time.
+/// match time. The suffix maps are the compile-time representation and the
+/// map-based lookup below stays as the reference implementation;
+/// [`RuleCandidates::new`] builds the hot-path arena trie from them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleIndex {
     /// Reverse-label key (`com.example`) -> wildcard rule.
@@ -312,13 +455,33 @@ impl RuleIndex {
 pub struct RuleCandidates {
     exact: BTreeMap<DomainName, Vec<StrategyId>>,
     index: RuleIndex,
+    /// Hot-path trie for the wildcard suffix allows in `index`.
+    suffix: ArenaTrie<SuffixRule>,
+    /// Hot-path trie for the wildcard suffix excludes in `index`.
+    suffix_excludes: ArenaTrie<()>,
 }
 
 impl RuleCandidates {
     /// Combines the exact allow map with the suffix/IPv4 index.
+    ///
+    /// The suffix tries are built once here, so a lookup only walks labels and
+    /// never allocates or hashes a growing key.
     #[must_use]
     pub fn new(exact: BTreeMap<DomainName, Vec<StrategyId>>, index: RuleIndex) -> Self {
-        Self { exact, index }
+        let suffix = ArenaTrie::build(
+            index
+                .suffix
+                .iter()
+                .map(|(key, rule)| (key.as_str(), rule.clone())),
+        );
+        let suffix_excludes =
+            ArenaTrie::build(index.suffix_excludes.iter().map(|key| (key.as_str(), ())));
+        Self {
+            exact,
+            index,
+            suffix,
+            suffix_excludes,
+        }
     }
 
     /// Builds an exact-only rule set; the form used by the compatibility
@@ -327,7 +490,7 @@ impl RuleCandidates {
     pub fn from_exact(exact: BTreeMap<DomainName, Vec<StrategyId>>) -> Self {
         Self {
             exact,
-            index: RuleIndex::default(),
+            ..Self::default()
         }
     }
 
@@ -350,13 +513,23 @@ impl RuleCandidates {
     /// over an allow, independent of file order.
     #[must_use]
     pub fn candidates_for(&self, domain: &DomainName) -> Option<&[StrategyId]> {
-        if self.index.is_domain_excluded(domain) {
+        if self.is_domain_excluded(domain) {
             return None;
         }
         if let Some(candidates) = self.exact.get(domain) {
             return (!candidates.is_empty()).then_some(candidates.as_slice());
         }
-        self.index.suffix_candidates(domain)
+        self.suffix
+            .lookup(domain)
+            .filter(|rule| rule.applies_to(domain))
+            .map(|rule| rule.candidates.as_slice())
+    }
+
+    /// Returns true when an exact or wildcard exclude removes `domain`.
+    ///
+    /// Mirrors [`RuleIndex::is_domain_excluded`] without building a key.
+    fn is_domain_excluded(&self, domain: &DomainName) -> bool {
+        self.index.exact_excludes.contains(domain) || self.suffix_excludes.lookup(domain).is_some()
     }
 
     /// Returns the candidates for a destination IPv4 address.
@@ -704,5 +877,156 @@ mod tests {
         };
         assert_eq!(rule.apex().as_str(), "example.com");
         assert_eq!(rule.candidates(), candidates(&["one"]).as_slice());
+    }
+
+    /// Deterministic xorshift for generated rule sets and domains.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next_u64() % bound as u64) as usize
+        }
+
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len())]
+        }
+    }
+
+    /// Pre-trie lookup used as the differential oracle.
+    ///
+    /// [`RuleIndex`] still keeps the map-based implementation, so the test
+    /// compares the arena trie against the exact code it replaced instead of a
+    /// reimplementation.
+    fn reference_candidates(
+        exact: &BTreeMap<DomainName, Vec<StrategyId>>,
+        index: &RuleIndex,
+        domain: &DomainName,
+    ) -> Option<Vec<StrategyId>> {
+        if index.is_domain_excluded(domain) {
+            return None;
+        }
+        if let Some(candidates) = exact.get(domain) {
+            return (!candidates.is_empty()).then(|| candidates.clone());
+        }
+        index
+            .suffix_candidates(domain)
+            .map(|candidates| candidates.to_vec())
+    }
+
+    #[test]
+    fn trie_orders_sibling_labels_that_contain_a_hyphen() {
+        let mut index = RuleIndex::default();
+        // BTreeMap order is "com.a-b" before "com.a.x", so the "a" child is
+        // appended after "a-b" and must still be found.
+        index.insert_suffix(domain("a-b.com"), candidates(&["hyphen"]), Vec::new());
+        index.insert_suffix(domain("x.a.com"), candidates(&["nested"]), Vec::new());
+        let rules = RuleCandidates::new(exact(&[]), index);
+
+        assert_eq!(
+            rules.candidates_for(&domain("q.a-b.com")),
+            Some(candidates(&["hyphen"]).as_slice())
+        );
+        assert_eq!(
+            rules.candidates_for(&domain("q.x.a.com")),
+            Some(candidates(&["nested"]).as_slice())
+        );
+    }
+
+    #[test]
+    fn arena_trie_matches_the_reference_lookup_on_random_rule_sets() {
+        let labels = [
+            "a", "b", "c", "www", "api", "cdn", "a-b", "x1", "example", "com", "net", "org", "co",
+            "uk", "test", "s0", "s1",
+        ];
+        let mut rng = Rng(0x5eed_1234_abcd_ef01);
+        let mut domains: Vec<DomainName> = Vec::new();
+        for _ in 0..3_000 {
+            let mut name = String::new();
+            for index in 0..=rng.below(5) {
+                if index > 0 {
+                    name.push('.');
+                }
+                name.push_str(rng.pick(&labels));
+            }
+            domains.push(DomainName::parse(&name).expect("generated domain is valid"));
+        }
+        for name in [
+            "example.com",
+            "a.example.com",
+            "localhost",
+            "a-b.com",
+            "com",
+        ] {
+            domains.push(domain(name));
+        }
+
+        for round in 0..20 {
+            let mut exact = BTreeMap::new();
+            let mut index = RuleIndex::default();
+            for number in 0..40 {
+                let apex = domains[rng.below(domains.len())].clone();
+                let mut exclusions = Vec::new();
+                if rng.below(4) == 0 {
+                    let excluded = domains[rng.below(domains.len())].clone();
+                    exclusions.push(if rng.below(2) == 0 {
+                        DomainExclusion::Exact(excluded)
+                    } else {
+                        DomainExclusion::Subdomains(excluded)
+                    });
+                }
+                let id = format!("s{round}-{number}");
+                let candidate_ids = if rng.below(16) == 0 {
+                    Vec::new()
+                } else {
+                    candidates(&[id.as_str()])
+                };
+                index.insert_suffix(apex, candidate_ids, exclusions);
+                if rng.below(8) == 0 {
+                    let duplicate = domains[rng.below(domains.len())].clone();
+                    let id = format!("s{round}-{number}-again");
+                    index.insert_suffix(duplicate, candidates(&[id.as_str()]), Vec::new());
+                }
+            }
+            for number in 0..30 {
+                let id = format!("e{round}-{number}");
+                exact.insert(
+                    domains[rng.below(domains.len())].clone(),
+                    candidates(&[id.as_str()]),
+                );
+            }
+            for _ in 0..10 {
+                index.exclude_exact(domains[rng.below(domains.len())].clone());
+                index.exclude_subdomains(domains[rng.below(domains.len())].clone());
+            }
+            index.insert_ipv4(
+                Ipv4Cidr::parse("203.0.113.0/24").expect("canonical"),
+                candidates(&["ip"]),
+            );
+
+            let rules = RuleCandidates::new(exact.clone(), index.clone());
+            for domain in &domains {
+                assert_eq!(
+                    rules.is_domain_excluded(domain),
+                    index.is_domain_excluded(domain),
+                    "round {round}, domain {domain}, exclusion"
+                );
+                assert_eq!(
+                    rules
+                        .candidates_for(domain)
+                        .map(|candidates| candidates.to_vec()),
+                    reference_candidates(&exact, &index, domain),
+                    "round {round}, domain {domain}"
+                );
+            }
+        }
     }
 }
