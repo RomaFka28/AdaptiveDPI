@@ -1535,7 +1535,7 @@ fn a_failed_voice_fake_still_delivers_the_original_exactly_once() {
 }
 
 #[test]
-fn a_second_voice_fake_failure_keeps_the_first_fake_and_the_original() {
+fn a_failure_after_two_voice_fakes_keeps_them_and_the_original() {
     let packet = udp_packet(50_000, &[0u8; 74]);
     let original = packet.clone();
     let (mut pipeline, metrics) =

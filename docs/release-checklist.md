@@ -29,8 +29,9 @@ staging до первой записи в install/data root или service, за
 ставится без загрузки драйвера. Update dispatch подключён (2026-12-06), `PINNED_RELEASE_PUBLIC_KEY` содержит
 публичный ключ владельца, подпись проверяется CNG. Пакет ещё не подписан, а
 публикация отключена: остаются custody, подпись и owner approval. Downloader,
-подпись релиза, production trust, LGPL release-поставка, реальный admin/live gate
-и loopback self-test остаются заблокированы.
+подпись релиза, LGPL release-поставка, реальный admin/live gate и loopback
+self-test остаются заблокированы; production trust реализован и проверяется
+закреплённым ключом.
 
 ## Ритуал ключа (owner)
 
