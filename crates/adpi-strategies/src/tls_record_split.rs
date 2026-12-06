@@ -142,7 +142,7 @@ impl TlsRecordSplitProfile {
     /// Возвращает `ProfileError::RandomizeWithoutSni`, если в профиле нет
     /// семантической позиции `sni` (числовой split или только midsld/endhost).
     pub fn with_randomize(mut self, enabled: bool) -> Result<Self, ProfileError> {
-        if enabled && !self.positions.contains(&TlsSplitPosition::Sni) {
+        if enabled && !self.positions.contains(&TlsSplitPosition::SNI) {
             return Err(ProfileError::RandomizeWithoutSni);
         }
         self.randomize = enabled;

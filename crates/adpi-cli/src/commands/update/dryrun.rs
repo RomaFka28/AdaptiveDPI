@@ -568,17 +568,19 @@ fn an_oversized_asset_response_is_rejected() {
 }
 
 #[test]
-fn production_stays_fail_closed_and_refuses_every_signed_release() {
+fn production_refuses_a_release_signed_with_a_test_key() {
     let root = TempRoot::new("fail-closed");
     let key = TestP256Key::generate().unwrap();
     let release = SignedRelease::signed(DRYRUN_VERSION, &key);
 
     assert!(
-        PINNED_RELEASE_PUBLIC_KEY.is_none(),
-        "the production pin must stay empty until the owner supplies a key"
+        PINNED_RELEASE_PUBLIC_KEY.is_some(),
+        "the owner key must be pinned in this build"
     );
-    let error = P256AttestationTrust::production()
-        .expect_err("production trust without a pinned key must fail closed");
+    let metadata = ReleaseMetadata::from_json(&release.manifest_bytes()).unwrap();
+    let error = metadata
+        .verify_attestation(&P256AttestationTrust::production().expect("production trust"))
+        .expect_err("a test key must not satisfy the pinned release key");
     assert!(
         matches!(&error, UpdateError::AttestationSignatureRejected { .. }),
         "unexpected error: {error}"

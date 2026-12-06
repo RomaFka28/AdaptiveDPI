@@ -19,6 +19,7 @@ pub mod quic_fake;
 pub mod split_position;
 pub mod tcp_split;
 pub mod tls_record_split;
+pub mod voice_fake;
 
 use std::fmt;
 
@@ -32,6 +33,7 @@ pub use quic_fake::QuicFakeProfile;
 pub use split_position::TlsSplitPosition;
 pub use tcp_split::TcpSplitProfile;
 pub use tls_record_split::TlsRecordSplitProfile;
+pub use voice_fake::VoiceFakeProfile;
 
 /// Ошибка проверки параметров профиля стратегии.
 ///

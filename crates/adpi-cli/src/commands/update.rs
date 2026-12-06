@@ -32,6 +32,9 @@ use adpi_service::update::{
 };
 use adpi_service::ServiceControl;
 
+#[cfg(windows)]
+pub(crate) mod production;
+
 use crate::{CliCommand, CliError, ExitCode};
 
 /// Environment variable with the installation directory.
@@ -46,7 +49,8 @@ pub const DEFAULT_STAGING_DIR_NAME: &str = ".update-staging";
 /// value. It stays None until the owner supplies the real release key: while
 /// it is None the production trust anchor refuses every release, so updates
 /// cannot be activated with a test key.
-pub const PINNED_RELEASE_PUBLIC_KEY: Option<&str> = None;
+pub const PINNED_RELEASE_PUBLIC_KEY: Option<&str> =
+    Some("0470b6654df8e738cfa92b11e87b1b6a271e3bcf502fe3a35ba4205abf934b1f9f92c45b07774ddae140a3fbfe862da1d8be1ee686db3022974a87d057661c660c");
 /// Exact length of an uncompressed SEC1 P-256 point in hexadecimal.
 const P256_PUBLIC_KEY_HEX_LEN: usize = 130;
 
@@ -795,17 +799,11 @@ mod tests {
     }
 
     #[test]
-    fn production_trust_is_fail_closed_while_no_release_key_is_pinned() {
-        assert!(
-            PINNED_RELEASE_PUBLIC_KEY.is_none(),
-            "the production pin must stay empty until the owner supplies a key"
-        );
-        let error = P256AttestationTrust::production().unwrap_err();
-        assert!(
-            matches!(&error, UpdateError::AttestationSignatureRejected { .. }),
-            "unexpected error: {error}"
-        );
-        assert!(error.to_string().contains("public key"), "{error}");
+    fn production_trust_uses_the_owner_supplied_key() {
+        let pinned = PINNED_RELEASE_PUBLIC_KEY.expect("the owner key is pinned");
+        assert_eq!(pinned.len(), 130, "an uncompressed P-256 point is 65 bytes");
+        assert!(pinned.starts_with("04"), "the point must be uncompressed");
+        P256AttestationTrust::production().expect("the pinned key must build the trust anchor");
     }
 
     #[test]

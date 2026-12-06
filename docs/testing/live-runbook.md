@@ -21,7 +21,7 @@
 | Mock/replay suite | выполняется локально и в CI, команды ниже |
 | Реальный WinDivert | **DONE** — live-20261201200724, кандидат 3c74a12; повторно на текущем коммите не прогонялся |
 | Установка/запуск/остановка/удаление службы | **DONE** — выполнены в live-20261201200724 (кандидат 3c74a12); на текущем коммите повторно не прогонялись |
-| Обновление службы | **BLOCKED** — update dispatch не подключён, `PINNED_RELEASE_PUBLIC_KEY = None`; transport и verifier подготовлены |
+| Обновление службы | **READY** — dispatch подключён, ключ закреплён; живой прогон против опубликованного релиза ещё не выполнен |
 
 Browser-результат подтверждает только доступность сайта в конкретный момент. Он
 не доказывает packet-level корректность, fail-open, отсутствие BSOD и работу SCM.
@@ -159,9 +159,9 @@ cargo run -p adpi-cli -- --help
   на текущем коммите повторно не прогонялись. `uninstall` не требует соседних `adpi-service.exe`/TOML —
   он работает по `install.json`; `install` требует полный набор файлов рядом
   с CLI.
-- `update` и `update --check` заблокированы, потому что dispatch не подключён
-  и production release public key не закреплён (`PINNED_RELEASE_PUBLIC_KEY =
-  None`); transport и verifier в сборке есть: exit 1, `update_unavailable`.
+- `update` и `update --check` подключены: нужен `ADPI_INSTALL_ROOT`, ключ
+  закреплён, подпись проверяется через CNG. Без опубликованного релиза команда
+  завершается `update_failed`; живой прогон против релиза не выполнялся.
 - Браузерные проверки 2026-12-05 выполнены вручную (YouTube, x.com, discord.com).
   Формальный control-site A/B, полный journey (voice, GitHub clone), soak и
   аварийный stop/kill остаются **NOT RUN / BLOCKED**: локальные тесты IPC и

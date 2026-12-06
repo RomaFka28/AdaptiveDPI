@@ -26,12 +26,46 @@ unsigned-манифеста реализована и проверяется; co
 install/start/stop/uninstall существуют. Production installer подключает
 локальный Task 8 verifier: официальный ZIP полностью проверяется в protected
 staging до первой записи в install/data root или service, затем immutable-пакет
-ставится без загрузки драйвера. Update dispatch намеренно не подключён,
-`PINNED_RELEASE_PUBLIC_KEY` равен `None`, поэтому production-обновления и
-публикация остаются заблокированными до реального release public key, custody
-приватного ключа и процедуры подписи, а также owner approval. Downloader,
+ставится без загрузки драйвера. Update dispatch подключён (2026-12-06), `PINNED_RELEASE_PUBLIC_KEY` содержит
+публичный ключ владельца, подпись проверяется CNG. Пакет ещё не подписан, а
+публикация отключена: остаются custody, подпись и owner approval. Downloader,
 подпись релиза, production trust, LGPL release-поставка, реальный admin/live gate
 и loopback self-test остаются заблокированы.
+
+## Ритуал ключа (owner)
+
+Порядок для владельца; агент не генерирует и не хранит release-ключ.
+
+1. Сгенерировать пару (P-256) в отдельный каталог:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-keygen.ps1 -OutDirectory D:\adpi-release-key
+
+   Скрипт печатает публичный ключ (130 hex-символов, начинается с `04`) и
+   создаёт `adpi-release-key.pem` + `adpi-release-key.pub.txt`. Существующие
+   файлы не перезаписываются.
+2. Перенести `.pem` на зашифрованный носитель и удалить локальную копию.
+   Приватный ключ не коммитится и не передаётся агенту; `.gitignore` уже
+   отвергает `*.pem`.
+3. Публичный hex уже лежит рядом с ключом в `adpi-release-key.pub.txt`.
+   Пиннинг в `crates/adpi-cli/src/commands/update.rs`
+   (`PINNED_RELEASE_PUBLIC_KEY`) уже выполнен вместе с подключением update
+   dispatch (2026-12-06): ключ владельца закреплён в исходниках, `adpi update`
+   проверяет подпись и управляет службой через SCM.
+4. Подготовить и подписать выпуск:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version X.Y.Z
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-sign.ps1 -DistDirectory dist/X.Y.Z -KeyPath D:\adpi-release-key\adpi-release-key.pem
+
+   `release-sign.ps1` собирает те же канонические байты, что проверяет
+   Rust-верификатор (`adaptivedpi-attestation-v1`), подписывает SHA-256
+   ECDSA P-256 в формате R||S и сам проверяет подпись перед записью.
+5. Опубликовать вручную: GitHub → Releases → Draft a new release → тег
+   `vX.Y.Z` → приложить файлы из `dist/X.Y.Z` (включая `release.json`,
+   `checksums.txt`, `release-blocked.txt`) → Publish.
+
+`-Publish` в `scripts/release.ps1` остаётся выключенным: публикация — ручное
+действие владельца. Подпись снимает блокер «release key», но не остальные
+пункты чеклиста (downloader, admin/live/loopback, soak).
 
 ## Code / CI
 
@@ -183,10 +217,9 @@ protected main и сборка релиза в CI по тегу.
 ## Updates
 
 - [ ] Checksum/attestation verification проходит в реальном клиенте.
-      BLOCKED: P-256 verifier и WinHTTP transport подготовлены, но update dispatch
-      не подключён и `PINNED_RELEASE_PUBLIC_KEY` равен `None`, поэтому ни один
-      релиз не принимается; нужен реальный public key, custody/signing и owner
-      approval.
+      BUILD READY: P-256 verifier, WinHTTP transport и dispatch подключены, ключ
+      закреплён; живой прогон против опубликованного релиза не выполнялся.
+      Подпись пакета и публикация остаются за владельцем.
 - [ ] Отзыв опубликованного релиза выполнен по одной политике.
       В GitHub нет состояния withdrawn: отзыв — это ручное удаление релиза или
       перевод в draft/pre-release, после чего отдельно проверяется, что релиз не

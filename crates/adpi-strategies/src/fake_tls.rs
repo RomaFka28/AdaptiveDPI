@@ -65,6 +65,11 @@ pub struct FakeTlsOptions {
     pub tcp_ts_up: bool,
     /// Сдвиг ACK подделки, только при выставленном ACK.
     pub ack_offset: i32,
+    /// Обнулить IPv4 Identification поддельного сегмента.
+    ///
+    /// Настоящий пакет не меняется: идентификатор обнуляется только у
+    /// impostor-копий, чтобы DPI не связал их с потоком по IP ID.
+    pub ip_id_zero: bool,
 }
 
 /// Проверенные параметры fake TLS.
@@ -87,6 +92,7 @@ pub struct FakeTlsProfile {
     tcp_md5: bool,
     tcp_ts_up: bool,
     ack_offset: i32,
+    ip_id_zero: bool,
 }
 
 impl FakeTlsProfile {
@@ -181,6 +187,7 @@ impl FakeTlsProfile {
             tcp_md5: false,
             tcp_ts_up: false,
             ack_offset: 0,
+            ip_id_zero: false,
         })
     }
 
@@ -216,6 +223,7 @@ impl FakeTlsProfile {
             tcp_md5: false,
             tcp_ts_up: false,
             ack_offset: 0,
+            ip_id_zero: false,
         })
     }
 
@@ -281,6 +289,7 @@ impl FakeTlsProfile {
             tcp_md5: options.tcp_md5,
             tcp_ts_up: options.tcp_ts_up,
             ack_offset: options.ack_offset,
+            ip_id_zero: options.ip_id_zero,
         })
     }
 
@@ -302,6 +311,7 @@ impl FakeTlsProfile {
             tcp_md5: false,
             tcp_ts_up: false,
             ack_offset: 0,
+            ip_id_zero: false,
         }
     }
 
@@ -390,6 +400,12 @@ impl FakeTlsProfile {
     pub const fn ack_offset(&self) -> i32 {
         self.ack_offset
     }
+
+    /// Возвращает true, когда у подделки обнуляется IPv4 Identification.
+    #[must_use]
+    pub const fn ip_id_zero(&self) -> bool {
+        self.ip_id_zero
+    }
 }
 
 /// Применяет fake TLS или возвращает Direct.
@@ -466,6 +482,7 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         };
         let overrides = TcpOverrides {
             ttl: Some(profile.ttl()),
+            ip_id_zero: profile.ip_id_zero(),
             ack,
             options: options.as_deref(),
         };

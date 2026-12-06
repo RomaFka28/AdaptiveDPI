@@ -270,6 +270,7 @@ fn fake_options(sni: &str) -> FakeTlsOptions {
         tcp_md5: false,
         tcp_ts_up: false,
         ack_offset: 0,
+        ip_id_zero: false,
     }
 }
 
@@ -1171,14 +1172,14 @@ fn semantic_split_positions_have_exact_boundaries() {
         (
             "discord.com",
             vec![
-                (vec![TlsSplitPosition::Sni], vec![61]),
-                (vec![TlsSplitPosition::MidSld], vec![64]),
-                (vec![TlsSplitPosition::EndHost], vec![72]),
+                (vec![TlsSplitPosition::SNI], vec![61]),
+                (vec![TlsSplitPosition::MID_SLD], vec![64]),
+                (vec![TlsSplitPosition::END_HOST], vec![72]),
                 (
                     vec![
-                        TlsSplitPosition::EndHost,
-                        TlsSplitPosition::Sni,
-                        TlsSplitPosition::MidSld,
+                        TlsSplitPosition::END_HOST,
+                        TlsSplitPosition::SNI,
+                        TlsSplitPosition::MID_SLD,
                     ],
                     vec![61, 64, 72],
                 ),
@@ -1187,10 +1188,10 @@ fn semantic_split_positions_have_exact_boundaries() {
         (
             "www.youtube.com",
             vec![
-                (vec![TlsSplitPosition::MidSld], vec![68]),
-                (vec![TlsSplitPosition::EndHost], vec![76]),
+                (vec![TlsSplitPosition::MID_SLD], vec![68]),
+                (vec![TlsSplitPosition::END_HOST], vec![76]),
                 (
-                    vec![TlsSplitPosition::Sni, TlsSplitPosition::EndHost],
+                    vec![TlsSplitPosition::SNI, TlsSplitPosition::END_HOST],
                     vec![61, 76],
                 ),
             ],
@@ -1200,13 +1201,13 @@ fn semantic_split_positions_have_exact_boundaries() {
             // The single-char SLD label starts exactly at the host start, so
             // sni and midsld collapse into one boundary.
             vec![
-                (vec![TlsSplitPosition::MidSld], vec![61]),
-                (vec![TlsSplitPosition::EndHost], vec![66]),
+                (vec![TlsSplitPosition::MID_SLD], vec![61]),
+                (vec![TlsSplitPosition::END_HOST], vec![66]),
                 (
                     vec![
-                        TlsSplitPosition::Sni,
-                        TlsSplitPosition::MidSld,
-                        TlsSplitPosition::EndHost,
+                        TlsSplitPosition::SNI,
+                        TlsSplitPosition::MID_SLD,
+                        TlsSplitPosition::END_HOST,
                     ],
                     vec![61, 66],
                 ),
@@ -1239,9 +1240,9 @@ fn every_split_segment_keeps_checksums_and_only_the_last_carries_psh() {
     let payload = client_hello("www.youtube.com");
     let bytes = tcp_packet_with(&payload, SEQ, TCP_PSH_ACK | TCP_FLAG_ACK);
     let strategy = tls_record_split_positions(vec![
-        TlsSplitPosition::Sni,
-        TlsSplitPosition::MidSld,
-        TlsSplitPosition::EndHost,
+        TlsSplitPosition::SNI,
+        TlsSplitPosition::MID_SLD,
+        TlsSplitPosition::END_HOST,
     ]);
 
     let plan = strategy.apply_bytes(&bytes, &outbound_addr());
@@ -1267,7 +1268,7 @@ fn inert_semantic_position_falls_back_to_direct() {
     let bytes = tcp_packet(&payload);
     let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
 
-    let strategy = tls_record_split_positions(vec![TlsSplitPosition::Sni]);
+    let strategy = tls_record_split_positions(vec![TlsSplitPosition::SNI]);
     let plan = strategy.apply(&view);
     assert!(plan.is_fail_open());
     assert_eq!(plan.outputs[0].bytes, bytes);
@@ -1280,7 +1281,7 @@ Host: example.com
 
 ",
     );
-    assert!(tls_record_split_positions(vec![TlsSplitPosition::EndHost])
+    assert!(tls_record_split_positions(vec![TlsSplitPosition::END_HOST])
         .apply_bytes(&http, &outbound_addr())
         .is_fail_open());
 }
@@ -1291,7 +1292,7 @@ fn inert_semantic_split_on_fake_tls_keeps_the_fakes() {
     // synthetic copies are still useful.
     let bytes = tcp_packet(&client_hello_without_sni());
     let mut options = fake_options("decoy.example");
-    options.split_positions = vec![TlsSplitPosition::Sni];
+    options.split_positions = vec![TlsSplitPosition::SNI];
     options.repeats = 2;
 
     let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
@@ -1307,7 +1308,7 @@ fn fake_tls_split_positions_fragment_the_real_client_hello() {
     let payload = client_hello("discord.com");
     let bytes = tcp_packet(&payload);
     let mut options = fake_options("decoy.example");
-    options.split_positions = vec![TlsSplitPosition::MidSld, TlsSplitPosition::Sni];
+    options.split_positions = vec![TlsSplitPosition::MID_SLD, TlsSplitPosition::SNI];
 
     let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
 
@@ -1671,7 +1672,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             repeats: 1,
             seq_offset: 0,
             split_at: 1,
-            split_positions: vec![TlsSplitPosition::Sni],
+            split_positions: vec![TlsSplitPosition::SNI],
             disorder: false,
             seqovl: 0,
             rnd: false,
@@ -1680,6 +1681,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             tcp_md5: false,
             tcp_ts_up: false,
             ack_offset: 0,
+            ip_id_zero: false,
         }),
         Err(ProfileError::SplitConflict)
     );
@@ -1699,6 +1701,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             tcp_md5: false,
             tcp_ts_up: false,
             ack_offset: 65_536,
+            ip_id_zero: false,
         }),
         Err(ProfileError::AckOffsetTooLarge)
     );
@@ -1834,7 +1837,7 @@ fn default_desync_parameters_keep_the_split_bytes_identical() {
     let explicit = tls_record_split_desync(10, false, 0).apply_bytes(&bytes, &outbound_addr());
     assert_eq!(legacy, explicit);
 
-    let positions = vec![TlsSplitPosition::Sni, TlsSplitPosition::EndHost];
+    let positions = vec![TlsSplitPosition::SNI, TlsSplitPosition::END_HOST];
     let legacy =
         tls_record_split_positions(positions.clone()).apply_bytes(&bytes, &outbound_addr());
     let explicit = tls_record_split_positions_desync(positions, false, 0)
@@ -1894,9 +1897,9 @@ fn semantic_multiple_positions_stream_reassembles_without_desync() {
     let payload = client_hello("discord.com");
     let bytes = tcp_packet(&payload);
     let strategy = tls_record_split_positions(vec![
-        TlsSplitPosition::EndHost,
-        TlsSplitPosition::Sni,
-        TlsSplitPosition::MidSld,
+        TlsSplitPosition::END_HOST,
+        TlsSplitPosition::SNI,
+        TlsSplitPosition::MID_SLD,
     ]);
 
     let plan = strategy.apply_bytes(&bytes, &outbound_addr());
@@ -1915,9 +1918,9 @@ fn seqovl_overlaps_every_boundary_with_identical_bytes() {
     for seqovl in [1_usize, 2, 3] {
         let plan = tls_record_split_positions_desync(
             vec![
-                TlsSplitPosition::Sni,
-                TlsSplitPosition::MidSld,
-                TlsSplitPosition::EndHost,
+                TlsSplitPosition::SNI,
+                TlsSplitPosition::MID_SLD,
+                TlsSplitPosition::END_HOST,
             ],
             false,
             seqovl,
@@ -1940,9 +1943,9 @@ fn seqovl_applies_to_each_boundary_separately() {
     let bytes = tcp_packet(&payload);
 
     for (position, boundary) in [
-        (TlsSplitPosition::Sni, 61_usize),
-        (TlsSplitPosition::MidSld, 64),
-        (TlsSplitPosition::EndHost, 72),
+        (TlsSplitPosition::SNI, 61_usize),
+        (TlsSplitPosition::MID_SLD, 64),
+        (TlsSplitPosition::END_HOST, 72),
     ] {
         let plan = tls_record_split_positions_desync(vec![position], false, 4)
             .apply_bytes(&bytes, &outbound_addr());
@@ -1973,7 +1976,7 @@ fn disorder_and_seqovl_combine_on_numeric_and_semantic_splits() {
     );
 
     let semantic = tls_record_split_positions_desync(
-        vec![TlsSplitPosition::Sni, TlsSplitPosition::EndHost],
+        vec![TlsSplitPosition::SNI, TlsSplitPosition::END_HOST],
         true,
         5,
     )
@@ -2027,7 +2030,7 @@ fn seqovl_that_cannot_fit_before_the_first_boundary_fails_open() {
     assert!(numeric.is_fail_open());
     assert_eq!(numeric.outputs[0].bytes, bytes);
 
-    let semantic = tls_record_split_positions_desync(vec![TlsSplitPosition::Sni], false, 62)
+    let semantic = tls_record_split_positions_desync(vec![TlsSplitPosition::SNI], false, 62)
         .apply_bytes(&bytes, &outbound_addr());
     assert!(
         semantic.is_fail_open(),
@@ -2107,6 +2110,7 @@ fn composite_fake_profile(sni: &str) -> FakeTlsProfile {
         tcp_md5: true,
         tcp_ts_up: true,
         ack_offset: -5,
+        ip_id_zero: false,
     })
     .expect("valid fake step")
 }
@@ -2119,7 +2123,7 @@ fn composite_fake_and_split_is_byte_identical_to_tls_fake_sni() {
         repeats: 6,
         seq_offset: 1000,
         split_at: 0,
-        split_positions: vec![TlsSplitPosition::MidSld],
+        split_positions: vec![TlsSplitPosition::MID_SLD],
         disorder: true,
         seqovl: 16,
         rnd: true,
@@ -2131,8 +2135,9 @@ fn composite_fake_and_split_is_byte_identical_to_tls_fake_sni() {
         tcp_md5: true,
         tcp_ts_up: true,
         ack_offset: -5,
+        ip_id_zero: false,
     });
-    let split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MidSld])
+    let split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MID_SLD])
         .expect("pos")
         .with_desync(true, 16)
         .expect("desync");
@@ -2163,8 +2168,8 @@ fn composite_split_only_matches_the_flat_split() {
     let profiles = [
         TlsRecordSplitProfile::new(1).expect("numeric"),
         TlsRecordSplitProfile::with_positions(vec![
-            TlsSplitPosition::Sni,
-            TlsSplitPosition::EndHost,
+            TlsSplitPosition::SNI,
+            TlsSplitPosition::END_HOST,
         ])
         .expect("positions")
         .with_desync(true, 8)
@@ -2205,6 +2210,7 @@ fn composite_fake_only_matches_the_flat_fake() {
         tcp_md5: true,
         tcp_ts_up: true,
         ack_offset: -5,
+        ip_id_zero: false,
     });
     let composite = composite_strategy(Some(composite_fake_profile("www.google.com")), None);
 
@@ -2222,7 +2228,8 @@ fn composite_fake_only_matches_the_flat_fake() {
 
 #[test]
 fn composite_fails_open_without_dropping_the_original() {
-    let split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MidSld]).expect("pos");
+    let split =
+        TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MID_SLD]).expect("pos");
     let composite = composite_strategy(Some(composite_fake_profile("www.google.com")), Some(split));
     let addr = outbound_addr();
 
@@ -2265,7 +2272,7 @@ fn composite_profile_rejects_empty_and_fake_with_split() {
 #[test]
 fn randomize_split_requires_the_sni_position() {
     assert_eq!(
-        TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MidSld])
+        TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MID_SLD])
             .expect("positions")
             .with_randomize(true),
         Err(ProfileError::RandomizeWithoutSni)
@@ -2277,8 +2284,8 @@ fn randomize_split_requires_the_sni_position() {
         Err(ProfileError::RandomizeWithoutSni)
     );
     let profile = TlsRecordSplitProfile::with_positions(vec![
-        TlsSplitPosition::Sni,
-        TlsSplitPosition::MidSld,
+        TlsSplitPosition::SNI,
+        TlsSplitPosition::MID_SLD,
     ])
     .expect("positions")
     .with_randomize(true)
@@ -2289,8 +2296,8 @@ fn randomize_split_requires_the_sni_position() {
 #[test]
 fn randomized_sni_split_is_stable_and_stays_inside_the_host_name() {
     let profile = TlsRecordSplitProfile::with_positions(vec![
-        TlsSplitPosition::Sni,
-        TlsSplitPosition::MidSld,
+        TlsSplitPosition::SNI,
+        TlsSplitPosition::MID_SLD,
     ])
     .expect("positions")
     .with_randomize(true)
@@ -2342,8 +2349,8 @@ fn randomized_sni_split_is_stable_and_stays_inside_the_host_name() {
 #[test]
 fn randomized_split_falls_back_for_a_single_character_sld() {
     let profile = TlsRecordSplitProfile::with_positions(vec![
-        TlsSplitPosition::Sni,
-        TlsSplitPosition::MidSld,
+        TlsSplitPosition::SNI,
+        TlsSplitPosition::MID_SLD,
     ])
     .expect("positions")
     .with_randomize(true)
@@ -2354,5 +2361,87 @@ fn randomized_split_falls_back_for_a_single_character_sld() {
     assert_eq!(
         boundaries[0], info.host_name_offset,
         "the span is empty for a one-character SLD"
+    );
+}
+
+#[test]
+fn semantic_split_offsets_shift_named_boundaries() {
+    // The fixture places "discord.com" at payload offset 61: the SLD label
+    // "discord" starts at 61 and is seven bytes long, so midsld is 64 and
+    // endhost is 72.
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let cases = [
+        ("sld", 61_usize),
+        ("sld+3", 64),
+        ("midsld-1", 63),
+        ("midsld+2", 66),
+        ("endhost-1", 71),
+        ("endhost-0", 72),
+    ];
+    for (name, expected) in cases {
+        let position = TlsSplitPosition::from_name(name).expect("position name");
+        let strategy = tls_record_split_positions(vec![position]);
+        assert_eq!(
+            split_boundaries(&strategy, &bytes),
+            vec![expected],
+            "{name} must resolve to {expected}"
+        );
+    }
+}
+
+#[test]
+fn unknown_or_out_of_range_split_offsets_are_rejected() {
+    for name in [
+        "",
+        "sni+",
+        "sni-",
+        "sni+1+1",
+        "midsld+65",
+        "midsld-65",
+        "sld+100",
+        "foo+1",
+        "sni+1x",
+        "SLD",
+        "sld 3",
+    ] {
+        assert!(
+            TlsSplitPosition::from_name(name).is_none(),
+            "{name:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn ip_id_zero_clears_only_the_fake_identification() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+
+    let mut options = fake_options("decoy.example");
+    options.ip_id_zero = true;
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(plan.fake_packets.len(), 1);
+    let fake = &plan.fake_packets[0].bytes;
+    assert_eq!(&fake[4..6], &[0, 0], "fake IP ID must be zero");
+    assert_valid_checksums(fake);
+    assert_eq!(
+        &plan.outputs[0].bytes[4..6],
+        &0x1234_u16.to_be_bytes(),
+        "the real segment keeps its identification"
+    );
+}
+
+#[test]
+fn ip_id_is_kept_by_default() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+    let plan = fake_tls("decoy.example", FakeTlsProfile::DEFAULT_TTL)
+        .apply_bytes(&bytes, &outbound_addr());
+
+    assert_eq!(
+        &plan.fake_packets[0].bytes[4..6],
+        &0x1234_u16.to_be_bytes(),
+        "without opt-in the fake copies the original identification"
     );
 }

@@ -121,6 +121,22 @@ Status/selection отдаёт по каждому домену `strategies[]`: `
 прямые вызовы `Selector::record_success/record_failure` пишут всегда. Счётчики
 переживают смену стратегии.
 
+## Стратегии: opt-in параметры (2026-12-06)
+
+Добавлены по мотивам zapret 2.0. Оба выключены по умолчанию и shipped-профиль
+не меняют:
+
+- `split_positions` принимает сдвиг от базовой точки: `sld+3`, `midsld-1`,
+  `endhost-1` (модуль до 64); новая база `sld` — начало метки второго уровня.
+  Сдвиг, выводящий границу за payload, оставляет сегмент целым (direct).
+- `ip_id_zero = true` у `tls_fake_sni` обнуляет IPv4 Identification поддельных
+  копий; настоящий сегмент и его split-выходы сохраняют исходный ID.
+- `[voice]` включает opt-in обход Discord voice: захват исходящего UDP
+  `19294-19344` и `50000-50100`, перед каждым реальным пакетом уходит серия
+  QUIC-подобных фейков (по умолчанию 6), сам пакет не меняется. Требует
+  `filter.udp = true` и IPv4-only. Живой прогон в голосовом канале ещё не
+  выполнен.
+
 Minor'ы M8 закрыты: TFO SYN+payload не удерживается; `flushed` считает только
 fail-open флаш; `count_fail_open` учитывает исход после фактической доставки;
 options при disorder остаются на первом выданном сегменте; doc в `mss.rs`
@@ -128,8 +144,10 @@ options при disorder остаются на первом выданном се
 
 ## Релиз
 
-Заблокирован: пакет unsigned, `PINNED_RELEASE_PUBLIC_KEY = None`, update dispatch не
-подключён, публикация в `scripts/release.ps1` отключена. См. `docs/release-checklist.md`.
+Заблокирован частично: release-ключ закреплён, `adpi update` подключён к SCM,
+WinHTTP transport и P-256 verifier (2026-12-06). Пакет не подписан, публикация в
+`scripts/release.ps1` отключена, остальные гейты чеклиста открыты. См.
+`docs/release-checklist.md`.
 
 ## Карта документов
 

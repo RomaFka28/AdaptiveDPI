@@ -1467,9 +1467,10 @@ fn quic_policy_is_built_only_from_a_complete_opt_in() {
         "build_runtime_policy must put the opt-in settings into PipelineConfig"
     );
     let quic = policy.quic.as_ref().expect("QUIC is enabled");
-    assert_eq!(quic.fake.fake_host().as_str(), "decoy.example.org");
-    assert_eq!(quic.fake.ttl(), 4);
-    assert_eq!(quic.fake.repeats(), 2);
+    let fake = quic.fake.as_ref().expect("QUIC fake is enabled");
+    assert_eq!(fake.fake_host().as_str(), "decoy.example.org");
+    assert_eq!(fake.ttl(), 4);
+    assert_eq!(fake.repeats(), 2);
     assert!(
         quic.allowlist
             .candidates_for(&DomainName::parse("discord.com").expect("valid domain"))
@@ -2826,8 +2827,8 @@ strategy_candidates = ["tls_split", "tls_fake_sni"]
             assert_eq!(
                 profile.positions(),
                 &[
-                    adpi_strategies::TlsSplitPosition::EndHost,
-                    adpi_strategies::TlsSplitPosition::MidSld,
+                    adpi_strategies::TlsSplitPosition::END_HOST,
+                    adpi_strategies::TlsSplitPosition::MID_SLD,
                 ],
                 "semantic positions reach the profile in a deterministic order"
             );
@@ -2848,7 +2849,7 @@ strategy_candidates = ["tls_split", "tls_fake_sni"]
             assert_eq!(profile.split_at(), 0);
             assert_eq!(
                 profile.split_positions(),
-                &[adpi_strategies::TlsSplitPosition::Sni]
+                &[adpi_strategies::TlsSplitPosition::SNI]
             );
             assert!(profile.rnd());
             assert!(profile.dupsid());
@@ -2920,7 +2921,7 @@ seqovl = 4
         adpi_strategies::StrategyProfile::FakeTls(profile) => {
             assert_eq!(
                 profile.split_positions(),
-                &[adpi_strategies::TlsSplitPosition::Sni]
+                &[adpi_strategies::TlsSplitPosition::SNI]
             );
             assert!(profile.disorder());
             assert_eq!(profile.seqovl(), 4);
@@ -3170,8 +3171,8 @@ disorder = true
                 assert_eq!(
                     profile.positions(),
                     &[
-                        adpi_strategies::TlsSplitPosition::MidSld,
-                        adpi_strategies::TlsSplitPosition::Sni,
+                        adpi_strategies::TlsSplitPosition::MID_SLD,
+                        adpi_strategies::TlsSplitPosition::SNI,
                     ],
                     "{id} keeps the same semantic split positions"
                 );
@@ -3221,8 +3222,8 @@ strategy_candidates = ["tls_split"]
             assert_eq!(
                 profile.positions(),
                 &[
-                    adpi_strategies::TlsSplitPosition::MidSld,
-                    adpi_strategies::TlsSplitPosition::Sni,
+                    adpi_strategies::TlsSplitPosition::MID_SLD,
+                    adpi_strategies::TlsSplitPosition::SNI,
                 ]
             );
         }

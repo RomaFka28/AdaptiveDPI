@@ -649,9 +649,9 @@ Service composition:
   are rejected with config_store_authoritative.
   Edit the TOML configs and run config apply; probe returns probe_unavailable.
 
-Not implemented in this build:
-  update --check             blocked: update dispatch is unwired and no release key is pinned
-  update                     blocked: update dispatch is unwired and no release key is pinned
+Signed releases (GitHub):
+  update --check             verify the signed release without installing it
+  update                     install the signed release from GitHub
 
 Output: results go to stdout and errors or config warnings go to stderr.
 Doctor reports stay on stdout for every verdict. JSON errors keep their code:
@@ -755,16 +755,22 @@ pub fn run_with_streams_timeout(
     if let CliCommand::Help = &cli.command {
         return RunResult::ok(ExitCode::Ok, render_help());
     }
-    if let CliCommand::Update { check } = &cli.command {
-        let message = if *check {
-            "update --check is blocked: the P-256 verifier and WinHTTP transport are prepared, but the update dispatch is intentionally unwired and no production release public key is pinned"
-        } else {
-            "update is blocked: the P-256 verifier and WinHTTP transport are prepared, but the update dispatch is intentionally unwired and no production release public key is pinned"
-        };
-        return RunResult::failed(
-            ExitCode::Runtime,
-            error_output(cli.json, "update_unavailable", message),
-        );
+    if let CliCommand::Update { .. } = &cli.command {
+        #[cfg(windows)]
+        {
+            return update::production::run(&cli.command, cli.json);
+        }
+        #[cfg(not(windows))]
+        {
+            return RunResult::failed(
+                ExitCode::Runtime,
+                error_output(
+                    cli.json,
+                    "update_unavailable",
+                    "updates are supported only on Windows builds",
+                ),
+            );
+        }
     }
 
     if let CliCommand::DnsCheck(domain) = &cli.command {

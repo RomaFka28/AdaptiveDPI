@@ -61,7 +61,7 @@ SCM; `uninstall` читает `install.json` и записанные пути, �
 | config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML; служба применяет кандидат через FileConfigStore, атомарно публикует новый policy snapshot и возвращает `scope=control_plane`, `pipeline_attached`, `old_version`, `new_version`, `warnings`; `applied=true` только после установки snapshot packet thread. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Неверный кандидат сохраняет активный снимок и даёт `invalid_config`; `policy_apply_failed` после записи store означает, что store уже новая, а pipeline сохранил прежнюю policy. Если кандидат меняет capture-фильтр, полный opt-in QUIC или `[queue].capacity`, в `warnings` добавляется `capture.restart_required`: адаптер пересобирается только при перезапуске службы |
 | stop (SCM) | `.\adpi-cli.exe stop` | локальный SCM, требует администратора; ждёт `stopped`, exit 0, `service state: stopped`. `sc.exe stop AdaptiveDPI` — альтернатива; `shutdown` остаётся терминальной IPC-командой администратора |
 | uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером установки, записанные файлы AdaptiveDPI и WinDivert-файлы из `windivert.json`: DLL/SYS/LICENSE сверяются с pinned anchor, авторские NOTICE/SOURCE-OFFER — с hash/size записи; чужие/изменённые файлы сохраняются в `preserved_files`. Без `install.json` — `install_record`. Zapret/routes/DNS не трогаются |
-| update | `.\adpi-cli.exe update --check` | exit 1, `update_unavailable`: update dispatch не подключён, `PINNED_RELEASE_PUBLIC_KEY` равен `None` (transport и verifier подготовлены) |
+| update | `.\adpi-cli.exe update --check` | требует `ADPI_INSTALL_ROOT`; проверяет подписанный `release.json` (ECDSA P-256) и печатает доступную версию; без install root — exit 2, `usage` |
 
 Схема `DoctorReport` одинакова для `doctor --local` и IPC-пути: `service`,
 `driver`, `config`, `conflicts`, `fail_open`; CLI добавляет `verdict`. Поля
@@ -71,8 +71,8 @@ SCM; `uninstall` читает `install.json` и записанные пути, �
 
 `config apply` сначала проверяет TOML локально: неверный конфиг даёт exit 2 и `invalid_config` ещё до IPC, а корректный затем завершается ошибкой `transport_closed`, если служба недоступна. Отказ службы (`invalid_config`, `config_unreadable`) относится только к кандидату, дошедшему до IPC, например если файлы изменились между проверкой и применением. Это не результат работы пакета, а состояние системы.
 
-Дополнительно: `probe` возвращает `probe_unavailable`, а `update` и
-`update --check` — `update_unavailable`. На установленной службе
+Дополнительно: `probe` возвращает `probe_unavailable`; `update` и `update --check`
+требуют `ADPI_INSTALL_ROOT` и работают с подписанным GitHub-релизом. На установленной службе
 `domains add/remove` отклоняются кодом `config_store_authoritative`: правила
 задаются TOML и применяются через `config apply`. Ответ `storage=memory_only`
 относится только к автономному приложению без FileConfigStore.

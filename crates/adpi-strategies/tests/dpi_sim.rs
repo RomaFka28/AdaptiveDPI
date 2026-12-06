@@ -328,8 +328,8 @@ impl DpiSimulator {
 
 fn tls_split_strategy(disorder: bool) -> Strategy {
     let profile = TlsRecordSplitProfile::with_positions(vec![
-        TlsSplitPosition::Sni,
-        TlsSplitPosition::MidSld,
+        TlsSplitPosition::SNI,
+        TlsSplitPosition::MID_SLD,
     ])
     .expect("valid positions")
     .with_desync(disorder, 0)

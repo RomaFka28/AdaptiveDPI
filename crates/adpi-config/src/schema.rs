@@ -47,6 +47,12 @@ pub struct ServiceConfig {
     /// keeps rollback to a pre-QUIC binary possible.
     #[serde(default, skip_serializing_if = "quic_is_default")]
     pub quic: QuicConfig,
+    /// Opt-in Discord voice UDP fake settings.
+    ///
+    /// A default section is omitted from persisted snapshots, so a build
+    /// without voice support can still read one written here.
+    #[serde(default, skip_serializing_if = "voice_is_default")]
+    pub voice: VoiceConfig,
     /// Capture queue sizing.
     #[serde(default)]
     pub queue: QueueConfig,
@@ -64,6 +70,7 @@ impl Default for ServiceConfig {
             version: SCHEMA_VERSION,
             filter: FilterConfig::default(),
             quic: QuicConfig::default(),
+            voice: VoiceConfig::default(),
             queue: QueueConfig::default(),
             limits: LimitsConfig::default(),
             breaker: BreakerConfig::default(),
@@ -74,6 +81,11 @@ impl Default for ServiceConfig {
 /// Returns true when the QUIC section holds no operator settings.
 fn quic_is_default(quic: &QuicConfig) -> bool {
     !quic.enabled && quic.fake.is_none() && quic.fragment_bytes == 0
+}
+
+/// Returns true when the voice section holds no operator settings.
+fn voice_is_default(voice: &VoiceConfig) -> bool {
+    !voice.enabled && voice.fake.is_none()
 }
 
 /// Packet capture filter.
@@ -196,6 +208,68 @@ pub fn quic_capture_enabled(service: &ServiceConfig) -> bool {
     DomainName::parse(&fake.fake_host).is_ok()
         && (1..=QUIC_FAKE_MAX_TTL).contains(&fake.ttl)
         && (1..=QUIC_FAKE_MAX_REPEATS).contains(&fake.repeats)
+}
+
+/// Opt-in Discord voice UDP fake settings.
+///
+/// The section is absent from the shipped document, so voice stays direct.
+/// Enabling it requires `filter.udp = true` and a complete fake section; the
+/// port ranges are protocol constants, not policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceConfig {
+    /// Whether the voice UDP branch participates in capture and transformation.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Fake burst parameters; required when enabled is true.
+    #[serde(default)]
+    pub fake: Option<VoiceFakeConfig>,
+}
+
+/// Fake burst parameters from the opt-in voice section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceFakeConfig {
+    /// TTL of every fake datagram, 1..=8.
+    #[serde(default = "default_voice_ttl")]
+    pub ttl: u32,
+    /// Number of fake datagrams sent before one real packet, 1..=8.
+    #[serde(default = "default_voice_repeats")]
+    pub repeats: u32,
+}
+
+/// Default TTL of a fake voice datagram.
+fn default_voice_ttl() -> u32 {
+    3
+}
+
+/// Default number of fake voice datagrams.
+fn default_voice_repeats() -> u32 {
+    6
+}
+
+/// Maximum accepted TTL of a fake voice datagram.
+pub const VOICE_FAKE_MAX_TTL: u32 = 8;
+
+/// Maximum accepted number of fake voice datagrams.
+pub const VOICE_FAKE_MAX_REPEATS: u32 = 8;
+
+/// Returns true only when voice capture and the fake profile are fully enabled.
+///
+/// Shared by the WinDivert filter builder and the runtime policy builder, so a
+/// partial configuration never widens capture or leaves capture on with no
+/// settings.
+#[must_use]
+pub fn voice_capture_enabled(service: &ServiceConfig) -> bool {
+    let filter = &service.filter;
+    if !service.voice.enabled || !filter.ipv4 || filter.ipv6 || !filter.udp {
+        return false;
+    }
+    let Some(fake) = service.voice.fake.as_ref() else {
+        return false;
+    };
+    (1..=VOICE_FAKE_MAX_TTL).contains(&fake.ttl)
+        && (1..=VOICE_FAKE_MAX_REPEATS).contains(&fake.repeats)
 }
 
 /// Bounded capture queue configuration.

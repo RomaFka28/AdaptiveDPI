@@ -3,7 +3,10 @@
 # Wire-имя параметра всегда split_offset; смысл зависит от стратегии:
 # - tls_split/tls_multidisorder: смещение от payload TLS-записи после 5-байтового record header;
 #   сегмент делится на границе 5 + split_offset. Вместо offset можно задать
-#   semantic-позиции split_positions (sni, midsld, endhost).
+#   semantic-позиции split_positions (sni, sld, midsld, endhost). К базовой
+#   точке можно добавить сдвиг: "sld+3", "midsld-1", "endhost-1"; модуль
+#   сдвига не больше 64. Сдвиг не должен выводить границу за пределы payload,
+#   иначе сегмент остаётся целым (direct).
 # - http_host_split: смещение от начала TCP payload.
 # split_offset — верхняя граница: для tls_split и http_host_split, если она
 # не меньше фактической длины ClientHello/HTTP head, стратегия возвращает
@@ -28,6 +31,9 @@
 # настоящего сегмента и эти ACK не подавляет. Подделка рассчитана на первый
 # ClientHello потока (сегмент начинается с ISN+1); пересобранный из нескольких
 # сегментов ClientHello стратегия не преобразует и уходит direct.
+# ip_id_zero = true (opt-in) обнуляет IPv4 Identification только у поддельных
+# копий: настоящий сегмент сохраняет исходный идентификатор, а DPI теряет
+# корреляцию подделки с потоком. На доставку не влияет.
 # Реестр принимает только реализованные профили: tls_split, tls_multidisorder,
 # tls_fake_sni, http_host_split. Параметр repeat не реализован и отклоняется,
 # как и стратегия tls_disorder из предыдущего alpha-снимка; диагностика
@@ -68,6 +74,7 @@ ttl = 8
 repeats = 6
 seq_offset = 1000
 split_offset = 1
+# ip_id_zero = true
 
 [[strategies]]
 id = "http_host_split"

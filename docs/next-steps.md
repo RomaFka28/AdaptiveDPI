@@ -213,9 +213,9 @@ joined, все IPv4-интерфейсы DHCP. Прямой 53 к `1.1.1.1`/`1.0
 
 ## 7. Релиз (заблокирован владельцем)
 
-Официальный downloader WinDivert, pinned release P-256 key, подключение update
-dispatch, подпись и публикация. Пока `PINNED_RELEASE_PUBLIC_KEY = None` и
-`scripts/release.ps1 -Publish` отклоняется.
+Официальный downloader WinDivert, подпись пакета и публикация. Release-ключ
+закреплён и update dispatch подключён (2026-12-06); остаются `scripts/release-sign.ps1`,
+downloader и ручная публикация (`scripts/release.ps1 -Publish` по-прежнему отклоняется).
 
 ## 8. Гигиена
 

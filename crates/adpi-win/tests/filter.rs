@@ -5,7 +5,7 @@
 //! ловит объединение исходящих DstPort и входящих SrcPort: входящие пакеты
 //! нужны только как observer-свидетельство handshake.
 
-use adpi_config::{QuicFakeConfig, ServiceConfig};
+use adpi_config::{QuicFakeConfig, ServiceConfig, VoiceFakeConfig};
 use adpi_win::filter::{build_filter, build_legacy_filter};
 
 const OUTBOUND_NARROW: &str = "(tcp.PayloadLength > 0 or tcp.Syn or tcp.Fin or tcp.Rst)";
@@ -265,4 +265,42 @@ fn filter_has_no_interior_nul() {
     let filter = build_filter(&ServiceConfig::default());
     assert!(!filter.contains('\0'));
     assert!(std::ffi::CString::new(filter).is_ok());
+}
+
+#[test]
+fn a_complete_voice_profile_adds_only_the_voice_ranges() {
+    let mut config = ServiceConfig::default();
+    config.filter.udp = true;
+    config.voice.enabled = true;
+    config.voice.fake = Some(VoiceFakeConfig { ttl: 3, repeats: 6 });
+
+    let filter = build_filter(&config);
+    assert!(filter.contains("udp.DstPort >= 19294"), "{filter}");
+    assert!(filter.contains("udp.DstPort <= 19344"), "{filter}");
+    assert!(filter.contains("udp.DstPort >= 50000"), "{filter}");
+    assert!(filter.contains("udp.DstPort <= 50100"), "{filter}");
+    assert!(filter.contains("outbound"), "{filter}");
+    assert!(
+        !filter.contains("udp.PayloadLength"),
+        "voice must not reuse the 1200-byte QUIC clause: {filter}"
+    );
+}
+
+#[test]
+fn voice_enablement_requires_udp_and_a_valid_fake() {
+    let mut config = ServiceConfig::default();
+    config.voice.enabled = true;
+    assert_eq!(build_filter(&config), DEFAULT_FILTER, "udp is off");
+
+    config.filter.udp = true;
+    assert_eq!(build_filter(&config), DEFAULT_FILTER, "missing fake");
+
+    config.voice.fake = Some(VoiceFakeConfig { ttl: 0, repeats: 6 });
+    assert_eq!(build_filter(&config), DEFAULT_FILTER, "invalid ttl");
+
+    config.voice.fake = Some(VoiceFakeConfig { ttl: 3, repeats: 9 });
+    assert_eq!(build_filter(&config), DEFAULT_FILTER, "invalid repeats");
+
+    config.voice.fake = Some(VoiceFakeConfig { ttl: 3, repeats: 6 });
+    assert!(build_filter(&config).contains("19294"));
 }

@@ -26,7 +26,8 @@
 //! предикатов фиксирован), чтобы её можно было сравнивать в тестах и в
 //! диагностике сервиса.
 
-use adpi_config::{quic_capture_enabled, ServiceConfig};
+use adpi_config::{quic_capture_enabled, voice_capture_enabled, ServiceConfig};
+use adpi_strategies::voice_fake::VOICE_PORT_RANGES;
 
 /// Фильтр-противоречие для вырожденной конфигурации.
 ///
@@ -41,6 +42,20 @@ const MATCH_NOTHING: &str = "ip and ipv6";
 /// port stay in the driver, which is the whole point of the payload-length
 /// predicate.
 const QUIC_CLAUSE: &str = "udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and outbound";
+
+/// Opt-in Discord voice clause over the fixed media port ranges.
+///
+/// Only outbound datagrams whose destination falls inside the Discord voice
+/// ranges reach the user process; every other UDP port stays in the driver.
+/// The predicate is derived from the shared constants so the filter and the
+/// strategy cannot drift apart.
+fn voice_clause() -> String {
+    let ranges: Vec<String> = VOICE_PORT_RANGES
+        .iter()
+        .map(|(first, last)| format!("(udp.DstPort >= {first} and udp.DstPort <= {last})"))
+        .collect();
+    format!("udp and outbound and ({})", ranges.join(" or "))
+}
 
 /// Строит ANSI-фильтр WinDivert из `ServiceConfig`.
 ///
@@ -84,6 +99,12 @@ fn build_filter_with(config: &ServiceConfig, narrow_outbound: bool) -> String {
     // it contributes no branch at all.
     if quic_capture_enabled(config) {
         transports.push(QUIC_CLAUSE.to_owned());
+    }
+    // Voice is a separate opt-in: it widens UDP capture to the Discord media
+    // ranges only when the section, the filter switch and the fake profile all
+    // agree, so a lone flag never widens capture.
+    if voice_capture_enabled(config) {
+        transports.push(voice_clause());
     }
 
     clauses.push(if families.is_empty() {

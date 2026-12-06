@@ -1,8 +1,9 @@
-//! Task 16 dry-run production gate: update stays unavailable.
+//! Production update dispatch gate.
 //!
-//! These tests prove the shipped command path is still unwired: the CLI reports
-//! update_unavailable, the production pin is empty and the IPC transport is
-//! never touched, so no update code (mock or real) runs from the CLI.
+//! The command validates its inputs before any I/O: without an install root it
+//! reports a usage error, and the IPC transport and the network are never
+//! touched. The release key is pinned, so the trust anchor is built from the
+//! owner-supplied key instead of failing closed for lack of one.
 
 use std::time::Duration;
 
@@ -31,31 +32,33 @@ fn run_update(args: &[&str]) -> RunResult {
 }
 
 #[test]
-fn the_production_release_key_is_not_pinned() {
+fn the_production_release_key_is_pinned() {
+    let pinned = PINNED_RELEASE_PUBLIC_KEY.expect("the owner key is pinned");
+    assert_eq!(pinned.len(), 130, "an uncompressed P-256 point is 65 bytes");
+    assert!(pinned.starts_with("04"), "the point must be uncompressed");
+}
+
+#[test]
+fn update_check_requires_an_install_root() {
+    let result = run_update(&["update", "--check"]);
+
+    assert_eq!(result.code, ExitCode::Usage);
+    assert!(result.stdout.is_empty(), "{}", result.stdout);
     assert!(
-        PINNED_RELEASE_PUBLIC_KEY.is_none(),
-        "the production pin must stay empty until the owner supplies a key"
+        result.stderr.contains("ADPI_INSTALL_ROOT"),
+        "{}",
+        result.stderr
     );
 }
 
 #[test]
-fn update_check_reports_update_unavailable_in_text_mode() {
-    let result = run_update(&["update", "--check"]);
-
-    assert_eq!(result.code, ExitCode::Runtime);
-    assert!(result.stdout.is_empty(), "{}", result.stdout);
-    assert!(result.stderr.contains("update_unavailable") || result.stderr.contains("blocked"));
-    assert!(result.stderr.contains("no production release public key"));
-}
-
-#[test]
-fn update_check_reports_update_unavailable_in_json_mode() {
+fn update_check_reports_the_usage_error_in_json_mode() {
     let result = run_update(&["update", "--check", "--json"]);
 
-    assert_eq!(result.code, ExitCode::Runtime);
+    assert_eq!(result.code, ExitCode::Usage);
     assert!(result.stdout.is_empty(), "{}", result.stdout);
     assert!(
-        result.stderr.contains("\"code\":\"update_unavailable\""),
+        result.stderr.contains("\"code\":\"usage\""),
         "{}",
         result.stderr
     );
@@ -63,16 +66,16 @@ fn update_check_reports_update_unavailable_in_json_mode() {
 }
 
 #[test]
-fn update_without_check_is_unavailable_as_well() {
+fn update_without_check_also_requires_an_install_root() {
     let text = run_update(&["update"]);
-    assert_eq!(text.code, ExitCode::Runtime);
-    assert!(text.stderr.contains("update is blocked"), "{}", text.stderr);
+    assert_eq!(text.code, ExitCode::Usage);
+    assert!(text.stderr.contains("ADPI_INSTALL_ROOT"), "{}", text.stderr);
     assert!(text.stdout.is_empty());
 
     let json = run_update(&["update", "--json"]);
-    assert_eq!(json.code, ExitCode::Runtime);
+    assert_eq!(json.code, ExitCode::Usage);
     assert!(
-        json.stderr.contains("\"code\":\"update_unavailable\""),
+        json.stderr.contains("\"code\":\"usage\""),
         "{}",
         json.stderr
     );

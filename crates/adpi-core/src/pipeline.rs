@@ -57,7 +57,8 @@ use adpi_packet::{
     PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
 };
 use adpi_strategies::{
-    mss::limit_plan, quic_fake, OutPacket, OutPacketKind, Strategy, StrategyProfile, TransformPlan,
+    mss::limit_plan, quic_fake, voice_fake, OutPacket, OutPacketKind, Strategy, StrategyProfile,
+    TransformPlan,
 };
 
 use crate::classify::{
@@ -1930,11 +1931,20 @@ where
         // packets and the original is delivered exactly once after them, unless
         // `fragment_bytes` replaces it with two IPv4 fragments.
         if let Some(datagram) = view.udp() {
-            if self.config.quic.is_some()
-                && packet.addr.direction == PacketDirection::Outbound
-                && datagram.header.dst_port == QUIC_PORT
-            {
-                return self.process_quic(packet);
+            if packet.addr.direction == PacketDirection::Outbound {
+                if let Some(config) = self.config.quic.as_ref() {
+                    if datagram.header.dst_port == QUIC_PORT {
+                        return self.process_quic(packet);
+                    }
+                    // Opt-in Discord voice branch: fakes are separate impostor
+                    // datagrams and the captured packet is forwarded unchanged.
+                    if let Some(profile) = config.voice {
+                        if voice_fake::is_voice_port(datagram.header.dst_port) {
+                            let fakes = voice_fake::fake_datagrams(&view, profile);
+                            return self.process_voice(packet, fakes);
+                        }
+                    }
+                }
             }
             return self.forward(packet);
         }
@@ -2664,6 +2674,39 @@ where
         result
     }
 
+    /// Sends the opt-in voice fake burst and then the original datagram.
+    ///
+    /// The captured packet is never modified. An empty burst or a sink error
+    /// leaves the original as the only copy, so this branch is fail-open by
+    /// construction: voice media is never dropped because a fake failed.
+    fn process_voice(
+        &mut self,
+        packet: PacketRecord,
+        fakes: Vec<OutPacket>,
+    ) -> Result<PipelineStep, PipelineError<Source::Error, Sink::Error>> {
+        self.increment(METRIC_UDP_CAPTURED, 1);
+        if fakes.is_empty() {
+            self.increment(METRIC_UDP_FAIL_OPEN, 1);
+            return self.forward(packet);
+        }
+        for output in &fakes {
+            let fake = packet_from_output(output);
+            match self.deliver(&fake) {
+                Ok(()) => self.increment(METRIC_UDP_FAKE_SENT, 1),
+                Err(DeliveryError::Failed(_)) => {
+                    self.increment(METRIC_SINK_ERRORS, 1);
+                    self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                    return self.forward(packet);
+                }
+                Err(DeliveryError::Panicked) => {
+                    self.increment(METRIC_UDP_FAIL_OPEN, 1);
+                    return self.forward(packet);
+                }
+            }
+        }
+        self.forward(packet)
+    }
+
     /// Inspects one datagram for a decryptable, allowlisted QUIC Initial.
     ///
     /// Fragments that do not yet yield an SNI are buffered per flow, so the
@@ -2786,7 +2829,10 @@ where
         if config.allowlist.candidates_for(&domain).is_none() {
             return QuicOutcome::simple(QuicKind::NotAllowed);
         }
-        let fakes = quic_fake::fake_initial(view, &config.fake);
+        let Some(fake) = config.fake.as_ref() else {
+            return QuicOutcome::simple(QuicKind::FakeEmpty);
+        };
+        let fakes = quic_fake::fake_initial(view, fake);
         if fakes.is_empty() {
             return QuicOutcome::simple(QuicKind::FakeEmpty);
         }

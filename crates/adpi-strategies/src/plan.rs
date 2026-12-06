@@ -126,6 +126,12 @@ pub(crate) fn fake(bytes: Vec<u8>, address: PacketAddr) -> OutPacket {
 pub(crate) struct TcpOverrides<'a> {
     /// Новый TTL IPv4.
     pub(crate) ttl: Option<u8>,
+    /// Обнулить IPv4 Identification в пересобранном сегменте.
+    ///
+    /// DPI может коррелировать подделку с настоящим потоком по IP ID;
+    /// нулевой идентификатор разрывает эту связь и не влияет на доставку
+    /// (фрагментация для таких сегментов не используется).
+    pub(crate) ip_id_zero: bool,
     /// Новый ACK number; меняется только при выставленном ACK.
     pub(crate) ack: Option<u32>,
     /// Полная замена области TCP-опций.
@@ -268,6 +274,9 @@ pub(crate) fn rebuild_tcp_with(
     rebuilt[2..4].copy_from_slice(&total_len.to_be_bytes());
     if let Some(ttl) = overrides.ttl {
         rebuilt[8] = ttl;
+    }
+    if overrides.ip_id_zero {
+        rebuilt[4..6].copy_from_slice(&[0, 0]);
     }
     rebuilt.extend_from_slice(bytes.get(tcp_start..tcp_end)?);
     if let Some(options) = overrides.options {

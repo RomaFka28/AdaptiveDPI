@@ -111,8 +111,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use adpi_config::{
-    quic_capture_enabled, ConfigBundle, DomainRule, RuleAction, ServiceConfig, StrategyConfig,
-    StrategyStep, SystemClock,
+    quic_capture_enabled, voice_capture_enabled, ConfigBundle, DomainRule, RuleAction,
+    ServiceConfig, StrategyConfig, StrategyStep, SystemClock,
 };
 use adpi_core::rules::{DomainExclusion, RuleCandidates, RuleIndex};
 use adpi_core::selection::{
@@ -126,7 +126,7 @@ use adpi_core::{
 use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 use adpi_strategies::{
     CompositeProfile, FakeTlsOptions, FakeTlsProfile, QuicFakeProfile, Strategy, StrategyProfile,
-    TlsRecordSplitProfile, TlsSplitPosition,
+    TlsRecordSplitProfile, TlsSplitPosition, VoiceFakeProfile,
 };
 
 use crate::divert::{
@@ -1857,6 +1857,7 @@ fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfile, DataPath
         tcp_md5: optional_boolean_parameter(params, "tcp_md5")?,
         tcp_ts_up: optional_boolean_parameter(params, "tcp_ts_up")?,
         ack_offset,
+        ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
     })
     .map_err(|error| profile_error(&params.owner, error))
 }
@@ -2018,6 +2019,7 @@ fn build_fake_tls_strategy(
         tcp_md5: optional_boolean_parameter(params, "tcp_md5")?,
         tcp_ts_up: optional_boolean_parameter(params, "tcp_ts_up")?,
         ack_offset,
+        ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
     };
     Strategy::fake_tls_with_options(id, options)
         .map_err(|error| profile_error(&params.owner, error))
@@ -2468,21 +2470,40 @@ fn build_quic_policy(
     candidates: &BTreeMap<DomainName, Vec<StrategyId>>,
     rule_index: &RuleIndex,
 ) -> Option<QuicPipelineConfig> {
-    if !quic_capture_enabled(service) {
+    let quic_fake = if quic_capture_enabled(service) {
+        service.quic.fake.as_ref().and_then(|config| {
+            let host = DomainName::parse(&config.fake_host).ok()?;
+            let ttl = u8::try_from(config.ttl).ok()?;
+            let repeats = u8::try_from(config.repeats).ok()?;
+            QuicFakeProfile::new(host, ttl, repeats).ok()
+        })
+    } else {
+        None
+    };
+    let voice = if voice_capture_enabled(service) {
+        service.voice.fake.as_ref().and_then(|config| {
+            let ttl = u8::try_from(config.ttl).ok()?;
+            let repeats = u8::try_from(config.repeats).ok()?;
+            VoiceFakeProfile::new(ttl, repeats).ok()
+        })
+    } else {
+        None
+    };
+    if quic_fake.is_none() && voice.is_none() {
         return None;
     }
-    let config = service.quic.fake.as_ref()?;
-    let host = DomainName::parse(&config.fake_host).ok()?;
-    let ttl = u8::try_from(config.ttl).ok()?;
-    let repeats = u8::try_from(config.repeats).ok()?;
-    let fake = QuicFakeProfile::new(host, ttl, repeats).ok()?;
     Some(QuicPipelineConfig {
-        fake,
+        fake: quic_fake,
         allowlist: RuleCandidates::new(candidates.clone(), rule_index.clone()),
         // Copied as configured: the packet layer validates the position again
         // and keeps the whole datagram when it cannot split, so an unvalidated
         // bundle cannot distort traffic here.
-        fragment_bytes: service.quic.fragment_bytes,
+        fragment_bytes: if service.quic.enabled {
+            service.quic.fragment_bytes
+        } else {
+            0
+        },
+        voice,
     })
 }
 

@@ -23,6 +23,7 @@ use adpi_packet::quic_crypto::{
 };
 use adpi_packet::{checksum16, parse_quic_initial, sum16, PacketView};
 use adpi_strategies::quic_fake::{fake_initial, QuicFakeProfile};
+use adpi_strategies::VoiceFakeProfile;
 
 const CLIENT_IP: [u8; 4] = [192, 0, 2, 10];
 const SERVER_IP: [u8; 4] = [198, 51, 100, 20];
@@ -186,10 +187,12 @@ fn quic_config(allowed: &str, ttl: u8, repeats: u8) -> PipelineConfig {
     exact.insert(domain(allowed), vec![StrategyId::new("direct")]);
     PipelineConfig {
         quic: Some(QuicPipelineConfig {
-            fake: QuicFakeProfile::new(domain(DECOY_HOST), ttl, repeats)
-                .expect("valid fake profile"),
+            fake: Some(
+                QuicFakeProfile::new(domain(DECOY_HOST), ttl, repeats).expect("valid fake profile"),
+            ),
             allowlist: RuleCandidates::from_exact(exact),
             fragment_bytes: 0,
+            voice: None,
         }),
         ..PipelineConfig::default()
     }
@@ -1431,4 +1434,69 @@ fn a_not_allowed_initial_is_not_fragmented() {
     assert_eq!(metrics.counter(METRIC_UDP_NOT_ALLOWED), 1);
     assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
     assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+}
+
+#[test]
+fn voice_branch_sends_fakes_then_the_original_once() {
+    let payload = [0u8; 74];
+    let packet = udp_packet(50_000, &payload);
+    let original = packet.clone();
+    let config = PipelineConfig {
+        quic: Some(QuicPipelineConfig {
+            fake: None,
+            allowlist: RuleCandidates::from_exact(BTreeMap::new()),
+            fragment_bytes: 0,
+            voice: Some(VoiceFakeProfile::new(3, 6).expect("voice profile")),
+        }),
+        ..PipelineConfig::default()
+    };
+    let (mut pipeline, metrics) = pipeline_with(config, packet, FakePacketSink::new());
+
+    assert_eq!(
+        pipeline.run_next().expect("voice UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 7, "six fakes and one original");
+    for fake in &sent[..6] {
+        assert!(fake.addr.impostor, "fakes are impostor packets");
+        let view = PacketView::parse(&fake.bytes, &fake.addr).expect("fake parses");
+        assert_eq!(view.ipv4().ttl, 3);
+        let udp = view.udp().expect("fake is UDP");
+        assert_eq!(udp.header.dst_port, 50_000);
+        assert_eq!(udp.payload.len(), 1200);
+        assert_eq!(udp.payload[0], 0xc5, "short-header form");
+    }
+    assert_eq!(sent[6], original, "the original is last and unchanged");
+    assert!(!sent[6].addr.impostor);
+
+    assert_eq!(metrics.counter(METRIC_UDP_CAPTURED), 1);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 6);
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 0);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 1);
+}
+
+#[test]
+fn a_udp_port_outside_the_voice_ranges_stays_direct() {
+    let packet = udp_packet(50_101, &[0u8; 74]);
+    let original = packet.clone();
+    let config = PipelineConfig {
+        quic: Some(QuicPipelineConfig {
+            fake: None,
+            allowlist: RuleCandidates::from_exact(BTreeMap::new()),
+            fragment_bytes: 0,
+            voice: Some(VoiceFakeProfile::new(3, 6).expect("voice profile")),
+        }),
+        ..PipelineConfig::default()
+    };
+    let (mut pipeline, metrics) = pipeline_with(config, packet, FakePacketSink::new());
+
+    assert_eq!(
+        pipeline.run_next().expect("unrelated UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[original]);
+    assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 0);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 1);
 }

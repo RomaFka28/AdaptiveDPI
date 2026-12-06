@@ -6,52 +6,147 @@
 
 use adpi_packet::ClientHelloInfo;
 
-/// Семантическая точка разделения ClientHello.
+/// Базовая семантическая точка разделения ClientHello.
 ///
 /// Значение приходит из проверенного профиля; строковое имя разбирает
 /// конфигурация, а не стратегия.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TlsSplitPosition {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SplitBase {
     /// Первый байт имени хоста в расширении server_name.
     Sni,
-    /// Середина метки второго уровня (second-level domain label).
+    /// Первый байт метки второго уровня (second-level domain label).
     ///
     /// Без PSL-зависимости метка определяется детерминированно: берётся
     /// предпоследняя метка имени (перед последней, считающейся зоной). Для
     /// `www.youtube.com` это `youtube`, для `discord.com` — `discord`,
-    /// для `x.com` — односимвольная `x`. Точка внутри такой метки равна
-    /// `start + len / 2` (целочисленное деление), поэтому для метки длины 1
-    /// это её первый байт. У имени из одной метки используется она сама.
-    /// Многокомпонентные зоны (`co.uk`) не распознаются: выбранная метка
-    /// остаётся детерминированной, но может оказаться частью зоны.
+    /// для `x.com` — односимвольная `x`.
+    Sld,
+    /// Середина метки второго уровня.
+    ///
+    /// Точка внутри такой метки равна `start + len / 2` (целочисленное
+    /// деление), поэтому для метки длины 1 это её первый байт. У имени из
+    /// одной метки используется она сама. Многокомпонентные зоны (`co.uk`)
+    /// не распознаются: выбранная метка остаётся детерминированной, но может
+    /// оказаться частью зоны.
     MidSld,
     /// Байт сразу после последнего байта имени хоста.
     EndHost,
 }
 
-impl TlsSplitPosition {
-    /// Имена, которые принимает конфигурация.
-    pub const NAMES: [&'static str; 3] = ["sni", "midsld", "endhost"];
+impl SplitBase {
+    /// Имена базовых точек, которые принимает конфигурация.
+    pub const NAMES: [&'static str; 4] = ["sni", "sld", "midsld", "endhost"];
 
-    /// Разбирает имя параметра конфигурации.
+    /// Разбирает имя базовой точки.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "sni" => Some(Self::Sni),
+            "sld" => Some(Self::Sld),
             "midsld" => Some(Self::MidSld),
             "endhost" => Some(Self::EndHost),
             _ => None,
         }
     }
 
-    /// Возвращает имя параметра конфигурации.
+    /// Возвращает имя базовой точки.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Sni => "sni",
+            Self::Sld => "sld",
             Self::MidSld => "midsld",
             Self::EndHost => "endhost",
         }
+    }
+
+    /// Переводит базовую точку в абсолютное смещение TCP payload.
+    fn resolve(self, payload: &[u8], info: &ClientHelloInfo) -> Option<usize> {
+        match self {
+            Self::Sni => Some(info.host_name_offset),
+            Self::Sld => {
+                let (start, _) = sld_label(payload, info)?;
+                info.host_name_offset.checked_add(start)
+            }
+            Self::MidSld => mid_sld_offset(payload, info),
+            Self::EndHost => info.host_name_offset.checked_add(info.host_name_len),
+        }
+    }
+}
+
+/// Семантическая точка разделения ClientHello с необязательным сдвигом.
+///
+/// Сдвиг задаётся в конфигурации суффиксом: `sld+3`, `midsld-1`,
+/// `endhost-1`. Модуль сдвига ограничен [`Self::MAX_DELTA`], чтобы опечатка
+/// не уводила границу далеко за пределы имени. Итоговое смещение обязано
+/// оставлять данные по обе стороны payload, иначе план уходит в Direct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TlsSplitPosition {
+    base: SplitBase,
+    delta: i16,
+}
+
+impl TlsSplitPosition {
+    /// Позиция без сдвига: первый байт имени хоста.
+    pub const SNI: Self = Self {
+        base: SplitBase::Sni,
+        delta: 0,
+    };
+    /// Позиция без сдвига: первый байт метки второго уровня.
+    pub const SLD: Self = Self {
+        base: SplitBase::Sld,
+        delta: 0,
+    };
+    /// Позиция без сдвига: середина метки второго уровня.
+    pub const MID_SLD: Self = Self {
+        base: SplitBase::MidSld,
+        delta: 0,
+    };
+    /// Позиция без сдвига: байт сразу после имени хоста.
+    pub const END_HOST: Self = Self {
+        base: SplitBase::EndHost,
+        delta: 0,
+    };
+
+    /// Максимальный модуль сдвига относительно базовой точки.
+    pub const MAX_DELTA: u16 = 64;
+
+    /// Разбирает имя параметра конфигурации вида `midsld-1`.
+    ///
+    /// Возвращает None для неизвестной базы, пустого или нечислового сдвига и
+    /// сдвига больше [`Self::MAX_DELTA`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let (base_name, delta) = match name.split_once('+') {
+            Some((head, tail)) => (head, parse_delta(tail, 1)?),
+            None => match name.split_once('-') {
+                Some((head, tail)) => (head, parse_delta(tail, -1)?),
+                None => (name, 0),
+            },
+        };
+        let base = SplitBase::from_name(base_name)?;
+        Some(Self { base, delta })
+    }
+
+    /// Возвращает имя параметра конфигурации.
+    #[must_use]
+    pub fn name(self) -> String {
+        match self.delta {
+            0 => self.base.name().to_owned(),
+            delta => format!("{}{delta:+}", self.base.name()),
+        }
+    }
+
+    /// Возвращает базовую точку без сдвига.
+    #[must_use]
+    pub const fn base(self) -> SplitBase {
+        self.base
+    }
+
+    /// Возвращает сдвиг относительно базовой точки.
+    #[must_use]
+    pub const fn delta(self) -> i16 {
+        self.delta
     }
 
     /// Переводит точку в абсолютное смещение TCP payload.
@@ -60,17 +155,28 @@ impl TlsSplitPosition {
     /// (смещение 0 или не меньше длины payload): такой план обязан уйти в
     /// Direct, как и при инертном числовом split_offset.
     pub(crate) fn resolve(self, payload: &[u8], info: &ClientHelloInfo) -> Option<usize> {
-        let position = match self {
-            Self::Sni => info.host_name_offset,
-            Self::EndHost => info.host_name_offset.checked_add(info.host_name_len)?,
-            Self::MidSld => mid_sld_offset(payload, info)?,
+        let base = self.base.resolve(payload, info)?;
+        let position = if self.delta >= 0 {
+            base.checked_add(usize::try_from(self.delta).ok()?)?
+        } else {
+            base.checked_sub(usize::try_from(-i32::from(self.delta)).ok()?)?
         };
         (position > 0 && position < payload.len()).then_some(position)
     }
 }
 
-/// Возвращает абсолютное смещение середины second-level метки.
-fn mid_sld_offset(payload: &[u8], info: &ClientHelloInfo) -> Option<usize> {
+/// Разбирает десятичный модуль сдвига с явным знаком.
+fn parse_delta(text: &str, sign: i16) -> Option<i16> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let magnitude: i16 = text.parse().ok()?;
+    let delta = magnitude.checked_mul(sign)?;
+    (delta.unsigned_abs() <= TlsSplitPosition::MAX_DELTA).then_some(delta)
+}
+
+/// Возвращает смещение и длину метки второго уровня внутри имени хоста.
+fn sld_label(payload: &[u8], info: &ClientHelloInfo) -> Option<(usize, usize)> {
     let end = info.host_name_offset.checked_add(info.host_name_len)?;
     let host = payload.get(info.host_name_offset..end)?;
     // One trailing dot is a valid presentation form; it does not add a label.
@@ -94,6 +200,12 @@ fn mid_sld_offset(payload: &[u8], info: &ClientHelloInfo) -> Option<usize> {
     if label_len == 0 {
         return None;
     }
+    Some((label_start, label_len))
+}
+
+/// Возвращает абсолютное смещение середины second-level метки.
+fn mid_sld_offset(payload: &[u8], info: &ClientHelloInfo) -> Option<usize> {
+    let (label_start, label_len) = sld_label(payload, info)?;
     info.host_name_offset
         .checked_add(label_start)?
         .checked_add(label_len / 2)
@@ -120,7 +232,7 @@ pub(crate) fn resolve_positions(
     let mut splits = Vec::with_capacity(positions.len());
     for position in positions {
         let mut offset = position.resolve(payload, info)?;
-        if randomize && *position == TlsSplitPosition::Sni {
+        if randomize && *position == TlsSplitPosition::SNI {
             offset = randomized_sni_offset(payload, info, seed).unwrap_or(offset);
         }
         splits.push(offset);

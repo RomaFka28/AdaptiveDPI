@@ -15,9 +15,7 @@ fn has_command(text: &str, command: &str) -> bool {
 #[test]
 fn help_separates_available_and_unavailable_commands() {
     let help = render_help();
-    let (available, unavailable) = help
-        .split_once("Not implemented in this build:")
-        .expect("help has an explicit unavailable section");
+    let available = help.as_str();
 
     for command in [
         "status",
@@ -42,15 +40,8 @@ fn help_separates_available_and_unavailable_commands() {
         );
     }
 
-    assert!(
-        !has_command(available, "update"),
-        "update must not be presented as available"
-    );
-    assert!(
-        has_command(unavailable, "update"),
-        "missing unavailable command update"
-    );
-    assert!(has_command(unavailable, "update --check"), "{unavailable}");
+    assert!(has_command(available, "update"), "missing update command");
+    assert!(has_command(available, "update --check"), "{available}");
     assert!(!help.contains("start-service"));
     assert!(help.contains("--json"));
     assert!(help.contains("exit codes"));
@@ -74,14 +65,14 @@ fn help_states_output_channels_and_unavailable_commands() {
     assert!(help.contains("probe_unavailable"), "{help}");
     assert!(help.contains("update --check"), "{help}");
     assert!(
-        help.contains("update --check             blocked:"),
+        help.contains("update --check             verify the signed release"),
         "{help}"
     );
     assert!(
-        help.contains("update                     blocked:"),
+        help.contains("update                     install the signed release from GitHub"),
         "{help}"
     );
-    assert!(help.contains("no release key is pinned"), "{help}");
+    assert!(help.contains("verify the signed release"), "{help}");
 }
 
 #[test]

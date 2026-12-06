@@ -2391,7 +2391,7 @@ fn segmented_client_hello_is_released_whole_at_midsld() {
     assert_eq!(segments.len(), 3);
     let strategy = Strategy::tls_record_split_positions(
         StrategyId::new("split"),
-        vec![adpi_strategies::TlsSplitPosition::MidSld],
+        vec![adpi_strategies::TlsSplitPosition::MID_SLD],
     )
     .unwrap();
     let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");

@@ -204,7 +204,7 @@ fn build_initial(dcid: &[u8; QUIC_DCID_LEN], sni: &DomainName) -> Option<Vec<u8>
 }
 
 /// Wraps a QUIC datagram in IPv4/UDP with correct checksums and the given TTL.
-fn wrap_udp(
+pub(crate) fn wrap_udp(
     packet: &PacketView<'_>,
     src_port: u16,
     dst_port: u16,

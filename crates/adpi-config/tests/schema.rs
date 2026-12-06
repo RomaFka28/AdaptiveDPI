@@ -1478,6 +1478,37 @@ ack_offset = -100
 }
 
 #[test]
+fn split_position_offsets_and_ip_id_zero_are_accepted() {
+    let strategies = single_strategy(
+        "tls_multidisorder",
+        "split_positions = [\"sld+3\", \"midsld-1\", \"endhost-1\"]\ndisorder = true\n",
+    );
+    let bundle =
+        ConfigBundle::from_toml_strs(SERVICE, &domains_for("tls_multidisorder"), &strategies)
+            .expect("the offset fixture parses");
+    validate_bundle(&bundle).expect("split offsets must validate");
+
+    let strategies = single_strategy(
+        "tls_fake_sni",
+        "fake_host = \"cover.example\"\nttl = 3\nip_id_zero = true\n",
+    );
+    let bundle = ConfigBundle::from_toml_strs(SERVICE, &domains_for("tls_fake_sni"), &strategies)
+        .expect("the fake fixture parses");
+    validate_bundle(&bundle).expect("ip_id_zero must validate");
+
+    for bad in ["sld+65", "midsld-100", "foo+1", "sni+"] {
+        let error = validate_strategy(
+            "tls_multidisorder",
+            &format!("split_positions = [\"{bad}\"]\ndisorder = true\n"),
+        );
+        assert_issue(
+            &error,
+            ValidationCode::InvalidStrategyParameter,
+            "split_positions",
+        );
+    }
+}
+#[test]
 fn disorder_and_seqovl_validate_only_on_top_of_a_real_split() {
     let strategies = r#"version = 1
 
@@ -1944,4 +1975,37 @@ fn composite_step_parameter_errors_are_rejected() {
         ValidationCode::MissingStrategyParameter,
         "steps[0].fake_host",
     );
+}
+
+#[test]
+fn voice_section_requires_udp_and_a_complete_fake() {
+    let udp_on = SERVICE.replace("udp = false", "udp = true");
+    let valid = format!("{udp_on}\n[voice]\nenabled = true\n[voice.fake]\nttl = 3\nrepeats = 6\n");
+    validate_bundle(&bundle_with_service(&valid)).expect("voice config must validate");
+
+    let missing_fake = format!("{udp_on}\n[voice]\nenabled = true\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&missing_fake)).unwrap_err(),
+        ValidationCode::InvalidVoiceConfig,
+        "service.voice.fake",
+    );
+
+    let no_udp =
+        format!("{SERVICE}\n[voice]\nenabled = true\n[voice.fake]\nttl = 3\nrepeats = 6\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&no_udp)).unwrap_err(),
+        ValidationCode::InvalidFilter,
+        "service.filter.udp",
+    );
+
+    for (ttl, repeats) in [(0_u32, 6_u32), (9, 6), (3, 0), (3, 9)] {
+        let text = format!(
+            "{udp_on}\n[voice]\nenabled = true\n[voice.fake]\nttl = {ttl}\nrepeats = {repeats}\n"
+        );
+        assert_issue(
+            &validate_bundle(&bundle_with_service(&text)).unwrap_err(),
+            ValidationCode::InvalidVoiceConfig,
+            "service.voice.fake",
+        );
+    }
 }

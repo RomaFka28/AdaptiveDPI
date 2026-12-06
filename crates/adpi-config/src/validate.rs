@@ -13,7 +13,7 @@ use crate::schema::{
     valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig,
     StrategyParameters, StrategyStep, UpdateMode, UpdateSource, MVP_TCP_PORTS,
     QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES,
-    QUIC_FRAGMENT_UNIT_BYTES, SCHEMA_VERSION,
+    QUIC_FRAGMENT_UNIT_BYTES, SCHEMA_VERSION, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
 };
 use crate::{ConfigWarning, RuleAction, StartMode};
 
@@ -30,6 +30,8 @@ pub enum ValidationCode {
     UnsafeTransport,
     /// The opt-in QUIC section is incomplete or names an invalid value.
     InvalidQuicConfig,
+    /// The opt-in voice section is incomplete or names an invalid value.
+    InvalidVoiceConfig,
     /// The service was configured to start automatically.
     UnsafeStartMode,
     /// Automatic strategy switching was requested in configuration.
@@ -170,6 +172,7 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
         );
     }
     validate_quic(service, issues);
+    validate_voice(service, issues);
     if filter.ports.is_empty() {
         push(
             issues,
@@ -330,12 +333,22 @@ fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valida
     let filter = &service.filter;
     let quic = &service.quic;
 
-    if filter.udp != filter.quic {
+    // UDP may be enabled by the QUIC branch or the voice branch; the pair is
+    // only inconsistent when neither section asks for UDP.
+    if filter.udp && !filter.quic && !service.voice.enabled {
         push(
             issues,
             ValidationCode::InvalidFilter,
             "service.filter",
-            "udp and quic must be enabled together: QUIC is the only UDP protocol this build handles",
+            "filter.udp requires either filter.quic or an enabled voice section",
+        );
+    }
+    if filter.quic && !filter.udp {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.filter",
+            "filter.quic requires filter.udp = true",
         );
     }
     if filter.udp && filter.quic && !quic.enabled {
@@ -409,6 +422,66 @@ fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valida
             "service.quic.fake.repeats",
             format!(
                 "repeats {} must be between 1 and {QUIC_FAKE_MAX_REPEATS}",
+                fake.repeats
+            ),
+        );
+    }
+}
+
+/// Voice capture follows the same fail-closed rules as QUIC: every switch and
+/// the fake profile must agree, and an inert section is accepted so parameters
+/// can be prepared before capture is turned on.
+fn validate_voice(service: &crate::schema::ServiceConfig, issues: &mut Vec<ValidationIssue>) {
+    let filter = &service.filter;
+    let voice = &service.voice;
+
+    if voice.enabled && !filter.udp {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.filter.udp",
+            "service.voice.enabled requires filter.udp = true",
+        );
+    }
+    if voice.enabled && (!filter.ipv4 || filter.ipv6) {
+        push(
+            issues,
+            ValidationCode::InvalidFilter,
+            "service.filter",
+            "service.voice.enabled requires IPv4-only capture (ipv4 = true, ipv6 = false)",
+        );
+    }
+    if !voice.enabled {
+        return;
+    }
+
+    let Some(fake) = voice.fake.as_ref() else {
+        push(
+            issues,
+            ValidationCode::InvalidVoiceConfig,
+            "service.voice.fake",
+            "service.voice.enabled requires a [voice.fake] section",
+        );
+        return;
+    };
+    if !(1..=VOICE_FAKE_MAX_TTL).contains(&fake.ttl) {
+        push(
+            issues,
+            ValidationCode::InvalidVoiceConfig,
+            "service.voice.fake.ttl",
+            format!(
+                "ttl {} must be between 1 and {VOICE_FAKE_MAX_TTL}",
+                fake.ttl
+            ),
+        );
+    }
+    if !(1..=VOICE_FAKE_MAX_REPEATS).contains(&fake.repeats) {
+        push(
+            issues,
+            ValidationCode::InvalidVoiceConfig,
+            "service.voice.fake.repeats",
+            format!(
+                "repeats {} must be between 1 and {VOICE_FAKE_MAX_REPEATS}",
                 fake.repeats
             ),
         );
@@ -747,8 +820,34 @@ const FAKE_TLS_MAX_ACK_OFFSET: i64 = 65_535;
 const MAX_SPLIT_POSITIONS: usize = 8;
 /// Mirrors TlsRecordSplitProfile::MAX_SEQOVL.
 const MAX_SEQOVL: u64 = 1_024;
-/// Mirrors TlsSplitPosition::NAMES.
-const SPLIT_POSITION_NAMES: [&str; 3] = ["sni", "midsld", "endhost"];
+/// Mirrors SplitBase::NAMES.
+const SPLIT_POSITION_NAMES: [&str; 4] = ["sni", "sld", "midsld", "endhost"];
+
+/// Maximum absolute offset a split position suffix may carry.
+///
+/// Mirrors TlsSplitPosition::MAX_DELTA: an offset is a small correction around
+/// a name anchor, not an arbitrary numeric split.
+const MAX_SPLIT_POSITION_DELTA: u16 = 64;
+
+/// Accepts `base` or `base+N` / `base-N` with a bounded decimal offset.
+fn is_known_split_position(name: &str) -> bool {
+    let (base, suffix) = match name.find(['+', '-']) {
+        Some(index) => (&name[..index], Some(&name[index..])),
+        None => (name, None),
+    };
+    if !SPLIT_POSITION_NAMES.contains(&base) {
+        return false;
+    }
+    let Some(suffix) = suffix else {
+        return true;
+    };
+    let digits = &suffix[1..];
+    !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && digits
+            .parse::<u16>()
+            .is_ok_and(|delta| delta <= MAX_SPLIT_POSITION_DELTA)
+}
 /// Upper bound on the rndsni rotation list. Eight names cover a repeat burst
 /// (FakeTlsProfile::MAX_REPEATS) without turning one profile into an
 /// unbounded allocation from user input.
@@ -927,6 +1026,11 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         },
         required: false,
     },
+    ParameterSpec {
+        name: "ip_id_zero",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
 ];
 
 const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
@@ -1011,6 +1115,11 @@ const FAKE_STEP_PARAMETERS: &[ParameterSpec] = &[
             min: -FAKE_TLS_MAX_ACK_OFFSET,
             max: FAKE_TLS_MAX_ACK_OFFSET,
         },
+        required: false,
+    },
+    ParameterSpec {
+        name: "ip_id_zero",
+        kind: ParameterKind::Boolean,
         required: false,
     },
 ];
@@ -1520,13 +1629,13 @@ fn validate_parameter_value(
                     let element_field = format!("{field}[{position}]");
                     match item {
                         toml::Value::String(name) => {
-                            if !SPLIT_POSITION_NAMES.contains(&name.as_str()) {
+                            if !is_known_split_position(name) {
                                 push(
                                     issues,
                                     ValidationCode::InvalidStrategyParameter,
                                     element_field,
                                     format!(
-                                        "split position {name:?} is unknown; expected {}",
+                                        "split position {name:?} is unknown; expected one of {} with an optional +N/-N suffix up to {MAX_SPLIT_POSITION_DELTA}",
                                         SPLIT_POSITION_NAMES.join(", ")
                                     ),
                                 );

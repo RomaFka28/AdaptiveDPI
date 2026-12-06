@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use adpi_model::PacketRecord;
-use adpi_strategies::{QuicFakeProfile, Strategy, TransformPlan};
+use adpi_strategies::{QuicFakeProfile, Strategy, TransformPlan, VoiceFakeProfile};
 
 use crate::rules::RuleCandidates;
 
@@ -42,7 +42,10 @@ pub const MAX_HANDSHAKE_CAPACITY: usize = 65_536;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuicPipelineConfig {
     /// Fake Initial parameters: decoy host, TTL and repeat count.
-    pub fake: QuicFakeProfile,
+    ///
+    /// None keeps UDP/443 direct while the voice branch can still be enabled
+    /// from the same opt-in UDP configuration.
+    pub fake: Option<QuicFakeProfile>,
     /// Domains whose decrypted QUIC SNI may trigger the fake.
     pub allowlist: RuleCandidates,
     /// Split position in bytes of the UDP payload; zero keeps the Initial whole.
@@ -51,6 +54,12 @@ pub struct QuicPipelineConfig {
     /// datagram, so an out-of-range value assembled without configuration
     /// validation cannot distort traffic.
     pub fragment_bytes: u32,
+    /// Opt-in Discord voice fake burst.
+    ///
+    /// None keeps every voice-port datagram on the direct path. Some(..)
+    /// injects fake QUIC-looking datagrams before real media packets on the
+    /// fixed voice port ranges; the original datagram is never modified.
+    pub voice: Option<VoiceFakeProfile>,
 }
 /// Жёсткий предел осмотра потока после первого пакета.
 ///
