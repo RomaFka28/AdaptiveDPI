@@ -2,15 +2,13 @@
 //!
 //! Discord voice media is plain UDP on a fixed set of high ports. On some
 //! networks the provider drops those flows unless the flow is first seen as
-//! something harmless, so the strategy sends a burst of encapsulated
-//! QUIC short-header datagrams before the real media packet. The real datagram
-//! is never modified: the fakes are separate impostor packets and the original
-//! is delivered exactly once after them.
+//! something harmless, so the strategy sends a burst of QUIC v1 Initial
+//! datagrams before the discovery packet. The real datagram is never modified:
+//! the fakes are separate impostor packets and the original is delivered
+//! exactly once after them.
 //!
-//! The payload is a locally generated 1200-byte short-header datagram, not a
-//! copy of a third-party blob: the deterministic body is derived from the flow
-//! addresses, so repeated packets of one call share the same shape while
-//! different calls differ.
+//! The payload is built locally: a 1200-byte Initial with a per-flow connection
+//! ID and a decoy ClientHello. No third-party blob is shipped.
 
 use adpi_model::DomainName;
 use adpi_packet::PacketView;
@@ -21,9 +19,6 @@ use crate::ProfileError;
 
 /// Discord voice port ranges used by the client for discovery and media.
 pub const VOICE_PORT_RANGES: [(u16, u16); 2] = [(19_294, 19_344), (50_000, 50_100)];
-
-/// Size of the fake datagram body, matching a typical QUIC short-header packet.
-const VOICE_FAKE_LEN: usize = 1200;
 
 /// Checked parameters of the Discord voice fake strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +112,7 @@ pub fn fake_datagrams(packet: &PacketView<'_>, profile: VoiceFakeProfile) -> Vec
     if !is_discovery_payload(udp.payload) {
         return Vec::new();
     }
-    let body = short_header_datagram(packet);
+    let body = decoy_initial_datagram(packet);
     let ttl = if profile.ttl() == 0 {
         packet.ipv4().ttl
     } else {
@@ -139,12 +134,6 @@ pub fn fake_datagrams(packet: &PacketView<'_>, profile: VoiceFakeProfile) -> Vec
         .collect()
 }
 
-/// Builds the deterministic QUIC short-header body for one flow.
-///
-/// The first byte keeps the short-header form with a two-byte packet number
-/// (`0xc5`); the rest is an FNV-1a stream over the flow tuple. A DPI that
-/// classifies by the QUIC header sees a valid short-header packet, while the
-/// bytes stay stateless and reproducible for the same flow.
 fn decoy_host() -> DomainName {
     DomainName::parse("discord.com").expect("static decoy host")
 }
@@ -170,45 +159,13 @@ fn flow_connection_id(packet: &PacketView<'_>) -> [u8; 8] {
     seed.to_be_bytes()
 }
 
-fn short_header_datagram(packet: &PacketView<'_>) -> Vec<u8> {
-    // A QUIC v1 Initial built locally, with a per-flow destination connection
-    // ID and a decoy ClientHello. It is structurally the same shape zapret
-    // sends for Discord voice, without shipping a third-party blob.
+/// Builds the decoy QUIC v1 Initial for one flow.
+///
+/// Returns an empty body when the Initial cannot be built; the caller then
+/// forwards the original datagram unchanged (fail-open) and counts no fake.
+fn decoy_initial_datagram(packet: &PacketView<'_>) -> Vec<u8> {
     let dcid = flow_connection_id(packet);
-    if let Some(initial) = crate::quic_fake::build_initial(&dcid, &decoy_host()) {
-        return initial;
-    }
-    let ipv4 = packet.ipv4();
-    let Some(udp) = packet.udp() else {
-        return Vec::new();
-    };
-    let mut seed = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in ipv4
-        .src
-        .octets()
-        .iter()
-        .chain(ipv4.dst.octets().iter())
-        .chain(udp.header.src_port.to_be_bytes().iter())
-        .chain(udp.header.dst_port.to_be_bytes().iter())
-    {
-        seed ^= u64::from(*byte);
-        seed = seed.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-
-    let mut body = Vec::with_capacity(VOICE_FAKE_LEN);
-    body.push(0xc5);
-    while body.len() < VOICE_FAKE_LEN {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        for byte in seed.to_le_bytes() {
-            if body.len() == VOICE_FAKE_LEN {
-                break;
-            }
-            body.push(byte);
-        }
-    }
-    body
+    crate::quic_fake::build_initial(&dcid, &decoy_host()).unwrap_or_default()
 }
 
 #[cfg(test)]
