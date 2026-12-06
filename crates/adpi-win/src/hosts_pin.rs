@@ -196,6 +196,9 @@ pub fn apply_at(path: &Path, pins: &[HostPin]) -> Result<bool, HostsPinError> {
         backup_once(path, &original)?;
     }
     write_atomic(path, updated.as_bytes())?;
+    if pins.is_empty() {
+        discard_restored_backup(path, updated.as_bytes());
+    }
     flush_resolver_cache();
     Ok(true)
 }
@@ -276,6 +279,20 @@ fn backup_once(path: &Path, original: &[u8]) -> Result<(), HostsPinError> {
 
 fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(BACKUP_NAME)
+}
+
+/// Drops the backup once the file is back to the content it was taken from.
+///
+/// A hosts file the operator edited after the block was added no longer matches
+/// the backup, so that backup is kept: it is then the only copy of the original
+/// around, and removing it would lose evidence of what the block changed.
+fn discard_restored_backup(path: &Path, current: &[u8]) {
+    let backup = backup_path(path);
+    if let Ok(original) = fs::read(&backup) {
+        if original == current {
+            let _ = fs::remove_file(&backup);
+        }
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), HostsPinError> {
@@ -424,6 +441,10 @@ mod tests {
 
         assert!(clear_at(&path).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), "127.0.0.1 localhost\n");
+        assert!(
+            !backup_path(&path).exists(),
+            "the backup is dropped once the file is restored"
+        );
         assert!(!clear_at(&path).unwrap());
         let _ = fs::remove_dir_all(dir);
     }
