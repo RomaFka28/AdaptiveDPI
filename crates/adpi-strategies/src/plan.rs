@@ -126,6 +126,12 @@ pub(crate) fn fake(bytes: Vec<u8>, address: PacketAddr) -> OutPacket {
 pub(crate) struct TcpOverrides<'a> {
     /// Новый TTL IPv4.
     pub(crate) ttl: Option<u8>,
+    /// Испортить TCP-контрольную сумму собранного сегмента.
+    ///
+    /// Применяется только к подделкам: DPI принимает такой сегмент, а
+    /// получатель молча отбрасывает его как битый, поэтому подделка не
+    /// становится данными потока.
+    pub(crate) badsum: bool,
     /// Обнулить IPv4 Identification в пересобранном сегменте.
     ///
     /// DPI может коррелировать подделку с настоящим потоком по IP ID;
@@ -295,5 +301,10 @@ pub(crate) fn rebuild_tcp_with(
 
     fix_ipv4_checksum(&mut rebuilt).ok()?;
     fix_tcp_checksum(&mut rebuilt).ok()?;
+    if overrides.badsum {
+        // Keep the IP header valid so the packet is routed; corrupt only the
+        // TCP checksum. A non-zero wrong value never verifies as "not computed".
+        rebuilt[ip_header_len + 16] ^= 0xff;
+    }
     Some(rebuilt)
 }

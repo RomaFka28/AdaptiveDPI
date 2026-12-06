@@ -1858,6 +1858,7 @@ fn build_fake_step(params: &ParameterSet<'_>) -> Result<FakeTlsProfile, DataPath
         tcp_ts_up: optional_boolean_parameter(params, "tcp_ts_up")?,
         ack_offset,
         ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
+        badsum: optional_boolean_parameter(params, "badsum")?,
     })
     .map_err(|error| profile_error(&params.owner, error))
 }
@@ -2020,6 +2021,7 @@ fn build_fake_tls_strategy(
         tcp_ts_up: optional_boolean_parameter(params, "tcp_ts_up")?,
         ack_offset,
         ip_id_zero: optional_boolean_parameter(params, "ip_id_zero")?,
+        badsum: optional_boolean_parameter(params, "badsum")?,
     };
     Strategy::fake_tls_with_options(id, options)
         .map_err(|error| profile_error(&params.owner, error))

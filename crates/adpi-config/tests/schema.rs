@@ -1463,6 +1463,7 @@ dupsid = true
 tcp_md5 = true
 tcp_ts_up = true
 ack_offset = -100
+badsum = true
 "#;
     let bundle = parse(SERVICE, DOMAINS, strategies);
     validate_bundle(&bundle).expect("the new opt-in parameters must validate");

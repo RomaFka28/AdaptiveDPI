@@ -271,6 +271,7 @@ fn fake_options(sni: &str) -> FakeTlsOptions {
         tcp_ts_up: false,
         ack_offset: 0,
         ip_id_zero: false,
+        badsum: false,
     }
 }
 
@@ -1682,6 +1683,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             tcp_ts_up: false,
             ack_offset: 0,
             ip_id_zero: false,
+            badsum: false,
         }),
         Err(ProfileError::SplitConflict)
     );
@@ -1702,6 +1704,7 @@ fn fake_tls_profile_constructors_validate_new_parameters() {
             tcp_ts_up: false,
             ack_offset: 65_536,
             ip_id_zero: false,
+            badsum: false,
         }),
         Err(ProfileError::AckOffsetTooLarge)
     );
@@ -2111,6 +2114,7 @@ fn composite_fake_profile(sni: &str) -> FakeTlsProfile {
         tcp_ts_up: true,
         ack_offset: -5,
         ip_id_zero: false,
+        badsum: false,
     })
     .expect("valid fake step")
 }
@@ -2136,6 +2140,7 @@ fn composite_fake_and_split_is_byte_identical_to_tls_fake_sni() {
         tcp_ts_up: true,
         ack_offset: -5,
         ip_id_zero: false,
+        badsum: false,
     });
     let split = TlsRecordSplitProfile::with_positions(vec![TlsSplitPosition::MID_SLD])
         .expect("pos")
@@ -2211,6 +2216,7 @@ fn composite_fake_only_matches_the_flat_fake() {
         tcp_ts_up: true,
         ack_offset: -5,
         ip_id_zero: false,
+        badsum: false,
     });
     let composite = composite_strategy(Some(composite_fake_profile("www.google.com")), None);
 
@@ -2443,5 +2449,41 @@ fn ip_id_is_kept_by_default() {
         &plan.fake_packets[0].bytes[4..6],
         &0x1234_u16.to_be_bytes(),
         "without opt-in the fake copies the original identification"
+    );
+}
+
+#[test]
+fn badsum_corrupts_only_the_fake_tcp_checksum() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+
+    let mut options = fake_options("decoy.example");
+    options.badsum = true;
+    let plan = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+
+    let fake = &plan.fake_packets[0].bytes;
+    let expected_ip = ipv4_header_checksum(fake).expect("ipv4 header");
+    assert_eq!(
+        &fake[10..12],
+        &expected_ip.to_be_bytes(),
+        "the IP checksum must stay valid so the packet is routed"
+    );
+
+    let expected_tcp = tcp_checksum(fake).expect("tcp segment");
+    let header_len = usize::from(
+        PacketView::parse(fake, &outbound_addr())
+            .expect("fake parses")
+            .ipv4()
+            .header_len,
+    );
+    assert_ne!(
+        &fake[header_len + 16..header_len + 18],
+        &expected_tcp.to_be_bytes(),
+        "the TCP checksum must be wrong"
+    );
+    assert_eq!(
+        &plan.outputs[0].bytes[..],
+        &bytes[..],
+        "the real segment is untouched"
     );
 }

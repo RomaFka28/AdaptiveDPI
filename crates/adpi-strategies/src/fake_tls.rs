@@ -70,6 +70,10 @@ pub struct FakeTlsOptions {
     /// Настоящий пакет не меняется: идентификатор обнуляется только у
     /// impostor-копий, чтобы DPI не связал их с потоком по IP ID.
     pub ip_id_zero: bool,
+    /// Испортить TCP-контрольную сумму подделки.
+    ///
+    /// DPI видит сегмент, а сервер молча отбрасывает его как битый.
+    pub badsum: bool,
 }
 
 /// Проверенные параметры fake TLS.
@@ -93,6 +97,7 @@ pub struct FakeTlsProfile {
     tcp_ts_up: bool,
     ack_offset: i32,
     ip_id_zero: bool,
+    badsum: bool,
 }
 
 impl FakeTlsProfile {
@@ -188,6 +193,7 @@ impl FakeTlsProfile {
             tcp_ts_up: false,
             ack_offset: 0,
             ip_id_zero: false,
+            badsum: false,
         })
     }
 
@@ -224,6 +230,7 @@ impl FakeTlsProfile {
             tcp_ts_up: false,
             ack_offset: 0,
             ip_id_zero: false,
+            badsum: false,
         })
     }
 
@@ -290,6 +297,7 @@ impl FakeTlsProfile {
             tcp_ts_up: options.tcp_ts_up,
             ack_offset: options.ack_offset,
             ip_id_zero: options.ip_id_zero,
+            badsum: options.badsum,
         })
     }
 
@@ -312,6 +320,7 @@ impl FakeTlsProfile {
             tcp_ts_up: false,
             ack_offset: 0,
             ip_id_zero: false,
+            badsum: false,
         }
     }
 
@@ -406,6 +415,12 @@ impl FakeTlsProfile {
     pub const fn ip_id_zero(&self) -> bool {
         self.ip_id_zero
     }
+
+    /// Возвращает true, когда у подделки испорчена TCP-контрольная сумма.
+    #[must_use]
+    pub const fn badsum(&self) -> bool {
+        self.badsum
+    }
 }
 
 /// Применяет fake TLS или возвращает Direct.
@@ -483,6 +498,7 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         let overrides = TcpOverrides {
             ttl: Some(profile.ttl()),
             ip_id_zero: profile.ip_id_zero(),
+            badsum: profile.badsum(),
             ack,
             options: options.as_deref(),
         };

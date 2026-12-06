@@ -1031,6 +1031,11 @@ const TLS_FAKE_SNI_PARAMETERS: &[ParameterSpec] = &[
         kind: ParameterKind::Boolean,
         required: false,
     },
+    ParameterSpec {
+        name: "badsum",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
 ];
 
 const HTTP_HOST_SPLIT_PARAMETERS: &[ParameterSpec] = &[ParameterSpec {
@@ -1119,6 +1124,11 @@ const FAKE_STEP_PARAMETERS: &[ParameterSpec] = &[
     },
     ParameterSpec {
         name: "ip_id_zero",
+        kind: ParameterKind::Boolean,
+        required: false,
+    },
+    ParameterSpec {
+        name: "badsum",
         kind: ParameterKind::Boolean,
         required: false,
     },
