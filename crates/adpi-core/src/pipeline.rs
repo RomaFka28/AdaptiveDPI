@@ -684,6 +684,17 @@ pub const METRIC_INJECTED: &str = "pipeline.injected";
 pub const METRIC_SINK_ERRORS: &str = "pipeline.sink_errors";
 /// Счётчик паник sink; пакет при этом не теряется молча.
 pub const METRIC_SINK_PANICS: &str = "pipeline.sink_panics";
+/// Счётчик очереди доставки, брошенной при уже закрытом handle.
+///
+/// Считает все элементы `pending_delivery` — `Original` после fail-open
+/// флаша и `Rewritten` выходы стратегии, — которые уже некому отдать, когда
+/// цикл останавливается. Исходный захваченный пакет адаптер переинжектирует
+/// при закрытии, поэтому это не счётчик потерянных захватов.
+///
+/// Не складывать с `pipeline.sink_errors`: тот считает неудачные попытки
+/// доставки, а этот — очередь, брошенную при закрытии. Их сумма не является
+/// числом потерянных пакетов и на дашборде должна читаться отдельно.
+pub const METRIC_DELIVERY_DROPPED: &str = "pipeline.delivery.dropped";
 /// Счётчик паник clock.
 pub const METRIC_CLOCK_ERRORS: &str = "pipeline.clock_errors";
 /// Счётчик ошибок разбора захваченного пакета.
@@ -1070,6 +1081,33 @@ where
     pub fn shutdown(&mut self) {
         self.shutdown = true;
         self.release_all_pins();
+    }
+
+    /// Бросает FIFO доставки и учитывает её в `pipeline.delivery.dropped`.
+    ///
+    /// Вызывается только когда handle уже закрыт и дальнейшая доставка
+    /// невозможна: оставленный в голове очереди пакет заставлял бы цикл
+    /// вечно переотправлять его. Счётчик включает все виды элементов очереди:
+    /// `Original` после fail-open флаша и `Rewritten` выходы стратегии.
+    /// Исходный захваченный пакет адаптер переинжектирует при закрытии,
+    /// поэтому это не счётчик потерянных захватов.
+    ///
+    /// `pipeline.sink_errors` считает неудачные попытки доставки, а этот
+    /// счётчик — очередь, брошенную при закрытии; складывать их как потери
+    /// пакетов нельзя.
+    ///
+    /// Возвращает число брошенных элементов очереди.
+    pub fn abandon_pending_delivery(&mut self) -> usize {
+        let dropped = self.pending_delivery.len();
+        if dropped == 0 {
+            return 0;
+        }
+        self.pending_delivery.clear();
+        self.increment(
+            METRIC_DELIVERY_DROPPED,
+            u64::try_from(dropped).unwrap_or(u64::MAX),
+        );
+        dropped
     }
 
     /// Возвращает sink для проверки отправленных пакетов.
@@ -3778,6 +3816,78 @@ mod tests {
         assert_eq!(metrics.counter(METRIC_REASSEMBLY_FLUSHED), 1);
         assert_eq!(metrics.counter(ADAPTER_FAIL_OPEN_METRIC), 1);
         assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 0);
+    }
+
+    #[test]
+    fn a_failing_sink_leaves_the_pending_output_at_the_head() {
+        let packet = generate::tcp_packet(TLS_PORT, 1, 0x18, b"queued");
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::failing_always(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
+        pipeline
+            .pending_delivery
+            .push_back(PendingDelivery::Original {
+                packet: packet.clone(),
+                flushed: false,
+                fail_open: None,
+            });
+
+        let error = pipeline
+            .run_next()
+            .expect_err("the sink always fails on the pending output");
+
+        assert!(matches!(error, PipelineError::Sink { .. }));
+        assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+        assert_eq!(
+            pipeline.pending_delivery.len(),
+            1,
+            "the failed output must stay queued for the next call"
+        );
+        match pipeline.pending_delivery.front() {
+            Some(PendingDelivery::Original { packet: queued, .. }) => {
+                assert_eq!(queued.bytes, packet.bytes)
+            }
+            other => panic!("the failed output must return to the head, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn abandon_pending_delivery_drops_the_queue_and_counts_it() {
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
+        for byte in [1u8, 2] {
+            pipeline
+                .pending_delivery
+                .push_back(PendingDelivery::Original {
+                    packet: PacketRecord::new(vec![byte], PacketAddr::outbound()),
+                    flushed: false,
+                    fail_open: None,
+                });
+        }
+
+        assert_eq!(pipeline.abandon_pending_delivery(), 2);
+
+        assert!(pipeline.pending_delivery.is_empty());
+        assert_eq!(metrics.counter(METRIC_DELIVERY_DROPPED), 2);
+        assert_eq!(
+            pipeline.abandon_pending_delivery(),
+            0,
+            "an empty queue drops nothing"
+        );
+        assert_eq!(metrics.counter(METRIC_DELIVERY_DROPPED), 2);
     }
 
     #[test]
