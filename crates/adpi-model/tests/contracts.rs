@@ -253,6 +253,7 @@ fn packet_addr_defaults_are_conservative() {
     assert!(!addr.ip_checksum);
     assert!(!addr.tcp_checksum);
     assert!(!addr.udp_checksum);
+    assert!(!addr.preserve_tcp_checksum);
 
     assert!(PacketAddr::inbound().with_ipv6(true).ipv6);
 }
@@ -291,10 +292,30 @@ fn packet_addr_and_record_keep_full_capture_metadata() {
             "ipv6": false,
             "ip_checksum": true,
             "tcp_checksum": true,
-            "udp_checksum": false
+            "udp_checksum": false,
+            "preserve_tcp_checksum": false
         })
     );
     assert_eq!(serde_json::from_value::<PacketAddr>(value).unwrap(), addr);
+
+    let legacy = serde_json::json!({
+        "direction": "outbound",
+        "loopback": false,
+        "impostor": false,
+        "if_idx": 0,
+        "sub_if_idx": 0,
+        "timestamp": 0,
+        "ipv6": false,
+        "ip_checksum": false,
+        "tcp_checksum": false,
+        "udp_checksum": false
+    });
+    assert!(
+        !serde_json::from_value::<PacketAddr>(legacy)
+            .expect("older payloads stay readable")
+            .preserve_tcp_checksum,
+        "an absent directive must default to off"
+    );
 
     let record = PacketRecord::new(vec![0x45, 0x00, 0x00, 0x14], addr);
     assert_eq!(record.len(), 4);

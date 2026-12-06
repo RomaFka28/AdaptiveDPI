@@ -26,6 +26,10 @@ fn fake_addr() -> PacketAddr {
     PacketAddr::outbound().with_impostor(true)
 }
 
+fn preserved_fake_addr() -> PacketAddr {
+    fake_addr().with_preserve_tcp_checksum(true)
+}
+
 fn tcp_packet(payload: &[u8], seq: u32, flags: u8) -> Vec<u8> {
     let total_len = u16::try_from(20 + 20 + payload.len()).expect("test packet fits IPv4");
     let mut packet = vec![0_u8; 40];
@@ -314,6 +318,65 @@ fn the_hard_output_cap_rejects_an_oversized_plan() {
     assert!(
         limit_plan(plan(vec![too_many], Vec::new()), 10).is_none(),
         "one packet above the cap fails closed"
+    );
+}
+
+#[test]
+fn a_preserved_checksum_fake_stays_corrupt_after_splitting() {
+    let payload: Vec<u8> = (0..250_u16).map(|value| value as u8).collect();
+    let mut fake = output(
+        &payload,
+        SEQ,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        OutPacketKind::Fake,
+        true,
+    );
+    fake.address = preserved_fake_addr();
+    let tcp_start = usize::from(fake.bytes[0] & 0x0f) * 4;
+    fake.bytes[tcp_start + 16] ^= 0xff;
+
+    let limited = limit_plan(plan(Vec::new(), vec![fake]), 100).expect("the fake fits in chunks");
+
+    assert_eq!(limited.fake_packets.len(), 3);
+    let mut joined = Vec::new();
+    for chunk in &limited.fake_packets {
+        assert!(chunk.impostor, "every piece stays a decoy");
+        assert!(
+            chunk.address.preserve_tcp_checksum,
+            "the send directive must survive MSS splitting"
+        );
+        let expected_ip = ipv4_header_checksum(&chunk.bytes).expect("IPv4 header");
+        assert_eq!(
+            &chunk.bytes[10..12],
+            &expected_ip.to_be_bytes(),
+            "the IP checksum must stay valid so the decoy is routed"
+        );
+        let expected_tcp = tcp_checksum(&chunk.bytes).expect("TCP packet");
+        let tcp_start = usize::from(chunk.bytes[0] & 0x0f) * 4;
+        assert_ne!(
+            &chunk.bytes[tcp_start + 16..tcp_start + 18],
+            &expected_tcp.to_be_bytes(),
+            "splitting must not repair the decoy checksum"
+        );
+        joined.extend_from_slice(payload_of(chunk));
+    }
+    assert_eq!(joined, payload, "the decoy payload survives byte for byte");
+}
+
+#[test]
+fn a_checksum_directive_on_a_real_output_fails_closed() {
+    let mut real = output(
+        &[7; 200],
+        SEQ,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        OutPacketKind::Rewritten,
+        false,
+    );
+    real.address = real.address.with_preserve_tcp_checksum(true);
+
+    assert!(
+        limit_plan(plan(vec![real], Vec::new()), 100).is_none(),
+        "a real segment must never keep a corrupted checksum"
     );
 }
 

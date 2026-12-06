@@ -303,9 +303,19 @@ pub(crate) fn rebuild_tcp_with(
     fix_ipv4_checksum(&mut rebuilt).ok()?;
     fix_tcp_checksum(&mut rebuilt).ok()?;
     if overrides.badsum {
-        // Keep the IP header valid so the packet is routed; corrupt only the
-        // TCP checksum. A non-zero wrong value never verifies as "not computed".
-        rebuilt[ip_header_len + 16] ^= 0xff;
+        corrupt_tcp_checksum(&mut rebuilt, ip_header_len)?;
     }
     Some(rebuilt)
+}
+
+/// Портит TCP-контрольную сумму собранного IPv4/TCP-пакета.
+///
+/// IPv4-заголовок остаётся верным, чтобы пакет был маршрутизирован; меняется
+/// только TCP-сумма. Ненулевое неверное значение никогда не выглядит как
+/// «сумма не вычислена». Помощник общий для пересборки с `badsum` и для
+/// дробления сохранённой подделки по MSS.
+pub(crate) fn corrupt_tcp_checksum(bytes: &mut [u8], ip_header_len: usize) -> Option<()> {
+    let offset = ip_header_len.checked_add(16)?;
+    *bytes.get_mut(offset)? ^= 0xff;
+    Some(())
 }

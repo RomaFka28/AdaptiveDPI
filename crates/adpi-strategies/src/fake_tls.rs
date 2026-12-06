@@ -512,7 +512,13 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
         ) else {
             return TransformPlan::direct_view(packet);
         };
-        fake_packets.push(plan::fake(bytes, packet.addr().with_impostor(true)));
+        fake_packets.push(plan::fake(
+            bytes,
+            packet
+                .addr()
+                .with_impostor(true)
+                .with_preserve_tcp_checksum(profile.badsum()),
+        ));
     }
 
     // fake,fakedsplit: the decoy is useful only when the real ClientHello is

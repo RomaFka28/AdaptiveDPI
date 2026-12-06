@@ -48,6 +48,12 @@ pub fn to_packet_addr(addr: &Address) -> PacketAddr {
 /// при отправке. Адаптер сам `WinDivertHelperCalcChecksums` не вызывает, а
 /// стратегия, меняющая байты и оставляющая флаг выставленным, обязана
 /// пересчитать сумму сама (см. `checksum`).
+///
+/// Исключение — директива `preserve_tcp_checksum`: она выставлена только на
+/// синтетической подделке `badsum`, чья TCP-сумма намеренно неверна. Тогда
+/// `TCP_CHECKSUM` ставится даже при `checksums.tcp == false`, чтобы WinDivert
+/// не «исправил» подделку на проводе. Поскольку директива никогда не попадает
+/// на реальный пакет, действительная сумма реальных сегментов не страдает.
 #[must_use]
 pub fn from_packet_addr(addr: &PacketAddr, checksums: ChecksumState) -> Address {
     let mut flags = 0;
@@ -66,9 +72,48 @@ pub fn from_packet_addr(addr: &PacketAddr, checksums: ChecksumState) -> Address 
     if checksums.ip {
         flags |= address_flag::IP_CHECKSUM;
     }
-    if checksums.tcp {
+    if checksums.tcp || addr.preserve_tcp_checksum {
         flags |= address_flag::TCP_CHECKSUM;
     }
 
     Address::for_send(addr.timestamp, flags, addr.if_idx, addr.sub_if_idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_checksums() -> ChecksumState {
+        ChecksumState {
+            ip: false,
+            tcp: false,
+        }
+    }
+
+    #[test]
+    fn the_directive_sets_tcp_checksum_for_a_bad_synthetic_packet() {
+        let addr = PacketAddr::outbound()
+            .with_impostor(true)
+            .with_preserve_tcp_checksum(true);
+
+        let sent = from_packet_addr(&addr, no_checksums());
+
+        assert!(sent.tcp_checksum());
+        assert!(
+            !sent.ip_checksum(),
+            "the directive must not touch the IPv4 checksum"
+        );
+    }
+
+    #[test]
+    fn without_the_directive_a_bad_checksum_stays_unflagged() {
+        let addr = PacketAddr::outbound().with_impostor(true);
+
+        let sent = from_packet_addr(&addr, no_checksums());
+
+        assert!(
+            !sent.tcp_checksum(),
+            "an unmarked packet must let WinDivert recalculate the checksum"
+        );
+    }
 }

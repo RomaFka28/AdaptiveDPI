@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use adpi_config::ServiceConfig;
 use adpi_core::{Metrics, PacketSink, PacketSource};
-use adpi_model::{PacketDirection, PacketRecord};
+use adpi_model::{PacketAddr, PacketDirection, PacketRecord};
 use adpi_packet::{fix_ipv4_checksum, fix_tcp_checksum};
 use adpi_win::binding::{self, Address, AddressBody, Bool, DataNetwork, Handle, Layer, Param};
 use adpi_win::divert::{
@@ -1056,6 +1056,39 @@ fn checksum_flags_describe_the_sent_bytes() {
     assert!(
         !attempts[0].tcp_checksum,
         "a corrupted TCP checksum must not be reported as valid"
+    );
+}
+
+#[test]
+fn a_badsum_fake_is_sent_with_the_checksum_directive_and_unchanged_bytes() {
+    let _serial = reset();
+    let mut broken = tcp_packet(443, b"payload");
+    broken[40] ^= 0xff; // corrupt only the TCP checksum, not the IPv4 checksum
+    let fake = PacketRecord::new(
+        broken.clone(),
+        PacketAddr::outbound()
+            .with_impostor(true)
+            .with_preserve_tcp_checksum(true),
+    );
+
+    let config = ServiceConfig::default();
+    let source = WindowsPacketSource::open(mock_binding(), &config).expect("open");
+    let mut sink = source.sink();
+    sink.send(&fake).expect("send");
+
+    let state = mock();
+    let attempts = sends(&state.events);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0].bytes, broken,
+        "the adapter must not rewrite the corrupted decoy bytes"
+    );
+    assert!(attempts[0].outbound);
+    assert!(attempts[0].impostor);
+    assert!(attempts[0].ip_checksum);
+    assert!(
+        attempts[0].tcp_checksum,
+        "the directive must keep the corrupted checksum from being recalculated"
     );
 }
 

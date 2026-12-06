@@ -2486,6 +2486,33 @@ fn badsum_corrupts_only_the_fake_tcp_checksum() {
         &bytes[..],
         "the real segment is untouched"
     );
+    assert!(
+        plan.fake_packets[0].address.preserve_tcp_checksum,
+        "the corruption only survives the wire when the send directive is set"
+    );
+    assert!(
+        !plan.outputs[0].address.preserve_tcp_checksum,
+        "the real segment must let WinDivert recalculate its checksum"
+    );
+}
+
+#[test]
+fn only_a_badsum_fake_carries_the_checksum_directive() {
+    let payload = client_hello("discord.com");
+    let bytes = tcp_packet(&payload);
+
+    let plain =
+        fake_tls_with_options(fake_options("decoy.example")).apply_bytes(&bytes, &outbound_addr());
+    assert!(
+        !plain.fake_packets[0].address.preserve_tcp_checksum,
+        "a valid fake checksum must not be preserved"
+    );
+
+    let mut options = fake_options("decoy.example");
+    options.badsum = true;
+    let bad = fake_tls_with_options(options).apply_bytes(&bytes, &outbound_addr());
+    assert!(bad.fake_packets[0].address.preserve_tcp_checksum);
+    assert!(!bad.outputs[0].address.preserve_tcp_checksum);
 }
 
 #[test]
