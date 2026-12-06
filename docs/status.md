@@ -93,7 +93,8 @@
 1. M7 perf: шаг 1 сделан и измерен. На нагрузке 4×50 МБ (2 прогона на
    вариант) CPU службы 5.32 → 3.86 s за 15 s (−27.5%), захватов 207.8k → 138.4k
    (−33.4%); `fail_open=0`, `queue_drops=0`, x.com/discord/YouTube работают.
-   Шаг 2 (сужение входящих) не начат: риск для MSS/ServerHello/RST.
+   Шаг 2 (сужение входящих) отложен владельцем 2026-12-06: риск для
+   MSS/ServerHello/RST перевешивает выигрыш.
 
 Status/selection отдаёт по каждому домену `strategies[]`: `attempts`,
 `successes`, `success_ppm`, `ttfb_micros` (EWMA handshake-задержки) и
