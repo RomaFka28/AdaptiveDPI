@@ -328,6 +328,41 @@ mod tests {
     }
 
     #[test]
+    fn the_block_itself_tells_the_resolver_to_keep_the_pin() {
+        let (dir, path) = temp_hosts("keep-apply", BLOCK);
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["yt3.ggpht.com".to_owned()],
+        };
+        let seen = std::cell::Cell::new(false);
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|host, keep| {
+                seen.set(keep);
+                HostPin::new(host, Ipv4Addr::new(64, 233, 164, 198))
+                    .map(Some)
+                    .map_err(|_| ())
+            },
+            &|| false,
+        )
+        .unwrap();
+
+        assert!(
+            seen.get(),
+            "an existing block must be reported to the resolver"
+        );
+        assert!(outcome.changed);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("64.233.164.198 yt3.ggpht.com"),
+            "the rotated address replaces the old pin"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn one_bad_name_does_not_freeze_the_others() {
         let (dir, path) = temp_hosts("mixed", "127.0.0.1 localhost\n");
         let config = DnsPinConfig {

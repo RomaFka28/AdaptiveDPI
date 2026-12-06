@@ -22,13 +22,14 @@ $request = Join-Path $agentDir 'request.json'
 $result = Join-Path $agentDir 'result.json'
 
 function Invoke-Agent([string]$Action) {
-    if (-not (Test-Path $result)) { throw "agent result file is missing: $result" }
-    $before = (Get-Item $result).LastWriteTimeUtc.Ticks
+    # A freshly started agent has no result file yet; the request itself is
+    # enough, and any answer newer than the previous one counts.
+    $before = if (Test-Path $result) { (Get-Item $result).LastWriteTimeUtc.Ticks } else { 0 }
     $payload = @{ action = $Action } | ConvertTo-Json -Compress
     Set-Content -Path $request -Value $payload -Encoding utf8
     for ($i = 0; $i -lt 60; $i++) {
         Start-Sleep -Seconds 2
-        if ((Get-Item $result).LastWriteTimeUtc.Ticks -gt $before) {
+        if ((Test-Path $result) -and (Get-Item $result).LastWriteTimeUtc.Ticks -gt $before) {
             $text = Get-Content $result -Raw
             try { $parsed = $text | ConvertFrom-Json } catch { continue }
             # The agent is a shared channel: ignore an answer to a request
@@ -42,7 +43,7 @@ function Invoke-Agent([string]$Action) {
 
 $service = Get-Service AdaptiveDPI -ErrorAction SilentlyContinue
 $serviceWasRunning = $service -and $service.Status -eq 'Running'
-$agentAvailable = (Test-Path $request) -and (Test-Path $result)
+$agentAvailable = Test-Path $agentDir
 $stopAttempted = $false
 
 $failed = @()

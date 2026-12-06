@@ -391,11 +391,10 @@ fn wait_for_service_deleted(scm: &dyn Scm, timeout: Duration) -> Result<(), Serv
     let started = Instant::now();
     loop {
         match scm.query() {
-            Ok(ServiceState::NotInstalled)
-            | Err(ServiceControlError::NotFound | ServiceControlError::MarkedForDeletion) => {
-                return Ok(());
-            }
-            Ok(_) => {}
+            Ok(ServiceState::NotInstalled) | Err(ServiceControlError::NotFound) => return Ok(()),
+            // A marked-for-deletion object is still registered until its last
+            // handle closes; files must not be removed while it is visible.
+            Ok(_) | Err(ServiceControlError::MarkedForDeletion) => {}
             Err(error) => return Err(error),
         }
         let elapsed = started.elapsed();
@@ -731,7 +730,14 @@ impl<'a> Installer<'a> {
                     if state != ServiceState::Stopped {
                         ServiceControl::new(self.host.scm()).stop(SERVICE_WAIT_TIMEOUT)?;
                     }
-                    self.host.scm().delete()?;
+                    match self.host.scm().delete() {
+                        // Another uninstall may have won the race; the entry is
+                        // gone or already going away, which is the end state.
+                        Err(
+                            ServiceControlError::NotFound | ServiceControlError::MarkedForDeletion,
+                        ) => {}
+                        other => other?,
+                    }
                     wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
                 }
                 // A missing entry is the desired end state.
@@ -776,7 +782,12 @@ impl<'a> Installer<'a> {
             if state != ServiceState::Stopped {
                 ServiceControl::new(self.host.scm()).stop(SERVICE_WAIT_TIMEOUT)?;
             }
-            self.host.scm().delete()?;
+            match self.host.scm().delete() {
+                // The strict path can race a concurrent uninstall that already
+                // deleted the entry; the object going away is success.
+                Err(ServiceControlError::NotFound | ServiceControlError::MarkedForDeletion) => {}
+                other => other?,
+            }
             wait_for_service_deleted(self.host.scm(), SERVICE_WAIT_TIMEOUT)?;
         }
 
