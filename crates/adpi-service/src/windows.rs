@@ -145,6 +145,9 @@ struct WindowsLifecycle {
     app: Option<Arc<ServiceApp>>,
     stop: Option<PipeStopHandle>,
     thread: Option<JoinHandle<()>>,
+    /// Handle of the optional hosts-pin retry thread, joined before a stop
+    /// removes the block.
+    pin_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
     event_log: Option<Box<dyn EventLogSink>>,
     /// Set after a successful start, so a later failure is a runtime failure.
     started: Arc<AtomicFlag>,
@@ -174,9 +177,29 @@ impl WindowsLifecycle {
             app: None,
             stop: None,
             thread: None,
+            pin_thread: Arc::new(Mutex::new(None)),
             event_log,
             started: Arc::new(AtomicFlag::new(false)),
         }
+    }
+
+    /// Stops the hosts-pin retry thread, then removes the block.
+    ///
+    /// The shutdown request wakes a retry that is waiting between attempts;
+    /// the join waits for one that is already inside a DoH lookup or a file
+    /// write. Only then is the block removed, so no retry can put it back
+    /// after a stop.
+    fn stop_dns_pin(&self, app: &Arc<ServiceApp>) {
+        app.shutdown_signal().request();
+        let handle = self
+            .pin_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        clear_dns_pin(app);
     }
 
     fn event(&mut self, level: EventLevel, event_id: u32, message: &str) {
@@ -252,6 +275,7 @@ impl WindowsLifecycle {
         let metrics = app.metrics();
         let dns_pin = bundle.service.dns_pin.clone();
         let pin_app = Arc::clone(&app);
+        let pin_thread = Arc::clone(&self.pin_thread);
         self.start_bound_with_data_path(
             app,
             server,
@@ -263,7 +287,9 @@ impl WindowsLifecycle {
                 };
                 let path = production::start(config, metrics)
                     .map_err(|error| format!("data path: {error}"))?;
-                report_dns_pin(&pin_app, &dns_pin);
+                if let Some(handle) = report_dns_pin(&pin_app, &dns_pin) {
+                    *pin_thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+                }
                 Ok(Some((
                     Box::new(path) as Box<dyn DataPathOwner>,
                     Some(bundle_version),
@@ -337,14 +363,14 @@ impl WindowsLifecycle {
             Ok(started) => started,
             Err(error) => {
                 // The data path start already applied the opt-in hosts pin.
-                clear_dns_pin(&app);
+                self.stop_dns_pin(&app);
                 return Err(error);
             }
         };
         if let Some((data_path, snapshot_version)) = started {
             if let Err(error) = app.attach_owned_data_path_with_version(data_path, snapshot_version)
             {
-                clear_dns_pin(&app);
+                self.stop_dns_pin(&app);
                 return Err(format!("data path attach: {error}"));
             }
         }
@@ -354,7 +380,7 @@ impl WindowsLifecycle {
         // pause/resume, and both transitions fail.
         if let Err(error) = app.service_start() {
             let cleanup = app.service_stop();
-            clear_dns_pin(&app);
+            self.stop_dns_pin(&app);
             return Err(match cleanup {
                 Ok(()) => format!("service state: {error}"),
                 Err(cleanup) => format!("service state: {error}; {cleanup}"),
@@ -403,7 +429,7 @@ impl WindowsLifecycle {
                 // error is reported: a failed transport must not leave capture
                 // running behind a Stopped service.
                 let cleanup = app.service_stop();
-                clear_dns_pin(&app);
+                self.stop_dns_pin(&app);
                 let mut message = format!("IPC server thread failed: {error}");
                 if let Err(cleanup) = cleanup {
                     message.push_str(&format!("; {cleanup}"));
@@ -418,12 +444,15 @@ impl WindowsLifecycle {
 ///
 /// A pin failure never fails the service start: the packet path already works
 /// and the hosts block is an independent repair.
-fn report_dns_pin(app: &Arc<ServiceApp>, config: &adpi_config::DnsPinConfig) {
+fn report_dns_pin(
+    app: &Arc<ServiceApp>,
+    config: &adpi_config::DnsPinConfig,
+) -> Option<JoinHandle<()>> {
     let outcome = match crate::dns_pin::apply(config) {
         Ok(outcome) => outcome,
         Err(error) => {
             app.record(format!("dns pin skipped: {error}"));
-            return;
+            return None;
         }
     };
     app.record(format!(
@@ -438,7 +467,7 @@ fn report_dns_pin(app: &Arc<ServiceApp>, config: &adpi_config::DnsPinConfig) {
         }
     ));
     if outcome.failed == 0 {
-        return;
+        return None;
     }
     // The first start after an install can race WinHTTP proxy discovery: the
     // DoH lookup then times out and the name stays unpinned until the next
@@ -476,17 +505,17 @@ fn report_dns_pin(app: &Arc<ServiceApp>, config: &adpi_config::DnsPinConfig) {
                 }
             }
         });
-    if let Err(error) = spawned {
-        log_app.record(format!("dns pin retry thread failed: {error}"));
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            log_app.record(format!("dns pin retry thread failed: {error}"));
+            None
+        }
     }
 }
 
 /// Removes the hosts block so a stopped service leaves the file as it found it.
 fn clear_dns_pin(app: &Arc<ServiceApp>) {
-    // A background retry observes the shutdown signal before every write, so
-    // requesting it here stops a late retry from putting the block back after
-    // the stop. The signal is per app instance; a restart builds a new one.
-    app.shutdown_signal().request();
     match crate::dns_pin::clear() {
         Ok(true) => app.record("dns pin: hosts block removed"),
         Ok(false) => {}
@@ -514,7 +543,7 @@ impl Lifecycle for WindowsLifecycle {
         let data_path_error = app.close_data_path();
         self.stop_server();
         let stop_result = app.service_stop();
-        clear_dns_pin(&app);
+        self.stop_dns_pin(&app);
         if let Some(message) = data_path_error {
             return Err(message);
         }
@@ -532,7 +561,7 @@ impl Lifecycle for WindowsLifecycle {
         let data_path_error = app.close_data_path();
         self.stop_server();
         let shutdown_result = app.service_shutdown();
-        clear_dns_pin(&app);
+        self.stop_dns_pin(&app);
         if let Some(message) = data_path_error {
             return Err(message);
         }

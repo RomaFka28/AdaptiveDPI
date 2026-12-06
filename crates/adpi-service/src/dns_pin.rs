@@ -75,9 +75,12 @@ fn apply_at(
         }
     }
     if failed > 0 {
+        // Nothing is written: the block on disk is the last known-good
+        // mapping, and a name that a successful lookup would have dropped
+        // keeps its entry until the retry sees a clean answer.
         return Ok(PinOutcome {
             checked,
-            pinned: pins.len(),
+            pinned: 0,
             failed,
             changed: false,
         });
