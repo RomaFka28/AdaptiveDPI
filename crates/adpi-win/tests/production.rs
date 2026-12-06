@@ -226,6 +226,17 @@ impl PacketSource for FakeSource {
     }
 }
 
+/// Simulates the adapter watchdog closing the handle after a failed send.
+///
+/// The close succeeds: the handle reports closed, the source is woken and the
+/// sticky failure stays false. Only a pipeline that also checks is_open can see
+/// that the next send could never succeed.
+struct WatchdogClose {
+    handle_closed: Arc<AtomicBool>,
+    shared_closed: Arc<AtomicBool>,
+    source: Arc<SourceState>,
+}
+
 /// Fake sink: records sends and signals the end of the packet thread when dropped.
 struct FakeSink {
     log: Log,
@@ -233,6 +244,7 @@ struct FakeSink {
     fail_next: Arc<AtomicBool>,
     sticky_failed: Arc<AtomicBool>,
     sticky_on_failure: bool,
+    watchdog_close: Option<WatchdogClose>,
 }
 
 impl PacketSink for FakeSink {
@@ -245,6 +257,14 @@ impl PacketSink for FakeSink {
             // surfacing its outcome.
             if self.sticky_on_failure {
                 self.sticky_failed.store(true, Ordering::SeqCst);
+            }
+            if let Some(watchdog) = &self.watchdog_close {
+                // The watchdog close succeeded before the error reached the
+                // pipeline: the handle is closed, the recv is woken, and
+                // close_failed_sticky stays false.
+                watchdog.handle_closed.store(true, Ordering::SeqCst);
+                watchdog.shared_closed.store(true, Ordering::SeqCst);
+                watchdog.source.close();
             }
             self.log.push("sink.error");
             return Err(DivertError::Send { code: 5 });
@@ -263,7 +283,7 @@ impl PacketSink for FakeSink {
 struct FakeHandle {
     log: Log,
     source: Arc<SourceState>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     shared_closed: Arc<AtomicBool>,
     outcome: CloseOutcome,
     stats: AdapterStats,
@@ -437,6 +457,7 @@ struct FakeFactory {
     panic_in_job: bool,
     transform_panic: bool,
     sink_failure_sets_sticky: bool,
+    sink_failure_closes_handle: bool,
     close_outcome: CloseOutcome,
     close_gate: Option<Arc<CloseGate>>,
     stats: AdapterStats,
@@ -461,6 +482,7 @@ impl FakeFactory {
             panic_in_job: false,
             transform_panic: false,
             sink_failure_sets_sticky: true,
+            sink_failure_closes_handle: false,
             close_outcome: CloseOutcome::Closed,
             close_gate: None,
             stats: AdapterStats::default(),
@@ -536,6 +558,12 @@ impl DataPathFactory for FakeFactory {
             return Err(DataPathError::Adapter(DivertError::Open { code: 5 }));
         }
         self.opened.store(true, Ordering::SeqCst);
+        let handle_closed = Arc::new(AtomicBool::new(false));
+        let watchdog_close = self.sink_failure_closes_handle.then(|| WatchdogClose {
+            handle_closed: Arc::clone(&handle_closed),
+            shared_closed: Arc::clone(&self.closed),
+            source: Arc::clone(&self.source),
+        });
         Ok(OpenedAdapter {
             source: FakeSource {
                 state: Arc::clone(&self.source),
@@ -547,11 +575,12 @@ impl DataPathFactory for FakeFactory {
                 fail_next: Arc::clone(&self.sink_fail_next),
                 sticky_failed: Arc::clone(&self.sticky_failed),
                 sticky_on_failure: self.sink_failure_sets_sticky,
+                watchdog_close,
             },
             handle: Arc::new(FakeHandle {
                 log: self.log.clone(),
                 source: Arc::clone(&self.source),
-                closed: AtomicBool::new(false),
+                closed: handle_closed,
                 shared_closed: Arc::clone(&self.closed),
                 outcome: self.close_outcome,
                 stats: self.stats,
@@ -2060,6 +2089,57 @@ fn a_sink_error_without_a_sticky_failure_keeps_capture_alive() {
     assert!(!data_path.control().is_stopping());
     assert!(data_path.close_outcome().is_none());
     drop(data_path);
+}
+
+#[test]
+fn a_successful_watchdog_close_stops_the_loop_instead_of_spinning() {
+    let mut factory = FakeFactory::new();
+    factory.sink_failure_sets_sticky = false;
+    factory.sink_failure_closes_handle = true;
+    let metrics = LocalMetrics::new();
+    let data_path = start_with_factory(&factory, config(), metrics.clone()).expect("start");
+    factory.log.wait_for("pipeline.recv");
+
+    // Open the flow and let the SYN go direct, so the only later send is the
+    // split output queued by the reassembled ClientHello.
+    let syn = generate::tcp_packet(443, 1, 0x02, b"");
+    factory.source.push(syn.clone());
+    wait_for_sent(&factory, &syn);
+
+    let payload = generate::tls_client_hello_payload("discord.com");
+    let split = 8usize;
+    let first = generate::tcp_packet(443, 2, 0x18, &payload[..split]);
+    let second = generate::tcp_packet(
+        443,
+        2 + u32::try_from(split).expect("split fits in u32"),
+        0x18,
+        &payload[split..],
+    );
+    factory.sink_fail_next.store(true, Ordering::SeqCst);
+    factory.source.push(first);
+    factory.source.push(second);
+
+    // The first send after the held ClientHello is a pending split output. The
+    // fake watchdog closes the handle successfully, so only is_open turns
+    // false; close_failed_sticky stays false. Without the is_open check the
+    // loop resends the same output forever and never reaches thread.exit.
+    factory.log.wait_for("sink.error");
+    factory.log.wait_for("thread.exit");
+
+    assert!(
+        data_path.is_failed(),
+        "a watchdog close that strands a pending output must be reported as a failed close"
+    );
+    assert_eq!(
+        data_path.close_outcome(),
+        Some(CloseOutcome::AlreadyClosed),
+        "the already closed handle is recorded, not overwritten as a clean stop"
+    );
+    assert_eq!(
+        counter(&metrics, "pipeline.delivery.dropped"),
+        2,
+        "both split outputs stay undelivered and are counted once"
+    );
 }
 
 #[test]

@@ -1540,10 +1540,16 @@ fn run_packet_loop<Source, Sink>(
             // The pipeline already tried the original once and does not retry a
             // partial delivery; the adapter closes the handle itself when send
             // failures become systematic. If that internal close already
-            // failed, capture is terminal: stop reading and let cleanup record
-            // the sticky failure.
+            // failed, or succeeded (the sink reported Closed and is_open is
+            // false), capture is terminal: stop reading and let cleanup record
+            // the outcome. Only an open handle keeps the fail-open retry.
             Ok(Err(PipelineError::Sink { .. } | PipelineError::SinkPanic { .. })) => {
-                if state.handle.close_failed_sticky() {
+                if state.handle.close_failed_sticky() || !state.handle.is_open() {
+                    // The failed output is back at the head of the FIFO and can
+                    // never be delivered again. Drop it with the rest of the
+                    // queue so the counter names the abandoned outputs instead
+                    // of spinning on the same packet.
+                    pipeline.abandon_pending_delivery();
                     break;
                 }
             }
