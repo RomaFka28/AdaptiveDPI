@@ -295,7 +295,10 @@ fn voice_enablement_requires_udp_and_a_valid_fake() {
     config.filter.udp = true;
     assert_eq!(build_filter(&config), DEFAULT_FILTER, "missing fake");
 
-    config.voice.fake = Some(VoiceFakeConfig { ttl: 0, repeats: 6 });
+    config.voice.fake = Some(VoiceFakeConfig {
+        ttl: 256,
+        repeats: 6,
+    });
     assert_eq!(build_filter(&config), DEFAULT_FILTER, "invalid ttl");
 
     config.voice.fake = Some(VoiceFakeConfig { ttl: 3, repeats: 9 });

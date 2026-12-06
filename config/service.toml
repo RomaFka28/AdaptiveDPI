@@ -37,7 +37,7 @@ ports = [80, 443]
 # enabled = true
 #
 # [voice.fake]
-# ttl = 3
+# ttl = 0
 # repeats = 6
 
 [queue]

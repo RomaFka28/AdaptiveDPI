@@ -464,13 +464,13 @@ fn validate_voice(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valid
         );
         return;
     };
-    if !(1..=VOICE_FAKE_MAX_TTL).contains(&fake.ttl) {
+    if fake.ttl > VOICE_FAKE_MAX_TTL {
         push(
             issues,
             ValidationCode::InvalidVoiceConfig,
             "service.voice.fake.ttl",
             format!(
-                "ttl {} must be between 1 and {VOICE_FAKE_MAX_TTL}",
+                "ttl {} must be 0 (keep the captured TTL) or at most {VOICE_FAKE_MAX_TTL}",
                 fake.ttl
             ),
         );

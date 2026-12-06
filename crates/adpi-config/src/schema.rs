@@ -238,9 +238,9 @@ pub struct VoiceFakeConfig {
     pub repeats: u32,
 }
 
-/// Default TTL of a fake voice datagram.
+/// Default TTL of a fake voice datagram; zero keeps the captured TTL.
 fn default_voice_ttl() -> u32 {
-    3
+    0
 }
 
 /// Default number of fake voice datagrams.
@@ -248,8 +248,8 @@ fn default_voice_repeats() -> u32 {
     6
 }
 
-/// Maximum accepted TTL of a fake voice datagram.
-pub const VOICE_FAKE_MAX_TTL: u32 = 8;
+/// Maximum accepted TTL of a fake voice datagram; zero keeps the captured TTL.
+pub const VOICE_FAKE_MAX_TTL: u32 = 255;
 
 /// Maximum accepted number of fake voice datagrams.
 pub const VOICE_FAKE_MAX_REPEATS: u32 = 8;
@@ -268,8 +268,7 @@ pub fn voice_capture_enabled(service: &ServiceConfig) -> bool {
     let Some(fake) = service.voice.fake.as_ref() else {
         return false;
     };
-    (1..=VOICE_FAKE_MAX_TTL).contains(&fake.ttl)
-        && (1..=VOICE_FAKE_MAX_REPEATS).contains(&fake.repeats)
+    fake.ttl <= VOICE_FAKE_MAX_TTL && (1..=VOICE_FAKE_MAX_REPEATS).contains(&fake.repeats)
 }
 
 /// Bounded capture queue configuration.

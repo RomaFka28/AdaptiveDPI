@@ -211,6 +211,21 @@ pub(crate) fn wrap_udp(
     ttl: u8,
     datagram: &[u8],
 ) -> Option<Vec<u8>> {
+    wrap_udp_with_id(packet, src_port, dst_port, ttl, datagram, None)
+}
+
+/// As [`wrap_udp`], with an optional IPv4 Identification override.
+///
+/// The voice decoy must carry the same Identification as the datagram it
+/// precedes: that is what zapret sends and what the on-path filter correlates.
+pub(crate) fn wrap_udp_with_id(
+    packet: &PacketView<'_>,
+    src_port: u16,
+    dst_port: u16,
+    ttl: u8,
+    datagram: &[u8],
+    id: Option<u16>,
+) -> Option<Vec<u8>> {
     let ipv4 = packet.ipv4();
     let udp_len = UDP_MIN_HEADER_LEN.checked_add(datagram.len())?;
     let udp_len_field = u16::try_from(udp_len).ok()?;
@@ -220,7 +235,8 @@ pub(crate) fn wrap_udp(
     let mut bytes = vec![0u8; total_len];
     bytes[0] = 0x45;
     bytes[2..4].copy_from_slice(&total_len_field.to_be_bytes());
-    bytes[4..6].copy_from_slice(&identification(datagram).to_be_bytes());
+    let identification = id.unwrap_or_else(|| identification(datagram));
+    bytes[4..6].copy_from_slice(&identification.to_be_bytes());
     bytes[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
     bytes[8] = ttl;
     bytes[9] = 17;

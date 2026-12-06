@@ -1983,6 +1983,11 @@ fn voice_section_requires_udp_and_a_complete_fake() {
     let valid = format!("{udp_on}\n[voice]\nenabled = true\n[voice.fake]\nttl = 3\nrepeats = 6\n");
     validate_bundle(&bundle_with_service(&valid)).expect("voice config must validate");
 
+    // ttl = 0 keeps the captured TTL and is the default.
+    let keep_ttl =
+        format!("{udp_on}\n[voice]\nenabled = true\n[voice.fake]\nttl = 0\nrepeats = 6\n");
+    validate_bundle(&bundle_with_service(&keep_ttl)).expect("ttl = 0 must validate");
+
     let missing_fake = format!("{udp_on}\n[voice]\nenabled = true\n");
     assert_issue(
         &validate_bundle(&bundle_with_service(&missing_fake)).unwrap_err(),
@@ -1998,7 +2003,7 @@ fn voice_section_requires_udp_and_a_complete_fake() {
         "service.filter.udp",
     );
 
-    for (ttl, repeats) in [(0_u32, 6_u32), (9, 6), (3, 0), (3, 9)] {
+    for (ttl, repeats) in [(256_u32, 6_u32), (3, 0), (3, 9)] {
         let text = format!(
             "{udp_on}\n[voice]\nenabled = true\n[voice.fake]\nttl = {ttl}\nrepeats = {repeats}\n"
         );

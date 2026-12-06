@@ -45,9 +45,8 @@ pub const DEFAULT_STAGING_DIR_NAME: &str = ".update-staging";
 /// Release public key pinned into the production binary.
 ///
 /// This is a source constant, never a command-line, environment or config
-/// value. It stays None until the owner supplies the real release key: while
-/// it is None the production trust anchor refuses every release, so updates
-/// cannot be activated with a test key.
+/// value. While it is None the production trust anchor refuses every release,
+/// so updates cannot be activated with a test key.
 pub const PINNED_RELEASE_PUBLIC_KEY: Option<&str> =
     Some("0470b6654df8e738cfa92b11e87b1b6a271e3bcf502fe3a35ba4205abf934b1f9f92c45b07774ddae140a3fbfe862da1d8be1ee686db3022974a87d057661c660c");
 /// Exact length of an uncompressed SEC1 P-256 point in hexadecimal.

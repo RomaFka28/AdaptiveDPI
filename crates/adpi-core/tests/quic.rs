@@ -1577,4 +1577,6 @@ fn a_media_payload_is_not_faked() {
         0,
         "only discovery/STUN datagrams earn a decoy prefix"
     );
+    assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
+    assert_eq!(metrics.counter(METRIC_DIRECT), 1);
 }
