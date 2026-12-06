@@ -21,7 +21,9 @@ pub enum PacketDirection {
 /// Defaults are conservative. Interface indices and the timestamp are zero,
 /// meaning unknown; ipv6 is false because the MVP accepts only IPv4; every
 /// checksum flag is false, meaning the checksum was not validated and must be
-/// recalculated before reinjection.
+/// recalculated before reinjection. The one send directive,
+/// `preserve_tcp_checksum`, is also false: only a synthetic packet that
+/// deliberately carries a wrong checksum may turn it on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PacketAddr {
     /// Direction the packet was observed in.
@@ -54,6 +56,15 @@ pub struct PacketAddr {
     pub tcp_checksum: bool,
     /// Whether the UDP checksum was validated by the capture layer.
     pub udp_checksum: bool,
+    /// Send directive: leave the TCP checksum bytes exactly as they are.
+    ///
+    /// This is not capture metadata and is never copied from a captured
+    /// packet. A synthetic packet whose TCP checksum is deliberately wrong
+    /// (`badsum`) sets it so the adapter reports the checksum as valid and
+    /// WinDivert does not recalculate it on transmit. It must stay off for
+    /// every packet that has to reach the peer intact.
+    #[serde(default)]
+    pub preserve_tcp_checksum: bool,
 }
 
 impl PacketAddr {
@@ -74,6 +85,7 @@ impl PacketAddr {
             ip_checksum: false,
             tcp_checksum: false,
             udp_checksum: false,
+            preserve_tcp_checksum: false,
         }
     }
 
@@ -149,6 +161,17 @@ impl PacketAddr {
     #[must_use]
     pub const fn with_udp_checksum(mut self, udp_checksum: bool) -> Self {
         self.udp_checksum = udp_checksum;
+        self
+    }
+
+    /// Sets the send directive to keep the TCP checksum bytes as they are.
+    ///
+    /// Only a synthetic packet with a deliberately wrong checksum may use it;
+    /// the adapter then sets the `TCP_CHECKSUM` flag instead of letting
+    /// WinDivert recalculate the checksum.
+    #[must_use]
+    pub const fn with_preserve_tcp_checksum(mut self, preserve_tcp_checksum: bool) -> Self {
+        self.preserve_tcp_checksum = preserve_tcp_checksum;
         self
     }
 }

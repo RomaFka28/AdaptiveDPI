@@ -7,7 +7,7 @@
 
 use adpi_packet::{PacketView, TCP_FLAG_PSH};
 
-use crate::plan::{has_control_flags, rebuild_tcp, OutPacket, TransformPlan};
+use crate::plan::{corrupt_tcp_checksum, has_control_flags, rebuild_tcp, OutPacket, TransformPlan};
 
 /// Жёсткий предел числа пакетов в одном плане после разбиения.
 ///
@@ -27,6 +27,12 @@ pub const MAX_PLAN_OUTPUTS: usize = 64;
 /// `impostor = true` и свой kind, реальные выходы — свой. Пустые выходы без
 /// управляющих флагов отбрасываются; если все выходы укладываются в MSS и не
 /// пусты, план возвращается байт-в-байт.
+///
+/// Подделка с `preserve_tcp_checksum` сохраняет испорченную TCP-сумму и после
+/// дробления: каждый пересобранный сегмент портится тем же помощником, иначе
+/// пересборка молча вернула бы действительную сумму и техника `badsum` стала бы
+/// инертной. Директива допустима только на impostor-пакете; реальный выход с
+/// ней отклоняет план, чтобы испорченный сегмент не ушёл получателю.
 ///
 /// None означает, что план нельзя безопасно уложить в MSS: нулевой MSS, ошибка
 /// разбора или пересборки, управляющий сегмент длиннее MSS или больше
@@ -76,6 +82,11 @@ fn split_output(
     limited: &mut Vec<OutPacket>,
     keep_psh: bool,
 ) -> Option<()> {
+    if output.address.preserve_tcp_checksum && !output.impostor {
+        // A segment meant for the peer must carry a valid checksum; only a
+        // decoy may keep a corrupted one. Fail closed instead of splitting it.
+        return None;
+    }
     let packet = PacketView::parse(&output.bytes, &output.address).ok()?;
     let tcp = packet.tcp()?;
     let payload = tcp.payload;
@@ -103,6 +114,7 @@ fn split_output(
         return None;
     }
     *remaining -= chunks;
+    let ip_header_len = usize::from(packet.ipv4().header_len);
     for (index, chunk) in payload.chunks(mss).enumerate() {
         let offset = index.checked_mul(mss)?;
         let seq = tcp.header.seq.wrapping_add(u32::try_from(offset).ok()?);
@@ -110,7 +122,10 @@ fn split_output(
         if index + 1 != chunks || !keep_psh {
             flags &= !TCP_FLAG_PSH;
         }
-        let bytes = rebuild_tcp(&packet, seq, flags, chunk, None)?;
+        let mut bytes = rebuild_tcp(&packet, seq, flags, chunk, None)?;
+        if output.address.preserve_tcp_checksum {
+            corrupt_tcp_checksum(&mut bytes, ip_header_len)?;
+        }
         limited.push(OutPacket {
             bytes,
             kind: output.kind,
