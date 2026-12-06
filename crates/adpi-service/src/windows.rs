@@ -333,9 +333,20 @@ impl WindowsLifecycle {
         // A failure here drops `server` without an IPC thread, so the pipe is
         // closed and the host never leaves Stopped. The caller reports the
         // error and the SCM sees a failed start, not a Running service.
-        if let Some((data_path, snapshot_version)) = start_data_path()? {
-            app.attach_owned_data_path_with_version(data_path, snapshot_version)
-                .map_err(|error| format!("data path attach: {error}"))?;
+        let started = match start_data_path() {
+            Ok(started) => started,
+            Err(error) => {
+                // The data path start already applied the opt-in hosts pin.
+                clear_dns_pin(&app);
+                return Err(error);
+            }
+        };
+        if let Some((data_path, snapshot_version)) = started {
+            if let Err(error) = app.attach_owned_data_path_with_version(data_path, snapshot_version)
+            {
+                clear_dns_pin(&app);
+                return Err(format!("data path attach: {error}"));
+            }
         }
         // C-1: SCM reports Running as soon as `Lifecycle::start` returns, so the
         // host must be Running before the transport can accept a client.
@@ -472,6 +483,10 @@ fn report_dns_pin(app: &Arc<ServiceApp>, config: &adpi_config::DnsPinConfig) {
 
 /// Removes the hosts block so a stopped service leaves the file as it found it.
 fn clear_dns_pin(app: &Arc<ServiceApp>) {
+    // A background retry observes the shutdown signal before every write, so
+    // requesting it here stops a late retry from putting the block back after
+    // the stop. The signal is per app instance; a restart builds a new one.
+    app.shutdown_signal().request();
     match crate::dns_pin::clear() {
         Ok(true) => app.record("dns pin: hosts block removed"),
         Ok(false) => {}

@@ -16,6 +16,7 @@
 //! stopped service leaves the hosts file as it found it.
 
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::path::Path;
 use std::time::Duration;
 
 use adpi_config::DnsPinConfig;
@@ -40,24 +41,48 @@ pub struct PinOutcome {
 
 /// Applies the configured pins, clearing the block when the section is off.
 ///
+/// A failed lookup never rewrites the file. The block already on disk is the
+/// last known-good mapping, so a transient DoH failure keeps it instead of
+/// dropping the user back to the hijacked answer; the caller retries later.
+///
 /// # Errors
 ///
 /// Returns the hosts file error; the caller logs it and keeps running.
 pub fn apply(config: &DnsPinConfig) -> Result<PinOutcome, hosts_pin::HostsPinError> {
+    apply_at(config, Path::new(hosts_pin::HOSTS_FILE), pin_for)
+}
+
+/// Applies the configuration to one hosts file with an injectable resolver.
+///
+/// Production calls it with the system file and the real DoH lookup; tests use
+/// a temporary file so the fail-open rule is checked without network access.
+fn apply_at(
+    config: &DnsPinConfig,
+    path: &Path,
+    resolve: impl Fn(&str) -> Result<Option<HostPin>, ()>,
+) -> Result<PinOutcome, hosts_pin::HostsPinError> {
     let mut pins = Vec::new();
     let mut checked = 0;
     let mut failed = 0;
     if config.enabled {
         for host in &config.hosts {
             checked += 1;
-            match pin_for(host) {
+            match resolve(host) {
                 Ok(Some(pin)) => pins.push(pin),
                 Ok(None) => {}
                 Err(()) => failed += 1,
             }
         }
     }
-    let changed = hosts_pin::apply(&pins)?;
+    if failed > 0 {
+        return Ok(PinOutcome {
+            checked,
+            pinned: pins.len(),
+            failed,
+            changed: false,
+        });
+    }
+    let changed = hosts_pin::apply_at(path, &pins)?;
     Ok(PinOutcome {
         checked,
         pinned: pins.len(),
@@ -114,6 +139,69 @@ fn resolve_system(host: &str) -> Vec<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_hosts(tag: &str, content: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("adpi-dns-pin-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hosts");
+        std::fs::write(&path, content).unwrap();
+        (dir, path)
+    }
+
+    const BLOCK: &str =
+        "# BEGIN AdaptiveDPI DNS pin\n74.125.131.198 yt3.ggpht.com\n# END AdaptiveDPI DNS pin\n";
+
+    #[test]
+    fn a_failed_lookup_keeps_the_existing_block() {
+        let (dir, path) = temp_hosts("failed", BLOCK);
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["yt3.ggpht.com".to_owned()],
+        };
+        let outcome = apply_at(&config, &path, |_| Err(())).unwrap();
+        assert_eq!(outcome.failed, 1);
+        assert!(
+            !outcome.changed,
+            "a failed lookup must not rewrite the file"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BLOCK);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reachable_lookup_writes_the_pin() {
+        let (dir, path) = temp_hosts("pinned", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["yt3.ggpht.com".to_owned()],
+        };
+        let address = Ipv4Addr::new(173, 194, 221, 198);
+        let outcome = apply_at(&config, &path, move |_| {
+            HostPin::new("yt3.ggpht.com", address)
+                .map(Some)
+                .map_err(|_| ())
+        })
+        .unwrap();
+        assert_eq!(outcome.pinned, 1);
+        assert!(outcome.changed);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("173.194.221.198 yt3.ggpht.com"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_clean_answer_clears_a_stale_block() {
+        let (dir, path) = temp_hosts("clean", BLOCK);
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["yt3.ggpht.com".to_owned()],
+        };
+        let outcome = apply_at(&config, &path, |_| Ok(None)).unwrap();
+        assert_eq!(outcome.pinned, 0);
+        assert!(outcome.changed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn matching_answers_never_pin() {
