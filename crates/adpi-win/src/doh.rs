@@ -320,7 +320,7 @@ fn read_body(request: &Request) -> Result<Vec<u8>, DohError> {
         }
         let read = usize::try_from(read).unwrap_or(0).min(wanted);
         body.extend_from_slice(&chunk[..read]);
-        if read < wanted {
+        if read == 0 {
             return Ok(body);
         }
     }

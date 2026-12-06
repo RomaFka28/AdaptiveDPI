@@ -432,9 +432,18 @@ pub fn platform_unavailable(json: bool) -> RunResult {
 /// Classifies the system-vs-DoH comparison without touching the network.
 fn dns_verdict(
     system: &Result<Vec<String>, String>,
+    system_had_ipv6: bool,
     doh: &Result<doh::DohAnswer, doh::DohError>,
 ) -> &'static str {
     match (system, doh) {
+        (Ok(system), Ok(answer))
+            if system.is_empty()
+                && system_had_ipv6
+                && answer.status == 0
+                && !answer.addresses.is_empty() =>
+        {
+            "inconclusive"
+        }
         (Err(_), Ok(answer)) if answer.status == 0 && !answer.addresses.is_empty() => "dns_blocked",
         (Ok(system), Ok(answer))
             if system.is_empty() && answer.status == 0 && !answer.addresses.is_empty() =>
@@ -472,6 +481,23 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
             values
         })
         .map_err(|error| error.to_string());
+    let system_had_ipv6 = system.as_ref().ok().is_some_and(|values| {
+        values.iter().any(|value| {
+            value
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_ipv6())
+        })
+    });
+    let system = system.map(|values| {
+        values
+            .into_iter()
+            .filter(|value| {
+                value
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_ipv4())
+            })
+            .collect::<Vec<_>>()
+    });
     let doh_answer = doh::query_a(domain, Duration::from_secs(6));
 
     let system_addresses = system.clone().unwrap_or_default();
@@ -479,7 +505,7 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
         .as_ref()
         .map(|answer| answer.addresses.iter().map(ToString::to_string).collect())
         .unwrap_or_default();
-    let verdict = dns_verdict(&system, &doh_answer);
+    let verdict = dns_verdict(&system, system_had_ipv6, &doh_answer);
 
     let system_error = system.err();
     let doh_error = doh_answer.as_ref().err().map(ToString::to_string);
@@ -488,6 +514,7 @@ fn run_dns_check(domain: &str, json_output: bool) -> RunResult {
         "system": {
             "addresses": system_addresses,
             "error": system_error,
+            "ipv6_only": system_had_ipv6,
         },
         "doh": {
             "status": doh_answer.as_ref().ok().map(|answer| answer.status),
@@ -577,7 +604,7 @@ Elevation:
   IPC mutating commands also require the IPC client to be a member of Administrators.
   Owning the pipe is not enough: a non-admin owner stays read-only and
   receives access_denied. Read-only commands: status, doctor,
-  config validate, domains list, probe, log-tail.
+  config validate, dns check, domains list, probe, log-tail.
 
 Service composition:
   The production data path attaches the packet pipeline when the install root
@@ -1239,29 +1266,43 @@ mod dns_tests {
 
     #[test]
     fn classifies_system_and_doh_outcomes() {
-        let blocked = dns_verdict(&Ok(Vec::new()), &Ok(answer(0, &["192.0.2.1"])));
+        let blocked = dns_verdict(&Ok(Vec::new()), false, &Ok(answer(0, &["192.0.2.1"])));
         assert_eq!(blocked, "dns_blocked");
 
-        let errored = dns_verdict(&Err("nxdomain".to_owned()), &Ok(answer(0, &["192.0.2.1"])));
+        let errored = dns_verdict(
+            &Err("nxdomain".to_owned()),
+            false,
+            &Ok(answer(0, &["192.0.2.1"])),
+        );
         assert_eq!(errored, "dns_blocked");
+
+        let ipv6_only = dns_verdict(&Ok(Vec::new()), true, &Ok(answer(0, &["192.0.2.1"])));
+        assert_eq!(ipv6_only, "inconclusive");
 
         let same = dns_verdict(
             &Ok(vec!["192.0.2.1".to_owned()]),
+            false,
             &Ok(answer(0, &["192.0.2.1"])),
         );
         assert_eq!(same, "match");
 
         let different = dns_verdict(
             &Ok(vec!["198.51.100.1".to_owned()]),
+            false,
             &Ok(answer(0, &["192.0.2.1"])),
         );
         assert_eq!(different, "mismatch");
 
-        let nxdomain = dns_verdict(&Ok(vec!["198.51.100.1".to_owned()]), &Ok(answer(3, &[])));
+        let nxdomain = dns_verdict(
+            &Ok(vec!["198.51.100.1".to_owned()]),
+            false,
+            &Ok(answer(3, &[])),
+        );
         assert_eq!(nxdomain, "doh_nxdomain");
 
         let failed = dns_verdict(
             &Ok(vec!["198.51.100.1".to_owned()]),
+            false,
             &Err(doh::DohError::InvalidJson),
         );
         assert_eq!(failed, "inconclusive");
