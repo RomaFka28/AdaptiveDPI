@@ -49,7 +49,7 @@ use adpi_model::{
     PacketRecord, StrategyId,
 };
 use adpi_packet::{
-    fix_ipv4_checksum, fix_tcp_checksum, fragment_udp_datagram,
+    fix_ipv4_checksum, fix_tcp_checksum, fnv1a64, fragment_udp_datagram,
     quic::{parse_quic_initial, QuicCryptoFragment, QUIC_INITIAL_MIN_DATAGRAM_LEN},
     tls::{
         client_hello_record_len, extract_sni_from_partial_handshake, TLS_CONTENT_TYPE_HANDSHAKE,
@@ -385,12 +385,7 @@ impl ClientHelloId {
 
 /// FNV-1a: компактный fingerprint без внешних зависимостей.
 fn fingerprint(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    fnv1a64(bytes)
 }
 
 /// Ожидающий ответа handshake с доказательством для observer'а.
