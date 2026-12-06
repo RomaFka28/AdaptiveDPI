@@ -73,8 +73,19 @@ const RELEASE_INDEX_HOST: &str = "api.github.com";
 const GITHUB_HOST: &str = "github.com";
 /// Path prefix of the pinned AdaptiveDPI release download space.
 const GITHUB_RELEASE_DOWNLOAD_PATH: &str = "/RomaFka28/AdaptiveDPI/releases/download/";
+/// Asset route of the pinned repository. A private repository serves its
+/// assets only through this API endpoint, never through the download path.
+const RELEASE_ASSET_API_PATH: &str = "/repos/RomaFka28/AdaptiveDPI/releases/assets/";
 /// Deliberate GitHub object host that serves release download redirects.
-const OBJECT_HOST: &str = "objects.githubusercontent.com";
+/// Object hosts that may serve a redirected release asset. GitHub sends a
+/// private asset either to the legacy object host or to its release-assets
+/// host, depending on the repository; both are GitHub storage, never a third
+/// party.
+const OBJECT_HOSTS: [&str; 2] = [
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
 /// Maximum accepted URL length, shared by request URLs and Location values.
 const MAX_URL_BYTES: usize = 4096;
 /// Maximum number of explicit redirect hops (one object-host download hop).
@@ -119,6 +130,10 @@ pub enum UpdateSupportError {
     },
     /// The signature does not match the message under the pinned key.
     SignatureRejected,
+    /// The release bearer token is empty, too long or malformed.
+    InvalidToken,
+    /// The requested accept header is empty, too long or malformed.
+    InvalidAcceptHeader,
     /// CNG refused the signature check for a reason other than a mismatch.
     VerifyFailed {
         /// NTSTATUS returned by BCryptVerifySignature.
@@ -191,6 +206,12 @@ impl std::fmt::Display for UpdateSupportError {
             }
             Self::SignatureRejected => {
                 f.write_str("release signature does not match the statement")
+            }
+            Self::InvalidToken => {
+                f.write_str("release token is empty, too long or contains control characters")
+            }
+            Self::InvalidAcceptHeader => {
+                f.write_str("accept header is empty, too long or contains control characters")
             }
             Self::VerifyFailed { status } => {
                 write!(
@@ -673,11 +694,27 @@ pub struct HttpsResponse {
 /// response headers, body reads and both hops draw from the same budget. A
 /// final non-200 status is returned as data for the caller to reject.
 pub fn https_get(url: &str) -> Result<HttpsResponse, UpdateSupportError> {
+    https_get_with_bearer(url, None, None)
+}
+
+/// Performs one bounded HTTPS GET, optionally with a GitHub bearer token.
+///
+/// The token is only attached to GitHub requests (api.github.com and the
+/// release-download host): redirects to the object host open a fresh session,
+/// and a foreign host never receives the header. An empty, non-ASCII or
+/// control-character token fails before any handle is created.
+pub fn https_get_with_bearer(
+    url: &str,
+    token: Option<&str>,
+    accept: Option<&str>,
+) -> Result<HttpsResponse, UpdateSupportError> {
+    let token = token.map(validated_token).transpose()?;
+    let accept = accept.map(validated_accept).transpose()?;
     let budget = RequestBudget::start(Instant::now());
     let mut target = parse_target(url)?;
     let mut hops_used = 0usize;
     loop {
-        let response = request_once(&target, budget)?;
+        let response = request_once(&target, budget, token.as_deref(), accept.as_deref())?;
         let Some(next) = redirect_target(
             &target,
             hops_used,
@@ -693,6 +730,37 @@ pub fn https_get(url: &str) -> Result<HttpsResponse, UpdateSupportError> {
         hops_used += 1;
         target = next;
     }
+}
+
+/// Validates an accept header before any WinHTTP handle exists.
+///
+/// Only a single media type without parameters is accepted: a caller cannot
+/// smuggle a second header through the value.
+fn validated_accept(accept: &str) -> Result<String, UpdateSupportError> {
+    let accept = accept.trim();
+    if accept.is_empty()
+        || accept.len() > 128
+        || !accept.is_ascii()
+        || accept.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(UpdateSupportError::InvalidAcceptHeader);
+    }
+    Ok(accept.to_owned())
+}
+
+/// Validates a bearer token before any WinHTTP handle exists.
+///
+/// Only the shape is echoed back; the token value never appears in an error.
+fn validated_token(token: &str) -> Result<String, UpdateSupportError> {
+    let token = token.trim();
+    if token.len() < 8
+        || token.len() > 1024
+        || !token.is_ascii()
+        || token.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(UpdateSupportError::InvalidToken);
+    }
+    Ok(token.to_owned())
 }
 
 /// One wall-clock budget shared by every phase and redirect hop of a request.
@@ -746,7 +814,12 @@ fn is_redirect_status(status: u16) -> bool {
 /// Every blocking phase first caps its WinHTTP timeout to the shared budget and
 /// the budget is checked again after the call, so a slow phase cannot overrun
 /// the request deadline.
-fn request_once(target: &Target, budget: RequestBudget) -> Result<RawResponse, UpdateSupportError> {
+fn request_once(
+    target: &Target,
+    budget: RequestBudget,
+    token: Option<&str>,
+    accept: Option<&str>,
+) -> Result<RawResponse, UpdateSupportError> {
     budget.remaining(Instant::now())?;
     let agent = wide(USER_AGENT);
     // SAFETY: the agent string is NUL-terminated and no proxy arguments are
@@ -831,7 +904,11 @@ fn request_once(target: &Target, budget: RequestBudget) -> Result<RawResponse, U
         ));
     }
 
-    let headers = wide(ACCEPT_HEADER);
+    let accept_header = match accept {
+        Some(value) => format!("Accept: {value}\r\n"),
+        None => ACCEPT_HEADER.to_owned(),
+    };
+    let headers = wide(&accept_header);
     // SAFETY: the request handle is live and the header string is
     // NUL-terminated; the explicit length excludes the terminator.
     let added = unsafe {
@@ -844,6 +921,28 @@ fn request_once(target: &Target, budget: RequestBudget) -> Result<RawResponse, U
     };
     if added == 0 {
         return Err(last_winhttp("WinHttpAddRequestHeaders"));
+    }
+
+    // A bearer token is only meaningful for GitHub itself: the API host and
+    // the release-download host. The object host opened after the redirect
+    // carries a signed URL and never receives the header.
+    if let Some(token) = token {
+        if matches!(target.host.as_str(), "api.github.com" | "github.com") {
+            let authorization = wide(&format!("Authorization: Bearer {token}\r\n"));
+            // SAFETY: the request handle is live and the header string is
+            // NUL-terminated; the explicit length excludes the terminator.
+            let added = unsafe {
+                WinHttpAddRequestHeaders(
+                    request.0,
+                    authorization.as_ptr(),
+                    (authorization.len() - 1) as u32,
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                )
+            };
+            if added == 0 {
+                return Err(last_winhttp("WinHttpAddRequestHeaders(Authorization)"));
+            }
+        }
     }
 
     // Tighten send and receive to the remaining budget before the request is
@@ -977,14 +1076,17 @@ fn redirect_target(
     let resolved =
         resolve_location(current, location).map_err(UpdateSupportError::RedirectRejected)?;
     let parts = split_https_url(&resolved).map_err(UpdateSupportError::RedirectRejected)?;
-    if !parts.host.eq_ignore_ascii_case(OBJECT_HOST) {
+    let Some(object_host) = OBJECT_HOSTS
+        .iter()
+        .find(|host| parts.host.eq_ignore_ascii_case(host))
+    else {
         return Err(UpdateSupportError::RedirectRejected(format!(
-            "redirect target host {} is not the pinned GitHub object host",
+            "redirect target host {} is not a pinned GitHub object host",
             parts.host
         )));
-    }
+    };
     Ok(Some(Target {
-        host: OBJECT_HOST.to_owned(),
+        host: (*object_host).to_owned(),
         object: parts.object.to_owned(),
     }))
 }
@@ -1201,9 +1303,10 @@ fn parse_target(url: &str) -> Result<Target, UpdateSupportError> {
     let parts = split_https_url(url).map_err(UpdateSupportError::UrlRejected)?;
     let host = parts.host.to_ascii_lowercase();
     if host == RELEASE_INDEX_HOST {
-        if url != LATEST_RELEASE_URL {
+        let asset_path = parts.object.split('?').next().unwrap_or(parts.object);
+        if url != LATEST_RELEASE_URL && !is_release_asset_api_path(asset_path) {
             return Err(UpdateSupportError::UrlRejected(format!(
-                "{RELEASE_INDEX_HOST} is only allowed for the pinned latest-release endpoint"
+                "{RELEASE_INDEX_HOST} is only allowed for the pinned latest-release endpoint and its release assets"
             )));
         }
     } else if host == GITHUB_HOST {
@@ -1212,7 +1315,7 @@ fn parse_target(url: &str) -> Result<Target, UpdateSupportError> {
                 "path is not the pinned AdaptiveDPI release download path".to_owned(),
             ));
         }
-    } else if host != OBJECT_HOST {
+    } else if !OBJECT_HOSTS.iter().any(|allowed| host == *allowed) {
         return Err(UpdateSupportError::UrlRejected(format!(
             "host {host} is not a pinned GitHub release host"
         )));
@@ -1221,6 +1324,12 @@ fn parse_target(url: &str) -> Result<Target, UpdateSupportError> {
         host,
         object: parts.object.to_owned(),
     })
+}
+
+/// Returns true for `RELEASE_ASSET_API_PATH` followed by a numeric asset id.
+fn is_release_asset_api_path(path: &str) -> bool {
+    path.strip_prefix(RELEASE_ASSET_API_PATH)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -1367,7 +1476,7 @@ mod tests {
 
     fn object_target() -> Target {
         Target {
-            host: OBJECT_HOST.to_owned(),
+            host: OBJECT_HOSTS[0].to_owned(),
             object: "/github-production-release-asset/1/a?X-Amz-Signature=abc".to_owned(),
         }
     }
@@ -1378,7 +1487,7 @@ mod tests {
             let next = redirect_target(&github_target(), 0, status, Some(OBJECT_URL))
                 .unwrap()
                 .expect("redirect must be followed");
-            assert_eq!(next.host, OBJECT_HOST);
+            assert_eq!(next.host, OBJECT_HOSTS[0]);
             assert_eq!(
                 next.object,
                 "/github-production-release-asset/1/a?X-Amz-Signature=abc"
@@ -1392,13 +1501,13 @@ mod tests {
         let next = redirect_target(&current, 0, 302, Some("/other/asset?x=1"))
             .unwrap()
             .expect("root-relative redirect");
-        assert_eq!(next.host, OBJECT_HOST);
+        assert_eq!(next.host, OBJECT_HOSTS[0]);
         assert_eq!(next.object, "/other/asset?x=1");
 
         let next = redirect_target(&current, 0, 302, Some("59f8d1"))
             .unwrap()
             .expect("relative redirect");
-        assert_eq!(next.host, OBJECT_HOST);
+        assert_eq!(next.host, OBJECT_HOSTS[0]);
         assert_eq!(next.object, "/github-production-release-asset/1/59f8d1");
     }
 
@@ -1546,6 +1655,66 @@ mod tests {
             assert!(
                 !rejected(parse_target(url)).is_empty(),
                 "expected {url} to be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn bearer_token_shape_is_validated_without_echoing_it() {
+        assert_eq!(
+            validated_token("  ghp_0123456789  ").unwrap(),
+            "ghp_0123456789"
+        );
+        for token in ["", "   ", "short", "has\r\nnewline", "РєР»СЋС‡108990"] {
+            assert!(
+                matches!(
+                    validated_token(token),
+                    Err(UpdateSupportError::InvalidToken)
+                ),
+                "expected {token:?} to be refused"
+            );
+        }
+        let long = "a".repeat(1025);
+        assert!(matches!(
+            validated_token(&long),
+            Err(UpdateSupportError::InvalidToken)
+        ));
+        let error = validated_token("secret\u{1}value").unwrap_err().to_string();
+        assert!(!error.contains("secret"));
+    }
+
+    #[test]
+    fn release_asset_api_route_is_pinned_to_the_product_repository() {
+        assert!(parse_target(
+            "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/841140850"
+        )
+        .is_ok());
+        for url in [
+            "https://api.github.com/repos/evil/AdaptiveDPI/releases/assets/841140850",
+            "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/abc",
+            "https://api.github.com/repos/RomaFka28/AdaptiveDPI/releases/assets/",
+        ] {
+            assert!(parse_target(url).is_err(), "expected {url} to be refused");
+        }
+        assert!(parse_target(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/a"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn accept_header_shape_is_validated() {
+        assert_eq!(
+            validated_accept(" application/octet-stream ").unwrap(),
+            "application/octet-stream"
+        );
+        for header in ["", "   ", "a\r\nb", "ключ123456"] {
+            assert!(
+                matches!(
+                    validated_accept(header),
+                    Err(UpdateSupportError::InvalidAcceptHeader)
+                ),
+                "expected {header:?} to be refused"
             );
         }
     }

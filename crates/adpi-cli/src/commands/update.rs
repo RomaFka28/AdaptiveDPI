@@ -113,20 +113,46 @@ impl AttestationTrust for P256AttestationTrust {
     }
 }
 
+/// Environment variable with an optional GitHub token for private releases.
+///
+/// The token only authorizes the download; it never participates in the
+/// signature trust anchor, which stays the pinned source constant.
+pub const UPDATE_TOKEN_ENV: &str = "ADPI_UPDATE_TOKEN";
+
 /// Release transport backed by bounded, redirect-free WinHTTP.
 ///
 /// Every request URL is validated by the portable release-transport validator
 /// before the Windows transport is entered, so a foreign or malformed URL is
-/// refused without creating a socket.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WinHttpReleaseTransport;
+/// refused without creating a socket. An optional bearer token is sent only to
+/// api.github.com, which keeps a private repository's releases readable.
+#[derive(Clone, Debug, Default)]
+pub struct WinHttpReleaseTransport {
+    token: Option<String>,
+}
 
 impl WinHttpReleaseTransport {
-    /// Creates the production transport.
+    /// Creates the production transport without a token.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self { token: None }
     }
+
+    /// Creates the production transport with a token for a private repository.
+    #[must_use]
+    fn with_token(token: Option<String>) -> Self {
+        Self { token }
+    }
+}
+
+/// Sanitizes the optional update token from the environment.
+///
+/// An empty or whitespace-only value is treated as absent; the transport
+/// rejects control characters or non-ASCII before any request.
+#[must_use]
+pub fn sanitize_update_token(raw: Option<OsString>) -> Option<String> {
+    raw.and_then(|value| value.into_string().ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 impl ReleaseTransport for WinHttpReleaseTransport {
@@ -134,8 +160,16 @@ impl ReleaseTransport for WinHttpReleaseTransport {
         adpi_service::update::validate_release_transport_url(&request.url).map_err(|reason| {
             UpdateError::Transport(format!("release URL was refused: {reason}"))
         })?;
-        let response = adpi_win::update_support::https_get(&request.url)
-            .map_err(|error| UpdateError::Transport(error.to_string()))?;
+        let accept = match request.accept {
+            adpi_service::update::Accept::Json => None,
+            adpi_service::update::Accept::OctetStream => Some("application/octet-stream"),
+        };
+        let response = adpi_win::update_support::https_get_with_bearer(
+            &request.url,
+            self.token.as_deref(),
+            accept,
+        )
+        .map_err(|error| UpdateError::Transport(error.to_string()))?;
         Ok(HttpResponse {
             status: response.status,
             body: response.body,
@@ -983,5 +1017,18 @@ mod tests {
         assert!(!root.join(".update-backup").exists());
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn update_token_from_environment_is_optional_and_trimmed() {
+        assert_eq!(sanitize_update_token(None), None);
+        assert_eq!(
+            sanitize_update_token(Some(std::ffi::OsString::from("   "))),
+            None
+        );
+        assert_eq!(
+            sanitize_update_token(Some(std::ffi::OsString::from("  ghp_abc123  "))),
+            Some("ghp_abc123".to_owned())
+        );
     }
 }

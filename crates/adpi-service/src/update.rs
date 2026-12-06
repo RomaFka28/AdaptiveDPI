@@ -92,7 +92,11 @@ const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Maximum accepted size of one downloaded asset.
 const MAX_ASSET_BYTES: usize = 32 * 1024 * 1024;
 /// Hosts allowed for release manifests and assets.
-const ALLOWED_ASSET_HOSTS: [&str; 2] = ["github.com", "objects.githubusercontent.com"];
+const ALLOWED_ASSET_HOSTS: [&str; 3] = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 /// Host of the pinned release index endpoint.
 const RELEASE_INDEX_HOST: &str = "api.github.com";
 /// Maximum accepted length of a URL handed to a release transport.
@@ -772,18 +776,46 @@ impl ReleaseMetadata {
     }
 }
 
+/// Media type the release transport must request.
+///
+/// The GitHub asset endpoint answers with JSON metadata unless the client asks
+/// for `application/octet-stream`, so the accept type is part of the request
+/// instead of a transport-wide constant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Accept {
+    /// GitHub JSON document: release index and signed manifest.
+    #[default]
+    Json,
+    /// Raw bytes of a release asset.
+    OctetStream,
+}
+
 /// One HTTP GET request issued by the release client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpRequest {
     /// Absolute URL.
     pub url: String,
+    /// Media type the server must return.
+    pub accept: Accept,
 }
 
 impl HttpRequest {
-    /// Creates a GET request for url.
+    /// Creates a GET request for a JSON document at url.
     #[must_use]
     pub fn get(url: impl Into<String>) -> Self {
-        Self { url: url.into() }
+        Self {
+            url: url.into(),
+            accept: Accept::Json,
+        }
+    }
+
+    /// Creates a GET request for raw release-asset bytes at url.
+    #[must_use]
+    pub fn asset(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            accept: Accept::OctetStream,
+        }
     }
 }
 
@@ -832,8 +864,23 @@ struct ReleaseIndex {
 struct ReleaseIndexAsset {
     name: String,
     browser_download_url: String,
+    /// API asset endpoint. It is the only route a private repository serves
+    /// to an authenticated client, so it wins when the index provides it.
+    #[serde(default)]
+    url: String,
     #[serde(default)]
     size: u64,
+}
+
+impl ReleaseIndexAsset {
+    /// Returns the preferred download route for this asset.
+    fn download_url(&self) -> &str {
+        if self.url.is_empty() {
+            &self.browser_download_url
+        } else {
+            &self.url
+        }
+    }
 }
 
 /// Downloaded and verified asset inside a staging directory.
@@ -928,7 +975,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
     /// index so the manifest cannot redirect the updater.
     pub fn latest_stable(&mut self) -> Result<ReleaseMetadata, UpdateError> {
         let url = self.latest_url.clone();
-        let body = self.get_bytes(&url, MAX_MANIFEST_BYTES)?;
+        let body = self.get_bytes(&url, Accept::Json, MAX_MANIFEST_BYTES)?;
         let index: ReleaseIndex = serde_json::from_slice(&body).map_err(|error| {
             UpdateError::Parse(format!("release index is not valid JSON: {error}"))
         })?;
@@ -943,11 +990,11 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             .iter()
             .find(|asset| asset.name == RELEASE_MANIFEST_ASSET)
             .ok_or_else(|| UpdateError::MissingAsset(RELEASE_MANIFEST_ASSET.to_owned()))?;
-        let manifest_url = manifest.browser_download_url.clone();
+        let manifest_url = manifest.download_url().to_owned();
         check_release_asset_url(RELEASE_MANIFEST_ASSET, &manifest_url)?;
 
-        let body = self.get_bytes(&manifest_url, MAX_MANIFEST_BYTES)?;
-        let metadata = ReleaseMetadata::from_json(&body)?;
+        let body = self.get_bytes(&manifest_url, Accept::OctetStream, MAX_MANIFEST_BYTES)?;
+        let mut metadata = ReleaseMetadata::from_json(&body)?;
         if metadata.version != tag_version {
             return Err(UpdateError::VersionMismatch {
                 manifest: metadata.version,
@@ -974,6 +1021,20 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
                 });
             }
         }
+        // The signed manifest keeps the browser URLs, which a private
+        // repository refuses to an authenticated client. Every download goes
+        // through the release index instead: the route is the same asset by
+        // name, and the signed digest still decides whether the bytes are the
+        // right ones.
+        for asset in &mut metadata.assets {
+            if let Some(indexed) = index
+                .assets
+                .iter()
+                .find(|candidate| candidate.name == asset.name)
+            {
+                asset.url = indexed.download_url().to_owned();
+            }
+        }
         metadata.validate()?;
         Ok(metadata)
     }
@@ -994,7 +1055,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         let mut downloads = Vec::with_capacity(metadata.assets.len());
         for asset in &metadata.assets {
             let kind = classify_asset(&asset.name)?;
-            let response = self.get_bytes(&asset.url, MAX_ASSET_BYTES)?;
+            let response = self.get_bytes(&asset.url, Accept::OctetStream, MAX_ASSET_BYTES)?;
             let actual = u64::try_from(response.len()).unwrap_or(u64::MAX);
             if asset.size != actual {
                 return Err(UpdateError::AssetSizeMismatch {
@@ -1078,8 +1139,17 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         })
     }
 
-    fn get_bytes(&mut self, url: &str, limit: usize) -> Result<Vec<u8>, UpdateError> {
-        let response = self.transport.get(&HttpRequest::get(url))?;
+    fn get_bytes(
+        &mut self,
+        url: &str,
+        accept: Accept,
+        limit: usize,
+    ) -> Result<Vec<u8>, UpdateError> {
+        let request = match accept {
+            Accept::Json => HttpRequest::get(url),
+            Accept::OctetStream => HttpRequest::asset(url),
+        };
+        let response = self.transport.get(&request)?;
         if response.status != 200 {
             return Err(UpdateError::HttpStatus {
                 url: url.to_owned(),
@@ -1162,13 +1232,12 @@ pub fn validate_release_transport_url(url: &str) -> Result<(), String> {
     }
 
     if authority.eq_ignore_ascii_case(RELEASE_INDEX_HOST) {
-        return if url == LATEST_STABLE_RELEASE_URL {
-            Ok(())
-        } else {
-            Err(format!(
-                "{RELEASE_INDEX_HOST} is only allowed for the pinned latest-release endpoint"
-            ))
-        };
+        if url == LATEST_STABLE_RELEASE_URL || is_release_asset_api_path(path_only) {
+            return Ok(());
+        }
+        return Err(format!(
+            "{RELEASE_INDEX_HOST} is only allowed for the pinned latest-release endpoint and its release assets"
+        ));
     }
     if !ALLOWED_ASSET_HOSTS
         .iter()
@@ -1182,6 +1251,14 @@ pub fn validate_release_transport_url(url: &str) -> Result<(), String> {
         return Err("path is not the pinned AdaptiveDPI release download path".to_owned());
     }
     Ok(())
+}
+
+/// Returns true for the asset route of the pinned repository:
+/// `/repos/RELEASE_REPOSITORY/releases/assets/<digits>`.
+fn is_release_asset_api_path(path: &str) -> bool {
+    let prefix = format!("/repos/{RELEASE_REPOSITORY}/releases/assets/");
+    path.strip_prefix(&prefix)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn check_release_asset_url(name: &str, url: &str) -> Result<(), UpdateError> {

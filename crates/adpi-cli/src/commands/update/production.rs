@@ -51,9 +51,10 @@ pub(crate) fn run(command: &CliCommand, json: bool) -> RunResult {
         }
     };
 
+    let token = super::sanitize_update_token(std::env::var_os(super::UPDATE_TOKEN_ENV));
     match run_update(
         &options,
-        WinHttpReleaseTransport::new(),
+        WinHttpReleaseTransport::with_token(token),
         &trust,
         control,
         RunningProbe,
