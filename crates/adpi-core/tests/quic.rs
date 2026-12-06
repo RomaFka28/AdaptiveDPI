@@ -1438,7 +1438,7 @@ fn a_not_allowed_initial_is_not_fragmented() {
 
 #[test]
 fn voice_branch_sends_fakes_then_the_original_once() {
-    let payload = [0u8; 74];
+    let payload = voice_discovery();
     let packet = udp_packet(50_000, &payload);
     let original = packet.clone();
     let config = PipelineConfig {
@@ -1479,7 +1479,7 @@ fn voice_branch_sends_fakes_then_the_original_once() {
 
 #[test]
 fn a_udp_port_outside_the_voice_ranges_stays_direct() {
-    let packet = udp_packet(50_101, &[0u8; 74]);
+    let packet = udp_packet(50_101, &voice_discovery());
     let original = packet.clone();
     let config = PipelineConfig {
         quic: Some(QuicPipelineConfig {
@@ -1501,6 +1501,15 @@ fn a_udp_port_outside_the_voice_ranges_stays_direct() {
     assert_eq!(metrics.counter(METRIC_DIRECT), 1);
 }
 
+/// Discord IP-discovery payload: type 1, length 0x46, which is what the
+/// voice branch treats as the flow announcement.
+fn voice_discovery() -> Vec<u8> {
+    let mut payload = vec![0u8; 74];
+    payload[1] = 0x01;
+    payload[3] = 0x46;
+    payload
+}
+
 fn voice_config() -> PipelineConfig {
     PipelineConfig {
         quic: Some(QuicPipelineConfig {
@@ -1515,7 +1524,7 @@ fn voice_config() -> PipelineConfig {
 
 #[test]
 fn a_failed_voice_fake_still_delivers_the_original_exactly_once() {
-    let packet = udp_packet(50_000, &[0u8; 74]);
+    let packet = udp_packet(50_000, &voice_discovery());
     let original = packet.clone();
     let (mut pipeline, metrics) =
         pipeline_with(voice_config(), packet, FakePacketSink::failing_after(0));
@@ -1536,7 +1545,7 @@ fn a_failed_voice_fake_still_delivers_the_original_exactly_once() {
 
 #[test]
 fn a_failure_after_two_voice_fakes_keeps_them_and_the_original() {
-    let packet = udp_packet(50_000, &[0u8; 74]);
+    let packet = udp_packet(50_000, &voice_discovery());
     let original = packet.clone();
     let (mut pipeline, metrics) =
         pipeline_with(voice_config(), packet, FakePacketSink::failing_after(2));
@@ -1549,4 +1558,23 @@ fn a_failure_after_two_voice_fakes_keeps_them_and_the_original() {
     assert_eq!(sent[2], original);
     assert_eq!(metrics.counter(METRIC_UDP_FAIL_OPEN), 1);
     assert_eq!(metrics.counter(METRIC_UDP_FAKE_SENT), 2);
+}
+
+#[test]
+fn a_media_payload_is_not_faked() {
+    // RTP-like media: no Discord discovery header and no STUN cookie.
+    let packet = udp_packet(50_000, &[0x80u8; 100]);
+    let original = packet.clone();
+    let (mut pipeline, metrics) = pipeline_with(voice_config(), packet, FakePacketSink::new());
+
+    assert_eq!(
+        pipeline.run_next().expect("media UDP is processed"),
+        PipelineStep::Forwarded(original.clone())
+    );
+    assert_eq!(pipeline.sink().sent(), &[original]);
+    assert_eq!(
+        metrics.counter(METRIC_UDP_FAKE_SENT),
+        0,
+        "only discovery/STUN datagrams earn a decoy prefix"
+    );
 }

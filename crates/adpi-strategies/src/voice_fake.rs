@@ -85,6 +85,27 @@ pub fn is_voice_port(port: u16) -> bool {
         .any(|(first, last)| (*first..=*last).contains(&port))
 }
 
+/// Returns true for a Discord IP-discovery or STUN datagram.
+///
+/// Discord discovery is a 74-byte message with type 1 and length 0x46 and no
+/// magic cookie; STUN carries the 0x2112a442 cookie at offset 4. Only these
+/// datagrams announce the flow, so only they need a decoy prefix.
+#[must_use]
+pub fn is_discovery_payload(payload: &[u8]) -> bool {
+    if payload.len() >= 74
+        && payload[0] == 0x00
+        && payload[1] == 0x01
+        && payload[2] == 0x00
+        && payload[3] == 0x46
+    {
+        return true;
+    }
+    if payload.len() >= 20 && payload[0] & 0xc0 == 0 && payload[1] != 0 {
+        return payload[4..8] == [0x21, 0x12, 0xa4, 0x42];
+    }
+    false
+}
+
 /// Builds the fake burst for one captured outbound voice datagram.
 ///
 /// Returns an empty vector for anything that is not a UDP packet to a voice
@@ -96,6 +117,12 @@ pub fn fake_datagrams(packet: &PacketView<'_>, profile: VoiceFakeProfile) -> Vec
         return Vec::new();
     };
     if !is_voice_port(udp.header.dst_port) {
+        return Vec::new();
+    }
+    // Zapret gates the burst by L7: only Discord IP discovery and STUN
+    // datagrams are faked, ordinary media packets pass untouched. A fake burst
+    // in front of every media packet makes the on-path filter reset the flow.
+    if !is_discovery_payload(udp.payload) {
         return Vec::new();
     }
     let body = short_header_datagram(packet);
