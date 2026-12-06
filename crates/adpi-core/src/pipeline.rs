@@ -1471,8 +1471,9 @@ where
         self.note_hold_deadline(flow, started.saturating_add(HELD_CLIENT_HELLO_TIMEOUT));
     }
 
-    /// Добавляет дедлайн удержания. При продлении дедлайна предыдущая запись
-    /// остаётся в куче, но становится устаревшей и отбрасывается при чтении.
+    /// Добавляет дедлайн удержания. Дедлайн считается от `started` и не
+    /// продлевается на месте; повторное удержание того же потока кладёт новую
+    /// запись, а старая остаётся в куче устаревшей и отбрасывается при чтении.
     fn note_hold_deadline(&mut self, flow: FlowKey, deadline: Duration) {
         self.held_deadlines.push(Reverse((deadline, flow)));
     }

@@ -48,7 +48,10 @@ function Test-Agent {
     # the service is down, which says nothing about the agent.
     if (-not (Test-Path $agentDir)) { return $false }
     try {
-        $reply = Invoke-Agent 'status' 10
+        # The agent answers synchronously, so a console busy with another
+        # action needs more than a moment; a truly dead agent still fails the
+        # real stop within its own budget.
+        $reply = Invoke-Agent 'status' 30
         return ($null -ne $reply)
     }
     catch {
