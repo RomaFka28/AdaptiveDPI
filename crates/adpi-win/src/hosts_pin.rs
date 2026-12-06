@@ -29,6 +29,24 @@ pub const BLOCK_BEGIN: &str = "# BEGIN AdaptiveDPI DNS pin";
 pub const BLOCK_END: &str = "# END AdaptiveDPI DNS pin";
 /// System hosts file on a default Windows installation.
 pub const HOSTS_FILE: &str = r"C:\Windows\System32\drivers\etc\hosts";
+
+/// Resolves the hosts file below `%SystemRoot%`.
+///
+/// A Windows installation on another drive, or a redirected system root, would
+/// never see a block written to the default path. `HOSTS_FILE` stays as the
+/// fallback when the variable is absent.
+#[must_use]
+pub fn system_hosts_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| {
+            root.join("System32")
+                .join("drivers")
+                .join("etc")
+                .join("hosts")
+        })
+        .unwrap_or_else(|| PathBuf::from(HOSTS_FILE))
+}
 /// Maximum number of pinned names in one block.
 pub const MAX_PINS: usize = adpi_config::DNS_PIN_MAX_HOSTS;
 
@@ -161,7 +179,7 @@ pub fn rewrite(original: &str, pins: &[HostPin]) -> Result<String, HostsPinError
 /// malformed, the text is not UTF-8 or the atomic replace fails. A missing file
 /// is treated as empty.
 pub fn apply(pins: &[HostPin]) -> Result<bool, HostsPinError> {
-    apply_at(Path::new(HOSTS_FILE), pins)
+    apply_at(&system_hosts_path(), pins)
 }
 
 /// Removes the managed block from the system hosts file.
@@ -290,10 +308,20 @@ fn backup_path(path: &Path) -> PathBuf {
 /// around, and removing it would lose evidence of what the block changed.
 fn discard_restored_backup(path: &Path, current: &[u8]) {
     let backup = backup_path(path);
-    if let Ok(original) = fs::read(&backup) {
-        if original == current {
-            let _ = fs::remove_file(&backup);
-        }
+    let Ok(original) = fs::read(&backup) else {
+        return;
+    };
+    if original == current {
+        let _ = fs::remove_file(&backup);
+        return;
+    }
+    // A file without a final newline got one when the block was appended, and
+    // that newline survives the removal. Restore the exact original instead of
+    // leaving a backup that would never match again.
+    let mut repaired = original.clone();
+    repaired.push(b'\n');
+    if repaired == current && write_atomic(path, &original).is_ok() {
+        let _ = fs::remove_file(&backup);
     }
 }
 
@@ -502,6 +530,24 @@ mod tests {
             "the backup is dropped once the file is restored"
         );
         assert!(!clear_at(&path).unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clearing_restores_a_file_without_a_final_newline() {
+        let dir = temp_dir("no-newline");
+        let path = dir.join("hosts");
+        let original = "127.0.0.1 localhost";
+        fs::write(&path, original).unwrap();
+
+        assert!(apply_at(&path, &[pin("yt3.ggpht.com", "74.125.131.198")]).unwrap());
+        assert!(clear_at(&path).unwrap());
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(
+            !backup_path(&path).exists(),
+            "the added newline is restored so the backup can be dropped"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
