@@ -55,6 +55,15 @@
   (11 articles), discord.com — форма входа и QR, YouTube — видео играет;
   `handshake.success=10`, `fail_open=0`, `queue_drops=0`; status отдаёт
   `selection.domains[].strategies[]`; вкладки закрыты.
+- CPU-замер M7 (2026-12-06): 4×50 МБ на вариант, по 2 прогона. Широкий фильтр:
+  5.406 и 5.234 s CPU за 15 s (35.5% одного ядра), 207.7k захватов. Суженный:
+  3.969 и 3.750 s (25.7%), 138.4k захватов. Разница −27.5% CPU, −33.4% захватов.
+- Живой gate auto-switch (2026-12-06): `enable` → 8 доменов, `handshake.success=8`,
+  по `tls_multidisorder` attempts/successes 1–2, `success_ppm=100%`, TTFB
+  36–84 мс; `disable` → `auto_switch=false`.
+- Живой A/B `randomize_split` (2026-12-06): config version 2, x.com/discord/
+  YouTube открываются (`handshake.success=5`), затем возвращён shipped-конфиг
+  (version 3, `applied=true`).
 
 ## Проверки и гейты
 
@@ -81,10 +90,10 @@
 
 ## Открытые долги
 
-1. M7 perf: шаг 1 сделан и проверен живьём — исходящие чистые ACK больше не
-   захватываются (payload/SYN/FIN/RST), fallback на прежний фильтр; x.com,
-   discord.com и YouTube работают, `fail_open=0`, `queue_drops=0`. Не измерен
-   CPU до/после; шаг 2 (сужение входящих) не начат.
+1. M7 perf: шаг 1 сделан и измерен. На нагрузке 4×50 МБ (2 прогона на
+   вариант) CPU службы 5.32 → 3.86 s за 15 s (−27.5%), захватов 207.8k → 138.4k
+   (−33.4%); `fail_open=0`, `queue_drops=0`, x.com/discord/YouTube работают.
+   Шаг 2 (сужение входящих) не начат: риск для MSS/ServerHello/RST.
 
 Status/selection отдаёт по каждому домену `strategies[]`: `attempts`,
 `successes`, `success_ppm`, `ttfb_micros` (EWMA handshake-задержки) и
