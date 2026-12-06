@@ -1300,6 +1300,11 @@ fn uninstall_of_an_absent_install_removes_a_leftover_service_entry() {
         calls.iter().any(|call| call == "delete"),
         "the leftover entry must be deleted: {calls:?}"
     );
+    assert_eq!(
+        host.scm().query().unwrap_or(ServiceState::NotInstalled),
+        ServiceState::NotInstalled,
+        "the service entry is gone after the uninstall"
+    );
 }
 
 #[test]

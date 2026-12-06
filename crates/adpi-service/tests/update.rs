@@ -837,6 +837,24 @@ fn index_api_route_replaces_the_browser_download_url() {
 }
 
 #[test]
+fn a_foreign_index_asset_route_is_rejected() {
+    let version = "0.2.0";
+    let mut fixture = fixture(version, "stable", &[("adpi-service.exe", b"exe-v2")]);
+    let evil = "https://api.github.com/repos/evil/AdaptiveDPI/releases/assets/1";
+    let mut index: Value = serde_json::from_str(&fixture.index).unwrap();
+    index["assets"][1]["url"] = json!(evil);
+    fixture.index = index.to_string();
+
+    let mut client = ReleaseClient::new(transport_for(&fixture, version));
+    let error = client.latest_stable().unwrap_err();
+
+    assert!(
+        matches!(&error, UpdateError::AssetUrlRejected { .. }),
+        "an index route outside the pinned repository must be refused: {error}"
+    );
+}
+
+#[test]
 fn foreign_asset_url_is_rejected_before_download() {
     let version = "0.2.0";
     let evil = "https://evil.example/adpi-service.exe";
