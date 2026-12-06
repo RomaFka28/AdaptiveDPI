@@ -193,11 +193,12 @@ impl LocalMetrics {
             )
         };
         for id in CounterId::ALL {
-            // Read the value first: `add` stores it before the touched flag, so
-            // a concurrent increment cannot publish a name with a stale zero.
-            let value = self.value(id);
-            if value > 0 || self.was_incremented(id) {
-                counters.insert(id.name().to_owned(), value);
+            // `add` stores the value before the touched flag, so a name that is
+            // already touched always carries at least the first delta. Reading
+            // the flag first is what keeps a concurrent increment from being
+            // published as a named zero.
+            if self.was_incremented(id) {
+                counters.insert(id.name().to_owned(), self.value(id));
             }
         }
         sorted.sort_unstable();
@@ -527,6 +528,24 @@ mod tests {
             !snapshot.counters.contains_key(CounterId::Failure.name()),
             "a counter that was never incremented stays out of the snapshot"
         );
+    }
+
+    #[test]
+    fn a_concurrent_increment_never_publishes_a_named_zero() {
+        let metrics = LocalMetrics::new();
+        let writer = metrics.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                writer.increment_id(CounterId::Packets, 1);
+            }
+        });
+        for _ in 0..2_000 {
+            let snapshot = metrics.snapshot();
+            if let Some(value) = snapshot.counters.get(CounterId::Packets.name()) {
+                assert!(*value > 0, "a published counter must never be zero");
+            }
+        }
+        handle.join().expect("writer thread");
     }
 
     #[test]

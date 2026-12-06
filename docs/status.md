@@ -76,11 +76,13 @@
 
 - Аватарки YouTube: `yt3.googleusercontent.com` провайдер рвёт по SNI
   (DNS совпадает с DoH, `curl` без обхода — таймаут). Добавлено одно точное
-  правило `yt3.googleusercontent.com` → `tls_multidisorder`; проверено на нём
-  же: `curl` 200 за 0.34 с, в браузере 2/2 аватарки. Wildcard на весь
-  `*.googleusercontent.com` сознательно не добавлялся: семейство включает
-  Photos/Blogger/Drive, а disordered-сплит на незаблокированном узле уже давал
-  RST (прецедент `*.c.youtube.com`).
+  правило `yt3.googleusercontent.com` → `tls_multidisorder`. Проверено на
+  установке, где wildcard уже отсутствует (30 правил в сервисном конфиге):
+  `curl` 200 за 0.44 с, в браузере 2/2 аватарки; `lh3.googleusercontent.com`
+  без отдельного правила отвечает 400 за 0.31 с, то есть TLS проходит.
+  Wildcard на весь `*.googleusercontent.com` сознательно не добавлялся:
+  семейство включает Photos/Blogger/Drive, а disordered-сплит на
+  незаблокированном узле уже давал RST (прецедент `*.c.youtube.com`).
 - `adpi-cli dns check <domain>` — read-only сравнение системного резолвера и
   DoH; `gemini.google.com` даёт `dns_blocked` (system NXDOMAIN/NODATA или
   sinkhole 0.0.0.0/127.x, DoH 8 адресов). DNS wire codec и DoH-клиент покрыты
