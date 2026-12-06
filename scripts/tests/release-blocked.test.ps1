@@ -194,7 +194,7 @@ Assert-Case 'blocked notice keeps every open gate' {
         'publication disabled' = 'Publication is disabled'
         'unsigned attestation' = 'UNSIGNED'
         'official downloader' = 'official WinDivert package downloader is not implemented'
-        'release signing' = 'release signing and publication are not enabled'
+        'release signing' = 'signing is a manual owner step'
         'admin/live driver' = 'real admin install/uninstall and live driver gates have not run'
         'loopback/runtime' = 'loopback self-test, queue overflow and runtime/soak gates have not run'
         'signature verification' = 'signature'
