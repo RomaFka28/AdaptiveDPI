@@ -88,4 +88,18 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn increment_id_forwards_to_the_named_counter() {
+        use crate::metric_names::CounterId;
+
+        let metrics = FakeMetrics::new();
+        metrics.increment_id(CounterId::Packets, 3);
+        metrics.increment_id(CounterId::Packets, 4);
+
+        assert_eq!(
+            metrics.counters(),
+            BTreeMap::from([(CounterId::Packets.name().to_owned(), 7,)])
+        );
+    }
 }

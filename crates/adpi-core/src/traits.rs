@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use adpi_model::{AuditEvent, ConfigVersion, Decision, DomainName, FlowKey, PacketRecord};
 
+use crate::metric_names::CounterId;
 use crate::rules::RuleKey;
 
 /// Источник захваченных пакетов.
@@ -50,6 +51,16 @@ pub trait Clock {
 pub trait Metrics {
     /// Добавляет delta к именованному счётчику.
     fn increment(&self, metric: &str, delta: u64);
+
+    /// Добавляет delta к счётчику горячего пути по его идентификатору.
+    ///
+    /// Реализация по умолчанию переходит на [`Metrics::increment`] с
+    /// каноническим именем, поэтому fake'и и простые sink'и менять не нужно.
+    /// Синк, который хранит горячие счётчики без имени, переопределяет метод и
+    /// не платит за поиск по строке.
+    fn increment_id(&self, id: CounterId, delta: u64) {
+        self.increment(id.name(), delta);
+    }
 
     /// Записывает одно наблюдение длительности для именованной метрики.
     fn observe(&self, metric: &str, value: Duration);
