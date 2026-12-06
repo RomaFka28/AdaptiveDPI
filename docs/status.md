@@ -61,6 +61,11 @@
 - Живой gate auto-switch (2026-12-06): `enable` → 8 доменов, `handshake.success=8`,
   по `tls_multidisorder` attempts/successes 1–2, `success_ppm=100%`, TTFB
   36–84 мс; `disable` → `auto_switch=false`.
+- Живая сходимость auto-switch (2026-12-06): временный конфиг `www.youtube.com`
+  с кандидатами `[tls_split, tls_multidisorder]`; `tls_split` — 4 попытки,
+  0 успехов, quarantine; `tls_multidisorder` — 6/6; `switches=1`, причина
+  `breaker_recovery`, активная стратегия переключилась. Затем shipped-конфиг
+  version 11, gate выключен.
 - Живой A/B `randomize_split` (2026-12-06): config version 2, x.com/discord/
   YouTube открываются (`handshake.success=5`), затем возвращён shipped-конфиг
   (version 3, `applied=true`).
