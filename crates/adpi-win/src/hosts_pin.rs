@@ -19,7 +19,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -274,7 +274,9 @@ fn backup_once(path: &Path, original: &[u8]) -> Result<(), HostsPinError> {
     if backup.exists() {
         return Ok(());
     }
-    fs::write(&backup, original).map_err(HostsPinError::Io)
+    let mut file = fs::File::create(&backup).map_err(HostsPinError::Io)?;
+    file.write_all(original).map_err(HostsPinError::Io)?;
+    file.sync_all().map_err(HostsPinError::Io)
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -297,9 +299,63 @@ fn discard_restored_backup(path: &Path, current: &[u8]) {
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), HostsPinError> {
     let temp = path.with_file_name(TEMP_NAME);
-    fs::write(&temp, bytes).map_err(HostsPinError::Io)?;
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
+    {
+        let mut file = fs::File::create(&temp).map_err(HostsPinError::Io)?;
+        file.write_all(bytes).map_err(HostsPinError::Io)?;
+        // The data must reach the disk before the replace, otherwise a power
+        // loss can leave an empty or truncated hosts file behind.
+        file.sync_all().map_err(HostsPinError::Io)?;
+    }
+    replace_file(&temp, path)
+}
+
+/// Replaces `path` with `temp`, keeping the destination's security descriptor.
+#[cfg(windows)]
+fn replace_file(temp: &Path, path: &Path) -> Result<(), HostsPinError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+
+    let temp_wide: Vec<u16> = temp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let path_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both paths are NUL-terminated wide strings that live for the
+    // call. No backup name, exclude list or reserved value is passed.
+    let replaced = unsafe {
+        ReplaceFileW(
+            path_wide.as_ptr(),
+            temp_wide.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if replaced == 0 {
+        let error = io::Error::last_os_error();
+        // A hosts file that does not exist yet has no security descriptor to
+        // preserve, and ReplaceFileW refuses a missing destination.
+        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            return fs::rename(temp, path).map_err(HostsPinError::Io);
+        }
+        let _ = fs::remove_file(temp);
+        return Err(HostsPinError::Io(error));
+    }
+    Ok(())
+}
+
+/// Replaces `path` with `temp` on platforms without `ReplaceFileW`.
+#[cfg(not(windows))]
+fn replace_file(temp: &Path, path: &Path) -> Result<(), HostsPinError> {
+    if let Err(error) = fs::rename(temp, path) {
+        let _ = fs::remove_file(temp);
         return Err(HostsPinError::Io(error));
     }
     Ok(())
