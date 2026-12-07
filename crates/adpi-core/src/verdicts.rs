@@ -430,9 +430,7 @@ impl AttemptTable {
 pub struct SniEvidence {
     /// Время первого наблюдения.
     pub first_seen: Duration,
-    /// Injector-RST до ServerHello.
-    pub injector_before_hello: bool,
-    /// Fatal certificate-family alert (MITM).
+    /// Клиент прислал fatal certificate-family alert (MITM/captive).
     pub certificate_failure: bool,
     /// Был ServerHello.
     pub server_hello: bool,
@@ -468,14 +466,16 @@ impl SniTable {
         self.last_healthy.insert(ip, now);
     }
 
-    /// Обновляет свидетельство хоста: ServerHello, pre-hello injector-RST или
-    /// fatal certificate alert.
+    /// Обновляет свидетельство хоста: ServerHello или клиентский fatal
+    /// certificate alert.
+    ///
+    /// Ширина injector-RST по адресу остаётся наблюдением (`detect.*`/status)
+    /// и в Intercepted не входит: это штатная подпись SNI-блокировки.
     pub fn note(
         &mut self,
         ip: Ipv4Addr,
         host: DomainName,
         server_hello: bool,
-        injector_before_hello: bool,
         certificate_failure: bool,
         now: Duration,
     ) {
@@ -500,9 +500,6 @@ impl SniTable {
         if server_hello {
             entry.server_hello = true;
         }
-        if injector_before_hello && !entry.server_hello {
-            entry.injector_before_hello = true;
-        }
         if certificate_failure {
             entry.certificate_failure = true;
         }
@@ -522,9 +519,8 @@ impl SniTable {
             hosts
                 .values()
                 .filter(|evidence| {
-                    let failure = evidence.certificate_failure
-                        || (evidence.injector_before_hello && !evidence.server_hello);
-                    failure && now.saturating_sub(evidence.first_seen) < DEFAULT_VERDICT_WINDOW
+                    evidence.certificate_failure
+                        && now.saturating_sub(evidence.first_seen) < DEFAULT_VERDICT_WINDOW
                 })
                 .count()
                 >= 4
@@ -672,7 +668,9 @@ mod tests {
     }
 
     #[test]
-    fn intercepted_counts_pre_hello_resets_and_fatal_certificate_alerts() {
+    fn intercepted_is_client_certificate_alerts_only() {
+        // 4 pre-hello injector-RST — штатная SNI-блокировка, не перехват.
+        // RST-ширина остаётся наблюдением, в Intercepted не входит.
         let mut pre_hello = SniTable::new();
         let ip = Ipv4Addr::new(198, 51, 100, 23);
         for index in 0..4 {
@@ -680,14 +678,13 @@ mod tests {
                 ip,
                 host(&format!("h{index}.example")),
                 false,
-                true,
                 false,
                 Duration::ZERO,
             );
         }
-        assert!(pre_hello.intercepted(ip, Duration::from_secs(1)));
+        assert!(!pre_hello.intercepted(ip, Duration::from_secs(1)));
 
-        // MITM: ServerHello + fatal certificate alert на четырёх хостах.
+        // MITM: ServerHello + клиентский fatal certificate alert ×4.
         let mut forged = SniTable::new();
         let forged_ip = Ipv4Addr::new(198, 51, 100, 24);
         for index in 0..4 {
@@ -695,7 +692,6 @@ mod tests {
                 forged_ip,
                 host(&format!("c{index}.example")),
                 true,
-                false,
                 true,
                 Duration::ZERO,
             );
@@ -711,7 +707,6 @@ mod tests {
                 host(&format!("s{index}.example")),
                 true,
                 false,
-                false,
                 Duration::ZERO,
             );
         }
@@ -726,9 +721,8 @@ mod tests {
             table.note(
                 ip,
                 host(&format!("h{index}.example")),
-                false,
                 true,
-                false,
+                true,
                 Duration::ZERO,
             );
         }
@@ -736,14 +730,7 @@ mod tests {
         assert!(!table.intercepted(ip, Duration::from_secs(2)));
         let later = DEFAULT_VERDICT_WINDOW + Duration::from_secs(1);
         for index in 0..4 {
-            table.note(
-                ip,
-                host(&format!("g{index}.example")),
-                false,
-                true,
-                false,
-                later,
-            );
+            table.note(ip, host(&format!("g{index}.example")), true, true, later);
         }
         assert!(table.intercepted(ip, later + Duration::from_secs(1)));
     }
