@@ -465,6 +465,9 @@ struct FlowPin {
     last_seen: Duration,
 }
 
+/// Максимум адресов с IP-вердиктами.
+const IP_STATES_CAPACITY: usize = 4_096;
+
 /// Селектор стратегий для набора доменов.
 ///
 /// Глобальный breaker считает отказы в скользящем окне; успех очищает окно,
@@ -487,6 +490,8 @@ pub struct Selector {
     /// Живут не дольше окна вердиктов: TcpFailing и Intercepted — состояние
     /// скользящего окна, а не защёлка.
     ip_states: BTreeMap<Ipv4Addr, IpVerdictState>,
+    /// Когда IP-карта последний раз чистилась.
+    last_ip_prune: Option<Duration>,
     global: Breaker,
     domains: BTreeMap<RuleKey, DomainState>,
     pins: HashMap<FlowKey, FlowPin>,
@@ -538,6 +543,7 @@ impl Selector {
         Self {
             policy,
             ip_states: BTreeMap::new(),
+            last_ip_prune: None,
             global,
             domains: BTreeMap::new(),
             pins: HashMap::new(),
@@ -581,8 +587,26 @@ impl Selector {
         intercepted: bool,
         now: Duration,
     ) {
-        self.ip_states
-            .retain(|_, state| now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW);
+        // Очистка не чаще раза в 10 секунд: retain по всей карте на каждом
+        // решении рос бы с историей трафика.
+        if self
+            .last_ip_prune
+            .is_none_or(|at| now.saturating_sub(at) >= Duration::from_secs(10))
+        {
+            self.ip_states
+                .retain(|_, state| now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW);
+            self.last_ip_prune = Some(now);
+        }
+        if !self.ip_states.contains_key(&ip) && self.ip_states.len() >= IP_STATES_CAPACITY {
+            let victim = self
+                .ip_states
+                .iter()
+                .min_by_key(|(_, state)| state.observed_at)
+                .map(|(ip, _)| *ip);
+            if let Some(ip) = victim {
+                self.ip_states.remove(&ip);
+            }
+        }
         self.ip_states.insert(
             ip,
             IpVerdictState {
@@ -658,9 +682,17 @@ impl Selector {
     /// Пересчитывает shadow-проекцию всех доменов по их последнему адресу.
     fn refresh_would_switches(&mut self, now: Duration) {
         let policy = self.policy;
+        // Раздельные поля: ip_states читается, домены меняются.
+        let states = &self.ip_states;
         for state in self.domains.values_mut() {
             let ip = state.last_ip();
-            state.refresh_would_switch(&policy, ip, now);
+            let blocked = ip.is_some_and(|ip| {
+                states.get(&ip).is_some_and(|state| {
+                    now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW
+                        && (state.tcp_failing || state.intercepted)
+                })
+            });
+            state.refresh_would_switch(&policy, ip, blocked, now);
         }
     }
 
@@ -1472,11 +1504,12 @@ impl Selector {
         let before_status = self.status_marker(rule, self.last_now);
         self.last_now = self.last_now.max(now);
         let policy = self.policy;
+        let ip_blocked = self.ip_blocked(ip, now);
         let Some(state) = self.domains.get_mut(rule) else {
             return;
         };
         state.note_verdict_ban(ip, strategy, verdict_label(kind), until, now);
-        state.refresh_would_switch(&policy, Some(ip), now);
+        state.refresh_would_switch(&policy, Some(ip), ip_blocked, now);
         state.touch(now);
         if self.take_due_status_event() || self.status_changed(rule, &before_status) {
             self.bump_status_generation();
@@ -2362,6 +2395,26 @@ mod tests {
             Duration::from_secs(3),
         );
         assert_eq!(selector.status_generation(), stable);
+    }
+    #[test]
+    fn an_ip_verdict_only_blocks_its_own_address_and_expires() {
+        let mut selector = Selector::new(SelectionPolicy::default());
+        let a = Ipv4Addr::new(198, 51, 100, 30);
+        let b = Ipv4Addr::new(198, 51, 100, 31);
+        selector.note_ip_state(a, true, false, Duration::ZERO);
+        assert!(selector.ip_blocked(a, Duration::ZERO));
+        assert!(
+            !selector.ip_blocked(b, Duration::ZERO),
+            "a dead address must not block another"
+        );
+        // Окно истекло: наблюдение снимается само.
+        assert!(!selector.ip_blocked(
+            a,
+            crate::verdicts::DEFAULT_VERDICT_WINDOW + Duration::from_secs(1)
+        ));
+        // Свежее решение снимает блок, а не только продлевает наблюдение.
+        selector.note_ip_state(a, false, false, Duration::from_secs(2));
+        assert!(!selector.ip_blocked(a, Duration::from_secs(3)));
     }
     #[test]
     fn a_verdict_ban_for_an_unknown_rule_creates_no_domain() {

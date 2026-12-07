@@ -558,12 +558,11 @@ impl DomainState {
         &mut self,
         policy: &SelectionPolicy,
         ip: Option<Ipv4Addr>,
+        ip_blocked: bool,
         now: Duration,
     ) {
         let candidates = self.candidates.clone();
-        // IP-состояние проверяет вызывающий на пути решения; здесь это путь
-        // бана, где оно уже учтено.
-        self.would_switch = self.would_switch(&candidates, policy, ip, false, now);
+        self.would_switch = self.would_switch(&candidates, policy, ip, ip_blocked, now);
     }
 
     /// Считает, что сделала бы реальная смена из-за вердикта или breaker'а.

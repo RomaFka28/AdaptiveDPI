@@ -51,6 +51,12 @@ pub const STALL_RETRANSMIT_WINDOW: Duration = Duration::from_secs(10);
 /// Максимум потоков, которые помнят свой Hello для detect.late_event.
 pub const RECENT_HELLOS_CAPACITY: usize = 8_192;
 
+/// Срок жизни кэша tcp_failing на адрес.
+pub const TCP_FAILING_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Максимум адресов в кэше IP-состояний.
+pub const IP_STATES_CAPACITY: usize = 4_096;
+
 /// Вердикт, выданный по свидетельствам.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -1073,6 +1079,9 @@ pub struct VerdictState {
     /// Потоки, по которым был Hello: поздние события таких потоков считаются
     /// поздними и после вытеснения слота.
     recent_hellos: std::collections::HashMap<FlowKey, Duration>,
+    /// Кэш tcp_failing по адресу: полный обход попыток на каждом решении рос
+    /// бы с историей трафика. Окно 5 секунд не меняет решения на практике.
+    tcp_failing_cache: HashMap<Ipv4Addr, (Duration, bool)>,
     attempts: AttemptTable,
     snis: SniTable,
     strategies: HashMap<(RuleKey, Ipv4Addr), HashMap<StrategyId, StrategyEvidence>>,
@@ -1095,6 +1104,7 @@ impl VerdictState {
         Self {
             conns: ConnTable::new(),
             recent_hellos: HashMap::new(),
+            tcp_failing_cache: HashMap::new(),
             attempts: AttemptTable::new(),
             snis: SniTable::new(),
             strategies: HashMap::new(),
@@ -1459,8 +1469,25 @@ impl VerdictState {
 
     /// Возвращает true, если доля отказов SYN по адресу высока.
     #[must_use]
-    pub fn tcp_failing(&self, ip: Ipv4Addr, now: Duration) -> bool {
-        self.attempts.tcp_failing(ip, now)
+    pub fn tcp_failing(&mut self, ip: Ipv4Addr, now: Duration) -> bool {
+        if let Some((at, value)) = self.tcp_failing_cache.get(&ip) {
+            if now.saturating_sub(*at) < TCP_FAILING_CACHE_TTL {
+                return *value;
+            }
+        }
+        let value = self.attempts.tcp_failing(ip, now);
+        if self.tcp_failing_cache.len() >= IP_STATES_CAPACITY {
+            let victim = self
+                .tcp_failing_cache
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(ip, _)| *ip);
+            if let Some(ip) = victim {
+                self.tcp_failing_cache.remove(&ip);
+            }
+        }
+        self.tcp_failing_cache.insert(ip, (now, value));
+        value
     }
 
     /// Возвращает true, если адрес перехвачен (≥4 хоста с certificate alert).
@@ -1482,6 +1509,8 @@ impl VerdictState {
         self.snis.prune(now);
         self.recent_hellos
             .retain(|_, at| now.saturating_sub(*at) < DEFAULT_CONN_TTL);
+        self.tcp_failing_cache
+            .retain(|_, (at, _)| now.saturating_sub(*at) < TCP_FAILING_CACHE_TTL);
         let window = DEFAULT_VERDICT_WINDOW;
         self.strategies.retain(|_, endpoint| {
             endpoint.retain(|_, evidence| {
