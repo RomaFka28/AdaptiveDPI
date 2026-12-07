@@ -465,8 +465,8 @@ struct FlowPin {
     last_seen: Duration,
 }
 
-/// Максимум адресов с IP-вердиктами.
-const IP_STATES_CAPACITY: usize = 4_096;
+/// Максимум адресов с IP-вердиктами в состоянии селектора.
+const IP_VERDICT_TABLE_CAPACITY: usize = 4_096;
 
 /// Селектор стратегий для набора доменов.
 ///
@@ -587,6 +587,7 @@ impl Selector {
         intercepted: bool,
         now: Duration,
     ) {
+        let blocked_before = self.ip_blocked(ip, now);
         // Очистка не чаще раза в 10 секунд: retain по всей карте на каждом
         // решении рос бы с историей трафика.
         if self
@@ -597,7 +598,7 @@ impl Selector {
                 .retain(|_, state| now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW);
             self.last_ip_prune = Some(now);
         }
-        if !self.ip_states.contains_key(&ip) && self.ip_states.len() >= IP_STATES_CAPACITY {
+        if !self.ip_states.contains_key(&ip) && self.ip_states.len() >= IP_VERDICT_TABLE_CAPACITY {
             let victim = self
                 .ip_states
                 .iter()
@@ -615,11 +616,22 @@ impl Selector {
                 observed_at: now,
             },
         );
+        // Переход состояния адреса меняет shadow-проекцию и без решения:
+        // pipeline может уйти в forward раньше, чем домен решится.
+        if self.ip_blocked(ip, now) != blocked_before {
+            self.refresh_would_switches(now);
+            self.bump_status_generation();
+        }
     }
 
     /// Возвращает true, когда на адресе действует IP-вердикт.
     #[must_use]
     pub fn ip_blocked(&self, ip: Ipv4Addr, now: Duration) -> bool {
+        self.ip_state_blocked(ip, now)
+    }
+
+    /// Единый гейт IP-вердикта: окно и любой из двух флагов.
+    fn ip_state_blocked(&self, ip: Ipv4Addr, now: Duration) -> bool {
         self.ip_states.get(&ip).is_some_and(|state| {
             now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW
                 && (state.tcp_failing || state.intercepted)
@@ -2395,6 +2407,44 @@ mod tests {
             Duration::from_secs(3),
         );
         assert_eq!(selector.status_generation(), stable);
+    }
+    #[test]
+    fn an_ip_state_transition_refreshes_the_status_without_a_decision() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("gate.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        // Адрес решения shadow_flow.
+        let ip = Ipv4Addr::new(198, 51, 100, 20);
+        // Решение на этом адресе и бан стратегии: would-switch виден.
+        selector.decide(&shadow_flow(42_500), &domain, &candidates, Duration::ZERO);
+        selector.note_verdict_ban(
+            &key,
+            ip,
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        assert!(selector.selection_status(false).domains[0]
+            .would_switch
+            .is_some());
+        let before = selector.status_generation();
+
+        // Адрес стал TCP-мёртвым: pipeline уходит в forward без решения, но
+        // статус обязан перестать обещать failover и поднять generation.
+        selector.note_ip_state(ip, true, false, Duration::from_secs(2));
+        assert!(selector.status_generation() > before);
+        assert!(selector.selection_status(false).domains[0]
+            .would_switch
+            .is_none());
     }
     #[test]
     fn an_ip_verdict_only_blocks_its_own_address_and_expires() {

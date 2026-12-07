@@ -1119,6 +1119,8 @@ impl VerdictState {
     /// удаляется, а попытка начинает счёт заново. Повтор SYN с тем же seq
     /// остаётся ретрансмиссией.
     pub fn on_syn(&mut self, flow: FlowKey, ip: Ipv4Addr, seq: u32, now: Duration) -> bool {
+        // Новая попытка меняет tcp_failing: кэш адреса устарел.
+        self.tcp_failing_cache.remove(&ip);
         let Some(attempt) = self.attempts.attempt_mut(flow, ip, now) else {
             return false;
         };
@@ -1135,6 +1137,7 @@ impl VerdictState {
 
     /// Учитывает SYN-ACK и запоминает его TTL для классификации RST.
     pub fn on_synack(&mut self, flow: FlowKey, ip: Ipv4Addr, ttl: u8, now: Duration) {
+        self.tcp_failing_cache.remove(&ip);
         if let Some(attempt) = self.attempts.attempt_mut(flow, ip, now) {
             attempt.synack_at = Some(now);
             attempt.synack_ttl = Some(ttl);
