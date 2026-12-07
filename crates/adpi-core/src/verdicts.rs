@@ -101,6 +101,11 @@ pub struct ConnEvidence {
     pub client_app_bytes: u64,
     /// Число клиентских app-data записей после ServerHello.
     pub client_app_records: u8,
+    /// Наибольший конец уже учтённого клиентского app-data по TCP seq.
+    ///
+    /// Нужен, чтобы ретрансмиссия того же record не считалась вторым
+    /// отдельным record: иначе повторный Finished давал бы client_payload.
+    client_app_seq_end: Option<u32>,
     /// Наблюдался TLS alert.
     pub alert: bool,
     /// Происхождение RST после hello.
@@ -125,6 +130,7 @@ impl ConnEvidence {
             client_payload: false,
             client_app_bytes: 0,
             client_app_records: 0,
+            client_app_seq_end: None,
             alert: false,
             rst_origin: None,
             verdict: None,
@@ -138,12 +144,24 @@ impl ConnEvidence {
     /// Один маленький record — это Finished, а не запрос: payload появляется
     /// при ≥256 байт или втором отдельном app-data record (сжатые HPACK-h2
     /// заголовки могут быть короче 256 байт).
-    pub fn add_client_app_data(&mut self, bytes: usize, now: Duration) -> bool {
+    pub fn add_client_app_data(&mut self, seq: u32, bytes: usize, now: Duration) -> bool {
         self.last_seen = now;
+        let Ok(len) = u32::try_from(bytes) else {
+            return self.client_payload;
+        };
+        let end = seq.wrapping_add(len);
+        // Сравнение по модулю 2^32: ретрансмиссия не продвигает конец окна.
+        let fresh = self
+            .client_app_seq_end
+            .is_none_or(|prev| end.wrapping_sub(prev) as i32 > 0);
+        if !fresh {
+            return self.client_payload;
+        }
+        let base = self.client_app_seq_end.unwrap_or(seq);
+        let added = end.wrapping_sub(base);
+        self.client_app_seq_end = Some(end);
         self.client_app_records = self.client_app_records.saturating_add(1);
-        self.client_app_bytes = self
-            .client_app_bytes
-            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        self.client_app_bytes = self.client_app_bytes.saturating_add(u64::from(added));
         if self.client_app_bytes >= 256 || self.client_app_records >= 2 {
             self.client_payload = true;
         }
@@ -165,7 +183,9 @@ impl ConnEvidence {
         self.bytes = self
             .bytes
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        if self.bytes >= HEALTHY_BYTES && self.server_hello && self.synack_seen && !self.alert {
+        // Alert не отменяет уже доказанную пропускную способность: 32 КиБ
+        // прошли, поток рабочий. Условие "без alert" относится к clean FIN.
+        if self.bytes >= HEALTHY_BYTES && self.server_hello && self.synack_seen {
             return self.latch(Verdict::Healthy, now);
         }
         None
@@ -496,7 +516,9 @@ impl AttemptTable {
             .attempts
             .iter()
             .filter(|(_, (key_ip, _))| *key_ip == ip)
-            .min_by_key(|(_, (_, attempt))| (attempt.is_established(), attempt.last_syn))
+            // Завершённые попытки вытесняются первыми: их вклад в
+            // знаменатель уже учтён, а незавершённая ещё может стать успехом.
+            .min_by_key(|(_, (_, attempt))| (!attempt.is_established(), attempt.last_syn))
             .map(|(flow, _)| *flow);
         if let Some(flow) = victim {
             self.attempts.remove(&flow);
@@ -507,7 +529,7 @@ impl AttemptTable {
         let victim = self
             .attempts
             .iter()
-            .min_by_key(|(_, (_, attempt))| (attempt.is_established(), attempt.last_syn))
+            .min_by_key(|(_, (_, attempt))| (!attempt.is_established(), attempt.last_syn))
             .map(|(flow, _)| *flow);
         if let Some(flow) = victim {
             self.attempts.remove(&flow);
@@ -532,6 +554,8 @@ pub struct SniTable {
     hosts: HashMap<Ipv4Addr, BTreeMap<DomainName, SniEvidence>>,
     last_healthy: HashMap<Ipv4Addr, Duration>,
     per_ip_capacity: usize,
+    capacity: usize,
+    total: usize,
 }
 
 impl SniTable {
@@ -548,6 +572,8 @@ impl SniTable {
             hosts: HashMap::new(),
             last_healthy: HashMap::new(),
             per_ip_capacity,
+            capacity: DEFAULT_SNI_CAPACITY,
+            total: 0,
         }
     }
 
@@ -581,12 +607,19 @@ impl SniTable {
             if full {
                 self.evict_oldest(ip);
             }
+            if self.total >= self.capacity {
+                self.evict_globally();
+            }
         }
         let hosts = self.hosts.entry(ip).or_default();
+        let vacant = !hosts.contains_key(&host);
         let entry = hosts.entry(host).or_insert(SniEvidence {
             first_seen: now,
             ..SniEvidence::default()
         });
+        if vacant {
+            self.total = self.total.saturating_add(1);
+        }
         if server_hello {
             entry.server_hello = true;
         }
@@ -626,6 +659,7 @@ impl SniTable {
         });
         self.last_healthy
             .retain(|_, at| now.saturating_sub(*at) < window);
+        self.total = self.hosts.values().map(BTreeMap::len).sum();
     }
 
     fn evict_oldest(&mut self, ip: Ipv4Addr) {
@@ -636,6 +670,31 @@ impl SniTable {
                 .map(|(host, _)| host.clone());
             if let Some(host) = oldest {
                 hosts.remove(&host);
+                self.total = self.total.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Вытесняет самый старый хост среди всех адресов.
+    fn evict_globally(&mut self) {
+        let victim = self
+            .hosts
+            .iter()
+            .flat_map(|(ip, hosts)| {
+                hosts
+                    .iter()
+                    .map(move |(host, evidence)| (*ip, host.clone(), evidence.first_seen))
+            })
+            .min_by_key(|(_, _, first_seen)| *first_seen)
+            .map(|(ip, host, _)| (ip, host));
+        if let Some((ip, host)) = victim {
+            if let Some(hosts) = self.hosts.get_mut(&ip) {
+                if hosts.remove(&host).is_some() {
+                    self.total = self.total.saturating_sub(1);
+                }
+                if hosts.is_empty() {
+                    self.hosts.remove(&ip);
+                }
             }
         }
     }
@@ -646,6 +705,12 @@ pub const DEFAULT_CONN_TTL: Duration = Duration::from_secs(600);
 
 /// Максимум потоков на один endpoint.
 pub const DEFAULT_CONNS_PER_ENDPOINT: usize = 8;
+
+/// Глобальный максимум свидетельств соединений (4096 endpoint'ов по 8).
+pub const DEFAULT_CONNS_CAPACITY: usize = 32_768;
+
+/// Глобальный максимум хостов в таблице SNI (4096 адресов по 8).
+pub const DEFAULT_SNI_CAPACITY: usize = 32_768;
 
 /// Минимальный отрыв инжектора по хопам, чтобы считать его уверенным.
 pub const INJECTOR_HOPS_MARGIN: u8 = 5;
@@ -706,6 +771,7 @@ pub fn classify_rst_origin(server_ttl: Option<u8>, rst_ttl: u8) -> RstOrigin {
 pub struct ConnTable {
     conns: HashMap<FlowKey, (RuleKey, Ipv4Addr, ConnEvidence)>,
     per_endpoint_capacity: usize,
+    capacity: usize,
     ttl: Duration,
     late_events: u64,
 }
@@ -720,9 +786,20 @@ impl ConnTable {
     /// Создаёт таблицу с явными границами.
     #[must_use]
     pub fn with_limits(per_endpoint_capacity: usize, ttl: Duration) -> Self {
+        Self::with_global_limits(per_endpoint_capacity, DEFAULT_CONNS_CAPACITY, ttl)
+    }
+
+    /// Создаёт таблицу с явным глобальным пределом.
+    #[must_use]
+    pub fn with_global_limits(
+        per_endpoint_capacity: usize,
+        capacity: usize,
+        ttl: Duration,
+    ) -> Self {
         Self {
             conns: HashMap::new(),
             per_endpoint_capacity,
+            capacity,
             ttl,
             late_events: 0,
         }
@@ -741,6 +818,9 @@ impl ConnTable {
     ) -> &mut ConnEvidence {
         self.prune(now);
         self.conns.remove(&flow);
+        if self.conns.len() >= self.capacity {
+            self.evict_globally();
+        }
         let count = self
             .conns
             .values()
@@ -762,6 +842,12 @@ impl ConnTable {
             .entry(flow)
             .or_insert_with(|| (rule, ip, ConnEvidence::new(strategy.clone(), src_port, now)));
         &mut entry.2
+    }
+
+    /// Возвращает свидетельство потока только для чтения.
+    #[must_use]
+    pub fn get(&self, flow: &FlowKey) -> Option<&ConnEvidence> {
+        self.conns.get(flow).map(|(_, _, evidence)| evidence)
     }
 
     /// Возвращает свидетельство потока; позднее событие вытесненного/истёкшего
@@ -805,6 +891,18 @@ impl ConnTable {
         let ttl = self.ttl;
         self.conns
             .retain(|_, (_, _, evidence)| now.saturating_sub(evidence.last_seen) < ttl);
+    }
+
+    /// Вытесняет самое старое свидетельство по last_seen.
+    fn evict_globally(&mut self) {
+        let victim = self
+            .conns
+            .iter()
+            .min_by_key(|(_, (_, _, evidence))| evidence.last_seen)
+            .map(|(flow, _)| *flow);
+        if let Some(flow) = victim {
+            self.conns.remove(&flow);
+        }
     }
 
     /// Число потоков в таблице.
@@ -1015,12 +1113,27 @@ impl VerdictState {
     /// Учитывает клиентский app-data после ServerHello.
     ///
     /// Возвращает true только на первом переходе в `client_payload`.
-    pub fn on_client_app_data(&mut self, flow: FlowKey, bytes: usize, now: Duration) -> bool {
+    pub fn on_client_app_data(
+        &mut self,
+        flow: FlowKey,
+        seq: u32,
+        bytes: usize,
+        now: Duration,
+    ) -> bool {
         let Some(evidence) = self.conns.get_for_event(flow, true) else {
             return false;
         };
         let was_payload = evidence.client_payload;
-        evidence.add_client_app_data(bytes, now) && !was_payload
+        evidence.add_client_app_data(seq, bytes, now) && !was_payload
+    }
+
+    /// Возвращает происхождение последнего входящего RST потока.
+    ///
+    /// Нужно только для наблюдения detect.local_reset: вердикт по local-RST
+    /// не выдаётся, но факт локальной инъекции должен быть виден.
+    #[must_use]
+    pub fn reset_origin(&self, flow: &FlowKey) -> Option<RstOrigin> {
+        self.conns.get(flow)?.rst_origin
     }
 
     /// Учитывает FIN клиента после ServerHello.
@@ -1095,7 +1208,11 @@ impl VerdictState {
     pub fn on_retransmit(&mut self, flow: FlowKey, now: Duration) -> Option<Verdict> {
         let (rule, ip, evidence) = self.conns.entry_for_event(flow, true)?;
         evidence.last_seen = now;
-        if evidence.verdict.is_some() || !evidence.client_payload || evidence.bytes >= HEALTHY_BYTES
+        // Поток без SYN-ACK не даёт Throttled: его исход только в detect.*.
+        if evidence.verdict.is_some()
+            || !evidence.can_fail_tls()
+            || !evidence.client_payload
+            || evidence.bytes >= HEALTHY_BYTES
         {
             return None;
         }
@@ -1597,20 +1714,119 @@ mod tests {
     fn a_single_finished_record_is_not_client_payload() {
         let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_410, Duration::ZERO);
         // TLS 1.3: 60 байт Finished — один record, это не запрос.
-        assert!(!conn.add_client_app_data(60, Duration::from_secs(1)));
+        assert!(!conn.add_client_app_data(1_000, 60, Duration::from_secs(1)));
         assert!(!conn.client_payload);
         // 700 байт запроса хватает само по себе.
-        assert!(conn.add_client_app_data(700, Duration::from_secs(2)));
+        assert!(conn.add_client_app_data(1_060, 700, Duration::from_secs(2)));
         assert!(conn.client_payload);
+    }
+
+    #[test]
+    fn a_retransmitted_finished_record_is_not_a_second_record() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_412, Duration::ZERO);
+        // Один и тот же 60-байтный Finished пришёл трижды (ретрансмиссия).
+        assert!(!conn.add_client_app_data(2_000, 60, Duration::from_secs(1)));
+        assert!(!conn.add_client_app_data(2_000, 60, Duration::from_secs(2)));
+        assert!(!conn.add_client_app_data(2_000, 60, Duration::from_secs(3)));
+        assert!(!conn.client_payload, "duplicate Finished stays a handshake");
+        assert_eq!(conn.client_app_records, 1);
     }
 
     #[test]
     fn a_second_small_app_record_counts_as_client_payload() {
         let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_411, Duration::ZERO);
         // h2 с сжатыми HPACK-заголовками: 120 байт, но второй record.
-        assert!(!conn.add_client_app_data(120, Duration::from_secs(1)));
-        assert!(conn.add_client_app_data(120, Duration::from_secs(2)));
+        assert!(!conn.add_client_app_data(3_000, 120, Duration::from_secs(1)));
+        assert!(conn.add_client_app_data(3_120, 120, Duration::from_secs(2)));
         assert!(conn.client_payload);
+    }
+    #[test]
+    fn a_retransmit_without_synack_cannot_throttle() {
+        let mut state = VerdictState::new();
+        let f = flow(42_000);
+        let r = rule("no-synack.example");
+        // Служба стартовала при живом соединении: SYN-ACK не наблюдался.
+        state.on_hello(f, r, strategy("tls_split"), Duration::ZERO);
+        state.on_server_hello(f, Duration::from_millis(1));
+        // Payload виден и без SYN-ACK, но вердикта из него не построить.
+        assert!(state.on_client_app_data(f, 10_000, 700, Duration::from_millis(2)));
+        assert_eq!(state.on_retransmit(f, Duration::from_millis(3)), None);
+        assert!(state.strategies.is_empty());
+    }
+
+    #[test]
+    fn thirty_two_kib_stays_healthy_even_after_a_server_alert() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 42_010, Duration::ZERO);
+        conn.synack_seen = true;
+        conn.server_hello = true;
+        conn.alert = true;
+        assert_eq!(
+            conn.add_bytes(40 * 1024, Duration::from_secs(1)),
+            Some(Verdict::Healthy)
+        );
+    }
+
+    #[test]
+    fn completed_attempts_are_evicted_before_open_ones() {
+        let mut table = AttemptTable::with_limits(4, 100, DEFAULT_ATTEMPT_TTL);
+        let ip = Ipv4Addr::new(198, 51, 100, 40);
+        // Две завершённые попытки и две открытые; новая вытесняет завершённую.
+        for (port, established) in [
+            (42_100u16, true),
+            (42_101, true),
+            (42_102, false),
+            (42_103, false),
+        ] {
+            let attempt = table
+                .attempt_mut(flow(port), ip, Duration::ZERO)
+                .expect("attempt");
+            attempt.observe_syn(1, Duration::ZERO);
+            if established {
+                attempt.synack_at = Some(Duration::from_millis(1));
+            }
+        }
+        let _ = table
+            .attempt_mut(flow(42_104), ip, Duration::from_millis(2))
+            .expect("attempt");
+        let open_survived = [42_102u16, 42_103]
+            .into_iter()
+            .filter(|port| table.get(&flow(*port)).is_some())
+            .count();
+        assert_eq!(open_survived, 2, "in-flight attempts must survive eviction");
+    }
+
+    #[test]
+    fn the_connection_table_has_a_global_capacity() {
+        let mut table = ConnTable::with_global_limits(8, 3, DEFAULT_CONN_TTL);
+        for port in 42_200u16..42_205 {
+            table.open(
+                flow(port),
+                rule("cap.example"),
+                server_ip(),
+                strategy("tls_split"),
+                port,
+                Duration::from_millis(u64::from(port - 42_199)),
+            );
+        }
+        assert!(table.len() <= 3, "global capacity must bound the table");
+        assert!(table.get(&flow(42_204)).is_some(), "newest survives");
+    }
+
+    #[test]
+    fn the_sni_table_has_a_global_capacity() {
+        let mut table = SniTable::with_limit(8);
+        table.capacity = 3;
+        for index in 0..5u8 {
+            table.note(
+                Ipv4Addr::new(203, 0, 113, index),
+                host("cap.example"),
+                true,
+                true,
+                Duration::from_millis(u64::from(index)),
+            );
+        }
+        table.prune(Duration::from_millis(6));
+        assert!(table.total <= 3, "global capacity must bound the SNI table");
     }
     #[test]
     fn a_latched_negative_survives_a_fresh_healthy() {
@@ -1714,7 +1930,7 @@ mod tests {
         let f = flow(41_000);
         let r = rule("preconnect.example");
         open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-        assert!(!state.on_client_app_data(f, 60, Duration::from_millis(1)));
+        assert!(!state.on_client_app_data(f, 10_000, 60, Duration::from_millis(1)));
         assert_eq!(state.on_fin(f, Duration::from_millis(2)), None);
         let (_, _, evidence) = state.conns.entry(f).expect("evidence");
         assert!(!evidence.client_payload);
@@ -1728,7 +1944,7 @@ mod tests {
         let f = flow(41_010);
         let r = rule("request.example");
         open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-        assert!(state.on_client_app_data(f, 700, Duration::from_millis(1)));
+        assert!(state.on_client_app_data(f, 10_000, 700, Duration::from_millis(1)));
         assert_eq!(
             state.on_app_bytes(f, 40 * 1024, Duration::from_millis(2)),
             Some(Verdict::Healthy)
@@ -1741,8 +1957,8 @@ mod tests {
         let f = flow(41_020);
         let r = rule("h2.example");
         open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-        assert!(!state.on_client_app_data(f, 120, Duration::from_millis(1)));
-        assert!(state.on_client_app_data(f, 120, Duration::from_millis(2)));
+        assert!(!state.on_client_app_data(f, 20_000, 120, Duration::from_millis(1)));
+        assert!(state.on_client_app_data(f, 20_120, 120, Duration::from_millis(2)));
     }
 
     #[test]
@@ -1785,7 +2001,7 @@ mod tests {
         for (index, port) in [41_300u16, 41_301].into_iter().enumerate() {
             let f = flow(port);
             open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-            assert!(state.on_client_app_data(f, 700, Duration::from_millis(1)));
+            assert!(state.on_client_app_data(f, 30_000, 700, Duration::from_millis(1)));
             assert_eq!(
                 state.on_app_bytes(f, 2 * 1024, Duration::from_millis(2)),
                 None
@@ -1804,7 +2020,7 @@ mod tests {
         let f = flow(41_400);
         let r = rule("finished.example");
         open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-        assert!(!state.on_client_app_data(f, 60, Duration::from_millis(1)));
+        assert!(!state.on_client_app_data(f, 30_000, 60, Duration::from_millis(1)));
         assert_eq!(state.on_timeout(f, Duration::from_millis(2)), None);
     }
 
@@ -1816,7 +2032,7 @@ mod tests {
         for (index, port) in [41_500u16, 41_501].into_iter().enumerate() {
             let f = flow(port);
             open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-            assert!(state.on_client_app_data(f, 700, Duration::from_millis(1)));
+            assert!(state.on_client_app_data(f, 30_000, 700, Duration::from_millis(1)));
             assert_eq!(state.on_app_bytes(f, 1024, Duration::from_millis(2)), None);
             last = state.on_retransmit(f, Duration::from_millis(3));
             if index == 0 {

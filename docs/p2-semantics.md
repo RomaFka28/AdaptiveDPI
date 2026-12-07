@@ -100,7 +100,9 @@ TSPU избирателен по объёму, поэтому «стратеги
 - `TcpAttempt` — исходящий SYN на 4-tuple: `syn_seq`, `syn_count`, `first_syn`,
   `last_syn`, `synack_at`, `connect_rst_at`.
 - connect-RST учитывается только если у попытки был SYN, нет `synack_at` и RST
-  пришёл в пределах TTL попытки.
+  пришёл в пределах TTL попытки. Blackhole видит и потерю SYN-ACK в захвате:
+  попытка без SYN-ACK и старше 12 с считается отказом. Долю ≥0.5 держат
+  только 2 отказа из 4, поэтому единичная потеря вердикта не даёт.
 - blackhole: `syn_count ≥ 3` с тем же seq или ≥12 с без SYN-ACK.
 - `attempts` — все попытки с `first_syn` в окне (включая ретрансмиссии одного
   seq как одну попытку). Попытка с SYN-ACK **остаётся в знаменателе** как
@@ -139,27 +141,33 @@ CDN-адресе заморозят обучение там, где смена �
   10 мин и после SYN-ACK/RST **не удаляется** (нужна как знаменатель), только
   помечается завершённой; вытеснение — сначала завершённые, затем старейшие.
   Лимиты: ≤128 на IP, ≤8192 глобально (≈0.5 МиБ).
-- `SniEvidence`: хост → `{first_seen, injector_before_hello,
-  certificate_failure, server_hello}`; ≤8 хостов на IP, TTL 10 мин
-  (≈1.3 МиБ на 4096 IP). Плюс `last_healthy_at` на IP для guard'а
-  `Intercepted`.
+- `SniEvidence`: хост → `{first_seen, certificate_failure, server_hello}`;
+  ≤8 хостов на IP, TTL 10 мин (≈1.3 МиБ на 4096 IP), глобально ≤32768 хостов
+  с вытеснением старейшего по `first_seen`. Плюс `last_healthy_at` на IP для
+  guard'а `Intercepted`. Признака injector-RST здесь нет: RST в `Intercepted`
+  не входит.
 
 ### Per-endpoint `(хост, IP)`
 - `ConnEvidence` **на поток**, ключ — FlowKey: `strategy` (зафиксирована на
   Hello), `src_port`, `synack_seen`, `server_hello`, `bytes`, `packets`,
-  `client_payload`, `alert`, `rst_origin`, `verdict`, `issued_at`, `last_seen`.
-  `ConnTable` — map FlowKey → evidence, ≤8 потоков на endpoint, TTL 600 с
+  `client_payload`, `client_app_bytes`, `client_app_records`, `alert`,
+  `rst_origin`, `verdict`, `last_seen`. Клиентские app-data учитываются по
+  TCP seq: ретрансмиссия того же сегмента не добавляет ни байтов, ни записи.
+  `ConnTable` — map FlowKey → evidence, ≤8 потоков на endpoint, глобально
+  ≤32768 слотов (вытеснение старейшего по `last_seen`), TTL 600 с
   (совпадает с flow TTL P1) после `last_seen`; вытеснение — старейший по
   `last_seen`, не по `first_seen`. Новый поток с тем же source port получает
   свежий слот и не вытесняет сам себя. Старый поток после смены стратегии
   продолжает атрибутироваться своей стратегии. Вытесненный или истёкший поток
   поздние события отбрасывает: только `detect.late_event`, новый
   `ConnEvidence` не создаётся, в чужой слот запись не идёт.
-- `StrategyEvidence`: `last_healthy_at`, `fail_ports` (≤4 записей
-  `port → last_fail_at`, скользящее окно 10 мин), `last_fail_kind`,
-  `verdict`, `banned_until`, `ban_reason`. Счётчики не тумблерные: хранятся
-  timestamp'ы последних провалов на порт, окно скользящее.
-- `last_verdict` — только для status.
+- `StrategyEvidence`: `last_healthy_at`, `last_fail_kind`,
+  `verdict`, `banned_until`, `ban_reason` и **три раздельные** карты портов
+  `tls_fail_ports` / `injector_fail_ports` / `throttle_fail_ports` (≤4 записей
+  `port → last_fail_at`, скользящее окно 10 мин). Раздельные карты
+  обеспечивают правило «один unknown + один injector ≠ InjectedReset».
+  Счётчики не тумблерные: хранятся timestamp'ы последних провалов на порт,
+  окно скользящее.
 
 Стратегический негативный вердикт выдаётся при появлении нового свидетельства
 и **защёлкивается** до TTL 1 ч; на каждом событии не пересчитывается. Healthy
@@ -170,6 +178,13 @@ CDN-адресе заморозят обучение там, где смена �
 окно опустело. Иначе burst 2/4 на общем CDN-адресе замораживал бы обучение на
 час после того, как TCP уже здоров. Latch — только у стратегических
 негативов (анти-осцилляция).
+
+Поток без наблюдённого SYN-ACK не даёт ни `TlsFailing`, ни `Throttled`:
+  обе ветки требуют `synack_seen`. IPv6 pipeline отклоняет на разборе
+  (`ParseError::Unsupported`), поэтому в P2-таблицы он не попадает.
+
+32 КиБ серверных байт дают Healthy независимо от серверного alert: данные уже
+прошли, поток рабочий. Условие «без alert» относится только к clean FIN.
 
 Бюджет памяти P2 (худший случай, 4096 endpoints): ConnEvidence ≈3.1 МиБ,
 StrategyEvidence ≈2.6 МиБ, TcpAttempt ≈0.5 МиБ, SniEvidence ≈1.3 МиБ; всего
@@ -202,6 +217,13 @@ StrategyEvidence ≈2.6 МиБ, TcpAttempt ≈0.5 МиБ, SniEvidence ≈1.3 М�
 - Поток без наблюдённого SYN/SYN-ACK (служба стартовала при живых соединениях
   браузера) даёт исходы только в `detect.*`: ни TlsFailing, ни TcpFailing из
   него не строятся.
+
+Наблюдения шага 1 в `detect.*` (строковые метрики, без имён доменов):
+`detect.client_payload` (первый переход), `detect.client_cert_alert`,
+`detect.intercepted`, `detect.healthy`, `detect.throttled`,
+`detect.tls_failing`, `detect.injected_reset`, `detect.local_reset`
+(local-RST вердикта не даёт, только наблюдение) и `detect.late_event`
+(приращение на prune).
 
 ## Выбор и память
 

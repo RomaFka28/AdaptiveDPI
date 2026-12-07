@@ -5502,3 +5502,62 @@ fn a_reused_four_tuple_does_not_resurrect_old_verdict_evidence() {
         "no new slot was created for the late bytes"
     );
 }
+
+#[test]
+fn a_retransmitted_finished_record_is_not_client_payload() {
+    let metrics = FakeMetrics::new();
+    let client = 46_500_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let finished = tls_record(0x17, 60);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            // Один и тот же Finished приходит трижды с тем же seq.
+            outbound_on(generate::HTTPS_PORT, client, 12, 0x18, &finished),
+            outbound_on(generate::HTTPS_PORT, client, 12, 0x18, &finished),
+            outbound_on(generate::HTTPS_PORT, client, 12, 0x18, &finished),
+            outbound_on(generate::HTTPS_PORT, client, 13, 0x11, &[]),
+        ],
+        FakeClock::new(),
+        metrics.clone(),
+    );
+    drain(&mut pipeline);
+
+    assert_eq!(
+        metrics.counter("detect.client_payload"),
+        0,
+        "retransmitted Finished records are one record, not two"
+    );
+    assert_eq!(metrics.counter("detect.healthy"), 0);
+}
+
+#[test]
+fn a_local_reset_is_observed_without_a_verdict() {
+    let metrics = FakeMetrics::new();
+    let client = 46_600_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            // Сервер в 5 хопах.
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            // RST с TTL 64: ноль хопов, локальная инъекция.
+            inbound_on(client, 80, 0x04, &[], 64),
+        ],
+        FakeClock::new(),
+        metrics.clone(),
+    );
+    drain(&mut pipeline);
+
+    assert_eq!(
+        metrics.counter("detect.local_reset"),
+        1,
+        "a local reset is visible in detect.*"
+    );
+    assert_eq!(metrics.counter("detect.tls_failing"), 0);
+    assert_eq!(metrics.counter("detect.injected_reset"), 0);
+}

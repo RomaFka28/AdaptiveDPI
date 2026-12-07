@@ -80,7 +80,7 @@ use crate::traits::{
     Clock, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics, PacketSink,
     PacketSource,
 };
-use crate::verdicts::{Verdict, VerdictState, DEFAULT_CONN_TTL};
+use crate::verdicts::{RstOrigin, Verdict, VerdictState, DEFAULT_CONN_TTL};
 
 /// Число байтов, достаточных для проверки framing одной TLS-записи.
 const CLIENT_HELLO_PREFIX_LEN: usize = 9;
@@ -108,6 +108,8 @@ const SERVER_HELLO_PREFIX_LEN: usize = 9;
 const TLS_CONTENT_TYPE_APPLICATION_DATA: u8 = 23;
 /// TLS content type of an alert record.
 const TLS_CONTENT_TYPE_ALERT: u8 = 21;
+/// Длина заголовка TLS-записи: тип, версия, длина.
+const TLS_RECORD_HEADER_LEN: usize = 5;
 /// MSS по умолчанию, когда SYN или SYN-ACK его не объявил.
 ///
 /// 1460 — типичный payload Ethernet MTU без IPv4/TCP-заголовков. Значение
@@ -1292,10 +1294,8 @@ where
         self.flush_expired_held(now);
         self.prune_segmented_client_hellos(now);
         self.reap_expired_handshakes(now, observed_only);
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.health.prune(now);
-            self.verdicts.prune(now);
-        }));
+        let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
+        let _ = catch_unwind(AssertUnwindSafe(|| self.verdicts.prune(now)));
         self.prune_tls_flows(now);
         // Поздние события публикуются разностью: prune не сбрасывает счётчик,
         // а метрика должна получить ровно приращение с прошлого прохода.
@@ -1416,8 +1416,10 @@ where
                     },
                     now,
                 );
-                let verdict = self.verdicts.on_timeout(flow, now);
-                self.count_verdict(verdict);
+                if matches!(flow.dst_ip, IpAddr::V4(_)) {
+                    let verdict = self.verdicts.on_timeout(flow, now);
+                    self.count_verdict(verdict);
+                }
             }
             HandshakeOutcome::Retransmit => {
                 self.observe_health(
@@ -1427,8 +1429,10 @@ where
                     },
                     now,
                 );
-                let verdict = self.verdicts.on_retransmit(flow, now);
-                self.count_verdict(verdict);
+                if matches!(flow.dst_ip, IpAddr::V4(_)) {
+                    let verdict = self.verdicts.on_retransmit(flow, now);
+                    self.count_verdict(verdict);
+                }
             }
             HandshakeOutcome::Success | HandshakeOutcome::Reset => {}
         }
@@ -2322,28 +2326,38 @@ where
                         }
                         InboundEvidence::ServerHello => TcpObservation::ServerHello { flow, ttl },
                     };
-                    if matches!(&observation, TcpObservation::Reset { .. }) {
-                        let verdict = self.verdicts.on_reset(flow, ttl, started);
-                        self.count_verdict(verdict);
-                    }
-                    if matches!(&observation, TcpObservation::ServerHello { .. }) {
-                        if matches!(flow.dst_ip, IpAddr::V4(_)) {
-                            self.note_tls_server_hello(flow, started);
+                    // P2 держит свидетельства только по IPv4-адресам:
+                    // события IPv6 не должны попадать в таблицу (иначе каждое
+                    // из них считалось бы поздним).
+                    if matches!(flow.dst_ip, IpAddr::V4(_)) {
+                        if matches!(&observation, TcpObservation::Reset { .. }) {
+                            let verdict = self.verdicts.on_reset(flow, ttl, started);
+                            self.count_verdict(verdict);
+                            if self.verdicts.reset_origin(&flow) == Some(RstOrigin::Local) {
+                                self.increment("detect.local_reset", 1);
+                            }
                         }
-                        self.verdicts.on_server_hello(flow, started);
+                        if matches!(&observation, TcpObservation::ServerHello { .. }) {
+                            self.note_tls_server_hello(flow, started);
+                            self.verdicts.on_server_hello(flow, started);
+                        }
                     }
                     self.observe_health(observation, started);
                 }
                 if alert {
-                    self.verdicts.on_server_alert(flow, started);
+                    if matches!(flow.dst_ip, IpAddr::V4(_)) {
+                        self.verdicts.on_server_alert(flow, started);
+                    }
                     self.observe_health(TcpObservation::Alert { flow, ttl }, started);
                 }
                 if payload_bytes > 0 {
                     if let Some(state) = self.tls_flows.get_mut(&flow) {
                         state.last_seen = started;
                     }
-                    let verdict = self.verdicts.on_app_bytes(flow, payload_bytes, started);
-                    self.count_verdict(verdict);
+                    if matches!(flow.dst_ip, IpAddr::V4(_)) {
+                        let verdict = self.verdicts.on_app_bytes(flow, payload_bytes, started);
+                        self.count_verdict(verdict);
+                    }
                     self.observe_health(
                         TcpObservation::AppBytes {
                             flow,
@@ -2404,13 +2418,16 @@ where
                     .tls_flows
                     .get(&key)
                     .is_some_and(|state| state.server_hello)
-                && self
-                    .verdicts
-                    .on_client_app_data(key, payload.len(), started)
+                && self.verdicts.on_client_app_data(
+                    key,
+                    tcp.header.seq,
+                    payload.len().saturating_sub(TLS_RECORD_HEADER_LEN),
+                    started,
+                )
             {
                 self.increment("detect.client_payload", 1);
             }
-            if is_client_certificate_alert(payload) {
+            if matches!(key.dst_ip, IpAddr::V4(_)) && is_client_certificate_alert(payload) {
                 self.increment("detect.client_cert_alert", 1);
                 let verdict = self.verdicts.on_client_cert_alert(key, started);
                 self.count_verdict(verdict);
@@ -3919,7 +3936,11 @@ fn is_client_certificate_alert(payload: &[u8]) -> bool {
         return false;
     }
     let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
-    record_len >= 2 && matches!(payload[6], 42 | 45 | 46 | 48)
+    // Запись должна быть целиком в этом сегменте: первый фрагмент
+    // разрезанной записи не должен выглядеть certificate alert.
+    record_len >= 2
+        && payload.len() >= TLS_RECORD_HEADER_LEN + record_len
+        && matches!(payload[6], 42 | 45 | 46 | 48)
 }
 
 /// Проверяет начало TLS-записи с handshake-сообщением ServerHello.
