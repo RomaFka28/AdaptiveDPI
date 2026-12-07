@@ -64,11 +64,13 @@ impl Verdict {
 /// Происхождение RST после ClientHello.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RstOrigin {
-    /// TTL не совпал с серверным.
+    /// Инжектор ближе к клиенту минимум на пять хопов.
     Injector,
-    /// TTL совпал с серверным (или fake долетел до сервера).
+    /// Совпадает с серверным путём (или fake долетел до сервера).
     Server,
-    /// Серверный TTL неизвестен.
+    /// TTL ровно равен начальному: локальная инъекция (AV/firewall/WFP/service).
+    Local,
+    /// Уверенной оценки нет.
     Unknown,
 }
 
@@ -116,6 +118,15 @@ impl ConnEvidence {
             verdict: None,
             last_seen: now,
         }
+    }
+
+    /// Возвращает true, когда у потока есть SYN-ACK и TLS-вердикт допустим.
+    ///
+    /// Поток без наблюдённого SYN-ACK (служба стартовала при живых
+    /// соединениях) даёт исходы только в `detect.*`, не в TlsFailing.
+    #[must_use]
+    pub const fn can_fail_tls(&self) -> bool {
+        self.synack_seen
     }
 
     /// Учитывает серверные байты; возвращает Healthy при пересечении порога.
@@ -231,7 +242,7 @@ impl StrategyEvidence {
     pub fn note_rst(&mut self, port: u16, origin: RstOrigin, now: Duration) -> Option<Verdict> {
         match origin {
             RstOrigin::Injector => self.record_failure(port, Verdict::InjectedReset, now),
-            RstOrigin::Server | RstOrigin::Unknown => None,
+            RstOrigin::Server | RstOrigin::Local | RstOrigin::Unknown => None,
         }
     }
 
@@ -559,17 +570,36 @@ pub const DEFAULT_CONN_TTL: Duration = Duration::from_secs(600);
 /// Максимум потоков на один endpoint.
 pub const DEFAULT_CONNS_PER_ENDPOINT: usize = 8;
 
-/// Минимальная разница TTL, при которой RST считается инжектором.
-///
-/// Меньшая разница не позволяет уверенно отделить инжектор от сервера:
-/// такой RST даёт `unknown`, а не `injector`.
-pub const INJECTOR_TTL_MARGIN: u8 = 5;
+/// Минимальный отрыв инжектора по хопам, чтобы считать его уверенным.
+pub const INJECTOR_HOPS_MARGIN: u8 = 5;
 
-/// Классифицирует происхождение входящего RST по TTL.
+/// Разумная граница числа хопов.
+pub const MAX_HOPS: u8 = 32;
+
+/// Начальные TTL семейств, по которым нормализуются наблюдения.
+const INITIAL_TTLS: [u8; 3] = [64, 128, 255];
+
+/// Переводит наблюдённый TTL в число хопов.
 ///
-/// Серверный TTL берётся из SYN-ACK. Совпадение — сервер; RST заметно
-/// «ближе» (TTL выше минимум на [`INJECTOR_TTL_MARGIN`]) — инжектор; иначе
-/// `unknown`: один неизвестный RST не даёт `InjectedReset`.
+/// Берётся **наименьший** начальный TTL не меньше наблюдённого (64/128/255),
+/// поэтому 120 и 55 относятся к разным семействам. Ноль хопов означает, что
+/// пакет не проходил маршрутизаторов (локальная инъекция), а не инжектор на
+/// дистанции. Значения вне 255 или с более чем [`MAX_HOPS`] хопами не
+/// оцениваются.
+#[must_use]
+pub fn hops_from_ttl(ttl: u8) -> Option<u8> {
+    let initial = INITIAL_TTLS.into_iter().find(|initial| *initial >= ttl)?;
+    let hops = initial - ttl;
+    (hops <= MAX_HOPS).then_some(hops)
+}
+
+/// Классифицирует происхождение входящего RST по хопам.
+///
+/// Сырые TTL сравнивать нельзя: сервер с init 64 и инжектор с init 128 дают
+/// ложный «инжектор» по разнице TTL. Серверные хопы берутся из SYN-ACK:
+/// совпадение TTL — `server`; ноль хопов — `local`; инжектор только если он
+/// **ближе** к клиенту минимум на [`INJECTOR_HOPS_MARGIN`] хопов. Иначе
+/// `unknown`, и один такой RST не даёт `InjectedReset`.
 #[must_use]
 pub fn classify_rst_origin(server_ttl: Option<u8>, rst_ttl: u8) -> RstOrigin {
     let Some(server_ttl) = server_ttl else {
@@ -578,10 +608,20 @@ pub fn classify_rst_origin(server_ttl: Option<u8>, rst_ttl: u8) -> RstOrigin {
     if rst_ttl == server_ttl {
         return RstOrigin::Server;
     }
-    if rst_ttl >= server_ttl.saturating_add(INJECTOR_TTL_MARGIN) {
-        return RstOrigin::Injector;
+    let Some(server_hops) = hops_from_ttl(server_ttl) else {
+        return RstOrigin::Unknown;
+    };
+    let Some(injector_hops) = hops_from_ttl(rst_ttl) else {
+        return RstOrigin::Unknown;
+    };
+    if injector_hops == 0 {
+        return RstOrigin::Local;
     }
-    RstOrigin::Unknown
+    if injector_hops.saturating_add(INJECTOR_HOPS_MARGIN) <= server_hops {
+        RstOrigin::Injector
+    } else {
+        RstOrigin::Unknown
+    }
 }
 
 /// Ограниченная таблица свидетельств соединений по 4-tuple.
@@ -884,11 +924,19 @@ mod tests {
     }
 
     #[test]
-    fn rst_origin_needs_a_confident_ttl_gap() {
-        assert_eq!(classify_rst_origin(Some(59), 64), RstOrigin::Injector);
-        assert_eq!(classify_rst_origin(Some(60), 64), RstOrigin::Unknown);
+    fn rst_origin_compares_hops_not_raw_ttl() {
+        // Сервер Linux init 64 (47 -> 17 хопов), инжектор init 128 (120 -> 8).
+        assert_eq!(classify_rst_origin(Some(47), 120), RstOrigin::Injector);
+        // Сервер init 128 (110 -> 18), инжектор init 64 (55 -> 9).
+        assert_eq!(classify_rst_origin(Some(110), 55), RstOrigin::Injector);
+        // Тот же init 64: 120 выглядит «дальше», это не инжектор.
+        assert_eq!(classify_rst_origin(Some(59), 120), RstOrigin::Unknown);
         assert_eq!(classify_rst_origin(Some(59), 59), RstOrigin::Server);
+        // Ровно начальный TTL — локальная инъекция, не инжектор на дистанции.
+        assert_eq!(classify_rst_origin(Some(59), 64), RstOrigin::Local);
         assert_eq!(classify_rst_origin(None, 64), RstOrigin::Unknown);
+        assert_eq!(hops_from_ttl(47), Some(17));
+        assert_eq!(hops_from_ttl(120), Some(8));
     }
 
     #[test]
@@ -972,6 +1020,30 @@ mod tests {
         assert!(table.get_for_event(flow(40_220), true).is_none());
         assert_eq!(table.late_events(), 1);
         assert!(table.get_mut(flow(40_220)).is_none());
+    }
+    #[test]
+    fn client_upload_does_not_make_a_stalled_download_healthy() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_300, Duration::ZERO);
+        conn.synack_seen = true;
+        conn.server_hello = true;
+        conn.client_payload = true;
+        // 40 КиБ ушли от клиента, но сервер отдал только 2 КиБ.
+        assert_eq!(conn.add_bytes(2 * 1024, Duration::from_secs(1)), None);
+        assert_eq!(conn.verdict, None);
+    }
+
+    #[test]
+    fn a_fin_before_server_hello_is_not_a_close() {
+        let mut conn = ConnEvidence::new(strategy("tls_split"), 40_301, Duration::ZERO);
+        conn.synack_seen = true;
+        conn.client_payload = true;
+        assert_eq!(conn.close_by_fin(Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn a_flow_without_synack_cannot_produce_tls_failures() {
+        let conn = ConnEvidence::new(strategy("tls_split"), 40_302, Duration::ZERO);
+        assert!(!conn.can_fail_tls());
     }
     #[test]
     fn a_latched_negative_survives_a_fresh_healthy() {

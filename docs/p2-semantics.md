@@ -45,11 +45,21 @@ ServerHello, и после. Вердикт per-host, порог как у TlsFai
 Post-hello injector-RST с данными дополнительно учитывается в
 Throttled-анализе.
 
-`rst_origin` считается из TTL SYN-ACK: совпадение — `server`; RST выше
-серверного минимум на **5 хопов** — `injector`; иначе (разница меньше 5 или
-серверный TTL неизвестен) — `unknown`. `unknown` не форсируется в инжектор и
-не даёт вердикта: нужны два **уверенных** `injector`-RST; один unknown и один
+`rst_origin` сравнивает **хопы, не сырые TTL**: наблюдённый TTL
+нормализуется по наименьшему начальному из {64, 128, 255}, не меньшему
+наблюдённого; хопы = initial − ttl, с sanity-границей 32. Сырое сравнение
+ошибочно: сервер init 64 (TTL 47, 17 хопов) и инжектор init 128 (TTL 120,
+8 хопов) дают «TTL выше», хотя инжектор **ближе**.
+
+Правило: равный TTL — `server`; ноль хопов — `local` (локальная инъекция:
+AV, firewall, WFP, сама служба), не инжектор; `injector` только если
+`injector_hops + 5 ≤ server_hops`; иначе `unknown`. `unknown` и `local` не
+дают вердикта: нужны два **уверенных** `injector`-RST; один unknown и один
 injector вердикта не дают. `server` идёт в TlsFailing.
+
+Собственные пакеты службы (WinDivert impostor/loopback marks) исключаются из
+классификации: иначе её же RST на abort-пути обвинит стратегию. Fake-копии и
+сегменты сплита генерируются sink'ом и в `process()` не попадают.
 
 `rst_origin` считается в P2 из TTL: `server_ttl` известен и TTL RST отличается →
 `injector`; совпал → `server`; `server_ttl` неизвестен → `unknown`.
@@ -163,12 +173,23 @@ StrategyEvidence ≈2.6 МиБ, TcpAttempt ≈0.5 МиБ, SniEvidence ≈1.3 М�
   `src_port`), `ServerHello`, `Alert`, `Reset {flow,ttl}`, `Timeout {flow,key}`,
   `Retransmit`, `AppBytes`. Новых полей в них не добавляем.
 - P2 добавляет:
-  - `ClientPayload { flow }` — первый исходящий payload (переход
-    `FlowTable::has_payload` false→true);
-  - `ClientCloseFin { flow }` — FIN клиента после ServerHello;
-  - существующий `ClientAbort` остаётся для RST и для FIN до ServerHello;
+  - `ClientPayload { flow }` — первый **клиентский app-data после
+    ServerHello**. ClientHello app-data не является; fake-копии и сегменты
+    сплита генерирует служба, в `process()` они не попадают. Иначе flow без
+    единого клиентского байта получил бы `timeout_after_payload` и ложный
+    Throttled;
+  - `ClientCloseFin { flow }` — FIN клиента после ServerHello. FIN до
+    ServerHello (Happy Eyeballs отменяет проигравшую попытку) — abort без
+    свидетельств; outbound RST — `ClientAbort` независимо от TTL,
+    `rst_origin` считается только для входящих;
 - `rst_origin` и `client_payload` P2 вычисляет сам из TTL и `FlowTable`;
   `Timeout` несёт `flow`, по которому P2 находит `ConnEvidence` и стратегию.
+- `bytes` в evidence — только server→client после hello. Upload (голос,
+  файлы) не должен проталкивать заглохший download за 32 КиБ: 40 КиБ от
+  клиента + 2 КиБ от сервера при stall — не Healthy, а кандидат в Throttled.
+- Поток без наблюдённого SYN/SYN-ACK (служба стартовала при живых соединениях
+  браузера) даёт исходы только в `detect.*`: ни TlsFailing, ни TcpFailing из
+  него не строятся.
 
 ## Выбор и память
 
