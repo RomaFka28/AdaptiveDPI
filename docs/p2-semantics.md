@@ -1,131 +1,139 @@
 # P2: семантика вердиктов и памяти
 
-Согласовано с владельцем 2026-12-07. Код P2 пишется только под эти правила;
-каждое правило имеет фикстуру на harness P1. Раздел «Модель данных P2»
-перечисляет, что добавляется в ledger P1, чтобы каждое правило было вычислимо.
+Согласовано с владельцем 2026-12-07, с правками: Healthy по пересечению
+порога, разделение FIN/RST, ConnEvidence на поток, fingerprint с
+`PROFILE_VERSION`. Код P2 пишется только под эти правила. Порядок работы —
+в конце документа.
 
 ## Ключи
 
-- `RuleKey` — **точный хост** (SNI или HTTP Host), не суффиксный шаблон.
-  Суффиксное правило только поставляет кандидатов. `(правило, IP)` =
-  `(конкретный хост, IP)`; `video.*` и `static.*` на одном адресе не склеиваются.
-- `RuleKey::Ipv4` (CIDR) не имеет SNI: TLS-свидетельства для него **не
-  используются** (P2 фильтрует их при чтении). Для CIDR остаётся только
-  TCP-уровень: SYN/SYN-ACK/connect-RST на адрес.
+- `RuleKey` — точный хост (SNI или HTTP Host), не суффиксный шаблон; суффиксное
+  правило только поставляет кандидатов. `(правило, IP)` = `(хост, IP)`.
+- `RuleKey::Ipv4` (CIDR): TLS-свидетельства не используются, только TCP-уровень.
 - `TcpFailing` и `Intercepted` — свойства IP. `TlsFailing`, `InjectedReset`,
-  `Throttled`, `Healthy` — свойства `(правило, IP, стратегия)`.
-- TCP-фаза адреса хранится отдельно от endpoint (P1) и в endpoint не пишется.
-  `TcpFailing` вычисляется в момент решения и глушит смену для всех доменов на
-  адресе.
+  `Throttled`, `Healthy` — свойства `(хост, IP, стратегия)`.
+- TCP-уровень хранится отдельно от endpoint и в endpoint не пишется.
 
-## Вердикты
+## Уровни и правила
 
 ### Healthy
-Одно **завершённое соединение** `(правило, IP, стратегия)`:
-`ServerHello` + одно из:
-- байты этого соединения после hello ≥ 32 КиБ (порог выше колена троттлинга
-  TSPU ~16–20 КиБ), или
-- чистое завершение: клиент закрыл поток (FIN/RST после ServerHello) без
-  injector-RST и alert.
+Свидетельство на соединение (поток), выдаётся один раз и не отзывается:
+- при **пересечении ≥32 КиБ** серверных байт этого потока (порог выше колена
+  троттлинга TSPU ~16–20 КиБ);
+- либо при clean close: клиент закрыл поток **FIN** (не RST), был
+  `client_payload`, серверных байт > 0, нет alert и `rst_origin != injector`.
 
-`ServerHello` без данных — не `Healthy`. «Завершённое соединение» — это
-`ConnEvidence`, которое финализируется при новом Hello с другой стратегией,
-при исходе, при clean close или при prune. Байты считаются по P1 (без dedup
-по seq): порог с запасом, допустимый false-negative.
+Требуются `synack_seen` и `server_hello` этого потока. `ServerHello` без данных
+Healthy не даёт. Спекулятивный preconnect (ноль байтов) — не Healthy. Поздний
+FIN/RST уже выданный Healthy не стирает.
 
 ### TlsFailing
-Только соединения с наблюдённым SYN-ACK (иначе это TCP-вина). В окне 10 мин:
-≥2 завершённых соединения текущей стратегии на `(правило, IP)` с ≥2 разными
-source port; ни одного `Healthy`; есть RST с `rst_origin=server` или таймаут
-после hello. Client abort снимает ожидание и pin без вердикта. Молчание и
-IPv6 — не свидетельства.
+Только потоки с `synack_seen` (иначе TCP-вина). В скользящем окне 10 мин:
+≥2 потока с ≥2 разными source port, у которых нет `server_hello` и есть
+server-origin RST или timeout; ни одного Healthy этой стратегии в окне.
+Client abort снимает ожидание/pin без вердикта. Молчание и IPv6 — не
+свидетельства.
 
 ### InjectedReset
-Только при уверенной оценке `injector_ttl`:
-- `server_ttl` известен и TTL RST **отличается** от него → `injector`;
-- TTL RST совпал с `server_ttl` → `server` (настоящий отказ сервера либо fake
-  долетел до сервера — важнейший сигнал P3);
-- `server_ttl` неизвестен → `unknown`, вердикта нет.
+RST с `rst_origin = injector`. Порог как у TlsFailing: ≥2 потока и ≥2 разных
+source port в окне 10 мин — один пакет не банит стратегию. `server_origin` идёт
+в TlsFailing; `unknown` вердикта не даёт.
 
-Evidence: `rst_origin = injector | server | unknown`. `server` идёт в
-свидетельства `TlsFailing`; `injector` — в `InjectedReset`; `unknown` не даёт
-вердикта.
+`rst_origin` считается в P2 из TTL: `server_ttl` известен и TTL RST отличается →
+`injector`; совпал → `server`; `server_ttl` неизвестен → `unknown`.
 
 ### Throttled
-Только позитивное свидетельство stall на завершённом соединении:
-`timeout_after_payload` (таймаут после того, как клиент отправил payload) или
-исчерпание ретрансмиссий, при байтах этого соединения < 32 КиБ. Никогда не
-выводится из отсутствия байтов. В окне 10 мин: ≥2 соединения и ≥2 source port;
-одиночный stall — не вердикт.
+Только позитивное свидетельство stall: `timeout_after_payload` или исчерпание
+ретрансмиссий при байтах потока < 32 КиБ. В окне 10 мин: ≥2 потока и ≥2 разных
+source port. Никогда не выводится из отсутствия байтов.
+
+Один поток даёт только один тип негативного свидетельства: Throttled и
+TlsFailing взаимоисключающи (первый выданный вердикт фиксируется).
 
 ### TcpFailing
-Корреляция по адресу, не счётчик:
-- connect-RST учитывается только если в `TcpAttempt` был SYN на том же
-  4-tuple, SYN-ACK не наблюдался, а RST пришёл в пределах 10 мин;
-- blackhole = `TcpAttempt` исчерпал SYN-ретрансмиссии (≥3 SYN с одним seq или
-  ≥12 с без SYN-ACK) — учитывается как отказ.
+Считается по `TcpAttempt` и доле от SYN-попыток адреса в окне 10 мин:
+- `TcpAttempt` — исходящий SYN на 4-tuple: `syn_seq`, `syn_count`, `first_syn`,
+  `last_syn`, `synack_at`, `connect_rst_at`.
+- connect-RST учитывается только если у попытки был SYN, нет `synack_at` и RST
+  пришёл в пределах TTL попытки.
+- blackhole: `syn_count ≥ 3` с тем же seq или ≥12 с без SYN-ACK.
+- `attempts` — все попытки с `first_syn` в окне (включая ретрансмиссии одного
+  seq как одну попытку). `TcpFailing` = `failures / attempts ≥ 0.5` при
+  `attempts ≥ 4`.
 
-Порог — **доля** от SYN-попыток адреса в окне: `correlated / attempts ≥ 0.5`
-при `attempts ≥ 4`. Поздний RST после `flow_ttl` не имеет коррелированного
-`TcpAttempt` и в числитель не входит.
+RST после `flow_ttl` без коррелированного SYN не имеет `TcpAttempt` и в
+числитель не входит. `TcpFailing` вычисляется при решении, глушит смену для
+всех доменов на адресе и в endpoint не записывается. `TcpPhaseHealth` (P1,
+60 с) остаётся только для отображения и в пороги не входит.
 
 ### Intercepted
-Свойство IP: ≥4 **разных SNI** на адрес в окне 10 мин, у всех RST/alert и ни
-одного ServerHello. Считается по `sni_set` адреса (ограничен 8 хостами).
+Свойство IP: ≥4 разных хоста в `sni_set` за 10 мин, у каждого
+`injector_failure` (injector-RST или alert) и ни одного `server_hello`.
+`server`-origin на нескольких субдоменах — outage сервера, не перехват.
 При срабатывании обучение доменов на адресе приостанавливается.
 
-## Модель данных P2 (добавляется в ledger)
+## Модель данных P2
 
 ### Per-IP
-- `TcpAttempt` по 4-tuple (bounded 4096, TTL 10 мин):
-  `syn_seq, syn_count, first_syn, synack_at, rst_at, blackhole`.
-  Удаляется после SYN-ACK, connect-RST или payload; ретрансмиссия SYN с тем
-  же seq увеличивает `syn_count`, новый seq начинает попытку.
-- `sni_set`: ограниченный набор (≤8) конкретных хостов, увиденных на Hello;
-  TTL 10 мин; для `Intercepted`.
-- `TcpPhaseHealth` (P1): SYN/SYN-ACK/connect-RST в тумблинговом окне 60 с.
+- `TcpAttempt`: ключ — FlowKey (клиентский 4-tuple). Поля выше. Запись живёт
+  10 мин и после SYN-ACK/RST **не удаляется** (нужна как знаменатель), только
+  помечается завершённой; вытеснение — сначала завершённые, затем старейшие.
+  Лимиты: ≤128 на IP, ≤8192 глобально (≈0.5 МиБ).
+- `SniEvidence`: хост → `{first_seen, injector_failure, server_hello}`;
+  ≤8 хостов на IP, TTL 10 мин (≈1.3 МиБ на 4096 IP).
 
 ### Per-endpoint `(хост, IP)`
-- `current: Option<ConnEvidence>` — незавершённое соединение:
-  `strategy, src_port, hello_at, bytes, packets, client_payload, rst_origin`.
-  Новый Hello с другой стратегией/потоком финализирует предыдущее как
-  `Unknown` (если исход не пришёл), тот же поток — обновляет.
-- `strategies: HashMap<StrategyId, StrategyEvidence>` (≤8):
-  `ok, fail_rst_server, fail_timeout, fail_timeout_after_payload, fail_retransmit,
-  alert, abort, clean_close, bytes, packets, ports (≤4), window_start, last_seen`.
-  Счётчики окна 10 мин (тумблинговые); `ports` — до 4 разных портов.
-- `last_rst_origin`, `last_verdict` — только для status/доказательств.
+- `ConnEvidence` **на поток**, ключ — FlowKey: `strategy` (зафиксирована на
+  Hello), `src_port`, `synack_seen`, `server_hello`, `bytes`, `packets`,
+  `client_payload`, `alert`, `rst_origin`, `verdict`, `issued_at`, `last_seen`.
+  ≤8 потоков на endpoint, TTL 10 мин после `last_seen`. Старый поток после
+  смены стратегии продолжает атрибутироваться своей стратегии.
+- `StrategyEvidence`: `last_healthy_at`, `fail_ports` (≤4 записей
+  `port → last_fail_at`, скользящее окно 10 мин), `last_fail_kind`,
+  `verdict`, `banned_until`, `ban_reason`. Счётчики не тумблерные: хранятся
+  timestamp'ы последних провалов на порт, окно скользящее.
+- `last_verdict` — только для status.
 
-### События, которых не хватает P1
-- `ClientClose { flow }` — FIN/RST клиента после ServerHello (не abort).
-- `ClientPayload { flow }` — первый исходящий payload (для timeout-after-payload).
-- `SynAck` уже есть; `ConnectReset` несёт 4-tuple для `TcpAttempt`.
-- `Reset` дополняется вычисленным `rst_origin`.
-- `Hello` дополняется `src_port` (для ≥2 портов).
-- `Timeout` несёт `client_payload: bool` и стратегию.
+Вердикт выдаётся при появлении нового свидетельства и **защёлкивается** до
+TTL 1 ч; на каждом событии не пересчитывается. Healthy может быть вытеснен
+только более свежим негативным вердиктом.
+
+Бюджет памяти P2 (худший случай, 4096 endpoints): ConnEvidence ≈3.1 МиБ,
+StrategyEvidence ≈2.6 МиБ, TcpAttempt ≈0.5 МиБ, SniEvidence ≈1.3 МиБ; всего
+≈8 МиБ. Лимиты проверяются тестом.
+
+### События
+- P1 уже даёт `SynAck {flow,ttl}`, `Hello {flow,key,strategy}` (FlowKey содержит
+  `src_port`), `ServerHello`, `Alert`, `Reset {flow,ttl}`, `Timeout {flow,key}`,
+  `Retransmit`, `AppBytes`. Новых полей в них не добавляем.
+- P2 добавляет:
+  - `ClientPayload { flow }` — первый исходящий payload (переход
+    `FlowTable::has_payload` false→true);
+  - `ClientCloseFin { flow }` — FIN клиента после ServerHello;
+  - существующий `ClientAbort` остаётся для RST и для FIN до ServerHello;
+- `rst_origin` и `client_payload` P2 вычисляет сам из TTL и `FlowTable`;
+  `Timeout` несёт `flow`, по которому P2 находит `ConnEvidence` и стратегию.
 
 ## Выбор и память
 
 Приоритет: конфиг > свежий вердикт > ранг 24 ч > порядок конфига.
-Hard-pin = правило с **единственным** кандидатом: свежий вердикт не может
-выбрать стратегию вне `strategy_candidates`, а при одном кандидате смена
-невозможна.
+Hard-pin = правило с единственным кандидатом: смена невозможна, свежий вердикт
+не выбирает стратегию вне `strategy_candidates`. Per-rule opt-out от learning —
+в схему P4, не в P2.
 
-- Свежий негативный вердикт `(домен, IP, стратегия)` запрещает выбор этой
-  стратегии на TTL 1 ч — анти-осцилляция; ранг не воскрешает стратегию со
-  свежим провалом. Для IP-вердиктов (`TcpFailing`, `Intercepted`) запрет
-  стратегии не создаётся: они глушат смену, но не блокируют конкретную
-  стратегию.
+- Негативный вердикт `(хост, IP, стратегия)` банит стратегию на TTL 1 ч —
+  анти-осцилляция; ранг не воскрешает. IP-вердикты стратегию не банят, только
+  глушат смену.
 - `learned-state.json` в `%ProgramData%\AdaptiveDPI`: атомарная замена,
-  единственный писатель (служба), debounce 30–60 с, flush на stop.
-  CLI только читает; второй инстанс не затирает файл.
-- `config_fingerprint` (FNV-1a от трёх конфиг-файлов) вводится в P2; mismatch →
-  записи грузятся как stale priors, мгновенное применение запрещено до свежих
-  пассивных свидетельств. P3 бампает fingerprint сменой профиля fake — путь
-  покрывается тестом в P2.
-- Окна — на монотонных часах. Persisted timestamp из будущего (> skew 5 мин)
-  выбрасывается; timestamp из прошлого старше TTL — stale.
-- Prune до лимитов P1 при сохранении.
+  единственный писатель (служба), debounce 30–60 с, flush на stop. CLI только
+  читает; второй инстанс не затирает.
+- `config_fingerprint` = FNV-1a(байты трёх конфигов + `PROFILE_VERSION`).
+  `PROFILE_VERSION` — константа кода, бампается при любом изменении поведения
+  стратегии. Mismatch → stale priors, мгновенное применение запрещено до
+  свежих пассивных свидетельств. Тест «смена PROFILE_VERSION → stale priors» —
+  в P2.
+- Часы: окна монотонные; persisted timestamp из будущего (>5 мин) выбрасывается;
+  из прошлого старше TTL — stale. Prune до лимитов P1 при сохранении.
 
 ## Shadow-режим
 
@@ -134,16 +142,17 @@ Hard-pin = правило с **единственным** кандидатом: 
 бюджета. Это измеримая приёмка «ложных смен не больше, чем сейчас» и baseline
 для soak P4.
 
-## Replay-корпуса
+## Порядок работы (гейт на каждом шаге)
 
-- A↔B: A провалилась → B провалилась → селекция не возвращает A до истечения
-  вердикта; бюджет 6/ч и cooldown 60 с соблюдаются даже при давлении evidence.
-- По типу: RST(server/injector/unknown), timeout, троттлинг, blackhole,
-  captive, clean close.
-- Каждое известное ограничение P1 — отдельная фикстура: правила должны быть
-  робастны к реальной (неидеальной) атрибуции, а не к идеализированным событиям.
+1. **Модель и события.** ConnEvidence/StrategyEvidence/TcpAttempt/SniEvidence,
+   ClientPayload/ClientCloseFin, фикстуры на каждое ограничение P1. Без
+   решений — только данные и тесты.
+2. **Движок вердиктов.** Все правила выше + корпуса RST/server/injector/unknown,
+   timeout, троттлинг, blackhole, captive, clean close. A↔B ещё нет.
+3. **Shadow-селекция.** Would-switch в лог/status, корпус A↔B, бюджеты 6/ч и
+   cooldown 60 с, проверка «не возвращает A».
+4. **Персистентность.** `learned-state.json`: round-trip, битый JSON, часы
+   назад/вперёд, второй инстанс, fingerprint/`PROFILE_VERSION`, prune.
 
-## Не трогать в P2
-
-Extras-мьютекс `detect.*` и линейное вытеснение подсказок/фаз — soak P4
-покажет, нужны ли изменения.
+Тесты пишутся вместе с шагом, а не после персистентности. Каждый шаг — свой
+коммит и Hy4→DeepSeek.
