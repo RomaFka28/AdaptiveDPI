@@ -437,6 +437,27 @@ impl DomainState {
         probe_settled
     }
 
+    /// Учитывает handshake-исход только в breaker'е стратегии.
+    ///
+    /// Пассивный failover работает при выключенном auto_switch: ему нужен
+    /// сигнал отказа breaker'а, но не адаптивная история. Оценки (attempts,
+    /// EWMA, Wilson) и глобальный breaker не трогаются, поэтому позднее
+    /// включение auto_switch не стартует с исходов, которых оно бы не видело.
+    /// Возвращает true, если кандидат известен и его breaker учёл исход.
+    pub(crate) fn observe_breaker_only(
+        &mut self,
+        strategy: &StrategyId,
+        outcome: AttemptOutcome,
+        now: Duration,
+    ) -> bool {
+        if !self.breakers.contains_key(strategy) {
+            return false;
+        }
+        let _ = self.update_breaker(strategy, outcome, now);
+        self.touch(now);
+        true
+    }
+
     fn update_breaker(
         &mut self,
         strategy: &StrategyId,
@@ -546,25 +567,30 @@ impl DomainState {
     /// заблокированной текущей стратегии.
     ///
     /// Порядок — конфигурационный, без сравнения оценок: пассивный failover не
-    /// выбирает лучшего, а берёт первого незаблокированного. Кандидат с
-    /// идущей half-open пробой пропускается: иначе Apply обошёл бы single-flight
-    /// и оставил бы пробу без владельца. Свежесть breaker'а здесь не
-    /// переводится в HalfOpen: blocks/ready уже учитывают время.
+    /// выбирает лучшего, а берёт первого действительно здорового. Breaker
+    /// кандидата обновляется по времени явно: истёкший Open становится
+    /// HalfOpen, а истёкшая проба — снова Open. HalfOpen не выбирается, даже
+    /// если проба ещё не выдана: иначе несколько новых потоков применили бы
+    /// одну стратегию без single-flight и без бюджета проб. Пассивный путь не
+    /// повышает half-open кандидата и не расходует probe budget.
     fn passive_failover_candidate(
-        &self,
+        &mut self,
         candidates: &[StrategyId],
         now: Duration,
     ) -> Option<StrategyId> {
-        candidates
-            .iter()
-            .find(|candidate| {
-                self.current.as_ref() != Some(*candidate)
-                    && self
-                        .breakers
-                        .get(*candidate)
-                        .is_some_and(|breaker| !breaker.state().blocks(now) && breaker.ready(now))
-            })
-            .cloned()
+        for candidate in candidates {
+            if self.current.as_ref() == Some(candidate) {
+                continue;
+            }
+            let Some(breaker) = self.breakers.get_mut(candidate) else {
+                continue;
+            };
+            breaker.refresh(now);
+            if breaker.state() == CircuitBreaker::Closed {
+                return Some(candidate.clone());
+            }
+        }
+        None
     }
 
     /// Возвращает решение вместе с режимом пробы.

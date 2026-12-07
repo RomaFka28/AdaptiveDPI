@@ -1868,6 +1868,202 @@ fn passive_failover_switches_to_the_next_candidate_when_the_breaker_opens() {
 }
 
 #[test]
+fn passive_failover_updates_only_the_breaker_not_scores_or_the_global_breaker() {
+    let first_domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let second_domain = DomainName::parse("other.example").unwrap();
+    let policy = SelectionPolicy {
+        passive_failover: true,
+        ..SelectionPolicy::default()
+    };
+    let current = StrategyId::new("a");
+    let candidate = StrategyId::new("b");
+    let mut rules = candidates(&first_domain, &["a", "b"]);
+    rules.insert(
+        second_domain.clone(),
+        vec![current.clone(), candidate.clone()],
+    );
+    let mut controller = SelectorController::new(policy, rules);
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_701,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&first_domain), Duration::ZERO),
+        Decision::Apply(current.clone())
+    );
+    let other = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_702,
+    ));
+    assert_eq!(
+        controller.decide_at(&other, Some(&second_domain), Duration::ZERO),
+        Decision::Apply(current.clone())
+    );
+
+    // Twelve passive failures are enough to open the global breaker in the
+    // adaptive path. Passive-only recording must leave it closed: the global
+    // breaker is a diffuse-degradation signal, not a per-domain failover count.
+    let failing = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_703,
+    ));
+    for second in 1..=12_u64 {
+        controller.record_outcome(
+            &failing,
+            &first_domain,
+            &current,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+
+    let state = controller
+        .domain_state(&first_domain)
+        .expect("first domain state");
+    assert_eq!(
+        state.score(&current).expect("score").attempts(),
+        0,
+        "passive failover must not pre-load adaptive history"
+    );
+    assert_eq!(state.score(&current).expect("score").successes(), 0);
+    assert_eq!(
+        state.breaker(&current).expect("breaker").state(),
+        CircuitBreaker::Open(Duration::from_secs(63)),
+        "the breaker still receives the failure signal"
+    );
+    assert_eq!(
+        controller.global_breaker().state(),
+        CircuitBreaker::Closed,
+        "passive outcomes must not feed the global breaker"
+    );
+
+    let failover = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 4),
+        51_704,
+    ));
+    assert_eq!(
+        controller.decide_at(&failover, Some(&first_domain), Duration::from_secs(13)),
+        Decision::Apply(candidate.clone()),
+        "failover still works with scores untouched"
+    );
+    let unaffected = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 5),
+        51_705,
+    ));
+    assert_eq!(
+        controller.decide_at(&unaffected, Some(&second_domain), Duration::from_secs(13)),
+        Decision::Apply(current.clone()),
+        "another domain is unaffected by passive failures"
+    );
+
+    let success = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 6),
+        51_706,
+    ));
+    controller.record_outcome(
+        &success,
+        &first_domain,
+        &candidate,
+        HandshakeOutcome::Success,
+        Duration::from_millis(1),
+        Duration::from_secs(14),
+    );
+    let state = controller
+        .domain_state(&first_domain)
+        .expect("first domain state");
+    assert_eq!(
+        state.score(&candidate).expect("score").attempts(),
+        0,
+        "passive successes must not change the adaptive score either"
+    );
+    assert_eq!(state.switches(), 1);
+    assert_eq!(
+        state.last_switch_reason(),
+        Some(SwitchReason::BreakerFailover)
+    );
+}
+
+#[test]
+fn passive_failover_rejects_a_half_open_candidate() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let policy = SelectionPolicy {
+        passive_failover: true,
+        ..SelectionPolicy::default()
+    };
+    let current = StrategyId::new("a");
+    let candidate = StrategyId::new("b");
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a", "b"]));
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_711,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(current.clone())
+    );
+
+    // The candidate cools down first (t=63s); the current strategy opens later
+    // (t=72s), so at t=64s only the candidate is past its cooldown.
+    let failing_candidate = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_712,
+    ));
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &failing_candidate,
+            &domain,
+            &candidate,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    let failing_current = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_713,
+    ));
+    for second in 10..=12_u64 {
+        controller.record_outcome(
+            &failing_current,
+            &domain,
+            &current,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+
+    let blocked = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 4),
+        51_714,
+    ));
+    assert_eq!(
+        controller.decide_at(&blocked, Some(&domain), Duration::from_secs(64)),
+        Decision::Direct,
+        "a half-open candidate is not promoted by passive failover"
+    );
+    let state = controller.domain_state(&domain).expect("domain state");
+    assert_eq!(
+        state
+            .breaker(&candidate)
+            .expect("candidate breaker")
+            .state(),
+        CircuitBreaker::HalfOpen,
+        "the candidate cooled down, but without a probe token it must not be applied"
+    );
+    assert_eq!(state.current(), Some(&current));
+    assert_eq!(state.switches(), 0);
+    assert_eq!(
+        state.probe_attempts(Duration::from_secs(64)),
+        0,
+        "the candidate check must not consume the probe budget"
+    );
+}
+
+#[test]
 fn passive_failover_stays_direct_when_every_candidate_is_blocked() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let policy = SelectionPolicy {

@@ -1247,6 +1247,38 @@ impl Selector {
         }
     }
 
+    /// Учитывает handshake-исход только как сигнал breaker'а домена.
+    ///
+    /// Пассивный failover работает при выключенном auto_switch и не является
+    /// адаптацией: он не пополняет StrategyScore (attempts, EWMA, Wilson) и не
+    /// кормит глобальный breaker. Глобальная деградация остаётся сигналом
+    /// адаптивного пути и проб; иначе 12 отказов одного домена закрывали бы
+    /// все домены в direct ровно во время массовых handshake-сбоев. Обновляется
+    /// только breaker известного кандидата; статус публикуется, потому что
+    /// открытие breaker'а меняет карантин и следующее решение.
+    pub(crate) fn record_breaker_outcome(
+        &mut self,
+        key: &RuleKey,
+        strategy: &StrategyId,
+        outcome: HandshakeOutcome,
+        now: Duration,
+    ) {
+        let before_status = self.status_marker(key, self.last_now);
+        self.last_now = self.last_now.max(now);
+        let attempt = if outcome.is_success() {
+            AttemptOutcome::Success
+        } else {
+            AttemptOutcome::Failure
+        };
+        let updated = self
+            .domains
+            .get_mut(key)
+            .is_some_and(|state| state.observe_breaker_only(strategy, attempt, now));
+        if updated || self.take_due_status_event() || self.status_changed(key, &before_status) {
+            self.bump_status_generation();
+        }
+    }
+
     fn record_failure_internal(
         &mut self,
         key: &RuleKey,
@@ -1638,16 +1670,11 @@ impl SelectorController {
         Some(IpFlowDecision::new(ip, decision))
     }
 
-    /// Возвращает true, когда handshake-исходы должны попасть в селектор.
+    /// Возвращает true, когда включён пассивный failover без адаптации.
     ///
-    /// auto_switch остаётся явным административным гейтом адаптации.
-    /// Пассивный failover — отдельный opt-in: ему нужен тот же сигнал отказа
-    /// для breaker'а, но он не включает адаптивный выбор, потому что решения
-    /// принимает stable_decision.
-    fn records_outcomes(&self) -> bool {
-        if self.auto_switch() {
-            return true;
-        }
+    /// Вызывается только после проверки auto_switch: адаптивный путь имеет
+    /// приоритет и остаётся неизменным.
+    fn passive_failover_enabled(&self) -> bool {
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1735,8 +1762,9 @@ impl Controller for SelectorController {
     /// ничего не делает. Это единственная точка, через которую production
     /// pipeline влияет на оценки, поэтому выключенный переключатель сохраняет
     /// прежнее поведение без скрытой адаптации. Пассивный failover — не
-    /// адаптация: ему нужен только сигнал отказа для breaker'а, а решение
-    /// по-прежнему принимает stable_decision.
+    /// адаптация: ему нужен только сигнал отказа для доменного breaker'а, без
+    /// StrategyScore и глобального breaker'а, а решение по-прежнему принимает
+    /// stable_decision.
     fn record_outcome(
         &mut self,
         flow: &FlowKey,
@@ -1774,23 +1802,33 @@ impl Controller for SelectorController {
         now: Duration,
         ownership: FlowProbeOwnership,
     ) {
-        if !self.records_outcomes() {
+        if self.auto_switch() {
+            self.selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_outcome_owned(
+                    &RuleKey::domain(domain.clone()),
+                    strategy,
+                    outcome,
+                    latency,
+                    now,
+                    ownership,
+                );
+            // Probe verdicts and quarantine transitions are status-visible. The
+            // publication is generation-gated, so ordinary outcomes that change
+            // nothing observable do not copy the domain list.
+            self.publish_selection_status(false);
             return;
         }
+        if !self.passive_failover_enabled() {
+            return;
+        }
+        // Passive failover only needs the breaker signal: scores and the
+        // global breaker stay untouched, exactly as with the gate off.
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_outcome_owned(
-                &RuleKey::domain(domain.clone()),
-                strategy,
-                outcome,
-                latency,
-                now,
-                ownership,
-            );
-        // Probe verdicts and quarantine transitions are status-visible. The
-        // publication is generation-gated, so ordinary outcomes that change
-        // nothing observable do not copy the domain list.
+            .record_breaker_outcome(&RuleKey::domain(domain.clone()), strategy, outcome, now);
         self.publish_selection_status(false);
     }
 
@@ -1809,13 +1847,21 @@ impl Controller for SelectorController {
         now: Duration,
         ownership: FlowProbeOwnership,
     ) {
-        if !self.records_outcomes() {
+        if self.auto_switch() {
+            self.selector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_outcome_owned(key, strategy, outcome, latency, now, ownership);
+            self.publish_selection_status(false);
+            return;
+        }
+        if !self.passive_failover_enabled() {
             return;
         }
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_outcome_owned(key, strategy, outcome, latency, now, ownership);
+            .record_breaker_outcome(key, strategy, outcome, now);
         self.publish_selection_status(false);
     }
 }
