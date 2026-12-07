@@ -101,7 +101,11 @@ pub struct RankEntry {
     pub attempts: u32,
     /// Успешные попытки.
     pub successes: u32,
-    /// Монотонная метка последнего свидетельства в миллисекундах.
+    /// Настенное время последнего свидетельства в миллисекундах Unix epoch.
+    ///
+    /// Только настенное время переживает перезапуск службы: монотонные часы
+    /// начинаются заново, и сохранённая монотонная метка сделала бы старый
+    /// ранг вечно свежим.
     pub last_seen_ms: u64,
 }
 
@@ -157,8 +161,9 @@ impl LearnedState {
     /// Снимает ранг с существующих доменов селектора.
     ///
     /// Записи с нулём попыток и старше [`LEARNED_RANK_TTL`] от `now` не
-    /// сохраняются. Метка `last_seen_ms` остаётся монотонной: перевод в
-    /// текущие часы делает [`LearnedState::apply`] по настенному времени.
+    /// сохраняются. Возраст свидетельства переводится в настенное время;
+    /// [`LearnedState::apply`] считает его по текущим настенным часам, поэтому
+    /// перезапуск не омолаживает ранг.
     #[must_use]
     pub fn capture(selector: &Selector, fingerprint: u64, now: Duration, wall_ms: u64) -> Self {
         Self::capture_observations(&selector.rank_observations(), fingerprint, now, wall_ms)
@@ -182,13 +187,19 @@ impl LearnedState {
                 observation.attempts > 0
                     && now.saturating_sub(observation.last_seen) <= LEARNED_RANK_TTL
             })
-            .map(|observation| RankEntry {
-                rule: observation.rule.clone(),
-                ip: observation.ip,
-                strategy: observation.strategy.clone(),
-                attempts: observation.attempts,
-                successes: observation.successes.min(observation.attempts),
-                last_seen_ms: u64::try_from(observation.last_seen.as_millis()).unwrap_or(u64::MAX),
+            .map(|observation| {
+                // Возраст свидетельства переводится в настенное время: только
+                // оно переживает перезапуск и сброс монотонных часов.
+                let age = now.saturating_sub(observation.last_seen);
+                let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+                RankEntry {
+                    rule: observation.rule.clone(),
+                    ip: observation.ip,
+                    strategy: observation.strategy.clone(),
+                    attempts: observation.attempts,
+                    successes: observation.successes.min(observation.attempts),
+                    last_seen_ms: wall_ms.saturating_sub(age_ms),
+                }
             })
             .collect();
 
@@ -218,10 +229,10 @@ impl LearnedState {
     ///
     /// Ничего не делает при чужом отпечатке или профиле (`stale = true`) и
     /// выбрасывает всё, когда сохранение датировано будущим больше
-    /// [`LEARNED_CLOCK_SKEW`]. Иначе каждая запись переводится в текущее
-    /// монотонное время добавлением прошедшего настенного времени, записи
-    /// старше [`LEARNED_RANK_TTL`] отбрасываются, а остальные заполняют только
-    /// пустые оценки существующих кандидатов. Breaker, бюджет, текущая
+    /// [`LEARNED_CLOCK_SKEW`]. Для каждой записи возраст считается по
+    /// настенным часам; запись из будущего больше допуска или старше
+    /// [`LEARNED_RANK_TTL`] отбрасывается, остальные заполняют только пустые
+    /// оценки существующих кандидатов. Breaker, бюджет, текущая
     /// стратегия и баны вердиктов не меняются: это ранг, а не вердикт.
     pub fn apply(
         &self,
@@ -242,22 +253,27 @@ impl LearnedState {
             return report;
         }
 
-        let elapsed_ms = wall_ms.saturating_sub(self.saved_at_wall_ms);
+        let ttl_ms = u64::try_from(LEARNED_RANK_TTL.as_millis()).unwrap_or(u64::MAX);
         for entry in &self.entries {
-            let translated_ms = entry.last_seen_ms.saturating_add(elapsed_ms);
-            let last_seen = Duration::from_millis(translated_ms);
-            if now.saturating_sub(last_seen) > LEARNED_RANK_TTL {
+            // Каждая запись несёт настенное время свидетельства: возраст
+            // считается от текущих настенных часов, поэтому перезапуск и сброс
+            // монотонного счётчика не делают старый ранг свежим.
+            if entry.last_seen_ms > wall_ms.saturating_add(skew_ms) {
+                report.dropped_future += 1;
+                continue;
+            }
+            let age_ms = wall_ms.saturating_sub(entry.last_seen_ms);
+            if age_ms > ttl_ms {
                 report.dropped_expired += 1;
                 continue;
             }
-            if selector.seed_prior(
-                &entry.rule,
-                entry.ip,
-                &entry.strategy,
-                u64::from(entry.attempts),
-                u64::from(entry.successes),
-                now,
-            ) {
+            let evidence_at = now.saturating_sub(Duration::from_millis(age_ms));
+            let prior = crate::domain_state::RankPrior {
+                attempts: u64::from(entry.attempts),
+                successes: u64::from(entry.successes),
+                evidence_at,
+            };
+            if selector.seed_prior(&entry.rule, entry.ip, &entry.strategy, prior, now) {
                 report.applied += 1;
             }
         }
@@ -618,9 +634,74 @@ mod tests {
     #[test]
     fn expired_entries_are_dropped() {
         let a = StrategyId::new("a");
-        let now = Duration::from_secs(24 * 60 * 60 + 10);
         let (mut selector, domain_name) = selector_with(std::slice::from_ref(&a), Duration::ZERO);
         let ttl_ms = u64::try_from(LEARNED_RANK_TTL.as_millis()).expect("fits");
+        // Настенная база должна быть больше TTL, иначе «старая» метка не
+        // выйдет за 24 часа.
+        let wall = ttl_ms * 2;
+        let state = learned(
+            wall,
+            vec![rank_entry(
+                RuleKey::domain(domain_name),
+                Ipv4Addr::UNSPECIFIED,
+                "a",
+                5,
+                4,
+                wall.saturating_sub(ttl_ms + 1),
+            )],
+        );
+        let report = state.apply(&mut selector, FINGERPRINT, Duration::ZERO, wall);
+        assert_eq!(report.dropped_expired, 1);
+        assert_eq!(report.applied, 0);
+    }
+
+    #[test]
+    fn a_rank_saved_before_a_reboot_keeps_its_wall_clock_age() {
+        let a = StrategyId::new("a");
+        let wall = 10_000_000_u64;
+        let evidence_at = Duration::from_secs(5);
+        let captured_at = Duration::from_secs(10);
+        let (mut selector, domain_name) = selector_with(std::slice::from_ref(&a), captured_at);
+        {
+            let state = selector.domain_state(&domain_name).expect("domain");
+            let _ = state;
+        }
+        {
+            let state = selector.ensure_domain(&domain_name, std::slice::from_ref(&a), captured_at);
+            state.observe(&a, AttemptOutcome::Success, Duration::ZERO, evidence_at);
+        }
+        let saved = LearnedState::capture(&selector, FINGERPRINT, captured_at, wall);
+        assert_eq!(saved.entries.len(), 1);
+
+        // «Перезагрузка»: монотонные часы с нуля, прошло два часа.
+        let two_hours = 2 * 60 * 60 * 1_000_u64;
+        let (mut fresh, fresh_domain) = selector_with(std::slice::from_ref(&a), Duration::ZERO);
+        let report = saved.apply(&mut fresh, FINGERPRINT, Duration::ZERO, wall + two_hours);
+        assert_eq!(report.applied, 1, "two hours old rank is still valid");
+        let seeded = fresh
+            .domain_state(&fresh_domain)
+            .expect("domain")
+            .score(&a)
+            .expect("score")
+            .evidence_at();
+        assert_eq!(
+            seeded,
+            Duration::ZERO,
+            "evidence age is clamped to the fresh monotonic epoch"
+        );
+
+        // Прошло больше 24 часов: старый ранг выбрасывается.
+        let too_old = 25 * 60 * 60 * 1_000_u64;
+        let (mut later, _) = selector_with(std::slice::from_ref(&a), Duration::ZERO);
+        let report = saved.apply(&mut later, FINGERPRINT, Duration::ZERO, wall + too_old);
+        assert_eq!(report.dropped_expired, 1);
+        assert_eq!(report.applied, 0);
+    }
+
+    #[test]
+    fn an_entry_from_the_future_is_dropped() {
+        let a = StrategyId::new("a");
+        let (mut selector, domain_name) = selector_with(std::slice::from_ref(&a), Duration::ZERO);
         let state = learned(
             WALL_MS,
             vec![rank_entry(
@@ -629,14 +710,13 @@ mod tests {
                 "a",
                 5,
                 4,
-                u64::try_from(now.as_millis()).expect("fits") - ttl_ms - 1,
+                WALL_MS + 10 * 60 * 1_000,
             )],
         );
-        let report = state.apply(&mut selector, FINGERPRINT, now, WALL_MS);
-        assert_eq!(report.dropped_expired, 1);
+        let report = state.apply(&mut selector, FINGERPRINT, Duration::ZERO, WALL_MS);
+        assert_eq!(report.dropped_future, 1);
         assert_eq!(report.applied, 0);
     }
-
     #[test]
     fn fingerprint_mismatch_applies_nothing_and_reports_stale() {
         let a = StrategyId::new("a");
@@ -843,8 +923,10 @@ mod tests {
             .map(|entry| entry.last_seen_ms)
             .min()
             .expect("entries");
-        let oldest_kept =
-            u64::try_from((base + Duration::from_millis(1)).as_millis()).expect("fits");
+        // Возраст самого старого свидетельства (base + 1 мс) в настенном
+        // времени сохранения.
+        let age = now.saturating_sub(base + Duration::from_millis(1));
+        let oldest_kept = WALL_MS - u64::try_from(age.as_millis()).expect("fits");
         assert_eq!(oldest, oldest_kept, "only the oldest entry is dropped");
     }
 

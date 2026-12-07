@@ -55,7 +55,7 @@ pub struct LearnedWriter {
     state: Option<LearnedState>,
     last_write: Option<Duration>,
     /// Кооперативный lock на время жизни писателя; освобождается в Drop.
-    _lock: LearnedLock,
+    lock: LearnedLock,
 }
 
 impl LearnedWriter {
@@ -82,7 +82,7 @@ impl LearnedWriter {
             interval: LEARNED_WRITE_INTERVAL,
             state,
             last_write: None,
-            _lock: lock,
+            lock,
         })
     }
 
@@ -103,6 +103,15 @@ impl LearnedWriter {
     #[must_use]
     pub fn path(&self) -> PathBuf {
         self.directory.join(LEARNED_STATE_FILE)
+    }
+
+    /// Подтверждает владение lock-файлом обновлением его mtime.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку ввода-вывода, если lock-файл исчез или недоступен.
+    pub fn heartbeat(&self) -> io::Result<()> {
+        self.lock.refresh()
     }
 
     /// Сохраняет снимок, если с прошлой записи прошёл интервал debounce.
@@ -156,6 +165,9 @@ impl LearnedWriter {
         let origin = Instant::now();
         loop {
             let stopping = shutdown.wait_timeout(WRITER_TICK);
+            // Владение подтверждается до проверки остановки: lock не должен
+            // выглядеть брошенным у живого процесса.
+            let _ = self.heartbeat();
             let snapshot = runtime.rank_snapshot();
             if stopping {
                 let _ = self.flush(&snapshot);
@@ -229,6 +241,18 @@ impl LearnedLock {
     }
 }
 
+impl LearnedLock {
+    /// Обновляет mtime lock-файла.
+    ///
+    /// Живой писатель обязан подтверждать владение: иначе через
+    /// LEARNED_LOCK_STALE его lock выглядит брошенным и второй инстанс
+    /// перехватит файл при живом первом.
+    fn refresh(&self) -> io::Result<()> {
+        let file = OpenOptions::new().write(true).open(&self.path)?;
+        file.set_modified(SystemTime::now())
+    }
+}
+
 impl Drop for LearnedLock {
     fn drop(&mut self) {
         if fs::read_to_string(&self.path)
@@ -242,9 +266,15 @@ impl Drop for LearnedLock {
 
 /// Возвращает true, когда lock-файл старше [`LEARNED_LOCK_STALE`].
 ///
-/// Возраст берётся из записанного wall_ms, а для нечитаемого файла — из mtime:
-/// чужой формат не должен навсегда блокировать службу.
+/// Возраст берётся из mtime: живой писатель обновляет его каждым heartbeat'ом.
+/// Записанный wall_ms — только запасной вариант для файловой системы без
+/// mtime; чужой формат не должен навсегда блокировать службу.
 fn lock_is_stale(path: &Path) -> bool {
+    let file_age = fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
     let written_age = fs::read_to_string(path)
         .ok()
         .and_then(|text| {
@@ -253,14 +283,16 @@ fn lock_is_stale(path: &Path) -> bool {
                 .and_then(|value| value.trim().parse::<u64>().ok())
         })
         .map(|stamp| wall_clock_ms().saturating_sub(stamp));
-    let file_age = fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-        .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
-    let age = written_age.or(file_age);
     let stale = u64::try_from(LEARNED_LOCK_STALE.as_millis()).unwrap_or(u64::MAX);
-    age.is_some_and(|age| age > stale)
+    // Живой писатель обновляет mtime, но не переписывает содержимое: lock
+    // считается брошенным только когда устарели оба признака. Иначе живой
+    // процесс терял бы владение через минуту после старта.
+    match (file_age, written_age) {
+        (Some(file), Some(written)) => file > stale && written > stale,
+        (Some(file), None) => file > stale,
+        (None, Some(written)) => written > stale,
+        (None, None) => true,
+    }
 }
 
 /// Считает отпечаток по трём исходным конфигурационным документам каталога.
@@ -271,6 +303,12 @@ fn lock_is_stale(path: &Path) -> bool {
 /// служба уже отчитается об этом через config store.
 #[must_use]
 pub fn fingerprint_for_directory(directory: &Path) -> u64 {
+    // Config apply пишет active.toml и не трогает исходные документы, поэтому
+    // действующая конфигурация — именно snapshot; иначе приоры старого профиля
+    // пережили бы смену. Без snapshot отпечаток считается по источникам.
+    if let Ok(active) = fs::read(directory.join(adpi_config::ACTIVE_FILE_NAME)) {
+        return adpi_core::learned::config_fingerprint(&[&active]);
+    }
     let service = fs::read(directory.join(adpi_config::SERVICE_FILE)).unwrap_or_default();
     let domains = fs::read(directory.join(adpi_config::DOMAINS_FILE)).unwrap_or_default();
     let strategies = fs::read(directory.join(adpi_config::STRATEGIES_FILE)).unwrap_or_default();
@@ -300,6 +338,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+    use std::time::SystemTime;
 
     use crate::shutdown::ShutdownSignal;
 
@@ -415,12 +454,40 @@ mod tests {
     #[test]
     fn a_stale_lock_is_taken_over() {
         let dir = temp_dir("stale-lock");
-        fs::write(dir.join(LEARNED_LOCK_FILE), b"pid 1\nwall_ms 0\nnonce dead")
-            .expect("write lock");
+        let lock_path = dir.join(LEARNED_LOCK_FILE);
+        fs::write(&lock_path, b"pid 1\nwall_ms 0\nnonce dead").expect("write lock");
+        // Брошенный lock упавшего процесса: стары и содержимое, и mtime.
+        let old = SystemTime::now() - Duration::from_secs(120);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .expect("lock file")
+            .set_modified(old)
+            .expect("age the lock");
         let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("take over stale lock");
         drop(writer);
         assert!(!dir.join(LEARNED_LOCK_FILE).exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_heartbeat_keeps_a_live_lock_from_looking_stale() {
+        let directory = temp_dir("heartbeat");
+        let writer = LearnedWriter::open(&directory, 7).expect("writer");
+        let lock_path = directory.join(LEARNED_LOCK_FILE);
+        // Состариваем mtime так, будто служба работает дольше LEARNED_LOCK_STALE.
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .expect("lock file");
+        file.set_modified(old).expect("age the lock");
+        // Живой писатель подтверждает владение — lock снова свежий.
+        writer.heartbeat().expect("heartbeat");
+        assert!(
+            LearnedWriter::open(&directory, 7).is_err(),
+            "a live writer that beats is not stale"
+        );
     }
 
     #[test]

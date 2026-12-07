@@ -23,6 +23,17 @@ use crate::learned::RankObservation;
 
 /// Максимум записей банов на один домен (адрес × стратегия).
 pub const VERDICT_BAN_CAPACITY: usize = 64;
+
+/// Сохранённый ранг, который заполняет пустую оценку стратегии.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RankPrior {
+    /// Учтённые попытки.
+    pub attempts: u64,
+    /// Успешные попытки.
+    pub successes: u64,
+    /// Монотонное время последнего свидетельства.
+    pub evidence_at: Duration,
+}
 use crate::rules::RuleKey;
 use crate::scoring::{AttemptOutcome, StrategyScore};
 use crate::selection::{ProbeOutcome, SelectionPolicy, StrategySelection, SwitchReason};
@@ -462,7 +473,7 @@ impl DomainState {
                 strategy: strategy.clone(),
                 attempts: u32::try_from(score.attempts()).unwrap_or(u32::MAX),
                 successes: u32::try_from(score.successes()).unwrap_or(u32::MAX),
-                last_seen: score.last_updated(),
+                last_seen: score.evidence_at(),
             });
         }
     }
@@ -478,10 +489,14 @@ impl DomainState {
         &mut self,
         ip: Ipv4Addr,
         strategy: &StrategyId,
-        attempts: u64,
-        successes: u64,
+        prior: RankPrior,
         now: Duration,
     ) -> bool {
+        let RankPrior {
+            attempts,
+            successes,
+            evidence_at,
+        } = prior;
         if attempts == 0 || !self.candidates.contains(strategy) {
             return false;
         }
@@ -492,10 +507,11 @@ impl DomainState {
         {
             return false;
         }
+        // Доменный ранг (0.0.0.0) не адресный: бан одного CDN-адреса не
+        // должен стирать ранг хоста на всех остальных. Для IPv4-правила бан
+        // проверяется на его собственном адресе.
         let banned = if ip.is_unspecified() {
-            self.verdict_bans
-                .values()
-                .any(|bans| bans.get(strategy).is_some_and(|(until, _)| *until > now))
+            false
         } else {
             self.verdict_banned(Some(ip), strategy, now)
         };
@@ -512,7 +528,7 @@ impl DomainState {
             return false;
         }
         if let Some(score) = self.scores.get_mut(strategy) {
-            score.seed(attempts, successes, now);
+            score.seed(attempts, successes, now, evidence_at);
             true
         } else {
             false

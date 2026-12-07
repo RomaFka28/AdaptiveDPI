@@ -70,7 +70,7 @@ use crate::traits::{
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
 };
-use crate::domain_state::{DomainState, ProbeOwnership, WouldSwitch};
+use crate::domain_state::{DomainState, ProbeOwnership, RankPrior, WouldSwitch};
 use crate::learned::{
     LearnedApplyReport, LearnedSeed, RankObservation, RankSnapshot, LEARNED_CLOCK_SKEW,
 };
@@ -697,14 +697,13 @@ impl Selector {
         key: &RuleKey,
         ip: Ipv4Addr,
         strategy: &StrategyId,
-        attempts: u64,
-        successes: u64,
+        prior: RankPrior,
         now: Duration,
     ) -> bool {
         let Some(state) = self.domains.get_mut(key) else {
             return false;
         };
-        let seeded = state.seed_prior(ip, strategy, attempts, successes, now);
+        let seeded = state.seed_prior(ip, strategy, prior, now);
         if seeded {
             self.last_now = self.last_now.max(now);
             self.bump_status_generation();
@@ -1698,9 +1697,14 @@ impl SelectorController {
         let report = seed
             .state
             .apply(&mut selector, seed.fingerprint, now, wall_ms);
+        let changed = report.applied > 0;
         drop(selector);
         drop(candidates);
-        self.publish_selection_status(true);
+        if changed {
+            // Пустой или устаревший файл не должен поднимать generation и
+            // пересобирать снимок статуса.
+            self.publish_selection_status(true);
+        }
         report
     }
 
