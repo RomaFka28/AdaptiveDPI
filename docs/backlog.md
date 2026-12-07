@@ -41,10 +41,16 @@
   в `hosts` только для имён, чей ответ отличается.
 - **Релиз:** updater, подпись и публикация заблокированы до реального ключа,
   custody и owner approval.
+- **Пересборка TLS и passive failover (2026-12-07, сделано):** fake/composite
+  на пересобранном ClientHello, хвостовые TLS-записи (0-RTT) с метрикой
+  `tail_bytes`, opt-in passive failover с коротким порогом хендшейка. Живой
+  прогон: YouTube с `tls_split` первым сам переключился на `tls_multidisorder`
+  (`breaker_failover`). Подробности — `docs/status.md`.
 - **Zapret-техники (2026-12-06):** сделаны `ip_id_zero` у fake-копий,
-  `badsum` и offset-позиции `sld+N`/`midsld-N`/`endhost-N`; все opt-in. Добавлен
-  opt-in `[voice]` для Discord voice (UDP-фейки), живой прогон в канале
-  остаётся. Не начаты `seqovl_pattern` и `hostfakesplit` — сначала живой A/B.
+  `badsum`, offset-позиции `sld+N`/`midsld-N`/`endhost-N` и opt-in `[voice]`
+  для Discord voice. Не начаты `seqovl_pattern` и `hostfakesplit`: симулятор
+  DPI не моделирует перекрытие, поэтому польза не доказана — только живой A/B
+  на одном домене, и включать лишь если уверенно лучше multidisorder.
 
 Вне границ продукта остаются Lua-движок и «программируемый пакетный
 манипулятор»: ICMP-туннели и маскировка WireGuard не входят в контракт службы.

@@ -187,6 +187,28 @@ options при disorder остаются на первом выданном се
 - `pipeline.delivery.dropped` считает брошенную очередь при закрытом handle;
   busy-loop после успешного close устранён.
 
+## Пересборка TLS и passive failover (2026-12-07)
+
+- Пересобранный ClientHello (Chrome с post-quantum key share, больше MSS):
+  `tls_fake_sni` и composite больше не уходят в fail-open. Подделки строятся из
+  первого сегмента (seq = origin, impostor), реальные куски — по своему
+  захваченному сегменту (ACK/window/flags, options только на первом, PSH на
+  логически последнем куске записи или на хвосте). Replay-корпус
+  `trailing_record_segmented_tls_allowed` теперь reassembled+transformed.
+- Хвост после первой TLS-записи (early data или вторая запись) выпускается
+  неизменным куском `seq = origin + длина записи`; при длине больше MSS штатный
+  шаг дробит его с сохранением байтов и sequence. Метрика
+  `pipeline.reassembly.tail_bytes` считает хвост один раз при принятии плана.
+- Passive failover (`limits.passive_failover`, default off): при открытом
+  breaker'е текущей стратегии домен переходит на первый кандидат с Closed
+  breaker'ом, без проб и сравнения оценок. Пишутся только breaker-исходы;
+  `StrategyScore` и глобальный breaker не трогаются. `limits.passive_failover_timeout_secs`
+  (default 10) ограничивает ожидание ServerHello для наблюдаемых TLS-пинов:
+  без него отказ появлялся только через `flow_ttl` (120 с). Живой прогон:
+  `www.youtube.com` с `tls_split` первым — после серии отказов
+  `active_strategy=tls_multidisorder`, `last_switch_reason=breaker_failover`,
+  `switches=1`, `tls_split` в карантине; страница грузится.
+
 ## Релиз
 
 Релиз `v0.1.0` опубликован (2026-12-06, 9 ассетов, подпись release.json
