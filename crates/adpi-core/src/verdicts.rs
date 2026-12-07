@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use adpi_model::{DomainName, FlowKey, StrategyId};
 
+use crate::rules::RuleKey;
+
 /// Порог серверных байт, выше которого соединение считается здоровым.
 pub const HEALTHY_BYTES: u64 = 32 * 1024;
 
@@ -220,6 +222,17 @@ impl StrategyEvidence {
             self.ban_reason = Some(kind);
         }
         Some(kind)
+    }
+
+    /// Учитывает RST с известным происхождением.
+    ///
+    /// `unknown` не даёт вердикта; `server` идёт в TlsFailing через общий
+    /// путь, а не в InjectedReset.
+    pub fn note_rst(&mut self, port: u16, origin: RstOrigin, now: Duration) -> Option<Verdict> {
+        match origin {
+            RstOrigin::Injector => self.record_failure(port, Verdict::InjectedReset, now),
+            RstOrigin::Server | RstOrigin::Unknown => None,
+        }
     }
 
     /// Возвращает число портов с провалом в окне.
@@ -540,6 +553,141 @@ impl SniTable {
     }
 }
 
+/// TTL свидетельства соединения: совпадает с flow TTL P1 (600 с).
+pub const DEFAULT_CONN_TTL: Duration = Duration::from_secs(600);
+
+/// Максимум потоков на один endpoint.
+pub const DEFAULT_CONNS_PER_ENDPOINT: usize = 8;
+
+/// Минимальная разница TTL, при которой RST считается инжектором.
+///
+/// Меньшая разница не позволяет уверенно отделить инжектор от сервера:
+/// такой RST даёт `unknown`, а не `injector`.
+pub const INJECTOR_TTL_MARGIN: u8 = 5;
+
+/// Классифицирует происхождение входящего RST по TTL.
+///
+/// Серверный TTL берётся из SYN-ACK. Совпадение — сервер; RST заметно
+/// «ближе» (TTL выше минимум на [`INJECTOR_TTL_MARGIN`]) — инжектор; иначе
+/// `unknown`: один неизвестный RST не даёт `InjectedReset`.
+#[must_use]
+pub fn classify_rst_origin(server_ttl: Option<u8>, rst_ttl: u8) -> RstOrigin {
+    let Some(server_ttl) = server_ttl else {
+        return RstOrigin::Unknown;
+    };
+    if rst_ttl == server_ttl {
+        return RstOrigin::Server;
+    }
+    if rst_ttl >= server_ttl.saturating_add(INJECTOR_TTL_MARGIN) {
+        return RstOrigin::Injector;
+    }
+    RstOrigin::Unknown
+}
+
+/// Ограниченная таблица свидетельств соединений по 4-tuple.
+#[derive(Debug, Default)]
+pub struct ConnTable {
+    conns: HashMap<FlowKey, (RuleKey, Ipv4Addr, ConnEvidence)>,
+    per_endpoint_capacity: usize,
+    ttl: Duration,
+    late_events: u64,
+}
+
+impl ConnTable {
+    /// Создаёт таблицу со значениями по умолчанию.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limits(DEFAULT_CONNS_PER_ENDPOINT, DEFAULT_CONN_TTL)
+    }
+
+    /// Создаёт таблицу с явными границами.
+    #[must_use]
+    pub fn with_limits(per_endpoint_capacity: usize, ttl: Duration) -> Self {
+        Self {
+            conns: HashMap::new(),
+            per_endpoint_capacity,
+            ttl,
+            late_events: 0,
+        }
+    }
+
+    /// Открывает свидетельство потока; повторный Hello на том же 4-tuple
+    /// начинает новое воплощение и не наследует старые счётчики.
+    pub fn open(
+        &mut self,
+        flow: FlowKey,
+        rule: RuleKey,
+        ip: Ipv4Addr,
+        strategy: StrategyId,
+        src_port: u16,
+        now: Duration,
+    ) -> &mut ConnEvidence {
+        self.prune(now);
+        self.conns.remove(&flow);
+        let count = self
+            .conns
+            .values()
+            .filter(|(key, key_ip, _)| *key == rule && *key_ip == ip)
+            .count();
+        if count >= self.per_endpoint_capacity {
+            let victim = self
+                .conns
+                .iter()
+                .filter(|(_, (key, key_ip, _))| *key == rule && *key_ip == ip)
+                .min_by_key(|(_, (_, _, evidence))| evidence.last_seen)
+                .map(|(flow, _)| *flow);
+            if let Some(flow) = victim {
+                self.conns.remove(&flow);
+            }
+        }
+        let entry = self
+            .conns
+            .entry(flow)
+            .or_insert_with(|| (rule, ip, ConnEvidence::new(strategy.clone(), src_port, now)));
+        &mut entry.2
+    }
+
+    /// Возвращает свидетельство потока; позднее событие вытесненного/истёкшего
+    /// потока не создаёт новый слот.
+    pub fn get_mut(&mut self, flow: FlowKey) -> Option<&mut ConnEvidence> {
+        self.conns.get_mut(&flow).map(|(_, _, evidence)| evidence)
+    }
+
+    /// Возвращает свидетельство для события и считает поздним событие
+    /// классифицированного потока, которого уже нет.
+    pub fn get_for_event(&mut self, flow: FlowKey, classified: bool) -> Option<&mut ConnEvidence> {
+        let found = self.conns.contains_key(&flow);
+        if !found && classified {
+            self.late_events = self.late_events.saturating_add(1);
+        }
+        self.get_mut(flow)
+    }
+
+    /// Удаляет свидетельства старше TTL.
+    pub fn prune(&mut self, now: Duration) {
+        let ttl = self.ttl;
+        self.conns
+            .retain(|_, (_, _, evidence)| now.saturating_sub(evidence.last_seen) < ttl);
+    }
+
+    /// Число потоков в таблице.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.conns.len()
+    }
+
+    /// Возвращает true, если таблица пуста.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.conns.is_empty()
+    }
+
+    /// Число поздних событий (для `detect.late_event`).
+    #[must_use]
+    pub fn late_events(&self) -> u64 {
+        self.late_events
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,6 +883,96 @@ mod tests {
         assert!(table.intercepted(ip, later + Duration::from_secs(1)));
     }
 
+    #[test]
+    fn rst_origin_needs_a_confident_ttl_gap() {
+        assert_eq!(classify_rst_origin(Some(59), 64), RstOrigin::Injector);
+        assert_eq!(classify_rst_origin(Some(60), 64), RstOrigin::Unknown);
+        assert_eq!(classify_rst_origin(Some(59), 59), RstOrigin::Server);
+        assert_eq!(classify_rst_origin(None, 64), RstOrigin::Unknown);
+    }
+
+    #[test]
+    fn injected_reset_needs_two_confident_origins() {
+        let mut ev = StrategyEvidence::default();
+        assert_eq!(
+            ev.note_rst(40_000, RstOrigin::Injector, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            ev.note_rst(40_001, RstOrigin::Unknown, Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            ev.note_rst(40_002, RstOrigin::Injector, Duration::from_secs(2)),
+            Some(Verdict::InjectedReset)
+        );
+    }
+
+    #[test]
+    fn conn_table_evicts_the_oldest_last_seen_per_endpoint() {
+        let mut table = ConnTable::with_limits(2, Duration::from_secs(600));
+        let rule = crate::rules::RuleKey::domain(host("x.com"));
+        let ip = Ipv4Addr::new(198, 51, 100, 30);
+        for index in 0..3u16 {
+            table.open(
+                flow(40_200 + index),
+                rule.clone(),
+                ip,
+                strategy("tls_split"),
+                40_200 + index,
+                Duration::from_secs(u64::from(index)),
+            );
+        }
+        assert_eq!(table.len(), 2);
+        assert!(table.get_mut(flow(40_200)).is_none());
+        assert!(table.get_mut(flow(40_202)).is_some());
+    }
+
+    #[test]
+    fn a_reused_four_tuple_starts_a_fresh_conn_evidence() {
+        let mut table = ConnTable::new();
+        let rule = crate::rules::RuleKey::domain(host("x.com"));
+        let ip = Ipv4Addr::new(198, 51, 100, 31);
+        table
+            .open(
+                flow(40_210),
+                rule.clone(),
+                ip,
+                strategy("tls_split"),
+                40_210,
+                Duration::ZERO,
+            )
+            .bytes = 100;
+        let fresh = table.open(
+            flow(40_210),
+            rule,
+            ip,
+            strategy("tls_fake_sni"),
+            40_210,
+            Duration::from_secs(1),
+        );
+        assert_eq!(fresh.strategy, strategy("tls_fake_sni"));
+        assert_eq!(fresh.bytes, 0, "old incarnation is not inherited");
+    }
+
+    #[test]
+    fn a_late_event_after_retention_is_counted_and_creates_no_slot() {
+        let mut table = ConnTable::with_limits(8, Duration::from_secs(600));
+        let rule = crate::rules::RuleKey::domain(host("x.com"));
+        let ip = Ipv4Addr::new(198, 51, 100, 32);
+        table.open(
+            flow(40_220),
+            rule,
+            ip,
+            strategy("tls_split"),
+            40_220,
+            Duration::ZERO,
+        );
+        table.prune(Duration::from_secs(601));
+        assert!(table.get_for_event(flow(40_220), true).is_none());
+        assert_eq!(table.late_events(), 1);
+        assert!(table.get_mut(flow(40_220)).is_none());
+    }
     #[test]
     fn a_latched_negative_survives_a_fresh_healthy() {
         let mut ev = StrategyEvidence::default();

@@ -27,6 +27,10 @@
 Healthy не даёт. Спекулятивный preconnect (ноль байтов) — не Healthy. Поздний
 FIN/RST уже выданный Healthy не стирает.
 
+Байты считаются без dedup по seq. Направление размена: ретрансмиссии завышают
+байты → Healthy срабатывает легче (fail-open), а Throttled — труднее
+(fail-closed для ложных Throttled). Для негативов это верное направление.
+
 ### TlsFailing
 Только потоки с `synack_seen` (иначе TCP-вина). В скользящем окне 10 мин:
 ≥2 потока с ≥2 разными source port, у которых нет `server_hello` и есть
@@ -38,8 +42,14 @@ Client abort снимает ожидание/pin без вердикта. Мол
 RST с `rst_origin = injector` в любой точке после ClientHello: и до
 ServerHello, и после. Вердикт per-host, порог как у TlsFailing: ≥2 потока и
 ≥2 разных source port в окне 10 мин — один пакет не банит стратегию.
-`server_origin` идёт в TlsFailing; `unknown` вердикта не даёт. Post-hello
-injector-RST с данными дополнительно учитывается в Throttled-анализе.
+Post-hello injector-RST с данными дополнительно учитывается в
+Throttled-анализе.
+
+`rst_origin` считается из TTL SYN-ACK: совпадение — `server`; RST выше
+серверного минимум на **5 хопов** — `injector`; иначе (разница меньше 5 или
+серверный TTL неизвестен) — `unknown`. `unknown` не форсируется в инжектор и
+не даёт вердикта: нужны два **уверенных** `injector`-RST; один unknown и один
+injector вердикта не дают. `server` идёт в TlsFailing.
 
 `rst_origin` считается в P2 из TTL: `server_ttl` известен и TTL RST отличается →
 `injector`; совпал → `server`; `server_ttl` неизвестен → `unknown`.
@@ -121,10 +131,13 @@ CDN-адресе заморозят обучение там, где смена �
 - `ConnEvidence` **на поток**, ключ — FlowKey: `strategy` (зафиксирована на
   Hello), `src_port`, `synack_seen`, `server_hello`, `bytes`, `packets`,
   `client_payload`, `alert`, `rst_origin`, `verdict`, `issued_at`, `last_seen`.
-  `ConnTable` — map FlowKey → evidence, ≤8 потоков на endpoint, TTL 10 мин
-  после `last_seen`. Старый поток после смены стратегии продолжает
-  атрибутироваться своей стратегии. Вытесненный поток поздние события
-  отбрасывает (только `detect.*`), в чужой слот не пишет.
+  `ConnTable` — map FlowKey → evidence, ≤8 потоков на endpoint, TTL 600 с
+  (совпадает с flow TTL P1) после `last_seen`; вытеснение — старейший по
+  `last_seen`, не по `first_seen`. Новый поток с тем же source port получает
+  свежий слот и не вытесняет сам себя. Старый поток после смены стратегии
+  продолжает атрибутироваться своей стратегии. Вытесненный или истёкший поток
+  поздние события отбрасывает: только `detect.late_event`, новый
+  `ConnEvidence` не создаётся, в чужой слот запись не идёт.
 - `StrategyEvidence`: `last_healthy_at`, `fail_ports` (≤4 записей
   `port → last_fail_at`, скользящее окно 10 мин), `last_fail_kind`,
   `verdict`, `banned_until`, `ban_reason`. Счётчики не тумблерные: хранятся
