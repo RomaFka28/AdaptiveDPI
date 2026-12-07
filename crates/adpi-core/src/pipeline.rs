@@ -1749,13 +1749,14 @@ where
     /// контрактом. Fake-профиль получает синтетический пакет только ради
     /// подделок: его outputs отбрасываются, потому что были бы собраны из
     /// заголовков первого сегмента. Стратегия применяется напрямую, без
-    /// повторного прохода pipeline.
+    /// повторного прохода pipeline. Возвращает план и длину неизменного хвоста
+    /// (0 без хвоста); счётчик хвоста растёт только после принятия плана.
     fn held_release_plan(
         &self,
         flow: &FlowKey,
         strategy: &Strategy,
         mss: usize,
-    ) -> Option<TransformPlan> {
+    ) -> Option<(TransformPlan, usize)> {
         let state = self.segmented_client_hellos.get(flow)?;
         if !state.held_ready() {
             return None;
@@ -1788,7 +1789,7 @@ where
             }
             StrategyProfile::Direct => return None,
         };
-        let (plan, tail_bytes) = held_release_plan(
+        held_release_plan(
             state.origin,
             held,
             expected,
@@ -1799,14 +1800,7 @@ where
                 mss,
                 fakes,
             },
-        )?;
-        if tail_bytes > 0 {
-            self.increment_id(
-                CounterId::ReassemblyTailBytes,
-                u64::try_from(tail_bytes).ok()?,
-            );
-        }
-        Some(plan)
+        )
     }
 
     /// Считает незавершённые пересборки, у которых истёк flow TTL.
@@ -2562,11 +2556,17 @@ where
             .and_then(FlowEntry::mss)
             .map_or(DEFAULT_MSS, usize::from);
 
+        // Длина выпущенного хвоста: счётчик растёт только после того, как план
+        // принят limit_plan; отклонённый план хвост не выпускает.
+        let mut held_tail_bytes = 0_usize;
         let plan = if held_complete {
             // Все сегменты первого полёта ещё в pipeline: можно переписать
             // сообщение целиком по профилю стратегии.
             match self.held_release_plan(&key, &strategy, mss) {
-                Some(plan) => plan,
+                Some((plan, tail_bytes)) => {
+                    held_tail_bytes = tail_bytes;
+                    plan
+                }
                 None => {
                     return self.fail_open_direct(
                         &key,
@@ -2684,6 +2684,14 @@ where
                 );
             }
         };
+        // План принят: только теперь выпущенный хвост реально уйдёт на провод.
+        // Счётчик не зависит от доставки, поэтому повторная попытка отправки
+        // того же плана не увеличит его второй раз.
+        if let Ok(tail_bytes) = u64::try_from(held_tail_bytes) {
+            if tail_bytes > 0 {
+                self.increment_id(CounterId::ReassemblyTailBytes, tail_bytes);
+            }
+        }
         self.take_segmented(&key);
         // Пересобранный tail не имеет одиночной идентичности ClientHello,
         // поэтому ретрансмиссией не считается: только success/reset/timeout.
@@ -4030,9 +4038,10 @@ mod tests {
                 split_at,
             )
             .expect("valid fake TLS profile");
-            let plan = pipeline
+            let (plan, tail_bytes) = pipeline
                 .held_release_plan(&flow, &strategy, DEFAULT_MSS)
                 .expect("fake plan is available for a reassembled ClientHello");
+            assert_eq!(tail_bytes, 0, "this reassembly has no tail");
             assert_eq!(
                 plan.original.bytes(),
                 packets[0].bytes(),
@@ -4097,15 +4106,7 @@ mod tests {
         let mut second = hello[cut..].to_vec();
         second.extend_from_slice(&tail);
         let flow = key_with_client_port(40_002);
-        let metrics = FakeMetrics::new();
-        let mut pipeline = Pipeline::new(
-            PipelineConfig::default(),
-            FakePacketSource::new(Vec::<PacketRecord>::new()),
-            FakePacketSink::new(),
-            FakeClock::new(),
-            metrics.clone(),
-            InMemoryResolver::new(),
-        );
+        let mut pipeline = empty_pipeline();
         let packets = seed_reassembly(
             &mut pipeline,
             flow,
@@ -4115,9 +4116,10 @@ mod tests {
         );
 
         let strategy = Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile");
-        let plan = pipeline
+        let (plan, tail_bytes) = pipeline
             .held_release_plan(&flow, &strategy, DEFAULT_MSS)
             .expect("split plan with a tail");
+        assert_eq!(tail_bytes, tail.len(), "the plan carries the tail length");
         let parts = release_segments(&plan);
         assert_eq!(parts.len(), 3, "two pieces of the record plus the tail");
         assert_eq!(
@@ -4144,12 +4146,6 @@ mod tests {
             parts[2].2, 0x18,
             "PSH stays only on the tail, the last emitted piece"
         );
-        assert_eq!(
-            metrics.counter(METRIC_REASSEMBLY_TAIL_BYTES),
-            u64::try_from(tail.len()).expect("tail length fits"),
-            "tail bytes are counted once per released flow, not per piece"
-        );
-
         let tail_view = PacketView::parse(&plan.outputs[2].bytes, &plan.outputs[2].address)
             .expect("tail parses");
         let tail_tcp = tail_view.tcp().expect("tail is TCP");
@@ -4192,9 +4188,10 @@ mod tests {
             .expect("semantic split"),
         ];
         for strategy in strategies {
-            let plan = pipeline
+            let (plan, tail_bytes) = pipeline
                 .held_release_plan(&flow, &strategy, DEFAULT_MSS)
                 .expect("split plan");
+            assert_eq!(tail_bytes, 0, "this reassembly has no tail");
             let segments = release_segments(&plan);
             let wire: Vec<u8> = segments
                 .iter()
@@ -4253,9 +4250,10 @@ mod tests {
         );
 
         let strategy = Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile");
-        let plan = pipeline
+        let (plan, tail_bytes) = pipeline
             .held_release_plan(&flow, &strategy, DEFAULT_MSS)
             .expect("split plan with a long tail");
+        assert_eq!(tail_bytes, long_tail.len());
         // Тот же шаг MSS, что и в pipeline: длинный хвост режется штатно.
         let limited = limit_plan(plan, 64).expect("the tail fits the MSS plan cap");
         let segments = release_segments(&limited);
@@ -4332,9 +4330,10 @@ mod tests {
             StrategyProfile::Composite(composite),
         );
 
-        let plan = pipeline
+        let (plan, tail_bytes) = pipeline
             .held_release_plan(&flow, &strategy, DEFAULT_MSS)
             .expect("composite plan");
+        assert_eq!(tail_bytes, 0, "this reassembly has no tail");
         assert_eq!(plan.fake_packets.len(), 2);
         assert!(plan.fake_packets.iter().all(|fake| fake.impostor));
         let parts = release_segments(&plan);

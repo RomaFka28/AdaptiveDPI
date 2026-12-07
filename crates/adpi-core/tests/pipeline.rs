@@ -13,10 +13,11 @@ use adpi_core::pipeline::{
     METRIC_FAIL_OPEN_SINK, METRIC_FAIL_OPEN_TRANSFORM, METRIC_FAST_DIRECT, METRIC_FLOW_OVERFLOW,
     METRIC_FLOW_REUSE, METRIC_HANDSHAKE_OVERFLOW, METRIC_INJECTED, METRIC_REASSEMBLY_ABANDONED,
     METRIC_REASSEMBLY_FLUSHED, METRIC_REASSEMBLY_HELD, METRIC_REASSEMBLY_RELEASED,
-    METRIC_SINK_ERRORS, METRIC_SINK_PANICS, METRIC_STICKY_DIRECT, METRIC_TIME_BUDGET_EXCEEDED,
-    METRIC_UNKNOWN_STRATEGY, REASON_POLICY_KEY_MISMATCH, REASON_POLICY_PANIC,
-    REASON_STRATEGY_APPLIED, REASON_TRANSFORM_FAIL_OPEN, REASON_TRANSFORM_SEGMENTATION,
-    REASON_TRANSFORM_SINK_ERROR, REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
+    METRIC_REASSEMBLY_TAIL_BYTES, METRIC_SINK_ERRORS, METRIC_SINK_PANICS, METRIC_STICKY_DIRECT,
+    METRIC_TIME_BUDGET_EXCEEDED, METRIC_UNKNOWN_STRATEGY, REASON_POLICY_KEY_MISMATCH,
+    REASON_POLICY_PANIC, REASON_STRATEGY_APPLIED, REASON_TRANSFORM_FAIL_OPEN,
+    REASON_TRANSFORM_SEGMENTATION, REASON_TRANSFORM_SINK_ERROR,
+    REASON_TRANSFORM_UNAVAILABLE_REASSEMBLED,
 };
 use adpi_core::resolver::InMemoryResolver;
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
@@ -3003,8 +3004,206 @@ fn segmented_client_hello_with_trailing_record_releases_the_tail_unchanged() {
         "PSH stays only on the tail, the last emitted piece"
     );
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_RELEASED), 3);
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_TAIL_BYTES),
+        u64::try_from(tail.len()).expect("tail length fits"),
+        "the released tail is counted once by its length"
+    );
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
     assert_eq!(metrics.counter(METRIC_INJECTED), 1);
+}
+
+#[test]
+fn released_tail_bytes_stay_zero_without_a_tail() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let cuts = tls_segments_with_cuts(&hello, &[hello.len() / 2]);
+    let segments = vec![
+        with_tcp_flags(cuts[0].clone(), 0x10),
+        with_tcp_flags(cuts[1].clone(), 0x18),
+    ];
+    let strategy = split_strategy();
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn.clone()];
+    packets.extend(segments.clone());
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(syn));
+    for _ in &segments {
+        assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    }
+    let released = drain_release(&mut pipeline);
+    assert_eq!(released.len(), 2, "the record is split into two pieces");
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_TAIL_BYTES),
+        0,
+        "a reassembly without a tail must not count tail bytes"
+    );
+}
+
+#[test]
+fn rejected_over_cap_plan_does_not_count_tail_bytes() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let record_len = hello.len();
+    let mut tail = vec![0x17_u8, 0x03, 0x03];
+    tail.extend_from_slice(&1_100_u16.to_be_bytes());
+    tail.resize(5 + 1_100, 0x5a);
+    let cut = record_len - 10;
+    let mut second = hello[cut..].to_vec();
+    second.extend_from_slice(&tail);
+    let segments = vec![
+        with_tcp_flags(
+            generate::tcp_packet(generate::HTTPS_PORT, 2, 0x10, &hello[..cut]),
+            0x10,
+        ),
+        with_tcp_flags(
+            generate::tcp_packet(
+                generate::HTTPS_PORT,
+                2 + u32::try_from(cut).expect("cut fits"),
+                0x18,
+                &second,
+            ),
+            0x18,
+        ),
+    ];
+    let strategy = split_strategy();
+    // MSS 16 from the server SYN-ACK makes the record and the long tail exceed
+    // MAX_PLAN_OUTPUTS in the MSS step.
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let syn_ack = server_syn_ack(16);
+    let mut packets = vec![syn, syn_ack];
+    packets.extend(segments);
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    assert!(matches!(
+        pipeline.run_next().expect("SYN"),
+        PipelineStep::Forwarded(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().expect("SYN-ACK is forwarded"),
+        PipelineStep::Forwarded(_)
+    ));
+    while pipeline.run_next().expect("the rejected plan fails open") != PipelineStep::Shutdown {}
+    assert_eq!(
+        metrics.counter(METRIC_FAIL_OPEN_SEGMENTATION),
+        1,
+        "the over-cap plan is rejected by the MSS step"
+    );
+    assert_eq!(metrics.counter(METRIC_INJECTED), 0);
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_TAIL_BYTES),
+        0,
+        "a rejected plan releases no tail, so nothing is counted"
+    );
+}
+
+#[test]
+fn accepted_tail_bytes_are_counted_once_across_a_delivery_retry() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let record_len = hello.len();
+    let tail = [0x17_u8, 0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef];
+    let cut = record_len - 12;
+    let mut second = hello[cut..].to_vec();
+    second.extend_from_slice(&tail);
+    let segments = vec![
+        with_tcp_flags(
+            generate::tcp_packet(generate::HTTPS_PORT, 2, 0x10, &hello[..cut]),
+            0x10,
+        ),
+        with_tcp_flags(
+            generate::tcp_packet(
+                generate::HTTPS_PORT,
+                2 + u32::try_from(cut).expect("cut fits"),
+                0x18,
+                &second,
+            ),
+            0x18,
+        ),
+    ];
+    let strategy = split_strategy();
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn.clone()];
+    packets.extend(segments.clone());
+    let metrics = FakeMetrics::new();
+    // SYN and the first piece succeed, the second piece fails once.
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(packets),
+        FakePacketSink::failing_after(2),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(syn));
+    for _ in &segments {
+        assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    }
+    let expected_tail = u64::try_from(tail.len()).expect("tail length fits");
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_TAIL_BYTES),
+        expected_tail,
+        "the accepted plan counts the released tail once"
+    );
+
+    assert!(matches!(
+        pipeline.run_next().unwrap(),
+        PipelineStep::Injected(_)
+    ));
+    assert!(matches!(
+        pipeline
+            .run_next()
+            .expect_err("the second piece send fails"),
+        PipelineError::Sink { .. }
+    ));
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_TAIL_BYTES),
+        expected_tail,
+        "a failed delivery does not recount the tail"
+    );
+
+    // The failed piece is retried, then the tail is delivered.
+    assert!(matches!(
+        pipeline.run_next().expect("the failed piece is retried"),
+        PipelineStep::Injected(_)
+    ));
+    assert!(matches!(
+        pipeline.run_next().expect("the tail is delivered"),
+        PipelineStep::Injected(_)
+    ));
+    assert_eq!(
+        metrics.counter(METRIC_REASSEMBLY_TAIL_BYTES),
+        expected_tail,
+        "the retry of the same plan does not increment the counter again"
+    );
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Shutdown);
 }
 
 #[test]
