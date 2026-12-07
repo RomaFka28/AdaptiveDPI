@@ -35,7 +35,7 @@ Flash: SPEC_COMPLIANT yes, CRITICAL 0, IMPORTANT 0). Семантика —
 | Шаг | Что закрыто |
 |---|---|
 | 1. Модель и события | `ConnEvidence`, `StrategyEvidence` (порт-карты по видам), `TcpAttempt`, `SniEvidence`, `ConnTable`; `ClientPayload`/`ClientCloseFin`/`ClientAbort`; бюджеты таблиц (8 потоков на endpoint, 32768 глобально, TTL 600 с) |
-| 2. Вердикты | Healthy (32 КиБ серверных байт или clean FIN), TlsFailing (unknown/server RST), InjectedReset (≥2 уверенных injector), Throttled (≥2 повтора app-data в 10 с при байтах <32 КиБ), TcpFailing (доля ≥0.5 при ≥4 попытках), Intercepted (certificate-alert на ≥4 SNI с guard'ом свежего Healthy); replay-корпуса в `crates/adpi-core/tests/corpora.rs` |
+| 2. Вердикты | Healthy (32 КиБ серверных байт или clean FIN), TlsFailing (RST server/unknown после hello или timeout без ServerHello), InjectedReset (≥2 уверенных injector), Throttled (≥2 повтора app-data в 10 с при байтах <32 КиБ), TcpFailing (доля ≥0.5 при ≥4 попытках), Intercepted (certificate-alert на ≥4 SNI с guard'ом свежего Healthy); replay-корпуса в `crates/adpi-core/tests/corpora.rs` |
 | 3. Shadow-селекция | Вердиктный бан `(host, IP, стратегия)` на 1 ч; `would_switch` в status (кандидат, причина, evidence, остаток бюджета), применяемое решение не меняется; IP-вердикты глушат проекцию; A↔B не возвращает забаненный A |
 | 4. Персистентность | `%ProgramData%\AdaptiveDPI\learned-state.json`: атомарная запись, debounce 45 с, flush на stop, единственный писатель с lock/nonce/heartbeat и перехватом по мёртвому pid; `PROFILE_VERSION` и отпечаток конфигурации; возраст ранга в настенном времени, TTL 24 ч, skew 5 мин |
 
@@ -58,8 +58,11 @@ www.youtube.com, github.com — HTTP 200; `detect.client_payload=4`,
 Idle CPU 0.16 % одного ядра. С включённым `auto_switch` файл заполнился
 четырьмя записями (github/http_host_split и youtube/tls_fake_sni — успех,
 x.com и discord/tls_multidisorder — отказ); на x.com и discord adaptive
-выбор ушёл на `tls_multidisorder`, curl вернул 000, поэтому `auto_switch`
-выключен и служба перезапущена: все четыре сайта снова 200.
+выбор ушёл на `tls_multidisorder`, и запросы к x.com/discord перестали
+проходить (curl 000 — на этой машине это ограничение SChannel, но записи
+`learned-state.json` фиксируют именно отказ этих стратегий). Поэтому
+`auto_switch` выключен и служба перезапущена: все четыре сайта снова 200.
+
 ## Конфигурация
 
 - 30 правил в `config/domains.toml`: YouTube и его CDN (11, включая
