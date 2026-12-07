@@ -218,6 +218,24 @@ impl StrategyScore {
     pub const fn is_eligible(&self, min_samples: u64) -> bool {
         self.attempts >= min_samples
     }
+
+    /// Заполняет оценку сохранёнными счётчиками ранга.
+    ///
+    /// Это не наблюдение: задержка неизвестна, поэтому штраф не начисляется,
+    /// а EWMA успешности восстанавливается из доли успехов. Серия отказов
+    /// сбрасывается. `last_updated` сдвигается на now, чтобы применённый ранг
+    /// не истёк по TTL домена в момент применения.
+    pub fn seed(&mut self, attempts: u64, successes: u64, now: Duration) {
+        if attempts == 0 {
+            return;
+        }
+        self.attempts = attempts;
+        self.successes = successes.min(attempts);
+        self.ewma_success = self.successes as f64 / attempts as f64;
+        self.ewma_latency_micros = 0.0;
+        self.consecutive_failures = 0;
+        self.last_updated = now;
+    }
 }
 
 impl Default for StrategyScore {

@@ -114,6 +114,7 @@ use adpi_config::{
     quic_capture_enabled, voice_capture_enabled, ConfigBundle, DomainRule, RuleAction,
     ServiceConfig, StrategyConfig, StrategyStep, SystemClock,
 };
+use adpi_core::learned::LearnedSeed;
 use adpi_core::rules::{DomainExclusion, RuleCandidates, RuleIndex};
 use adpi_core::selection::{
     SelectionPolicy, SelectionRuntime, SelectionStatus, SelectorController,
@@ -208,6 +209,12 @@ pub struct DataPathConfig {
     /// path. A test or a caller that supplies its own directory gets an
     /// isolated log instead of touching ProgramData.
     pub log_dir: PathBuf,
+    /// Persisted rank and configuration fingerprint applied at startup.
+    ///
+    /// None is a clean start: the file is absent, corrupt or stale. Applying
+    /// fills only empty scores of existing candidates and changes no packet
+    /// decision by itself.
+    pub learned: Option<LearnedSeed>,
 }
 
 /// Why the production data path could not start or could not change state.
@@ -993,6 +1000,16 @@ impl DataPathControl {
         self.policy.selection.status()
     }
 
+    /// Returns the shared selection runtime.
+    ///
+    /// The learned-state writer runs outside the packet thread and can only
+    /// read the published rank snapshot through this handle; the selector
+    /// itself stays on the packet thread.
+    #[must_use]
+    pub fn selection_runtime(&self) -> Arc<SelectionRuntime> {
+        Arc::clone(&self.policy.selection)
+    }
+
     /// Enables or disables automatic outcome recording for the selector.
     ///
     /// This is an explicit administrative control, not part of
@@ -1424,6 +1441,7 @@ where
     // The writer is built inside the packet thread below: WindowsEventLog and
     // SelectorController are not Send, and neither outlives the thread anyway.
     let log_dir = config.log_dir.clone();
+    let learned = config.learned.clone();
     // The cache is shared, but empty at startup: the packet thread only reads
     // it and the control plane only publishes explicit observations.
     let resolver = SharedDnsCache::new(DEFAULT_TTL_MS);
@@ -1463,12 +1481,19 @@ where
                 )
             };
             let rules = policy.rule_candidates();
-            let controller = SelectorController::with_metrics_and_runtime_rules(
+            let clock = SystemClock::new();
+            let mut controller = SelectorController::with_metrics_and_runtime_rules(
                 policy.selection,
                 rules,
                 Arc::new(metrics.clone()),
                 Arc::clone(&job_live.selection),
             );
+            // Rank priors are applied before the first packet: the controller
+            // reconciles the configured rules, then fills only empty scores.
+            // A stale fingerprint or a clock from the future seeds nothing.
+            if let Some(seed) = &learned {
+                controller.apply_learned(seed, clock.now(), clock.wall_clock_ms());
+            }
             // Flow decisions become audit records only when the selector is
             // wrapped: the bare SelectorController has an empty observe. The
             // writer lives on this thread, so a failing disk is counted by the
@@ -1497,15 +1522,9 @@ where
             // made here and the cache starts empty. Only an explicit
             // `DataPathControl::observe_dns` source publishes TTL-bounded
             // entries, so an unclassified flow stays direct until then.
-            let mut pipeline = Pipeline::new(
-                policy.pipeline,
-                source,
-                sink,
-                SystemClock::new(),
-                metrics,
-                resolver,
-            )
-            .with_controller(controller);
+            let mut pipeline =
+                Pipeline::new(policy.pipeline, source, sink, clock, metrics, resolver)
+                    .with_controller(controller);
             #[cfg(debug_assertions)]
             if transform_panic_for_test {
                 pipeline = pipeline.with_test_transform_panic();
@@ -1646,6 +1665,9 @@ fn run_packet_loop<Source, Sink, E>(
     // metric cover a normal stop and a fatal source error, not only the
     // closed-handle sink error whose queue was already emptied above.
     pipeline.abandon_pending_delivery();
+    // The service's learned-state writer flushes after joining this thread:
+    // publish the final rank even when the last decisions changed no status.
+    pipeline.controller_mut().inner_mut().publish_rank();
     let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.close()));
     if closed.is_err() {
         state.mark_fatal();

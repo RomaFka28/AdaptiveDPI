@@ -232,7 +232,7 @@ impl ConnEvidence {
         if seq_from_start >= 0 && end_from_end <= 0 {
             let window = self
                 .last_stall_retransmit_at
-                .is_none_or(|at| now.saturating_sub(at) < STALL_RETRANSMIT_WINDOW);
+                .is_none_or(|at| now.saturating_sub(at) <= STALL_RETRANSMIT_WINDOW);
             self.client_stall_retransmits = if window {
                 self.client_stall_retransmits.saturating_add(1)
             } else {
@@ -259,6 +259,13 @@ impl ConnEvidence {
             // пересобранной записи, новый record не открывается.
             self.client_app_seq_end = Some(end);
             end_from_end as u32
+        } else if end_from_end <= 0 {
+            // Начался раньше окна и закончился внутри него: головная часть
+            // записи, пришедшая не по порядку. Новые байты — только до начала
+            // окна; конец окна не откатывается.
+            self.client_app_records = self.client_app_records.saturating_add(1);
+            self.client_app_seq_start = Some(seq);
+            end_from_start as u32
         } else {
             // Накрывает окно целиком: учитывается только хвост за концом.
             self.client_app_seq_start = Some(seq);
@@ -2011,6 +2018,28 @@ mod tests {
         // Повтор через окно начинает счёт заново.
         conn.add_client_app_data(1_000, 60, Duration::from_secs(15));
         assert_eq!(conn.client_stall_retransmits, 1);
+    }
+    #[test]
+    fn a_head_that_ends_inside_the_window_adds_only_the_head_bytes() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_418, Duration::ZERO);
+        // Окно [1000, 1060), затем голова 940..1030.
+        conn.add_client_app_data(1_000, 60, Duration::from_secs(1));
+        conn.add_client_app_data(940, 90, Duration::from_secs(2));
+        assert_eq!(conn.client_app_bytes, 90, "30 head bytes plus the 60 tail");
+        assert_eq!(conn.client_app_records, 2);
+        // Второй record уже payload, но байтов только 90.
+        assert!(conn.client_payload);
+    }
+
+    #[test]
+    fn a_sequence_wraparound_stays_contiguous() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_419, Duration::ZERO);
+        let start = u32::MAX - 30;
+        conn.add_client_app_data(start, 60, Duration::from_secs(1));
+        // Конец первой записи перешёл через ноль: 29.
+        conn.add_client_app_data(29, 60, Duration::from_secs(2));
+        assert_eq!(conn.client_app_records, 2);
+        assert_eq!(conn.client_app_bytes, 120);
     }
     #[test]
     fn a_sequence_gap_does_not_invent_bytes() {

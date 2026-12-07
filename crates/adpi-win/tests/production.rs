@@ -678,6 +678,7 @@ fn ip_only_config() -> DataPathConfig {
         config: bundle(HTTP_STRATEGIES, HTTP_DOMAINS),
         install_root: PathBuf::from(r"C:\fake\windivert"),
         log_dir: test_log_dir(),
+        learned: None,
     }
 }
 
@@ -686,6 +687,7 @@ fn config() -> DataPathConfig {
         config: bundle(STRATEGIES, DOMAINS),
         install_root: PathBuf::from(r"C:\fake\windivert"),
         log_dir: test_log_dir(),
+        learned: None,
     }
 }
 
@@ -894,6 +896,7 @@ fn a_transform_fail_open_delivers_the_original_exactly_once() {
             config: bundle(INERT_TLS_STRATEGIES, DOMAINS),
             install_root: config().install_root,
             log_dir: test_log_dir(),
+            learned: None,
         },
         metrics.clone(),
     )
@@ -948,6 +951,7 @@ fn a_flow_decision_is_written_to_the_rolling_audit_log() {
             config: bundle(INERT_TLS_STRATEGIES, DOMAINS),
             install_root: config().install_root,
             log_dir: log_dir.clone(),
+            learned: None,
         },
         metrics.clone(),
     )
@@ -995,6 +999,7 @@ fn an_unwritable_audit_log_directory_does_not_drop_the_packet() {
             config: bundle(INERT_TLS_STRATEGIES, DOMAINS),
             install_root: config().install_root,
             log_dir: log_dir.clone(),
+            learned: None,
         },
         metrics.clone(),
     )

@@ -1,0 +1,466 @@
+//! Персистентность выученного ранга на стороне службы.
+//!
+//! Единственный писатель `%ProgramData%\AdaptiveDPI\learned-state.json` —
+//! служба. Кооперативный lock-файл в том же каталоге удерживается на всё время
+//! жизни службы, поэтому второй инстанс не затирает состояние; lock старше
+//! 60 секунд считается оставленным упавшим процессом и может быть перехвачен.
+//!
+//! Запись атомарная ([`adpi_core::learned::save_atomic`]) и с debounce:
+//! тик чаще интервала ничего не пишет. Остановка службы делает финальный
+//! flush, поэтому последний снимок ранга не теряется. CLI только читает файл:
+//! [`LearnedWriter`] живёт в сервисном процессе.
+//!
+//! Данные для записи приходят из [`adpi_core::learned::RankSnapshot`], который
+//! packet thread публикует в [`SelectionRuntime`]: сам селектор не Send и
+//! остаётся в своём потоке.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use adpi_core::learned::{save_atomic, LearnedState, RankSnapshot};
+use adpi_core::selection::SelectionRuntime;
+
+use crate::shutdown::ShutdownSignal;
+
+/// Имя файла состояния ранга.
+pub const LEARNED_STATE_FILE: &str = "learned-state.json";
+
+/// Имя кооперативного lock-файла писателя.
+pub const LEARNED_LOCK_FILE: &str = ".learned-state.lock";
+
+/// Интервал debounce между записями: 45 секунд, внутри требуемых 30–60.
+pub const LEARNED_WRITE_INTERVAL: Duration = Duration::from_secs(45);
+
+/// Возраст lock-файла, после которого он считается оставленным упавшим
+/// процессом.
+pub const LEARNED_LOCK_STALE: Duration = Duration::from_secs(60);
+
+/// Период проверки остановки и снимка ранга в фоновом потоке.
+const WRITER_TICK: Duration = Duration::from_secs(5);
+
+static LOCK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Фоновый писатель ранга с debounce и финальным flush.
+#[derive(Debug)]
+pub struct LearnedWriter {
+    directory: PathBuf,
+    fingerprint: u64,
+    interval: Duration,
+    state: Option<LearnedState>,
+    last_write: Option<Duration>,
+    /// Кооперативный lock на время жизни писателя; освобождается в Drop.
+    _lock: LearnedLock,
+}
+
+impl LearnedWriter {
+    /// Открывает писатель: берёт lock и читает существующее состояние.
+    ///
+    /// Битый файл не является ошибкой открытия: состояние остаётся None, и
+    /// служба стартует без приоров. Ошибка возвращается только для lock,
+    /// который держит другой живой писатель.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку ввода-вывода создания каталога, lock-файла или
+    /// чтения каталога.
+    pub fn open(directory: impl Into<PathBuf>, fingerprint: u64) -> io::Result<Self> {
+        let directory = directory.into();
+        fs::create_dir_all(&directory)?;
+        let lock = LearnedLock::acquire(&directory)?;
+        let state = fs::read_to_string(directory.join(LEARNED_STATE_FILE))
+            .ok()
+            .and_then(|text| LearnedState::from_json(&text));
+        Ok(Self {
+            directory,
+            fingerprint,
+            interval: LEARNED_WRITE_INTERVAL,
+            state,
+            last_write: None,
+            _lock: lock,
+        })
+    }
+
+    /// Задаёт интервал debounce; тестовый вход, боевой интервал — константа.
+    #[cfg(test)]
+    fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = interval;
+        self
+    }
+
+    /// Возвращает загруженное состояние, если файл был валиден.
+    #[must_use]
+    pub fn state(&self) -> Option<&LearnedState> {
+        self.state.as_ref()
+    }
+
+    /// Возвращает путь файла состояния.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.directory.join(LEARNED_STATE_FILE)
+    }
+
+    /// Сохраняет снимок, если с прошлой записи прошёл интервал debounce.
+    ///
+    /// Возвращает true только когда файл действительно перезаписан.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку ввода-вывода атомарной записи.
+    pub fn tick(&mut self, snapshot: &RankSnapshot, now: Duration) -> io::Result<bool> {
+        if self
+            .last_write
+            .is_some_and(|last| now.saturating_sub(last) < self.interval)
+        {
+            return Ok(false);
+        }
+        self.write(snapshot)?;
+        self.last_write = Some(now);
+        Ok(true)
+    }
+
+    /// Немедленно сохраняет снимок, игнорируя debounce.
+    ///
+    /// Вызывается на остановке службы: последний ранг не должен зависеть от
+    /// того, успел ли истечь интервал.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку ввода-вывода атомарной записи.
+    pub fn flush(&mut self, snapshot: &RankSnapshot) -> io::Result<()> {
+        self.write(snapshot)
+    }
+
+    fn write(&mut self, snapshot: &RankSnapshot) -> io::Result<()> {
+        let state = LearnedState::capture_observations(
+            &snapshot.entries,
+            self.fingerprint,
+            snapshot.captured_at,
+            wall_clock_ms(),
+        );
+        save_atomic(&self.path(), state.to_json().as_bytes())?;
+        self.state = Some(state);
+        Ok(())
+    }
+
+    /// Крутится до остановки: тикает debounce и делает финальный flush.
+    ///
+    /// Ошибки записи не останавливают службу: ранг не участвует в пакетных
+    /// решениях, а следующий тик повторит попытку.
+    pub fn run(mut self, runtime: Arc<SelectionRuntime>, shutdown: ShutdownSignal) {
+        let origin = Instant::now();
+        loop {
+            let stopping = shutdown.wait_timeout(WRITER_TICK);
+            let snapshot = runtime.rank_snapshot();
+            if stopping {
+                let _ = self.flush(&snapshot);
+                break;
+            }
+            let _ = self.tick(&snapshot, origin.elapsed());
+        }
+    }
+
+    /// Запускает writer отдельным потоком.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает ошибку, если поток не удалось создать.
+    pub fn spawn(
+        writer: Self,
+        runtime: Arc<SelectionRuntime>,
+        shutdown: ShutdownSignal,
+    ) -> io::Result<JoinHandle<()>> {
+        thread::Builder::new()
+            .name("adpi-learned-state".to_owned())
+            .spawn(move || writer.run(runtime, shutdown))
+    }
+}
+
+/// Кооперативный lock одного писателя.
+#[derive(Debug)]
+struct LearnedLock {
+    path: PathBuf,
+    nonce: String,
+}
+
+impl LearnedLock {
+    fn acquire(directory: &Path) -> io::Result<Self> {
+        let path = directory.join(LEARNED_LOCK_FILE);
+        // Две попытки: вторая только после удаления устаревшего lock.
+        for attempt in 0..2 {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let nonce = format!(
+                        "{}-{}-{}",
+                        process::id(),
+                        wall_clock_ms(),
+                        LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                    );
+                    if let Err(error) = writeln!(
+                        file,
+                        "pid {}\nwall_ms {}\nnonce {nonce}",
+                        process::id(),
+                        wall_clock_ms()
+                    ) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(error);
+                    }
+                    return Ok(Self { path, nonce });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt == 0 => {
+                    if !lock_is_stale(&path) {
+                        return Err(error);
+                    }
+                    fs::remove_file(&path)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("learned state is locked: {}", path.display()),
+        ))
+    }
+}
+
+impl Drop for LearnedLock {
+    fn drop(&mut self) {
+        if fs::read_to_string(&self.path)
+            .ok()
+            .is_some_and(|text| text.contains(&self.nonce))
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Возвращает true, когда lock-файл старше [`LEARNED_LOCK_STALE`].
+///
+/// Возраст берётся из записанного wall_ms, а для нечитаемого файла — из mtime:
+/// чужой формат не должен навсегда блокировать службу.
+fn lock_is_stale(path: &Path) -> bool {
+    let written_age = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("wall_ms "))
+                .and_then(|value| value.trim().parse::<u64>().ok())
+        })
+        .map(|stamp| wall_clock_ms().saturating_sub(stamp));
+    let file_age = fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+    let age = written_age.or(file_age);
+    let stale = u64::try_from(LEARNED_LOCK_STALE.as_millis()).unwrap_or(u64::MAX);
+    age.is_some_and(|age| age > stale)
+}
+
+/// Считает отпечаток по трём исходным конфигурационным документам каталога.
+///
+/// Читаются именно service.toml, domains.toml и strategies.toml, а не active
+/// snapshot: отпечаток описывает источники, из которых оператор собирает
+/// конфигурацию. Отсутствующий документ даёт пустую часть, а не ошибку:
+/// служба уже отчитается об этом через config store.
+#[must_use]
+pub fn fingerprint_for_directory(directory: &Path) -> u64 {
+    let service = fs::read(directory.join(adpi_config::SERVICE_FILE)).unwrap_or_default();
+    let domains = fs::read(directory.join(adpi_config::DOMAINS_FILE)).unwrap_or_default();
+    let strategies = fs::read(directory.join(adpi_config::STRATEGIES_FILE)).unwrap_or_default();
+    adpi_core::learned::config_fingerprint(&[&service, &domains, &strategies])
+}
+
+fn wall_clock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LearnedWriter, LEARNED_LOCK_FILE, LEARNED_STATE_FILE};
+    use adpi_core::learned::{
+        LearnedState, RankObservation, RankSnapshot, LEARNED_STATE_VERSION, PROFILE_VERSION,
+    };
+    use adpi_core::rules::RuleKey;
+    use adpi_core::selection::SelectionRuntime;
+    use adpi_model::{DomainName, StrategyId};
+    use std::fs;
+    use std::net::Ipv4Addr;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::shutdown::ShutdownSignal;
+
+    const FINGERPRINT: u64 = 0xfeed_face_cafe_beef;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "adpi-learned-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn observation(
+        strategy: &str,
+        attempts: u32,
+        successes: u32,
+        last_seen_ms: u64,
+    ) -> RankObservation {
+        RankObservation {
+            rule: RuleKey::domain(DomainName::parse("example.com").expect("domain")),
+            ip: Ipv4Addr::UNSPECIFIED,
+            strategy: StrategyId::new(strategy),
+            attempts,
+            successes,
+            last_seen: Duration::from_millis(last_seen_ms),
+        }
+    }
+
+    fn snapshot(entries: Vec<RankObservation>, captured_at_ms: u64) -> RankSnapshot {
+        RankSnapshot {
+            captured_at: Duration::from_millis(captured_at_ms),
+            entries,
+        }
+    }
+
+    #[test]
+    fn a_corrupt_state_file_starts_clean() {
+        let dir = temp_dir("corrupt");
+        fs::write(dir.join(LEARNED_STATE_FILE), b"{ truncated").expect("write corrupt");
+        let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open despite corrupt state");
+        assert!(writer.state().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn debounce_does_not_write_more_often_than_the_interval() {
+        let dir = temp_dir("debounce");
+        let mut writer = LearnedWriter::open(&dir, FINGERPRINT)
+            .expect("open")
+            .with_interval(Duration::from_secs(10));
+        let snap = snapshot(vec![observation("a", 5, 4, 1_000)], 2_000);
+        assert!(writer.tick(&snap, Duration::ZERO).expect("first write"));
+        let first = fs::read_to_string(writer.path()).expect("read first");
+
+        assert!(
+            !writer
+                .tick(&snap, Duration::from_secs(9))
+                .expect("debounced tick"),
+            "a tick inside the interval must not write"
+        );
+        assert_eq!(fs::read_to_string(writer.path()).expect("read"), first);
+
+        assert!(
+            writer
+                .tick(&snap, Duration::from_secs(10))
+                .expect("tick after interval"),
+            "the interval elapsed, the next tick writes"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flush_writes_even_before_the_interval() {
+        let dir = temp_dir("flush");
+        let mut writer = LearnedWriter::open(&dir, FINGERPRINT)
+            .expect("open")
+            .with_interval(Duration::from_secs(60));
+        writer
+            .tick(
+                &snapshot(vec![observation("a", 1, 1, 10)], 20),
+                Duration::ZERO,
+            )
+            .expect("first write");
+        writer
+            .flush(&snapshot(vec![observation("b", 7, 6, 10)], 20))
+            .expect("flush");
+        let state = LearnedState::from_json(&fs::read_to_string(writer.path()).expect("read"))
+            .expect("valid json");
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].strategy, StrategyId::new("b"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_second_writer_is_refused_while_the_lock_is_held() {
+        let dir = temp_dir("lock");
+        let first = LearnedWriter::open(&dir, FINGERPRINT).expect("first writer");
+        let error = LearnedWriter::open(&dir, FINGERPRINT).expect_err("second writer");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        drop(first);
+        assert!(
+            LearnedWriter::open(&dir, FINGERPRINT).is_ok(),
+            "the lock is released with the writer"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stale_lock_is_taken_over() {
+        let dir = temp_dir("stale-lock");
+        fs::write(dir.join(LEARNED_LOCK_FILE), b"pid 1\nwall_ms 0\nnonce dead")
+            .expect("write lock");
+        let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("take over stale lock");
+        drop(writer);
+        assert!(!dir.join(LEARNED_LOCK_FILE).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_saved_file_has_the_expected_version_profile_and_fingerprint() {
+        let dir = temp_dir("contents");
+        let mut writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open");
+        writer
+            .tick(
+                &snapshot(vec![observation("a", 5, 4, 1_000)], 2_000),
+                Duration::ZERO,
+            )
+            .expect("write");
+        let state = LearnedState::from_json(&fs::read_to_string(writer.path()).expect("read"))
+            .expect("valid json");
+        assert_eq!(state.version, LEARNED_STATE_VERSION);
+        assert_eq!(state.profile, PROFILE_VERSION);
+        assert_eq!(state.fingerprint, FINGERPRINT);
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].attempts, 5);
+        assert_eq!(state.entries[0].successes, 4);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stopping_the_writer_flushes_the_last_snapshot() {
+        let dir = temp_dir("stop-flush");
+        let runtime = Arc::new(SelectionRuntime::new());
+        runtime.publish_rank(snapshot(vec![observation("a", 3, 2, 500)], 1_000));
+        let writer = LearnedWriter::open(&dir, FINGERPRINT).expect("open");
+        let shutdown = ShutdownSignal::new();
+        let handle = LearnedWriter::spawn(writer, Arc::clone(&runtime), shutdown.clone())
+            .expect("spawn writer");
+        shutdown.request();
+        handle.join().expect("writer joins");
+        let state = LearnedState::from_json(
+            &fs::read_to_string(dir.join(LEARNED_STATE_FILE)).expect("flushed file"),
+        )
+        .expect("valid json");
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].strategy, StrategyId::new("a"));
+        let _ = fs::remove_dir_all(dir);
+    }
+}

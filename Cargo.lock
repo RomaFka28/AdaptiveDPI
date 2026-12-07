@@ -65,6 +65,7 @@ name = "adpi-service"
 version = "0.1.0"
 dependencies = [
  "adpi-config",
+ "adpi-core",
  "adpi-ipc",
  "adpi-model",
  "adpi-win",

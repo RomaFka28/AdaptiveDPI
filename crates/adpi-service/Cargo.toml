@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 adpi-config = { path = "../adpi-config" }
+adpi-core.workspace = true
 adpi-ipc = { path = "../adpi-ipc" }
 adpi-model.workspace = true
 # The library reports the shared doctor shape and reads the rolling audit log,

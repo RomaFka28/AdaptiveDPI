@@ -19,6 +19,10 @@ use std::time::Duration;
 use adpi_model::{Decision, DomainName, StrategyId};
 
 use crate::breaker::{Breaker, BreakerConfig, CircuitBreaker, ProbeBudget, SwitchBudget};
+use crate::learned::RankObservation;
+
+/// Максимум записей банов на один домен (адрес × стратегия).
+pub const VERDICT_BAN_CAPACITY: usize = 64;
 use crate::rules::RuleKey;
 use crate::scoring::{AttemptOutcome, StrategyScore};
 use crate::selection::{ProbeOutcome, SelectionPolicy, StrategySelection, SwitchReason};
@@ -106,13 +110,17 @@ pub struct DomainState {
     /// явный исход). Поздний исход со старой генерацией не учитывается breaker'ом.
     settled_probes: BTreeMap<StrategyId, u64>,
     next_probe_generation: u64,
-    /// Баны стратегий негативными вердиктами: ключ (IP, стратегия) — до
-    /// какого момента и метка. IP входит в ключ: вердикт наблюдён на
-    /// конкретном адресе и не должен глушить кандидата на других адресах.
-    verdict_bans: BTreeMap<(Ipv4Addr, StrategyId), (Duration, &'static str)>,
+    /// Баны стратегий негативными вердиктами: IP → стратегия → до какого
+    /// момента и метка. IP входит в ключ: вердикт наблюдён на конкретном
+    /// адресе и не должен глушить кандидата на других адресах. Двухуровневая
+    /// карта позволяет искать без клонирования StrategyId на горячем пути.
+    verdict_bans: BTreeMap<Ipv4Addr, BTreeMap<StrategyId, (Duration, &'static str)>>,
     /// Кандидаты правила в порядке конфигурации: нужны для пересчёта
     /// shadow-решения без нового decide.
     candidates: Vec<StrategyId>,
+    /// Адрес последнего решения: бан привязан к адресу, и пересчёт статуса
+    /// без нового decide должен использовать тот же адрес.
+    last_ip: Option<Ipv4Addr>,
     /// Последний shadow-расчёт смены; на решение не влияет.
     pub would_switch: Option<WouldSwitch>,
     last_seen: Duration,
@@ -162,6 +170,7 @@ impl DomainState {
             next_probe_generation: 0,
             verdict_bans: BTreeMap::new(),
             candidates: candidates.to_vec(),
+            last_ip: None,
             would_switch: None,
             last_seen: now,
             switches: 0,
@@ -309,6 +318,11 @@ impl DomainState {
     /// каждом пакете.
     pub(crate) fn next_status_event(&self, now: Duration) -> Option<Duration> {
         let mut next = self.probe_budget.next_expiry(now);
+        // Истечение бана меняет would-switch, поэтому это тоже status-событие.
+        if let Some(deadline) = self.next_ban_deadline(now) {
+            let tick = now.saturating_add(Duration::from_secs(1)).min(deadline);
+            next = Some(next.map_or(tick, |current| current.min(tick)));
+        }
         for breaker in self.breakers.values() {
             if let CircuitBreaker::Open(until) = breaker.state() {
                 if until > now {
@@ -358,15 +372,60 @@ impl DomainState {
         until: Duration,
         now: Duration,
     ) {
-        self.verdict_bans.retain(|_, (deadline, _)| *deadline > now);
+        self.verdict_bans.retain(|_, bans| {
+            bans.retain(|_, (deadline, _)| *deadline > now);
+            !bans.is_empty()
+        });
         if until <= now {
             return;
         }
         if !self.scores.contains_key(strategy) && self.current.as_ref() != Some(strategy) {
             return;
         }
+        // Ограниченная карта: длинный хвост адресов одного хоста не растёт.
+        while self.verdict_ban_count() >= VERDICT_BAN_CAPACITY {
+            self.evict_oldest_ban();
+        }
         self.verdict_bans
-            .insert((ip, strategy.clone()), (until, kind));
+            .entry(ip)
+            .or_default()
+            .insert(strategy.clone(), (until, kind));
+    }
+
+    /// Число записей банов по всем адресам.
+    fn verdict_ban_count(&self) -> usize {
+        self.verdict_bans.values().map(BTreeMap::len).sum()
+    }
+
+    /// Удаляет бан с ближайшим deadline.
+    fn evict_oldest_ban(&mut self) {
+        let victim = self
+            .verdict_bans
+            .iter()
+            .flat_map(|(ip, bans)| {
+                bans.iter()
+                    .map(move |(strategy, (until, _))| (*ip, strategy.clone(), *until))
+            })
+            .min_by_key(|(_, _, until)| *until)
+            .map(|(ip, strategy, _)| (ip, strategy));
+        if let Some((ip, strategy)) = victim {
+            if let Some(bans) = self.verdict_bans.get_mut(&ip) {
+                bans.remove(&strategy);
+                if bans.is_empty() {
+                    self.verdict_bans.remove(&ip);
+                }
+            }
+        }
+    }
+
+    /// Ближайший момент истечения бана.
+    pub(crate) fn next_ban_deadline(&self, now: Duration) -> Option<Duration> {
+        self.verdict_bans
+            .values()
+            .flat_map(|bans| bans.values())
+            .map(|(until, _)| *until)
+            .filter(|until| *until > now)
+            .min()
     }
 
     /// Возвращает true, когда стратегия забанена вердиктом на этом адресе.
@@ -375,7 +434,8 @@ impl DomainState {
             return false;
         };
         self.verdict_bans
-            .get(&(ip, strategy.clone()))
+            .get(&ip)
+            .and_then(|bans| bans.get(strategy))
             .is_some_and(|(until, _)| *until > now)
     }
 
@@ -383,6 +443,90 @@ impl DomainState {
     #[must_use]
     pub fn candidates(&self) -> &[StrategyId] {
         &self.candidates
+    }
+
+    /// Отдаёт наблюдения оценок для персистентности ранга.
+    ///
+    /// Read-only: пустые оценки не попадают, порядок детерминирован
+    /// BTreeMap стратегий. Для доменного ключа адрес — 0.0.0.0: оценка
+    /// домена не привязана к одному адресу.
+    pub(crate) fn rank_observations(&self, rule: &RuleKey, out: &mut Vec<RankObservation>) {
+        let ip = rule.as_ipv4().unwrap_or(Ipv4Addr::UNSPECIFIED);
+        for (strategy, score) in &self.scores {
+            if score.attempts() == 0 {
+                continue;
+            }
+            out.push(RankObservation {
+                rule: rule.clone(),
+                ip,
+                strategy: strategy.clone(),
+                attempts: u32::try_from(score.attempts()).unwrap_or(u32::MAX),
+                successes: u32::try_from(score.successes()).unwrap_or(u32::MAX),
+                last_seen: score.last_updated(),
+            });
+        }
+    }
+
+    /// Заполняет пустую оценку сохранённым рангом.
+    ///
+    /// Это не вердикт: breaker, бюджет, текущая стратегия и баны не меняются.
+    /// Стратегия обязана быть кандидатом, её оценка и breaker обязаны быть
+    /// пустыми. Бан привязан к адресу; для доменного ключа без адреса
+    /// (0.0.0.0) баном считается любая запись этой стратегии, чтобы ранг не
+    /// воскресил стратегию через чужой адрес.
+    pub fn seed_prior(
+        &mut self,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        attempts: u64,
+        successes: u64,
+        now: Duration,
+    ) -> bool {
+        if attempts == 0 || !self.candidates.contains(strategy) {
+            return false;
+        }
+        if self
+            .scores
+            .get(strategy)
+            .is_none_or(|score| score.attempts() > 0)
+        {
+            return false;
+        }
+        let banned = if ip.is_unspecified() {
+            self.verdict_bans
+                .values()
+                .any(|bans| bans.get(strategy).is_some_and(|(until, _)| *until > now))
+        } else {
+            self.verdict_banned(Some(ip), strategy, now)
+        };
+        if banned {
+            return false;
+        }
+        let Some(breaker) = self.breakers.get(strategy) else {
+            return false;
+        };
+        if breaker.state() != CircuitBreaker::Closed
+            || breaker.probe_deadline().is_some()
+            || breaker.failures_in_window(now) > 0
+        {
+            return false;
+        }
+        if let Some(score) = self.scores.get_mut(strategy) {
+            score.seed(attempts, successes, now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Запоминает адрес решения для пересчёта shadow-проекции.
+    pub(crate) fn set_last_ip(&mut self, ip: Option<Ipv4Addr>) {
+        self.last_ip = ip;
+    }
+
+    /// Адрес последнего решения.
+    pub(crate) const fn last_ip(&self) -> Option<Ipv4Addr> {
+        self.last_ip
     }
 
     /// Пересчитывает shadow-решение без нового decide.
@@ -418,11 +562,10 @@ impl DomainState {
             return None;
         }
         let current = self.current.as_ref()?;
-        let verdict_block = ip.and_then(|ip| {
-            self.verdict_bans
-                .get(&(ip, current.clone()))
-                .filter(|(until, _)| *until > now)
-        });
+        let verdict_block = ip
+            .and_then(|ip| self.verdict_bans.get(&ip))
+            .and_then(|bans| bans.get(current))
+            .filter(|(until, _)| *until > now);
         let breaker_blocked = self
             .breakers
             .get(current)
@@ -466,6 +609,8 @@ impl DomainState {
         }
         if self.candidates != candidates {
             self.candidates = candidates.to_vec();
+            // Кандидат из прошлой конфигурации не должен оставаться в status.
+            self.would_switch = None;
         }
 
         for candidate in candidates {

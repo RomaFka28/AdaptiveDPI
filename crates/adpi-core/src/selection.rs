@@ -71,6 +71,9 @@ use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
 };
 use crate::domain_state::{DomainState, ProbeOwnership, WouldSwitch};
+use crate::learned::{
+    LearnedApplyReport, LearnedSeed, RankObservation, RankSnapshot, LEARNED_CLOCK_SKEW,
+};
 use crate::scoring::{AttemptOutcome, MIN_SCORE_SAMPLES};
 use crate::verdicts::Verdict;
 
@@ -275,6 +278,11 @@ struct StatusMarker {
 pub struct SelectionRuntime {
     auto_switch: AtomicBool,
     published: Mutex<PublishedSelection>,
+    /// Последний снимок ранга для персистентности learned-state.
+    ///
+    /// Селектор не является Send и живёт в packet thread; снимок позволяет
+    /// writer'у сервиса забрать rank без доступа к самому селектору.
+    rank: Mutex<RankSnapshot>,
 }
 
 impl SelectionRuntime {
@@ -284,6 +292,7 @@ impl SelectionRuntime {
         Self {
             auto_switch: AtomicBool::new(false),
             published: Mutex::new(PublishedSelection::default()),
+            rank: Mutex::new(RankSnapshot::default()),
         }
     }
 
@@ -314,6 +323,26 @@ impl SelectionRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .status
             .clone()
+    }
+
+    /// Возвращает последний опубликованный снимок ранга.
+    #[must_use]
+    pub fn rank_snapshot(&self) -> RankSnapshot {
+        self.rank
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Публикует снимок ранга для writer'а сервиса.
+    ///
+    /// Вызывается packet thread вместе со снимком выбора; writer только
+    /// читает. Пустой снимок валиден: он означает, что оценок ещё нет.
+    pub fn publish_rank(&self, snapshot: RankSnapshot) {
+        *self
+            .rank
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
     }
 
     fn needs_publish(&self, generation: u64) -> bool {
@@ -571,6 +600,15 @@ impl Selector {
     }
 
     /// Пересчитывает ближайшее time-derived status событие по всем доменам.
+    /// Пересчитывает shadow-проекцию всех доменов по их последнему адресу.
+    fn refresh_would_switches(&mut self, now: Duration) {
+        let policy = self.policy;
+        for state in self.domains.values_mut() {
+            let ip = state.last_ip();
+            state.refresh_would_switch(&policy, ip, now);
+        }
+    }
+
     fn compute_next_status_event(&self) -> Option<Duration> {
         self.domains
             .values()
@@ -634,6 +672,44 @@ impl Selector {
     #[must_use]
     pub fn rule_state(&self, key: &RuleKey) -> Option<&DomainState> {
         self.domains.get(key)
+    }
+
+    /// Обходит существующие домены и отдаёт наблюдения ранга.
+    ///
+    /// Read-only: домены не создаются и не меняются. Порядок детерминирован
+    /// BTreeMap доменов и стратегий внутри каждого домена.
+    #[must_use]
+    pub fn rank_observations(&self) -> Vec<RankObservation> {
+        let mut observations = Vec::new();
+        for (key, state) in &self.domains {
+            state.rank_observations(key, &mut observations);
+        }
+        observations
+    }
+
+    /// Заполняет ранг существующего домена.
+    ///
+    /// Не трогает breaker, бюджет, текущую стратегию и баны вердиктов:
+    /// сохранённый ранг — приоритет, а не вердикт. Возвращает true только
+    /// когда пустая оценка кандидата была заполнена.
+    pub fn seed_prior(
+        &mut self,
+        key: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        attempts: u64,
+        successes: u64,
+        now: Duration,
+    ) -> bool {
+        let Some(state) = self.domains.get_mut(key) else {
+            return false;
+        };
+        let seeded = state.seed_prior(ip, strategy, attempts, successes, now);
+        if seeded {
+            self.last_now = self.last_now.max(now);
+            self.bump_status_generation();
+        }
+        seeded
     }
 
     /// Возвращает привязанную стратегию потока, пока handshake не завершён.
@@ -770,8 +846,10 @@ impl Selector {
             };
             state.touch(now);
             let before = state.current().cloned();
+            let before_shadow = state.would_switch.clone();
             state.ensure_candidates(&strategies, now);
-            repaired_any |= before != state.current().cloned();
+            repaired_any |=
+                before != state.current().cloned() || before_shadow != state.would_switch;
         }
 
         if removed_any || repaired_any {
@@ -905,8 +983,13 @@ impl Selector {
         // without candidates returns Direct before any state exists, so it must
         // not publish a snapshot on every handshake. Probe reservations and
         // quarantine transitions are status-visible too, not only switches.
-        let status_changed =
-            self.take_due_status_event() || self.status_changed(key, &before_status);
+        let due = self.take_due_status_event();
+        if due {
+            // Истёкший бан должен исчезнуть из status, не дожидаясь нового
+            // handshake. Обход доменов редкий: раз в секунду, не на пакет.
+            self.refresh_would_switches(now);
+        }
+        let status_changed = due || self.status_changed(key, &before_status);
         if self.switch_count(key) != before || status_changed {
             self.bump_status_generation();
         }
@@ -988,6 +1071,7 @@ impl Selector {
                 std::net::IpAddr::V4(ip) => Some(ip),
                 std::net::IpAddr::V6(_) => None,
             };
+            state.set_last_ip(ip);
             let would_switch = state.would_switch(candidates, &policy, ip, now);
             state.would_switch = would_switch;
             let ownership = match &decision {
@@ -1579,6 +1663,47 @@ impl SelectorController {
         self.publish_selection_status(true);
     }
 
+    /// Применяет сохранённый ранг к текущему набору правил.
+    ///
+    /// Домены создаются только для совместимого состояния: устаревший
+    /// отпечаток или timestamp из будущего не наполняют селектор чужими
+    /// записями. Применение не меняет пакетных решений само по себе — это
+    /// приоритет ранга, а не вердикт, и dwell time домена остаётся в силе.
+    pub fn apply_learned(
+        &mut self,
+        seed: &LearnedSeed,
+        now: Duration,
+        wall_ms: u64,
+    ) -> LearnedApplyReport {
+        let skew_ms = u64::try_from(LEARNED_CLOCK_SKEW.as_millis()).unwrap_or(u64::MAX);
+        let candidates = self
+            .candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut selector = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seed.state.is_compatible(seed.fingerprint)
+            && seed.state.saved_at_wall_ms <= wall_ms.saturating_add(skew_ms)
+        {
+            for entry in &seed.state.entries {
+                if let Some(strategies) = candidates.candidates_for_rule_key(&entry.rule) {
+                    if !strategies.is_empty() {
+                        selector.ensure_key(entry.rule.clone(), strategies, now);
+                    }
+                }
+            }
+        }
+        let report = seed
+            .state
+            .apply(&mut selector, seed.fingerprint, now, wall_ms);
+        drop(selector);
+        drop(candidates);
+        self.publish_selection_status(true);
+        report
+    }
+
     /// Включает или выключает автоматическую запись handshake-исходов.
     ///
     /// Это явный административный переключатель: без него record_outcome
@@ -1618,8 +1743,32 @@ impl SelectorController {
             return;
         }
         let status = selector.selection_status(self.runtime.auto_switch());
+        let rank = RankSnapshot {
+            captured_at: selector.last_now,
+            entries: selector.rank_observations(),
+        };
         drop(selector);
         self.runtime.publish(generation, status);
+        self.runtime.publish_rank(rank);
+    }
+
+    /// Публикует текущий снимок ранга независимо от generation.
+    ///
+    /// Нужен на остановке packet thread: счётчики стратегий меняются и без
+    /// изменения status-маркера, а финальный flush writer'а обязан видеть
+    /// последние данные. Ошибки блокировки не фатальны: снимок останется
+    /// прежним, как и при обычной публикации.
+    pub fn publish_rank(&self) {
+        let selector = self
+            .selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rank = RankSnapshot {
+            captured_at: selector.last_now,
+            entries: selector.rank_observations(),
+        };
+        drop(selector);
+        self.runtime.publish_rank(rank);
     }
 
     /// Возвращает привязанную стратегию потока.
@@ -2039,6 +2188,38 @@ mod tests {
         assert_eq!(would.evidence, "tls_failing");
     }
 
+    #[test]
+    fn a_verdict_ban_bumps_the_status_generation() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("gen.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        selector.decide(&shadow_flow(40_900), &domain, &candidates, Duration::ZERO);
+        let before = selector.status_generation();
+
+        selector.note_verdict_ban(
+            &key,
+            Ipv4Addr::new(198, 51, 100, 20),
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        assert!(
+            selector.status_generation() > before,
+            "a new would-switch must be publishable"
+        );
+        assert!(selector.selection_status(false).domains[0]
+            .would_switch
+            .is_some());
+    }
     #[test]
     fn a_verdict_ban_for_an_unknown_rule_creates_no_domain() {
         let mut selector = Selector::new(SelectionPolicy::default());
