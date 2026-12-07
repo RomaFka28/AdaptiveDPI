@@ -681,6 +681,11 @@ fn real_pipeline_replay_measurement() {
 
     assert_eq!(measurements[1].reassembled_tail_transformed_flows, 1);
     assert_eq!(measurements[5].abandonment_count, 1);
+    // The trailing-record flow is reassembled with its tail, so its first
+    // record is transformed and it does not fail open any more.
+    assert_eq!(measurements[6].reassembled_flows, 1);
+    assert_eq!(measurements[6].reassembled_tail_transformed_flows, 1);
+    assert_eq!(measurements[6].fail_open_reassembled, 0);
     let total = measurements
         .iter()
         .fold(ScenarioMeasurement::default(), |mut total, item| {
@@ -690,17 +695,20 @@ fn real_pipeline_replay_measurement() {
     assert_eq!(total.input_packets, 35);
     assert_eq!(total.input_handshake_flows, 9);
     assert_eq!(total.input_handshake_packets, 33);
-    // Hold-and-rewrite releases contiguous, duplicate and tls_record_split
-    // scenarios; out-of-order, overlapping and trailing-record flows fail open.
-    assert_eq!(total.reassembled_flows, 3);
-    assert_eq!(total.transformed_flows, 4);
-    assert_eq!(total.reassembled_tail_transformed_flows, 3);
+    // Hold-and-rewrite releases contiguous, duplicate, trailing-record and
+    // tls_record_split scenarios; out-of-order and overlapping flows still fail
+    // open. A trailing record (early data in the completing segment) is kept as
+    // part of the reassembly: the first record is transformed and the tail is
+    // released unchanged, instead of failing the whole flow open.
+    assert_eq!(total.reassembled_flows, 4);
+    assert_eq!(total.transformed_flows, 5);
+    assert_eq!(total.reassembled_tail_transformed_flows, 4);
     assert_eq!(total.direct_unsupported_flows, 0);
     assert_eq!(total.abandonment_count, 1);
-    assert_eq!(total.injected, 4);
-    assert_eq!(total.fail_open_reassembled, 3);
-    assert_eq!(total.fail_open, 3);
-    assert_eq!(total.adapter_fail_open, 3);
+    assert_eq!(total.injected, 5);
+    assert_eq!(total.fail_open_reassembled, 2);
+    assert_eq!(total.fail_open, 2);
+    assert_eq!(total.adapter_fail_open, 2);
 
     println!(
         "total: input_packets={} input_handshake_flows={} input_handshake_packets={} reassembled_flows={} transformed_flows={} reassembled_tail_transformed_flows={} direct_unsupported_flows={} abandonment_count={} pipeline.injected={} pipeline.fail_open.reassembled={} pipeline.fail_open={} adapter.fail_open={}",
