@@ -30,15 +30,17 @@
 
 - 30 правил в `config/domains.toml`: YouTube и его CDN (11, включая
   `yt3.googleusercontent.com`; исключение — `*.c.youtube.com`, он на упорядоченном
-  `tls_split`), X (7) и Discord (10) начинаются с `tls_multidisorder`;
+  `tls_split`) начинаются с `tls_multidisorder`; X (7) и Discord (10) — с
+  `tls_fake_sni` (живой прогон 2026-12-07: их фильтр собирает любой сплит и
+  сбрасывает поток, а поддельный ClientHello проходит);
   `github.com` и `objects.githubusercontent.com` — с `tls_split`.
 - `config/strategies.toml`: `tls_split` (позиции `sni`+`midsld`, `disorder=false`) и
   `tls_multidisorder` (те же позиции, `disorder=true`), плюс `tls_fake_sni` и
   `http_host_split`. Доступен opt-in `randomize_split` (по умолчанию выключен):
   сдвигает границу `sni` внутри имени детерминированно по байтам ClientHello.
-- Pin-тест `shipped_config_uses_multidisorder_for_the_blocked_sites` держит состав
-  набора (ровно 30), полные пары кандидатов, `action = allow`, пустые exclusions и
-  отсутствие дублей.
+- Pin-тест `shipped_config_uses_fake_sni_first_for_the_blocked_sites` держит
+  состав набора (ровно 30), полные пары кандидатов, `action = allow`, пустые
+  exclusions и отсутствие дублей.
 
 ## Живой прогон 2026-12-05
 
@@ -208,6 +210,25 @@ options при disorder остаются на первом выданном се
   `www.youtube.com` с `tls_split` первым — после серии отказов
   `active_strategy=tls_multidisorder`, `last_switch_reason=breaker_failover`,
   `switches=1`, `tls_split` в карантине; страница грузится.
+
+## Обход X и Discord (2026-12-07)
+
+- Живой A/B на закреплённом IP (`curl --resolve`, один и тот же узел, контроль
+  `tls_fake_sni` после каждого варианта): `tls_split` и `tls_multidisorder` —
+  0/6, в том числе со сплитом внутри имени (`sni+2`) и с `seqovl = 8`;
+  `tls_fake_sni` — 9/9 (x.com, www.x.com, api.x.com, t.co, pbs.twimg.com,
+  discord.com, gateway.discord.gg). Сплит на старте SNI оставляет полное имя во
+  втором сегменте, сплит внутри имени — два обрывка, но фильтр всё равно рвёт
+  поток; проходит только поддельный ClientHello с чужим SNI.
+- `seqovl` в текущей реализации не может спрятать SNI: второй кусок начинается
+  на N байт раньше границы и снова содержит всё имя целиком, поэтому параметр
+  бесполезен против SNI-фильтра (подтверждено 0/5 живьём).
+- Поэтому у X, Discord, `t.co` и `*.twimg.com` первым кандидатом стал
+  `tls_fake_sni`, `tls_multidisorder` остался запасным. YouTube не трогали:
+  `tls_multidisorder` там работает.
+- Внешний шум: IP X периодически блокируют на уровне TCP — проверено с
+  остановленной службой (`example.com` 200, `x.com` SYN-timeout), поэтому все
+  сравнения делались на одном закреплённом IP с контролем.
 
 ## Релиз
 

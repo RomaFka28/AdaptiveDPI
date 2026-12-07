@@ -3184,7 +3184,7 @@ seqovl = 4
 }
 
 #[test]
-fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
+fn shipped_config_uses_fake_sni_first_for_the_blocked_sites() {
     const YOUTUBE: [&str; 10] = [
         "youtube.com",
         "www.youtube.com",
@@ -3197,9 +3197,10 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
         "*.ytimg.com",
         "*.ggpht.com",
     ];
-    // X and Discord are reassembled and reset under the ordered split on this
-    // ISP, so they ship the disordered profile too.
-    const DISORDER_X_DISCORD: [&str; 9] = [
+    // X and Discord are reset by this ISP even with a disordered split: a
+    // reassembling filter still finds the real SNI in one of the segments.
+    // The fake ClientHello is the only live-tested evader on those hosts.
+    const FAKE_X_DISCORD: [&str; 9] = [
         "x.com",
         "www.x.com",
         "api.x.com",
@@ -3212,8 +3213,8 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
     ];
 
     // Subdomain rules added after the live run; the one exact host is listed
-    // with the wildcards because it must keep the same disordered profile.
-    const DISORDER_SUBDOMAINS: [&str; 8] = [
+    // with the wildcards because it must keep the same fake-first profile.
+    const FAKE_SUBDOMAINS: [&str; 8] = [
         "*.x.com",
         "*.twimg.com",
         "*.discord.com",
@@ -3274,7 +3275,7 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
         );
     }
 
-    for pattern in DISORDER_X_DISCORD {
+    for pattern in FAKE_X_DISCORD {
         let rule = bundle
             .domains
             .iter()
@@ -3287,12 +3288,12 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
             .collect();
         assert_eq!(
             candidates.as_slice(),
-            ["tls_multidisorder", "tls_fake_sni"],
-            "config/domains.toml: {pattern} must start with tls_multidisorder, got {candidates:?}"
+            ["tls_fake_sni", "tls_multidisorder"],
+            "config/domains.toml: {pattern} must start with tls_fake_sni, got {candidates:?}"
         );
     }
 
-    for pattern in DISORDER_SUBDOMAINS {
+    for pattern in FAKE_SUBDOMAINS {
         let rule = bundle
             .domains
             .iter()
@@ -3305,13 +3306,13 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
             .collect();
         assert_eq!(
             candidates.as_slice(),
-            ["tls_multidisorder", "tls_fake_sni"],
-            "config/domains.toml: {pattern} must keep tls_multidisorder first, got {candidates:?}"
+            ["tls_fake_sni", "tls_multidisorder"],
+            "config/domains.toml: {pattern} must keep tls_fake_sni first, got {candidates:?}"
         );
     }
 
     // GitHub is not filtered; keep it on the ordered split so the shipped
-    // allowlist stays explicit about what does not need the disordered profile.
+    // allowlist stays explicit about what does not need a faked profile.
     for pattern in ["github.com", "objects.githubusercontent.com"] {
         let rule = bundle
             .domains
@@ -3349,11 +3350,12 @@ fn shipped_config_uses_multidisorder_for_the_blocked_sites() {
         "config/domains.toml: {pattern} must try the ordered split first"
     );
 
-    // The disordered profile must not leak onto an unrelated rule.
+    // The disordered profile must not leak onto an unrelated rule; it stays a
+    // fallback for the fake-first sites, so they count as allowed carriers.
     let disorder_patterns: Vec<&str> = YOUTUBE
         .iter()
-        .chain(DISORDER_X_DISCORD.iter())
-        .chain(DISORDER_SUBDOMAINS.iter())
+        .chain(FAKE_X_DISCORD.iter())
+        .chain(FAKE_SUBDOMAINS.iter())
         .chain(["*.c.youtube.com"].iter())
         .copied()
         .collect();
