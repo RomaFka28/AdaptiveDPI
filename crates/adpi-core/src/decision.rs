@@ -194,10 +194,12 @@ pub struct PipelineConfig {
     /// handshake records Timeout and releases the pin after this bound instead
     /// of waiting for `flow_ttl`. HTTP pins and pin release keep using
     /// `flow_ttl`; a capacity sweep that reaps an observed pin applies the
-    /// same shorter bound. After the Timeout the flow is marked
-    /// direct and a later packet re-decides from scratch; a genuinely slow
-    /// server above the timeout is counted as a failure, which is why the knob
-    /// is opt-in and clamped to `flow_ttl`. None keeps the previous behaviour.
+    /// same shorter bound. After the Timeout the flow is marked direct for the
+    /// whole `flow_ttl`: later packets of that five-tuple are forwarded without
+    /// a decision, and only a new flow or a new SYN with a different origin
+    /// re-decides. A genuinely slow server above the timeout is counted as a
+    /// failure, which is why the knob is opt-in and clamped to `flow_ttl`.
+    /// None keeps the previous behaviour.
     pub handshake_outcome_timeout: Option<Duration>,
 }
 
