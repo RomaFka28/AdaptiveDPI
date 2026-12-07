@@ -618,9 +618,13 @@ impl Selector {
         );
         // Переход состояния адреса меняет shadow-проекцию и без решения:
         // pipeline может уйти в forward раньше, чем домен решится.
-        if self.ip_blocked(ip, now) != blocked_before {
-            self.refresh_would_switches(now);
-            self.bump_status_generation();
+        let blocked_after = self.ip_blocked(ip, now);
+        if blocked_after != blocked_before {
+            self.last_now = self.last_now.max(now);
+            let changed = self.refresh_domains_on(ip, blocked_after, now);
+            if changed {
+                self.bump_status_generation();
+            }
         }
     }
 
@@ -628,6 +632,24 @@ impl Selector {
     #[must_use]
     pub fn ip_blocked(&self, ip: Ipv4Addr, now: Duration) -> bool {
         self.ip_state_blocked(ip, now)
+    }
+
+    /// Пересчитывает shadow-проекцию доменов, решавших на этом адресе.
+    ///
+    /// Возвращает true, если хотя бы одна проекция изменилась. Домены с
+    /// другим last_ip не трогаются: переход адреса не влияет на их гейт.
+    fn refresh_domains_on(&mut self, ip: Ipv4Addr, blocked: bool, now: Duration) -> bool {
+        let policy = self.policy;
+        let mut changed = false;
+        for state in self.domains.values_mut() {
+            if state.last_ip() != Some(ip) {
+                continue;
+            }
+            let before = state.would_switch.clone();
+            state.refresh_would_switch(&policy, Some(ip), blocked, now);
+            changed |= before != state.would_switch;
+        }
+        changed
     }
 
     /// Единый гейт IP-вердикта: окно и любой из двух флагов.
@@ -709,10 +731,18 @@ impl Selector {
     }
 
     fn compute_next_status_event(&self) -> Option<Duration> {
-        self.domains
+        let domains = self
+            .domains
             .values()
-            .filter_map(|state| state.next_status_event(self.last_now))
-            .min()
+            .filter_map(|state| state.next_status_event(self.last_now));
+        // Истечение IP-окна снимает гейт и меняет would-switch: это тоже
+        // time-derived событие, иначе status держал бы stale проект до
+        // следующего решения.
+        let ips = self
+            .ip_states
+            .values()
+            .map(|state| state.observed_at.saturating_add(DEFAULT_VERDICT_WINDOW));
+        domains.chain(ips).filter(|at| *at > self.last_now).min()
     }
 
     /// Возвращает снимок активных стратегий и причин смен.
@@ -2237,6 +2267,8 @@ impl Controller for SelectorController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .note_ip_state(ip, tcp_failing, intercepted, now);
+        // Переход гейта виден без решения: снимок обязан уйти в runtime.
+        self.publish_selection_status(false);
     }
 
     fn note_verdict_ban(
@@ -2264,12 +2296,14 @@ impl Controller for SelectorController {
 
 #[cfg(test)]
 mod tests {
-    use super::{switch_delta, SelectionPolicy, Selector};
+    use super::{switch_delta, SelectionPolicy, SelectionRuntime, Selector, SelectorController};
     use crate::domain_state::WouldSwitchReason;
     use crate::rules::RuleKey;
     use crate::verdicts::Verdict;
     use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
+    use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
@@ -2445,6 +2479,51 @@ mod tests {
         assert!(selector.selection_status(false).domains[0]
             .would_switch
             .is_none());
+    }
+    #[test]
+    fn an_ip_gate_transition_reaches_the_published_runtime() {
+        let domain = DomainName::parse("runtime.example.com").expect("valid domain");
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let mut map = BTreeMap::new();
+        map.insert(domain.clone(), candidates.to_vec());
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let runtime = Arc::new(SelectionRuntime::new());
+        let mut controller = SelectorController::with_runtime(policy, map, Arc::clone(&runtime));
+        use crate::traits::Controller;
+        let flow = shadow_flow(43_500);
+        controller.decide_at(&flow, Some(&domain), Duration::from_secs(1));
+        let key = RuleKey::domain(domain.clone());
+        // Trait-путь бана берёт время последнего решения.
+        Controller::note_verdict_ban(
+            &mut controller,
+            &key,
+            Ipv4Addr::new(198, 51, 100, 20),
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+        );
+        controller.publish_selection_status(true);
+        let before = runtime.status();
+        assert!(before.domains[0].would_switch.is_some());
+
+        // Без решения: гейт адреса должен дойти до runtime сразу.
+        controller.note_ip_state(
+            Ipv4Addr::new(198, 51, 100, 20),
+            true,
+            false,
+            Duration::from_secs(2),
+        );
+        let after = runtime.status();
+        assert!(
+            after.domains[0].would_switch.is_none(),
+            "the published snapshot must drop an impossible failover"
+        );
     }
     #[test]
     fn an_ip_verdict_only_blocks_its_own_address_and_expires() {

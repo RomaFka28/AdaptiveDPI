@@ -5,7 +5,7 @@
 //! pipeline и селектор — следующий шаг; здесь только данные, пороги и тесты.
 //! Семантика — `docs/p2-semantics.md`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
@@ -50,12 +50,6 @@ pub const STALL_RETRANSMIT_WINDOW: Duration = Duration::from_secs(10);
 
 /// Максимум потоков, которые помнят свой Hello для detect.late_event.
 pub const RECENT_HELLOS_CAPACITY: usize = 8_192;
-
-/// Срок жизни кэша tcp_failing на адрес.
-pub const TCP_FAILING_CACHE_TTL: Duration = Duration::from_secs(5);
-
-/// Максимум адресов в кэше IP-состояний.
-pub const IP_STATES_CAPACITY: usize = 4_096;
 
 /// Вердикт, выданный по свидетельствам.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,6 +528,9 @@ impl TcpAttempt {
 #[derive(Debug, Default)]
 pub struct AttemptTable {
     attempts: HashMap<FlowKey, (Ipv4Addr, TcpAttempt)>,
+    /// Индекс по адресу: tcp_failing сканирует только попытки этого IP, а не
+    /// всю таблицу на каждом решении.
+    by_ip: HashMap<Ipv4Addr, BTreeSet<FlowKey>>,
     capacity: usize,
     per_ip_capacity: usize,
     ttl: Duration,
@@ -555,6 +552,7 @@ impl AttemptTable {
     pub fn with_limits(capacity: usize, per_ip_capacity: usize, ttl: Duration) -> Self {
         Self {
             attempts: HashMap::new(),
+            by_ip: HashMap::new(),
             capacity,
             per_ip_capacity,
             ttl,
@@ -582,6 +580,7 @@ impl AttemptTable {
                 self.evict_globally();
             }
         }
+        self.by_ip.entry(ip).or_default().insert(flow);
         let entry = self
             .attempts
             .entry(flow)
@@ -600,8 +599,14 @@ impl AttemptTable {
     pub fn tcp_failing(&self, ip: Ipv4Addr, now: Duration) -> bool {
         let mut attempts = 0u32;
         let mut failures = 0u32;
-        for (key_ip, attempt) in self.attempts.values() {
-            if *key_ip != ip || now.saturating_sub(attempt.first_syn) >= self.ttl {
+        let Some(flows) = self.by_ip.get(&ip) else {
+            return false;
+        };
+        for flow in flows {
+            let Some((_, attempt)) = self.attempts.get(flow) else {
+                continue;
+            };
+            if now.saturating_sub(attempt.first_syn) >= self.ttl {
                 continue;
             }
             attempts = attempts.saturating_add(1);
@@ -617,6 +622,12 @@ impl AttemptTable {
         let ttl = self.ttl;
         self.attempts
             .retain(|_, (_, attempt)| now.saturating_sub(attempt.last_syn) < ttl);
+        // Индекс пересобирается после прореживания: он меньше таблицы и
+        // пересборка здесь дешевле поддержки на каждом удалении.
+        self.by_ip.clear();
+        for (flow, (ip, _)) in &self.attempts {
+            self.by_ip.entry(*ip).or_default().insert(*flow);
+        }
     }
 
     /// Возвращает число попыток (для тестов и status).
@@ -641,7 +652,14 @@ impl AttemptTable {
             .min_by_key(|(_, (_, attempt))| (!attempt.is_established(), attempt.last_syn))
             .map(|(flow, _)| *flow);
         if let Some(flow) = victim {
-            self.attempts.remove(&flow);
+            if let Some((ip, _)) = self.attempts.remove(&flow) {
+                if let Some(flows) = self.by_ip.get_mut(&ip) {
+                    flows.remove(&flow);
+                    if flows.is_empty() {
+                        self.by_ip.remove(&ip);
+                    }
+                }
+            }
         }
     }
 
@@ -652,7 +670,14 @@ impl AttemptTable {
             .min_by_key(|(_, (_, attempt))| (!attempt.is_established(), attempt.last_syn))
             .map(|(flow, _)| *flow);
         if let Some(flow) = victim {
-            self.attempts.remove(&flow);
+            if let Some((ip, _)) = self.attempts.remove(&flow) {
+                if let Some(flows) = self.by_ip.get_mut(&ip) {
+                    flows.remove(&flow);
+                    if flows.is_empty() {
+                        self.by_ip.remove(&ip);
+                    }
+                }
+            }
         }
     }
 }
@@ -1079,9 +1104,7 @@ pub struct VerdictState {
     /// Потоки, по которым был Hello: поздние события таких потоков считаются
     /// поздними и после вытеснения слота.
     recent_hellos: std::collections::HashMap<FlowKey, Duration>,
-    /// Кэш tcp_failing по адресу: полный обход попыток на каждом решении рос
-    /// бы с историей трафика. Окно 5 секунд не меняет решения на практике.
-    tcp_failing_cache: HashMap<Ipv4Addr, (Duration, bool)>,
+
     attempts: AttemptTable,
     snis: SniTable,
     strategies: HashMap<(RuleKey, Ipv4Addr), HashMap<StrategyId, StrategyEvidence>>,
@@ -1104,7 +1127,6 @@ impl VerdictState {
         Self {
             conns: ConnTable::new(),
             recent_hellos: HashMap::new(),
-            tcp_failing_cache: HashMap::new(),
             attempts: AttemptTable::new(),
             snis: SniTable::new(),
             strategies: HashMap::new(),
@@ -1119,8 +1141,6 @@ impl VerdictState {
     /// удаляется, а попытка начинает счёт заново. Повтор SYN с тем же seq
     /// остаётся ретрансмиссией.
     pub fn on_syn(&mut self, flow: FlowKey, ip: Ipv4Addr, seq: u32, now: Duration) -> bool {
-        // Новая попытка меняет tcp_failing: кэш адреса устарел.
-        self.tcp_failing_cache.remove(&ip);
         let Some(attempt) = self.attempts.attempt_mut(flow, ip, now) else {
             return false;
         };
@@ -1137,7 +1157,6 @@ impl VerdictState {
 
     /// Учитывает SYN-ACK и запоминает его TTL для классификации RST.
     pub fn on_synack(&mut self, flow: FlowKey, ip: Ipv4Addr, ttl: u8, now: Duration) {
-        self.tcp_failing_cache.remove(&ip);
         if let Some(attempt) = self.attempts.attempt_mut(flow, ip, now) {
             attempt.synack_at = Some(now);
             attempt.synack_ttl = Some(ttl);
@@ -1472,25 +1491,10 @@ impl VerdictState {
 
     /// Возвращает true, если доля отказов SYN по адресу высока.
     #[must_use]
-    pub fn tcp_failing(&mut self, ip: Ipv4Addr, now: Duration) -> bool {
-        if let Some((at, value)) = self.tcp_failing_cache.get(&ip) {
-            if now.saturating_sub(*at) < TCP_FAILING_CACHE_TTL {
-                return *value;
-            }
-        }
-        let value = self.attempts.tcp_failing(ip, now);
-        if self.tcp_failing_cache.len() >= IP_STATES_CAPACITY {
-            let victim = self
-                .tcp_failing_cache
-                .iter()
-                .min_by_key(|(_, (at, _))| *at)
-                .map(|(ip, _)| *ip);
-            if let Some(ip) = victim {
-                self.tcp_failing_cache.remove(&ip);
-            }
-        }
-        self.tcp_failing_cache.insert(ip, (now, value));
-        value
+    pub fn tcp_failing(&self, ip: Ipv4Addr, now: Duration) -> bool {
+        // Индекс по IP делает вызов дешёвым без кэша: time-based blackhole
+        // становится true без нового пакета, и любой кэш false его бы скрыл.
+        self.attempts.tcp_failing(ip, now)
     }
 
     /// Возвращает true, если адрес перехвачен (≥4 хоста с certificate alert).
@@ -1512,8 +1516,7 @@ impl VerdictState {
         self.snis.prune(now);
         self.recent_hellos
             .retain(|_, at| now.saturating_sub(*at) < DEFAULT_CONN_TTL);
-        self.tcp_failing_cache
-            .retain(|_, (at, _)| now.saturating_sub(*at) < TCP_FAILING_CACHE_TTL);
+
         let window = DEFAULT_VERDICT_WINDOW;
         self.strategies.retain(|_, endpoint| {
             endpoint.retain(|_, evidence| {
@@ -2203,6 +2206,41 @@ mod tests {
         slow.observe_syn(8, Duration::ZERO);
         assert!(!slow.is_blackhole(Duration::from_secs(11)));
         assert!(slow.is_blackhole(Duration::from_secs(12)));
+    }
+    #[test]
+    fn tcp_failing_sees_a_time_based_blackhole_without_a_new_syn() {
+        let ip = Ipv4Addr::new(198, 51, 100, 52);
+        let mut table = AttemptTable::new();
+        for port in 0..4u16 {
+            let attempt = table
+                .attempt_mut(flow(43_300 + port), ip, Duration::ZERO)
+                .expect("attempt");
+            attempt.observe_syn(u32::from(port), Duration::ZERO);
+        }
+        // Молодые попытки без SYN-ACK — ещё не blackhole.
+        assert!(!table.tcp_failing(ip, Duration::from_secs(1)));
+        // Через 12 секунд попытки становятся blackhole без нового пакета:
+        // это видно без кэша.
+        assert!(table.tcp_failing(ip, Duration::from_secs(13)));
+    }
+
+    #[test]
+    fn the_attempt_index_keeps_addresses_apart() {
+        let a = Ipv4Addr::new(198, 51, 100, 53);
+        let b = Ipv4Addr::new(198, 51, 100, 54);
+        let mut table = AttemptTable::new();
+        for port in 0..4u16 {
+            let attempt = table
+                .attempt_mut(flow(43_400 + port), a, Duration::ZERO)
+                .expect("attempt");
+            attempt.observe_syn(u32::from(port), Duration::ZERO);
+            attempt.connect_rst_at = Some(Duration::from_millis(1));
+        }
+        assert!(table.tcp_failing(a, Duration::from_secs(1)));
+        assert!(!table.tcp_failing(b, Duration::from_secs(1)));
+        table.prune(Duration::from_secs(1));
+        assert!(table.tcp_failing(a, Duration::from_secs(1)));
+        assert!(!table.tcp_failing(b, Duration::from_secs(1)));
     }
     #[test]
     fn a_sequence_gap_does_not_invent_bytes() {
