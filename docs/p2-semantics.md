@@ -254,7 +254,8 @@ Hard-pin = правило с единственным кандидатом: см
 - `learned-state.json` в `%ProgramData%\AdaptiveDPI`: атомарная замена,
   единственный писатель (служба), debounce 30–60 с, flush на stop. CLI только
   читает; второй инстанс не затирает.
-- `config_fingerprint` = FNV-1a(байты трёх конфигов + `PROFILE_VERSION`).
+- `config_fingerprint` = FNV-1a(байты действующего snapshot `active.toml`,
+  а без него — трёх исходных конфигов, + `PROFILE_VERSION`).
   `PROFILE_VERSION` — константа кода, бампается при любом изменении поведения
   стратегии. Mismatch → stale priors, мгновенное применение запрещено до
   свежих пассивных свидетельств. Тест «смена PROFILE_VERSION → stale priors» —

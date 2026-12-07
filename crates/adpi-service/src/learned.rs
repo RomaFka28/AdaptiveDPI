@@ -34,6 +34,9 @@ pub const LEARNED_STATE_FILE: &str = "learned-state.json";
 /// Имя кооперативного lock-файла писателя.
 pub const LEARNED_LOCK_FILE: &str = ".learned-state.lock";
 
+/// Guard перехвата устаревшего lock: один претендент за раз.
+const LEARNED_TAKEOVER_FILE: &str = ".learned-state.lock.takeover";
+
 /// Интервал debounce между записями: 45 секунд, внутри требуемых 30–60.
 pub const LEARNED_WRITE_INTERVAL: Duration = Duration::from_secs(45);
 
@@ -165,9 +168,12 @@ impl LearnedWriter {
         let origin = Instant::now();
         loop {
             let stopping = shutdown.wait_timeout(WRITER_TICK);
-            // Владение подтверждается до проверки остановки: lock не должен
-            // выглядеть брошенным у живого процесса.
-            let _ = self.heartbeat();
+            // Владение подтверждается до проверки остановки. Потерянный lock
+            // означает, что файл мог забрать другой инстанс: писать поверх
+            // него нельзя даже на финальном flush.
+            if self.heartbeat().is_err() {
+                break;
+            }
             let snapshot = runtime.rank_snapshot();
             if stopping {
                 let _ = self.flush(&snapshot);
@@ -203,8 +209,10 @@ struct LearnedLock {
 impl LearnedLock {
     fn acquire(directory: &Path) -> io::Result<Self> {
         let path = directory.join(LEARNED_LOCK_FILE);
-        // Две попытки: вторая только после удаления устаревшего lock.
-        for attempt in 0..2 {
+        let takeover = directory.join(LEARNED_TAKEOVER_FILE);
+        // Три попытки: вторая и третья только после перехвата устаревшего
+        // lock под отдельным guard-файлом.
+        for attempt in 0..3 {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut file) => {
                     let nonce = format!(
@@ -225,11 +233,47 @@ impl LearnedLock {
                     }
                     return Ok(Self { path, nonce });
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt == 0 => {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 2 => {
                     if !lock_is_stale(&path) {
                         return Err(error);
                     }
-                    fs::remove_file(&path)?;
+                    // Перехват сериализуется guard-файлом: без него два
+                    // претендента могли бы удалить lock друг друга, и оба
+                    // стали бы писателями.
+                    match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&takeover)
+                    {
+                        Ok(_guard) => {
+                            // Под guard повторно проверяем: пока мы ждали,
+                            // владелец мог подтвердить владение heartbeat'ом.
+                            if lock_is_stale(&path) {
+                                let _ = fs::remove_file(&path);
+                            }
+                            let _ = fs::remove_file(&takeover);
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            // Другой претендент уже перехватывает: считаем
+                            // владельцем его, а не отбираем файл силой.
+                            if fs::metadata(&takeover)
+                                .and_then(|metadata| metadata.modified())
+                                .ok()
+                                .is_some_and(|modified| {
+                                    SystemTime::now()
+                                        .duration_since(modified)
+                                        .is_ok_and(|age| age > LEARNED_LOCK_STALE)
+                                })
+                            {
+                                let _ = fs::remove_file(&takeover);
+                            }
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!("learned state takeover in progress: {}", path.display()),
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -284,23 +328,21 @@ fn lock_is_stale(path: &Path) -> bool {
         })
         .map(|stamp| wall_clock_ms().saturating_sub(stamp));
     let stale = u64::try_from(LEARNED_LOCK_STALE.as_millis()).unwrap_or(u64::MAX);
-    // Живой писатель обновляет mtime, но не переписывает содержимое: lock
-    // считается брошенным только когда устарели оба признака. Иначе живой
-    // процесс терял бы владение через минуту после старта.
-    match (file_age, written_age) {
-        (Some(file), Some(written)) => file > stale && written > stale,
-        (Some(file), None) => file > stale,
-        (None, Some(written)) => written > stale,
-        (None, None) => true,
-    }
+    // mtime обновляется heartbeat'ом живого писателя: брошенный lock упавшего
+    // процесса всегда имеет старый mtime. Записанное wall_ms — запасной
+    // признак для ФС без mtime; назад ушедшие часы не должны держать lock
+    // вечно, поэтому ИЛИ, а не И.
+    let age = file_age.or(written_age);
+    age.is_some_and(|age| age > stale)
 }
 
-/// Считает отпечаток по трём исходным конфигурационным документам каталога.
+/// Считает отпечаток действующей конфигурации каталога.
 ///
-/// Читаются именно service.toml, domains.toml и strategies.toml, а не active
-/// snapshot: отпечаток описывает источники, из которых оператор собирает
-/// конфигурацию. Отсутствующий документ даёт пустую часть, а не ошибку:
-/// служба уже отчитается об этом через config store.
+/// Если есть active snapshot, отпечаток берётся по нему: config apply пишет
+/// active.toml и не трогает исходные документы, поэтому иначе приоры старого
+/// профиля пережили бы смену конфигурации. Без snapshot читаются service.toml,
+/// domains.toml и strategies.toml; отсутствующий документ даёт пустую часть,
+/// а не ошибку: служба уже отчитается об этом через config store.
 #[must_use]
 pub fn fingerprint_for_directory(directory: &Path) -> u64 {
     // Config apply пишет active.toml и не трогает исходные документы, поэтому
@@ -369,6 +411,7 @@ mod tests {
             attempts,
             successes,
             last_seen: Duration::from_millis(last_seen_ms),
+            last_seen_wall_ms: None,
         }
     }
 
@@ -488,6 +531,19 @@ mod tests {
             LearnedWriter::open(&directory, 7).is_err(),
             "a live writer that beats is not stale"
         );
+    }
+
+    #[test]
+    fn a_lost_lock_file_stops_the_writer_instead_of_writing_without_it() {
+        let directory = temp_dir("lost-lock");
+        let writer = LearnedWriter::open(&directory, 7).expect("writer");
+        fs::remove_file(directory.join(LEARNED_LOCK_FILE)).expect("remove lock");
+        assert!(
+            writer.heartbeat().is_err(),
+            "a writer without its lock must notice"
+        );
+        // Файл больше никем не удерживается: новый писатель вправе занять lock.
+        assert!(LearnedWriter::open(&directory, 7).is_ok());
     }
 
     #[test]

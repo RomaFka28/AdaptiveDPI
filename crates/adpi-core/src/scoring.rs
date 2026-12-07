@@ -79,6 +79,11 @@ pub struct StrategyScore {
     /// сохранять именно возраст свидетельства, иначе старый ранг переживал бы
     /// 24-часовой TTL через перезапуски.
     evidence_at: Duration,
+    /// Настенное время свидетельства, если оценка заполнена сохранённым
+    /// рангом. Живые наблюдения сбрасывают его в None: их возраст считается
+    /// по монотонным часам. Нужно, чтобы повторное сохранение после
+    /// перезагрузки не выдавало 23-часовой приор за свежий.
+    evidence_wall_ms: Option<u64>,
 }
 
 impl StrategyScore {
@@ -93,6 +98,7 @@ impl StrategyScore {
             consecutive_failures: 0,
             last_updated: Duration::ZERO,
             evidence_at: Duration::ZERO,
+            evidence_wall_ms: None,
         }
     }
 
@@ -125,6 +131,7 @@ impl StrategyScore {
         // Поздний исход не должен откатывать время оценки назад.
         self.last_updated = self.last_updated.max(now);
         self.evidence_at = self.evidence_at.max(now);
+        self.evidence_wall_ms = None;
     }
 
     /// Учитывает успешную попытку.
@@ -237,7 +244,14 @@ impl StrategyScore {
     /// а EWMA успешности восстанавливается из доли успехов. Серия отказов
     /// сбрасывается. `last_updated` сдвигается на now, чтобы применённый ранг
     /// не истёк по TTL домена в момент применения.
-    pub fn seed(&mut self, attempts: u64, successes: u64, now: Duration, evidence_at: Duration) {
+    pub fn seed(
+        &mut self,
+        attempts: u64,
+        successes: u64,
+        now: Duration,
+        evidence_at: Duration,
+        evidence_wall_ms: Option<u64>,
+    ) {
         if attempts == 0 {
             return;
         }
@@ -248,12 +262,19 @@ impl StrategyScore {
         self.consecutive_failures = 0;
         self.last_updated = now;
         self.evidence_at = evidence_at.min(now);
+        self.evidence_wall_ms = evidence_wall_ms;
     }
 
     /// Возвращает время последнего наблюдённого свидетельства.
     #[must_use]
     pub const fn evidence_at(&self) -> Duration {
         self.evidence_at
+    }
+
+    /// Возвращает настенное время свидетельства применённого приора.
+    #[must_use]
+    pub const fn evidence_wall_ms(&self) -> Option<u64> {
+        self.evidence_wall_ms
     }
 }
 

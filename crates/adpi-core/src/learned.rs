@@ -74,6 +74,12 @@ pub struct RankObservation {
     pub successes: u32,
     /// Монотонная метка последнего свидетельства.
     pub last_seen: Duration,
+    /// Настенное время свидетельства, если оно пришло из файла.
+    ///
+    /// Применённый приор помнит исходное настенное время: иначе после
+    /// перезагрузки монотонный возраст насыщался бы нулём и старый ранг
+    /// сохранялся бы как свежий при каждом следующем запуске.
+    pub last_seen_wall_ms: Option<u64>,
 }
 
 /// Последний опубликованный снимок ранга.
@@ -188,17 +194,21 @@ impl LearnedState {
                     && now.saturating_sub(observation.last_seen) <= LEARNED_RANK_TTL
             })
             .map(|observation| {
-                // Возраст свидетельства переводится в настенное время: только
-                // оно переживает перезапуск и сброс монотонных часов.
-                let age = now.saturating_sub(observation.last_seen);
-                let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+                // Приор уже несёт настенное время свидетельства — оно не
+                // зависит от перезапуска. Живое наблюдение переводится из
+                // монотонного возраста.
+                let last_seen_ms = observation.last_seen_wall_ms.unwrap_or_else(|| {
+                    let age = now.saturating_sub(observation.last_seen);
+                    let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+                    wall_ms.saturating_sub(age_ms)
+                });
                 RankEntry {
                     rule: observation.rule.clone(),
                     ip: observation.ip,
                     strategy: observation.strategy.clone(),
                     attempts: observation.attempts,
                     successes: observation.successes.min(observation.attempts),
-                    last_seen_ms: wall_ms.saturating_sub(age_ms),
+                    last_seen_ms,
                 }
             })
             .collect();
@@ -272,6 +282,7 @@ impl LearnedState {
                 attempts: u64::from(entry.attempts),
                 successes: u64::from(entry.successes),
                 evidence_at,
+                evidence_wall_ms: Some(entry.last_seen_ms),
             };
             if selector.seed_prior(&entry.rule, entry.ip, &entry.strategy, prior, now) {
                 report.applied += 1;
@@ -716,6 +727,36 @@ mod tests {
         let report = state.apply(&mut selector, FINGERPRINT, Duration::ZERO, WALL_MS);
         assert_eq!(report.dropped_future, 1);
         assert_eq!(report.applied, 0);
+    }
+    #[test]
+    fn a_seeded_rank_keeps_its_wall_timestamp_after_reboot_and_recapture() {
+        let a = StrategyId::new("a");
+        let ttl_ms = u64::try_from(LEARNED_RANK_TTL.as_millis()).expect("fits");
+        let wall = ttl_ms * 3;
+        let saved_wall = wall - 20 * 60 * 60 * 1_000;
+        let saved = learned(
+            wall,
+            vec![rank_entry(
+                RuleKey::domain(domain("example.com")),
+                Ipv4Addr::UNSPECIFIED,
+                "a",
+                5,
+                4,
+                saved_wall,
+            )],
+        );
+        // Первый запуск: монотонные часы с нуля, ранг применяется.
+        let (mut selector, domain_name) = selector_with(std::slice::from_ref(&a), Duration::ZERO);
+        let report = saved.apply(&mut selector, FINGERPRINT, Duration::ZERO, wall);
+        assert_eq!(report.applied, 1);
+
+        // Час работы и повторное сохранение: возраст свидетельства вырос ровно
+        // на час, а не сбросился на ноль.
+        let later = Duration::from_secs(3_600);
+        let recaptured = LearnedState::capture(&selector, FINGERPRINT, later, wall + 3_600_000);
+        assert_eq!(recaptured.entries.len(), 1);
+        assert_eq!(recaptured.entries[0].last_seen_ms, saved_wall);
+        let _ = domain_name;
     }
     #[test]
     fn fingerprint_mismatch_applies_nothing_and_reports_stale() {

@@ -33,6 +33,8 @@ pub struct RankPrior {
     pub successes: u64,
     /// Монотонное время последнего свидетельства.
     pub evidence_at: Duration,
+    /// Настенное время свидетельства из файла, если приор пришёл оттуда.
+    pub evidence_wall_ms: Option<u64>,
 }
 use crate::rules::RuleKey;
 use crate::scoring::{AttemptOutcome, StrategyScore};
@@ -474,6 +476,7 @@ impl DomainState {
                 attempts: u32::try_from(score.attempts()).unwrap_or(u32::MAX),
                 successes: u32::try_from(score.successes()).unwrap_or(u32::MAX),
                 last_seen: score.evidence_at(),
+                last_seen_wall_ms: score.evidence_wall_ms(),
             });
         }
     }
@@ -482,9 +485,9 @@ impl DomainState {
     ///
     /// Это не вердикт: breaker, бюджет, текущая стратегия и баны не меняются.
     /// Стратегия обязана быть кандидатом, её оценка и breaker обязаны быть
-    /// пустыми. Бан привязан к адресу; для доменного ключа без адреса
-    /// (0.0.0.0) баном считается любая запись этой стратегии, чтобы ранг не
-    /// воскресил стратегию через чужой адрес.
+    /// пустыми. Бан привязан к адресу: для IPv4-правила проверяется его
+    /// собственный адрес, а доменный ранг (0.0.0.0) баном одного адреса не
+    /// глушится — иначе один CDN-IP стирал бы ранг хоста целиком.
     pub fn seed_prior(
         &mut self,
         ip: Ipv4Addr,
@@ -496,6 +499,7 @@ impl DomainState {
             attempts,
             successes,
             evidence_at,
+            evidence_wall_ms,
         } = prior;
         if attempts == 0 || !self.candidates.contains(strategy) {
             return false;
@@ -528,7 +532,7 @@ impl DomainState {
             return false;
         }
         if let Some(score) = self.scores.get_mut(strategy) {
-            score.seed(attempts, successes, now, evidence_at);
+            score.seed(attempts, successes, now, evidence_at, evidence_wall_ms);
             true
         } else {
             false
