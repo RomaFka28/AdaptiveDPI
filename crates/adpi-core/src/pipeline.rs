@@ -213,11 +213,17 @@ impl SegmentedClientHello {
         self.held.as_ref().map_or(0, |held| held.payload.len())
     }
 
-    /// Возвращает true, когда удержанный полёт покрывает TLS-запись целиком.
+    /// Возвращает true, когда удержанный полёт покрывает первую TLS-запись
+    /// целиком.
+    ///
+    /// Байты после объявленной длины записи — неизменяемый хвост (например,
+    /// early data); они не входят в ClientHello, но остаются частью потока.
     fn held_ready(&self) -> bool {
         self.held.is_some()
             && !self.invalid
-            && self.expected_len == Some(self.total_len)
+            && self
+                .expected_len
+                .is_some_and(|expected| self.total_len >= expected)
             && self
                 .held
                 .as_ref()
@@ -292,19 +298,6 @@ impl SegmentedClientHello {
 
         let offset = self.total_len;
         let total_len = self.total_len.saturating_add(payload.len());
-        if self
-            .expected_len
-            .is_some_and(|expected| total_len > expected)
-        {
-            // Сегмент выходит за объявленную запись: он не становится частью
-            // удержания и уйдёт в fail-open отдельно, без дублирования.
-            self.invalid = true;
-            return if self.held.is_some() {
-                SegmentedObserve::Broken
-            } else {
-                SegmentedObserve::Tracked
-            };
-        }
         self.total_len = total_len;
         self.next_seq = seq.wrapping_add(payload.len() as u32);
         self.fragments += 1;
@@ -322,7 +315,11 @@ impl SegmentedClientHello {
                 len: payload.len(),
             });
             held.payload.extend_from_slice(payload);
-            if !self.invalid && self.expected_len == Some(self.total_len) {
+            if !self.invalid
+                && self
+                    .expected_len
+                    .is_some_and(|expected| self.total_len >= expected)
+            {
                 return SegmentedObserve::Complete;
             }
             return if self.invalid {
@@ -337,7 +334,9 @@ impl SegmentedClientHello {
     fn is_safe(&self) -> bool {
         !self.invalid
             && self.fragments > 1
-            && self.expected_len == Some(self.total_len)
+            && self
+                .expected_len
+                .is_some_and(|expected| self.total_len >= expected)
             && self.total_len <= MAX_HANDSHAKE_BYTES
     }
 }
@@ -776,10 +775,15 @@ enum PendingDelivery {
     },
     /// Кусок выпущенного ClientHello; index — сколько кусков плана уже
     /// доставлено до этого. Он же даёт точный SinkDelivery::Partial при сбое.
+    ///
+    /// `fakes` несёт подделки fake-профиля, которые уходят перед первым
+    /// куском: они не заменяют реальные байты и не занимают отдельный шаг
+    /// FIFO.
     Rewritten {
         output: OutPacket,
         original: PacketRecord,
         index: usize,
+        fakes: Vec<OutPacket>,
     },
 }
 
@@ -1696,19 +1700,35 @@ where
     }
 
     /// Ставит куски выпущенного ClientHello в FIFO по одному.
+    ///
+    /// Подделки fake-профиля прикрепляются к первому куску и уходят перед ним:
+    /// порядок совпадает с обычным `inject` (fake, затем outputs), а
+    /// per-packet FIFO сохраняет учёт выпущенных сегментов.
     fn enqueue_release(&mut self, plan: TransformPlan) -> PipelineStep {
         let original = plan.original.clone();
+        let mut fakes = plan.fake_packets;
         for (index, output) in plan.outputs.into_iter().enumerate() {
             self.pending_delivery.push_back(PendingDelivery::Rewritten {
                 output,
                 original: original.clone(),
                 index,
+                fakes: if index == 0 {
+                    std::mem::take(&mut fakes)
+                } else {
+                    Vec::new()
+                },
             });
         }
         PipelineStep::Held
     }
 
     /// Строит план выпуска удержанного ClientHello по профилю стратегии.
+    ///
+    /// Split-границы применяются только внутри первой TLS-записи: байты после
+    /// неё — неизменяемый хвост. Fake-профиль получает синтетический пакет из
+    /// заголовков первого сегмента и собранной записи, поэтому подделки лежат
+    /// ниже origin так же, как на одиночном сегменте. Стратегия применяется
+    /// напрямую, без повторного прохода pipeline.
     fn held_release_plan(
         &self,
         flow: &FlowKey,
@@ -1720,16 +1740,53 @@ where
             return None;
         }
         let held = state.held.as_ref()?;
-        let (boundaries, disorder, seqovl) = match &strategy.profile {
-            StrategyProfile::TcpSplit(profile) => (vec![profile.split_at()], false, 0),
-            StrategyProfile::TlsRecordSplit(profile) => (
-                profile.boundaries(&held.payload)?,
-                profile.disorder(),
-                profile.seqovl(),
+        let expected = state.expected_len?;
+        match &strategy.profile {
+            StrategyProfile::TcpSplit(profile) => held_release_plan(
+                state.origin,
+                held,
+                expected,
+                &[profile.split_at()],
+                false,
+                0,
+                mss,
             ),
-            _ => return None,
-        };
-        held_release_plan(state.origin, held, &boundaries, disorder, seqovl, mss)
+            StrategyProfile::TlsRecordSplit(profile) => {
+                let first = held.payload.get(..expected)?;
+                let boundaries = profile.boundaries(first)?;
+                held_release_plan(
+                    state.origin,
+                    held,
+                    expected,
+                    &boundaries,
+                    profile.disorder(),
+                    profile.seqovl(),
+                    mss,
+                )
+            }
+            StrategyProfile::FakeTls(_) | StrategyProfile::Composite(_) => {
+                let packet = synthetic_held_packet(held, state.origin, expected)?;
+                let view = PacketView::parse(&packet.bytes, &packet.addr).ok()?;
+                // Тот же профиль, что и на одиночном сегменте; паника
+                // стратегии остаётся fail-open, а не разворачивает pipeline.
+                let plan = catch_unwind(AssertUnwindSafe(|| strategy.apply(&view))).ok()?;
+                if plan.is_fail_open() || plan.outputs.is_empty() {
+                    return None;
+                }
+                let mut outputs = plan.outputs;
+                if outputs.len() > MAX_HELD_RELEASE_PIECES {
+                    return None;
+                }
+                append_held_tail(held, state.origin, expected, &mut outputs)?;
+                Some(TransformPlan {
+                    original: held.segments.first()?.packet.clone(),
+                    outputs,
+                    fake_packets: plan.fake_packets,
+                    seq_delta: 0,
+                })
+            }
+            StrategyProfile::Direct => None,
+        }
     }
 
     /// Считает незавершённые пересборки, у которых истёк flow TTL.
@@ -1963,7 +2020,33 @@ where
                 output,
                 original,
                 index,
+                fakes,
             } => {
+                for fake in &fakes {
+                    let address = output_address(fake);
+                    if let Err(error) = self.deliver_parts(&fake.bytes, &address) {
+                        self.increment_id(CounterId::SinkErrors, 1);
+                        // Настоящий кусок остаётся в голове FIFO; уже
+                        // отправлять его повторно нельзя, а подделки — дубли,
+                        // поэтому отказ decoy не отменяет реальный сегмент.
+                        self.pending_delivery
+                            .push_front(PendingDelivery::Rewritten {
+                                output,
+                                original,
+                                index,
+                                fakes: Vec::new(),
+                            });
+                        return Err(match error {
+                            DeliveryError::Failed(error) => PipelineError::Sink {
+                                error,
+                                delivery: SinkDelivery::Partial(index),
+                            },
+                            DeliveryError::Panicked => PipelineError::SinkPanic {
+                                delivery: SinkDelivery::Partial(index),
+                            },
+                        });
+                    }
+                }
                 let packet = packet_from_output(&output);
                 if let Err(error) = self.deliver(&packet) {
                     self.increment_id(CounterId::SinkErrors, 1);
@@ -1972,6 +2055,7 @@ where
                             output,
                             original,
                             index,
+                            fakes: Vec::new(),
                         });
                     return Err(match error {
                         DeliveryError::Failed(error) => PipelineError::Sink {
@@ -3501,20 +3585,23 @@ fn rebuild_tcp_payload(
 
 /// Строит выпуск удержанного ClientHello по готовым границам.
 ///
-/// Байты сообщения не меняются: seq = origin + смещение, ACK/window/flags
-/// копируются из захваченного пакета, содержащего первый байт куска. TCP
-/// options остаются только на первом сегменте, PSH — только на последнем
-/// куске и только если последний захваченный пакет его нёс. Группы разделены
-/// boundaries; каждая группа дополнительно режется по MSS.
+/// Split применяется только к первой TLS-записи: `expected_len` — её полная
+/// длина. Байты сообщения не меняются: seq = origin + смещение,
+/// ACK/window/flags копируются из захваченного пакета, содержащего первый байт
+/// куска. TCP options остаются только на первом сегменте, PSH — только на
+/// последнем куске записи и только если последний захваченный пакет его нёс.
+/// Группы разделены boundaries; каждая группа дополнительно режется по MSS.
+/// Байты после записи уходят отдельным неизменным хвостом.
 fn held_release_plan(
     origin: u32,
     held: &HeldClientHello,
+    expected_len: usize,
     boundaries: &[usize],
     disorder: bool,
     seqovl: usize,
     mss: usize,
 ) -> Option<TransformPlan> {
-    let payload = &held.payload;
+    let payload = held.payload.get(..expected_len)?;
     if mss == 0 || payload.is_empty() || boundaries.is_empty() {
         return None;
     }
@@ -3581,6 +3668,7 @@ fn held_release_plan(
     if disorder {
         outputs.reverse();
     }
+    append_held_tail(held, origin, expected_len, &mut outputs)?;
     let original = held.segments.first()?.packet.clone();
     Some(TransformPlan {
         original,
@@ -3588,6 +3676,52 @@ fn held_release_plan(
         fake_packets: Vec::new(),
         seq_delta: 0,
     })
+}
+
+/// Строит синтетический пакет из заголовков первого удержанного сегмента и
+/// первой TLS-записи.
+///
+/// Sequence number начинается с origin, flags и TCP options копируются из
+/// первого сегмента. Хвост после записи сюда не входит: профиль стратегии
+/// работает только с ClientHello, а хвост добавляется отдельно.
+fn synthetic_held_packet(
+    held: &HeldClientHello,
+    origin: u32,
+    expected_len: usize,
+) -> Option<PacketRecord> {
+    let first = held.segments.first()?;
+    let view = PacketView::parse(&first.packet.bytes, &first.packet.addr).ok()?;
+    let payload = held.payload.get(..expected_len)?;
+    let bytes = rebuild_tcp_payload(&view, origin, first.flags, payload, true)?;
+    Some(PacketRecord::new(bytes, first.packet.addr))
+}
+
+/// Добавляет неизменный хвост после первой TLS-записи.
+///
+/// Хвост (например, early data) не входит в ClientHello и не режется: он
+/// уходит одним сегментом с seq = origin + expected_len, flags последнего
+/// захваченного пакета и без TCP options. Пустой хвост ничего не добавляет.
+fn append_held_tail(
+    held: &HeldClientHello,
+    origin: u32,
+    expected_len: usize,
+    outputs: &mut Vec<OutPacket>,
+) -> Option<()> {
+    let tail = held.payload.get(expected_len..)?;
+    if tail.is_empty() {
+        return Some(());
+    }
+    let last = held.segments.last()?;
+    let view = PacketView::parse(&last.packet.bytes, &last.packet.addr).ok()?;
+    let seq = origin.wrapping_add(u32::try_from(expected_len).ok()?);
+    let bytes = rebuild_tcp_payload(&view, seq, last.flags, tail, false)?;
+    outputs.push(OutPacket {
+        bytes,
+        kind: OutPacketKind::Rewritten,
+        address: last.packet.addr,
+        impostor: last.packet.addr.impostor,
+    });
+    Some(())
 }
 
 /// Адрес, с которым output уходит на провод: флаг impostor задаёт output.
@@ -3727,6 +3861,241 @@ mod tests {
         state.start_hold(packet, payload, 0x18, started);
         pipeline.segmented_client_hellos.insert(flow, state);
         pipeline.track_hold(flow, started);
+    }
+
+    /// Собирает удержание из готовых кусков payload и возвращает их пакеты.
+    ///
+    /// Первый кусок приходит без пакета, как в `begin_hold`; остальные — с
+    /// непрерывным seq. Последний кусок обязан завершить первую TLS-запись.
+    fn seed_reassembly(
+        pipeline: &mut TestPipeline,
+        flow: FlowKey,
+        origin: u32,
+        parts: &[&[u8]],
+    ) -> Vec<PacketRecord> {
+        let mut state = SegmentedClientHello::new(origin, Duration::ZERO, Duration::ZERO);
+        let mut packets = Vec::new();
+        let mut seq = origin;
+        for (index, part) in parts.iter().enumerate() {
+            let packet = generate::tcp_packet(TLS_PORT, seq, 0x18, part);
+            if index == 0 {
+                let _ = state.observe(None, seq, part, 0x18, Duration::ZERO);
+                state.start_hold(&packet, part, 0x18, Duration::ZERO);
+            } else {
+                assert_eq!(
+                    state.observe(Some(&packet), seq, part, 0x18, Duration::ZERO),
+                    SegmentedObserve::Complete,
+                    "the last part must complete the first record"
+                );
+            }
+            seq = seq.wrapping_add(u32::try_from(part.len()).expect("part fits in u32"));
+            packets.push(packet);
+        }
+        pipeline.segmented_client_hellos.insert(flow, state);
+        packets
+    }
+
+    /// Возвращает (seq, payload) каждого выпущенного сегмента.
+    fn release_parts(plan: &TransformPlan) -> Vec<(u32, Vec<u8>)> {
+        plan.outputs
+            .iter()
+            .map(|output| {
+                let view =
+                    PacketView::parse(&output.bytes, &output.address).expect("release parses");
+                let tcp = view.tcp().expect("release is a TCP segment");
+                (tcp.header.seq, tcp.payload.to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fake_profile_reassembled_client_hello_emits_fakes_and_split() {
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let cut = hello.len() / 2;
+        let flow = key_with_client_port(40_001);
+        let mut pipeline = empty_pipeline();
+        let packets = seed_reassembly(&mut pipeline, flow, 2, &[&hello[..cut], &hello[cut..]]);
+
+        for split_at in [0_usize, 40] {
+            let repeats = 3_u8;
+            let strategy = Strategy::fake_tls_full(
+                StrategyId::new("fake"),
+                adpi_model::DomainName::parse("decoy.example").expect("valid fake domain"),
+                3,
+                repeats,
+                0,
+                split_at,
+            )
+            .expect("valid fake TLS profile");
+            let plan = pipeline
+                .held_release_plan(&flow, &strategy, DEFAULT_MSS)
+                .expect("fake plan is available for a reassembled ClientHello");
+            assert_eq!(
+                plan.original.bytes(),
+                packets[0].bytes(),
+                "plan.original stays the first held segment"
+            );
+            assert_eq!(plan.fake_packets.len(), usize::from(repeats));
+            for fake in &plan.fake_packets {
+                assert!(fake.impostor, "fakes keep the impostor mark");
+                assert_eq!(fake.kind, OutPacketKind::Fake);
+                let view = PacketView::parse(&fake.bytes, &fake.address).expect("fake parses");
+                let tcp = view.tcp().expect("fake is a TCP segment");
+                adpi_packet::client_hello_info(tcp.payload).expect("fake is a ClientHello");
+                let behind = u32::try_from(tcp.payload.len()).expect("fake length") + 1;
+                assert_eq!(
+                    tcp.header.seq,
+                    2_u32.wrapping_sub(behind),
+                    "the fake stays the same distance below origin as on one segment"
+                );
+            }
+
+            let parts = release_parts(&plan);
+            let wire: Vec<u8> = parts
+                .iter()
+                .flat_map(|(_, payload)| payload.clone())
+                .collect();
+            assert_eq!(wire, hello, "the real ClientHello is unchanged");
+            assert_eq!(parts[0].0, 2, "released outputs start at origin");
+            if split_at == 0 {
+                assert_eq!(parts.len(), 1, "no split was requested");
+            } else {
+                assert_eq!(parts.len(), 2);
+                assert_eq!(parts[0].1.len(), 5 + split_at);
+                assert_eq!(
+                    parts[1].0,
+                    2 + u32::try_from(5 + split_at).expect("split offset fits")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reassembled_tail_is_released_unchanged_after_the_record() {
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let record_len = hello.len();
+        let tail = [0x17_u8, 0x03, 0x03, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef];
+        let cut = record_len - 12;
+        let mut second = hello[cut..].to_vec();
+        second.extend_from_slice(&tail);
+        let flow = key_with_client_port(40_002);
+        let mut pipeline = empty_pipeline();
+        let packets = seed_reassembly(&mut pipeline, flow, 7, &[&hello[..cut], &second]);
+
+        let strategy = Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile");
+        let plan = pipeline
+            .held_release_plan(&flow, &strategy, DEFAULT_MSS)
+            .expect("split plan with a tail");
+        let parts = release_parts(&plan);
+        assert_eq!(parts.len(), 3, "two pieces of the record plus the tail");
+        assert_eq!(
+            [parts[0].1.as_slice(), parts[1].1.as_slice()].concat(),
+            hello,
+            "split pieces equal the captured first record"
+        );
+        assert_eq!(
+            parts[2].1,
+            tail.to_vec(),
+            "the tail is byte-identical and is not split"
+        );
+        assert_eq!(
+            parts[2].0,
+            7 + u32::try_from(record_len).expect("record length fits"),
+            "the tail starts right after the first record"
+        );
+
+        let tail_view = PacketView::parse(&plan.outputs[2].bytes, &plan.outputs[2].address)
+            .expect("tail parses");
+        let tail_tcp = tail_view.tcp().expect("tail is TCP");
+        let last = PacketView::parse(&packets[1].bytes, &packets[1].addr).expect("captured part");
+        assert_eq!(
+            tail_tcp.header.flags,
+            last.tcp().expect("captured segment").header.flags,
+            "the tail copies the last captured segment flags"
+        );
+        assert_eq!(
+            usize::from(tail_tcp.header.header_len),
+            TCP_MIN_HEADER_LEN,
+            "options stay on the first split output only"
+        );
+    }
+
+    #[test]
+    fn split_only_release_matches_the_single_packet_plan() {
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let cut = hello.len() / 2;
+        let flow = key_with_client_port(40_003);
+        let mut pipeline = empty_pipeline();
+        seed_reassembly(&mut pipeline, flow, 11, &[&hello[..cut], &hello[cut..]]);
+        // Опорный пакет: тот же payload и те же заголовки, что у первого
+        // сегмента, поэтому сравнение покрывает именно логику границ.
+        let reference_packet = generate::tcp_packet(TLS_PORT, 11, 0x18, &hello);
+        let reference_view = PacketView::parse(&reference_packet.bytes, &reference_packet.addr)
+            .expect("reference packet parses");
+
+        let strategies = [
+            Strategy::tcp_split(StrategyId::new("tcp"), 30).expect("tcp split"),
+            Strategy::tls_record_split(StrategyId::new("tls"), 24).expect("tls split"),
+            Strategy::tls_record_split_positions(
+                StrategyId::new("positions"),
+                vec![adpi_strategies::TlsSplitPosition::MID_SLD],
+            )
+            .expect("semantic split"),
+        ];
+        for strategy in strategies {
+            let held = pipeline
+                .held_release_plan(&flow, &strategy, DEFAULT_MSS)
+                .expect("split plan");
+            let reference = strategy.apply(&reference_view);
+            assert_eq!(
+                release_parts(&held),
+                release_parts(&reference),
+                "released split stays byte-identical to the single-packet path"
+            );
+            let wire: Vec<u8> = release_parts(&held)
+                .iter()
+                .flat_map(|(_, payload)| payload.clone())
+                .collect();
+            assert_eq!(wire, hello);
+        }
+    }
+
+    #[test]
+    fn composite_fake_and_split_reassembled_client_hello_has_both_steps() {
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let cut = hello.len() / 2;
+        let flow = key_with_client_port(40_004);
+        let mut pipeline = empty_pipeline();
+        seed_reassembly(&mut pipeline, flow, 21, &[&hello[..cut], &hello[cut..]]);
+
+        let fake = adpi_strategies::FakeTlsProfile::with_split(
+            adpi_model::DomainName::parse("decoy.example").expect("valid fake domain"),
+            3,
+            2,
+            0,
+            0,
+        )
+        .expect("fake step");
+        let split = adpi_strategies::TlsRecordSplitProfile::new(24).expect("valid split profile");
+        let composite = adpi_strategies::CompositeProfile::new(Some(fake), Some(split))
+            .expect("composite profile");
+        let strategy = Strategy::new(
+            StrategyId::new("composite"),
+            StrategyProfile::Composite(composite),
+        );
+
+        let plan = pipeline
+            .held_release_plan(&flow, &strategy, DEFAULT_MSS)
+            .expect("composite plan");
+        assert_eq!(plan.fake_packets.len(), 2);
+        assert!(plan.fake_packets.iter().all(|fake| fake.impostor));
+        let parts = release_parts(&plan);
+        assert_eq!(parts.len(), 2, "the split step still fragments the record");
+        let wire: Vec<u8> = parts
+            .iter()
+            .flat_map(|(_, payload)| payload.clone())
+            .collect();
+        assert_eq!(wire, hello);
     }
 
     #[test]

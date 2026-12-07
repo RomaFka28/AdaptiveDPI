@@ -2933,13 +2933,126 @@ fn new_isn_abandons_old_reassembly_once_and_allows_new_flow() {
 }
 
 #[test]
-fn segmented_client_hello_with_trailing_record_is_counted_and_unchanged() {
+fn segmented_client_hello_with_trailing_record_releases_the_tail_unchanged() {
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
     let record_len = hello.len();
+    let tail = [0x17_u8, 0x03, 0x03, 0x00, 0x00];
     let mut payload = hello;
-    payload.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x00]);
-    let segments = tls_segments_with_cuts(&payload, &[record_len - 1]);
-    assert_segmented_client_hello_flushed(split_strategy(), segments, 0, None);
+    payload.extend_from_slice(&tail);
+    // Последний сегмент завершает запись и несёт early data в том же пакете.
+    let segments = tls_segments_with_cuts(&payload, &[25, record_len - 1]);
+    let strategy = split_strategy();
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn.clone()];
+    packets.extend(segments.clone());
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(syn));
+    for _ in &segments {
+        assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    }
+    let released = drain_release(&mut pipeline);
+    assert_eq!(released.len(), 3, "two split pieces plus the tail");
+    let wire: Vec<u8> = released
+        .iter()
+        .flat_map(|packet| packet_tcp_payload(packet).to_vec())
+        .collect();
+    assert_eq!(wire, payload, "no captured byte is lost or duplicated");
+    assert_eq!(
+        packet_tcp_payload(&released[0]).len(),
+        5,
+        "split inside the record"
+    );
+    assert_eq!(
+        packet_tcp_payload(&released[2]),
+        &tail,
+        "the tail is byte-identical"
+    );
+    let tail_view = PacketView::parse(&released[2].bytes, &released[2].addr).unwrap();
+    assert_eq!(
+        tail_view.tcp().unwrap().header.seq,
+        2 + u32::try_from(record_len).expect("record length fits"),
+        "the tail starts right after the first record"
+    );
+    assert_eq!(metrics.counter(METRIC_REASSEMBLY_RELEASED), 3);
+    assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
+    assert_eq!(metrics.counter(METRIC_INJECTED), 1);
+}
+
+#[test]
+fn fake_strategy_is_released_for_a_segmented_client_hello() {
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let segments = tls_segments_with_cuts(&hello, &[hello.len() / 2]);
+    let strategy = Strategy::fake_tls_full(
+        StrategyId::new("fake"),
+        DomainName::parse("decoy.example").expect("valid fake domain"),
+        3,
+        2,
+        0,
+        24,
+    )
+    .expect("valid fake TLS profile");
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut packets = vec![syn.clone()];
+    packets.extend(segments.clone());
+    let metrics = FakeMetrics::new();
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply(strategy.id.as_str()));
+
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(syn));
+    for _ in &segments {
+        assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    }
+    let released = drain_release(&mut pipeline);
+    let wire: Vec<u8> = released
+        .iter()
+        .flat_map(|packet| packet_tcp_payload(packet).to_vec())
+        .collect();
+    assert_eq!(
+        wire, hello,
+        "the real ClientHello is released byte for byte"
+    );
+
+    let sent = pipeline.sink().sent();
+    assert_eq!(sent.len(), 5, "two fakes, then two split outputs");
+    assert!(!sent[0].addr.impostor, "the SYN is forwarded first");
+    for fake in &sent[1..3] {
+        assert!(fake.addr.impostor, "the fakes are impostor packets");
+        adpi_packet::client_hello_info(packet_tcp_payload(fake))
+            .expect("every fake is a ClientHello");
+    }
+    assert!(
+        sent[3..].iter().all(|packet| !packet.addr.impostor),
+        "the real outputs follow the fakes"
+    );
+    assert_eq!(
+        metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED),
+        0,
+        "the fake profile no longer falls back to direct on reassembly"
+    );
+    assert_eq!(metrics.counter(METRIC_INJECTED), 1);
 }
 
 fn tune_tcp(mut packet: PacketRecord, ack: u32, window: u16) -> PacketRecord {
