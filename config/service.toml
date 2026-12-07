@@ -65,6 +65,11 @@ max_wait_micros = 2000
 [limits]
 start_mode = "demand"
 auto_switch = false
+# Пассивный failover при выключенном auto_switch: домен, у которого серия
+# handshake-отказов открыла breaker текущей стратегии, переходит к следующему
+# кандидату из правила вместо direct. Без проб и сравнения оценок; смену
+# ограничивают max_switches_per_domain_per_hour и cooldown breaker'а.
+# passive_failover = false
 max_switches_per_domain_per_hour = 6
 max_probes_per_domain_per_hour = 12
 min_dwell_seconds = 60

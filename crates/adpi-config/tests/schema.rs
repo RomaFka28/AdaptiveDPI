@@ -165,6 +165,10 @@ fn default_service_config_is_safe() {
     assert!(!service.limits.auto_switch);
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);
+    assert!(
+        !service.limits.passive_failover,
+        "failover is opt-in and off by default"
+    );
     assert_eq!(service.limits.max_probes_per_domain_per_hour, 12);
     assert_eq!(
         service.limits.max_data_packets, 0,
@@ -189,6 +193,7 @@ fn default_service_config_is_safe() {
     let parsed = valid_bundle().service;
     assert_eq!(parsed.limits.start_mode, StartMode::Demand);
     assert!(!parsed.limits.auto_switch);
+    assert!(!parsed.limits.passive_failover);
     assert_eq!(parsed.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(parsed.limits.updates.source, UpdateSource::GitHubReleases);
     assert!(parsed.filter.ipv4);
@@ -852,6 +857,44 @@ fn a_default_narrow_inbound_is_omitted_from_persisted_snapshots() {
 }
 
 #[test]
+fn passive_failover_defaults_off_and_round_trips() {
+    let bundle = valid_bundle();
+    assert!(
+        !bundle.service.limits.passive_failover,
+        "an absent key must default to off"
+    );
+
+    let service = SERVICE.replace(
+        "auto_switch = false",
+        "auto_switch = false\npassive_failover = true",
+    );
+    let bundle = bundle_with_service(&service);
+    assert!(bundle.service.limits.passive_failover);
+    validate_bundle(&bundle).expect("passive failover is independent of the auto_switch gate");
+
+    let text = toml::to_string(&bundle.service).expect("service serializes");
+    assert!(
+        text.contains("passive_failover = true"),
+        "an operator-enabled opt-in must survive a snapshot: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("an enabled document round-trips");
+    assert_eq!(parsed, bundle.service);
+
+    // The off value is omitted so a rollback to a build without the field
+    // keeps parsing the snapshot written by this one.
+    let default = adpi_config::ServiceConfig::default();
+    let text = toml::to_string(&default).expect("the default document serializes");
+    assert!(
+        !text.contains("passive_failover"),
+        "an off switch must not break rollback to a build that predates it: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("a persisted default document round-trips");
+    assert_eq!(parsed, default);
+}
+
+#[test]
 fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     let bundle =
         ConfigBundle::load(&workspace_root().join("config")).expect("shipped config loads");
@@ -867,6 +910,7 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     assert_eq!(service.version, SCHEMA_VERSION);
     assert_eq!(service.limits.start_mode, StartMode::Demand);
     assert!(!service.limits.auto_switch);
+    assert!(!service.limits.passive_failover);
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);
     assert!(service.filter.ipv4);

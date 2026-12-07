@@ -1807,6 +1807,7 @@ fn runtime_policy_maps_limits_into_the_selector_and_budget() {
 [limits]
 start_mode = "demand"
 auto_switch = false
+passive_failover = true
 updates = { mode = "disabled", source = "github_releases" }
 max_switches_per_domain_per_hour = 2
 min_dwell_seconds = 7
@@ -1817,6 +1818,10 @@ handshake_budget_micros = 900
     let policy = build_runtime_policy(&bundle).expect("policy builds");
 
     assert_eq!(policy.selection.max_switches_per_domain_per_hour, 2);
+    assert!(
+        policy.selection.passive_failover,
+        "the opt-in must be threaded from service.limits into the selector policy"
+    );
     assert_eq!(
         policy.selection.min_dwell,
         Duration::from_secs(60),

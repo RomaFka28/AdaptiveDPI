@@ -1742,6 +1742,343 @@ fn disabled_auto_switch_recovers_the_current_strategy_after_cooldown_without_swi
 }
 
 #[test]
+fn passive_failover_is_off_by_default_and_stays_direct_on_an_open_breaker() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let current = StrategyId::new("a");
+    let mut controller =
+        SelectorController::new(SelectionPolicy::default(), candidates(&domain, &["a", "b"]));
+    // The admin gate is the only source of breaker evidence while passive
+    // failover is off; it is turned off again before the decision under test.
+    controller.set_auto_switch(true);
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_651,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(current.clone())
+    );
+
+    let failing = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_652,
+    ));
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &failing,
+            &domain,
+            &current,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    controller.set_auto_switch(false);
+
+    let blocked = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_653,
+    ));
+    assert_eq!(
+        controller.decide_at(&blocked, Some(&domain), Duration::from_secs(30)),
+        Decision::Direct,
+        "without the opt-in an open breaker must keep the old Direct decision"
+    );
+    let state = controller.domain_state(&domain).expect("domain state");
+    assert_eq!(state.current(), Some(&current));
+    assert_eq!(state.switches(), 0);
+    assert_eq!(state.last_switch_reason(), None);
+    assert_eq!(state.switch_budget().count(Duration::from_secs(30)), 0);
+}
+
+#[test]
+fn passive_failover_switches_to_the_next_candidate_when_the_breaker_opens() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let policy = SelectionPolicy {
+        passive_failover: true,
+        ..SelectionPolicy::default()
+    };
+    let current = StrategyId::new("a");
+    let candidate = StrategyId::new("b");
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a", "b"]));
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_661,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(current.clone())
+    );
+
+    // auto_switch stays off: passive failover records its own failure signal.
+    let failing = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_662,
+    ));
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &failing,
+            &domain,
+            &current,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    let state = controller.domain_state(&domain).expect("domain state");
+    assert_eq!(
+        state.breaker(&current).expect("breaker").state(),
+        CircuitBreaker::Open(Duration::from_secs(63))
+    );
+    assert_eq!(state.switches(), 0, "tripping a breaker is not a switch");
+
+    let next = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_663,
+    ));
+    assert_eq!(
+        controller.decide_at(&next, Some(&domain), Duration::from_secs(10)),
+        Decision::Apply(candidate.clone()),
+        "an open breaker fails the domain over to the next usable candidate"
+    );
+    let state = controller.domain_state(&domain).expect("domain state");
+    assert_eq!(state.current(), Some(&candidate));
+    assert_eq!(
+        state.last_switch_reason(),
+        Some(SwitchReason::BreakerFailover)
+    );
+    assert_eq!(state.switches(), 1);
+    assert_eq!(state.switch_budget().count(Duration::from_secs(10)), 1);
+
+    let later = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 4),
+        51_664,
+    ));
+    assert_eq!(
+        controller.decide_at(&later, Some(&domain), Duration::from_secs(20)),
+        Decision::Apply(candidate.clone()),
+        "new flows stay on the candidate while the old strategy is still open"
+    );
+    assert_eq!(
+        controller.domain_state(&domain).expect("state").switches(),
+        1
+    );
+}
+
+#[test]
+fn passive_failover_stays_direct_when_every_candidate_is_blocked() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let policy = SelectionPolicy {
+        passive_failover: true,
+        ..SelectionPolicy::default()
+    };
+    let current = StrategyId::new("a");
+    let candidate = StrategyId::new("b");
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a", "b"]));
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_671,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(current.clone())
+    );
+
+    let failing_current = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_672,
+    ));
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &failing_current,
+            &domain,
+            &current,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    let failing_candidate = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_673,
+    ));
+    for second in 4..=6_u64 {
+        controller.record_outcome(
+            &failing_candidate,
+            &domain,
+            &candidate,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+
+    let blocked = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 4),
+        51_674,
+    ));
+    assert_eq!(
+        controller.decide_at(&blocked, Some(&domain), Duration::from_secs(7)),
+        Decision::Direct,
+        "a blocked candidate must never be chosen"
+    );
+    let state = controller.domain_state(&domain).expect("domain state");
+    assert_eq!(state.current(), Some(&current));
+    assert_eq!(state.switches(), 0);
+    assert_eq!(state.last_switch_reason(), None);
+    assert_eq!(
+        state.switch_budget().count(Duration::from_secs(7)),
+        0,
+        "a refused failover must not spend the switch budget"
+    );
+}
+
+#[test]
+fn passive_failover_is_refused_when_the_switch_budget_is_exhausted() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let policy = SelectionPolicy {
+        passive_failover: true,
+        max_switches_per_domain_per_hour: 1,
+        ..SelectionPolicy::default()
+    };
+    let first_strategy = StrategyId::new("a");
+    let second_strategy = StrategyId::new("b");
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a", "b", "c"]));
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_681,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(first_strategy.clone())
+    );
+
+    let failing_first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_682,
+    ));
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &failing_first,
+            &domain,
+            &first_strategy,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    let switch = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_683,
+    ));
+    assert_eq!(
+        controller.decide_at(&switch, Some(&domain), Duration::from_secs(4)),
+        Decision::Apply(second_strategy.clone()),
+        "the first failover is still inside the one-per-hour budget"
+    );
+
+    let failing_second = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 4),
+        51_684,
+    ));
+    for second in 10..=12_u64 {
+        controller.record_outcome(
+            &failing_second,
+            &domain,
+            &second_strategy,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    let exhausted = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 5),
+        51_685,
+    ));
+    assert_eq!(
+        controller.decide_at(&exhausted, Some(&domain), Duration::from_secs(13)),
+        Decision::Direct,
+        "the budget, not the healthy third candidate, decides"
+    );
+    let state = controller.domain_state(&domain).expect("domain state");
+    assert_eq!(state.current(), Some(&second_strategy));
+    assert_eq!(state.switches(), 1);
+    assert_eq!(state.switch_budget().count(Duration::from_secs(13)), 1);
+}
+
+#[test]
+fn passive_failover_does_not_switch_back_to_a_recovered_strategy() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let policy = SelectionPolicy {
+        passive_failover: true,
+        ..SelectionPolicy::default()
+    };
+    let first_strategy = StrategyId::new("a");
+    let second_strategy = StrategyId::new("b");
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a", "b"]));
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_691,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(first_strategy.clone())
+    );
+    let failing = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_692,
+    ));
+    for second in 1..=3_u64 {
+        controller.record_outcome(
+            &failing,
+            &domain,
+            &first_strategy,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+    }
+    let switch = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 3),
+        51_693,
+    ));
+    assert_eq!(
+        controller.decide_at(&switch, Some(&domain), Duration::from_secs(10)),
+        Decision::Apply(second_strategy.clone())
+    );
+
+    // The old strategy's cooldown is over at t=63s, but nothing promotes it
+    // back: the candidate is healthy and passive failover only reacts to an
+    // open breaker of the *current* strategy.
+    let recovered = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 4),
+        51_694,
+    ));
+    assert_eq!(
+        controller.decide_at(&recovered, Some(&domain), Duration::from_secs(100)),
+        Decision::Apply(second_strategy.clone()),
+        "recovery of the previous strategy is not a switch-back signal"
+    );
+    let state = controller.domain_state(&domain).expect("domain state");
+    assert_eq!(state.current(), Some(&second_strategy));
+    assert_eq!(state.switches(), 1);
+    assert_eq!(
+        state.last_switch_reason(),
+        Some(SwitchReason::BreakerFailover)
+    );
+    let previous = state.breaker(&first_strategy).expect("old breaker");
+    assert!(
+        !previous.state().blocks(Duration::from_secs(100)),
+        "the old strategy is past its cooldown, yet traffic stays on the candidate"
+    );
+}
+
+#[test]
 fn replacing_policy_repairs_or_removes_domains_without_candidates() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let runtime = Arc::new(SelectionRuntime::new());

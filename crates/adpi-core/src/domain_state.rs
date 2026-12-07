@@ -490,7 +490,21 @@ impl DomainState {
     /// Open/HalfOpen навсегда оставлял бы домен в Direct, пока status продолжает
     /// называть стратегию активной. Восстановление применяет ровно ту же
     /// стратегию, не меняет current и не расходует switch budget.
-    pub(crate) fn stable_decision(&mut self, now: Duration) -> Decision {
+    ///
+    /// `policy.passive_failover` добавляет единственное исключение: пока
+    /// breaker текущей стратегии открыт, домен переходит к следующему
+    /// кандидату в порядке конфигурации, чей breaker не блокирует и не держит
+    /// half-open пробу. Это не адаптация: оценки, min_samples, hysteresis и
+    /// dwell не участвуют. Сигнал отказа — серия handshake-отказов, уже
+    /// записанная breaker'ом, а cooldown breaker'а и switch budget остаются
+    /// естественным антифлапом. HalfOpen текущей стратегии не считается
+    /// отказом: cooldown истёк, и восстановление идёт прежним путём.
+    pub(crate) fn stable_decision(
+        &mut self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Decision {
         let Some(current) = self.current.clone() else {
             return Decision::Direct;
         };
@@ -499,16 +513,58 @@ impl DomainState {
         };
         breaker.refresh(now);
         match breaker.state() {
-            CircuitBreaker::Closed => Decision::Apply(current),
+            CircuitBreaker::Closed => return Decision::Apply(current),
             CircuitBreaker::HalfOpen if breaker.ready(now) => {
                 // Cooldown is over and no probe is in flight. Record the
                 // recovery as a success for this strategy only: the gate is
                 // off, so no adaptive decision is permitted.
                 breaker.record_success(now);
-                Decision::Apply(current)
+                return Decision::Apply(current);
             }
-            CircuitBreaker::Open(_) | CircuitBreaker::HalfOpen => Decision::Direct,
+            // A half-open strategy is not proven bad: the cooldown expired and
+            // the recovery path above owns it. Only an Open breaker is a
+            // failure signal strong enough for passive failover.
+            CircuitBreaker::HalfOpen => return Decision::Direct,
+            CircuitBreaker::Open(_) => {}
         }
+
+        if policy.passive_failover {
+            if let Some(candidate) = self.passive_failover_candidate(candidates, now) {
+                if self.budget.allows(now) && self.budget.record(now) {
+                    self.current = Some(candidate.clone());
+                    self.switches = self.switches.saturating_add(1);
+                    self.last_switch = now;
+                    self.last_switch_reason = Some(SwitchReason::BreakerFailover);
+                    return Decision::Apply(candidate);
+                }
+            }
+        }
+        Decision::Direct
+    }
+
+    /// Возвращает первого кандидата, готового принять трафик вместо
+    /// заблокированной текущей стратегии.
+    ///
+    /// Порядок — конфигурационный, без сравнения оценок: пассивный failover не
+    /// выбирает лучшего, а берёт первого незаблокированного. Кандидат с
+    /// идущей half-open пробой пропускается: иначе Apply обошёл бы single-flight
+    /// и оставил бы пробу без владельца. Свежесть breaker'а здесь не
+    /// переводится в HalfOpen: blocks/ready уже учитывают время.
+    fn passive_failover_candidate(
+        &self,
+        candidates: &[StrategyId],
+        now: Duration,
+    ) -> Option<StrategyId> {
+        candidates
+            .iter()
+            .find(|candidate| {
+                self.current.as_ref() != Some(*candidate)
+                    && self
+                        .breakers
+                        .get(*candidate)
+                        .is_some_and(|breaker| !breaker.state().blocks(now) && breaker.ready(now))
+            })
+            .cloned()
     }
 
     /// Возвращает решение вместе с режимом пробы.

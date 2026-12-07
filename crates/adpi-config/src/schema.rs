@@ -360,6 +360,16 @@ pub struct LimitsConfig {
     pub start_mode: StartMode,
     /// Whether the service may switch strategies without an operator command.
     pub auto_switch: bool,
+    /// Whether a domain whose active strategy tripped its handshake breaker may
+    /// fail over to the next configured candidate while auto_switch is off.
+    ///
+    /// This is not adaptation: no scores, samples, hysteresis or dwell are
+    /// consulted. The switch is still bounded by the switch budget and the
+    /// breaker cooldown. Missing in older service.toml files: false keeps the
+    /// previous Direct behaviour, and the off value is omitted from persisted
+    /// snapshots so a rollback to an older build keeps parsing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub passive_failover: bool,
     /// Update source and mode.
     pub updates: UpdatePolicy,
     /// Maximum strategy switches per domain per hour.
@@ -388,6 +398,7 @@ impl Default for LimitsConfig {
         Self {
             start_mode: StartMode::Demand,
             auto_switch: false,
+            passive_failover: false,
             updates: UpdatePolicy::default(),
             max_switches_per_domain_per_hour: 6,
             max_probes_per_domain_per_hour: default_max_probes_per_domain_per_hour(),

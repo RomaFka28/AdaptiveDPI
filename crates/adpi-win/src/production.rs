@@ -1762,6 +1762,7 @@ fn selection_policy(service: &ServiceConfig) -> SelectionPolicy {
             .limits
             .max_probes_per_domain_per_hour
             .min(MAX_PROBES_PER_DOMAIN_PER_HOUR),
+        passive_failover: service.limits.passive_failover,
         breaker: BreakerConfig {
             failures: service.breaker.failures,
             window: Duration::from_secs(service.breaker.window_seconds),

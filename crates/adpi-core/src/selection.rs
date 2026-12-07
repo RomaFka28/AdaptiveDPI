@@ -149,6 +149,10 @@ pub enum SwitchReason {
     /// Кандидат доказал устойчивое преимущество над текущей стратегией
     /// сверх hysteresis при истёкшем dwell time.
     SustainedAdvantage,
+    /// Breaker текущей стратегии открыт, а пассивный failover разрешён:
+    /// выбран следующий по конфигурации незаблокированный кандидат без
+    /// сравнения оценок.
+    BreakerFailover,
 }
 
 impl SwitchReason {
@@ -158,6 +162,7 @@ impl SwitchReason {
         match self {
             Self::BreakerRecovery => "breaker_recovery",
             Self::SustainedAdvantage => "sustained_advantage",
+            Self::BreakerFailover => "breaker_failover",
         }
     }
 }
@@ -358,6 +363,13 @@ pub struct SelectionPolicy {
     /// Он же — горизонт свежести оценки неактивного кандидата: более старое
     /// свидетельство сбрасывается и перепроверяется пробой.
     pub domain_ttl: Duration,
+    /// Разрешает пассивный failover при выключенном auto_switch.
+    ///
+    /// Домен, чей breaker открылся серией handshake-отказов, переходит к
+    /// следующему кандидату в порядке конфигурации вместо Direct. Оценки,
+    /// min_samples, hysteresis и dwell не участвуют; switch budget и cooldown
+    /// breaker'а остаются ограничителями. По умолчанию выключено.
+    pub passive_failover: bool,
 }
 
 impl Default for SelectionPolicy {
@@ -378,6 +390,7 @@ impl Default for SelectionPolicy {
             pin_ttl: DEFAULT_PIN_TTL,
             domain_capacity: DEFAULT_DOMAIN_CAPACITY,
             domain_ttl: DEFAULT_DOMAIN_TTL,
+            passive_failover: false,
         }
     }
 }
@@ -944,7 +957,7 @@ impl Selector {
             let decision = if adaptive {
                 state.choose_decision(candidates, &policy, now)
             } else {
-                state.stable_decision(now)
+                state.stable_decision(candidates, &policy, now)
             };
             let ownership = match &decision {
                 Decision::Probe(strategy) => state.probe_ownership(strategy),
@@ -1624,6 +1637,23 @@ impl SelectorController {
         self.publish_selection_status(false);
         Some(IpFlowDecision::new(ip, decision))
     }
+
+    /// Возвращает true, когда handshake-исходы должны попасть в селектор.
+    ///
+    /// auto_switch остаётся явным административным гейтом адаптации.
+    /// Пассивный failover — отдельный opt-in: ему нужен тот же сигнал отказа
+    /// для breaker'а, но он не включает адаптивный выбор, потому что решения
+    /// принимает stable_decision.
+    fn records_outcomes(&self) -> bool {
+        if self.auto_switch() {
+            return true;
+        }
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy()
+            .passive_failover
+    }
 }
 
 impl Controller for SelectorController {
@@ -1701,10 +1731,12 @@ impl Controller for SelectorController {
     /// Retransmit — в record_failure. Retransmit уже ограничен бюджетом
     /// pipeline: обычная потеря TCP не доходит сюда.
     ///
-    /// Пока auto_switch выключен, метод ничего не делает. Это единственная
-    /// точка, через которую production pipeline влияет на оценки, поэтому
-    /// выключенный переключатель сохраняет прежнее поведение без скрытой
-    /// адаптации.
+    /// Пока auto_switch выключен и пассивный failover не разрешён, метод
+    /// ничего не делает. Это единственная точка, через которую production
+    /// pipeline влияет на оценки, поэтому выключенный переключатель сохраняет
+    /// прежнее поведение без скрытой адаптации. Пассивный failover — не
+    /// адаптация: ему нужен только сигнал отказа для breaker'а, а решение
+    /// по-прежнему принимает stable_decision.
     fn record_outcome(
         &mut self,
         flow: &FlowKey,
@@ -1742,7 +1774,7 @@ impl Controller for SelectorController {
         now: Duration,
         ownership: FlowProbeOwnership,
     ) {
-        if !self.auto_switch() {
+        if !self.records_outcomes() {
             return;
         }
         self.selector
@@ -1777,7 +1809,7 @@ impl Controller for SelectorController {
         now: Duration,
         ownership: FlowProbeOwnership,
     ) {
-        if !self.auto_switch() {
+        if !self.records_outcomes() {
             return;
         }
         self.selector
