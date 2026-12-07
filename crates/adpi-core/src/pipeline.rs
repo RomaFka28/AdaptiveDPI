@@ -80,6 +80,7 @@ use crate::traits::{
     Clock, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics, PacketSink,
     PacketSource,
 };
+use crate::verdicts::{Verdict, VerdictState, DEFAULT_CONN_TTL};
 
 /// Число байтов, достаточных для проверки framing одной TLS-записи.
 const CLIENT_HELLO_PREFIX_LEN: usize = 9;
@@ -103,6 +104,10 @@ const HANDSHAKE_SERVER_HELLO: u8 = 2;
 /// Минимальная длина начала ServerHello: TLS record header и handshake header
 /// с типом и длиной. Тело не разбирается.
 const SERVER_HELLO_PREFIX_LEN: usize = 9;
+/// TLS content type of application data (and of encrypted handshake in TLS 1.3).
+const TLS_CONTENT_TYPE_APPLICATION_DATA: u8 = 23;
+/// TLS content type of an alert record.
+const TLS_CONTENT_TYPE_ALERT: u8 = 21;
 /// MSS по умолчанию, когда SYN или SYN-ACK его не объявил.
 ///
 /// 1460 — типичный payload Ethernet MTU без IPv4/TCP-заголовков. Значение
@@ -882,6 +887,14 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     flows: FlowTable,
     /// Bounded пассивный ledger наблюдений; решения не принимает.
     health: HealthLedger,
+    /// P2-свидетельства и вердикты; pipeline только кормит события, решения
+    /// принимает селектор.
+    verdicts: VerdictState,
+    /// TLS-потоки, открытые на Hello: признак ServerHello нужен для веток
+    /// FIN/app-data, а VerdictState не отдаёт ConnEvidence наружу.
+    tls_flows: HashMap<FlowKey, TlsFlowState>,
+    /// Последнее опубликованное значение счётчика поздних событий.
+    last_late_events: u64,
     direct_flows: HashMap<FlowKey, DirectFlow>,
     pending_handshakes: HashMap<FlowKey, PendingHandshake>,
     /// Exact strategy profile captured for each active flow pin.
@@ -931,6 +944,19 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     shutdown: bool,
 }
 
+/// Состояние TLS-потока для проводки вердиктов.
+///
+/// Дублирует только признак ServerHello: VerdictState хранит ConnEvidence
+/// приватно и не отдаёт его наружу, а ветки FIN и client app-data обязаны
+/// отличать ответ сервера от preconnect/0-RTT.
+#[derive(Clone, Copy, Debug)]
+struct TlsFlowState {
+    /// Наблюдался ServerHello этого потока.
+    server_hello: bool,
+    /// Время последнего события; служит TTL записи.
+    last_seen: Duration,
+}
+
 /// Sticky-direct решение потока до истечения TTL.
 #[derive(Clone, Copy, Debug)]
 struct DirectFlow {
@@ -970,6 +996,9 @@ where
             controller: DirectController,
             flows,
             health: HealthLedger::new(),
+            verdicts: VerdictState::new(),
+            tls_flows: HashMap::new(),
+            last_late_events: 0,
             direct_flows: HashMap::new(),
             pending_handshakes: HashMap::new(),
             pinned_strategies: HashMap::new(),
@@ -1029,6 +1058,9 @@ where
             controller,
             flows: self.flows,
             health: self.health,
+            verdicts: self.verdicts,
+            tls_flows: self.tls_flows,
+            last_late_events: self.last_late_events,
             direct_flows: self.direct_flows,
             pending_handshakes: self.pending_handshakes,
             pinned_strategies: self.pinned_strategies,
@@ -1260,7 +1292,19 @@ where
         self.flush_expired_held(now);
         self.prune_segmented_client_hellos(now);
         self.reap_expired_handshakes(now, observed_only);
-        let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.health.prune(now);
+            self.verdicts.prune(now);
+        }));
+        self.prune_tls_flows(now);
+        // Поздние события публикуются разностью: prune не сбрасывает счётчик,
+        // а метрика должна получить ровно приращение с прошлого прохода.
+        let late = self.verdicts.late_events();
+        let delta = late.saturating_sub(self.last_late_events);
+        self.last_late_events = late;
+        if delta > 0 {
+            self.increment("detect.late_event", delta);
+        }
     }
 
     /// Проводит timeout-проверку не чаще `min(flow_ttl, 1 s)`.
@@ -1372,6 +1416,8 @@ where
                     },
                     now,
                 );
+                let verdict = self.verdicts.on_timeout(flow, now);
+                self.count_verdict(verdict);
             }
             HandshakeOutcome::Retransmit => {
                 self.observe_health(
@@ -1381,6 +1427,8 @@ where
                     },
                     now,
                 );
+                let verdict = self.verdicts.on_retransmit(flow, now);
+                self.count_verdict(verdict);
             }
             HandshakeOutcome::Success | HandshakeOutcome::Reset => {}
         }
@@ -2253,6 +2301,9 @@ where
                     == (TCP_FLAG_SYN | TCP_FLAG_ACK)
                 {
                     self.observe_health(TcpObservation::SynAck { flow, ttl }, started);
+                    if let IpAddr::V4(ip) = flow.dst_ip {
+                        self.verdicts.on_synack(flow, ip, ttl, started);
+                    }
                 }
                 if let Some(evidence) = evidence {
                     let observation = match evidence {
@@ -2271,12 +2322,28 @@ where
                         }
                         InboundEvidence::ServerHello => TcpObservation::ServerHello { flow, ttl },
                     };
+                    if matches!(&observation, TcpObservation::Reset { .. }) {
+                        let verdict = self.verdicts.on_reset(flow, ttl, started);
+                        self.count_verdict(verdict);
+                    }
+                    if matches!(&observation, TcpObservation::ServerHello { .. }) {
+                        if matches!(flow.dst_ip, IpAddr::V4(_)) {
+                            self.note_tls_server_hello(flow, started);
+                        }
+                        self.verdicts.on_server_hello(flow, started);
+                    }
                     self.observe_health(observation, started);
                 }
                 if alert {
+                    self.verdicts.on_server_alert(flow, started);
                     self.observe_health(TcpObservation::Alert { flow, ttl }, started);
                 }
                 if payload_bytes > 0 {
+                    if let Some(state) = self.tls_flows.get_mut(&flow) {
+                        state.last_seen = started;
+                    }
+                    let verdict = self.verdicts.on_app_bytes(flow, payload_bytes, started);
+                    self.count_verdict(verdict);
                     self.observe_health(
                         TcpObservation::AppBytes {
                             flow,
@@ -2315,14 +2382,51 @@ where
                 },
                 started,
             );
+            // P2 хранит свидетельства только для IPv4-адреса назначения.
+            if let IpAddr::V4(ip) = key.dst_ip {
+                if self.verdicts.on_syn(key, ip, tcp.header.seq, started) {
+                    // Новое воплощение 4-tuple: ServerHello старого потока не
+                    // наследуется, ConnEvidence движок удаляет сам.
+                    self.tls_flows.remove(&key);
+                }
+            }
         }
-        if self
-            .pending_handshakes
-            .get(&key)
-            .is_some_and(|pending| pending.observes)
-            && tcp.header.flags & (TCP_FLAG_FIN | TCP_FLAG_RST) != 0
-        {
+        if key.dst_port == TLS_PORT {
+            if let Some(state) = self.tls_flows.get_mut(&key) {
+                state.last_seen = started;
+            }
+            // TLS 1.3 шифрует всё после ServerHello, поэтому Finished тоже
+            // приходит record type 23; preconnect/0-RTT отсекает ServerHello.
+            if payload
+                .first()
+                .is_some_and(|kind| *kind == TLS_CONTENT_TYPE_APPLICATION_DATA)
+                && self
+                    .tls_flows
+                    .get(&key)
+                    .is_some_and(|state| state.server_hello)
+                && self
+                    .verdicts
+                    .on_client_app_data(key, payload.len(), started)
+            {
+                self.increment("detect.client_payload", 1);
+            }
+            if is_client_certificate_alert(payload) {
+                self.increment("detect.client_cert_alert", 1);
+                let verdict = self.verdicts.on_client_cert_alert(key, started);
+                self.count_verdict(verdict);
+            }
+        }
+        let close_flags = tcp.header.flags & (TCP_FLAG_FIN | TCP_FLAG_RST);
+        let abort_observes = close_flags != 0
+            && self
+                .pending_handshakes
+                .get(&key)
+                .is_some_and(|pending| pending.observes);
+        if abort_observes {
             self.observe_health(TcpObservation::ClientAbort { flow: key }, started);
+        }
+        if close_flags != 0 {
+            self.observe_close_verdicts(key, close_flags, abort_observes, started);
         }
         // B9/B13: удержанный поток не классифицируется. Контрольный флаг или
         // истёкший дедлайн сначала выталкивают удержание в FIFO.
@@ -2860,6 +2964,11 @@ where
                 },
                 started,
             );
+            if matches!(key.dst_ip, IpAddr::V4(_)) {
+                self.note_tls_hello(key, started);
+            }
+            self.verdicts
+                .on_hello(key, rule_key.clone(), strategy_id.clone(), started);
         }
         self.pending_handshakes.insert(
             key,
@@ -3454,6 +3563,106 @@ where
         let _ = catch_unwind(AssertUnwindSafe(|| self.metrics.increment(metric, delta)));
     }
 
+    /// Публикует вердикт P2 в его счётчик `detect.*`.
+    ///
+    /// Вердикты без собственного счётчика сюда не попадают: Intercepted
+    /// считается в detect.intercepted, остальные имеют одноимённые метрики.
+    fn count_verdict(&self, verdict: Option<Verdict>) {
+        match verdict {
+            Some(Verdict::Healthy) => self.increment("detect.healthy", 1),
+            Some(Verdict::TlsFailing) => self.increment("detect.tls_failing", 1),
+            Some(Verdict::InjectedReset) => self.increment("detect.injected_reset", 1),
+            Some(Verdict::Throttled) => self.increment("detect.throttled", 1),
+            Some(Verdict::Intercepted) => self.increment("detect.intercepted", 1),
+            None => {}
+        }
+    }
+
+    /// Регистрирует Hello TLS-потока для веток FIN/app-data.
+    ///
+    /// Ёмкость та же, что у таблицы потоков; вытесняется старейший по
+    /// последнему событию, чтобы запись не жила дольше ConnEvidence.
+    fn note_tls_hello(&mut self, flow: FlowKey, now: Duration) {
+        let capacity = self.config.flow_capacity.max(1);
+        if !self.tls_flows.contains_key(&flow) && self.tls_flows.len() >= capacity {
+            let oldest = self
+                .tls_flows
+                .iter()
+                .min_by_key(|(_, state)| state.last_seen)
+                .map(|(flow, _)| *flow);
+            if let Some(oldest) = oldest {
+                self.tls_flows.remove(&oldest);
+            }
+        }
+        self.tls_flows.insert(
+            flow,
+            TlsFlowState {
+                server_hello: false,
+                last_seen: now,
+            },
+        );
+    }
+
+    /// Отмечает ServerHello потока в локальном зеркале.
+    fn note_tls_server_hello(&mut self, flow: FlowKey, now: Duration) {
+        if !self.tls_flows.contains_key(&flow) {
+            self.note_tls_hello(flow, now);
+        }
+        if let Some(state) = self.tls_flows.get_mut(&flow) {
+            state.server_hello = true;
+            state.last_seen = now;
+        }
+    }
+
+    /// Удаляет записи TLS-потоков по TTL ConnEvidence.
+    fn prune_tls_flows(&mut self, now: Duration) {
+        self.tls_flows
+            .retain(|_, state| now.saturating_sub(state.last_seen) < DEFAULT_CONN_TTL);
+    }
+
+    /// Проводит FIN/RST клиента через вердикты P2.
+    ///
+    /// `abort_counted` означает, что detect.client_abort уже вырос из
+    /// наблюдения ClientAbort: вручную он не повторяется.
+    fn observe_close_verdicts(
+        &mut self,
+        flow: FlowKey,
+        flags: u8,
+        abort_counted: bool,
+        now: Duration,
+    ) {
+        if flags & TCP_FLAG_RST != 0 {
+            // RST клиента сбрасывает свидетельство независимо от TTL;
+            // rst_origin относится только к входящим RST.
+            self.verdicts.on_abort(flow);
+            self.tls_flows.remove(&flow);
+            if self.pending_handshakes.remove(&flow).is_some() {
+                self.complete_flow(&flow);
+            }
+            if !abort_counted {
+                self.increment("detect.client_abort", 1);
+            }
+            return;
+        }
+        let Some(state) = self.tls_flows.remove(&flow) else {
+            return;
+        };
+        if state.server_hello {
+            let verdict = self.verdicts.on_fin(flow, now);
+            self.count_verdict(verdict);
+        } else {
+            // FIN до ServerHello (проигравшая попытка): pin снимается без
+            // исхода, свидетельство удаляется.
+            self.verdicts.on_abort(flow);
+            if self.pending_handshakes.remove(&flow).is_some() {
+                self.complete_flow(&flow);
+            }
+            if !abort_counted {
+                self.increment("detect.client_abort", 1);
+            }
+        }
+    }
+
     /// Записывает пассивное наблюдение в ledger и счётчики `detect.*`.
     ///
     /// Паника ledger'а не влияет на обработку пакета: сбой наблюдения не
@@ -3677,7 +3886,6 @@ fn inbound_evidence(packet: &PacketView<'_>) -> Option<InboundEvidence> {
 /// тела 2 и уровень alert 1 или 2. Зашифрованный alert после ServerHello
 /// сюда не попадает, и это ожидаемо.
 fn is_tls_alert(payload: &[u8]) -> bool {
-    const TLS_CONTENT_TYPE_ALERT: u8 = 21;
     const TLS_ALERT_BODY_LEN: usize = 2;
     const TLS_HEADER_LEN: usize = 5;
     if payload.len() < TLS_HEADER_LEN + TLS_ALERT_BODY_LEN
@@ -3692,6 +3900,26 @@ fn is_tls_alert(payload: &[u8]) -> bool {
         return false;
     }
     matches!(payload[TLS_HEADER_LEN], 1 | 2)
+}
+
+/// Возвращает true для клиентского fatal certificate-family alert.
+///
+/// Читается только открытый префикс записи: тип alert, major-версия 3,
+/// уровень fatal (2) и описание bad_certificate (42), certificate_expired
+/// (45), certificate_unknown (46) или unknown_ca (48). Остальные alert и
+/// close_notify не считаются.
+fn is_client_certificate_alert(payload: &[u8]) -> bool {
+    const ALERT_PREFIX_LEN: usize = 7;
+    const FATAL_LEVEL: u8 = 2;
+    if payload.len() < ALERT_PREFIX_LEN
+        || payload[0] != TLS_CONTENT_TYPE_ALERT
+        || payload[1] != 3
+        || payload[5] != FATAL_LEVEL
+    {
+        return false;
+    }
+    let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+    record_len >= 2 && matches!(payload[6], 42 | 45 | 46 | 48)
 }
 
 /// Проверяет начало TLS-записи с handshake-сообщением ServerHello.

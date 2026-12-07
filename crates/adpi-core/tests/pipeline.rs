@@ -5249,3 +5249,256 @@ fn a_reset_on_an_established_direct_flow_is_not_a_connect_reset() {
         .expect("phase");
     assert_eq!(phase.connect_reset, 0);
 }
+
+// --- P2 VerdictState wiring -------------------------------------------------
+
+/// Concrete pipeline type used by the P2 wiring tests.
+type VerdictPipeline = Pipeline<
+    FakePacketSource,
+    FakePacketSink,
+    FakeClock,
+    FakeMetrics,
+    InMemoryResolver,
+    TestController,
+>;
+
+/// Builds a pipeline whose only strategy is the test split and whose
+/// controller applies it to the allowed TLS host.
+fn verdict_pipeline(
+    packets: impl IntoIterator<Item = PacketRecord>,
+    clock: FakeClock,
+    metrics: FakeMetrics,
+) -> VerdictPipeline {
+    Pipeline::new(
+        config(),
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        clock,
+        metrics,
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply_to(generate::ALLOWED_HOST, "split"))
+}
+
+/// Outbound TCP packet on `port` from the documented client port.
+fn outbound_on(port: u16, client_port: u16, seq: u32, flags: u8, payload: &[u8]) -> PacketRecord {
+    with_source_port(generate::tcp_packet(port, seq, flags, payload), client_port)
+}
+
+/// Inbound TCP packet from the server with an explicit TTL.
+fn inbound_on(client_port: u16, seq: u32, flags: u8, payload: &[u8], ttl: u8) -> PacketRecord {
+    let packet = generate::tcp_packet(generate::HTTPS_PORT, seq, flags, payload);
+    let mut bytes = packet.bytes().to_vec();
+    bytes[8] = ttl;
+    bytes[12..16].copy_from_slice(&generate::SERVER_IP);
+    bytes[16..20].copy_from_slice(&generate::CLIENT_IP);
+    bytes[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
+    bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
+    fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+    fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+    PacketRecord::new(bytes, PacketAddr::inbound())
+}
+
+/// TLS record prefix of the given total length.
+fn tls_record(content_type: u8, len: usize) -> Vec<u8> {
+    assert!(len >= 5, "a TLS record needs a header");
+    let mut payload = vec![0u8; len];
+    payload[0] = content_type;
+    payload[1] = 3;
+    payload[2] = 3;
+    let body = u16::try_from(len - 5).expect("record body fits in u16");
+    payload[3..5].copy_from_slice(&body.to_be_bytes());
+    payload
+}
+
+/// Minimal ServerHello record accepted by the bounded observer.
+fn server_hello_record() -> Vec<u8> {
+    vec![0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00]
+}
+
+/// Runs the source to shutdown.
+fn drain(pipeline: &mut VerdictPipeline) {
+    while pipeline.run_next().expect("packet is processed") != PipelineStep::Shutdown {}
+}
+
+#[test]
+fn tls13_preconnect_does_not_earn_healthy_or_client_payload() {
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let client = 46_000_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            // TLS 1.3 Finished: один маленький record type 23.
+            outbound_on(
+                generate::HTTPS_PORT,
+                client,
+                12,
+                0x18,
+                &tls_record(0x17, 60),
+            ),
+            outbound_on(generate::HTTPS_PORT, client, 13, 0x11, &[]),
+        ],
+        clock,
+        metrics.clone(),
+    );
+    drain(&mut pipeline);
+
+    assert_eq!(
+        metrics.counter("detect.client_payload"),
+        0,
+        "a single Finished record is not client payload"
+    );
+    assert_eq!(
+        metrics.counter("detect.healthy"),
+        0,
+        "preconnect with zero server bytes is not healthy"
+    );
+    assert_eq!(metrics.counter("detect.throttled"), 0);
+}
+
+#[test]
+fn tls13_request_earns_client_payload_and_healthy() {
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let client = 46_100_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            // 700-байтный запрос: уже сам по себе client payload.
+            outbound_on(
+                generate::HTTPS_PORT,
+                client,
+                12,
+                0x18,
+                &tls_record(0x17, 700),
+            ),
+            // 40 КиБ серверных байт пересекают порог Healthy.
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 40 * 1024), 59),
+            outbound_on(generate::HTTPS_PORT, client, 13, 0x11, &[]),
+        ],
+        clock,
+        metrics.clone(),
+    );
+    drain(&mut pipeline);
+
+    assert_eq!(metrics.counter("detect.client_payload"), 1);
+    assert_eq!(metrics.counter("detect.healthy"), 1);
+    assert_eq!(metrics.counter("detect.throttled"), 0);
+}
+
+#[test]
+fn outbound_rst_releases_a_pending_tls_pin_without_timeout() {
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let client = 46_200_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            outbound_on(generate::HTTPS_PORT, client, 12, 0x04, &[]),
+        ],
+        clock.clone(),
+        metrics.clone(),
+    );
+    drain(&mut pipeline);
+
+    assert_eq!(metrics.counter("detect.client_abort"), 1);
+    assert_eq!(
+        pipeline.controller().completes(),
+        1,
+        "the abort releases the pin once"
+    );
+
+    clock.advance(Duration::from_secs(200));
+    pipeline.prune_pending_handshakes();
+    assert_eq!(
+        metrics.counter("detect.timeout"),
+        0,
+        "the released pin must not time out later"
+    );
+    assert_eq!(pipeline.controller().completes(), 1);
+}
+
+#[test]
+fn unknown_post_hello_resets_feed_tls_failing_not_injected() {
+    let metrics = FakeMetrics::new();
+    let mut packets = Vec::new();
+    for (index, client) in [46_300_u16, 46_301].into_iter().enumerate() {
+        let offset = u32::try_from(index).expect("test index fits in u32");
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        packets.push(outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]));
+        // Сервер в 3 хопах (TTL 61).
+        packets.push(inbound_on(client, 70 + offset, 0x12, &[], 61));
+        packets.push(outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello));
+        // RST в 1 хопе (TTL 63): разница меньше margin 5 -> unknown.
+        packets.push(inbound_on(client, 80 + offset, 0x04, &[], 63));
+    }
+    let mut pipeline = verdict_pipeline(packets, FakeClock::new(), metrics.clone());
+    drain(&mut pipeline);
+
+    assert_eq!(
+        metrics.counter("detect.tls_failing"),
+        1,
+        "two ports with unknown post-hello resets latch TLS failing"
+    );
+    assert_eq!(
+        metrics.counter("detect.injected_reset"),
+        0,
+        "unknown origin is not a confident injection"
+    );
+}
+
+#[test]
+fn a_reused_four_tuple_does_not_resurrect_old_verdict_evidence() {
+    let clock = FakeClock::new();
+    let metrics = FakeMetrics::new();
+    let client = 46_400_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            // Новый SYN с другим seq: старое ConnEvidence удаляется движком.
+            outbound_on(generate::HTTPS_PORT, client, 50, 0x02, &[]),
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 40 * 1024), 59),
+        ],
+        clock,
+        metrics.clone(),
+    );
+    for _ in 0..4 {
+        pipeline.run_next().expect("packet is processed");
+    }
+    pipeline.prune_pending_handshakes();
+    assert_eq!(
+        metrics.counter("detect.late_event"),
+        0,
+        "the old evidence is gone without a late event yet"
+    );
+
+    pipeline.run_next().expect("late app bytes");
+    pipeline.prune_pending_handshakes();
+    assert_eq!(
+        metrics.counter("detect.late_event"),
+        1,
+        "late bytes of the old incarnation are counted, not stored"
+    );
+    assert_eq!(metrics.counter("detect.healthy"), 0);
+
+    pipeline.prune_pending_handshakes();
+    assert_eq!(
+        metrics.counter("detect.late_event"),
+        1,
+        "no new slot was created for the late bytes"
+    );
+}
