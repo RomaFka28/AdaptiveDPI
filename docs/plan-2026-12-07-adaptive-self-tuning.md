@@ -40,6 +40,9 @@ retransmit несут ключ правила и доходят до endpoint д
 
 ## P2. Атрибуция, вердикты, память (C)
 
+Семантика вердиктов, памяти, shadow-режима и replay зафиксирована в
+`docs/p2-semantics.md`; код и тесты следуют ей.
+
 `Unknown`, `Healthy`, `TlsFailing`, `TcpFailing`, `InjectedReset`,
 `Throttled`, `Intercepted`. `TlsFailing` — ≥2 потока и ≥2 source port за
 10 мин. Persist: `%ProgramData%\AdaptiveDPI\learned-state.json`, атомарная
