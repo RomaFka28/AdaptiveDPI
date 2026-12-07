@@ -531,6 +531,8 @@ pub struct AttemptTable {
     /// Индекс по адресу: tcp_failing сканирует только попытки этого IP, а не
     /// всю таблицу на каждом решении.
     by_ip: HashMap<Ipv4Addr, BTreeSet<FlowKey>>,
+    /// Когда таблица последний раз прореживалась.
+    last_prune: Option<Duration>,
     capacity: usize,
     per_ip_capacity: usize,
     ttl: Duration,
@@ -553,6 +555,7 @@ impl AttemptTable {
         Self {
             attempts: HashMap::new(),
             by_ip: HashMap::new(),
+            last_prune: None,
             capacity,
             per_ip_capacity,
             ttl,
@@ -619,11 +622,22 @@ impl AttemptTable {
 
     /// Удаляет истёкшие попытки.
     pub fn prune(&mut self, now: Duration) {
+        // Прореживание на каждом SYN перебирало бы всю таблицу; раз в секунду
+        // достаточно, а индекс пересобирается только когда что-то удалено.
+        if self
+            .last_prune
+            .is_some_and(|at| now.saturating_sub(at) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_prune = Some(now);
+        let before = self.attempts.len();
         let ttl = self.ttl;
         self.attempts
             .retain(|_, (_, attempt)| now.saturating_sub(attempt.last_syn) < ttl);
-        // Индекс пересобирается после прореживания: он меньше таблицы и
-        // пересборка здесь дешевле поддержки на каждом удалении.
+        if self.attempts.len() == before {
+            return;
+        }
         self.by_ip.clear();
         for (flow, (ip, _)) in &self.attempts {
             self.by_ip.entry(*ip).or_default().insert(*flow);

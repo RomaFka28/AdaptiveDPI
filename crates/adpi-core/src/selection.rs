@@ -465,6 +465,20 @@ struct FlowPin {
     last_seen: Duration,
 }
 
+/// Идентичность shadow-проекции, как она публикуется в status.
+fn projection(
+    would: &Option<WouldSwitch>,
+) -> Option<(StrategyId, WouldSwitchReason, &'static str, u32)> {
+    would.as_ref().map(|would| {
+        (
+            would.candidate.clone(),
+            would.reason,
+            would.evidence,
+            would.budget_remaining,
+        )
+    })
+}
+
 /// Максимум адресов с IP-вердиктами в состоянии селектора.
 const IP_VERDICT_TABLE_CAPACITY: usize = 4_096;
 
@@ -587,7 +601,12 @@ impl Selector {
         intercepted: bool,
         now: Duration,
     ) {
-        let blocked_before = self.ip_blocked(ip, now);
+        // Сравнивается сохранённое состояние без окна: истёкшая запись уже
+        // даёт false по окну, и переход true->expired иначе не детектировался.
+        let blocked_before = self
+            .ip_states
+            .get(&ip)
+            .is_some_and(|state| state.tcp_failing || state.intercepted);
         // Очистка не чаще раза в 10 секунд: retain по всей карте на каждом
         // решении рос бы с историей трафика.
         if self
@@ -625,6 +644,10 @@ impl Selector {
             if changed {
                 self.bump_status_generation();
             }
+        } else {
+            // Гейт не изменился, но observed_at сдвинулся: старое событие
+            // истечения больше не актуально.
+            self.next_status_event = self.compute_next_status_event();
         }
     }
 
@@ -645,9 +668,9 @@ impl Selector {
             if state.last_ip() != Some(ip) {
                 continue;
             }
-            let before = state.would_switch.clone();
+            let before = projection(&state.would_switch);
             state.refresh_would_switch(&policy, Some(ip), blocked, now);
-            changed |= before != state.would_switch;
+            changed |= before != projection(&state.would_switch);
         }
         changed
     }
@@ -741,6 +764,7 @@ impl Selector {
         let ips = self
             .ip_states
             .values()
+            .filter(|state| state.tcp_failing || state.intercepted)
             .map(|state| state.observed_at.saturating_add(DEFAULT_VERDICT_WINDOW));
         domains.chain(ips).filter(|at| *at > self.last_now).min()
     }
@@ -1384,8 +1408,11 @@ impl Selector {
             }
             state.touch(now);
         }
-        if score_updated || self.take_due_status_event() || self.status_changed(key, &before_status)
-        {
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if score_updated || due || self.status_changed(key, &before_status) {
             self.bump_status_generation();
         }
 
@@ -1484,8 +1511,11 @@ impl Selector {
             }
             state.touch(now);
         }
-        if score_updated || self.take_due_status_event() || self.status_changed(key, &before_status)
-        {
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if score_updated || due || self.status_changed(key, &before_status) {
             self.bump_status_generation();
         }
 
@@ -1524,7 +1554,11 @@ impl Selector {
             .domains
             .get_mut(key)
             .is_some_and(|state| state.observe_breaker_only(strategy, attempt, now));
-        if updated || self.take_due_status_event() || self.status_changed(key, &before_status) {
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if updated || due || self.status_changed(key, &before_status) {
             self.bump_status_generation();
         }
     }
@@ -1553,7 +1587,11 @@ impl Selector {
         state.note_verdict_ban(ip, strategy, verdict_label(kind), until, now);
         state.refresh_would_switch(&policy, Some(ip), ip_blocked, now);
         state.touch(now);
-        if self.take_due_status_event() || self.status_changed(rule, &before_status) {
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if due || self.status_changed(rule, &before_status) {
             self.bump_status_generation();
         }
     }
@@ -1576,8 +1614,11 @@ impl Selector {
             }
             state.touch(now);
         }
-        if score_updated || self.take_due_status_event() || self.status_changed(key, &before_status)
-        {
+        let due = self.take_due_status_event();
+        if due {
+            self.refresh_would_switches(self.last_now);
+        }
+        if score_updated || due || self.status_changed(key, &before_status) {
             self.bump_status_generation();
         }
 
@@ -2523,6 +2564,81 @@ mod tests {
         assert!(
             after.domains[0].would_switch.is_none(),
             "the published snapshot must drop an impossible failover"
+        );
+    }
+    #[test]
+    fn an_expired_ip_gate_is_cleared_by_a_fresh_observation() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("expire.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        let ip = Ipv4Addr::new(198, 51, 100, 20);
+        selector.decide(&shadow_flow(42_900), &domain, &candidates, Duration::ZERO);
+        selector.note_verdict_ban(
+            &key,
+            ip,
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        selector.note_ip_state(ip, true, false, Duration::from_secs(2));
+        assert!(selector.selection_status(false).domains[0]
+            .would_switch
+            .is_none());
+
+        // Окно IP-вердикта истекло; свежее наблюдение уже не блокирует, и
+        // переход обязан вернуть shadow-проекцию, хотя blocked(now) и до, и
+        // после равен false.
+        let after_window = crate::verdicts::DEFAULT_VERDICT_WINDOW + Duration::from_secs(3);
+        selector.note_ip_state(ip, false, false, after_window);
+        assert!(
+            selector.selection_status(false).domains[0]
+                .would_switch
+                .is_some(),
+            "the ban is visible again after the IP window expires"
+        );
+    }
+
+    #[test]
+    fn an_expiry_due_event_on_feedback_refreshes_the_projection() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("feedback.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        let ip = Ipv4Addr::new(198, 51, 100, 20);
+        selector.decide(&shadow_flow(43_000), &domain, &candidates, Duration::ZERO);
+        selector.note_verdict_ban(
+            &key,
+            ip,
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        selector.note_ip_state(ip, true, false, Duration::from_secs(2));
+        // Никаких решений: только исход приходит после истечения окна.
+        let after_window = crate::verdicts::DEFAULT_VERDICT_WINDOW + Duration::from_secs(5);
+        selector.record_success(&domain, &a, Duration::from_millis(5), after_window);
+        assert!(
+            selector.selection_status(false).domains[0]
+                .would_switch
+                .is_some(),
+            "a due expiry consumed by feedback must refresh the projection"
         );
     }
     #[test]
