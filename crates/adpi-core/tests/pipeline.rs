@@ -55,6 +55,17 @@ struct TestController {
     completes: Cell<usize>,
     events: RefCell<Vec<AuditEvent>>,
     outcomes: RefCell<Vec<RuleKey>>,
+    bans: RefCell<Vec<BanRecord>>,
+}
+
+/// Один бан, переданный controller'у через note_verdict_ban.
+#[derive(Clone, Debug, PartialEq)]
+struct BanRecord {
+    rule: RuleKey,
+    ip: Ipv4Addr,
+    strategy: StrategyId,
+    kind: adpi_core::verdicts::Verdict,
+    until: Duration,
 }
 
 impl TestController {
@@ -127,6 +138,10 @@ impl TestController {
     fn outcomes(&self) -> std::cell::Ref<'_, Vec<RuleKey>> {
         self.outcomes.borrow()
     }
+
+    fn bans(&self) -> std::cell::Ref<'_, Vec<BanRecord>> {
+        self.bans.borrow()
+    }
 }
 
 impl Default for TestController {
@@ -143,6 +158,7 @@ impl Default for TestController {
             completes: Cell::new(0),
             events: RefCell::new(Vec::new()),
             outcomes: RefCell::new(Vec::new()),
+            bans: RefCell::new(Vec::new()),
         }
     }
 }
@@ -202,6 +218,23 @@ impl Controller for TestController {
 
     fn complete_flow(&mut self, _flow: &FlowKey) {
         self.completes.set(self.completes.get() + 1);
+    }
+
+    fn note_verdict_ban(
+        &mut self,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        kind: adpi_core::verdicts::Verdict,
+        until: Duration,
+    ) {
+        self.bans.borrow_mut().push(BanRecord {
+            rule: rule.clone(),
+            ip,
+            strategy: strategy.clone(),
+            kind,
+            until,
+        });
     }
 }
 
@@ -5322,6 +5355,74 @@ fn drain(pipeline: &mut VerdictPipeline) {
 }
 
 #[test]
+fn a_latched_tls_verdict_reaches_the_controller_as_a_one_hour_ban() {
+    let mut packets = Vec::new();
+    for (index, client) in [46_700_u16, 46_701].into_iter().enumerate() {
+        let offset = u32::try_from(index).expect("test index fits in u32");
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        packets.push(outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]));
+        // Сервер в 3 хопах (TTL 61).
+        packets.push(inbound_on(client, 70 + offset, 0x12, &[], 61));
+        packets.push(outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello));
+        // RST в 1 хопе (TTL 63): разница меньше margin 5 -> unknown.
+        packets.push(inbound_on(client, 80 + offset, 0x04, &[], 63));
+    }
+    let mut pipeline = verdict_pipeline(packets, FakeClock::new(), FakeMetrics::new());
+    drain(&mut pipeline);
+
+    let bans = pipeline.controller().bans();
+    assert_eq!(
+        bans.len(),
+        1,
+        "the second reset latches the strategy verdict and reports it once"
+    );
+    let ban = &bans[0];
+    assert_eq!(
+        ban.rule,
+        RuleKey::domain(DomainName::parse(generate::ALLOWED_HOST).expect("valid host"))
+    );
+    assert_eq!(ban.ip, Ipv4Addr::from(generate::SERVER_IP));
+    assert_eq!(ban.strategy, StrategyId::new("split"));
+    assert_eq!(ban.kind, adpi_core::verdicts::Verdict::TlsFailing);
+    assert_eq!(
+        ban.until,
+        Duration::from_secs(3_600),
+        "the ban deadline is one verdict TTL"
+    );
+}
+
+#[test]
+fn a_healthy_flow_reports_no_verdict_ban() {
+    let client = 46_800_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            outbound_on(
+                generate::HTTPS_PORT,
+                client,
+                12,
+                0x18,
+                &tls_record(0x17, 700),
+            ),
+            // 40 КиБ серверных байт пересекают порог Healthy.
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 40 * 1024), 59),
+        ],
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    drain(&mut pipeline);
+
+    assert!(
+        pipeline.controller().bans().is_empty(),
+        "Healthy is not a ban"
+    );
+}
+
+#[test]
 fn tls13_preconnect_does_not_earn_healthy_or_client_payload() {
     let clock = FakeClock::new();
     let metrics = FakeMetrics::new();
@@ -5534,6 +5635,83 @@ fn a_retransmitted_finished_record_is_not_client_payload() {
     assert_eq!(metrics.counter("detect.healthy"), 0);
 }
 
+#[test]
+fn a_retransmitted_request_feeds_throttled_on_two_ports() {
+    let metrics = FakeMetrics::new();
+    let mut packets = Vec::new();
+    for (index, client) in [46_700_u16, 46_701].into_iter().enumerate() {
+        let offset = u32::try_from(index).expect("test index fits in u32");
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let request = tls_record(0x17, 700);
+        packets.push(outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]));
+        packets.push(inbound_on(client, 70 + offset, 0x12, &[], 59));
+        packets.push(outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello));
+        packets.push(inbound_on(
+            client,
+            77 + offset,
+            0x18,
+            &server_hello_record(),
+            59,
+        ));
+        packets.push(outbound_on(
+            generate::HTTPS_PORT,
+            client,
+            12,
+            0x18,
+            &request,
+        ));
+        // Сервер отдал 2 КиБ — меньше порога Healthy.
+        packets.push(inbound_on(
+            client,
+            78 + offset,
+            0x18,
+            &tls_record(0x17, 2 * 1024),
+            59,
+        ));
+        // Клиент повторяет тот же запрос: положительный stall.
+        packets.push(outbound_on(
+            generate::HTTPS_PORT,
+            client,
+            12,
+            0x18,
+            &request,
+        ));
+    }
+    let mut pipeline = verdict_pipeline(packets, FakeClock::new(), metrics.clone());
+    drain(&mut pipeline);
+
+    assert_eq!(
+        metrics.counter("detect.throttled"),
+        1,
+        "a retransmit after a real request on two ports is a throttle verdict"
+    );
+    assert_eq!(metrics.counter("detect.healthy"), 0);
+}
+
+#[test]
+fn repeated_local_resets_are_counted_once_per_flow() {
+    let metrics = FakeMetrics::new();
+    let client = 46_800_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 80, 0x04, &[], 64),
+            inbound_on(client, 80, 0x04, &[], 64),
+        ],
+        FakeClock::new(),
+        metrics.clone(),
+    );
+    drain(&mut pipeline);
+
+    assert_eq!(
+        metrics.counter("detect.local_reset"),
+        1,
+        "the same local reset is one observation"
+    );
+}
 #[test]
 fn a_local_reset_is_observed_without_a_verdict() {
     let metrics = FakeMetrics::new();

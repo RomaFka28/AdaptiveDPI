@@ -67,6 +67,21 @@ impl Verdict {
     }
 }
 
+/// Идентичность защёлкнутого негативного вердикта потока.
+///
+/// Controller получает её только на редком пути вердикта, поэтому клонирование
+/// ключа правила и стратегии здесь допустимо: горячий путь пакетов не платит
+/// за уведомление.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerdictBan {
+    /// Ключ правила: точный хост или IPv4-правило.
+    pub rule: RuleKey,
+    /// IPv4-адрес endpoint'а.
+    pub ip: Ipv4Addr,
+    /// Стратегия, которую банит вердикт.
+    pub strategy: StrategyId,
+}
+
 /// Происхождение RST после ClientHello.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RstOrigin {
@@ -78,6 +93,22 @@ pub enum RstOrigin {
     Local,
     /// Уверенной оценки нет.
     Unknown,
+}
+
+/// Итог учёта клиентского app-data в соединении.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientDataOutcome {
+    /// Сегмент целиком повторяет уже учтённый диапазон.
+    pub retransmit: bool,
+}
+
+/// Итог события клиентского app-data для стратегии.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientPayloadOutcome {
+    /// Первый переход соединения в client_payload.
+    pub first_payload: bool,
+    /// Вердикт, если ретрансмиссия после payload доказала stall.
+    pub verdict: Option<Verdict>,
 }
 
 /// Свидетельства одного соединения (потока).
@@ -144,28 +175,51 @@ impl ConnEvidence {
     /// Один маленький record — это Finished, а не запрос: payload появляется
     /// при ≥256 байт или втором отдельном app-data record (сжатые HPACK-h2
     /// заголовки могут быть короче 256 байт).
-    pub fn add_client_app_data(&mut self, seq: u32, bytes: usize, now: Duration) -> bool {
+    pub fn add_client_app_data(
+        &mut self,
+        seq: u32,
+        bytes: usize,
+        now: Duration,
+    ) -> ClientDataOutcome {
         self.last_seen = now;
         let Ok(len) = u32::try_from(bytes) else {
-            return self.client_payload;
+            return ClientDataOutcome::default();
         };
         let end = seq.wrapping_add(len);
-        // Сравнение по модулю 2^32: ретрансмиссия не продвигает конец окна.
-        let fresh = self
-            .client_app_seq_end
-            .is_none_or(|prev| end.wrapping_sub(prev) as i32 > 0);
-        if !fresh {
-            return self.client_payload;
+        let Some(prev) = self.client_app_seq_end else {
+            self.client_app_seq_end = Some(end);
+            self.client_app_records = 1;
+            self.client_app_bytes = u64::from(len);
+            if self.client_app_bytes >= 256 {
+                self.client_payload = true;
+            }
+            return ClientDataOutcome::default();
+        };
+        // Сегмент целиком внутри уже учтённого окна — ретрансмиссия.
+        if end.wrapping_sub(prev) as i32 <= 0 {
+            return ClientDataOutcome { retransmit: true };
         }
-        let base = self.client_app_seq_end.unwrap_or(seq);
-        let added = end.wrapping_sub(base);
+        // Новый record начинается ровно на границе окна или позже. Сегмент,
+        // начавшийся раньше границы (перекрытие), — продолжение ретрансляции,
+        // а не второй record: иначе пересборка Finished другими MSS давала бы
+        // ложный payload.
+        let contiguous = seq.wrapping_sub(prev) as i32 >= 0;
+        let added = if contiguous {
+            // Разрыв в последовательности не досчитывается: наблюдённых байтов
+            // меньше, чем разница seq.
+            len
+        } else {
+            end.wrapping_sub(prev)
+        };
+        if contiguous {
+            self.client_app_records = self.client_app_records.saturating_add(1);
+        }
         self.client_app_seq_end = Some(end);
-        self.client_app_records = self.client_app_records.saturating_add(1);
         self.client_app_bytes = self.client_app_bytes.saturating_add(u64::from(added));
         if self.client_app_bytes >= 256 || self.client_app_records >= 2 {
             self.client_payload = true;
         }
-        self.client_payload
+        ClientDataOutcome::default()
     }
 
     /// Возвращает true, когда у потока есть SYN-ACK и TLS-вердикт допустим.
@@ -850,6 +904,13 @@ impl ConnTable {
         self.conns.get(flow).map(|(_, _, evidence)| evidence)
     }
 
+    /// Возвращает endpoint и свидетельство потока без изменений.
+    fn endpoint(&self, flow: &FlowKey) -> Option<(&RuleKey, Ipv4Addr, &ConnEvidence)> {
+        self.conns
+            .get(flow)
+            .map(|(rule, ip, evidence)| (rule, *ip, evidence))
+    }
+
     /// Возвращает свидетельство потока; позднее событие вытесненного/истёкшего
     /// потока не создаёт новый слот.
     pub fn get_mut(&mut self, flow: FlowKey) -> Option<&mut ConnEvidence> {
@@ -1119,12 +1180,61 @@ impl VerdictState {
         seq: u32,
         bytes: usize,
         now: Duration,
-    ) -> bool {
-        let Some(evidence) = self.conns.get_for_event(flow, true) else {
-            return false;
+    ) -> ClientPayloadOutcome {
+        let Some((rule, ip, evidence)) = self.conns.entry_for_event(flow, true) else {
+            return ClientPayloadOutcome::default();
         };
         let was_payload = evidence.client_payload;
-        evidence.add_client_app_data(seq, bytes, now) && !was_payload
+        let data = evidence.add_client_app_data(seq, bytes, now);
+        let first_payload = evidence.client_payload && !was_payload;
+        // Положительный stall: после настоящего payload клиент повторяет
+        // сегмент, а сервер отдал меньше 32 КиБ. Так Throttled достижим и в
+        // data-фазе, где handshake-таймаут уже не работает (pin снят).
+        let stall = data.retransmit
+            && evidence.client_payload
+            && evidence.can_fail_tls()
+            && evidence.bytes < HEALTHY_BYTES
+            && evidence.verdict.is_none();
+        let port = evidence.src_port;
+        let verdict = if stall {
+            let verdict = strategy_mut(
+                &mut self.strategies,
+                self.endpoint_capacity,
+                self.strategy_capacity,
+                rule,
+                *ip,
+                &evidence.strategy,
+                now,
+            )
+            .record_failure(port, Verdict::Throttled, now);
+            if verdict.is_some() {
+                evidence.verdict = verdict;
+            }
+            verdict
+        } else {
+            None
+        };
+        ClientPayloadOutcome {
+            first_payload,
+            verdict,
+        }
+    }
+
+    /// Возвращает true, если для потока есть свидетельство.
+    ///
+    /// Pipeline использует это вместо собственного зеркала: одно состояние —
+    /// один владелец, и TTL совпадает.
+    #[must_use]
+    pub fn has_evidence(&self, flow: &FlowKey) -> bool {
+        self.conns.get(flow).is_some()
+    }
+
+    /// Возвращает true, если поток уже получил ServerHello.
+    #[must_use]
+    pub fn has_server_hello(&self, flow: &FlowKey) -> bool {
+        self.conns
+            .get(flow)
+            .is_some_and(|evidence| evidence.server_hello)
     }
 
     /// Возвращает происхождение последнего входящего RST потока.
@@ -1279,6 +1389,32 @@ impl VerdictState {
             .find(|((key_rule, key_ip), _)| key_rule == rule && *key_ip == ip)
             .and_then(|(_, endpoint)| endpoint.get(strategy))
             .is_some_and(|evidence| evidence.is_banned(now))
+    }
+
+    /// Возвращает идентичность защёлкнутого негативного вердикта потока.
+    ///
+    /// Проверяются оба источника latch: вердикт самого ConnEvidence и вердикт
+    /// стратегии на endpoint. Правило и адрес берутся из записи соединения,
+    /// поэтому уведомление всегда адресовано тому домену, который действительно
+    /// наблюдал поток. Healthy и отсутствие вердикта дают None.
+    #[must_use]
+    pub fn ban_for(&self, flow: &FlowKey) -> Option<VerdictBan> {
+        let (rule, ip, evidence) = self.conns.endpoint(flow)?;
+        let conn_negative = evidence
+            .verdict
+            .is_some_and(|verdict| verdict.is_negative());
+        let strategy_negative = self
+            .strategies
+            .iter()
+            .find(|((key_rule, key_ip), _)| key_rule == rule && *key_ip == ip)
+            .and_then(|(_, endpoint)| endpoint.get(&evidence.strategy))
+            .and_then(|strategy| strategy.verdict)
+            .is_some_and(|(verdict, _)| verdict.is_negative());
+        (conn_negative || strategy_negative).then(|| VerdictBan {
+            rule: rule.clone(),
+            ip,
+            strategy: evidence.strategy.clone(),
+        })
     }
 }
 
@@ -1714,10 +1850,10 @@ mod tests {
     fn a_single_finished_record_is_not_client_payload() {
         let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_410, Duration::ZERO);
         // TLS 1.3: 60 байт Finished — один record, это не запрос.
-        assert!(!conn.add_client_app_data(1_000, 60, Duration::from_secs(1)));
+        conn.add_client_app_data(1_000, 60, Duration::from_secs(1));
         assert!(!conn.client_payload);
         // 700 байт запроса хватает само по себе.
-        assert!(conn.add_client_app_data(1_060, 700, Duration::from_secs(2)));
+        conn.add_client_app_data(1_060, 700, Duration::from_secs(2));
         assert!(conn.client_payload);
     }
 
@@ -1725,19 +1861,47 @@ mod tests {
     fn a_retransmitted_finished_record_is_not_a_second_record() {
         let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_412, Duration::ZERO);
         // Один и тот же 60-байтный Finished пришёл трижды (ретрансмиссия).
-        assert!(!conn.add_client_app_data(2_000, 60, Duration::from_secs(1)));
-        assert!(!conn.add_client_app_data(2_000, 60, Duration::from_secs(2)));
-        assert!(!conn.add_client_app_data(2_000, 60, Duration::from_secs(3)));
+        conn.add_client_app_data(2_000, 60, Duration::from_secs(1));
+        let duplicate = conn.add_client_app_data(2_000, 60, Duration::from_secs(2));
+        assert!(duplicate.retransmit, "the same segment is a retransmit");
+        conn.add_client_app_data(2_000, 60, Duration::from_secs(3));
         assert!(!conn.client_payload, "duplicate Finished stays a handshake");
         assert_eq!(conn.client_app_records, 1);
     }
 
     #[test]
+    fn an_overlapping_retransmission_is_not_a_second_record() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_413, Duration::ZERO);
+        // Finished 1000..1060, затем пересобранный сегмент 1030..1090.
+        conn.add_client_app_data(1_000, 60, Duration::from_secs(1));
+        let overlap = conn.add_client_app_data(1_030, 60, Duration::from_secs(2));
+        assert!(!overlap.retransmit, "the tail beyond the window is new");
+        assert_eq!(
+            conn.client_app_records, 1,
+            "an overlapping retransmission is not a second record"
+        );
+        assert_eq!(conn.client_app_bytes, 90);
+        assert!(!conn.client_payload);
+    }
+
+    #[test]
+    fn a_sequence_gap_does_not_invent_bytes() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_414, Duration::ZERO);
+        conn.add_client_app_data(1_000, 60, Duration::from_secs(1));
+        // Разрыв в 4 КиБ: учитываются только реально наблюдённые 60 байт.
+        conn.add_client_app_data(5_000, 60, Duration::from_secs(2));
+        assert_eq!(conn.client_app_bytes, 120);
+        assert_eq!(conn.client_app_records, 2);
+        // Второй отдельный record уже считается payload, но байтов — 120.
+        assert!(conn.client_payload);
+    }
+    #[test]
     fn a_second_small_app_record_counts_as_client_payload() {
         let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_411, Duration::ZERO);
         // h2 с сжатыми HPACK-заголовками: 120 байт, но второй record.
-        assert!(!conn.add_client_app_data(3_000, 120, Duration::from_secs(1)));
-        assert!(conn.add_client_app_data(3_120, 120, Duration::from_secs(2)));
+        conn.add_client_app_data(3_000, 120, Duration::from_secs(1));
+        assert!(!conn.client_payload);
+        conn.add_client_app_data(3_120, 120, Duration::from_secs(2));
         assert!(conn.client_payload);
     }
     #[test]
@@ -1749,8 +1913,12 @@ mod tests {
         state.on_hello(f, r, strategy("tls_split"), Duration::ZERO);
         state.on_server_hello(f, Duration::from_millis(1));
         // Payload виден и без SYN-ACK, но вердикта из него не построить.
-        assert!(state.on_client_app_data(f, 10_000, 700, Duration::from_millis(2)));
-        assert_eq!(state.on_retransmit(f, Duration::from_millis(3)), None);
+        let payload = state.on_client_app_data(f, 10_000, 700, Duration::from_millis(2));
+        assert!(payload.first_payload);
+        // Ретрансмиссия того же сегмента тоже не даёт Throttled без SYN-ACK.
+        let retransmit = state.on_client_app_data(f, 10_000, 700, Duration::from_millis(3));
+        assert_eq!(retransmit.verdict, None);
+        assert_eq!(state.on_retransmit(f, Duration::from_millis(4)), None);
         assert!(state.strategies.is_empty());
     }
 
@@ -1930,7 +2098,9 @@ mod tests {
         let f = flow(41_000);
         let r = rule("preconnect.example");
         open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-        assert!(!state.on_client_app_data(f, 10_000, 60, Duration::from_millis(1)));
+        let finished = state.on_client_app_data(f, 10_000, 60, Duration::from_millis(1));
+        assert!(!finished.first_payload);
+        assert_eq!(finished.verdict, None);
         assert_eq!(state.on_fin(f, Duration::from_millis(2)), None);
         let (_, _, evidence) = state.conns.entry(f).expect("evidence");
         assert!(!evidence.client_payload);
@@ -1944,7 +2114,11 @@ mod tests {
         let f = flow(41_010);
         let r = rule("request.example");
         open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-        assert!(state.on_client_app_data(f, 10_000, 700, Duration::from_millis(1)));
+        assert!(
+            state
+                .on_client_app_data(f, 10_000, 700, Duration::from_millis(1))
+                .first_payload
+        );
         assert_eq!(
             state.on_app_bytes(f, 40 * 1024, Duration::from_millis(2)),
             Some(Verdict::Healthy)
@@ -1957,8 +2131,16 @@ mod tests {
         let f = flow(41_020);
         let r = rule("h2.example");
         open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-        assert!(!state.on_client_app_data(f, 20_000, 120, Duration::from_millis(1)));
-        assert!(state.on_client_app_data(f, 20_120, 120, Duration::from_millis(2)));
+        assert!(
+            !state
+                .on_client_app_data(f, 20_000, 120, Duration::from_millis(1))
+                .first_payload
+        );
+        assert!(
+            state
+                .on_client_app_data(f, 20_120, 120, Duration::from_millis(2))
+                .first_payload
+        );
     }
 
     #[test]
@@ -2001,7 +2183,11 @@ mod tests {
         for (index, port) in [41_300u16, 41_301].into_iter().enumerate() {
             let f = flow(port);
             open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-            assert!(state.on_client_app_data(f, 30_000, 700, Duration::from_millis(1)));
+            assert!(
+                state
+                    .on_client_app_data(f, 30_000, 700, Duration::from_millis(1))
+                    .first_payload
+            );
             assert_eq!(
                 state.on_app_bytes(f, 2 * 1024, Duration::from_millis(2)),
                 None
@@ -2020,7 +2206,11 @@ mod tests {
         let f = flow(41_400);
         let r = rule("finished.example");
         open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-        assert!(!state.on_client_app_data(f, 30_000, 60, Duration::from_millis(1)));
+        assert!(
+            !state
+                .on_client_app_data(f, 30_000, 60, Duration::from_millis(1))
+                .first_payload
+        );
         assert_eq!(state.on_timeout(f, Duration::from_millis(2)), None);
     }
 
@@ -2032,7 +2222,11 @@ mod tests {
         for (index, port) in [41_500u16, 41_501].into_iter().enumerate() {
             let f = flow(port);
             open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
-            assert!(state.on_client_app_data(f, 30_000, 700, Duration::from_millis(1)));
+            assert!(
+                state
+                    .on_client_app_data(f, 30_000, 700, Duration::from_millis(1))
+                    .first_payload
+            );
             assert_eq!(state.on_app_bytes(f, 1024, Duration::from_millis(2)), None);
             last = state.on_retransmit(f, Duration::from_millis(3));
             if index == 0 {

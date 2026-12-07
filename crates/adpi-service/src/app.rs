@@ -260,6 +260,7 @@ impl DataPathStatus for DataPathControl {
 
     fn selection_status(&self) -> Option<SelectionView> {
         let selection = DataPathControl::selection_status(self);
+        let now = selection.now;
         Some(SelectionView::new(
             selection.auto_switch,
             selection
@@ -286,6 +287,13 @@ impl DataPathStatus for DataPathControl {
                         })
                         .collect(),
                     last_probe_outcome: domain.last_probe_outcome.label().to_owned(),
+                    would_switch: domain.would_switch.map(|would| WouldSwitchView {
+                        candidate: would.candidate.as_str().to_owned(),
+                        reason: would.reason.label().to_owned(),
+                        evidence: would.evidence.to_owned(),
+                        budget_remaining: would.budget_remaining,
+                        age_seconds: now.saturating_sub(would.at).as_secs(),
+                    }),
                     strategies: domain
                         .strategies
                         .into_iter()
@@ -812,10 +820,31 @@ pub struct DomainSelectionView {
     pub quarantined: Vec<QuarantinedStrategyView>,
     /// Machine label of the last domain probe verdict.
     pub last_probe_outcome: String,
+    /// What a real verdict/breaker-driven switch would do, shadow only.
+    pub would_switch: Option<WouldSwitchView>,
     /// Per-strategy handshake counters, bounded by the core snapshot.
     pub strategies: Vec<StrategySelectionView>,
     /// True when the per-domain strategy list was truncated.
     pub strategies_truncated: bool,
+}
+
+/// Shadow projection of a switch that would have been applied.
+///
+/// Nothing here changes packet behaviour: the fields describe the candidate,
+/// why the current strategy is blocked, and how much switch budget was left
+/// when the projection was computed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WouldSwitchView {
+    /// Candidate the failover would pick, in configuration order.
+    pub candidate: String,
+    /// Machine label of the blocker: "verdict" or "breaker".
+    pub reason: String,
+    /// Evidence label, such as "tls_failing", "throttled" or "breaker".
+    pub evidence: String,
+    /// Switch budget left in the window at projection time.
+    pub budget_remaining: u32,
+    /// Seconds between the projection and the status snapshot.
+    pub age_seconds: u64,
 }
 
 /// Handshake counters for one strategy of one domain.
@@ -876,6 +905,9 @@ impl SelectionView {
                     .iter()
                     .map(|entry| entry.strategy.len() + 48)
                     .sum::<usize>()
+                + domain.would_switch.as_ref().map_or(0, |would| {
+                    would.candidate.len() + would.reason.len() + would.evidence.len() + 64
+                })
                 + domain
                     .strategies
                     .iter()
@@ -919,6 +951,13 @@ impl SelectionView {
                         }))
                         .collect::<Vec<_>>(),
                     "last_probe_outcome": domain.last_probe_outcome,
+                    "would_switch": domain.would_switch.as_ref().map(|would| json!({
+                        "candidate": would.candidate,
+                        "reason": would.reason,
+                        "evidence": would.evidence,
+                        "budget_remaining": would.budget_remaining,
+                        "age_seconds": would.age_seconds,
+                    })),
                     "strategies": domain
                         .strategies
                         .iter()
@@ -2278,6 +2317,7 @@ mod tests {
                 probe_budget_remaining: 12,
                 quarantined: Vec::new(),
                 last_probe_outcome: "none".to_owned(),
+                would_switch: None,
                 strategies: Vec::new(),
                 strategies_truncated: false,
             }],
@@ -2307,6 +2347,13 @@ mod tests {
                 probe_budget_remaining: 12,
                 quarantined: Vec::new(),
                 last_probe_outcome: "none".to_owned(),
+                would_switch: Some(super::WouldSwitchView {
+                    candidate: "tls_record_split".to_owned(),
+                    reason: "verdict".to_owned(),
+                    evidence: "tls_failing".to_owned(),
+                    budget_remaining: 5,
+                    age_seconds: 7,
+                }),
                 strategies: vec![super::StrategySelectionView {
                     strategy: "tls_split".to_owned(),
                     attempts: 4,
@@ -2319,6 +2366,16 @@ mod tests {
         );
         let value = view.to_json();
         assert_eq!(value["domains"][0]["strategies_truncated"], json!(true));
+        assert_eq!(
+            value["domains"][0]["would_switch"],
+            json!({
+                "candidate": "tls_record_split",
+                "reason": "verdict",
+                "evidence": "tls_failing",
+                "budget_remaining": 5,
+                "age_seconds": 7,
+            })
+        );
         assert_eq!(
             value["domains"][0]["strategies"][0],
             json!({

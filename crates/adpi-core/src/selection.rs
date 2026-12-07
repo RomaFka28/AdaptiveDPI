@@ -70,8 +70,9 @@ use crate::traits::{
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
 };
-use crate::domain_state::{DomainState, ProbeOwnership};
+use crate::domain_state::{DomainState, ProbeOwnership, WouldSwitch, WouldSwitchReason};
 use crate::scoring::{AttemptOutcome, MIN_SCORE_SAMPLES};
+use crate::verdicts::Verdict;
 
 /// Порог устойчивого преимущества по умолчанию.
 ///
@@ -196,6 +197,10 @@ pub struct DomainSelection {
     pub quarantined: Vec<(StrategyId, Duration)>,
     /// Вердикт последней доменной пробы.
     pub last_probe_outcome: ProbeOutcome,
+    /// Что сделала бы реальная смена из-за вердикта или breaker'а.
+    ///
+    /// Shadow-измерение: решение по пакетам остаётся прежним.
+    pub would_switch: Option<WouldSwitch>,
     /// Накопленные счётчики по кандидатам, отсортированные по strategy id.
     pub strategies: Vec<StrategySelection>,
     /// True, когда список strategies ограничен для status.
@@ -228,6 +233,11 @@ pub const SELECTION_STATUS_MAX_STRATEGIES: usize = 8;
 pub struct SelectionStatus {
     /// True, только когда администратор явно включил автоматические смены.
     pub auto_switch: bool,
+    /// Момент снимка в монотонных секундах процесса.
+    ///
+    /// Нужен сервису для возраста would-switch: абсолютное время расчёта из
+    /// packet thread нельзя сравнить с часами control plane.
+    pub now: Duration,
     /// Состояния доменов в детерминированном порядке.
     pub domains: Vec<DomainSelection>,
 }
@@ -252,6 +262,7 @@ struct StatusMarker {
     probe_budget_remaining: u32,
     last_probe_outcome: ProbeOutcome,
     quarantined: Vec<(StrategyId, u64)>,
+    would_switch: Option<(StrategyId, WouldSwitchReason)>,
 }
 
 /// Потокобезопасный снимок выбора, разделяемый data path и control plane.
@@ -370,6 +381,12 @@ pub struct SelectionPolicy {
     /// min_samples, hysteresis и dwell не участвуют; switch budget и cooldown
     /// breaker'а остаются ограничителями. По умолчанию выключено.
     pub passive_failover: bool,
+    /// Включает shadow-измерение would-switch.
+    ///
+    /// В P2 нет ключа конфигурации: измерение всегда включено и не меняет ни
+    /// одного пакета. Поле существует, чтобы тесты и будущий P4 могли
+    /// выключить расчёт.
+    pub shadow: bool,
 }
 
 impl Default for SelectionPolicy {
@@ -391,6 +408,7 @@ impl Default for SelectionPolicy {
             domain_capacity: DEFAULT_DOMAIN_CAPACITY,
             domain_ttl: DEFAULT_DOMAIN_TTL,
             passive_failover: false,
+            shadow: true,
         }
     }
 }
@@ -530,6 +548,10 @@ impl Selector {
                 .into_iter()
                 .map(|(strategy, remaining)| (strategy, remaining.as_secs()))
                 .collect(),
+            would_switch: state
+                .would_switch
+                .as_ref()
+                .map(|would| (would.candidate.clone(), would.reason)),
         })
     }
 
@@ -573,6 +595,7 @@ impl Selector {
         let now = self.last_now;
         SelectionStatus {
             auto_switch,
+            now,
             domains: self
                 .domains
                 .iter()
@@ -589,6 +612,7 @@ impl Selector {
                         probe_budget_remaining: state.probe_budget_remaining(now),
                         quarantined: state.quarantined(now),
                         last_probe_outcome: state.last_probe_outcome(),
+                        would_switch: state.would_switch.clone(),
                         strategies,
                         strategies_truncated,
                     }
@@ -959,6 +983,10 @@ impl Selector {
             } else {
                 state.stable_decision(candidates, &policy, now)
             };
+            // Shadow-измерение идёт после настоящего решения и не меняет его:
+            // would-switch описывает только failover из-за вердикта/breaker'а.
+            let would_switch = state.would_switch(candidates, &policy, now);
+            state.would_switch = would_switch;
             let ownership = match &decision {
                 Decision::Probe(strategy) => state.probe_ownership(strategy),
                 Decision::Apply(_) | Decision::Direct | Decision::Quarantine(_) => None,
@@ -1280,6 +1308,31 @@ impl Selector {
         }
     }
 
+    /// Запоминает негативный вердикт стратегии для shadow-выбора.
+    ///
+    /// Обновляется только существующий домен: вердикт для правила без
+    /// состояния не создаёт домен в обход capacity и TTL. Generation растёт
+    /// только когда наблюдаемый would-switch действительно изменился.
+    pub fn note_verdict_ban(
+        &mut self,
+        rule: &RuleKey,
+        strategy: &StrategyId,
+        kind: Verdict,
+        until: Duration,
+        now: Duration,
+    ) {
+        let before_status = self.status_marker(rule, self.last_now);
+        self.last_now = self.last_now.max(now);
+        let Some(state) = self.domains.get_mut(rule) else {
+            return;
+        };
+        state.note_verdict_ban(strategy, verdict_label(kind), until, now);
+        state.touch(now);
+        if self.take_due_status_event() || self.status_changed(rule, &before_status) {
+            self.bump_status_generation();
+        }
+    }
+
     fn record_failure_internal(
         &mut self,
         key: &RuleKey,
@@ -1306,6 +1359,17 @@ impl Selector {
         if count_global {
             self.global.record_failure(now);
         }
+    }
+}
+
+/// Машинная метка вердикта для status и evidence would-switch.
+const fn verdict_label(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Healthy => "healthy",
+        Verdict::TlsFailing => "tls_failing",
+        Verdict::InjectedReset => "injected_reset",
+        Verdict::Throttled => "throttled",
+        Verdict::Intercepted => "intercepted",
     }
 }
 
@@ -1865,11 +1929,44 @@ impl Controller for SelectorController {
             .record_breaker_outcome(key, strategy, outcome, now);
         self.publish_selection_status(false);
     }
+
+    /// Передаёт бан вердикта в селектор для shadow-измерения.
+    ///
+    /// Адрес в структуру бана не входит: DomainState хранит баны по стратегии
+    /// домена, а не по endpoint'у. Время берётся из последнего решения
+    /// packet thread: у control-plane пути своего монотонного часа нет.
+    fn note_verdict_ban(
+        &mut self,
+        rule: &RuleKey,
+        _ip: Ipv4Addr,
+        strategy: &StrategyId,
+        kind: Verdict,
+        until: Duration,
+    ) {
+        let now = *self
+            .last_now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(now) = now else {
+            return;
+        };
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_verdict_ban(rule, strategy, kind, until, now);
+        self.publish_selection_status(false);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::switch_delta;
+    use super::{switch_delta, SelectionPolicy, Selector};
+    use crate::domain_state::WouldSwitchReason;
+    use crate::rules::RuleKey;
+    use crate::verdicts::Verdict;
+    use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Duration;
 
     #[test]
     fn switch_delta_publishes_the_recreated_state_count() {
@@ -1882,5 +1979,71 @@ mod tests {
         // whole new count is published instead of a saturating zero.
         assert_eq!(switch_delta(3, 1), 1);
         assert_eq!(switch_delta(3, 0), 0);
+    }
+
+    fn shadow_flow(src_port: u16) -> FlowKey {
+        FlowKey::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+            src_port,
+            443,
+            Protocol::Tcp,
+        )
+    }
+
+    #[test]
+    fn a_verdict_ban_is_reported_in_status_without_changing_the_decision() {
+        let domain = DomainName::parse("shadow.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+
+        assert_eq!(
+            selector.decide(&shadow_flow(40_000), &domain, &candidates, Duration::ZERO),
+            Decision::Apply(a.clone())
+        );
+        selector.note_verdict_ban(
+            &key,
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            selector.decide(&shadow_flow(40_001), &domain, &candidates, Duration::ZERO),
+            Decision::Apply(a.clone()),
+            "shadow must keep the applied strategy"
+        );
+
+        let status = selector.selection_status(false);
+        let would = status.domains[0]
+            .would_switch
+            .as_ref()
+            .expect("status carries the shadow projection");
+        assert_eq!(would.candidate, b);
+        assert_eq!(would.reason, WouldSwitchReason::Verdict);
+        assert_eq!(would.evidence, "tls_failing");
+    }
+
+    #[test]
+    fn a_verdict_ban_for_an_unknown_rule_creates_no_domain() {
+        let mut selector = Selector::new(SelectionPolicy::default());
+        let unknown = RuleKey::domain(DomainName::parse("unknown.example.com").expect("valid"));
+
+        selector.note_verdict_ban(
+            &unknown,
+            &StrategyId::new("a"),
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+        assert!(selector.rule_state(&unknown).is_none());
     }
 }

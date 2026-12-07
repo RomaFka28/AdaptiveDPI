@@ -339,6 +339,22 @@ pub trait Controller {
             );
         }
     }
+
+    /// Уведомляет о защёлкнутом негативном вердикте стратегии.
+    ///
+    /// P2 использует это только для shadow-измерения: реализация может
+    /// запомнить бан для would-switch, но не меняет решение по пакетам.
+    /// Default — no-op, чтобы существующие controller'ы компилировались без
+    /// изменений.
+    fn note_verdict_ban(
+        &mut self,
+        _rule: &RuleKey,
+        _ip: Ipv4Addr,
+        _strategy: &adpi_model::StrategyId,
+        _kind: crate::verdicts::Verdict,
+        _until: Duration,
+    ) {
+    }
 }
 
 #[cfg(test)]

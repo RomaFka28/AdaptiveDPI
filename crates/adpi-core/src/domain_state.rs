@@ -43,6 +43,45 @@ impl ProbeOwnership {
     }
 }
 
+/// Причина, по которой shadow-выбор показал бы смену стратегии.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WouldSwitchReason {
+    /// Текущая стратегия забанена негативным вердиктом.
+    Verdict,
+    /// Breaker текущей стратегии открыт.
+    Breaker,
+}
+
+impl WouldSwitchReason {
+    /// Возвращает машинное имя для status/JSON.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Verdict => "verdict",
+            Self::Breaker => "breaker",
+        }
+    }
+}
+
+/// Что произошло бы при реальной смене стратегии.
+///
+/// Это только измерение: бюджет не расходуется, текущая стратегия не
+/// меняется, решение по пакетам остаётся прежним. Score-driven преимущество
+/// сюда не входит: P2 измеряет лишь failover из-за вердикта или breaker'а.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WouldSwitch {
+    /// Кандидат, которого выбрал бы реальный failover (порядок конфига).
+    pub candidate: StrategyId,
+    /// Что именно заблокировало текущую стратегию.
+    pub reason: WouldSwitchReason,
+    /// Метка свидетельства: вид вердикта или "breaker".
+    pub evidence: &'static str,
+    /// Остаток бюджета переключений в момент решения.
+    pub budget_remaining: u32,
+    /// Момент расчёта.
+    pub at: Duration,
+}
+
 /// Состояние выбора стратегии для одного домена.
 ///
 /// Оценки хранятся для всех кандидатов, включая неактивных: после смены
@@ -66,6 +105,10 @@ pub struct DomainState {
     /// явный исход). Поздний исход со старой генерацией не учитывается breaker'ом.
     settled_probes: BTreeMap<StrategyId, u64>,
     next_probe_generation: u64,
+    /// Баны стратегий негативными вердиктами: до какого момента и метка.
+    verdict_bans: BTreeMap<StrategyId, (Duration, &'static str)>,
+    /// Последний shadow-расчёт смены; на решение не влияет.
+    pub would_switch: Option<WouldSwitch>,
     last_seen: Duration,
     switches: u64,
 }
@@ -111,6 +154,8 @@ impl DomainState {
             probe_deadlines: BTreeMap::new(),
             settled_probes: BTreeMap::new(),
             next_probe_generation: 0,
+            verdict_bans: BTreeMap::new(),
+            would_switch: None,
             last_seen: now,
             switches: 0,
         }
@@ -291,6 +336,89 @@ impl DomainState {
         self.breakers
             .get(strategy)
             .is_some_and(|breaker| breaker.state().blocks(now))
+    }
+
+    /// Запоминает негативный вердикт стратегии для shadow-выбора.
+    ///
+    /// Учитываются только известные кандидаты: вердикт чужой стратегии не
+    /// создаёт запись и не влияет на выбор. Истёкшие баны удаляются при каждом
+    /// вызове, поэтому карта не растёт от старых вердиктов.
+    pub fn note_verdict_ban(
+        &mut self,
+        strategy: &StrategyId,
+        kind: &'static str,
+        until: Duration,
+        now: Duration,
+    ) {
+        self.verdict_bans.retain(|_, (deadline, _)| *deadline > now);
+        if until <= now {
+            return;
+        }
+        if !self.scores.contains_key(strategy) && self.current.as_ref() != Some(strategy) {
+            return;
+        }
+        self.verdict_bans.insert(strategy.clone(), (until, kind));
+    }
+
+    /// Возвращает true, когда стратегия забанена вердиктом в момент now.
+    fn verdict_banned(&self, strategy: &StrategyId, now: Duration) -> bool {
+        self.verdict_bans
+            .get(strategy)
+            .is_some_and(|(until, _)| *until > now)
+    }
+
+    /// Считает, что сделала бы реальная смена из-за вердикта или breaker'а.
+    ///
+    /// None, когда shadow выключен, текущая стратегия не заблокирована или
+    /// смену всё равно нельзя было бы применить (dwell или бюджет). Кандидат
+    /// берётся в порядке конфигурации: первый не текущий, не забаненный и с
+    /// незаблокированным breaker'ом. Метод ничего не меняет: ни current, ни
+    /// бюджет.
+    #[must_use]
+    pub fn would_switch(
+        &self,
+        candidates: &[StrategyId],
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) -> Option<WouldSwitch> {
+        if !policy.shadow {
+            return None;
+        }
+        let current = self.current.as_ref()?;
+        let verdict_block = self
+            .verdict_bans
+            .get(current)
+            .filter(|(until, _)| *until > now);
+        let breaker_blocked = self
+            .breakers
+            .get(current)
+            .is_some_and(|breaker| breaker.state().blocks(now));
+        if verdict_block.is_none() && !breaker_blocked {
+            return None;
+        }
+        let candidate = candidates.iter().find(|candidate| {
+            let candidate: &StrategyId = candidate;
+            candidate != current
+                && !self.verdict_banned(candidate, now)
+                && self
+                    .breakers
+                    .get(candidate)
+                    .is_none_or(|breaker| !breaker.state().blocks(now))
+        })?;
+        if !self.dwell_elapsed(policy, now) || !self.budget.allows(now) {
+            return None;
+        }
+        Some(WouldSwitch {
+            candidate: candidate.clone(),
+            reason: if verdict_block.is_some() {
+                WouldSwitchReason::Verdict
+            } else {
+                WouldSwitchReason::Breaker
+            },
+            evidence: verdict_block.map_or("breaker", |(_, kind)| *kind),
+            budget_remaining: self.budget.remaining(now),
+            at: now,
+        })
     }
 
     /// Добавляет новых кандидатов и чинит текущую стратегию после смены правил.
@@ -1007,7 +1135,8 @@ impl DomainState {
 
 #[cfg(test)]
 mod tests {
-    use super::{DomainState, RuleKey, SelectionPolicy};
+    use super::{DomainState, RuleKey, SelectionPolicy, WouldSwitchReason};
+    use crate::scoring::AttemptOutcome;
     use adpi_model::{DomainName, StrategyId};
     use std::time::Duration;
 
@@ -1064,5 +1193,196 @@ mod tests {
 
         // Guard against a silent change of the default threshold.
         assert_eq!(SelectionPolicy::default().hysteresis, 0.05);
+    }
+
+    fn shadow_policy() -> SelectionPolicy {
+        SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            ..SelectionPolicy::default()
+        }
+    }
+
+    fn shadow_state(candidates: &[StrategyId], policy: SelectionPolicy) -> DomainState {
+        DomainState::new(
+            RuleKey::domain(DomainName::parse("shadow.example.com").expect("valid domain")),
+            candidates,
+            policy,
+            Duration::ZERO,
+        )
+    }
+
+    #[test]
+    fn a_verdict_banned_current_shadows_a_switch_to_the_next_candidate() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = shadow_policy();
+        let mut state = shadow_state(&candidates, policy);
+
+        state.note_verdict_ban(
+            &a,
+            "tls_failing",
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+        let would = state
+            .would_switch(&candidates, &policy, Duration::ZERO)
+            .expect("a banned current shadows a switch");
+
+        assert_eq!(would.candidate, b);
+        assert_eq!(would.reason, WouldSwitchReason::Verdict);
+        assert_eq!(would.evidence, "tls_failing");
+        assert_eq!(would.budget_remaining, 6);
+        assert_eq!(would.at, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_banned_candidate_is_skipped_and_reopens_when_its_ban_expires() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let c = StrategyId::new("c");
+        let candidates = [a.clone(), b.clone(), c.clone()];
+        let policy = shadow_policy();
+        let mut state = shadow_state(&candidates, policy);
+
+        state.note_verdict_ban(&a, "tls_failing", Duration::from_secs(100), Duration::ZERO);
+        assert_eq!(
+            state
+                .would_switch(&candidates, &policy, Duration::ZERO)
+                .expect("a is banned")
+                .candidate,
+            b
+        );
+
+        // Реальная смена уже применилась: current = b, и b тоже забанен.
+        state.current = Some(b.clone());
+        state.note_verdict_ban(&b, "throttled", Duration::from_secs(200), Duration::ZERO);
+        assert_eq!(
+            state
+                .would_switch(&candidates, &policy, Duration::ZERO)
+                .expect("b is banned")
+                .candidate,
+            c,
+            "a is still banned and must not be returned"
+        );
+
+        // Бан a истёк: он снова первый чистый кандидат.
+        assert_eq!(
+            state
+                .would_switch(&candidates, &policy, Duration::from_secs(150))
+                .expect("b is still banned")
+                .candidate,
+            a
+        );
+    }
+
+    #[test]
+    fn shadow_can_be_disabled_by_policy() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            shadow: false,
+            ..shadow_policy()
+        };
+        let mut state = shadow_state(&candidates, policy);
+
+        state.note_verdict_ban(
+            &a,
+            "tls_failing",
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+        assert!(state
+            .would_switch(&candidates, &policy, Duration::ZERO)
+            .is_none());
+    }
+
+    #[test]
+    fn an_exhausted_budget_disables_the_shadow_switch() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = shadow_policy();
+        let mut state = shadow_state(&candidates, policy);
+        for _ in 0..policy.max_switches_per_domain_per_hour {
+            assert!(state.budget.record(Duration::ZERO));
+        }
+
+        state.note_verdict_ban(
+            &a,
+            "tls_failing",
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+        assert!(state
+            .would_switch(&candidates, &policy, Duration::ZERO)
+            .is_none());
+    }
+
+    #[test]
+    fn the_shadow_switch_waits_for_the_dwell_time() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy::default();
+        let mut state = shadow_state(&candidates, policy);
+
+        state.note_verdict_ban(
+            &a,
+            "tls_failing",
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+        assert!(state
+            .would_switch(&candidates, &policy, Duration::ZERO)
+            .is_none());
+        assert!(state
+            .would_switch(&candidates, &policy, policy.min_dwell)
+            .is_some());
+    }
+
+    #[test]
+    fn a_breaker_blocked_current_reports_the_breaker_reason() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = shadow_policy();
+        let mut state = shadow_state(&candidates, policy);
+        for _ in 0..policy.breaker.failures {
+            state.observe(&a, AttemptOutcome::Failure, Duration::ZERO, Duration::ZERO);
+        }
+        assert!(state.strategy_blocked(&a, Duration::ZERO));
+
+        let would = state
+            .would_switch(&candidates, &policy, Duration::ZERO)
+            .expect("breaker-blocked current shadows a switch");
+        assert_eq!(would.reason, WouldSwitchReason::Breaker);
+        assert_eq!(would.evidence, "breaker");
+    }
+
+    #[test]
+    fn the_shadow_switch_changes_neither_current_nor_budget() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = shadow_policy();
+        let mut state = shadow_state(&candidates, policy);
+        state.note_verdict_ban(
+            &a,
+            "tls_failing",
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+
+        let switches = state.switches();
+        let budget_used = state.budget.count(Duration::ZERO);
+        let would = state
+            .would_switch(&candidates, &policy, Duration::ZERO)
+            .expect("shadow switch is computed");
+        assert_eq!(would.candidate, b);
+        assert_eq!(state.current(), Some(&a), "shadow does not change current");
+        assert_eq!(state.budget.count(Duration::ZERO), budget_used);
+        assert_eq!(state.switches(), switches);
     }
 }

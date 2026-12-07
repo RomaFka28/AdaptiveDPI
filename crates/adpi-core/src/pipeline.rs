@@ -80,7 +80,7 @@ use crate::traits::{
     Clock, Controller, DomainResolver, FlowProbeOwnership, HandshakeOutcome, Metrics, PacketSink,
     PacketSource,
 };
-use crate::verdicts::{RstOrigin, Verdict, VerdictState, DEFAULT_CONN_TTL};
+use crate::verdicts::{RstOrigin, Verdict, VerdictState, DEFAULT_VERDICT_TTL};
 
 /// Число байтов, достаточных для проверки framing одной TLS-записи.
 const CLIENT_HELLO_PREFIX_LEN: usize = 9;
@@ -892,9 +892,6 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     /// P2-свидетельства и вердикты; pipeline только кормит события, решения
     /// принимает селектор.
     verdicts: VerdictState,
-    /// TLS-потоки, открытые на Hello: признак ServerHello нужен для веток
-    /// FIN/app-data, а VerdictState не отдаёт ConnEvidence наружу.
-    tls_flows: HashMap<FlowKey, TlsFlowState>,
     /// Последнее опубликованное значение счётчика поздних событий.
     last_late_events: u64,
     direct_flows: HashMap<FlowKey, DirectFlow>,
@@ -946,19 +943,6 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     shutdown: bool,
 }
 
-/// Состояние TLS-потока для проводки вердиктов.
-///
-/// Дублирует только признак ServerHello: VerdictState хранит ConnEvidence
-/// приватно и не отдаёт его наружу, а ветки FIN и client app-data обязаны
-/// отличать ответ сервера от preconnect/0-RTT.
-#[derive(Clone, Copy, Debug)]
-struct TlsFlowState {
-    /// Наблюдался ServerHello этого потока.
-    server_hello: bool,
-    /// Время последнего события; служит TTL записи.
-    last_seen: Duration,
-}
-
 /// Sticky-direct решение потока до истечения TTL.
 #[derive(Clone, Copy, Debug)]
 struct DirectFlow {
@@ -999,7 +983,6 @@ where
             flows,
             health: HealthLedger::new(),
             verdicts: VerdictState::new(),
-            tls_flows: HashMap::new(),
             last_late_events: 0,
             direct_flows: HashMap::new(),
             pending_handshakes: HashMap::new(),
@@ -1061,7 +1044,6 @@ where
             flows: self.flows,
             health: self.health,
             verdicts: self.verdicts,
-            tls_flows: self.tls_flows,
             last_late_events: self.last_late_events,
             direct_flows: self.direct_flows,
             pending_handshakes: self.pending_handshakes,
@@ -1296,7 +1278,6 @@ where
         self.reap_expired_handshakes(now, observed_only);
         let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
         let _ = catch_unwind(AssertUnwindSafe(|| self.verdicts.prune(now)));
-        self.prune_tls_flows(now);
         // Поздние события публикуются разностью: prune не сбрасывает счётчик,
         // а метрика должна получить ровно приращение с прошлого прохода.
         let late = self.verdicts.late_events();
@@ -1418,7 +1399,7 @@ where
                 );
                 if matches!(flow.dst_ip, IpAddr::V4(_)) {
                     let verdict = self.verdicts.on_timeout(flow, now);
-                    self.count_verdict(verdict);
+                    self.count_verdict(&flow, verdict, now);
                 }
             }
             HandshakeOutcome::Retransmit => {
@@ -1431,7 +1412,7 @@ where
                 );
                 if matches!(flow.dst_ip, IpAddr::V4(_)) {
                     let verdict = self.verdicts.on_retransmit(flow, now);
-                    self.count_verdict(verdict);
+                    self.count_verdict(&flow, verdict, now);
                 }
             }
             HandshakeOutcome::Success | HandshakeOutcome::Reset => {}
@@ -2331,14 +2312,19 @@ where
                     // из них считалось бы поздним).
                     if matches!(flow.dst_ip, IpAddr::V4(_)) {
                         if matches!(&observation, TcpObservation::Reset { .. }) {
+                            let was_local =
+                                self.verdicts.reset_origin(&flow) == Some(RstOrigin::Local);
                             let verdict = self.verdicts.on_reset(flow, ttl, started);
-                            self.count_verdict(verdict);
-                            if self.verdicts.reset_origin(&flow) == Some(RstOrigin::Local) {
+                            self.count_verdict(&flow, verdict, started);
+                            // Повторный local-RST того же потока не считается
+                            // вторым наблюдением.
+                            if !was_local
+                                && self.verdicts.reset_origin(&flow) == Some(RstOrigin::Local)
+                            {
                                 self.increment("detect.local_reset", 1);
                             }
                         }
                         if matches!(&observation, TcpObservation::ServerHello { .. }) {
-                            self.note_tls_server_hello(flow, started);
                             self.verdicts.on_server_hello(flow, started);
                         }
                     }
@@ -2351,12 +2337,9 @@ where
                     self.observe_health(TcpObservation::Alert { flow, ttl }, started);
                 }
                 if payload_bytes > 0 {
-                    if let Some(state) = self.tls_flows.get_mut(&flow) {
-                        state.last_seen = started;
-                    }
                     if matches!(flow.dst_ip, IpAddr::V4(_)) {
                         let verdict = self.verdicts.on_app_bytes(flow, payload_bytes, started);
-                        self.count_verdict(verdict);
+                        self.count_verdict(&flow, verdict, started);
                     }
                     self.observe_health(
                         TcpObservation::AppBytes {
@@ -2398,39 +2381,34 @@ where
             );
             // P2 хранит свидетельства только для IPv4-адреса назначения.
             if let IpAddr::V4(ip) = key.dst_ip {
-                if self.verdicts.on_syn(key, ip, tcp.header.seq, started) {
-                    // Новое воплощение 4-tuple: ServerHello старого потока не
-                    // наследуется, ConnEvidence движок удаляет сам.
-                    self.tls_flows.remove(&key);
-                }
+                // Новое воплощение 4-tuple: старое ConnEvidence движок
+                // удаляет сам, зеркала состояния больше нет.
+                self.verdicts.on_syn(key, ip, tcp.header.seq, started);
             }
         }
-        if key.dst_port == TLS_PORT {
-            if let Some(state) = self.tls_flows.get_mut(&key) {
-                state.last_seen = started;
-            }
+        if key.dst_port == TLS_PORT && matches!(key.dst_ip, IpAddr::V4(_)) {
             // TLS 1.3 шифрует всё после ServerHello, поэтому Finished тоже
             // приходит record type 23; preconnect/0-RTT отсекает ServerHello.
             if payload
                 .first()
                 .is_some_and(|kind| *kind == TLS_CONTENT_TYPE_APPLICATION_DATA)
-                && self
-                    .tls_flows
-                    .get(&key)
-                    .is_some_and(|state| state.server_hello)
-                && self.verdicts.on_client_app_data(
+                && self.verdicts.has_server_hello(&key)
+            {
+                let outcome = self.verdicts.on_client_app_data(
                     key,
                     tcp.header.seq,
                     payload.len().saturating_sub(TLS_RECORD_HEADER_LEN),
                     started,
-                )
-            {
-                self.increment("detect.client_payload", 1);
+                );
+                if outcome.first_payload {
+                    self.increment("detect.client_payload", 1);
+                }
+                self.count_verdict(&key, outcome.verdict, started);
             }
-            if matches!(key.dst_ip, IpAddr::V4(_)) && is_client_certificate_alert(payload) {
+            if is_client_certificate_alert(payload) {
                 self.increment("detect.client_cert_alert", 1);
                 let verdict = self.verdicts.on_client_cert_alert(key, started);
-                self.count_verdict(verdict);
+                self.count_verdict(&key, verdict, started);
             }
         }
         let close_flags = tcp.header.flags & (TCP_FLAG_FIN | TCP_FLAG_RST);
@@ -2981,9 +2959,6 @@ where
                 },
                 started,
             );
-            if matches!(key.dst_ip, IpAddr::V4(_)) {
-                self.note_tls_hello(key, started);
-            }
             self.verdicts
                 .on_hello(key, rule_key.clone(), strategy_id.clone(), started);
         }
@@ -3580,61 +3555,44 @@ where
         let _ = catch_unwind(AssertUnwindSafe(|| self.metrics.increment(metric, delta)));
     }
 
-    /// Публикует вердикт P2 в его счётчик `detect.*`.
+    /// Публикует вердикт P2 в его счётчик `detect.*` и уведомляет controller.
     ///
-    /// Вердикты без собственного счётчика сюда не попадают: Intercepted
-    /// считается в detect.intercepted, остальные имеют одноимённые метрики.
-    fn count_verdict(&self, verdict: Option<Verdict>) {
+    /// Уведомление получает только стратегический негатив: TlsFailing,
+    /// InjectedReset и Throttled. Healthy бан не создаёт, а Intercepted —
+    /// свойство IP, которое стратегию не банит.
+    fn count_verdict(&mut self, flow: &FlowKey, verdict: Option<Verdict>, now: Duration) {
+        let Some(verdict) = verdict else {
+            return;
+        };
         match verdict {
-            Some(Verdict::Healthy) => self.increment("detect.healthy", 1),
-            Some(Verdict::TlsFailing) => self.increment("detect.tls_failing", 1),
-            Some(Verdict::InjectedReset) => self.increment("detect.injected_reset", 1),
-            Some(Verdict::Throttled) => self.increment("detect.throttled", 1),
-            Some(Verdict::Intercepted) => self.increment("detect.intercepted", 1),
-            None => {}
+            Verdict::Healthy => self.increment("detect.healthy", 1),
+            Verdict::TlsFailing => self.increment("detect.tls_failing", 1),
+            Verdict::InjectedReset => self.increment("detect.injected_reset", 1),
+            Verdict::Throttled => self.increment("detect.throttled", 1),
+            Verdict::Intercepted => self.increment("detect.intercepted", 1),
+        }
+        if matches!(
+            verdict,
+            Verdict::TlsFailing | Verdict::InjectedReset | Verdict::Throttled
+        ) {
+            self.note_verdict_ban(flow, verdict, now);
         }
     }
 
-    /// Регистрирует Hello TLS-потока для веток FIN/app-data.
+    /// Уведомляет controller о бане стратегии из защёлкнутого вердикта.
     ///
-    /// Ёмкость та же, что у таблицы потоков; вытесняется старейший по
-    /// последнему событию, чтобы запись не жила дольше ConnEvidence.
-    fn note_tls_hello(&mut self, flow: FlowKey, now: Duration) {
-        let capacity = self.config.flow_capacity.max(1);
-        if !self.tls_flows.contains_key(&flow) && self.tls_flows.len() >= capacity {
-            let oldest = self
-                .tls_flows
-                .iter()
-                .min_by_key(|(_, state)| state.last_seen)
-                .map(|(flow, _)| *flow);
-            if let Some(oldest) = oldest {
-                self.tls_flows.remove(&oldest);
-            }
-        }
-        self.tls_flows.insert(
-            flow,
-            TlsFlowState {
-                server_hello: false,
-                last_seen: now,
-            },
-        );
-    }
-
-    /// Отмечает ServerHello потока в локальном зеркале.
-    fn note_tls_server_hello(&mut self, flow: FlowKey, now: Duration) {
-        if !self.tls_flows.contains_key(&flow) {
-            self.note_tls_hello(flow, now);
-        }
-        if let Some(state) = self.tls_flows.get_mut(&flow) {
-            state.server_hello = true;
-            state.last_seen = now;
-        }
-    }
-
-    /// Удаляет записи TLS-потоков по TTL ConnEvidence.
-    fn prune_tls_flows(&mut self, now: Duration) {
-        self.tls_flows
-            .retain(|_, state| now.saturating_sub(state.last_seen) < DEFAULT_CONN_TTL);
+    /// Идентичность бана читается из P2-состояния только на редком пути
+    /// вердикта. Паника controller'а не разворачивает pipeline: уведомление
+    /// диагностическое и не меняет доставку пакета.
+    fn note_verdict_ban(&mut self, flow: &FlowKey, kind: Verdict, now: Duration) {
+        let Some(ban) = self.verdicts.ban_for(flow) else {
+            return;
+        };
+        let until = now.saturating_add(DEFAULT_VERDICT_TTL);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.controller
+                .note_verdict_ban(&ban.rule, ban.ip, &ban.strategy, kind, until);
+        }));
     }
 
     /// Проводит FIN/RST клиента через вердикты P2.
@@ -3652,7 +3610,6 @@ where
             // RST клиента сбрасывает свидетельство независимо от TTL;
             // rst_origin относится только к входящим RST.
             self.verdicts.on_abort(flow);
-            self.tls_flows.remove(&flow);
             if self.pending_handshakes.remove(&flow).is_some() {
                 self.complete_flow(&flow);
             }
@@ -3661,12 +3618,12 @@ where
             }
             return;
         }
-        let Some(state) = self.tls_flows.remove(&flow) else {
+        if !self.verdicts.has_evidence(&flow) {
             return;
-        };
-        if state.server_hello {
+        }
+        if self.verdicts.has_server_hello(&flow) {
             let verdict = self.verdicts.on_fin(flow, now);
-            self.count_verdict(verdict);
+            self.count_verdict(&flow, verdict, now);
         } else {
             // FIN до ServerHello (проигравшая попытка): pin снимается без
             // исхода, свидетельство удаляется.
