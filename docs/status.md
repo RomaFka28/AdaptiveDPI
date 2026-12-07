@@ -1,4 +1,4 @@
-# AdaptiveDPI — текущий статус (2026-12-06)
+# AdaptiveDPI — текущий статус (2026-12-08)
 
 Единая точка правды о состоянии кода и живых проверок. Остальные документы ссылаются
 сюда; при расхождении верен этот файл.
@@ -26,6 +26,40 @@
 | M8 | Удержание и переписывание сегментированного ClientHello: FIFO, лимиты, release по midsld, fail-open, метрики held/released/flushed |
 | M9 | Отдельный id `tls_multidisorder`; после живого прогона YouTube, X и Discord на disordered split, GitHub — на `tls_split` |
 
+## P2: атрибуция, вердикты, память (2026-12-08)
+
+Закрыто на `5ab422f` после двух чистых ревью (Hy4 Flash, затем DeepSeek V4.1
+Flash: SPEC_COMPLIANT yes, CRITICAL 0, IMPORTANT 0). Семантика —
+`docs/p2-semantics.md`.
+
+| Шаг | Что закрыто |
+|---|---|
+| 1. Модель и события | `ConnEvidence`, `StrategyEvidence` (порт-карты по видам), `TcpAttempt`, `SniEvidence`, `ConnTable`; `ClientPayload`/`ClientCloseFin`/`ClientAbort`; бюджеты таблиц (8 потоков на endpoint, 32768 глобально, TTL 600 с) |
+| 2. Вердикты | Healthy (32 КиБ серверных байт или clean FIN), TlsFailing (unknown/server RST), InjectedReset (≥2 уверенных injector), Throttled (≥2 повтора app-data в 10 с при байтах <32 КиБ), TcpFailing (доля ≥0.5 при ≥4 попытках), Intercepted (certificate-alert на ≥4 SNI с guard'ом свежего Healthy); replay-корпуса в `crates/adpi-core/tests/corpora.rs` |
+| 3. Shadow-селекция | Вердиктный бан `(host, IP, стратегия)` на 1 ч; `would_switch` в status (кандидат, причина, evidence, остаток бюджета), применяемое решение не меняется; IP-вердикты глушат проекцию; A↔B не возвращает забаненный A |
+| 4. Персистентность | `%ProgramData%\AdaptiveDPI\learned-state.json`: атомарная запись, debounce 45 с, flush на stop, единственный писатель с lock/nonce/heartbeat и перехватом по мёртвому pid; `PROFILE_VERSION` и отпечаток конфигурации; возраст ранга в настенном времени, TTL 24 ч, skew 5 мин |
+
+Известные ограничения:
+
+- `Intercepted` видит только открытый certificate-alert: в TLS 1.3 он зашифрован,
+  поэтому вердикт работает для TLS ≤1.2 и captive/MITM с понижением версии.
+- IP-вердикты глушат shadow-проекцию; реальные `auto_switch`/`passive_failover`
+  пути P2 не меняет (это P4). `passive_failover` по умолчанию false.
+- Бан хранится в состоянии домена, поэтому соседний хост на том же IP не видит
+  бан стратегии (fail-safe направление: shadow недосчитывает).
+- Смена `PROFILE_VERSION` обязательна при изменении поведения стратегии: иначе
+  сохранённый ранг переживёт смену профиля.
+
+Живой прогон 2026-12-08 (`5ab422f`, чистые данные): x.com, discord.com,
+www.youtube.com, github.com — HTTP 200; `detect.client_payload=4`,
+`detect.healthy=4`, `detect.hello=4`, `detect.late_event=0`, `fail_open=0`;
+`selection.domains[].would_switch` присутствует (null без банов);
+`learned-state.json` создан и валиден (version 1, profile 1).
+Idle CPU 0.16 % одного ядра. С включённым `auto_switch` файл заполнился
+четырьмя записями (github/http_host_split и youtube/tls_fake_sni — успех,
+x.com и discord/tls_multidisorder — отказ); на x.com и discord adaptive
+выбор ушёл на `tls_multidisorder`, curl вернул 000, поэтому `auto_switch`
+выключен и служба перезапущена: все четыре сайта снова 200.
 ## Конфигурация
 
 - 30 правил в `config/domains.toml`: YouTube и его CDN (11, включая
