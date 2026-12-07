@@ -13,6 +13,7 @@
 //! параметрами, поэтому поведение детерминировано.
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use adpi_model::{Decision, DomainName, StrategyId};
@@ -105,8 +106,13 @@ pub struct DomainState {
     /// явный исход). Поздний исход со старой генерацией не учитывается breaker'ом.
     settled_probes: BTreeMap<StrategyId, u64>,
     next_probe_generation: u64,
-    /// Баны стратегий негативными вердиктами: до какого момента и метка.
-    verdict_bans: BTreeMap<StrategyId, (Duration, &'static str)>,
+    /// Баны стратегий негативными вердиктами: ключ (IP, стратегия) — до
+    /// какого момента и метка. IP входит в ключ: вердикт наблюдён на
+    /// конкретном адресе и не должен глушить кандидата на других адресах.
+    verdict_bans: BTreeMap<(Ipv4Addr, StrategyId), (Duration, &'static str)>,
+    /// Кандидаты правила в порядке конфигурации: нужны для пересчёта
+    /// shadow-решения без нового decide.
+    candidates: Vec<StrategyId>,
     /// Последний shadow-расчёт смены; на решение не влияет.
     pub would_switch: Option<WouldSwitch>,
     last_seen: Duration,
@@ -155,6 +161,7 @@ impl DomainState {
             settled_probes: BTreeMap::new(),
             next_probe_generation: 0,
             verdict_bans: BTreeMap::new(),
+            candidates: candidates.to_vec(),
             would_switch: None,
             last_seen: now,
             switches: 0,
@@ -345,6 +352,7 @@ impl DomainState {
     /// вызове, поэтому карта не растёт от старых вердиктов.
     pub fn note_verdict_ban(
         &mut self,
+        ip: Ipv4Addr,
         strategy: &StrategyId,
         kind: &'static str,
         until: Duration,
@@ -357,14 +365,38 @@ impl DomainState {
         if !self.scores.contains_key(strategy) && self.current.as_ref() != Some(strategy) {
             return;
         }
-        self.verdict_bans.insert(strategy.clone(), (until, kind));
+        self.verdict_bans
+            .insert((ip, strategy.clone()), (until, kind));
     }
 
-    /// Возвращает true, когда стратегия забанена вердиктом в момент now.
-    fn verdict_banned(&self, strategy: &StrategyId, now: Duration) -> bool {
+    /// Возвращает true, когда стратегия забанена вердиктом на этом адресе.
+    fn verdict_banned(&self, ip: Option<Ipv4Addr>, strategy: &StrategyId, now: Duration) -> bool {
+        let Some(ip) = ip else {
+            return false;
+        };
         self.verdict_bans
-            .get(strategy)
+            .get(&(ip, strategy.clone()))
             .is_some_and(|(until, _)| *until > now)
+    }
+
+    /// Кандидаты правила в порядке конфигурации.
+    #[must_use]
+    pub fn candidates(&self) -> &[StrategyId] {
+        &self.candidates
+    }
+
+    /// Пересчитывает shadow-решение без нового decide.
+    ///
+    /// Нужен на пути бана: иначе изменение would-switch не попадало бы в
+    /// status до следующего handshake.
+    pub fn refresh_would_switch(
+        &mut self,
+        policy: &SelectionPolicy,
+        ip: Option<Ipv4Addr>,
+        now: Duration,
+    ) {
+        let candidates = self.candidates.clone();
+        self.would_switch = self.would_switch(&candidates, policy, ip, now);
     }
 
     /// Считает, что сделала бы реальная смена из-за вердикта или breaker'а.
@@ -379,16 +411,18 @@ impl DomainState {
         &self,
         candidates: &[StrategyId],
         policy: &SelectionPolicy,
+        ip: Option<Ipv4Addr>,
         now: Duration,
     ) -> Option<WouldSwitch> {
         if !policy.shadow {
             return None;
         }
         let current = self.current.as_ref()?;
-        let verdict_block = self
-            .verdict_bans
-            .get(current)
-            .filter(|(until, _)| *until > now);
+        let verdict_block = ip.and_then(|ip| {
+            self.verdict_bans
+                .get(&(ip, current.clone()))
+                .filter(|(until, _)| *until > now)
+        });
         let breaker_blocked = self
             .breakers
             .get(current)
@@ -399,7 +433,7 @@ impl DomainState {
         let candidate = candidates.iter().find(|candidate| {
             let candidate: &StrategyId = candidate;
             candidate != current
-                && !self.verdict_banned(candidate, now)
+                && !self.verdict_banned(ip, candidate, now)
                 && self
                     .breakers
                     .get(candidate)
@@ -429,6 +463,9 @@ impl DomainState {
     pub fn ensure_candidates(&mut self, candidates: &[StrategyId], now: Duration) {
         if candidates.is_empty() {
             return;
+        }
+        if self.candidates != candidates {
+            self.candidates = candidates.to_vec();
         }
 
         for candidate in candidates {
@@ -1138,6 +1175,7 @@ mod tests {
     use super::{DomainState, RuleKey, SelectionPolicy, WouldSwitchReason};
     use crate::scoring::AttemptOutcome;
     use adpi_model::{DomainName, StrategyId};
+    use std::net::Ipv4Addr;
     use std::time::Duration;
 
     #[test]
@@ -1202,6 +1240,10 @@ mod tests {
         }
     }
 
+    fn shadow_ip() -> Ipv4Addr {
+        Ipv4Addr::new(198, 51, 100, 77)
+    }
+
     fn shadow_state(candidates: &[StrategyId], policy: SelectionPolicy) -> DomainState {
         DomainState::new(
             RuleKey::domain(DomainName::parse("shadow.example.com").expect("valid domain")),
@@ -1220,13 +1262,14 @@ mod tests {
         let mut state = shadow_state(&candidates, policy);
 
         state.note_verdict_ban(
+            shadow_ip(),
             &a,
             "tls_failing",
             Duration::from_secs(3_600),
             Duration::ZERO,
         );
         let would = state
-            .would_switch(&candidates, &policy, Duration::ZERO)
+            .would_switch(&candidates, &policy, Some(shadow_ip()), Duration::ZERO)
             .expect("a banned current shadows a switch");
 
         assert_eq!(would.candidate, b);
@@ -1245,10 +1288,16 @@ mod tests {
         let policy = shadow_policy();
         let mut state = shadow_state(&candidates, policy);
 
-        state.note_verdict_ban(&a, "tls_failing", Duration::from_secs(100), Duration::ZERO);
+        state.note_verdict_ban(
+            shadow_ip(),
+            &a,
+            "tls_failing",
+            Duration::from_secs(100),
+            Duration::ZERO,
+        );
         assert_eq!(
             state
-                .would_switch(&candidates, &policy, Duration::ZERO)
+                .would_switch(&candidates, &policy, Some(shadow_ip()), Duration::ZERO)
                 .expect("a is banned")
                 .candidate,
             b
@@ -1256,10 +1305,16 @@ mod tests {
 
         // Реальная смена уже применилась: current = b, и b тоже забанен.
         state.current = Some(b.clone());
-        state.note_verdict_ban(&b, "throttled", Duration::from_secs(200), Duration::ZERO);
+        state.note_verdict_ban(
+            shadow_ip(),
+            &b,
+            "throttled",
+            Duration::from_secs(200),
+            Duration::ZERO,
+        );
         assert_eq!(
             state
-                .would_switch(&candidates, &policy, Duration::ZERO)
+                .would_switch(&candidates, &policy, Some(shadow_ip()), Duration::ZERO)
                 .expect("b is banned")
                 .candidate,
             c,
@@ -1269,13 +1324,49 @@ mod tests {
         // Бан a истёк: он снова первый чистый кандидат.
         assert_eq!(
             state
-                .would_switch(&candidates, &policy, Duration::from_secs(150))
+                .would_switch(
+                    &candidates,
+                    &policy,
+                    Some(shadow_ip()),
+                    Duration::from_secs(150)
+                )
                 .expect("b is still banned")
                 .candidate,
             a
         );
     }
 
+    #[test]
+    fn a_verdict_ban_is_scoped_to_the_observed_address() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = shadow_policy();
+        let mut state = shadow_state(&candidates, policy);
+        let observed = shadow_ip();
+        let other = Ipv4Addr::new(198, 51, 100, 78);
+
+        state.note_verdict_ban(
+            observed,
+            &a,
+            "tls_failing",
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            state
+                .would_switch(&candidates, &policy, Some(observed), Duration::ZERO)
+                .expect("the ban is visible on the observed address")
+                .candidate,
+            b
+        );
+        assert!(
+            state
+                .would_switch(&candidates, &policy, Some(other), Duration::ZERO)
+                .is_none(),
+            "the same strategy is not banned on another address"
+        );
+    }
     #[test]
     fn shadow_can_be_disabled_by_policy() {
         let a = StrategyId::new("a");
@@ -1288,13 +1379,14 @@ mod tests {
         let mut state = shadow_state(&candidates, policy);
 
         state.note_verdict_ban(
+            shadow_ip(),
             &a,
             "tls_failing",
             Duration::from_secs(3_600),
             Duration::ZERO,
         );
         assert!(state
-            .would_switch(&candidates, &policy, Duration::ZERO)
+            .would_switch(&candidates, &policy, Some(shadow_ip()), Duration::ZERO)
             .is_none());
     }
 
@@ -1310,13 +1402,14 @@ mod tests {
         }
 
         state.note_verdict_ban(
+            shadow_ip(),
             &a,
             "tls_failing",
             Duration::from_secs(3_600),
             Duration::ZERO,
         );
         assert!(state
-            .would_switch(&candidates, &policy, Duration::ZERO)
+            .would_switch(&candidates, &policy, Some(shadow_ip()), Duration::ZERO)
             .is_none());
     }
 
@@ -1329,16 +1422,17 @@ mod tests {
         let mut state = shadow_state(&candidates, policy);
 
         state.note_verdict_ban(
+            shadow_ip(),
             &a,
             "tls_failing",
             Duration::from_secs(3_600),
             Duration::ZERO,
         );
         assert!(state
-            .would_switch(&candidates, &policy, Duration::ZERO)
+            .would_switch(&candidates, &policy, Some(shadow_ip()), Duration::ZERO)
             .is_none());
         assert!(state
-            .would_switch(&candidates, &policy, policy.min_dwell)
+            .would_switch(&candidates, &policy, Some(shadow_ip()), policy.min_dwell)
             .is_some());
     }
 
@@ -1355,7 +1449,7 @@ mod tests {
         assert!(state.strategy_blocked(&a, Duration::ZERO));
 
         let would = state
-            .would_switch(&candidates, &policy, Duration::ZERO)
+            .would_switch(&candidates, &policy, Some(shadow_ip()), Duration::ZERO)
             .expect("breaker-blocked current shadows a switch");
         assert_eq!(would.reason, WouldSwitchReason::Breaker);
         assert_eq!(would.evidence, "breaker");
@@ -1369,6 +1463,7 @@ mod tests {
         let policy = shadow_policy();
         let mut state = shadow_state(&candidates, policy);
         state.note_verdict_ban(
+            shadow_ip(),
             &a,
             "tls_failing",
             Duration::from_secs(3_600),
@@ -1378,7 +1473,7 @@ mod tests {
         let switches = state.switches();
         let budget_used = state.budget.count(Duration::ZERO);
         let would = state
-            .would_switch(&candidates, &policy, Duration::ZERO)
+            .would_switch(&candidates, &policy, Some(shadow_ip()), Duration::ZERO)
             .expect("shadow switch is computed");
         assert_eq!(would.candidate, b);
         assert_eq!(state.current(), Some(&a), "shadow does not change current");

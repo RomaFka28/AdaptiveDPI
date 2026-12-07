@@ -70,7 +70,7 @@ use crate::traits::{
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
 };
-use crate::domain_state::{DomainState, ProbeOwnership, WouldSwitch, WouldSwitchReason};
+use crate::domain_state::{DomainState, ProbeOwnership, WouldSwitch};
 use crate::scoring::{AttemptOutcome, MIN_SCORE_SAMPLES};
 use crate::verdicts::Verdict;
 
@@ -262,7 +262,7 @@ struct StatusMarker {
     probe_budget_remaining: u32,
     last_probe_outcome: ProbeOutcome,
     quarantined: Vec<(StrategyId, u64)>,
-    would_switch: Option<(StrategyId, WouldSwitchReason)>,
+    would_switch: Option<WouldSwitch>,
 }
 
 /// Потокобезопасный снимок выбора, разделяемый data path и control plane.
@@ -548,10 +548,7 @@ impl Selector {
                 .into_iter()
                 .map(|(strategy, remaining)| (strategy, remaining.as_secs()))
                 .collect(),
-            would_switch: state
-                .would_switch
-                .as_ref()
-                .map(|would| (would.candidate.clone(), would.reason)),
+            would_switch: state.would_switch.clone(),
         })
     }
 
@@ -985,7 +982,13 @@ impl Selector {
             };
             // Shadow-измерение идёт после настоящего решения и не меняет его:
             // would-switch описывает только failover из-за вердикта/breaker'а.
-            let would_switch = state.would_switch(candidates, &policy, now);
+            // Бан привязан к адресу: shadow-кандидат считается для того IP,
+            // на котором принимается решение.
+            let ip = match flow.dst_ip {
+                std::net::IpAddr::V4(ip) => Some(ip),
+                std::net::IpAddr::V6(_) => None,
+            };
+            let would_switch = state.would_switch(candidates, &policy, ip, now);
             state.would_switch = would_switch;
             let ownership = match &decision {
                 Decision::Probe(strategy) => state.probe_ownership(strategy),
@@ -1316,6 +1319,7 @@ impl Selector {
     pub fn note_verdict_ban(
         &mut self,
         rule: &RuleKey,
+        ip: Ipv4Addr,
         strategy: &StrategyId,
         kind: Verdict,
         until: Duration,
@@ -1323,10 +1327,12 @@ impl Selector {
     ) {
         let before_status = self.status_marker(rule, self.last_now);
         self.last_now = self.last_now.max(now);
+        let policy = self.policy;
         let Some(state) = self.domains.get_mut(rule) else {
             return;
         };
-        state.note_verdict_ban(strategy, verdict_label(kind), until, now);
+        state.note_verdict_ban(ip, strategy, verdict_label(kind), until, now);
+        state.refresh_would_switch(&policy, Some(ip), now);
         state.touch(now);
         if self.take_due_status_event() || self.status_changed(rule, &before_status) {
             self.bump_status_generation();
@@ -1938,7 +1944,7 @@ impl Controller for SelectorController {
     fn note_verdict_ban(
         &mut self,
         rule: &RuleKey,
-        _ip: Ipv4Addr,
+        ip: Ipv4Addr,
         strategy: &StrategyId,
         kind: Verdict,
         until: Duration,
@@ -1953,7 +1959,7 @@ impl Controller for SelectorController {
         self.selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .note_verdict_ban(rule, strategy, kind, until, now);
+            .note_verdict_ban(rule, ip, strategy, kind, until, now);
         self.publish_selection_status(false);
     }
 }
@@ -2011,6 +2017,7 @@ mod tests {
         );
         selector.note_verdict_ban(
             &key,
+            Ipv4Addr::new(198, 51, 100, 20),
             &a,
             Verdict::TlsFailing,
             Duration::from_secs(3_600),
@@ -2039,6 +2046,7 @@ mod tests {
 
         selector.note_verdict_ban(
             &unknown,
+            Ipv4Addr::new(198, 51, 100, 21),
             &StrategyId::new("a"),
             Verdict::TlsFailing,
             Duration::from_secs(3_600),

@@ -5696,6 +5696,69 @@ fn a_retransmitted_request_feeds_throttled_on_two_ports() {
 }
 
 #[test]
+fn retransmits_after_a_large_download_are_not_throttling() {
+    let metrics = FakeMetrics::new();
+    let mut packets = Vec::new();
+    for (index, client) in [46_900_u16, 46_901].into_iter().enumerate() {
+        let offset = u32::try_from(index).expect("test index fits in u32");
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let request = tls_record(0x17, 700);
+        packets.push(outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]));
+        packets.push(inbound_on(client, 70 + offset, 0x12, &[], 59));
+        packets.push(outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello));
+        packets.push(inbound_on(
+            client,
+            77 + offset,
+            0x18,
+            &server_hello_record(),
+            59,
+        ));
+        packets.push(outbound_on(
+            generate::HTTPS_PORT,
+            client,
+            12,
+            0x18,
+            &request,
+        ));
+        // 40 КиБ уже прошли: повтор запроса не доказывает throttling.
+        packets.push(inbound_on(
+            client,
+            78 + offset,
+            0x18,
+            &tls_record(0x17, 40 * 1024),
+            59,
+        ));
+        packets.push(outbound_on(
+            generate::HTTPS_PORT,
+            client,
+            12,
+            0x18,
+            &request,
+        ));
+        packets.push(outbound_on(
+            generate::HTTPS_PORT,
+            client,
+            12,
+            0x18,
+            &request,
+        ));
+    }
+    let mut pipeline = verdict_pipeline(packets, FakeClock::new(), metrics.clone());
+    drain(&mut pipeline);
+
+    assert_eq!(
+        metrics.counter("detect.healthy"),
+        2,
+        "both working downloads cross the 32 KiB threshold"
+    );
+    assert_eq!(
+        metrics.counter("detect.throttled"),
+        0,
+        "a working download is not throttled by retransmissions"
+    );
+}
+
+#[test]
 fn repeated_local_resets_are_counted_once_per_flow() {
     let metrics = FakeMetrics::new();
     let client = 46_800_u16;

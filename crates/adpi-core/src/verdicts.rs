@@ -45,6 +45,9 @@ pub const MIN_FAILED_PORTS: usize = 2;
 /// Одна ретрансмиссия — обычная потеря на пути; Throttled требует исчерпания.
 pub const STALL_RETRANSMITS: u8 = 2;
 
+/// Окно накопления повторов: более старые не складываются с новыми.
+pub const STALL_RETRANSMIT_WINDOW: Duration = Duration::from_secs(10);
+
 /// Вердикт, выданный по свидетельствам.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -142,11 +145,19 @@ pub struct ConnEvidence {
     /// Нужен, чтобы ретрансмиссия того же record не считалась вторым
     /// отдельным record: иначе повторный Finished давал бы client_payload.
     client_app_seq_end: Option<u32>,
+    /// Начало учтённого окна клиентских app-data по TCP seq.
+    ///
+    /// Нужно, чтобы отличить ретрансмиссию (сегмент целиком внутри окна) от
+    /// пришедшего не по порядку начала записи: без начала окна голова
+    /// разрезанного запроса выглядела бы повтором.
+    client_app_seq_start: Option<u32>,
     /// Сколько раз клиент повторил уже учтённый сегмент.
     ///
     /// Одна ретрансмиссия — обычная потеря на пути. Throttled требует
-    /// исчерпания: ≥2 повтора на поток.
+    /// исчерпания: ≥2 повтора на поток в окне STALL_RETRANSMIT_WINDOW.
     client_stall_retransmits: u8,
+    /// Момент последнего повтора: старые повторы не накапливаются.
+    last_stall_retransmit_at: Option<Duration>,
     /// Наблюдался TLS alert.
     pub alert: bool,
     /// Происхождение RST после hello.
@@ -172,7 +183,9 @@ impl ConnEvidence {
             client_app_bytes: 0,
             client_app_records: 0,
             client_app_seq_end: None,
+            client_app_seq_start: None,
             client_stall_retransmits: 0,
+            last_stall_retransmit_at: None,
             alert: false,
             rst_origin: None,
             verdict: None,
@@ -197,7 +210,8 @@ impl ConnEvidence {
             return ClientDataOutcome::default();
         };
         let end = seq.wrapping_add(len);
-        let Some(prev) = self.client_app_seq_end else {
+        let Some(prev_end) = self.client_app_seq_end else {
+            self.client_app_seq_start = Some(seq);
             self.client_app_seq_end = Some(end);
             self.client_app_records = 1;
             self.client_app_bytes = u64::from(len);
@@ -206,27 +220,51 @@ impl ConnEvidence {
             }
             return ClientDataOutcome::default();
         };
-        // Сегмент целиком внутри уже учтённого окна — ретрансмиссия.
-        if end.wrapping_sub(prev) as i32 <= 0 {
-            self.client_stall_retransmits = self.client_stall_retransmits.saturating_add(1);
+        let prev_start = self.client_app_seq_start.unwrap_or(prev_end);
+        // Границы окна в модульной арифметике: значения интерпретируются как
+        // смещения относительно начала и конца уже учтённого диапазона.
+        let seq_from_start = seq.wrapping_sub(prev_start) as i32;
+        let end_from_start = end.wrapping_sub(prev_start) as i32;
+        let seq_from_end = seq.wrapping_sub(prev_end) as i32;
+        let end_from_end = end.wrapping_sub(prev_end) as i32;
+
+        // Сегмент целиком внутри окна — ретрансмиссия, а не новые данные.
+        if seq_from_start >= 0 && end_from_end <= 0 {
+            let window = self
+                .last_stall_retransmit_at
+                .is_none_or(|at| now.saturating_sub(at) < STALL_RETRANSMIT_WINDOW);
+            self.client_stall_retransmits = if window {
+                self.client_stall_retransmits.saturating_add(1)
+            } else {
+                1
+            };
+            self.last_stall_retransmit_at = Some(now);
             return ClientDataOutcome { retransmit: true };
         }
-        // Новый record начинается ровно на границе окна или позже. Сегмент,
-        // начавшийся раньше границы (перекрытие), — продолжение ретрансляции,
-        // а не второй record: иначе пересборка Finished другими MSS давала бы
-        // ложный payload.
-        let contiguous = seq.wrapping_sub(prev) as i32 >= 0;
-        let added = if contiguous {
-            // Разрыв в последовательности не досчитывается: наблюдённых байтов
-            // меньше, чем разница seq.
-            len
-        } else {
-            end.wrapping_sub(prev)
-        };
-        if contiguous {
+
+        let added = if seq_from_end >= 0 {
+            // Сегмент начинается на границе окна или позже: это новый record
+            // (или разрыв). Разрыв не досчитывается как байты.
             self.client_app_records = self.client_app_records.saturating_add(1);
-        }
-        self.client_app_seq_end = Some(end);
+            self.client_app_seq_end = Some(end);
+            len
+        } else if end_from_start <= 0 {
+            // Сегмент целиком перед окном: начало записи пришло не по
+            // порядку. Это новые данные, а не повтор.
+            self.client_app_records = self.client_app_records.saturating_add(1);
+            self.client_app_seq_start = Some(seq);
+            len
+        } else if seq_from_start >= 0 {
+            // Начался внутри окна и продолжается за его концом: хвост
+            // пересобранной записи, новый record не открывается.
+            self.client_app_seq_end = Some(end);
+            end_from_end as u32
+        } else {
+            // Накрывает окно целиком: учитывается только хвост за концом.
+            self.client_app_seq_start = Some(seq);
+            self.client_app_seq_end = Some(end);
+            end_from_end as u32
+        };
         self.client_app_bytes = self.client_app_bytes.saturating_add(u64::from(added));
         if self.client_app_bytes >= 256 || self.client_app_records >= 2 {
             self.client_payload = true;
@@ -1941,6 +1979,38 @@ mod tests {
             }
         }
         assert_eq!(last, Some(Verdict::Throttled));
+    }
+    #[test]
+    fn an_out_of_order_head_is_new_data_not_a_retransmit() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_415, Duration::ZERO);
+        // Хвост записи пришёл первым, затем её начало.
+        conn.add_client_app_data(1_000, 300, Duration::from_secs(1));
+        let head = conn.add_client_app_data(600, 400, Duration::from_secs(2));
+        assert!(!head.retransmit, "the head is new data, not a repeat");
+        assert_eq!(conn.client_app_bytes, 700);
+        assert_eq!(conn.client_app_records, 2);
+    }
+
+    #[test]
+    fn an_out_of_order_small_request_still_counts_as_payload() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_416, Duration::ZERO);
+        // 120-байтный h2-запрос разрезан на две половины, хвост пришёл первым.
+        conn.add_client_app_data(1_000, 60, Duration::from_secs(1));
+        assert!(!conn.client_payload);
+        conn.add_client_app_data(940, 60, Duration::from_secs(2));
+        assert!(conn.client_payload, "the second record is the head");
+        assert_eq!(conn.client_app_records, 2);
+    }
+
+    #[test]
+    fn a_stall_counter_expires_between_retransmit_bursts() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_417, Duration::ZERO);
+        conn.add_client_app_data(1_000, 60, Duration::from_secs(1));
+        conn.add_client_app_data(1_000, 60, Duration::from_secs(2));
+        assert_eq!(conn.client_stall_retransmits, 1);
+        // Повтор через окно начинает счёт заново.
+        conn.add_client_app_data(1_000, 60, Duration::from_secs(15));
+        assert_eq!(conn.client_stall_retransmits, 1);
     }
     #[test]
     fn a_sequence_gap_does_not_invent_bytes() {

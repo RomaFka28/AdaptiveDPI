@@ -906,7 +906,9 @@ impl SelectionView {
                     .map(|entry| entry.strategy.len() + 48)
                     .sum::<usize>()
                 + domain.would_switch.as_ref().map_or(0, |would| {
-                    would.candidate.len() + would.reason.len() + would.evidence.len() + 64
+                    // Ключи и кавычки самого объекта плюс два числовых поля:
+                    // 64 байта недооценивали вклад строки в 16 КиБ бюджет.
+                    would.candidate.len() + would.reason.len() + would.evidence.len() + 192
                 })
                 + domain
                     .strategies
