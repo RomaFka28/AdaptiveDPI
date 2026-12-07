@@ -121,13 +121,30 @@ fn build_with_timeout(
     ttl: Duration,
     timeout: Option<Duration>,
 ) -> (ObserverPipeline, FakeMetrics, Rc<RefCell<ObservationLog>>) {
-    let strategy = strategies.first().expect("a strategy").id.clone();
+    build_with_config(
+        clock,
+        packets,
+        PipelineConfig {
+            handshake_outcome_timeout: timeout,
+            ..config(strategies, ttl)
+        },
+    )
+}
+
+fn build_with_config(
+    clock: &FakeClock,
+    packets: impl IntoIterator<Item = PacketRecord>,
+    config: PipelineConfig,
+) -> (ObserverPipeline, FakeMetrics, Rc<RefCell<ObservationLog>>) {
+    let strategy = config
+        .strategies
+        .iter()
+        .next()
+        .expect("a strategy")
+        .id
+        .clone();
     let log = Rc::new(RefCell::new(ObservationLog::default()));
     let metrics = FakeMetrics::new();
-    let config = PipelineConfig {
-        handshake_outcome_timeout: timeout,
-        ..config(strategies, ttl)
-    };
     let pipeline = Pipeline::new(
         config,
         FakePacketSource::new(packets),
@@ -138,6 +155,13 @@ fn build_with_timeout(
     )
     .with_controller(ObserverController::new(Rc::clone(&log), &strategy));
     (pipeline, metrics, log)
+}
+
+fn syn_on(port: u16) -> PacketRecord {
+    with_client_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+        port,
+    )
 }
 
 /// Controller that records the outcome and then panics: the pipeline must
@@ -560,6 +584,128 @@ fn a_short_outcome_bound_still_accepts_a_server_hello_before_the_deadline() {
         vec![HandshakeOutcome::Success],
         "the success released the pin, so no Timeout can follow"
     );
+}
+
+#[test]
+fn a_packet_after_the_bound_times_out_the_pin_without_an_explicit_prune() {
+    let clock = FakeClock::new();
+    let timeout = Duration::from_secs(3);
+    let (mut pipeline, metrics, log) = build_with_timeout(
+        &clock,
+        [
+            syn_on(generate::CLIENT_PORT),
+            client_hello(1),
+            syn_on(generate::CLIENT_PORT + 1),
+        ],
+        vec![tls_split()],
+        Duration::from_secs(120),
+        Some(timeout),
+    );
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    clock.advance(timeout);
+    pipeline
+        .run_next()
+        .expect("next packet runs the per-packet reap");
+
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Timeout],
+        "the per-packet gate applies the shortened bound without an explicit prune"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+}
+
+#[test]
+fn replace_config_keeps_the_outcome_bound_under_the_startup_flow_ttl() {
+    let clock = FakeClock::new();
+    let (mut pipeline, metrics, log) = build_with_timeout(
+        &clock,
+        [
+            syn_on(generate::CLIENT_PORT),
+            client_hello(1),
+            syn_on(generate::CLIENT_PORT + 2),
+            syn_on(generate::CLIENT_PORT + 3),
+        ],
+        vec![tls_split()],
+        Duration::from_secs(10),
+        Some(Duration::from_secs(4)),
+    );
+
+    // The hot reload raises both flow_ttl and the outcome bound. The live table
+    // keeps the startup TTL, so the bound must be re-clamped to it.
+    pipeline.replace_config(PipelineConfig {
+        flow_ttl: Duration::from_secs(999),
+        handshake_outcome_timeout: Some(Duration::from_secs(60)),
+        strategies: vec![tls_split()].into(),
+        ..PipelineConfig::default()
+    });
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    clock.advance(Duration::from_secs(5));
+    pipeline.run_next().expect("packet before the live ttl");
+    assert!(
+        outcomes(&log).is_empty(),
+        "the bound must not fall back to the old 4 s value"
+    );
+
+    clock.advance(Duration::from_secs(5));
+    pipeline.run_next().expect("packet at the live ttl");
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Timeout],
+        "the bound must not stay at the incoming 60 s above the live 10 s ttl"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+}
+
+#[test]
+fn capacity_pressure_reaps_an_observed_pin_by_the_shortened_bound() {
+    let clock = FakeClock::new();
+    let timeout = Duration::from_secs(3);
+    let (mut pipeline, metrics, log) = build_with_config(
+        &clock,
+        [
+            syn_on(generate::CLIENT_PORT),
+            with_client_port(client_hello(1), generate::CLIENT_PORT),
+            syn_on(generate::CLIENT_PORT + 1),
+            with_client_port(client_hello(1), generate::CLIENT_PORT + 1),
+            syn_on(generate::CLIENT_PORT + 2),
+            with_client_port(client_hello(1), generate::CLIENT_PORT + 2),
+        ],
+        PipelineConfig {
+            flow_ttl: Duration::from_secs(120),
+            handshake_capacity: 2,
+            handshake_outcome_timeout: Some(timeout),
+            strategies: vec![tls_split()].into(),
+            ..PipelineConfig::default()
+        },
+    );
+
+    pipeline.run_next().expect("first SYN");
+    pipeline.run_next().expect("first ClientHello");
+    // Refresh the per-packet reap gate just before the bound expires, so the
+    // next packet can only reclaim the first pin through the capacity sweep.
+    clock.advance(Duration::from_millis(2_900));
+    pipeline.run_next().expect("second SYN");
+    pipeline.run_next().expect("second ClientHello");
+    assert!(outcomes(&log).is_empty(), "the first pin is not stale yet");
+
+    clock.advance(Duration::from_millis(100));
+    pipeline
+        .run_next()
+        .expect("third SYN under capacity pressure");
+    pipeline
+        .run_next()
+        .expect("third ClientHello reaches the capacity check");
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Timeout],
+        "the capacity sweep uses the same shortened bound"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
 }
 
 #[test]

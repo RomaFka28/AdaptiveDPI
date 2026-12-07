@@ -66,6 +66,7 @@ use adpi_strategies::{
 use crate::classify::{
     classify_by_ip_at, segment_outcome, SegmentOutcome, HTTP_PORT, MAX_HANDSHAKE_BYTES, TLS_PORT,
 };
+use crate::decision::MIN_FLOW_TTL;
 pub use crate::decision::{PipelineConfig, PipelineStep};
 use crate::flow_table::{FlowEntry, FlowTable, FlowTableConfig, FlowUpdate};
 use crate::metric_names::{
@@ -1045,7 +1046,10 @@ where
     ///
     /// Ёмкость и TTL таблицы потоков фиксируются при старте: она уже
     /// выделена, поэтому входящие значения этих двух полей игнорируются, а
-    /// не создают расхождение между config и live FlowTable.
+    /// не создают расхождение между config и live FlowTable. По той же причине
+    /// `handshake_outcome_timeout` после восстановления старого TTL повторно
+    /// ограничивается им: сокращённая граница не может оказаться выше живого
+    /// flow_ttl из-за большего значения во входящем конфиге.
     ///
     /// Стратегия, удалённая из нового набора, остаётся в registry только пока
     /// на неё ссылается хотя бы один активный pin. Это сохраняет разрешение
@@ -1074,6 +1078,13 @@ where
         let mut config = config.sanitized();
         config.flow_capacity = startup_flow_capacity;
         config.flow_ttl = startup_flow_ttl;
+        // sanitized clamped the bound against the *incoming* flow_ttl, which a
+        // hot reload may have raised. The live table keeps the startup TTL, so
+        // re-clamp after the restore: the shortened outcome bound may only
+        // tighten the live pin lifetime, never extend it.
+        config.handshake_outcome_timeout = config
+            .handshake_outcome_timeout
+            .map(|timeout| timeout.max(MIN_FLOW_TTL).min(startup_flow_ttl));
         let mut retained = HashSet::new();
         for old in self.config.strategies.iter() {
             let removed = !config.strategies.iter().any(|new| new.id == old.id);

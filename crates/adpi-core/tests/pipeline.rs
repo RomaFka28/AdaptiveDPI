@@ -4492,6 +4492,50 @@ fn invalid_pipeline_config_is_sanitized() {
 }
 
 #[test]
+fn outcome_bound_is_clamped_to_the_live_ttl() {
+    let within = PipelineConfig {
+        flow_ttl: Duration::from_secs(30),
+        handshake_outcome_timeout: Some(Duration::from_secs(5)),
+        ..PipelineConfig::default()
+    }
+    .sanitized();
+    assert_eq!(
+        within.handshake_outcome_timeout,
+        Some(Duration::from_secs(5)),
+        "a bound below the live ttl is kept"
+    );
+
+    let above = PipelineConfig {
+        flow_ttl: Duration::from_secs(30),
+        handshake_outcome_timeout: Some(Duration::from_secs(300)),
+        ..PipelineConfig::default()
+    }
+    .sanitized();
+    assert_eq!(
+        above.handshake_outcome_timeout,
+        Some(Duration::from_secs(30)),
+        "the bound may only tighten the pin lifetime"
+    );
+
+    let zero = PipelineConfig {
+        handshake_outcome_timeout: Some(Duration::ZERO),
+        ..PipelineConfig::default()
+    }
+    .sanitized();
+    assert_eq!(
+        zero.handshake_outcome_timeout,
+        Some(MIN_FLOW_TTL),
+        "a zero bound cannot make every handshake instantly stale"
+    );
+    assert_eq!(
+        PipelineConfig::default()
+            .sanitized()
+            .handshake_outcome_timeout,
+        None
+    );
+}
+
+#[test]
 fn zero_flow_ttl_still_classifies() {
     let syn = generate::tcp_packet(generate::HTTP_PORT, 0, 0x02, b"");
     let input = generate::http_get(generate::ALLOWED_HOST, 1);
