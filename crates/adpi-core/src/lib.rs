@@ -21,6 +21,7 @@ pub mod scoring;
 pub mod selection;
 pub mod testing;
 pub mod traits;
+pub mod verdicts;
 
 pub use breaker::{
     Breaker, BreakerConfig, CircuitBreaker, ProbeBudget, SwitchBudget, DEFAULT_BREAKER_COOLDOWN,
