@@ -762,6 +762,11 @@ pub const METRIC_REASSEMBLY_HELD: &str = "pipeline.reassembly.held";
 pub const METRIC_REASSEMBLY_RELEASED: &str = "pipeline.reassembly.released";
 /// Пакеты, выпущенные неизменными при fail-open флаше удержания.
 pub const METRIC_REASSEMBLY_FLUSHED: &str = "pipeline.reassembly.flushed";
+/// Байты после первой TLS-записи, выпущенные неизменным хвостом.
+///
+/// Считается один раз на выпущенный поток по числу байт после первой записи
+/// (early data или вторая запись в том же сегменте), а не по числу частей.
+pub const METRIC_REASSEMBLY_TAIL_BYTES: &str = "pipeline.reassembly.tail_bytes";
 /// Fail-open из-за паники policy controller.
 pub const METRIC_FAIL_OPEN_POLICY_PANIC: &str = "pipeline.fail_open.policy_panic";
 /// Fail-open из-за IP-решения policy с ключом другого адреса.
@@ -1783,7 +1788,7 @@ where
             }
             StrategyProfile::Direct => return None,
         };
-        held_release_plan(
+        let (plan, tail_bytes) = held_release_plan(
             state.origin,
             held,
             expected,
@@ -1794,7 +1799,14 @@ where
                 mss,
                 fakes,
             },
-        )
+        )?;
+        if tail_bytes > 0 {
+            self.increment_id(
+                CounterId::ReassemblyTailBytes,
+                u64::try_from(tail_bytes).ok()?,
+            );
+        }
+        Some(plan)
     }
 
     /// Считает незавершённые пересборки, у которых истёк flow TTL.
@@ -3602,12 +3614,13 @@ fn rebuild_tcp_payload(
 /// `boundaries` означает «не делить»: вся запись уходит одним куском (fake-шаг
 /// без реального split). Группы разделены boundaries, каждая дополнительно
 /// режется по MSS. Подделки fake-шага добавляются в план как есть.
+/// Возвращает план и число байт неизменного хвоста (0, если хвоста нет).
 fn held_release_plan(
     origin: u32,
     held: &HeldClientHello,
     expected_len: usize,
     release: HeldRelease<'_>,
-) -> Option<TransformPlan> {
+) -> Option<(TransformPlan, usize)> {
     let HeldRelease {
         boundaries,
         disorder,
@@ -3686,14 +3699,17 @@ fn held_release_plan(
     if disorder {
         outputs.reverse();
     }
-    append_held_tail(held, origin, expected_len, &mut outputs)?;
+    let tail_bytes = append_held_tail(held, origin, expected_len, &mut outputs)?;
     let original = held.segments.first()?.packet.clone();
-    Some(TransformPlan {
-        original,
-        outputs,
-        fake_packets: fakes,
-        seq_delta: 0,
-    })
+    Some((
+        TransformPlan {
+            original,
+            outputs,
+            fake_packets: fakes,
+            seq_delta: 0,
+        },
+        tail_bytes,
+    ))
 }
 
 /// Возвращает подделки fake-шага для собранного ClientHello.
@@ -3768,10 +3784,10 @@ fn append_held_tail(
     origin: u32,
     expected_len: usize,
     outputs: &mut Vec<OutPacket>,
-) -> Option<()> {
+) -> Option<usize> {
     let tail = held.payload.get(expected_len..)?;
     if tail.is_empty() {
-        return Some(());
+        return Some(0);
     }
     let last = held.segments.last()?;
     let view = PacketView::parse(&last.packet.bytes, &last.packet.addr).ok()?;
@@ -3783,7 +3799,7 @@ fn append_held_tail(
         address: last.packet.addr,
         impostor: last.packet.addr.impostor,
     });
-    Some(())
+    Some(tail.len())
 }
 
 /// Адрес, с которым output уходит на провод: флаг impostor задаёт output.
@@ -4081,7 +4097,15 @@ mod tests {
         let mut second = hello[cut..].to_vec();
         second.extend_from_slice(&tail);
         let flow = key_with_client_port(40_002);
-        let mut pipeline = empty_pipeline();
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
         let packets = seed_reassembly(
             &mut pipeline,
             flow,
@@ -4119,6 +4143,11 @@ mod tests {
         assert_eq!(
             parts[2].2, 0x18,
             "PSH stays only on the tail, the last emitted piece"
+        );
+        assert_eq!(
+            metrics.counter(METRIC_REASSEMBLY_TAIL_BYTES),
+            u64::try_from(tail.len()).expect("tail length fits"),
+            "tail bytes are counted once per released flow, not per piece"
         );
 
         let tail_view = PacketView::parse(&plan.outputs[2].bytes, &plan.outputs[2].address)

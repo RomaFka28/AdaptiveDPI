@@ -56,10 +56,11 @@ use crate::pipeline::{
     METRIC_DELIVERY_DROPPED, METRIC_DIRECT, METRIC_FAIL_OPEN, METRIC_FAIL_OPEN_FAILED,
     METRIC_FAST_DIRECT, METRIC_FLOW_OVERFLOW, METRIC_INJECTED, METRIC_PACKETS, METRIC_PARSE_ERRORS,
     METRIC_REASSEMBLY_ABANDONED, METRIC_REASSEMBLY_FLUSHED, METRIC_REASSEMBLY_HELD,
-    METRIC_REASSEMBLY_RELEASED, METRIC_SINK_ERRORS, METRIC_SINK_PANICS, METRIC_SOURCE_ERRORS,
-    METRIC_STICKY_DIRECT, METRIC_UDP_CAPTURED, METRIC_UDP_FAIL_OPEN, METRIC_UDP_FAKE_EMPTY,
-    METRIC_UDP_FAKE_SENT, METRIC_UDP_FRAGMENTED, METRIC_UDP_INITIAL, METRIC_UDP_NOT_ALLOWED,
-    METRIC_UDP_NO_SNI, METRIC_UDP_REASSEMBLED, METRIC_UDP_TRANSFORMED,
+    METRIC_REASSEMBLY_RELEASED, METRIC_REASSEMBLY_TAIL_BYTES, METRIC_SINK_ERRORS,
+    METRIC_SINK_PANICS, METRIC_SOURCE_ERRORS, METRIC_STICKY_DIRECT, METRIC_UDP_CAPTURED,
+    METRIC_UDP_FAIL_OPEN, METRIC_UDP_FAKE_EMPTY, METRIC_UDP_FAKE_SENT, METRIC_UDP_FRAGMENTED,
+    METRIC_UDP_INITIAL, METRIC_UDP_NOT_ALLOWED, METRIC_UDP_NO_SNI, METRIC_UDP_REASSEMBLED,
+    METRIC_UDP_TRANSFORMED,
 };
 
 /// Identifier of a counter that sits on the packet hot path.
@@ -110,6 +111,8 @@ pub enum CounterId {
     ReassemblyFlushed,
     /// Abandoned reassemblies.
     ReassemblyAbandoned,
+    /// Bytes after the first TLS record released unchanged.
+    ReassemblyTailBytes,
     /// Fail-open attempts.
     FailOpen,
     /// Fail-open attempts whose fallback was not delivered.
@@ -148,7 +151,7 @@ pub enum CounterId {
 
 impl CounterId {
     /// Every variant in discriminant order.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Packets,
         Self::Direct,
         Self::Injected,
@@ -164,6 +167,7 @@ impl CounterId {
         Self::ReassemblyReleased,
         Self::ReassemblyFlushed,
         Self::ReassemblyAbandoned,
+        Self::ReassemblyTailBytes,
         Self::FailOpen,
         Self::FailOpenFailed,
         Self::FailOpenDelivered,
@@ -205,6 +209,7 @@ impl CounterId {
             Self::ReassemblyReleased => METRIC_REASSEMBLY_RELEASED,
             Self::ReassemblyFlushed => METRIC_REASSEMBLY_FLUSHED,
             Self::ReassemblyAbandoned => METRIC_REASSEMBLY_ABANDONED,
+            Self::ReassemblyTailBytes => METRIC_REASSEMBLY_TAIL_BYTES,
             Self::FailOpen => METRIC_FAIL_OPEN,
             Self::FailOpenFailed => METRIC_FAIL_OPEN_FAILED,
             Self::FailOpenDelivered => ADAPTER_FAIL_OPEN_METRIC,
@@ -251,6 +256,14 @@ mod tests {
             assert_eq!(*id as usize, index, "{} is out of order", id.name());
         }
         assert_eq!(CounterId::COUNT, CounterId::ALL.len());
+    }
+
+    #[test]
+    fn reassembly_tail_bytes_has_the_agreed_wire_name() {
+        assert_eq!(
+            CounterId::ReassemblyTailBytes.name(),
+            "pipeline.reassembly.tail_bytes"
+        );
     }
 
     #[test]
