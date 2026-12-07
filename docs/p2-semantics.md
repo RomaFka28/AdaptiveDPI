@@ -142,6 +142,11 @@ pre-hello и post-hello injector-RST идут в per-host `InjectedReset`
 Throttled-анализ. Ширина RST по IP остаётся наблюдением в `detect.*`/status,
 без права глушить смены. `server`-origin на нескольких субдоменах — outage.
 
+Ограничение: в TLS 1.3 клиентский alert зашифрован (record type 23), поэтому
+классификатор видит certificate-alert только для TLS ≤ 1.2 и до handshake.
+Captive/MITM, который понижает версию и отдаёт свой сертификат в 1.2,
+детектируется; чистый TLS 1.3 MITM даст отказ соединения без этого вердикта.
+
 Guard: `Intercepted` не выдаётся, если на IP есть свежий Healthy (окно 10 мин)
 хотя бы по одному `(хост, стратегия)`. Иначе четыре заблокированных хоста на
 CDN-адресе заморозят обучение там, где смена стратегии и есть лекарство.
@@ -237,7 +242,8 @@ StrategyEvidence ≈2.6 МиБ, TcpAttempt ≈0.5 МиБ, SniEvidence ≈1.3 М�
 `detect.intercepted`, `detect.healthy`, `detect.throttled`,
 `detect.tls_failing`, `detect.injected_reset`, `detect.local_reset`
 (local-RST вердикта не даёт, только наблюдение) и `detect.late_event`
-(приращение на prune).
+(приращение на prune; только для потоков, которые действительно
+классифицировались — порт 80 и потоки без Hello его не двигают).
 
 ## Выбор и память
 
@@ -254,8 +260,10 @@ Hard-pin = правило с единственным кандидатом: см
 - `learned-state.json` в `%ProgramData%\AdaptiveDPI`: атомарная замена,
   единственный писатель (служба), debounce 30–60 с, flush на stop. CLI только
   читает; второй инстанс не затирает.
-- `config_fingerprint` = FNV-1a(байты действующего snapshot `active.toml`,
-  а без него — трёх исходных конфигов, + `PROFILE_VERSION`).
+- `config_fingerprint` = FNV-1a(`PROFILE_VERSION`, затем байты действующего
+  snapshot `active.toml`, а без него — трёх исходных конфигов). Пересчитывается
+  на каждой записи: config apply не перезапускает data path, и отпечаток,
+  снятый при старте, устарел бы к следующей записи.
   `PROFILE_VERSION` — константа кода, бампается при любом изменении поведения
   стратегии. Mismatch → stale priors, мгновенное применение запрещено до
   свежих пассивных свидетельств. Тест «смена PROFILE_VERSION → stale priors» —

@@ -70,12 +70,12 @@ use crate::traits::{
 use crate::breaker::{
     Breaker, BreakerConfig, CircuitBreaker, DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_SWITCH_WINDOW,
 };
-use crate::domain_state::{DomainState, ProbeOwnership, RankPrior, WouldSwitch};
+use crate::domain_state::{DomainState, ProbeOwnership, RankPrior, WouldSwitch, WouldSwitchReason};
 use crate::learned::{
     LearnedApplyReport, LearnedSeed, RankObservation, RankSnapshot, LEARNED_CLOCK_SKEW,
 };
 use crate::scoring::{AttemptOutcome, MIN_SCORE_SAMPLES};
-use crate::verdicts::Verdict;
+use crate::verdicts::{Verdict, DEFAULT_VERDICT_WINDOW};
 
 /// Порог устойчивого преимущества по умолчанию.
 ///
@@ -265,7 +265,17 @@ struct StatusMarker {
     probe_budget_remaining: u32,
     last_probe_outcome: ProbeOutcome,
     quarantined: Vec<(StrategyId, u64)>,
-    would_switch: Option<WouldSwitch>,
+    // Время расчёта сюда не входит: иначе каждый новый поток при живом бане
+    // поднимал бы generation и пересобирал весь status на packet thread.
+    would_switch: Option<(StrategyId, WouldSwitchReason, &'static str, u32)>,
+}
+
+/// Последнее наблюдённое IP-состояние, глушащее смену.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IpVerdictState {
+    tcp_failing: bool,
+    intercepted: bool,
+    observed_at: Duration,
 }
 
 /// Потокобезопасный снимок выбора, разделяемый data path и control plane.
@@ -472,6 +482,11 @@ struct FlowPin {
 #[derive(Debug)]
 pub struct Selector {
     policy: SelectionPolicy,
+    /// IP-вердикты, которые глушат смену на адресе.
+    ///
+    /// Живут не дольше окна вердиктов: TcpFailing и Intercepted — состояние
+    /// скользящего окна, а не защёлка.
+    ip_states: BTreeMap<Ipv4Addr, IpVerdictState>,
     global: Breaker,
     domains: BTreeMap<RuleKey, DomainState>,
     pins: HashMap<FlowKey, FlowPin>,
@@ -522,6 +537,7 @@ impl Selector {
         let global = Breaker::new(policy.global_breaker);
         Self {
             policy,
+            ip_states: BTreeMap::new(),
             global,
             domains: BTreeMap::new(),
             pins: HashMap::new(),
@@ -554,6 +570,38 @@ impl Selector {
         self.bump_status_generation();
     }
 
+    /// Запоминает IP-вердикты для гейта смены.
+    ///
+    /// Значение живёт окно вердиктов: TcpFailing и Intercepted не защёлкиваются,
+    /// поэтому устаревшее наблюдение не глушит смену навсегда.
+    pub fn note_ip_state(
+        &mut self,
+        ip: Ipv4Addr,
+        tcp_failing: bool,
+        intercepted: bool,
+        now: Duration,
+    ) {
+        self.ip_states
+            .retain(|_, state| now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW);
+        self.ip_states.insert(
+            ip,
+            IpVerdictState {
+                tcp_failing,
+                intercepted,
+                observed_at: now,
+            },
+        );
+    }
+
+    /// Возвращает true, когда на адресе действует IP-вердикт.
+    #[must_use]
+    pub fn ip_blocked(&self, ip: Ipv4Addr, now: Duration) -> bool {
+        self.ip_states.get(&ip).is_some_and(|state| {
+            now.saturating_sub(state.observed_at) < DEFAULT_VERDICT_WINDOW
+                && (state.tcp_failing || state.intercepted)
+        })
+    }
+
     /// Возвращает версию наблюдаемого снимка выбора.
     #[must_use]
     pub const fn status_generation(&self) -> u64 {
@@ -577,7 +625,14 @@ impl Selector {
                 .into_iter()
                 .map(|(strategy, remaining)| (strategy, remaining.as_secs()))
                 .collect(),
-            would_switch: state.would_switch.clone(),
+            would_switch: state.would_switch.as_ref().map(|would| {
+                (
+                    would.candidate.clone(),
+                    would.reason,
+                    would.evidence,
+                    would.budget_remaining,
+                )
+            }),
         })
     }
 
@@ -1055,6 +1110,12 @@ impl Selector {
         }
 
         let policy = self.policy;
+        // IP-вердикт действует на адрес, а не на домен: если TCP до него не
+        // поднимается или сертификат перехватывают, failover не поможет.
+        let ip_blocked = match flow.dst_ip {
+            std::net::IpAddr::V4(ip) => self.ip_blocked(ip, now),
+            std::net::IpAddr::V6(_) => false,
+        };
         let (decision, domain_probe) = {
             let state = self.ensure_key(key.clone(), candidates, now);
             let decision = if adaptive {
@@ -1071,7 +1132,7 @@ impl Selector {
                 std::net::IpAddr::V6(_) => None,
             };
             state.set_last_ip(ip);
-            let would_switch = state.would_switch(candidates, &policy, ip, now);
+            let would_switch = state.would_switch(candidates, &policy, ip, ip_blocked, now);
             state.would_switch = would_switch;
             let ownership = match &decision {
                 Decision::Probe(strategy) => state.probe_ownership(strategy),
@@ -1491,8 +1552,16 @@ pub struct SelectorController {
     selector: Mutex<Selector>,
     candidates: Mutex<RuleCandidates>,
     last_now: Mutex<Option<Duration>>,
+    /// Когда последний раз публиковался снимок ранга.
+    rank_publish_at: Mutex<Option<Duration>>,
     runtime: Arc<SelectionRuntime>,
 }
+
+/// Как часто packet thread публикует снимок ранга для writer'а.
+///
+/// Иначе ранг обновлялся бы только при изменении status и writer сохранял бы
+/// давно устаревший снимок, теряя свидетельства при падении.
+const RANK_PUBLISH_INTERVAL: Duration = Duration::from_secs(30);
 
 impl SelectorController {
     /// Создаёт adapter с точным сопоставлением домен и кандидатов.
@@ -1602,6 +1671,7 @@ impl SelectorController {
             selector: Mutex::new(selector),
             candidates: Mutex::new(candidates),
             last_now: Mutex::new(None),
+            rank_publish_at: Mutex::new(None),
             runtime,
         }
     }
@@ -1775,6 +1845,25 @@ impl SelectorController {
         self.runtime.publish_rank(rank);
     }
 
+    /// Публикует снимок ранга не чаще раза в 30 секунд.
+    ///
+    /// Packet thread меняет счётчики стратегий без изменения status-маркера,
+    /// поэтому без периодической публикации writer сохранял бы устаревший
+    /// снимок и терял бы свежие свидетельства при аварии.
+    fn maybe_publish_rank(&self, now: Duration) {
+        {
+            let mut last = self
+                .rank_publish_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.is_some_and(|at| now.saturating_sub(at) < RANK_PUBLISH_INTERVAL) {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.publish_rank();
+    }
+
     /// Возвращает привязанную стратегию потока.
     #[must_use]
     pub fn pinned_strategy(&self, flow: &FlowKey) -> Option<StrategyId> {
@@ -1931,11 +2020,15 @@ impl Controller for SelectorController {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *last_now = Some(last_now.map_or(now, |previous| previous.max(now)));
         drop(last_now);
-        self.decide_with_now(flow, domain, now)
+        let decision = self.decide_with_now(flow, domain, now);
+        self.maybe_publish_rank(now);
+        decision
     }
 
     fn decide_ip(&mut self, flow: &FlowKey, ip: Ipv4Addr, now: Duration) -> Option<IpFlowDecision> {
-        SelectorController::decide_ip(self, flow, ip, now)
+        let decision = SelectorController::decide_ip(self, flow, ip, now);
+        self.maybe_publish_rank(now);
+        decision
     }
 
     fn observe(&self, _event: &AuditEvent) {}
@@ -2094,6 +2187,13 @@ impl Controller for SelectorController {
     /// Адрес в структуру бана не входит: DomainState хранит баны по стратегии
     /// домена, а не по endpoint'у. Время берётся из последнего решения
     /// packet thread: у control-plane пути своего монотонного часа нет.
+    fn note_ip_state(&mut self, ip: Ipv4Addr, tcp_failing: bool, intercepted: bool, now: Duration) {
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_ip_state(ip, tcp_failing, intercepted, now);
+    }
+
     fn note_verdict_ban(
         &mut self,
         rule: &RuleKey,
@@ -2223,6 +2323,45 @@ mod tests {
         assert!(selector.selection_status(false).domains[0]
             .would_switch
             .is_some());
+    }
+    #[test]
+    fn repeated_decisions_with_a_live_ban_do_not_bump_the_generation() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            min_dwell: Duration::ZERO,
+            min_samples: 0,
+            ..SelectionPolicy::default()
+        };
+        let mut selector = Selector::new(policy);
+        let domain = DomainName::parse("gen2.example.com").expect("valid domain");
+        let key = RuleKey::domain(domain.clone());
+        selector.decide(&shadow_flow(41_000), &domain, &candidates, Duration::ZERO);
+        selector.note_verdict_ban(
+            &key,
+            Ipv4Addr::new(198, 51, 100, 20),
+            &a,
+            Verdict::TlsFailing,
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        selector.decide(
+            &shadow_flow(41_001),
+            &domain,
+            &candidates,
+            Duration::from_secs(2),
+        );
+        let stable = selector.status_generation();
+        // Тот же бан и тот же would-switch: новый поток не должен менять
+        // поколение и пересобирать весь status.
+        selector.decide(
+            &shadow_flow(41_002),
+            &domain,
+            &candidates,
+            Duration::from_secs(3),
+        );
+        assert_eq!(selector.status_generation(), stable);
     }
     #[test]
     fn a_verdict_ban_for_an_unknown_rule_creates_no_domain() {

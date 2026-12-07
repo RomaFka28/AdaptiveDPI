@@ -5759,6 +5759,31 @@ fn retransmits_after_a_large_download_are_not_throttling() {
 }
 
 #[test]
+fn plain_http_flows_do_not_feed_late_events() {
+    let metrics = FakeMetrics::new();
+    let client = 47_000_u16;
+    let request = vec![0x47u8; 200]; // "GET ..." shape, no ClientHello
+    let response = vec![0x48u8; 2 * 1024];
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(80, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(80, client, 11, 0x18, &request),
+            inbound_on(client, 71, 0x18, &response, 59),
+            outbound_on(80, client, 12, 0x11, &[]),
+        ],
+        FakeClock::new(),
+        metrics.clone(),
+    );
+    drain(&mut pipeline);
+
+    assert_eq!(
+        metrics.counter("detect.late_event"),
+        0,
+        "a flow that was never classified is not a late event"
+    );
+}
+#[test]
 fn repeated_local_resets_are_counted_once_per_flow() {
     let metrics = FakeMetrics::new();
     let client = 46_800_u16;

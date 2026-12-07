@@ -48,6 +48,9 @@ pub const STALL_RETRANSMITS: u8 = 2;
 /// Окно накопления повторов: более старые не складываются с новыми.
 pub const STALL_RETRANSMIT_WINDOW: Duration = Duration::from_secs(10);
 
+/// Максимум потоков, которые помнят свой Hello для detect.late_event.
+pub const RECENT_HELLOS_CAPACITY: usize = 8_192;
+
 /// Вердикт, выданный по свидетельствам.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -690,6 +693,17 @@ impl SniTable {
 
     /// Учитывает Healthy на адресе для guard'а Intercepted.
     pub fn note_healthy(&mut self, ip: Ipv4Addr, now: Duration) {
+        if !self.last_healthy.contains_key(&ip) && self.last_healthy.len() >= self.capacity {
+            // Ограниченная карта: guard не должен расти от трафика.
+            let victim = self
+                .last_healthy
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(ip, _)| *ip);
+            if let Some(ip) = victim {
+                self.last_healthy.remove(&ip);
+            }
+        }
         self.last_healthy.insert(ip, now);
     }
 
@@ -1056,6 +1070,9 @@ pub const DEFAULT_ENDPOINTS: usize = 4_096;
 #[derive(Debug)]
 pub struct VerdictState {
     conns: ConnTable,
+    /// Потоки, по которым был Hello: поздние события таких потоков считаются
+    /// поздними и после вытеснения слота.
+    recent_hellos: std::collections::HashMap<FlowKey, Duration>,
     attempts: AttemptTable,
     snis: SniTable,
     strategies: HashMap<(RuleKey, Ipv4Addr), HashMap<StrategyId, StrategyEvidence>>,
@@ -1077,6 +1094,7 @@ impl VerdictState {
     pub fn with_limits(endpoint_capacity: usize, strategy_capacity: usize) -> Self {
         Self {
             conns: ConnTable::new(),
+            recent_hellos: HashMap::new(),
             attempts: AttemptTable::new(),
             snis: SniTable::new(),
             strategies: HashMap::new(),
@@ -1119,6 +1137,17 @@ impl VerdictState {
     /// не получает `synack_seen` и не может дать TLS-вердикт. Для доменного
     /// правила хост регистрируется в [`SniTable`].
     pub fn on_hello(&mut self, flow: FlowKey, rule: RuleKey, strategy: StrategyId, now: Duration) {
+        self.recent_hellos.insert(flow, now);
+        if self.recent_hellos.len() > RECENT_HELLOS_CAPACITY {
+            let victim = self
+                .recent_hellos
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(flow, _)| *flow);
+            if let Some(flow) = victim {
+                self.recent_hellos.remove(&flow);
+            }
+        }
         let Some(ip) = ipv4_dst(flow) else {
             return;
         };
@@ -1212,7 +1241,22 @@ impl VerdictState {
     /// На пересечении порога фиксирует Healthy стратегии и IP. Горячий путь
     /// не клонирует ключ правила: копия нужна только при создании endpoint.
     pub fn on_app_bytes(&mut self, flow: FlowKey, bytes: usize, now: Duration) -> Option<Verdict> {
-        let (rule, ip, evidence) = self.conns.entry_for_event(flow, true)?;
+        self.on_app_bytes_seen(flow, bytes, now, true)
+    }
+
+    /// Учитывает серверные байты с явным признаком классификации.
+    ///
+    /// classified=false означает, что поток никогда не классифицировался
+    /// (например, порт 80 без ClientHello): его байты не должны попадать в
+    /// detect.late_event, который считает только вытесненные потоки.
+    pub fn on_app_bytes_seen(
+        &mut self,
+        flow: FlowKey,
+        bytes: usize,
+        now: Duration,
+        classified: bool,
+    ) -> Option<Verdict> {
+        let (rule, ip, evidence) = self.conns.entry_for_event(flow, classified)?;
         let verdict = evidence.add_bytes(bytes, now)?;
         strategy_mut(
             &mut self.strategies,
@@ -1276,6 +1320,18 @@ impl VerdictState {
             first_payload,
             verdict,
         }
+    }
+
+    /// Возвращает true, если поток когда-то проходил Hello.
+    ///
+    /// Нужно, чтобы байты потока, чей слот уже вытеснен (или чей 4-tuple
+    /// переиспользован), считались поздним событием, а порт 80 без Hello —
+    /// никогда.
+    #[must_use]
+    pub fn is_recent_hello(&self, flow: &FlowKey, now: Duration) -> bool {
+        self.recent_hellos
+            .get(flow)
+            .is_some_and(|at| now.saturating_sub(*at) < DEFAULT_CONN_TTL)
     }
 
     /// Возвращает true, если для потока есть свидетельство.
@@ -1424,6 +1480,8 @@ impl VerdictState {
         self.conns.prune(now);
         self.attempts.prune(now);
         self.snis.prune(now);
+        self.recent_hellos
+            .retain(|_, at| now.saturating_sub(*at) < DEFAULT_CONN_TTL);
         let window = DEFAULT_VERDICT_WINDOW;
         self.strategies.retain(|_, endpoint| {
             endpoint.retain(|_, evidence| {
@@ -2040,6 +2098,79 @@ mod tests {
         conn.add_client_app_data(29, 60, Duration::from_secs(2));
         assert_eq!(conn.client_app_records, 2);
         assert_eq!(conn.client_app_bytes, 120);
+    }
+    #[test]
+    fn tcp_failing_needs_four_attempts_and_half_the_share() {
+        let ip = Ipv4Addr::new(198, 51, 100, 50);
+        let mut three = AttemptTable::new();
+        for port in 0..3u16 {
+            let attempt = three
+                .attempt_mut(flow(43_000 + port), ip, Duration::ZERO)
+                .expect("attempt");
+            attempt.observe_syn(30 + u32::from(port), Duration::ZERO);
+            attempt.connect_rst_at = Some(Duration::from_millis(1));
+        }
+        // Три отказа: попыток мало для вердикта.
+        assert!(!three.tcp_failing(ip, Duration::from_secs(1)));
+
+        // Четыре попытки, один отказ из четырёх: доля ниже половины.
+        let mut low = AttemptTable::new();
+        for (port, refused) in [
+            (43_100u16, true),
+            (43_101, false),
+            (43_102, false),
+            (43_103, false),
+        ] {
+            let attempt = low
+                .attempt_mut(flow(port), ip, Duration::ZERO)
+                .expect("attempt");
+            attempt.observe_syn(u32::from(port), Duration::ZERO);
+            if refused {
+                attempt.connect_rst_at = Some(Duration::from_millis(1));
+            } else {
+                attempt.synack_at = Some(Duration::from_millis(1));
+            }
+        }
+        assert!(!low.tcp_failing(ip, Duration::from_secs(1)));
+
+        // Ровно половина отказов при четырёх попытках — вердикт.
+        let mut half = AttemptTable::new();
+        for (port, refused) in [
+            (43_200u16, true),
+            (43_201, true),
+            (43_202, false),
+            (43_203, false),
+        ] {
+            let attempt = half
+                .attempt_mut(flow(port), ip, Duration::ZERO)
+                .expect("attempt");
+            attempt.observe_syn(u32::from(port), Duration::ZERO);
+            if refused {
+                attempt.connect_rst_at = Some(Duration::from_millis(1));
+            } else {
+                attempt.synack_at = Some(Duration::from_millis(1));
+            }
+        }
+        assert!(half.tcp_failing(ip, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn blackhole_needs_three_syns_or_twelve_seconds() {
+        let ip = Ipv4Addr::new(198, 51, 100, 51);
+        let mut table = AttemptTable::new();
+        let attempt = table
+            .attempt_mut(flow(43_200), ip, Duration::ZERO)
+            .expect("attempt");
+        attempt.observe_syn(7, Duration::ZERO);
+        attempt.observe_syn(7, Duration::from_secs(1));
+        assert!(!attempt.is_blackhole(Duration::from_secs(2)));
+        attempt.observe_syn(7, Duration::from_secs(2));
+        assert!(attempt.is_blackhole(Duration::from_secs(2)));
+        // Один SYN, но прошло 12 секунд без SYN-ACK.
+        let mut slow = TcpAttempt::default();
+        slow.observe_syn(8, Duration::ZERO);
+        assert!(!slow.is_blackhole(Duration::from_secs(11)));
+        assert!(slow.is_blackhole(Duration::from_secs(12)));
     }
     #[test]
     fn a_sequence_gap_does_not_invent_bytes() {

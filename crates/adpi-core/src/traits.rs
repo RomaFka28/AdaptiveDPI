@@ -247,6 +247,19 @@ pub trait Controller {
     /// Завершает pin потока после handshake.
     fn complete_flow(&mut self, _flow: &FlowKey) {}
 
+    /// Запоминает IP-вердикты (TcpFailing, Intercepted) для гейта смены.
+    ///
+    /// Pipeline вызывает метод перед решением для IPv4-адреса. Default
+    /// implementation ничего не делает: старые controller'ы не знают IP-фаз.
+    fn note_ip_state(
+        &mut self,
+        _ip: std::net::Ipv4Addr,
+        _tcp_failing: bool,
+        _intercepted: bool,
+        _now: Duration,
+    ) {
+    }
+
     /// Учитывает успешный handshake.
     fn record_success(
         &mut self,

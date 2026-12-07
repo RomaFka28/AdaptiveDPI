@@ -148,6 +148,10 @@ impl LearnedWriter {
     }
 
     fn write(&mut self, snapshot: &RankSnapshot) -> io::Result<()> {
+        // Отпечаток пересчитывается на каждой записи: config apply не
+        // перезапускает data path, поэтому отпечаток, снятый при старте,
+        // устарел бы, и приоры следующего запуска отбросились бы как stale.
+        self.fingerprint = fingerprint_for_directory(&self.directory);
         let state = LearnedState::capture_observations(
             &snapshot.entries,
             self.fingerprint,
@@ -450,7 +454,18 @@ fn lock_is_stale(path: &Path) -> bool {
     // всё равно выдаёт брошенный lock.
     let mtime_stale = file_age.is_none_or(|age| age > stale);
     let written_stale = written_age.is_none_or(|age| age > stale);
-    mtime_stale || written_stale
+    // Упавший процесс не успевает состарить lock: SCM может перезапустить
+    // службу раньше LEARNED_LOCK_STALE. Записанный pid позволяет забрать lock
+    // сразу, если процесса уже нет.
+    let pid_dead = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("pid "))
+                .and_then(|value| value.trim().parse::<u32>().ok())
+        })
+        .is_some_and(|pid| !adpi_win::pid::process_is_alive(pid));
+    pid_dead || mtime_stale || written_stale
 }
 
 /// Считает отпечаток действующей конфигурации каталога.
@@ -702,6 +717,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_from_a_dead_process_is_taken_over_immediately() {
+        let directory = temp_dir("dead-pid-lock");
+        // Свежие mtime и wall_ms, но процесса с таким pid нет: SCM мог
+        // перезапустить службу до истечения LEARNED_LOCK_STALE.
+        fs::write(
+            directory.join(LEARNED_LOCK_FILE),
+            b"pid 4000000\nwall_ms 9999999999999\nnonce dead\n",
+        )
+        .expect("write lock");
+        assert!(
+            LearnedWriter::open(&directory, 7).is_ok(),
+            "a dead owner must not block persistence after a crash"
+        );
+    }
+    #[test]
     fn a_replaced_lock_with_another_nonce_is_detected() {
         let directory = temp_dir("nonce");
         let writer = LearnedWriter::open(&directory, 7).expect("writer");
@@ -731,7 +761,9 @@ mod tests {
             .expect("valid json");
         assert_eq!(state.version, LEARNED_STATE_VERSION);
         assert_eq!(state.profile, PROFILE_VERSION);
-        assert_eq!(state.fingerprint, FINGERPRINT);
+        // Отпечаток пересчитывается на записи по действующей конфигурации:
+        // в пустом каталоге это отпечаток пустых документов.
+        assert_eq!(state.fingerprint, super::fingerprint_for_directory(&dir));
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.entries[0].attempts, 5);
         assert_eq!(state.entries[0].successes, 4);

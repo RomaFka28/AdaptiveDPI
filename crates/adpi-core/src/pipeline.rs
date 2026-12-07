@@ -2338,7 +2338,20 @@ where
                 }
                 if payload_bytes > 0 {
                     if matches!(flow.dst_ip, IpAddr::V4(_)) {
-                        let verdict = self.verdicts.on_app_bytes(flow, payload_bytes, started);
+                        // Поток без Hello (порт 80, IP-правило, старт службы
+                        // при живых соединениях) не классифицирован: его байты
+                        // не считаются поздним событием вытесненного потока.
+                        let classified = self.verdicts.is_recent_hello(&flow, started)
+                            || catch_unwind(AssertUnwindSafe(|| {
+                                self.health.has_hello(flow, started)
+                            }))
+                            .unwrap_or(false);
+                        let verdict = self.verdicts.on_app_bytes_seen(
+                            flow,
+                            payload_bytes,
+                            started,
+                            classified,
+                        );
                         self.count_verdict(&flow, verdict, started);
                     }
                     self.observe_health(
@@ -2622,6 +2635,7 @@ where
             && !incomplete
             && !non_domain
         {
+            self.note_ip_verdicts(view.ipv4().dst, started);
             match catch_unwind(AssertUnwindSafe(|| {
                 self.controller.decide_ip(&key, view.ipv4().dst, started)
             })) {
@@ -2744,6 +2758,9 @@ where
             return self.forward(packet);
         }
 
+        if let IpAddr::V4(ip) = key.dst_ip {
+            self.note_ip_verdicts(ip, started);
+        }
         let decision = match ip_decision {
             Some(decision) => decision,
             None => match catch_unwind(AssertUnwindSafe(|| {
@@ -3577,6 +3594,19 @@ where
         ) {
             self.note_verdict_ban(flow, verdict, now);
         }
+    }
+
+    /// Передаёт controller IP-вердикты адреса перед решением.
+    ///
+    /// TcpFailing и Intercepted глушат смену на всём адресе, поэтому решение
+    /// обязано их видеть. Вызов редкий: один раз на новое решение.
+    fn note_ip_verdicts(&mut self, ip: std::net::Ipv4Addr, now: Duration) {
+        let tcp_failing = self.verdicts.tcp_failing(ip, now);
+        let intercepted = self.verdicts.intercepted(ip, now);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.controller
+                .note_ip_state(ip, tcp_failing, intercepted, now);
+        }));
     }
 
     /// Уведомляет controller о бане стратегии из защёлкнутого вердикта.

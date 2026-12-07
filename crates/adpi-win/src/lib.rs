@@ -60,6 +60,9 @@ pub mod metrics;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod owner_file;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod pid;
 pub mod policy_types;
 #[cfg(windows)]
 #[allow(unsafe_code)]
