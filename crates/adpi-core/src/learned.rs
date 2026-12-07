@@ -9,8 +9,9 @@
 //! Формат версионирован. Битый JSON, чужая версия формата или профиля и
 //! обрезанный документ возвращают None: служба стартует с чистого листа, а не
 //! падает. Отпечаток конфигурации (`config_fingerprint`) делает сохранённый
-//! ранг недействительным после любой правки трёх конфигурационных документов
-//! или поведения стратегий.
+//! ранг недействительным после любой правки действующего snapshot
+//! `active.toml` (а без него — трёх исходных документов) или поведения
+//! стратегий.
 //!
 //! Модуль чистый: время приходит параметром, файл пишется только явным
 //! вызовом [`save_atomic`].
@@ -187,11 +188,22 @@ impl LearnedState {
         now: Duration,
         wall_ms: u64,
     ) -> Self {
+        let ttl_ms = u64::try_from(LEARNED_RANK_TTL.as_millis()).unwrap_or(u64::MAX);
+        let skew_ms = u64::try_from(LEARNED_CLOCK_SKEW.as_millis()).unwrap_or(u64::MAX);
         let mut entries: Vec<RankEntry> = observations
             .iter()
             .filter(|observation| {
-                observation.attempts > 0
-                    && now.saturating_sub(observation.last_seen) <= LEARNED_RANK_TTL
+                if observation.attempts == 0 {
+                    return false;
+                }
+                // Применённый приор хранит настенное время: его свежесть
+                // проверяется по этим часам, а не только по монотонному
+                // возрасту, иначе 23-часовой приор занимал бы лимит записей.
+                let wall_fresh = observation.last_seen_wall_ms.is_none_or(|wall| {
+                    wall <= wall_ms.saturating_add(skew_ms)
+                        && wall_ms.saturating_sub(wall) <= ttl_ms
+                });
+                wall_fresh && now.saturating_sub(observation.last_seen) <= LEARNED_RANK_TTL
             })
             .map(|observation| {
                 // Приор уже несёт настенное время свидетельства — оно не
@@ -757,6 +769,50 @@ mod tests {
         assert_eq!(recaptured.entries.len(), 1);
         assert_eq!(recaptured.entries[0].last_seen_ms, saved_wall);
         let _ = domain_name;
+    }
+    #[test]
+    fn a_real_observation_clears_the_prior_wall_timestamp() {
+        let mut score = crate::scoring::StrategyScore::new();
+        score.seed(5, 4, Duration::ZERO, Duration::ZERO, Some(123));
+        assert_eq!(score.evidence_wall_ms(), Some(123));
+        score.record(
+            crate::scoring::AttemptOutcome::Success,
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            score.evidence_wall_ms(),
+            None,
+            "fresh evidence is timed by the monotonic clock"
+        );
+    }
+
+    #[test]
+    fn capture_drops_a_prior_that_expired_by_wall_time() {
+        let a = StrategyId::new("a");
+        let (mut selector, _) = selector_with(std::slice::from_ref(&a), Duration::ZERO);
+        let wall = 5 * 24 * 60 * 60 * 1_000_u64;
+        let expired = wall - 25 * 60 * 60 * 1_000;
+        let seeded = selector.seed_prior(
+            &RuleKey::domain(domain("example.com")),
+            Ipv4Addr::UNSPECIFIED,
+            &a,
+            crate::domain_state::RankPrior {
+                attempts: 5,
+                successes: 4,
+                evidence_at: Duration::ZERO,
+                evidence_wall_ms: Some(expired),
+            },
+            Duration::ZERO,
+        );
+        assert!(seeded);
+        // Монотонный возраст мал (приор только что применён), но настенный
+        // возраст 25 часов: сохранять его нельзя.
+        let captured = LearnedState::capture(&selector, FINGERPRINT, Duration::from_secs(1), wall);
+        assert!(
+            captured.entries.is_empty(),
+            "an expired prior must not occupy the persisted limit"
+        );
     }
     #[test]
     fn fingerprint_mismatch_applies_nothing_and_reports_stale() {

@@ -108,12 +108,11 @@ impl LearnedWriter {
         self.directory.join(LEARNED_STATE_FILE)
     }
 
-    /// Подтверждает владение lock-файлом обновлением его mtime.
+    /// Подтверждает владение lock-файлом.
     ///
-    /// # Errors
-    ///
-    /// Возвращает ошибку ввода-вывода, если lock-файл исчез или недоступен.
-    pub fn heartbeat(&self) -> io::Result<()> {
+    /// Различает потерю владения и временный сбой ввода-вывода: потеря
+    /// останавливает писатель, сбой — только откладывает подтверждение.
+    pub fn heartbeat(&self) -> Heartbeat {
         self.lock.refresh()
     }
 
@@ -171,8 +170,12 @@ impl LearnedWriter {
             // Владение подтверждается до проверки остановки. Потерянный lock
             // означает, что файл мог забрать другой инстанс: писать поверх
             // него нельзя даже на финальном flush.
-            if self.heartbeat().is_err() {
-                break;
+            match self.heartbeat() {
+                Heartbeat::Owned => {}
+                Heartbeat::Lost => break,
+                // Временный сбой ФС не отменяет владение: подтверждение
+                // повторится на следующем тике, а финальный flush допустим.
+                Heartbeat::Retry => {}
             }
             let snapshot = runtime.rank_snapshot();
             if stopping {
@@ -196,6 +199,57 @@ impl LearnedWriter {
         thread::Builder::new()
             .name("adpi-learned-state".to_owned())
             .spawn(move || writer.run(runtime, shutdown))
+    }
+}
+
+/// Результат подтверждения владения lock-файлом.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heartbeat {
+    /// Lock всё ещё наш.
+    Owned,
+    /// Lock исчез или принадлежит другому процессу: писать нельзя.
+    Lost,
+    /// Временный сбой ввода-вывода; владение не опровергнуто.
+    Retry,
+}
+
+/// Guard-файл перехвата устаревшего lock.
+///
+/// Удаляется в Drop, поэтому ошибка или ранний выход не оставляют его
+/// навсегда: следующий претендент либо увидит свежий guard, либо уберёт
+/// устаревший.
+#[derive(Debug)]
+struct TakeoverGuard {
+    path: PathBuf,
+}
+
+impl TakeoverGuard {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        OpenOptions::new().write(true).create_new(true).open(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Возвращает guard, если файл устарел по mtime.
+    fn stale(path: &Path) -> Option<Self> {
+        let age = fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok());
+        age.filter(|age| *age > LEARNED_LOCK_STALE).map(|_| Self {
+            path: path.to_path_buf(),
+        })
+    }
+
+    fn remove(self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for TakeoverGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -240,32 +294,21 @@ impl LearnedLock {
                     // Перехват сериализуется guard-файлом: без него два
                     // претендента могли бы удалить lock друг друга, и оба
                     // стали бы писателями.
-                    match OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&takeover)
-                    {
+                    match TakeoverGuard::acquire(&takeover) {
                         Ok(_guard) => {
                             // Под guard повторно проверяем: пока мы ждали,
                             // владелец мог подтвердить владение heartbeat'ом.
                             if lock_is_stale(&path) {
                                 let _ = fs::remove_file(&path);
                             }
-                            let _ = fs::remove_file(&takeover);
                         }
                         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                            // Другой претендент уже перехватывает: считаем
-                            // владельцем его, а не отбираем файл силой.
-                            if fs::metadata(&takeover)
-                                .and_then(|metadata| metadata.modified())
-                                .ok()
-                                .is_some_and(|modified| {
-                                    SystemTime::now()
-                                        .duration_since(modified)
-                                        .is_ok_and(|age| age > LEARNED_LOCK_STALE)
-                                })
-                            {
-                                let _ = fs::remove_file(&takeover);
+                            // Другой претендент уже перехватывает. Устаревший
+                            // guard (краш претендента) убираем и повторяем
+                            // попытку, а не блокируем писатель навсегда.
+                            if let Some(guard) = TakeoverGuard::stale(&takeover) {
+                                guard.remove();
+                                continue;
                             }
                             return Err(io::Error::new(
                                 io::ErrorKind::AlreadyExists,
@@ -286,14 +329,43 @@ impl LearnedLock {
 }
 
 impl LearnedLock {
-    /// Обновляет mtime lock-файла.
+    /// Подтверждает владение: сверяет nonce и переписывает lock.
     ///
-    /// Живой писатель обязан подтверждать владение: иначе через
-    /// LEARNED_LOCK_STALE его lock выглядит брошенным и второй инстанс
-    /// перехватит файл при живом первом.
-    fn refresh(&self) -> io::Result<()> {
-        let file = OpenOptions::new().write(true).open(&self.path)?;
-        file.set_modified(SystemTime::now())
+    /// Проверка nonce обязательна: если писатель залип дольше
+    /// LEARNED_LOCK_STALE, файл мог перехватить другой инстанс. Без проверки
+    /// возобновившийся писатель «подтверждал» бы чужой lock и продолжал
+    /// писать без владения. Переписываются оба признака — mtime и записанное
+    /// время, поэтому живой lock не выглядит брошенным ни по одному из них.
+    fn refresh(&self) -> Heartbeat {
+        let current = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Heartbeat::Lost,
+            Err(_) => return Heartbeat::Retry,
+        };
+        if !current.contains(&self.nonce) {
+            return Heartbeat::Lost;
+        }
+        let written = format!(
+            "pid {}\nwall_ms {}\nnonce {}\n",
+            process::id(),
+            wall_clock_ms(),
+            self.nonce
+        );
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(_) => return Heartbeat::Retry,
+        };
+        if file.write_all(written.as_bytes()).is_err() {
+            return Heartbeat::Retry;
+        }
+        match file.set_modified(SystemTime::now()) {
+            Ok(()) => Heartbeat::Owned,
+            Err(_) => Heartbeat::Retry,
+        }
     }
 }
 
@@ -328,12 +400,13 @@ fn lock_is_stale(path: &Path) -> bool {
         })
         .map(|stamp| wall_clock_ms().saturating_sub(stamp));
     let stale = u64::try_from(LEARNED_LOCK_STALE.as_millis()).unwrap_or(u64::MAX);
-    // mtime обновляется heartbeat'ом живого писателя: брошенный lock упавшего
-    // процесса всегда имеет старый mtime. Записанное wall_ms — запасной
-    // признак для ФС без mtime; назад ушедшие часы не должны держать lock
-    // вечно, поэтому ИЛИ, а не И.
-    let age = file_age.or(written_age);
-    age.is_some_and(|age| age > stale)
+    // Живой писатель обновляет оба признака heartbeat'ом. Брошен, если
+    // устарел любой из них; отсутствующий признак тоже считается устаревшим.
+    // При уходе часов назад записанное время насыщается нулём, но старый mtime
+    // всё равно выдаёт брошенный lock.
+    let mtime_stale = file_age.is_none_or(|age| age > stale);
+    let written_stale = written_age.is_none_or(|age| age > stale);
+    mtime_stale || written_stale
 }
 
 /// Считает отпечаток действующей конфигурации каталога.
@@ -367,7 +440,7 @@ fn wall_clock_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{LearnedWriter, LEARNED_LOCK_FILE, LEARNED_STATE_FILE};
+    use super::{Heartbeat, LearnedWriter, LEARNED_LOCK_FILE, LEARNED_STATE_FILE};
     use adpi_core::learned::{
         LearnedState, RankObservation, RankSnapshot, LEARNED_STATE_VERSION, PROFILE_VERSION,
     };
@@ -526,7 +599,7 @@ mod tests {
             .expect("lock file");
         file.set_modified(old).expect("age the lock");
         // Живой писатель подтверждает владение — lock снова свежий.
-        writer.heartbeat().expect("heartbeat");
+        assert_eq!(writer.heartbeat(), Heartbeat::Owned);
         assert!(
             LearnedWriter::open(&directory, 7).is_err(),
             "a live writer that beats is not stale"
@@ -538,12 +611,29 @@ mod tests {
         let directory = temp_dir("lost-lock");
         let writer = LearnedWriter::open(&directory, 7).expect("writer");
         fs::remove_file(directory.join(LEARNED_LOCK_FILE)).expect("remove lock");
-        assert!(
-            writer.heartbeat().is_err(),
+        assert_eq!(
+            writer.heartbeat(),
+            Heartbeat::Lost,
             "a writer without its lock must notice"
         );
         // Файл больше никем не удерживается: новый писатель вправе занять lock.
         assert!(LearnedWriter::open(&directory, 7).is_ok());
+    }
+
+    #[test]
+    fn a_replaced_lock_with_another_nonce_is_detected() {
+        let directory = temp_dir("nonce");
+        let writer = LearnedWriter::open(&directory, 7).expect("writer");
+        fs::write(
+            directory.join(LEARNED_LOCK_FILE),
+            b"pid 999\nwall_ms 1\nnonce other-writer\n",
+        )
+        .expect("replace lock");
+        assert_eq!(
+            writer.heartbeat(),
+            Heartbeat::Lost,
+            "a heartbeat must never confirm a lock owned by another writer"
+        );
     }
 
     #[test]
