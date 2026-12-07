@@ -40,6 +40,11 @@ pub const TCP_FAILING_MIN_ATTEMPTS: u32 = 4;
 /// Минимум разных портов для негативного вердикта.
 pub const MIN_FAILED_PORTS: usize = 2;
 
+/// Повторов клиентского сегмента, после которых stall считается доказанным.
+///
+/// Одна ретрансмиссия — обычная потеря на пути; Throttled требует исчерпания.
+pub const STALL_RETRANSMITS: u8 = 2;
+
 /// Вердикт, выданный по свидетельствам.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -137,6 +142,11 @@ pub struct ConnEvidence {
     /// Нужен, чтобы ретрансмиссия того же record не считалась вторым
     /// отдельным record: иначе повторный Finished давал бы client_payload.
     client_app_seq_end: Option<u32>,
+    /// Сколько раз клиент повторил уже учтённый сегмент.
+    ///
+    /// Одна ретрансмиссия — обычная потеря на пути. Throttled требует
+    /// исчерпания: ≥2 повтора на поток.
+    client_stall_retransmits: u8,
     /// Наблюдался TLS alert.
     pub alert: bool,
     /// Происхождение RST после hello.
@@ -162,6 +172,7 @@ impl ConnEvidence {
             client_app_bytes: 0,
             client_app_records: 0,
             client_app_seq_end: None,
+            client_stall_retransmits: 0,
             alert: false,
             rst_origin: None,
             verdict: None,
@@ -197,6 +208,7 @@ impl ConnEvidence {
         };
         // Сегмент целиком внутри уже учтённого окна — ретрансмиссия.
         if end.wrapping_sub(prev) as i32 <= 0 {
+            self.client_stall_retransmits = self.client_stall_retransmits.saturating_add(1);
             return ClientDataOutcome { retransmit: true };
         }
         // Новый record начинается ровно на границе окна или позже. Сегмент,
@@ -1191,6 +1203,7 @@ impl VerdictState {
         // сегмент, а сервер отдал меньше 32 КиБ. Так Throttled достижим и в
         // data-фазе, где handshake-таймаут уже не работает (pin снят).
         let stall = data.retransmit
+            && evidence.client_stall_retransmits >= STALL_RETRANSMITS
             && evidence.client_payload
             && evidence.can_fail_tls()
             && evidence.bytes < HEALTHY_BYTES
@@ -1884,6 +1897,51 @@ mod tests {
         assert!(!conn.client_payload);
     }
 
+    #[test]
+    fn one_client_retransmission_is_not_a_throttle() {
+        let mut state = VerdictState::new();
+        let r = rule("loss.example");
+        for port in [41_600u16, 41_601] {
+            let f = flow(port);
+            open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
+            assert!(
+                state
+                    .on_client_app_data(f, 30_000, 700, Duration::from_millis(1))
+                    .first_payload
+            );
+            assert_eq!(state.on_app_bytes(f, 1024, Duration::from_millis(2)), None);
+            // Один повтор — обычная потеря на пути, не троттлинг.
+            let once = state.on_client_app_data(f, 30_000, 700, Duration::from_millis(3));
+            assert_eq!(once.verdict, None);
+        }
+        assert!(state.strategies.is_empty());
+    }
+
+    #[test]
+    fn two_client_retransmissions_throttle_the_strategy() {
+        let mut state = VerdictState::new();
+        let r = rule("stall.example");
+        let mut last = None;
+        for (index, port) in [41_610u16, 41_611].into_iter().enumerate() {
+            let f = flow(port);
+            open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
+            state.on_client_app_data(f, 30_000, 700, Duration::from_millis(1));
+            assert_eq!(state.on_app_bytes(f, 1024, Duration::from_millis(2)), None);
+            assert_eq!(
+                state
+                    .on_client_app_data(f, 30_000, 700, Duration::from_millis(3))
+                    .verdict,
+                None
+            );
+            last = state
+                .on_client_app_data(f, 30_000, 700, Duration::from_millis(4))
+                .verdict;
+            if index == 0 {
+                assert_eq!(last, None);
+            }
+        }
+        assert_eq!(last, Some(Verdict::Throttled));
+    }
     #[test]
     fn a_sequence_gap_does_not_invent_bytes() {
         let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_414, Duration::ZERO);

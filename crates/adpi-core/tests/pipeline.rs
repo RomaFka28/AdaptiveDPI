@@ -5668,7 +5668,14 @@ fn a_retransmitted_request_feeds_throttled_on_two_ports() {
             &tls_record(0x17, 2 * 1024),
             59,
         ));
-        // Клиент повторяет тот же запрос: положительный stall.
+        // Клиент повторяет тот же запрос дважды: исчерпание ретрансмиссий.
+        packets.push(outbound_on(
+            generate::HTTPS_PORT,
+            client,
+            12,
+            0x18,
+            &request,
+        ));
         packets.push(outbound_on(
             generate::HTTPS_PORT,
             client,
