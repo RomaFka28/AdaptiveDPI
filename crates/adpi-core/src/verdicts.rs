@@ -89,8 +89,12 @@ pub struct ConnEvidence {
     pub bytes: u64,
     /// Серверные пакеты после hello.
     pub packets: u64,
-    /// Клиент отправил payload.
+    /// Клиент отправил app-data (не Finished).
     pub client_payload: bool,
+    /// Накопленные клиентские app-data байты после ServerHello.
+    pub client_app_bytes: u64,
+    /// Число клиентских app-data записей после ServerHello.
+    pub client_app_records: u8,
     /// Наблюдался TLS alert.
     pub alert: bool,
     /// Происхождение RST после hello.
@@ -113,11 +117,31 @@ impl ConnEvidence {
             bytes: 0,
             packets: 0,
             client_payload: false,
+            client_app_bytes: 0,
+            client_app_records: 0,
             alert: false,
             rst_origin: None,
             verdict: None,
             last_seen: now,
         }
+    }
+
+    /// Учитывает клиентский app-data после ServerHello.
+    ///
+    /// TLS 1.3 шифрует handshake, поэтому Finished тоже идёт record type 23.
+    /// Один маленький record — это Finished, а не запрос: payload появляется
+    /// при ≥256 байт или втором отдельном app-data record (сжатые HPACK-h2
+    /// заголовки могут быть короче 256 байт).
+    pub fn add_client_app_data(&mut self, bytes: usize, now: Duration) -> bool {
+        self.last_seen = now;
+        self.client_app_records = self.client_app_records.saturating_add(1);
+        self.client_app_bytes = self
+            .client_app_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        if self.client_app_bytes >= 256 || self.client_app_records >= 2 {
+            self.client_payload = true;
+        }
+        self.client_payload
     }
 
     /// Возвращает true, когда у потока есть SYN-ACK и TLS-вердикт допустим.
@@ -175,8 +199,12 @@ impl ConnEvidence {
 pub struct StrategyEvidence {
     /// Последний Healthy в окне.
     pub last_healthy_at: Option<Duration>,
-    /// Последний провал на порт.
-    fail_ports: BTreeMap<u16, Duration>,
+    /// Порты TLS-провалов в окне.
+    tls_fail_ports: BTreeMap<u16, Duration>,
+    /// Порты уверенных injector-RST в окне.
+    injector_fail_ports: BTreeMap<u16, Duration>,
+    /// Порты stall-провалов в окне.
+    throttle_fail_ports: BTreeMap<u16, Duration>,
     /// Вид последнего провала.
     pub last_fail_kind: Option<Verdict>,
     /// Выданный вердикт стратегии.
@@ -215,7 +243,13 @@ impl StrategyEvidence {
             return None;
         }
         self.prune_window(now);
-        self.fail_ports.insert(port, now);
+        let ports = match kind {
+            Verdict::TlsFailing => &mut self.tls_fail_ports,
+            Verdict::InjectedReset => &mut self.injector_fail_ports,
+            Verdict::Throttled => &mut self.throttle_fail_ports,
+            Verdict::Healthy => return None,
+        };
+        ports.insert(port, now);
         self.last_fail_kind = Some(kind);
         let healthy_recent = self
             .last_healthy_at
@@ -224,7 +258,7 @@ impl StrategyEvidence {
         // успехи не опровергают троттлинг больших потоков.
         let guarded =
             healthy_recent && matches!(kind, Verdict::TlsFailing | Verdict::InjectedReset);
-        if self.fail_ports.len() < MIN_FAILED_PORTS || guarded {
+        if ports.len() < MIN_FAILED_PORTS || guarded {
             return None;
         }
         self.verdict = Some((kind, now));
@@ -237,22 +271,31 @@ impl StrategyEvidence {
 
     /// Учитывает RST с известным происхождением.
     ///
-    /// `unknown` не даёт вердикта; `server` идёт в TlsFailing через общий
-    /// путь, а не в InjectedReset.
+    /// `unknown` post-hello RST — обычный сброс после hello: TCP-вину уже
+    /// сняла SYN→RST корреляция, поэтому он кормит TlsFailing. `local` —
+    /// локальная инъекция — не кормит ничего.
     pub fn note_rst(&mut self, port: u16, origin: RstOrigin, now: Duration) -> Option<Verdict> {
         match origin {
             RstOrigin::Injector => self.record_failure(port, Verdict::InjectedReset, now),
-            RstOrigin::Server | RstOrigin::Local | RstOrigin::Unknown => None,
+            RstOrigin::Server | RstOrigin::Unknown => {
+                self.record_failure(port, Verdict::TlsFailing, now)
+            }
+            RstOrigin::Local => None,
         }
     }
 
     /// Возвращает число портов с провалом в окне.
     #[must_use]
     pub fn failed_ports(&self, now: Duration) -> usize {
-        self.fail_ports
-            .values()
-            .filter(|at| now.saturating_sub(**at) < DEFAULT_VERDICT_WINDOW)
-            .count()
+        [
+            &self.tls_fail_ports,
+            &self.injector_fail_ports,
+            &self.throttle_fail_ports,
+        ]
+        .into_iter()
+        .flat_map(|ports| ports.values())
+        .filter(|at| now.saturating_sub(**at) < DEFAULT_VERDICT_WINDOW)
+        .count()
     }
 
     /// Возвращает true, если стратегия забанена.
@@ -262,18 +305,22 @@ impl StrategyEvidence {
     }
 
     fn prune_window(&mut self, now: Duration) {
-        self.fail_ports
-            .retain(|_, at| now.saturating_sub(*at) < DEFAULT_VERDICT_WINDOW);
-        while self.fail_ports.len() > 4 {
-            let oldest = self
-                .fail_ports
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(port, _)| *port);
-            if let Some(port) = oldest {
-                self.fail_ports.remove(&port);
-            } else {
-                break;
+        for ports in [
+            &mut self.tls_fail_ports,
+            &mut self.injector_fail_ports,
+            &mut self.throttle_fail_ports,
+        ] {
+            ports.retain(|_, at| now.saturating_sub(*at) < DEFAULT_VERDICT_WINDOW);
+            while ports.len() > 4 {
+                let oldest = ports
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(port, _)| *port);
+                if let Some(port) = oldest {
+                    ports.remove(&port);
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -929,7 +976,8 @@ mod tests {
         assert_eq!(classify_rst_origin(Some(47), 120), RstOrigin::Injector);
         // Сервер init 128 (110 -> 18), инжектор init 64 (55 -> 9).
         assert_eq!(classify_rst_origin(Some(110), 55), RstOrigin::Injector);
-        // Тот же init 64: 120 выглядит «дальше», это не инжектор.
+        // Разные семейства (59 -> init 64, 120 -> init 128): RST дальше
+        // сервера, это не инжектор.
         assert_eq!(classify_rst_origin(Some(59), 120), RstOrigin::Unknown);
         assert_eq!(classify_rst_origin(Some(59), 59), RstOrigin::Server);
         // Ровно начальный TTL — локальная инъекция, не инжектор на дистанции.
@@ -1044,6 +1092,46 @@ mod tests {
     fn a_flow_without_synack_cannot_produce_tls_failures() {
         let conn = ConnEvidence::new(strategy("tls_split"), 40_302, Duration::ZERO);
         assert!(!conn.can_fail_tls());
+    }
+    #[test]
+    fn an_unknown_post_hello_reset_feeds_tls_failing() {
+        // Сервер в 3 хопах, RST в 1: разница меньше margin 5 -> unknown.
+        let server_ttl = 61;
+        let rst_ttl = 63;
+        assert_eq!(
+            classify_rst_origin(Some(server_ttl), rst_ttl),
+            RstOrigin::Unknown
+        );
+        let mut ev = StrategyEvidence::default();
+        assert_eq!(
+            ev.note_rst(40_400, RstOrigin::Unknown, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            ev.note_rst(40_401, RstOrigin::Unknown, Duration::from_secs(1)),
+            Some(Verdict::TlsFailing)
+        );
+        assert_eq!(ev.ban_reason, Some(Verdict::TlsFailing));
+    }
+
+    #[test]
+    fn a_single_finished_record_is_not_client_payload() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_410, Duration::ZERO);
+        // TLS 1.3: 60 байт Finished — один record, это не запрос.
+        assert!(!conn.add_client_app_data(60, Duration::from_secs(1)));
+        assert!(!conn.client_payload);
+        // 700 байт запроса хватает само по себе.
+        assert!(conn.add_client_app_data(700, Duration::from_secs(2)));
+        assert!(conn.client_payload);
+    }
+
+    #[test]
+    fn a_second_small_app_record_counts_as_client_payload() {
+        let mut conn = ConnEvidence::new(strategy("tls_fake_sni"), 40_411, Duration::ZERO);
+        // h2 с сжатыми HPACK-заголовками: 120 байт, но второй record.
+        assert!(!conn.add_client_app_data(120, Duration::from_secs(1)));
+        assert!(conn.add_client_app_data(120, Duration::from_secs(2)));
+        assert!(conn.client_payload);
     }
     #[test]
     fn a_latched_negative_survives_a_fresh_healthy() {

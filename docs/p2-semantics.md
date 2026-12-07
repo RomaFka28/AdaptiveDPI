@@ -30,6 +30,8 @@ FIN/RST уже выданный Healthy не стирает.
 Байты считаются без dedup по seq. Направление размена: ретрансмиссии завышают
 байты → Healthy срабатывает легче (fail-open), а Throttled — труднее
 (fail-closed для ложных Throttled). Для негативов это верное направление.
+Серверные байты включают зашифрованный Certificate (~3–10 КиБ в TLS 1.3);
+запас к порогу 32 КиБ это учитывает.
 
 ### TlsFailing
 Только потоки с `synack_seen` (иначе TCP-вина). В скользящем окне 10 мин:
@@ -53,9 +55,14 @@ Throttled-анализе.
 
 Правило: равный TTL — `server`; ноль хопов — `local` (локальная инъекция:
 AV, firewall, WFP, сама служба), не инжектор; `injector` только если
-`injector_hops + 5 ≤ server_hops`; иначе `unknown`. `unknown` и `local` не
-дают вердикта: нужны два **уверенных** `injector`-RST; один unknown и один
-injector вердикта не дают. `server` идёт в TlsFailing.
+`injector_hops + 5 ≤ server_hops`; иначе `unknown`.
+
+`unknown` post-hello RST кормит **TlsFailing** как обычный сброс после hello
+(TCP-вину уже сняла SYN→RST корреляция; CDN-edge в 3–5 хопах и инжектор в
+1–2 дают gap < 5 и иначе не запускали бы failover). `injector` кормит
+`InjectedReset` с порогом ≥2 уверенных. `local` не кормит ничего — только
+`detect.local_reset`. Один unknown + один injector не дают InjectedReset:
+порты считаются по каждому виду отдельно.
 
 Собственные пакеты службы (WinDivert impostor/loopback marks) исключаются из
 классификации: иначе её же RST на abort-пути обвинит стратегию. Fake-копии и
@@ -173,11 +180,16 @@ StrategyEvidence ≈2.6 МиБ, TcpAttempt ≈0.5 МиБ, SniEvidence ≈1.3 М�
   `src_port`), `ServerHello`, `Alert`, `Reset {flow,ttl}`, `Timeout {flow,key}`,
   `Retransmit`, `AppBytes`. Новых полей в них не добавляем.
 - P2 добавляет:
-  - `ClientPayload { flow }` — первый **клиентский app-data после
-    ServerHello**. ClientHello app-data не является; fake-копии и сегменты
-    сплита генерирует служба, в `process()` они не попадают. Иначе flow без
-    единого клиентского байта получил бы `timeout_after_payload` и ложный
-    Throttled;
+  - `ClientPayload { flow }` — клиентские app-data после ServerHello:
+    накоплено ≥256 байт **или** пришёл второй отдельный app-data record.
+    В TLS 1.3 всё после ServerHello зашифровано (record type 23), поэтому
+    Finished (~58–80 Б) — тоже app-data: один такой record payload'ом не
+    считается, а 700-байтный запрос или второй record (сжатые HPACK-h2
+    заголовки могут быть 120 Б) — считается. ClientHello и fake-копии
+    службы не в счёт. Иначе preconnect с Finished + FIN дал бы ложный
+    Healthy, а таймаут после Finished — ложный Throttled.
+    0-RTT early data уходит до ServerHello и в `client_payload` не попадает —
+    допустимый false-negative;
   - `ClientCloseFin { flow }` — FIN клиента после ServerHello. FIN до
     ServerHello (Happy Eyeballs отменяет проигравшую попытку) — abort без
     свидетельств; outbound RST — `ClientAbort` независимо от TTL,
