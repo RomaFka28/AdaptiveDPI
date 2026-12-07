@@ -443,19 +443,27 @@ impl DomainState {
     /// сигнал отказа breaker'а, но не адаптивная история. Оценки (attempts,
     /// EWMA, Wilson) и глобальный breaker не трогаются, поэтому позднее
     /// включение auto_switch не стартует с исходов, которых оно бы не видело.
-    /// Возвращает true, если кандидат известен и его breaker учёл исход.
+    ///
+    /// Возвращает true только когда состояние breaker'а реально изменилось
+    /// (включая переход истёкшего Open в HalfOpen). Отказ ниже порога и
+    /// повторный отказ в уже открытом breaker'е не считаются изменением:
+    /// селектор не должен пересобирать и публиковать снимок доменов на каждом
+    /// пассивном handshake. Карантин — проекция того же состояния, поэтому
+    /// отдельного сравнения не требует.
     pub(crate) fn observe_breaker_only(
         &mut self,
         strategy: &StrategyId,
         outcome: AttemptOutcome,
         now: Duration,
     ) -> bool {
-        if !self.breakers.contains_key(strategy) {
+        let Some(before) = self.breakers.get(strategy).map(Breaker::state) else {
             return false;
-        }
+        };
         let _ = self.update_breaker(strategy, outcome, now);
         self.touch(now);
-        true
+        self.breakers
+            .get(strategy)
+            .is_some_and(|breaker| breaker.state() != before)
     }
 
     fn update_breaker(

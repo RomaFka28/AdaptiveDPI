@@ -2064,6 +2064,62 @@ fn passive_failover_rejects_a_half_open_candidate() {
 }
 
 #[test]
+fn passive_failover_publishes_only_when_the_breaker_state_changes() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let policy = SelectionPolicy {
+        passive_failover: true,
+        ..SelectionPolicy::default()
+    };
+    let current = StrategyId::new("a");
+    let mut controller = SelectorController::new(policy, candidates(&domain, &["a", "b"]));
+
+    let first = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 1),
+        51_721,
+    ));
+    assert_eq!(
+        controller.decide_at(&first, Some(&domain), Duration::ZERO),
+        Decision::Apply(current.clone())
+    );
+    let baseline = controller.status_generation();
+
+    let failing = flow_of(&with_source_port(
+        generate::http_get(generate::ALLOWED_HOST, 2),
+        51_722,
+    ));
+    // The default breaker needs three failures: the first two are recorded
+    // without changing its state, so the published snapshot must not move.
+    for second in 1..=2_u64 {
+        controller.record_outcome(
+            &failing,
+            &domain,
+            &current,
+            HandshakeOutcome::Timeout,
+            Duration::from_millis(1),
+            Duration::from_secs(second),
+        );
+        assert_eq!(
+            controller.status_generation(),
+            baseline,
+            "a failure below the breaker threshold must not republish the domain list"
+        );
+    }
+
+    controller.record_outcome(
+        &failing,
+        &domain,
+        &current,
+        HandshakeOutcome::Timeout,
+        Duration::from_millis(1),
+        Duration::from_secs(3),
+    );
+    assert!(
+        controller.status_generation() > baseline,
+        "the failure that opens the breaker is a real state change and publishes"
+    );
+}
+
+#[test]
 fn passive_failover_stays_direct_when_every_candidate_is_blocked() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let policy = SelectionPolicy {
