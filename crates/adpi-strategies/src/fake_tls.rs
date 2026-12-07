@@ -377,6 +377,27 @@ impl FakeTlsProfile {
         self.seqovl
     }
 
+    /// Возвращает профиль реального split, который fake-шаг применяет к
+    /// настоящему ClientHello.
+    ///
+    /// `None` означает, что реальный пакет не делится: `split_at == 0`,
+    /// позиции не заданы или параметры desync несовместимы. Пересборка
+    /// использует метод, чтобы взять тот же набор границ, что и одиночный
+    /// сегмент, и построить куски по захваченным заголовкам.
+    #[must_use]
+    pub fn real_split_profile(&self) -> Option<TlsRecordSplitProfile> {
+        let split = if !self.split_positions.is_empty() {
+            TlsRecordSplitProfile::with_positions(self.split_positions.clone())
+        } else if self.split_at == 0 {
+            return None;
+        } else {
+            TlsRecordSplitProfile::new(self.split_at)
+        };
+        split
+            .and_then(|split| split.with_desync(self.disorder, self.seqovl))
+            .ok()
+    }
+
     /// Возвращает true, когда каждая копия получает свой client random.
     #[must_use]
     pub const fn rnd(&self) -> bool {
@@ -540,16 +561,9 @@ pub(crate) fn apply(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> Transf
 /// Профиль fake уже проверил `disorder`/`seqovl`; ошибка переноса в профиль
 /// split остаётся fail-open и не отбрасывает подделки.
 fn real_split(profile: &FakeTlsProfile, packet: &PacketView<'_>) -> TransformPlan {
-    let split = if !profile.split_positions().is_empty() {
-        TlsRecordSplitProfile::with_positions(profile.split_positions().to_vec())
-    } else if profile.split_at() == 0 {
-        return TransformPlan::direct_view(packet);
-    } else {
-        TlsRecordSplitProfile::new(profile.split_at())
-    };
-    match split.and_then(|split| split.with_desync(profile.disorder(), profile.seqovl())) {
-        Ok(split) => crate::tls_record_split::apply(&split, packet),
-        Err(_) => TransformPlan::direct_view(packet),
+    match profile.real_split_profile() {
+        Some(split) => crate::tls_record_split::apply(&split, packet),
+        None => TransformPlan::direct_view(packet),
     }
 }
 

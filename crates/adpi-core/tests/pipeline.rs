@@ -2940,7 +2940,12 @@ fn segmented_client_hello_with_trailing_record_releases_the_tail_unchanged() {
     let mut payload = hello;
     payload.extend_from_slice(&tail);
     // Последний сегмент завершает запись и несёт early data в том же пакете.
-    let segments = tls_segments_with_cuts(&payload, &[25, record_len - 1]);
+    let cuts = tls_segments_with_cuts(&payload, &[25, record_len - 1]);
+    let segments = vec![
+        with_tcp_flags(cuts[0].clone(), 0x10),
+        with_tcp_flags(cuts[1].clone(), 0x10),
+        with_tcp_flags(cuts[2].clone(), 0x18),
+    ];
     let strategy = split_strategy();
     let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
     let mut packets = vec![syn.clone()];
@@ -2986,6 +2991,17 @@ fn segmented_client_hello_with_trailing_record_releases_the_tail_unchanged() {
         2 + u32::try_from(record_len).expect("record length fits"),
         "the tail starts right after the first record"
     );
+    let last_record_piece = PacketView::parse(&released[1].bytes, &released[1].addr).unwrap();
+    assert_eq!(
+        last_record_piece.tcp().unwrap().header.flags & TCP_FLAG_PSH,
+        0,
+        "the record piece loses PSH when a tail follows"
+    );
+    assert_ne!(
+        tail_view.tcp().unwrap().header.flags & TCP_FLAG_PSH,
+        0,
+        "PSH stays only on the tail, the last emitted piece"
+    );
     assert_eq!(metrics.counter(METRIC_REASSEMBLY_RELEASED), 3);
     assert_eq!(metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED), 0);
     assert_eq!(metrics.counter(METRIC_INJECTED), 1);
@@ -2994,7 +3010,12 @@ fn segmented_client_hello_with_trailing_record_releases_the_tail_unchanged() {
 #[test]
 fn fake_strategy_is_released_for_a_segmented_client_hello() {
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
-    let segments = tls_segments_with_cuts(&hello, &[hello.len() / 2]);
+    let cuts = tls_segments_with_cuts(&hello, &[hello.len() / 2]);
+    // Реальный захват: PSH стоит только на последнем сегменте.
+    let segments = vec![
+        with_tcp_flags(cuts[0].clone(), 0x10),
+        with_tcp_flags(cuts[1].clone(), 0x18),
+    ];
     let strategy = Strategy::fake_tls_full(
         StrategyId::new("fake"),
         DomainName::parse("decoy.example").expect("valid fake domain"),
@@ -3047,12 +3068,240 @@ fn fake_strategy_is_released_for_a_segmented_client_hello() {
         sent[3..].iter().all(|packet| !packet.addr.impostor),
         "the real outputs follow the fakes"
     );
+    let first_piece = PacketView::parse(&released[0].bytes, &released[0].addr).unwrap();
+    let final_piece = PacketView::parse(&released[1].bytes, &released[1].addr).unwrap();
+    assert_eq!(
+        first_piece.tcp().unwrap().header.flags & TCP_FLAG_PSH,
+        0,
+        "the first piece copies the first captured segment, not the synthetic packet"
+    );
+    assert_ne!(
+        final_piece.tcp().unwrap().header.flags & TCP_FLAG_PSH,
+        0,
+        "PSH stays on the final piece"
+    );
     assert_eq!(
         metrics.counter(METRIC_FAIL_OPEN_REASSEMBLED),
         0,
         "the fake profile no longer falls back to direct on reassembly"
     );
     assert_eq!(metrics.counter(METRIC_INJECTED), 1);
+}
+
+fn tcp_window(packet: &PacketRecord) -> u16 {
+    let view = PacketView::parse(&packet.bytes, &packet.addr).unwrap();
+    let start = usize::from(view.ipv4().header_len);
+    u16::from_be_bytes([packet.bytes[start + 14], packet.bytes[start + 15]])
+}
+
+#[test]
+fn fake_release_rebuilds_pieces_from_their_captured_segments() {
+    const OPTIONS: [[u8; 8]; 2] = [[1, 1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1, 2]];
+    let hello = generate::tls_client_hello_payload("example.com");
+    let split_at = 40_usize;
+    let cut = 24_usize;
+    assert!(
+        cut < 5 + split_at && 5 + split_at < hello.len(),
+        "the split boundary must land in the second captured segment"
+    );
+    let first = tune_tcp(
+        tcp_packet_with_options(generate::HTTPS_PORT, 2, 0x10, &hello[..cut], &OPTIONS[0]),
+        1_000,
+        100,
+    );
+    let second = tune_tcp(
+        tcp_packet_with_options(
+            generate::HTTPS_PORT,
+            2 + u32::try_from(cut).expect("cut fits"),
+            0x18,
+            &hello[cut..],
+            &OPTIONS[1],
+        ),
+        1_001,
+        101,
+    );
+    let strategy = Strategy::fake_tls_full(
+        StrategyId::new("fake"),
+        DomainName::parse("decoy.example").expect("valid fake domain"),
+        3,
+        1,
+        0,
+        split_at,
+    )
+    .expect("valid fake TLS profile");
+    let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            strategies: vec![strategy.clone()].into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([syn.clone(), first.clone(), second.clone()]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply("fake"));
+
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(syn));
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+    let released = drain_release(&mut pipeline);
+    assert_eq!(released.len(), 2, "fake split emits two real pieces");
+    let wire: Vec<u8> = released
+        .iter()
+        .flat_map(|packet| packet_tcp_payload(packet).to_vec())
+        .collect();
+    assert_eq!(
+        wire, hello,
+        "the real ClientHello is released byte for byte"
+    );
+
+    // Первый кусок начинается в первом сегменте: его ACK, window, flags и options.
+    let first_view = PacketView::parse(&released[0].bytes, &released[0].addr).unwrap();
+    let first_tcp = first_view.tcp().unwrap();
+    let (ack, window, flags, _, _) = segment_fields(&first);
+    assert_eq!(
+        first_tcp.header.ack, ack,
+        "ACK comes from the first segment"
+    );
+    assert_eq!(usize::from(tcp_window(&released[0])), window, "window too");
+    assert_eq!(
+        usize::from(first_tcp.header.header_len),
+        20 + OPTIONS[0].len(),
+        "options stay on the first emitted piece"
+    );
+    assert_eq!(
+        first_tcp.header.flags,
+        flags & !TCP_FLAG_PSH,
+        "flags come from the first segment with PSH only on the final piece"
+    );
+    // Второй кусок начинается во втором сегменте: его ACK, window и flags, без options.
+    let second_view = PacketView::parse(&released[1].bytes, &released[1].addr).unwrap();
+    let second_tcp = second_view.tcp().unwrap();
+    let (ack, window, flags, _, _) = segment_fields(&second);
+    assert_eq!(
+        second_tcp.header.ack, ack,
+        "ACK comes from the second segment"
+    );
+    assert_eq!(usize::from(tcp_window(&released[1])), window, "window too");
+    assert_eq!(
+        usize::from(second_tcp.header.header_len),
+        20,
+        "options are stripped from later pieces"
+    );
+    assert_eq!(
+        second_tcp.header.flags, flags,
+        "the final piece keeps the captured flags"
+    );
+    for packet in &released {
+        assert_packet_checksums(packet);
+    }
+}
+
+#[test]
+fn decoy_failure_keeps_the_real_piece_and_drops_unsent_copies() {
+    for failed_copy in 0..3_usize {
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let cuts = tls_segments_with_cuts(&hello, &[hello.len() / 2]);
+        let segments = vec![
+            with_tcp_flags(cuts[0].clone(), 0x10),
+            with_tcp_flags(cuts[1].clone(), 0x18),
+        ];
+        let repeats = 3_u8;
+        let strategy = Strategy::fake_tls_full(
+            StrategyId::new("fake"),
+            DomainName::parse("decoy.example").expect("valid fake domain"),
+            3,
+            repeats,
+            0,
+            0,
+        )
+        .expect("valid fake TLS profile");
+        let syn = generate::tcp_packet(generate::HTTPS_PORT, 1, 0x02, b"");
+        let mut packets = vec![syn.clone()];
+        packets.extend(segments.clone());
+        // One successful SYN send, then the selected decoy copy fails.
+        let sink = FakePacketSink::failing_after(1 + failed_copy);
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig {
+                strategies: vec![strategy.clone()].into(),
+                ..PipelineConfig::default()
+            },
+            FakePacketSource::new(packets),
+            sink,
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(TestController::apply("fake"));
+
+        assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Forwarded(syn));
+        for _ in &segments {
+            assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Held);
+        }
+
+        let error = pipeline
+            .run_next()
+            .expect_err("the selected decoy copy fails");
+        assert!(matches!(error, PipelineError::Sink { .. }));
+        assert_eq!(pipeline.sink().error_count(), 1);
+        assert_eq!(
+            pipeline.sink().len(),
+            1 + failed_copy,
+            "only the copies before the failure were sent"
+        );
+
+        // Реальный кусок остаётся в голове FIFO и доставляется ровно один раз.
+        let step = pipeline
+            .run_next()
+            .expect("the real piece is retried after the decoy failure");
+        match step {
+            PipelineStep::Injected(plan) => {
+                assert_eq!(plan.outputs.len(), 1, "one real piece per FIFO call");
+                assert_eq!(
+                    packet_tcp_payload(&PacketRecord::new(
+                        plan.outputs[0].bytes.clone(),
+                        plan.outputs[0].address,
+                    )),
+                    hello,
+                    "the retried piece is the whole ClientHello"
+                );
+            }
+            other => panic!("expected the real piece, got {other:?}"),
+        }
+
+        let sent = pipeline.sink().sent();
+        assert_eq!(
+            sent.len(),
+            2 + failed_copy,
+            "the SYN, the copies before the failure and the real piece"
+        );
+        assert_eq!(
+            sent.iter().filter(|packet| packet.addr.impostor).count(),
+            failed_copy,
+            "already-sent decoys are not re-sent and unsent copies are dropped"
+        );
+        assert!(
+            !sent.last().expect("non-empty sink").addr.impostor,
+            "the real piece follows the decoys"
+        );
+        assert_eq!(
+            metrics.counter(METRIC_REASSEMBLY_RELEASED),
+            1,
+            "only the delivered real piece is counted as released"
+        );
+        assert_eq!(pipeline.run_next().unwrap(), PipelineStep::Shutdown);
+    }
+}
+
+fn with_tcp_flags(mut packet: PacketRecord, flags: u8) -> PacketRecord {
+    let view = PacketView::parse(&packet.bytes, &packet.addr).unwrap();
+    let start = usize::from(view.ipv4().header_len);
+    packet.bytes_mut()[start + 13] = flags;
+    adpi_packet::fix_tcp_checksum(packet.bytes_mut()).unwrap();
+    packet
 }
 
 fn tune_tcp(mut packet: PacketRecord, ack: u32, window: u16) -> PacketRecord {

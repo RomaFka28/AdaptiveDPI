@@ -60,7 +60,7 @@ use adpi_packet::{
 };
 use adpi_strategies::{
     mss::limit_plan, quic_fake, voice_fake, OutPacket, OutPacketKind, Strategy, StrategyProfile,
-    TransformPlan,
+    TlsRecordSplitProfile, TransformPlan,
 };
 
 use crate::classify::{
@@ -160,6 +160,20 @@ struct HeldClientHello {
     segments: Vec<HeldSegment>,
     payload: Vec<u8>,
     started: Duration,
+}
+
+/// Параметры выпуска удержанного ClientHello.
+struct HeldRelease<'a> {
+    /// Границы split внутри первой TLS-записи; пусто — запись не делится.
+    boundaries: &'a [usize],
+    /// Обратный порядок выдачи кусков записи.
+    disorder: bool,
+    /// Перекрытие sequence между соседними кусками.
+    seqovl: usize,
+    /// MSS, которым ограничивается каждый кусок.
+    mss: usize,
+    /// Подделки fake-шага.
+    fakes: Vec<OutPacket>,
 }
 
 /// Итог наблюдения сегмента для удерживаемого потока.
@@ -1725,10 +1739,12 @@ where
     /// Строит план выпуска удержанного ClientHello по профилю стратегии.
     ///
     /// Split-границы применяются только внутри первой TLS-записи: байты после
-    /// неё — неизменяемый хвост. Fake-профиль получает синтетический пакет из
-    /// заголовков первого сегмента и собранной записи, поэтому подделки лежат
-    /// ниже origin так же, как на одиночном сегменте. Стратегия применяется
-    /// напрямую, без повторного прохода pipeline.
+    /// неё — неизменяемый хвост. Реальные куски собираются по захваченным
+    /// сегментам, поэтому flags/options/PSH каждого куска совпадают с
+    /// контрактом. Fake-профиль получает синтетический пакет только ради
+    /// подделок: его outputs отбрасываются, потому что были бы собраны из
+    /// заголовков первого сегмента. Стратегия применяется напрямую, без
+    /// повторного прохода pipeline.
     fn held_release_plan(
         &self,
         flow: &FlowKey,
@@ -1741,52 +1757,44 @@ where
         }
         let held = state.held.as_ref()?;
         let expected = state.expected_len?;
-        match &strategy.profile {
-            StrategyProfile::TcpSplit(profile) => held_release_plan(
-                state.origin,
-                held,
-                expected,
-                &[profile.split_at()],
-                false,
-                0,
-                mss,
+        let first = held.payload.get(..expected)?;
+        let (boundaries, disorder, seqovl, fakes) = match &strategy.profile {
+            StrategyProfile::TcpSplit(profile) => (vec![profile.split_at()], false, 0, Vec::new()),
+            StrategyProfile::TlsRecordSplit(profile) => (
+                profile.boundaries(first)?,
+                profile.disorder(),
+                profile.seqovl(),
+                Vec::new(),
             ),
-            StrategyProfile::TlsRecordSplit(profile) => {
-                let first = held.payload.get(..expected)?;
-                let boundaries = profile.boundaries(first)?;
-                held_release_plan(
-                    state.origin,
-                    held,
-                    expected,
-                    &boundaries,
-                    profile.disorder(),
-                    profile.seqovl(),
-                    mss,
-                )
+            StrategyProfile::FakeTls(profile) => {
+                let fakes = held_fake_packets(strategy, held, state.origin, expected)?;
+                let split = profile.real_split_profile();
+                let (boundaries, disorder, seqovl) = held_split_parameters(split.as_ref(), first);
+                (boundaries, disorder, seqovl, fakes)
             }
-            StrategyProfile::FakeTls(_) | StrategyProfile::Composite(_) => {
-                let packet = synthetic_held_packet(held, state.origin, expected)?;
-                let view = PacketView::parse(&packet.bytes, &packet.addr).ok()?;
-                // Тот же профиль, что и на одиночном сегменте; паника
-                // стратегии остаётся fail-open, а не разворачивает pipeline.
-                let plan = catch_unwind(AssertUnwindSafe(|| strategy.apply(&view))).ok()?;
-                if plan.is_fail_open() || plan.outputs.is_empty() {
-                    return None;
-                }
-                let mut outputs = plan.outputs;
-                if outputs.len() > MAX_HELD_RELEASE_PIECES {
-                    return None;
-                }
-                append_held_tail(held, state.origin, expected, &mut outputs)?;
-                Some(TransformPlan {
-                    original: held.segments.first()?.packet.clone(),
-                    outputs,
-                    fake_packets: plan.fake_packets,
-                    seq_delta: 0,
-                })
+            StrategyProfile::Composite(profile) => {
+                let fakes = if profile.fake().is_some() {
+                    held_fake_packets(strategy, held, state.origin, expected)?
+                } else {
+                    Vec::new()
+                };
+                let (boundaries, disorder, seqovl) = held_split_parameters(profile.split(), first);
+                (boundaries, disorder, seqovl, fakes)
             }
-            StrategyProfile::Direct => None,
-        }
+            StrategyProfile::Direct => return None,
+        };
+        held_release_plan(
+            state.origin,
+            held,
+            expected,
+            HeldRelease {
+                boundaries: &boundaries,
+                disorder,
+                seqovl,
+                mss,
+                fakes,
+            },
+        )
     }
 
     /// Считает незавершённые пересборки, у которых истёк flow TTL.
@@ -3588,21 +3596,27 @@ fn rebuild_tcp_payload(
 /// Split применяется только к первой TLS-записи: `expected_len` — её полная
 /// длина. Байты сообщения не меняются: seq = origin + смещение,
 /// ACK/window/flags копируются из захваченного пакета, содержащего первый байт
-/// куска. TCP options остаются только на первом сегменте, PSH — только на
-/// последнем куске записи и только если последний захваченный пакет его нёс.
-/// Группы разделены boundaries; каждая группа дополнительно режется по MSS.
-/// Байты после записи уходят отдельным неизменным хвостом.
+/// куска. TCP options остаются только на первом выданном сегменте; PSH — только
+/// на последней выданной части и только если последний захваченный пакет его
+/// нёс: при наличии хвоста это хвост, иначе последний кусок записи. Пустой
+/// `boundaries` означает «не делить»: вся запись уходит одним куском (fake-шаг
+/// без реального split). Группы разделены boundaries, каждая дополнительно
+/// режется по MSS. Подделки fake-шага добавляются в план как есть.
 fn held_release_plan(
     origin: u32,
     held: &HeldClientHello,
     expected_len: usize,
-    boundaries: &[usize],
-    disorder: bool,
-    seqovl: usize,
-    mss: usize,
+    release: HeldRelease<'_>,
 ) -> Option<TransformPlan> {
+    let HeldRelease {
+        boundaries,
+        disorder,
+        seqovl,
+        mss,
+        fakes,
+    } = release;
     let payload = held.payload.get(..expected_len)?;
-    if mss == 0 || payload.is_empty() || boundaries.is_empty() {
+    if mss == 0 || payload.is_empty() {
         return None;
     }
     let mut previous = 0_usize;
@@ -3612,10 +3626,14 @@ fn held_release_plan(
         }
         previous = *boundary;
     }
-    if seqovl > 0 && boundaries[0] < seqovl {
+    if boundaries
+        .first()
+        .is_some_and(|first| seqovl > 0 && *first < seqovl)
+    {
         return None;
     }
     let last_flags = held.segments.last()?.flags;
+    let has_tail = held.payload.len() > expected_len;
 
     let mut outputs = Vec::new();
     for (index, group_end) in boundaries
@@ -3641,7 +3659,7 @@ fn held_release_plan(
             })?;
             let view = PacketView::parse(&source.packet.bytes, &source.packet.addr).ok()?;
             let mut flags = source.flags & !TCP_FLAG_PSH;
-            if piece_end == payload.len() && last_flags & TCP_FLAG_PSH != 0 {
+            if piece_end == payload.len() && !has_tail && last_flags & TCP_FLAG_PSH != 0 {
                 flags |= TCP_FLAG_PSH;
             }
             // Опции остаются на первом выданном сегменте. При disorder порядок
@@ -3673,17 +3691,58 @@ fn held_release_plan(
     Some(TransformPlan {
         original,
         outputs,
-        fake_packets: Vec::new(),
+        fake_packets: fakes,
         seq_delta: 0,
     })
+}
+
+/// Возвращает подделки fake-шага для собранного ClientHello.
+///
+/// Синтетический пакет нужен только для синтетических сегментов: реальные
+/// outputs профиля отбрасываются, потому что контракт требует собирать куски по
+/// захваченным сегментам. Паника стратегии и неудачная сборка подделки —
+/// fail-open (None).
+fn held_fake_packets(
+    strategy: &Strategy,
+    held: &HeldClientHello,
+    origin: u32,
+    expected_len: usize,
+) -> Option<Vec<OutPacket>> {
+    let packet = synthetic_held_packet(held, origin, expected_len)?;
+    let view = PacketView::parse(&packet.bytes, &packet.addr).ok()?;
+    let plan = catch_unwind(AssertUnwindSafe(|| strategy.apply(&view))).ok()?;
+    if plan.fake_packets.is_empty() {
+        return None;
+    }
+    Some(plan.fake_packets)
+}
+
+/// Возвращает границы реального split для собранной записи.
+///
+/// Отсутствие split-шага или инертная граница означают, что реальный пакет
+/// уходит целым: на одиночном сегменте fake/composite в этом случае тоже не
+/// делит ClientHello. Границы берутся из профиля, а не из outputs
+/// синтетического пакета, чтобы куски собирались по захваченным заголовкам.
+fn held_split_parameters(
+    split: Option<&TlsRecordSplitProfile>,
+    first: &[u8],
+) -> (Vec<usize>, bool, usize) {
+    let Some(split) = split else {
+        return (Vec::new(), false, 0);
+    };
+    match split.boundaries(first) {
+        Some(boundaries) => (boundaries, split.disorder(), split.seqovl()),
+        None => (Vec::new(), false, 0),
+    }
 }
 
 /// Строит синтетический пакет из заголовков первого удержанного сегмента и
 /// первой TLS-записи.
 ///
 /// Sequence number начинается с origin, flags и TCP options копируются из
-/// первого сегмента. Хвост после записи сюда не входит: профиль стратегии
-/// работает только с ClientHello, а хвост добавляется отдельно.
+/// первого сегмента. Пакет нужен только fake-шагу, чтобы получить подделки;
+/// реальные куски собираются по захваченным сегментам. Хвост после записи сюда
+/// не входит и добавляется отдельно.
 fn synthetic_held_packet(
     held: &HeldClientHello,
     origin: u32,
@@ -3698,9 +3757,12 @@ fn synthetic_held_packet(
 
 /// Добавляет неизменный хвост после первой TLS-записи.
 ///
-/// Хвост (например, early data) не входит в ClientHello и не режется: он
-/// уходит одним сегментом с seq = origin + expected_len, flags последнего
-/// захваченного пакета и без TCP options. Пустой хвост ничего не добавляет.
+/// Хвост (например, early data) не входит в ClientHello и не режется по
+/// границам профиля: он уходит одной частью с seq = origin + expected_len,
+/// flags последнего захваченного пакета и без TCP options; PSH остаётся только
+/// здесь, когда хвост есть. Байты не меняются. Общий шаг приведения к MSS
+/// (`limit_plan`) может разрезать длинный хвост на непрерывные куски с
+/// сохранением sequence. Пустой хвост ничего не добавляет.
 fn append_held_tail(
     held: &HeldClientHello,
     origin: u32,
@@ -3866,27 +3928,41 @@ mod tests {
     /// Собирает удержание из готовых кусков payload и возвращает их пакеты.
     ///
     /// Первый кусок приходит без пакета, как в `begin_hold`; остальные — с
-    /// непрерывным seq. Последний кусок обязан завершить первую TLS-запись.
+    /// непрерывным seq. Флаги задаются по сегментам: на реальном захвате PSH
+    /// стоит только на последнем. Последний кусок обязан завершить первую
+    /// TLS-запись.
     fn seed_reassembly(
         pipeline: &mut TestPipeline,
         flow: FlowKey,
         origin: u32,
         parts: &[&[u8]],
+        flags: &[u8],
     ) -> Vec<PacketRecord> {
+        assert_eq!(parts.len(), flags.len(), "one flag set per captured part");
         let mut state = SegmentedClientHello::new(origin, Duration::ZERO, Duration::ZERO);
         let mut packets = Vec::new();
         let mut seq = origin;
         for (index, part) in parts.iter().enumerate() {
-            let packet = generate::tcp_packet(TLS_PORT, seq, 0x18, part);
+            let packet = generate::tcp_packet(TLS_PORT, seq, flags[index], part);
             if index == 0 {
-                let _ = state.observe(None, seq, part, 0x18, Duration::ZERO);
-                state.start_hold(&packet, part, 0x18, Duration::ZERO);
+                let _ = state.observe(None, seq, part, flags[index], Duration::ZERO);
+                state.start_hold(&packet, part, flags[index], Duration::ZERO);
             } else {
-                assert_eq!(
-                    state.observe(Some(&packet), seq, part, 0x18, Duration::ZERO),
-                    SegmentedObserve::Complete,
-                    "the last part must complete the first record"
-                );
+                let observed =
+                    state.observe(Some(&packet), seq, part, flags[index], Duration::ZERO);
+                if index + 1 == parts.len() {
+                    assert_eq!(
+                        observed,
+                        SegmentedObserve::Complete,
+                        "the last part must complete the first record"
+                    );
+                } else {
+                    assert_eq!(
+                        observed,
+                        SegmentedObserve::Held,
+                        "an intermediate part only extends the record"
+                    );
+                }
             }
             seq = seq.wrapping_add(u32::try_from(part.len()).expect("part fits in u32"));
             packets.push(packet);
@@ -3895,15 +3971,20 @@ mod tests {
         packets
     }
 
-    /// Возвращает (seq, payload) каждого выпущенного сегмента.
-    fn release_parts(plan: &TransformPlan) -> Vec<(u32, Vec<u8>)> {
+    /// Возвращает (seq, payload, flags, header_len) каждого выпущенного сегмента.
+    fn release_segments(plan: &TransformPlan) -> Vec<(u32, Vec<u8>, u8, usize)> {
         plan.outputs
             .iter()
             .map(|output| {
                 let view =
                     PacketView::parse(&output.bytes, &output.address).expect("release parses");
                 let tcp = view.tcp().expect("release is a TCP segment");
-                (tcp.header.seq, tcp.payload.to_vec())
+                (
+                    tcp.header.seq,
+                    tcp.payload.to_vec(),
+                    tcp.header.flags,
+                    usize::from(tcp.header.header_len),
+                )
             })
             .collect()
     }
@@ -3914,7 +3995,13 @@ mod tests {
         let cut = hello.len() / 2;
         let flow = key_with_client_port(40_001);
         let mut pipeline = empty_pipeline();
-        let packets = seed_reassembly(&mut pipeline, flow, 2, &[&hello[..cut], &hello[cut..]]);
+        let packets = seed_reassembly(
+            &mut pipeline,
+            flow,
+            2,
+            &[&hello[..cut], &hello[cut..]],
+            &[0x10, 0x18],
+        );
 
         for split_at in [0_usize, 40] {
             let repeats = 3_u8;
@@ -3950,22 +4037,37 @@ mod tests {
                 );
             }
 
-            let parts = release_parts(&plan);
-            let wire: Vec<u8> = parts
+            let segments = release_segments(&plan);
+            let wire: Vec<u8> = segments
                 .iter()
-                .flat_map(|(_, payload)| payload.clone())
+                .flat_map(|(_, payload, _, _)| payload.clone())
                 .collect();
             assert_eq!(wire, hello, "the real ClientHello is unchanged");
-            assert_eq!(parts[0].0, 2, "released outputs start at origin");
+            assert_eq!(segments[0].0, 2, "released outputs start at origin");
             if split_at == 0 {
-                assert_eq!(parts.len(), 1, "no split was requested");
-            } else {
-                assert_eq!(parts.len(), 2);
-                assert_eq!(parts[0].1.len(), 5 + split_at);
+                assert_eq!(segments.len(), 1, "no split was requested");
                 assert_eq!(
-                    parts[1].0,
+                    segments[0].2 & TCP_FLAG_PSH,
+                    TCP_FLAG_PSH,
+                    "PSH comes from the last captured segment"
+                );
+            } else {
+                assert_eq!(segments.len(), 2);
+                assert_eq!(segments[0].1.len(), 5 + split_at);
+                assert_eq!(
+                    segments[1].0,
                     2 + u32::try_from(5 + split_at).expect("split offset fits")
                 );
+                assert_eq!(
+                    segments[0].2, 0x10,
+                    "flags come from the captured segment, not the synthetic packet"
+                );
+                assert_eq!(
+                    segments[0].2 & TCP_FLAG_PSH,
+                    0,
+                    "PSH is cleared on non-final pieces"
+                );
+                assert_eq!(segments[1].2, 0x18, "the final piece carries the PSH");
             }
         }
     }
@@ -3980,13 +4082,19 @@ mod tests {
         second.extend_from_slice(&tail);
         let flow = key_with_client_port(40_002);
         let mut pipeline = empty_pipeline();
-        let packets = seed_reassembly(&mut pipeline, flow, 7, &[&hello[..cut], &second]);
+        let packets = seed_reassembly(
+            &mut pipeline,
+            flow,
+            7,
+            &[&hello[..cut], &second],
+            &[0x10, 0x18],
+        );
 
         let strategy = Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile");
         let plan = pipeline
             .held_release_plan(&flow, &strategy, DEFAULT_MSS)
             .expect("split plan with a tail");
-        let parts = release_parts(&plan);
+        let parts = release_segments(&plan);
         assert_eq!(parts.len(), 3, "two pieces of the record plus the tail");
         assert_eq!(
             [parts[0].1.as_slice(), parts[1].1.as_slice()].concat(),
@@ -3996,12 +4104,21 @@ mod tests {
         assert_eq!(
             parts[2].1,
             tail.to_vec(),
-            "the tail is byte-identical and is not split"
+            "the tail is byte-identical and is not split by the profile"
         );
         assert_eq!(
             parts[2].0,
             7 + u32::try_from(record_len).expect("record length fits"),
             "the tail starts right after the first record"
+        );
+        assert_eq!(
+            parts[1].2, 0x10,
+            "the last record piece loses PSH when a tail follows"
+        );
+        assert_eq!(parts[1].2 & TCP_FLAG_PSH, 0);
+        assert_eq!(
+            parts[2].2, 0x18,
+            "PSH stays only on the tail, the last emitted piece"
         );
 
         let tail_view = PacketView::parse(&plan.outputs[2].bytes, &plan.outputs[2].address)
@@ -4021,17 +4138,20 @@ mod tests {
     }
 
     #[test]
-    fn split_only_release_matches_the_single_packet_plan() {
+    fn split_only_release_rebuilds_each_piece_from_its_captured_segment() {
         let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
-        let cut = hello.len() / 2;
+        assert!(hello.len() > 60);
+        let cuts = [20_usize, 50];
+        let parts = [
+            hello[..cuts[0]].to_vec(),
+            hello[cuts[0]..cuts[1]].to_vec(),
+            hello[cuts[1]..].to_vec(),
+        ];
+        let slices: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let flags = [0x10_u8, 0x10, 0x18];
         let flow = key_with_client_port(40_003);
         let mut pipeline = empty_pipeline();
-        seed_reassembly(&mut pipeline, flow, 11, &[&hello[..cut], &hello[cut..]]);
-        // Опорный пакет: тот же payload и те же заголовки, что у первого
-        // сегмента, поэтому сравнение покрывает именно логику границ.
-        let reference_packet = generate::tcp_packet(TLS_PORT, 11, 0x18, &hello);
-        let reference_view = PacketView::parse(&reference_packet.bytes, &reference_packet.addr)
-            .expect("reference packet parses");
+        seed_reassembly(&mut pipeline, flow, 11, &slices, &flags);
 
         let strategies = [
             Strategy::tcp_split(StrategyId::new("tcp"), 30).expect("tcp split"),
@@ -4043,21 +4163,114 @@ mod tests {
             .expect("semantic split"),
         ];
         for strategy in strategies {
-            let held = pipeline
+            let plan = pipeline
                 .held_release_plan(&flow, &strategy, DEFAULT_MSS)
                 .expect("split plan");
-            let reference = strategy.apply(&reference_view);
-            assert_eq!(
-                release_parts(&held),
-                release_parts(&reference),
-                "released split stays byte-identical to the single-packet path"
-            );
-            let wire: Vec<u8> = release_parts(&held)
+            let segments = release_segments(&plan);
+            let wire: Vec<u8> = segments
                 .iter()
-                .flat_map(|(_, payload)| payload.clone())
+                .flat_map(|(_, payload, _, _)| payload.clone())
                 .collect();
-            assert_eq!(wire, hello);
+            assert_eq!(wire, hello, "the record is released byte for byte");
+            let mut position = 0_usize;
+            for (index, (seq, payload, piece_flags, header_len)) in segments.iter().enumerate() {
+                assert_eq!(
+                    usize::try_from(seq.wrapping_sub(11)).expect("offset"),
+                    position,
+                    "sequence follows the captured stream"
+                );
+                assert_eq!(
+                    payload.as_slice(),
+                    &hello[position..position + payload.len()]
+                );
+                let source = cuts.iter().filter(|cut| position >= **cut).count();
+                let mut expected = flags[source] & !TCP_FLAG_PSH;
+                if index + 1 == segments.len() && flags[2] & TCP_FLAG_PSH != 0 {
+                    expected |= TCP_FLAG_PSH;
+                }
+                assert_eq!(
+                    *piece_flags, expected,
+                    "piece {index} takes flags from the captured segment holding its first byte"
+                );
+                assert_eq!(*header_len, 20, "the fixture carries no TCP options");
+                position += payload.len();
+            }
+            assert_eq!(position, hello.len());
+            assert_eq!(
+                segments.last().expect("non-empty plan").2 & TCP_FLAG_PSH,
+                TCP_FLAG_PSH,
+                "only the final piece carries PSH"
+            );
         }
+    }
+
+    #[test]
+    fn tail_longer_than_mss_is_segmented_with_contiguous_bytes_and_sequence() {
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let record_len = hello.len();
+        let mut long_tail: Vec<u8> = (0..=255_u8).map(|byte| byte ^ 0x5a).collect();
+        long_tail.extend_from_slice(&[0x11, 0x22, 0x33]);
+        let cut = record_len - 10;
+        let mut second = hello[cut..].to_vec();
+        second.extend_from_slice(&long_tail);
+        let flow = key_with_client_port(40_005);
+        let mut pipeline = empty_pipeline();
+        seed_reassembly(
+            &mut pipeline,
+            flow,
+            3,
+            &[&hello[..cut], &second],
+            &[0x10, 0x18],
+        );
+
+        let strategy = Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile");
+        let plan = pipeline
+            .held_release_plan(&flow, &strategy, DEFAULT_MSS)
+            .expect("split plan with a long tail");
+        // Тот же шаг MSS, что и в pipeline: длинный хвост режется штатно.
+        let limited = limit_plan(plan, 64).expect("the tail fits the MSS plan cap");
+        let segments = release_segments(&limited);
+        let wire: Vec<u8> = segments
+            .iter()
+            .flat_map(|(_, payload, _, _)| payload.clone())
+            .collect();
+        let expected = [hello.clone(), long_tail.clone()].concat();
+        assert_eq!(wire, expected, "MSS segmentation keeps every byte in order");
+        for (_, payload, _, _) in &segments {
+            assert!(payload.len() <= 64, "every released piece fits the MSS");
+        }
+        for window in segments.windows(2) {
+            assert_eq!(
+                window[1].0,
+                window[0]
+                    .0
+                    .wrapping_add(u32::try_from(window[0].1.len()).expect("length fits")),
+                "sequence numbers stay contiguous"
+            );
+        }
+        let tail_start = 3 + u32::try_from(record_len).expect("record length fits");
+        let record_wire: Vec<u8> = segments
+            .iter()
+            .filter(|(seq, ..)| *seq < tail_start)
+            .flat_map(|(_, payload, _, _)| payload.clone())
+            .collect();
+        assert_eq!(record_wire, hello);
+        let tail_wire: Vec<u8> = segments
+            .iter()
+            .filter(|(seq, ..)| *seq >= tail_start)
+            .flat_map(|(_, payload, _, _)| payload.clone())
+            .collect();
+        assert_eq!(tail_wire, long_tail);
+        assert!(
+            segments
+                .windows(2)
+                .all(|window| window[0].2 & TCP_FLAG_PSH == 0),
+            "PSH stays only on the last emitted piece"
+        );
+        assert_eq!(
+            segments.last().expect("non-empty plan").2 & TCP_FLAG_PSH,
+            TCP_FLAG_PSH
+        );
     }
 
     #[test]
@@ -4066,7 +4279,13 @@ mod tests {
         let cut = hello.len() / 2;
         let flow = key_with_client_port(40_004);
         let mut pipeline = empty_pipeline();
-        seed_reassembly(&mut pipeline, flow, 21, &[&hello[..cut], &hello[cut..]]);
+        seed_reassembly(
+            &mut pipeline,
+            flow,
+            21,
+            &[&hello[..cut], &hello[cut..]],
+            &[0x10, 0x18],
+        );
 
         let fake = adpi_strategies::FakeTlsProfile::with_split(
             adpi_model::DomainName::parse("decoy.example").expect("valid fake domain"),
@@ -4089,13 +4308,18 @@ mod tests {
             .expect("composite plan");
         assert_eq!(plan.fake_packets.len(), 2);
         assert!(plan.fake_packets.iter().all(|fake| fake.impostor));
-        let parts = release_parts(&plan);
+        let parts = release_segments(&plan);
         assert_eq!(parts.len(), 2, "the split step still fragments the record");
         let wire: Vec<u8> = parts
             .iter()
-            .flat_map(|(_, payload)| payload.clone())
+            .flat_map(|(_, payload, _, _)| payload.clone())
             .collect();
         assert_eq!(wire, hello);
+        assert_eq!(
+            parts[0].2, 0x10,
+            "piece flags come from the captured segments"
+        );
+        assert_eq!(parts[1].2, 0x18, "PSH stays on the final piece");
     }
 
     #[test]
