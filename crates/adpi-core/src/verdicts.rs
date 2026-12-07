@@ -176,11 +176,21 @@ pub struct StrategyEvidence {
 
 impl StrategyEvidence {
     /// Учитывает Healthy стратегии.
+    ///
+    /// Свежий Healthy обновляет окно guard'а, но не снимает уже защёлкнутый
+    /// негатив: ban держится до TTL, иначе успех старых потоков после смены
+    /// стирал бы ban и получался flapping.
     pub fn record_healthy(&mut self, now: Duration) {
         self.last_healthy_at = Some(now);
-        self.verdict = Some((Verdict::Healthy, now));
-        self.banned_until = None;
-        self.ban_reason = None;
+        let latched_negative = self
+            .verdict
+            .is_some_and(|(verdict, _)| verdict.is_negative())
+            && self.is_banned(now);
+        if !latched_negative {
+            self.verdict = Some((Verdict::Healthy, now));
+            self.banned_until = None;
+            self.ban_reason = None;
+        }
     }
 
     /// Учитывает негативное свидетельство на порту.
@@ -197,7 +207,11 @@ impl StrategyEvidence {
         let healthy_recent = self
             .last_healthy_at
             .is_some_and(|at| now.saturating_sub(at) < DEFAULT_VERDICT_WINDOW);
-        if self.fail_ports.len() < MIN_FAILED_PORTS || healthy_recent {
+        // Guard смешанных свидетельств не применяется к Throttled: мелкие
+        // успехи не опровергают троттлинг больших потоков.
+        let guarded =
+            healthy_recent && matches!(kind, Verdict::TlsFailing | Verdict::InjectedReset);
+        if self.fail_ports.len() < MIN_FAILED_PORTS || guarded {
             return None;
         }
         self.verdict = Some((kind, now));
@@ -416,8 +430,10 @@ impl AttemptTable {
 pub struct SniEvidence {
     /// Время первого наблюдения.
     pub first_seen: Duration,
-    /// Был injector-RST или alert.
-    pub injector_failure: bool,
+    /// Injector-RST до ServerHello.
+    pub injector_before_hello: bool,
+    /// Fatal certificate-family alert (MITM).
+    pub certificate_failure: bool,
     /// Был ServerHello.
     pub server_hello: bool,
 }
@@ -426,6 +442,7 @@ pub struct SniEvidence {
 #[derive(Debug, Default)]
 pub struct SniTable {
     hosts: HashMap<Ipv4Addr, BTreeMap<DomainName, SniEvidence>>,
+    last_healthy: HashMap<Ipv4Addr, Duration>,
     per_ip_capacity: usize,
 }
 
@@ -441,17 +458,25 @@ impl SniTable {
     pub fn with_limit(per_ip_capacity: usize) -> Self {
         Self {
             hosts: HashMap::new(),
+            last_healthy: HashMap::new(),
             per_ip_capacity,
         }
     }
 
-    /// Обновляет свидетельство хоста: ServerHello или injector-отказ.
+    /// Учитывает Healthy на адресе для guard'а Intercepted.
+    pub fn note_healthy(&mut self, ip: Ipv4Addr, now: Duration) {
+        self.last_healthy.insert(ip, now);
+    }
+
+    /// Обновляет свидетельство хоста: ServerHello, pre-hello injector-RST или
+    /// fatal certificate alert.
     pub fn note(
         &mut self,
         ip: Ipv4Addr,
         host: DomainName,
         server_hello: bool,
-        injector: bool,
+        injector_before_hello: bool,
+        certificate_failure: bool,
         now: Duration,
     ) {
         if !self
@@ -475,21 +500,31 @@ impl SniTable {
         if server_hello {
             entry.server_hello = true;
         }
-        if injector {
-            entry.injector_failure = true;
+        if injector_before_hello && !entry.server_hello {
+            entry.injector_before_hello = true;
+        }
+        if certificate_failure {
+            entry.certificate_failure = true;
         }
     }
 
-    /// Возвращает true, если на адресе ≥4 injector-обломанных хоста без ServerHello.
+    /// Возвращает true, если на адресе ≥4 хоста с injector-признаком.
     #[must_use]
     pub fn intercepted(&self, ip: Ipv4Addr, now: Duration) -> bool {
+        let healthy_recent = self
+            .last_healthy
+            .get(&ip)
+            .is_some_and(|at| now.saturating_sub(*at) < DEFAULT_VERDICT_WINDOW);
+        if healthy_recent {
+            return false;
+        }
         self.hosts.get(&ip).is_some_and(|hosts| {
             hosts
                 .values()
                 .filter(|evidence| {
-                    evidence.injector_failure
-                        && !evidence.server_hello
-                        && now.saturating_sub(evidence.first_seen) < DEFAULT_VERDICT_WINDOW
+                    let failure = evidence.certificate_failure
+                        || (evidence.injector_before_hello && !evidence.server_hello);
+                    failure && now.saturating_sub(evidence.first_seen) < DEFAULT_VERDICT_WINDOW
                 })
                 .count()
                 >= 4
@@ -637,31 +672,153 @@ mod tests {
     }
 
     #[test]
-    fn intercepted_needs_four_injector_hosts_without_server_hello() {
-        let mut table = SniTable::new();
+    fn intercepted_counts_pre_hello_resets_and_fatal_certificate_alerts() {
+        let mut pre_hello = SniTable::new();
         let ip = Ipv4Addr::new(198, 51, 100, 23);
+        for index in 0..4 {
+            pre_hello.note(
+                ip,
+                host(&format!("h{index}.example")),
+                false,
+                true,
+                false,
+                Duration::ZERO,
+            );
+        }
+        assert!(pre_hello.intercepted(ip, Duration::from_secs(1)));
+
+        // MITM: ServerHello + fatal certificate alert на четырёх хостах.
+        let mut forged = SniTable::new();
+        let forged_ip = Ipv4Addr::new(198, 51, 100, 24);
+        for index in 0..4 {
+            forged.note(
+                forged_ip,
+                host(&format!("c{index}.example")),
+                true,
+                false,
+                true,
+                Duration::ZERO,
+            );
+        }
+        assert!(forged.intercepted(forged_ip, Duration::from_secs(1)));
+
+        // Server-origin на четырёх хостах — outage, не перехват.
+        let mut server_only = SniTable::new();
+        let outage_ip = Ipv4Addr::new(198, 51, 100, 25);
+        for index in 0..4 {
+            server_only.note(
+                outage_ip,
+                host(&format!("s{index}.example")),
+                true,
+                false,
+                false,
+                Duration::ZERO,
+            );
+        }
+        assert!(!server_only.intercepted(outage_ip, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_fresh_healthy_on_the_ip_suppresses_intercepted() {
+        let mut table = SniTable::new();
+        let ip = Ipv4Addr::new(198, 51, 100, 26);
         for index in 0..4 {
             table.note(
                 ip,
                 host(&format!("h{index}.example")),
                 false,
                 true,
+                false,
                 Duration::ZERO,
             );
         }
-        assert!(table.intercepted(ip, Duration::from_secs(1)));
-        table.note(ip, host("h4.example"), true, true, Duration::ZERO);
-        assert!(table.intercepted(ip, Duration::from_secs(1)));
-        let mut server_only = SniTable::new();
+        table.note_healthy(ip, Duration::from_secs(1));
+        assert!(!table.intercepted(ip, Duration::from_secs(2)));
+        let later = DEFAULT_VERDICT_WINDOW + Duration::from_secs(1);
         for index in 0..4 {
-            server_only.note(
+            table.note(
                 ip,
-                host(&format!("s{index}.example")),
+                host(&format!("g{index}.example")),
                 false,
+                true,
                 false,
-                Duration::ZERO,
+                later,
             );
         }
-        assert!(!server_only.intercepted(ip, Duration::from_secs(1)));
+        assert!(table.intercepted(ip, later + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_latched_negative_survives_a_fresh_healthy() {
+        let mut ev = StrategyEvidence::default();
+        assert_eq!(
+            ev.record_failure(40_000, Verdict::TlsFailing, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            ev.record_failure(40_001, Verdict::TlsFailing, Duration::from_secs(1)),
+            Some(Verdict::TlsFailing)
+        );
+        ev.record_healthy(Duration::from_secs(2));
+        assert!(ev.is_banned(Duration::from_secs(3)));
+        assert_eq!(
+            ev.verdict,
+            Some((Verdict::TlsFailing, Duration::from_secs(1)))
+        );
+    }
+
+    #[test]
+    fn a_fresh_healthy_does_not_guard_throttled() {
+        let mut ev = StrategyEvidence::default();
+        ev.record_healthy(Duration::ZERO);
+        assert_eq!(
+            ev.record_failure(40_000, Verdict::Throttled, Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            ev.record_failure(40_001, Verdict::Throttled, Duration::from_secs(2)),
+            Some(Verdict::Throttled)
+        );
+    }
+
+    #[test]
+    fn synack_attempts_stay_in_the_tcp_failing_denominator() {
+        let mut table = AttemptTable::new();
+        let ip = Ipv4Addr::new(198, 51, 100, 27);
+        for port in 0..2u16 {
+            let attempt = table
+                .attempt_mut(flow(40_030 + port), ip, Duration::ZERO)
+                .expect("attempt");
+            attempt.observe_syn(30 + u32::from(port), Duration::ZERO);
+            attempt.connect_rst_at = Some(Duration::from_millis(5));
+        }
+        for port in 2..4u16 {
+            let attempt = table
+                .attempt_mut(flow(40_030 + port), ip, Duration::ZERO)
+                .expect("attempt");
+            attempt.observe_syn(30 + u32::from(port), Duration::ZERO);
+            attempt.synack_at = Some(Duration::from_millis(2));
+        }
+        // 2 отказа из 4 попыток: успешные SYN-ACK остаются в знаменателе.
+        assert!(table.tcp_failing(ip, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_negative_is_issued_after_a_healthy_leaves_the_window() {
+        let mut ev = StrategyEvidence::default();
+        ev.record_healthy(Duration::ZERO);
+        let after_window = DEFAULT_VERDICT_WINDOW + Duration::from_secs(1);
+        assert_eq!(
+            ev.record_failure(40_040, Verdict::TlsFailing, after_window),
+            None
+        );
+        assert_eq!(
+            ev.record_failure(
+                40_041,
+                Verdict::TlsFailing,
+                after_window + Duration::from_secs(1)
+            ),
+            Some(Verdict::TlsFailing)
+        );
     }
 }

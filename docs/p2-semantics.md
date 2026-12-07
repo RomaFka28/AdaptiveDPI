@@ -50,6 +50,18 @@ source port. Никогда не выводится из отсутствия б
 Один поток даёт только один тип негативного свидетельства: Throttled и
 TlsFailing взаимоисключающи (первый выданный вердикт фиксируется).
 
+### Guard свежего Healthy
+`TlsFailing` и `InjectedReset` не выдаются, если в скользящем окне 10 мин есть
+Healthy той же стратегии: смешанные свидетельства не должны банить рабочий
+кандидат.
+
+Guard **не снимает уже защёлкнутый негатив** — ban держится до TTL 1 ч, иначе
+успех старых потоков после смены стирал бы ban и получался flapping в рамках
+бюджета.
+
+Guard **не применяется к Throttled**: мелкие clean-close успехи не опровергают
+троттлинг (YouTube: API-мелочь отвечает 200, видео stall на ~16 КБ).
+
 ### TcpFailing
 Считается по `TcpAttempt` и доле от SYN-попыток адреса в окне 10 мин:
 - `TcpAttempt` — исходящий SYN на 4-tuple: `syn_seq`, `syn_count`, `first_syn`,
@@ -58,8 +70,9 @@ TlsFailing взаимоисключающи (первый выданный ве�
   пришёл в пределах TTL попытки.
 - blackhole: `syn_count ≥ 3` с тем же seq или ≥12 с без SYN-ACK.
 - `attempts` — все попытки с `first_syn` в окне (включая ретрансмиссии одного
-  seq как одну попытку). `TcpFailing` = `failures / attempts ≥ 0.5` при
-  `attempts ≥ 4`.
+  seq как одну попытку). Попытка с SYN-ACK **остаётся в знаменателе** как
+  успех и не входит в числитель. `TcpFailing` = `failures / attempts ≥ 0.5`
+  при `attempts ≥ 4`; иначе доля ≈1 и вердикт залипает на любом адресе.
 
 RST после `flow_ttl` без коррелированного SYN не имеет `TcpAttempt` и в
 числитель не входит. `TcpFailing` вычисляется при решении, глушит смену для
@@ -67,10 +80,19 @@ RST после `flow_ttl` без коррелированного SYN не им�
 60 с) остаётся только для отображения и в пороги не входит.
 
 ### Intercepted
-Свойство IP: ≥4 разных хоста в `sni_set` за 10 мин, у каждого
-`injector_failure` (injector-RST или alert) и ни одного `server_hello`.
-`server`-origin на нескольких субдоменах — outage сервера, не перехват.
-При срабатывании обучение доменов на адресе приостанавливается.
+Свойство IP: ≥4 разных хоста в `sni_set` за 10 мин, у каждого один из
+признаков:
+- injector-RST **до** ServerHello;
+- fatal certificate-family alert: `bad_certificate` (42), `unknown_ca` (48),
+  `certificate_expired` (45), `certificate_unknown` (46).
+
+`close_notify` и любой другой alert не считаются. Post-hello injector-RST с
+данными — это `InjectedReset`/`Throttled`, не `Intercepted`: смена стратегии
+там осмысленна. `server`-origin на нескольких субдоменах — outage сервера.
+
+Guard: `Intercepted` не выдаётся, если на IP есть свежий Healthy (окно 10 мин)
+хотя бы по одному `(хост, стратегия)`. Иначе четыре заблокированных хоста на
+CDN-адресе заморозят обучение там, где смена стратегии и есть лекарство.
 
 ## Модель данных P2
 
@@ -79,15 +101,19 @@ RST после `flow_ttl` без коррелированного SYN не им�
   10 мин и после SYN-ACK/RST **не удаляется** (нужна как знаменатель), только
   помечается завершённой; вытеснение — сначала завершённые, затем старейшие.
   Лимиты: ≤128 на IP, ≤8192 глобально (≈0.5 МиБ).
-- `SniEvidence`: хост → `{first_seen, injector_failure, server_hello}`;
-  ≤8 хостов на IP, TTL 10 мин (≈1.3 МиБ на 4096 IP).
+- `SniEvidence`: хост → `{first_seen, injector_before_hello,
+  certificate_failure, server_hello}`; ≤8 хостов на IP, TTL 10 мин
+  (≈1.3 МиБ на 4096 IP). Плюс `last_healthy_at` на IP для guard'а
+  `Intercepted`.
 
 ### Per-endpoint `(хост, IP)`
 - `ConnEvidence` **на поток**, ключ — FlowKey: `strategy` (зафиксирована на
   Hello), `src_port`, `synack_seen`, `server_hello`, `bytes`, `packets`,
   `client_payload`, `alert`, `rst_origin`, `verdict`, `issued_at`, `last_seen`.
-  ≤8 потоков на endpoint, TTL 10 мин после `last_seen`. Старый поток после
-  смены стратегии продолжает атрибутироваться своей стратегии.
+  `ConnTable` — map FlowKey → evidence, ≤8 потоков на endpoint, TTL 10 мин
+  после `last_seen`. Старый поток после смены стратегии продолжает
+  атрибутироваться своей стратегии. Вытесненный поток поздние события
+  отбрасывает (только `detect.*`), в чужой слот не пишет.
 - `StrategyEvidence`: `last_healthy_at`, `fail_ports` (≤4 записей
   `port → last_fail_at`, скользящее окно 10 мин), `last_fail_kind`,
   `verdict`, `banned_until`, `ban_reason`. Счётчики не тумблерные: хранятся
