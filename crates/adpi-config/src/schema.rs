@@ -352,6 +352,16 @@ fn default_max_probes_per_domain_per_hour() -> u32 {
     12
 }
 
+/// Default bound for a passive-failover handshake outcome.
+fn default_passive_failover_timeout_secs() -> u32 {
+    10
+}
+
+/// True for the default timeout, so an untouched config keeps rollback-safe.
+fn is_default_passive_failover_timeout(value: &u32) -> bool {
+    *value == default_passive_failover_timeout_secs()
+}
+
 /// Operational limits and service policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -370,6 +380,19 @@ pub struct LimitsConfig {
     /// snapshots so a rollback to an older build keeps parsing.
     #[serde(default, skip_serializing_if = "is_false")]
     pub passive_failover: bool,
+    /// Upper bound, in seconds, for a passive-failover handshake outcome.
+    ///
+    /// Only meaningful with `passive_failover`: an observed TLS handshake that
+    /// stays silent longer than this records Timeout instead of waiting for
+    /// `flow_ttl` (120 s by default), so a black-holed handshake can trip the
+    /// breaker on a practical timescale. The value is ignored when the flag is
+    /// off. A genuinely slow server above the timeout is counted as a failure,
+    /// which is why the knob is opt-in and bounded to 1..=120 s. Default 10.
+    #[serde(
+        default = "default_passive_failover_timeout_secs",
+        skip_serializing_if = "is_default_passive_failover_timeout"
+    )]
+    pub passive_failover_timeout_secs: u32,
     /// Update source and mode.
     pub updates: UpdatePolicy,
     /// Maximum strategy switches per domain per hour.
@@ -399,6 +422,7 @@ impl Default for LimitsConfig {
             start_mode: StartMode::Demand,
             auto_switch: false,
             passive_failover: false,
+            passive_failover_timeout_secs: default_passive_failover_timeout_secs(),
             updates: UpdatePolicy::default(),
             max_switches_per_domain_per_hour: 6,
             max_probes_per_domain_per_hour: default_max_probes_per_domain_per_hour(),

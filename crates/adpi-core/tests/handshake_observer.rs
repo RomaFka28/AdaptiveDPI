@@ -111,11 +111,25 @@ fn build(
     strategies: Vec<Strategy>,
     ttl: Duration,
 ) -> (ObserverPipeline, FakeMetrics, Rc<RefCell<ObservationLog>>) {
+    build_with_timeout(clock, packets, strategies, ttl, None)
+}
+
+fn build_with_timeout(
+    clock: &FakeClock,
+    packets: impl IntoIterator<Item = PacketRecord>,
+    strategies: Vec<Strategy>,
+    ttl: Duration,
+    timeout: Option<Duration>,
+) -> (ObserverPipeline, FakeMetrics, Rc<RefCell<ObservationLog>>) {
     let strategy = strategies.first().expect("a strategy").id.clone();
     let log = Rc::new(RefCell::new(ObservationLog::default()));
     let metrics = FakeMetrics::new();
+    let config = PipelineConfig {
+        handshake_outcome_timeout: timeout,
+        ..config(strategies, ttl)
+    };
     let pipeline = Pipeline::new(
-        config(strategies, ttl),
+        config,
         FakePacketSource::new(packets),
         FakePacketSink::new(),
         clock.clone(),
@@ -508,6 +522,69 @@ fn server_hello_after_the_pin_ttl_is_ignored_and_the_pin_times_out() {
     );
     assert_eq!(metrics.counter(HANDSHAKE_SUCCESS_METRIC), 0);
     assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 1);
+}
+
+#[test]
+fn a_short_outcome_bound_still_accepts_a_server_hello_before_the_deadline() {
+    let clock = FakeClock::new();
+    let timeout = Duration::from_secs(3);
+    let (mut pipeline, metrics, log) = build_with_timeout(
+        &clock,
+        [
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+            inbound_server_hello(),
+        ],
+        vec![tls_split()],
+        Duration::from_secs(120),
+        Some(timeout),
+    );
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    clock.advance(Duration::from_secs(2));
+    pipeline.run_next().expect("ServerHello");
+
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Success],
+        "a ServerHello before the shorter bound is still a success"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_SUCCESS_METRIC), 1);
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 0);
+
+    clock.advance(timeout);
+    pipeline.prune_pending_handshakes();
+    assert_eq!(
+        outcomes(&log),
+        vec![HandshakeOutcome::Success],
+        "the success released the pin, so no Timeout can follow"
+    );
+}
+
+#[test]
+fn without_the_opt_in_a_silent_handshake_stays_pending() {
+    let clock = FakeClock::new();
+    let (mut pipeline, metrics, log) = build(
+        &clock,
+        [
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            client_hello(1),
+        ],
+        vec![tls_split()],
+        Duration::from_secs(120),
+    );
+
+    pipeline.run_next().expect("SYN");
+    pipeline.run_next().expect("ClientHello");
+    clock.advance(Duration::from_secs(5));
+    pipeline.prune_pending_handshakes();
+
+    assert!(
+        outcomes(&log).is_empty(),
+        "without the opt-in the pin waits for flow_ttl, not for 5 s"
+    );
+    assert_eq!(metrics.counter(HANDSHAKE_FAILURE_METRIC), 0);
 }
 
 #[test]

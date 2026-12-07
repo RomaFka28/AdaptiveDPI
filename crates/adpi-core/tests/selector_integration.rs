@@ -15,7 +15,7 @@ use adpi_core::selection::{SelectionPolicy, SelectorController};
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
 use adpi_core::{
     BreakerConfig, CircuitBreaker, Clock, Controller, FlowProbeOwnership, HandshakeOutcome,
-    ProbeOutcome, SelectionRuntime, SwitchReason,
+    ProbeOutcome, SelectionRuntime, SwitchReason, HANDSHAKE_FAILURE_METRIC,
 };
 use adpi_model::{Decision, DomainName, PacketAddr, PacketRecord, StrategyId};
 use adpi_packet::{
@@ -2527,6 +2527,102 @@ fn domain_probe_timeout_after_pin_release_does_not_count_globally() {
         "a domain probe must not count as global degradation after pin release"
     );
     assert!(controller.global_breaker().state().is_closed());
+}
+
+#[test]
+fn passive_failover_times_out_silent_handshakes_and_fails_over() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let clock = SharedClock::new();
+    let metrics = FakeMetrics::new();
+    let timeout = Duration::from_secs(3);
+    let current = StrategyId::new("a");
+    let candidate = StrategyId::new("b");
+    let policy = SelectionPolicy {
+        passive_failover: true,
+        ..SelectionPolicy::default()
+    };
+    let syn = |port: u16| {
+        with_source_port(
+            generate::tcp_packet(generate::HTTPS_PORT, 0, TCP_FLAG_SYN, b""),
+            port,
+        )
+    };
+    let hello =
+        |port: u16| with_source_port(generate::tls_client_hello(generate::ALLOWED_HOST, 1), port);
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            flow_ttl: Duration::from_secs(120),
+            handshake_outcome_timeout: Some(timeout),
+            strategies: vec![
+                Strategy::tls_record_split(current.clone(), 5).unwrap(),
+                Strategy::tls_record_split(candidate.clone(), 5).unwrap(),
+            ]
+            .into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new([
+            syn(51_731),
+            hello(51_731),
+            syn(51_732),
+            hello(51_732),
+            syn(51_733),
+            hello(51_733),
+            syn(51_734),
+            hello(51_734),
+        ]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        policy,
+        candidates(&domain, &["a", "b"]),
+    ));
+
+    for round in 1..=3_u64 {
+        pipeline.run_next().expect("SYN");
+        pipeline.run_next().expect("ClientHello");
+        clock.advance_ms(3_000);
+        pipeline.prune_pending_handshakes();
+        assert_eq!(
+            metrics.counter(HANDSHAKE_FAILURE_METRIC),
+            round,
+            "each silent flow records exactly one Timeout"
+        );
+    }
+    let state = pipeline
+        .controller()
+        .domain_state(&domain)
+        .expect("domain state");
+    assert_eq!(
+        state.breaker(&current).expect("breaker").state(),
+        CircuitBreaker::Open(Duration::from_secs(69)),
+        "three bounded Timeouts open the current strategy's breaker"
+    );
+    assert_eq!(state.current(), Some(&current));
+
+    pipeline.run_next().expect("fourth SYN");
+    pipeline.run_next().expect("fourth ClientHello");
+    let state = pipeline
+        .controller()
+        .domain_state(&domain)
+        .expect("domain state");
+    assert_eq!(
+        state.current(),
+        Some(&candidate),
+        "the next flow fails over instead of staying on the open strategy"
+    );
+    assert_eq!(state.switches(), 1);
+    assert_eq!(
+        state.last_switch_reason(),
+        Some(SwitchReason::BreakerFailover)
+    );
+    assert_eq!(
+        metrics.counter(HANDSHAKE_FAILURE_METRIC),
+        3,
+        "the fourth flow has not timed out yet"
+    );
 }
 
 #[test]

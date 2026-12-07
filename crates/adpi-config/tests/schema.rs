@@ -169,6 +169,10 @@ fn default_service_config_is_safe() {
         !service.limits.passive_failover,
         "failover is opt-in and off by default"
     );
+    assert_eq!(
+        service.limits.passive_failover_timeout_secs, 10,
+        "the outcome bound defaults to 10 s even while the opt-in is off"
+    );
     assert_eq!(service.limits.max_probes_per_domain_per_hour, 12);
     assert_eq!(
         service.limits.max_data_packets, 0,
@@ -194,6 +198,7 @@ fn default_service_config_is_safe() {
     assert_eq!(parsed.limits.start_mode, StartMode::Demand);
     assert!(!parsed.limits.auto_switch);
     assert!(!parsed.limits.passive_failover);
+    assert_eq!(parsed.limits.passive_failover_timeout_secs, 10);
     assert_eq!(parsed.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(parsed.limits.updates.source, UpdateSource::GitHubReleases);
     assert!(parsed.filter.ipv4);
@@ -863,19 +868,28 @@ fn passive_failover_defaults_off_and_round_trips() {
         !bundle.service.limits.passive_failover,
         "an absent key must default to off"
     );
+    assert_eq!(
+        bundle.service.limits.passive_failover_timeout_secs, 10,
+        "an absent timeout key must default to 10 s"
+    );
 
     let service = SERVICE.replace(
         "auto_switch = false",
-        "auto_switch = false\npassive_failover = true",
+        "auto_switch = false\npassive_failover = true\npassive_failover_timeout_secs = 30",
     );
     let bundle = bundle_with_service(&service);
     assert!(bundle.service.limits.passive_failover);
+    assert_eq!(bundle.service.limits.passive_failover_timeout_secs, 30);
     validate_bundle(&bundle).expect("passive failover is independent of the auto_switch gate");
 
     let text = toml::to_string(&bundle.service).expect("service serializes");
     assert!(
         text.contains("passive_failover = true"),
         "an operator-enabled opt-in must survive a snapshot: {text}"
+    );
+    assert!(
+        text.contains("passive_failover_timeout_secs = 30"),
+        "a non-default outcome bound must survive a snapshot: {text}"
     );
     let parsed: adpi_config::ServiceConfig =
         toml::from_str(&text).expect("an enabled document round-trips");
@@ -889,9 +903,37 @@ fn passive_failover_defaults_off_and_round_trips() {
         !text.contains("passive_failover"),
         "an off switch must not break rollback to a build that predates it: {text}"
     );
+    assert!(
+        !text.contains("passive_failover_timeout_secs"),
+        "the default bound is omitted too, so rollback keeps parsing: {text}"
+    );
     let parsed: adpi_config::ServiceConfig =
         toml::from_str(&text).expect("a persisted default document round-trips");
     assert_eq!(parsed, default);
+}
+
+#[test]
+fn passive_failover_timeout_is_bounded() {
+    for (value, accepted) in [(0_u32, false), (1, true), (120, true), (121, false)] {
+        let service = SERVICE.replace(
+            "auto_switch = false",
+            &format!("auto_switch = false\npassive_failover = true\npassive_failover_timeout_secs = {value}"),
+        );
+        let bundle = bundle_with_service(&service);
+        if accepted {
+            validate_bundle(&bundle).unwrap_or_else(|error| {
+                panic!("{value} s must be accepted, got {error}");
+            });
+            assert_eq!(bundle.service.limits.passive_failover_timeout_secs, value);
+        } else {
+            let error = validate_bundle(&bundle).expect_err("out-of-range timeout is rejected");
+            assert_issue(
+                &error,
+                ValidationCode::ThresholdOutOfRange,
+                "service.limits.passive_failover_timeout_secs",
+            );
+        }
+    }
 }
 
 #[test]
@@ -911,6 +953,7 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     assert_eq!(service.limits.start_mode, StartMode::Demand);
     assert!(!service.limits.auto_switch);
     assert!(!service.limits.passive_failover);
+    assert_eq!(service.limits.passive_failover_timeout_secs, 10);
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);
     assert!(service.filter.ipv4);

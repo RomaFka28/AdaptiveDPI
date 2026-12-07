@@ -70,6 +70,9 @@ auto_switch = false
 # кандидату из правила вместо direct. Без проб и сравнения оценок; смену
 # ограничивают max_switches_per_domain_per_hour и cooldown breaker'а.
 # passive_failover = false
+# Верхняя граница ожидания handshake в этом режиме (1..120 с, по умолчанию 10):
+# молчащий TLS-handshake получает Timeout раньше flow_ttl и открывает breaker.
+# passive_failover_timeout_secs = 10
 max_switches_per_domain_per_hour = 6
 max_probes_per_domain_per_hour = 12
 min_dwell_seconds = 60

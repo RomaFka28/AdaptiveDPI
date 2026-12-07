@@ -120,8 +120,8 @@ use adpi_core::selection::{
 };
 use adpi_core::{
     BreakerConfig, Clock, Metrics, PacketSink, PacketSource, Pipeline, PipelineConfig,
-    PipelineError, PipelineStep, QuicPipelineConfig, DEFAULT_MAX_SWITCHES_PER_HOUR,
-    DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
+    PipelineError, PipelineStep, QuicPipelineConfig, DEFAULT_FLOW_TTL,
+    DEFAULT_MAX_SWITCHES_PER_HOUR, DEFAULT_MIN_DWELL, MAX_PROBES_PER_DOMAIN_PER_HOUR,
 };
 use adpi_model::{DomainName, Ipv4Cidr, StrategyId};
 use adpi_strategies::{
@@ -1730,6 +1730,16 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // change semantics.
             handshake_budget: Duration::from_micros(service.limits.handshake_budget_micros),
             max_data_packets: service.limits.max_data_packets,
+            // Only the passive path shortens the observed-handshake threshold:
+            // with the flag off the pipeline keeps flow_ttl and its previous
+            // Timeout timing unchanged.
+            handshake_outcome_timeout: service
+                .limits
+                .passive_failover
+                .then(|| {
+                    Duration::from_secs(u64::from(service.limits.passive_failover_timeout_secs))
+                })
+                .map(|timeout| timeout.min(DEFAULT_FLOW_TTL)),
             strategies: strategies.into(),
             // Both the startup pipeline and the hot-reload path consume only
             // policy.pipeline, so the opt-in settings must live here too. The

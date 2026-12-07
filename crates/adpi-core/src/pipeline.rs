@@ -1258,19 +1258,40 @@ where
         self.reap_expired_handshakes(now, true);
     }
 
+    /// Возвращает порог ожидания наблюдаемого TLS-handshake.
+    ///
+    /// Opt-in `handshake_outcome_timeout` сокращает его для passive failover:
+    /// black-hole handshake получает Timeout раньше `flow_ttl` и открывает
+    /// breaker на практическом масштабе времени. HTTP pins и pin release
+    /// остаются на `flow_ttl`; capacity sweep проходит через тот же reap и
+    /// применяет сокращённый порог только к наблюдаемым pin'ам. Значение
+    /// уже ограничено `flow_ttl` в sanitized, поэтому здесь достаточно
+    /// fallback на flow_ttl.
+    fn observed_handshake_ttl(&self) -> Duration {
+        self.config
+            .handshake_outcome_timeout
+            .unwrap_or(self.config.flow_ttl)
+    }
+
     /// Завершает истёкшие pins; наблюдаемые handshake получают Timeout.
     ///
     /// Фоновый проход ограничен наблюдаемыми TLS-pin'ами: HTTP pin
     /// освобождается явным prune, полным sweep при исчерпании handshake
     /// capacity или новым SYN. Иначе фоновая проверка забирала бы stale
     /// HTTP-pin раньше reset_reused_flow и теряла бы `pipeline.flow_reuse`.
+    ///
+    /// Порог для наблюдаемого TLS-pin — эффективный observation timeout, для
+    /// остальных записей — `flow_ttl`. Сокращается только пассивный путь:
+    /// без opt-in оба значения совпадают.
     fn reap_expired_handshakes(&mut self, now: Duration, observed_only: bool) {
         let ttl = self.config.flow_ttl;
+        let observed_ttl = self.observed_handshake_ttl();
         let expired: Vec<FlowKey> = self
             .pending_handshakes
             .iter()
             .filter(|(_, pending)| {
-                (!observed_only || pending.observes) && pending.is_stale(now, ttl)
+                let effective = if pending.observes { observed_ttl } else { ttl };
+                (!observed_only || pending.observes) && pending.is_stale(now, effective)
             })
             .map(|(flow, _)| *flow)
             .collect();
@@ -1350,7 +1371,7 @@ where
         let Some(pending) = self.pending_handshakes.remove(&flow) else {
             return;
         };
-        let outcome = if pending.is_stale(now, self.config.flow_ttl) {
+        let outcome = if pending.is_stale(now, self.observed_handshake_ttl()) {
             HandshakeOutcome::Timeout
         } else {
             outcome

@@ -1808,6 +1808,7 @@ fn runtime_policy_maps_limits_into_the_selector_and_budget() {
 start_mode = "demand"
 auto_switch = false
 passive_failover = true
+passive_failover_timeout_secs = 3
 updates = { mode = "disabled", source = "github_releases" }
 max_switches_per_domain_per_hour = 2
 min_dwell_seconds = 7
@@ -1823,11 +1824,25 @@ handshake_budget_micros = 900
         "the opt-in must be threaded from service.limits into the selector policy"
     );
     assert_eq!(
+        policy.pipeline.handshake_outcome_timeout,
+        Some(Duration::from_secs(3)),
+        "the passive outcome bound must be threaded into the pipeline"
+    );
+    assert_eq!(
         policy.selection.min_dwell,
         Duration::from_secs(60),
         "selection_policy clamps the unsafe 7 s dwell to the 60 s safety floor"
     );
     assert_eq!(policy.pipeline.handshake_budget, Duration::from_micros(900));
+
+    let service_off = service.replace("passive_failover = true", "passive_failover = false");
+    let bundle_off =
+        ConfigBundle::from_toml_strs(&service_off, DOMAINS, STRATEGIES).expect("bundle parses");
+    let policy_off = build_runtime_policy(&bundle_off).expect("policy builds");
+    assert_eq!(
+        policy_off.pipeline.handshake_outcome_timeout, None,
+        "with the flag off the pipeline keeps flow_ttl and the previous Timeout timing"
+    );
 }
 
 #[test]

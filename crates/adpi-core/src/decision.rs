@@ -187,6 +187,18 @@ pub struct PipelineConfig {
     /// shipped configuration. Some(..) enables only the narrow outbound UDP/443
     /// Initial branch; the TCP path is unchanged.
     pub quic: Option<QuicPipelineConfig>,
+    /// Opt-in upper bound for an observed TLS handshake outcome.
+    ///
+    /// Some(..) shortens the staleness threshold for observed TLS pins only:
+    /// such a pin is anchored at its first ClientHello, so a black-holed
+    /// handshake records Timeout and releases the pin after this bound instead
+    /// of waiting for `flow_ttl`. HTTP pins and pin release keep using
+    /// `flow_ttl`; a capacity sweep that reaps an observed pin applies the
+    /// same shorter bound. After the Timeout the flow is marked
+    /// direct and a later packet re-decides from scratch; a genuinely slow
+    /// server above the timeout is counted as a failure, which is why the knob
+    /// is opt-in and clamped to `flow_ttl`. None keeps the previous behaviour.
+    pub handshake_outcome_timeout: Option<Duration>,
 }
 
 impl Default for PipelineConfig {
@@ -199,6 +211,7 @@ impl Default for PipelineConfig {
             max_data_packets: 0,
             strategies: vec![Strategy::direct()].into(),
             quic: None,
+            handshake_outcome_timeout: None,
         }
     }
 }
@@ -228,6 +241,12 @@ impl PipelineConfig {
         self.handshake_capacity = self.handshake_capacity.min(MAX_HANDSHAKE_CAPACITY);
         self.max_data_packets = self.max_data_packets.min(MAX_DATA_PACKETS);
         self.flow_ttl = self.flow_ttl.max(MIN_FLOW_TTL);
+        // The shortened outcome bound may only tighten the pin lifetime, never
+        // extend it or collapse to zero: both would change the documented
+        // flow_ttl contract for a config that bypassed validation.
+        self.handshake_outcome_timeout = self
+            .handshake_outcome_timeout
+            .map(|timeout| timeout.max(MIN_FLOW_TTL).min(self.flow_ttl));
         self
     }
 }

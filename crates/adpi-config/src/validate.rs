@@ -257,6 +257,15 @@ fn validate_service(bundle: &ConfigBundle, issues: &mut Vec<ValidationIssue>) {
             "automatic strategy switching is enabled only by an explicit admin 'auto-switch enable' command, never by configuration",
         );
     }
+    if !(1..=120).contains(&limits.passive_failover_timeout_secs) {
+        push_threshold(
+            issues,
+            "service.limits.passive_failover_timeout_secs",
+            limits.passive_failover_timeout_secs,
+            1,
+            120,
+        );
+    }
     if limits.updates.mode != UpdateMode::Automatic
         || limits.updates.source != UpdateSource::GitHubReleases
     {
