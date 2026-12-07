@@ -56,7 +56,8 @@ use adpi_packet::{
     tls::{
         client_hello_record_len, extract_sni_from_partial_handshake, TLS_CONTENT_TYPE_HANDSHAKE,
     },
-    PacketView, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
+    PacketView, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
+    TCP_MIN_HEADER_LEN,
 };
 use adpi_strategies::{
     mss::limit_plan, quic_fake, voice_fake, OutPacket, OutPacketKind, Strategy, StrategyProfile,
@@ -69,6 +70,7 @@ use crate::classify::{
 use crate::decision::MIN_FLOW_TTL;
 pub use crate::decision::{PipelineConfig, PipelineStep};
 use crate::flow_table::{FlowEntry, FlowTable, FlowTableConfig, FlowUpdate};
+use crate::health::{HealthLedger, TcpObservation};
 use crate::metric_names::{
     CounterId, ADAPTER_FAIL_OPEN_METRIC, HANDSHAKE_FAILURE_METRIC, HANDSHAKE_LATENCY_METRIC,
     HANDSHAKE_SUCCESS_METRIC,
@@ -878,6 +880,8 @@ pub struct Pipeline<Source, Sink, Time, Counters, Resolver, Policy> {
     resolver: Resolver,
     controller: Policy,
     flows: FlowTable,
+    /// Bounded пассивный ledger наблюдений; решения не принимает.
+    health: HealthLedger,
     direct_flows: HashMap<FlowKey, DirectFlow>,
     pending_handshakes: HashMap<FlowKey, PendingHandshake>,
     /// Exact strategy profile captured for each active flow pin.
@@ -965,6 +969,7 @@ where
             resolver,
             controller: DirectController,
             flows,
+            health: HealthLedger::new(),
             direct_flows: HashMap::new(),
             pending_handshakes: HashMap::new(),
             pinned_strategies: HashMap::new(),
@@ -1023,6 +1028,7 @@ where
             resolver: self.resolver,
             controller,
             flows: self.flows,
+            health: self.health,
             direct_flows: self.direct_flows,
             pending_handshakes: self.pending_handshakes,
             pinned_strategies: self.pinned_strategies,
@@ -1135,6 +1141,9 @@ where
     pub fn shutdown(&mut self) {
         self.shutdown = true;
         self.release_all_pins();
+        if let Some(now) = self.clock_now() {
+            let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
+        }
     }
 
     /// Бросает FIFO доставки и учитывает её в `pipeline.delivery.dropped`.
@@ -1174,6 +1183,12 @@ where
     #[must_use]
     pub const fn controller(&self) -> &Policy {
         &self.controller
+    }
+
+    /// Возвращает пассивный ledger для тестов и диагностики.
+    #[must_use]
+    pub const fn health(&self) -> &HealthLedger {
+        &self.health
     }
 
     /// Возвращает controller для обновления кандидатов и диагностики.
@@ -1245,6 +1260,7 @@ where
         self.flush_expired_held(now);
         self.prune_segmented_client_hellos(now);
         self.reap_expired_handshakes(now, observed_only);
+        let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
     }
 
     /// Проводит timeout-проверку не чаще `min(flow_ttl, 1 s)`.
@@ -1347,6 +1363,27 @@ where
                 pending.probe_ownership,
             );
         }));
+        match outcome {
+            HandshakeOutcome::Timeout => {
+                self.observe_health(
+                    TcpObservation::Timeout {
+                        flow,
+                        key: pending.key.clone(),
+                    },
+                    now,
+                );
+            }
+            HandshakeOutcome::Retransmit => {
+                self.observe_health(
+                    TcpObservation::Retransmit {
+                        flow,
+                        key: pending.key.clone(),
+                    },
+                    now,
+                );
+            }
+            HandshakeOutcome::Success | HandshakeOutcome::Reset => {}
+        }
         if outcome.is_failure() {
             // Повторная ретрансмиссия после зафиксированного отказа не должна
             // снова классифицироваться и мутировать уже сломанный handshake.
@@ -1452,6 +1489,11 @@ where
         let Some(held) = state.held else {
             return false;
         };
+        if !held.payload.is_empty() {
+            // Вытолкнутый в FIFO payload уже уйдёт на провод, поэтому RST
+            // после него — не отказ в connect.
+            self.flows.mark_payload_seen(flow);
+        }
         self.enqueue_held(held, false, None);
         true
     }
@@ -1467,6 +1509,9 @@ where
         let Some(held) = state.held else {
             return false;
         };
+        if !held.payload.is_empty() {
+            self.flows.mark_payload_seen(flow);
+        }
         self.enqueue_held(held, true, Some(reason));
         true
     }
@@ -2186,10 +2231,60 @@ where
             let evidence = inbound_evidence(&view);
             let flow = view.flow_key().reversed();
             let mss = view.tcp_mss();
+            let ttl = view.ipv4().ttl;
+            let flags = view.tcp().map_or(0, |tcp| tcp.header.flags);
+            let payload_bytes = view.tcp().map_or(0, |tcp| tcp.payload.len());
+            let alert = view.tcp().is_some_and(|tcp| is_tls_alert(tcp.payload));
+            let relevant_port = matches!(
+                view.tcp().map(|tcp| tcp.header.src_port),
+                Some(HTTP_PORT | TLS_PORT)
+            );
+            let established = self
+                .flows
+                .lookup(&flow, started)
+                .is_some_and(|entry| entry.has_payload());
             let result = self.forward(packet);
             self.maybe_reap_handshakes(started);
             if let Some(mss) = mss {
                 self.observe_inbound_mss(&flow, mss, started);
+            }
+            if relevant_port {
+                if flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST | TCP_FLAG_FIN)
+                    == (TCP_FLAG_SYN | TCP_FLAG_ACK)
+                {
+                    self.observe_health(TcpObservation::SynAck { flow, ttl }, started);
+                }
+                if let Some(evidence) = evidence {
+                    let observation = match evidence {
+                        InboundEvidence::Reset => {
+                            let had_hello = catch_unwind(AssertUnwindSafe(|| {
+                                self.health.has_hello(flow, started)
+                            }))
+                            .unwrap_or(false);
+                            if had_hello {
+                                TcpObservation::Reset { flow, ttl }
+                            } else if established {
+                                TcpObservation::RstUnclassified { flow }
+                            } else {
+                                TcpObservation::ConnectReset { flow, ttl }
+                            }
+                        }
+                        InboundEvidence::ServerHello => TcpObservation::ServerHello { flow, ttl },
+                    };
+                    self.observe_health(observation, started);
+                }
+                if alert {
+                    self.observe_health(TcpObservation::Alert { flow, ttl }, started);
+                }
+                if payload_bytes > 0 {
+                    self.observe_health(
+                        TcpObservation::AppBytes {
+                            flow,
+                            bytes: payload_bytes,
+                        },
+                        started,
+                    );
+                }
             }
             if let Some(evidence) = evidence {
                 self.record_inbound_evidence(flow, evidence, started);
@@ -2211,6 +2306,24 @@ where
             None => return self.forward(packet),
         };
         let payload = tcp.payload;
+        if tcp.header.is_syn() {
+            // Сбрасываем привязку ledger до любой ветки, включая interrupt_hold.
+            self.observe_health(
+                TcpObservation::Syn {
+                    flow: key,
+                    seq: tcp.header.seq,
+                },
+                started,
+            );
+        }
+        if self
+            .pending_handshakes
+            .get(&key)
+            .is_some_and(|pending| pending.observes)
+            && tcp.header.flags & (TCP_FLAG_FIN | TCP_FLAG_RST) != 0
+        {
+            self.observe_health(TcpObservation::ClientAbort { flow: key }, started);
+        }
         // B9/B13: удержанный поток не классифицируется. Контрольный флаг или
         // истёкший дедлайн сначала выталкивают удержание в FIFO.
         if self.flow_is_holding(&key) {
@@ -2738,6 +2851,16 @@ where
             self.controller.flow_probe_ownership(&key)
         }))
         .unwrap_or_default();
+        if key.dst_port == TLS_PORT {
+            self.observe_health(
+                TcpObservation::Hello {
+                    flow: key,
+                    key: rule_key.clone(),
+                    strategy: strategy_id.clone(),
+                },
+                started,
+            );
+        }
         self.pending_handshakes.insert(
             key,
             PendingHandshake::new(
@@ -3331,6 +3454,20 @@ where
         let _ = catch_unwind(AssertUnwindSafe(|| self.metrics.increment(metric, delta)));
     }
 
+    /// Записывает пассивное наблюдение в ledger и счётчики `detect.*`.
+    ///
+    /// Паника ledger'а не влияет на обработку пакета: сбой наблюдения не
+    /// является сбоем доставки. Байты приложения считаются только per endpoint
+    /// в ledger, поэтому глобальный счётчик для них не растёт.
+    fn observe_health(&mut self, observation: TcpObservation, now: Duration) {
+        if let Some(name) = observation.counter_name() {
+            self.increment(name, observation.counter_delta());
+        }
+        let _ = catch_unwind(AssertUnwindSafe(move || {
+            self.health.observe(observation, now);
+        }));
+    }
+
     /// Горячий путь: счётчик по идентификатору, без поиска по строке.
     ///
     /// Политика catch_unwind та же, что у [`Self::increment`]: паника sink'а
@@ -3531,6 +3668,30 @@ fn inbound_evidence(packet: &PacketView<'_>) -> Option<InboundEvidence> {
         return Some(InboundEvidence::Reset);
     }
     looks_like_server_hello(tcp.payload).then_some(InboundEvidence::ServerHello)
+}
+
+/// Возвращает true для начала открытого TLS alert.
+///
+/// Читается только префикс записи: тип содержимого 21, major-версия 3,
+/// minor-версия не выше 4 (TLS 1.3 использует запись 3,3), корректная длина
+/// тела 2 и уровень alert 1 или 2. Зашифрованный alert после ServerHello
+/// сюда не попадает, и это ожидаемо.
+fn is_tls_alert(payload: &[u8]) -> bool {
+    const TLS_CONTENT_TYPE_ALERT: u8 = 21;
+    const TLS_ALERT_BODY_LEN: usize = 2;
+    const TLS_HEADER_LEN: usize = 5;
+    if payload.len() < TLS_HEADER_LEN + TLS_ALERT_BODY_LEN
+        || payload[0] != TLS_CONTENT_TYPE_ALERT
+        || payload[1] != 3
+        || payload[2] > 4
+    {
+        return false;
+    }
+    let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+    if record_len != TLS_ALERT_BODY_LEN || payload.len() < TLS_HEADER_LEN + record_len {
+        return false;
+    }
+    matches!(payload[TLS_HEADER_LEN], 1 | 2)
 }
 
 /// Проверяет начало TLS-записи с handshake-сообщением ServerHello.
@@ -3926,6 +4087,20 @@ mod tests {
             .tcp_payload()
             .expect("output has a payload")
             .len()
+    }
+
+    fn inbound_packet(client_port: u16, server_port: u16, seq: u32, flags: u8) -> PacketRecord {
+        let packet = generate::tcp_packet(server_port, seq, flags, b"");
+        let mut bytes = packet.bytes().to_vec();
+        bytes[20..22].copy_from_slice(&server_port.to_be_bytes());
+        bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
+        let source = bytes[12..16].to_vec();
+        let destination = bytes[16..20].to_vec();
+        bytes[12..16].copy_from_slice(&destination);
+        bytes[16..20].copy_from_slice(&source);
+        fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+        PacketRecord::new(bytes, PacketAddr::inbound())
     }
 
     fn key_with_client_port(port: u16) -> FlowKey {
@@ -5401,5 +5576,304 @@ mod tests {
         assert_eq!(metrics.counter(METRIC_FAIL_OPEN_POLICY_PANIC), 1);
         assert_eq!(metrics.counter(METRIC_FAIL_OPEN_FAILED), 1);
         assert_eq!(metrics.counter(METRIC_SINK_ERRORS), 1);
+    }
+
+    #[test]
+    fn tls_alert_detection_requires_a_complete_alert_record() {
+        assert!(is_tls_alert(&[21, 3, 3, 0, 2, 2, 40]));
+        assert!(is_tls_alert(&[21, 3, 4, 0, 2, 2, 40]));
+        assert!(!is_tls_alert(&[21, 3]));
+        assert!(!is_tls_alert(&[21, 3, 3, 0, 2, 2]));
+        assert!(!is_tls_alert(&[22, 3, 3, 0, 2, 2, 40]));
+        assert!(!is_tls_alert(&[21, 3, 3, 0, 4, 2, 40, 0]));
+        assert!(!is_tls_alert(&[21, 3, 9, 0, 2, 2, 40]));
+    }
+
+    #[test]
+    fn outbound_fin_while_pending_records_a_client_abort() {
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
+        let flow = key_with_client_port(41_000);
+        pipeline.pending_handshakes.insert(
+            flow,
+            PendingHandshake::new(
+                Duration::ZERO,
+                crate::RuleKey::domain(
+                    adpi_model::DomainName::parse("x.com").expect("valid domain"),
+                ),
+                StrategyId::new("tls_split"),
+                true,
+                None,
+                crate::traits::FlowProbeOwnership::default(),
+            ),
+        );
+        let fin = with_source_port(
+            generate::tcp_packet(TLS_PORT, 5, TCP_FLAG_FIN | TCP_FLAG_ACK, b""),
+            41_000,
+        );
+        pipeline.process(fin).expect("FIN forwards");
+        assert_eq!(metrics.counter("detect.client_abort"), 1);
+    }
+    #[test]
+    fn an_http_fin_is_not_a_client_abort() {
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
+        let flow = key_with_client_port(41_100);
+        pipeline.pending_handshakes.insert(
+            flow,
+            PendingHandshake::new(
+                Duration::ZERO,
+                crate::RuleKey::domain(
+                    adpi_model::DomainName::parse("example.com").expect("valid domain"),
+                ),
+                StrategyId::new("tls_split"),
+                false,
+                None,
+                crate::traits::FlowProbeOwnership::default(),
+            ),
+        );
+        let fin = with_source_port(
+            generate::tcp_packet(TLS_PORT, 5, TCP_FLAG_FIN | TCP_FLAG_ACK, b""),
+            41_100,
+        );
+        pipeline.process(fin).expect("FIN forwards");
+        assert_eq!(
+            metrics.counter("detect.client_abort"),
+            0,
+            "an HTTP pin is not a TLS handshake"
+        );
+    }
+
+    #[test]
+    fn an_http_request_is_not_recorded_as_a_client_hello() {
+        struct ApplySplit;
+        impl Controller for ApplySplit {
+            fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+                Decision::Apply(StrategyId::new("http_host_split"))
+            }
+
+            fn observe(&self, _event: &AuditEvent) {}
+        }
+        let metrics = FakeMetrics::new();
+        let config = PipelineConfig {
+            strategies: vec![
+                Strategy::tcp_split(StrategyId::new("http_host_split"), 10).expect("profile")
+            ]
+            .into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(ApplySplit);
+        let client = 43_000_u16;
+        let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let syn = with_source_port(generate::tcp_packet(HTTP_PORT, 10, 0x02, b""), client);
+        let request_packet =
+            with_source_port(generate::tcp_packet(HTTP_PORT, 11, 0x18, request), client);
+        pipeline.process(syn).expect("SYN");
+        pipeline.process(request_packet).expect("HTTP request");
+
+        assert_eq!(
+            metrics.counter("detect.hello"),
+            0,
+            "only a TLS ClientHello is a classification"
+        );
+    }
+
+    #[test]
+    fn client_abort_reaches_the_endpoint_after_classification() {
+        struct ApplySplit;
+        impl Controller for ApplySplit {
+            fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+                Decision::Apply(StrategyId::new("split"))
+            }
+
+            fn observe(&self, _event: &AuditEvent) {}
+        }
+        let metrics = FakeMetrics::new();
+        let config = PipelineConfig {
+            strategies: vec![
+                Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile")
+            ]
+            .into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(ApplySplit);
+        let client = 43_100_u16;
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let syn = with_source_port(generate::tcp_packet(TLS_PORT, 10, 0x02, b""), client);
+        let hello_packet =
+            with_source_port(generate::tcp_packet(TLS_PORT, 11, 0x18, &hello), client);
+        pipeline.process(syn).expect("SYN");
+        pipeline.process(hello_packet).expect("ClientHello");
+        let fin = with_source_port(
+            generate::tcp_packet(TLS_PORT, 12, TCP_FLAG_FIN | TCP_FLAG_ACK, b""),
+            client,
+        );
+        pipeline.process(fin).expect("FIN");
+
+        assert_eq!(metrics.counter("detect.client_abort"), 1);
+        let rule = RuleKey::domain(DomainName::parse(generate::ALLOWED_HOST).expect("domain"));
+        let endpoint = pipeline
+            .health()
+            .endpoint(&rule, Ipv4Addr::new(198, 51, 100, 20))
+            .expect("endpoint");
+        assert_eq!(endpoint.client_abort, 1);
+    }
+    #[test]
+    fn flushed_held_payload_makes_a_later_reset_established() {
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
+        let client = 45_000_u16;
+        let flow = key_with_client_port(client);
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let syn = with_source_port(generate::tcp_packet(TLS_PORT, 10, 0x02, b""), client);
+        pipeline.process(syn.clone()).expect("SYN");
+        let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        state.start_hold(&syn, &hello[..32], 0x18, Duration::ZERO);
+        pipeline.segmented_client_hellos.insert(flow, state);
+        pipeline.track_hold(flow, Duration::ZERO);
+        // FIN выталкивает удержанный payload в FIFO, не начиная новое
+        // соединение: RST после такого флаша — уже не connect refusal.
+        let fin = with_source_port(
+            generate::tcp_packet(TLS_PORT, 20, TCP_FLAG_FIN | TCP_FLAG_ACK, b""),
+            client,
+        );
+        pipeline.process(fin).expect("FIN interrupts the hold");
+        assert!(pipeline
+            .flows
+            .lookup(&flow, Duration::ZERO)
+            .is_some_and(|entry| entry.has_payload()));
+
+        let reset = inbound_packet(client, generate::HTTPS_PORT, 21, 0x04);
+        pipeline.process(reset).expect("RST");
+        assert_eq!(metrics.counter("detect.connect_reset"), 0);
+        assert_eq!(metrics.counter("detect.rst_unclassified"), 1);
+    }
+    #[test]
+    fn a_syn_on_a_held_flow_still_resets_the_ledger_binding() {
+        struct ApplySplit;
+        impl Controller for ApplySplit {
+            fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+                Decision::Apply(StrategyId::new("split"))
+            }
+
+            fn observe(&self, _event: &AuditEvent) {}
+        }
+        let metrics = FakeMetrics::new();
+        let config = PipelineConfig {
+            strategies: vec![
+                Strategy::tls_record_split(StrategyId::new("split"), 20).expect("profile")
+            ]
+            .into(),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(ApplySplit);
+        let client = 41_101_u16;
+        let flow = key_with_client_port(client);
+        let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+        let syn = with_source_port(generate::tcp_packet(TLS_PORT, 10, 0x02, b""), client);
+        let hello_packet =
+            with_source_port(generate::tcp_packet(TLS_PORT, 11, 0x18, &hello), client);
+        pipeline.process(syn).expect("SYN");
+        pipeline.process(hello_packet).expect("ClientHello");
+        assert!(
+            pipeline.health().has_hello(flow, Duration::ZERO),
+            "the classified flow must be bound"
+        );
+
+        // A held ClientHello on the same flow makes the next SYN take the
+        // interrupt_hold path before ordinary classification.
+        let held = with_source_port(
+            generate::tcp_packet(TLS_PORT, 20, 0x18, &hello[..32]),
+            client,
+        );
+        let mut state = SegmentedClientHello::new(2, Duration::ZERO, Duration::ZERO);
+        state.start_hold(&held, &hello[..32], 0x18, Duration::ZERO);
+        pipeline.segmented_client_hellos.insert(flow, state);
+        pipeline.track_hold(flow, Duration::ZERO);
+        assert!(pipeline.flow_is_holding(&flow), "the hold must be active");
+        let next_syn = with_source_port(generate::tcp_packet(TLS_PORT, 30, 0x02, b""), client);
+        pipeline.process(next_syn).expect("SYN while holding");
+
+        assert!(
+            !pipeline.flow_is_holding(&flow),
+            "the SYN must interrupt the seeded hold"
+        );
+        assert!(
+            !pipeline.health().has_hello(flow, Duration::ZERO),
+            "a new SYN must clear the previous connection binding"
+        );
+    }
+    #[test]
+    fn an_expired_pending_handshake_records_a_timeout() {
+        let metrics = FakeMetrics::new();
+        let mut pipeline = Pipeline::new(
+            PipelineConfig::default(),
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            metrics.clone(),
+            InMemoryResolver::new(),
+        );
+        let flow = key_with_client_port(41_001);
+        pipeline.pending_handshakes.insert(
+            flow,
+            PendingHandshake::new(
+                Duration::ZERO,
+                crate::RuleKey::domain(
+                    adpi_model::DomainName::parse("x.com").expect("valid domain"),
+                ),
+                StrategyId::new("tls_split"),
+                true,
+                None,
+                crate::traits::FlowProbeOwnership::default(),
+            ),
+        );
+        pipeline.prune_at(Duration::from_secs(1_000_000), true);
+        assert_eq!(metrics.counter("detect.timeout"), 1);
     }
 }

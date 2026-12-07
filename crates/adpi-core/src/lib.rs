@@ -12,6 +12,7 @@ pub mod classify;
 pub mod decision;
 pub mod domain_state;
 pub mod flow_table;
+pub mod health;
 pub mod metric_names;
 pub mod pipeline;
 pub mod resolver;

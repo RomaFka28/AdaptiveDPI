@@ -77,6 +77,8 @@ pub struct FlowEntry {
     first_seen: Duration,
     last_seen: Duration,
     segments: u64,
+    /// Хотя бы один исходящий сегмент с payload: TCP уже не на этапе connect.
+    payload_seen: bool,
     data_packets: u32,
     classification: Option<Classification>,
     /// Sequence number первого байта данных (ISN+1); None до наблюдения SYN.
@@ -95,6 +97,7 @@ impl FlowEntry {
             first_seen: now,
             last_seen: now,
             segments: 0,
+            payload_seen: false,
             data_packets: 0,
             classification: None,
             origin: None,
@@ -138,6 +141,19 @@ impl FlowEntry {
             self.data_packets = self.data_packets.saturating_add(1);
         }
         self.data_packets
+    }
+
+    /// Возвращает true, если по потоку уже уходил сегмент с payload.
+    ///
+    /// Такой поток прошёл TCP-соединение: RST на нём — не отказ в connect.
+    #[must_use]
+    pub const fn has_payload(&self) -> bool {
+        self.payload_seen
+    }
+
+    /// Помечает, что по потоку уже уходил payload.
+    pub fn mark_payload_seen(&mut self) {
+        self.payload_seen = true;
     }
 
     /// Возвращает число клиентских сегментов с payload.
@@ -251,6 +267,9 @@ impl FlowEntry {
     /// IP-литералом (NonDomain) не классифицируется и в буфер не попадает.
     pub fn observe_segment(&mut self, seq: u32, payload: &[u8]) -> FlowUpdate {
         self.segments = self.segments.saturating_add(1);
+        if !payload.is_empty() {
+            self.payload_seen = true;
+        }
 
         if self.is_classified() || payload.is_empty() {
             return FlowUpdate::Unchanged;
@@ -373,6 +392,13 @@ impl FlowTable {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Помечает поток как отправивший payload, если запись уже есть.
+    pub fn mark_payload_seen(&mut self, key: &FlowKey) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.mark_payload_seen();
+        }
     }
 
     /// Возвращает запись потока, создавая её при необходимости.

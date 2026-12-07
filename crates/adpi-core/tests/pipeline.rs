@@ -5022,3 +5022,230 @@ fn a_segmentation_failure_falls_open_with_its_own_reason() {
         vec![REASON_TRANSFORM_SEGMENTATION.to_owned()]
     );
 }
+
+#[test]
+fn passive_observations_feed_detect_counters() {
+    // Inbound packets carry the server port as the source and the client's
+    // ephemeral port as the destination, so the reversed flow matches the SYN.
+    fn inbound(
+        client_port: u16,
+        server_port: u16,
+        seq: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> PacketRecord {
+        let packet = generate::tcp_packet(server_port, seq, flags, payload);
+        let mut bytes = packet.bytes().to_vec();
+        bytes[20..22].copy_from_slice(&server_port.to_be_bytes());
+        bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
+        let source = bytes[12..16].to_vec();
+        let destination = bytes[16..20].to_vec();
+        bytes[12..16].copy_from_slice(&destination);
+        bytes[16..20].copy_from_slice(&source);
+        fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+        PacketRecord::new(bytes, PacketAddr::inbound())
+    }
+
+    let metrics = FakeMetrics::new();
+    let client = 40_000_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let syn = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 10, 0x02, &[]),
+        client,
+    );
+    let hello_packet = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 11, 0x18, &hello),
+        client,
+    );
+    let synack = inbound(client, generate::HTTPS_PORT, 77, 0x12, &[]);
+    let reset = inbound(client, generate::HTTPS_PORT, 78, 0x04, &[]);
+    let second_client = 40_001_u16;
+    let second_syn = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 20, 0x02, &[]),
+        second_client,
+    );
+    let second_reset = inbound(second_client, generate::HTTPS_PORT, 21, 0x04, &[]);
+    // SYN|ACK|FIN must not count as a handshake reply.
+    let fin_ack = inbound(40_002, generate::HTTPS_PORT, 30, 0x13, &[]);
+    // A server-hello-looking payload on 8080 must stay unobserved.
+    let off_port = inbound(40_003, 8080, 90, 0x18, &[22, 3, 3, 0, 4, 2, 0, 0, 0]);
+    let alert = inbound(
+        40_004,
+        generate::HTTPS_PORT,
+        91,
+        0x18,
+        &[21, 3, 3, 0, 2, 2, 40],
+    );
+
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([
+            syn,
+            hello_packet,
+            synack,
+            reset,
+            second_syn,
+            second_reset,
+            fin_ack,
+            off_port,
+            alert,
+        ]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply_to(generate::ALLOWED_HOST, "split"));
+
+    for _ in 0..9 {
+        let _ = pipeline.run_next().expect("the packet is processed");
+    }
+
+    assert_eq!(metrics.counter("detect.syn"), 2);
+    assert_eq!(metrics.counter("detect.hello"), 1);
+    assert_eq!(
+        metrics.counter("detect.syn_ack"),
+        1,
+        "SYN|ACK|FIN is not a handshake reply"
+    );
+    assert_eq!(
+        metrics.counter("detect.rst_after_hello"),
+        1,
+        "a reset after a classified ClientHello belongs to the strategy"
+    );
+    assert_eq!(metrics.counter("detect.connect_reset"), 1);
+    assert_eq!(
+        metrics.counter("detect.server_hello"),
+        0,
+        "an 8080 server hello is not observed"
+    );
+    assert_eq!(metrics.counter("detect.alert"), 1);
+
+    // The ledger itself, not only the global counters: the classified flow is
+    // keyed by its rule and destination address.
+    let rule = RuleKey::domain(DomainName::parse(generate::ALLOWED_HOST).expect("valid domain"));
+    let endpoint = pipeline
+        .health()
+        .endpoint(&rule, Ipv4Addr::new(198, 51, 100, 20))
+        .expect("classified endpoint");
+    assert_eq!(endpoint.hello, 1);
+    assert_eq!(endpoint.rst, 1);
+    let phase = pipeline
+        .health()
+        .tcp_phase(Ipv4Addr::new(198, 51, 100, 20), Duration::ZERO)
+        .expect("TCP phase");
+    assert_eq!(phase.syn_ack, 1);
+    assert_eq!(endpoint.ttl.server_ttl, Some(64));
+    assert_eq!(endpoint.ttl.injector_ttl, Some(64));
+}
+
+#[test]
+fn a_reset_after_a_reaped_pin_is_still_attributed_to_the_strategy() {
+    let metrics = FakeMetrics::new();
+    let clock = FakeClock::new();
+    let client = 42_000_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let syn = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 10, 0x02, &[]),
+        client,
+    );
+    let hello_packet = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 11, 0x18, &hello),
+        client,
+    );
+    let reset = {
+        let packet = generate::tcp_packet(42_000, 78, 0x04, &[]);
+        let mut bytes = packet.bytes().to_vec();
+        bytes[20..22].copy_from_slice(&generate::HTTPS_PORT.to_be_bytes());
+        bytes[22..24].copy_from_slice(&client.to_be_bytes());
+        let source = bytes[12..16].to_vec();
+        let destination = bytes[16..20].to_vec();
+        bytes[12..16].copy_from_slice(&destination);
+        bytes[16..20].copy_from_slice(&source);
+        fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+        PacketRecord::new(bytes, PacketAddr::inbound())
+    };
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            handshake_outcome_timeout: Some(Duration::from_secs(10)),
+            ..config()
+        },
+        FakePacketSource::new([syn, hello_packet, reset]),
+        FakePacketSink::new(),
+        clock.clone(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(TestController::apply_to(generate::ALLOWED_HOST, "split"));
+
+    let _ = pipeline.run_next().expect("SYN");
+    let _ = pipeline.run_next().expect("ClientHello");
+    // Pin andrades the TLS timeout at 10 s; 130 s also expires the 120 s hint,
+    // so the late reset must rely on the recorded classification.
+    clock.advance(Duration::from_secs(130));
+    assert!(pipeline.prune_pending_handshakes_if_due(Duration::ZERO));
+    let _ = pipeline.run_next().expect("reset");
+
+    assert_eq!(metrics.counter("detect.timeout"), 1);
+    let rule = RuleKey::domain(DomainName::parse(generate::ALLOWED_HOST).expect("valid domain"));
+    let endpoint = pipeline
+        .health()
+        .endpoint(&rule, Ipv4Addr::new(198, 51, 100, 20))
+        .expect("endpoint");
+    assert_eq!(endpoint.timeout, 1, "the endpoint keeps the pinned outcome");
+    assert_eq!(
+        metrics.counter("detect.rst_after_hello"),
+        1,
+        "a reset after a reaped pin still belongs to the classified strategy"
+    );
+    assert_eq!(metrics.counter("detect.connect_reset"), 0);
+}
+
+#[test]
+fn a_reset_on_an_established_direct_flow_is_not_a_connect_reset() {
+    fn inbound(client_port: u16, server_port: u16, seq: u32, flags: u8) -> PacketRecord {
+        let packet = generate::tcp_packet(server_port, seq, flags, &[]);
+        let mut bytes = packet.bytes().to_vec();
+        bytes[20..22].copy_from_slice(&server_port.to_be_bytes());
+        bytes[22..24].copy_from_slice(&client_port.to_be_bytes());
+        let source = bytes[12..16].to_vec();
+        let destination = bytes[16..20].to_vec();
+        bytes[12..16].copy_from_slice(&destination);
+        bytes[16..20].copy_from_slice(&source);
+        fix_ipv4_checksum(&mut bytes).expect("IPv4 checksum");
+        fix_tcp_checksum(&mut bytes).expect("TCP checksum");
+        PacketRecord::new(bytes, PacketAddr::inbound())
+    }
+
+    let metrics = FakeMetrics::new();
+    let client = 44_000_u16;
+    let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let syn = with_source_port(generate::tcp_packet(80, 10, 0x02, &[]), client);
+    let request_packet = with_source_port(generate::tcp_packet(80, 11, 0x18, request), client);
+    let reset = inbound(client, 80, 12, 0x04);
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([syn, request_packet, reset]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        metrics.clone(),
+        InMemoryResolver::new(),
+    );
+    for _ in 0..3 {
+        let _ = pipeline.run_next().expect("the packet is processed");
+    }
+
+    assert_eq!(
+        metrics.counter("detect.connect_reset"),
+        0,
+        "data already flowed, so this is not a connect refusal"
+    );
+    assert_eq!(metrics.counter("detect.rst_unclassified"), 1);
+    let phase = pipeline
+        .health()
+        .tcp_phase(Ipv4Addr::new(198, 51, 100, 20), Duration::ZERO)
+        .expect("phase");
+    assert_eq!(phase.connect_reset, 0);
+}
