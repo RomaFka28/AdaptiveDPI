@@ -6,7 +6,7 @@
 //! Семантика — `docs/p2-semantics.md`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use adpi_model::{DomainName, FlowKey, StrategyId};
@@ -51,10 +51,16 @@ pub enum Verdict {
     InjectedReset,
     /// Stall после payload при малых байтах.
     Throttled,
+    /// Свойство IP: клиентские certificate-alert на нескольких хостах.
+    ///
+    /// Не хранится в endpoint стратегии: это состояние адреса, которое
+    /// возвращается только в момент перехода и читается через
+    /// VerdictState::intercepted.
+    Intercepted,
 }
 
 impl Verdict {
-    /// Возвращает true для вердиктов, которые банят стратегию.
+    /// Возвращает true для всех вердиктов, кроме Healthy.
     #[must_use]
     pub const fn is_negative(self) -> bool {
         !matches!(self, Self::Healthy)
@@ -213,6 +219,8 @@ pub struct StrategyEvidence {
     pub banned_until: Option<Duration>,
     /// Причина бана.
     pub ban_reason: Option<Verdict>,
+    /// Когда стратегия последний раз получала свидетельство (для вытеснения).
+    last_seen: Duration,
 }
 
 impl StrategyEvidence {
@@ -222,6 +230,7 @@ impl StrategyEvidence {
     /// негатив: ban держится до TTL, иначе успех старых потоков после смены
     /// стирал бы ban и получался flapping.
     pub fn record_healthy(&mut self, now: Duration) {
+        self.last_seen = self.last_seen.max(now);
         self.last_healthy_at = Some(now);
         let latched_negative = self
             .verdict
@@ -239,6 +248,7 @@ impl StrategyEvidence {
     /// Вердикт выдаётся, когда в окне набралось [`MIN_FAILED_PORTS`] разных
     /// портов и не было Healthy; после выдачи он защёлкивается до TTL.
     pub fn record_failure(&mut self, port: u16, kind: Verdict, now: Duration) -> Option<Verdict> {
+        self.last_seen = self.last_seen.max(now);
         if self.is_banned(now) {
             return None;
         }
@@ -247,7 +257,8 @@ impl StrategyEvidence {
             Verdict::TlsFailing => &mut self.tls_fail_ports,
             Verdict::InjectedReset => &mut self.injector_fail_ports,
             Verdict::Throttled => &mut self.throttle_fail_ports,
-            Verdict::Healthy => return None,
+            // IP-вердикт не является свидетельством стратегии.
+            Verdict::Intercepted | Verdict::Healthy => return None,
         };
         ports.insert(port, now);
         self.last_fail_kind = Some(kind);
@@ -341,6 +352,8 @@ pub struct TcpAttempt {
     pub synack_at: Option<Duration>,
     /// Время connect-RST.
     pub connect_rst_at: Option<Duration>,
+    /// TTL наблюдённого SYN-ACK (вход классификации RST).
+    pub synack_ttl: Option<u8>,
 }
 
 impl TcpAttempt {
@@ -434,6 +447,12 @@ impl AttemptTable {
             .entry(flow)
             .or_insert_with(|| (ip, TcpAttempt::default()));
         Some(&mut entry.1)
+    }
+
+    /// Возвращает попытку потока без создания записи.
+    #[must_use]
+    pub fn get(&self, flow: &FlowKey) -> Option<&TcpAttempt> {
+        self.attempts.get(flow).map(|(_, attempt)| attempt)
     }
 
     /// Возвращает true, если доля коррелированных отказов по адресу высока.
@@ -598,6 +617,17 @@ impl SniTable {
         })
     }
 
+    /// Удаляет записи старше окна вердиктов.
+    pub fn prune(&mut self, now: Duration) {
+        let window = DEFAULT_VERDICT_WINDOW;
+        self.hosts.retain(|_, hosts| {
+            hosts.retain(|_, evidence| now.saturating_sub(evidence.first_seen) < window);
+            !hosts.is_empty()
+        });
+        self.last_healthy
+            .retain(|_, at| now.saturating_sub(*at) < window);
+    }
+
     fn evict_oldest(&mut self, ip: Ipv4Addr) {
         if let Some(hosts) = self.hosts.get_mut(&ip) {
             let oldest = hosts
@@ -743,11 +773,31 @@ impl ConnTable {
     /// Возвращает свидетельство для события и считает поздним событие
     /// классифицированного потока, которого уже нет.
     pub fn get_for_event(&mut self, flow: FlowKey, classified: bool) -> Option<&mut ConnEvidence> {
-        let found = self.conns.contains_key(&flow);
-        if !found && classified {
+        self.entry_for_event(flow, classified)
+            .map(|(_, _, evidence)| evidence)
+    }
+
+    /// Возвращает ключ endpoint и свидетельство потока без их создания.
+    pub fn entry(&mut self, flow: FlowKey) -> Option<(&RuleKey, &Ipv4Addr, &mut ConnEvidence)> {
+        let (rule, ip, evidence) = self.conns.get_mut(&flow)?;
+        Some((rule, ip, evidence))
+    }
+
+    /// Как Self::get_for_event, но вместе с ключом endpoint.
+    fn entry_for_event(
+        &mut self,
+        flow: FlowKey,
+        classified: bool,
+    ) -> Option<(&RuleKey, &Ipv4Addr, &mut ConnEvidence)> {
+        if classified && !self.conns.contains_key(&flow) {
             self.late_events = self.late_events.saturating_add(1);
         }
-        self.get_mut(flow)
+        self.entry(flow)
+    }
+
+    /// Удаляет свидетельство потока; возвращает true, если слот был.
+    pub fn remove(&mut self, flow: FlowKey) -> bool {
+        self.conns.remove(&flow).is_some()
     }
 
     /// Удаляет свидетельства старше TTL.
@@ -775,6 +825,435 @@ impl ConnTable {
         self.late_events
     }
 }
+
+/// Максимум стратегий на один endpoint `(хост, IP)`.
+pub const DEFAULT_STRATEGIES_PER_ENDPOINT: usize = 8;
+
+/// Максимум endpoint'ов в таблице стратегий.
+pub const DEFAULT_ENDPOINTS: usize = 4_096;
+
+/// Полное состояние вердиктов одного процесса.
+///
+/// Объединяет таблицы потоков, SYN-попыток и SNI со свидетельствами стратегий
+/// на endpoint. Методы событий обновляют свидетельства и возвращают вердикт
+/// только при пересечении порога; уже выданный вердикт повторно не выдаётся.
+#[derive(Debug)]
+pub struct VerdictState {
+    conns: ConnTable,
+    attempts: AttemptTable,
+    snis: SniTable,
+    strategies: HashMap<(RuleKey, Ipv4Addr), HashMap<StrategyId, StrategyEvidence>>,
+    endpoint_capacity: usize,
+    strategy_capacity: usize,
+}
+
+impl VerdictState {
+    /// Создаёт состояние с лимитами по умолчанию.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limits(DEFAULT_ENDPOINTS, DEFAULT_STRATEGIES_PER_ENDPOINT)
+    }
+
+    /// Создаёт состояние с явными лимитами endpoint'ов и стратегий.
+    ///
+    /// Ноль поднимается до одного: endpoint без слотов не имеет смысла.
+    #[must_use]
+    pub fn with_limits(endpoint_capacity: usize, strategy_capacity: usize) -> Self {
+        Self {
+            conns: ConnTable::new(),
+            attempts: AttemptTable::new(),
+            snis: SniTable::new(),
+            strategies: HashMap::new(),
+            endpoint_capacity: endpoint_capacity.max(1),
+            strategy_capacity: strategy_capacity.max(1),
+        }
+    }
+
+    /// Учитывает SYN и сообщает, началось ли новое воплощение 4-tuple.
+    ///
+    /// Новый seq означает переиспользование 4-tuple: свидетельство потока
+    /// удаляется, а попытка начинает счёт заново. Повтор SYN с тем же seq
+    /// остаётся ретрансмиссией.
+    pub fn on_syn(&mut self, flow: FlowKey, ip: Ipv4Addr, seq: u32, now: Duration) -> bool {
+        let Some(attempt) = self.attempts.attempt_mut(flow, ip, now) else {
+            return false;
+        };
+        let new_incarnation = attempt.syn_seq != Some(seq);
+        attempt.observe_syn(seq, now);
+        if new_incarnation {
+            attempt.synack_at = None;
+            attempt.connect_rst_at = None;
+            attempt.synack_ttl = None;
+            self.conns.remove(flow);
+        }
+        new_incarnation
+    }
+
+    /// Учитывает SYN-ACK и запоминает его TTL для классификации RST.
+    pub fn on_synack(&mut self, flow: FlowKey, ip: Ipv4Addr, ttl: u8, now: Duration) {
+        if let Some(attempt) = self.attempts.attempt_mut(flow, ip, now) {
+            attempt.synack_at = Some(now);
+            attempt.synack_ttl = Some(ttl);
+        }
+    }
+
+    /// Открывает свидетельство потока на Hello.
+    ///
+    /// SYN-ACK берётся из таблицы попыток: поток, поднятый до старта службы,
+    /// не получает `synack_seen` и не может дать TLS-вердикт. Для доменного
+    /// правила хост регистрируется в [`SniTable`].
+    pub fn on_hello(&mut self, flow: FlowKey, rule: RuleKey, strategy: StrategyId, now: Duration) {
+        let Some(ip) = ipv4_dst(flow) else {
+            return;
+        };
+        let src_port = flow.src_port;
+        let synack_seen = self
+            .attempts
+            .get(&flow)
+            .is_some_and(TcpAttempt::is_established);
+        let host = rule.as_domain().cloned();
+        let evidence = self.conns.open(flow, rule, ip, strategy, src_port, now);
+        evidence.synack_seen = synack_seen;
+        evidence.last_seen = now;
+        if let Some(host) = host {
+            self.snis.note(ip, host, false, false, now);
+        }
+    }
+
+    /// Отмечает ServerHello на потоке и у хоста.
+    pub fn on_server_hello(&mut self, flow: FlowKey, now: Duration) {
+        let Some((rule, ip, evidence)) = self.conns.entry_for_event(flow, true) else {
+            return;
+        };
+        evidence.server_hello = true;
+        evidence.last_seen = now;
+        let ip = *ip;
+        if let Some(host) = rule.as_domain().cloned() {
+            self.snis.note(ip, host, true, false, now);
+        }
+    }
+
+    /// Отмечает читаемый alert от сервера.
+    pub fn on_server_alert(&mut self, flow: FlowKey, now: Duration) {
+        if let Some(evidence) = self.conns.get_for_event(flow, true) {
+            evidence.alert = true;
+            evidence.last_seen = now;
+        }
+    }
+
+    /// Учитывает клиентский fatal certificate alert.
+    ///
+    /// Возвращает [`Verdict::Intercepted`] в момент, когда на IP впервые
+    /// набралось достаточно хостов с certificate failure. `Intercepted` —
+    /// свойство IP и в endpoint стратегии не пишется.
+    pub fn on_client_cert_alert(&mut self, flow: FlowKey, now: Duration) -> Option<Verdict> {
+        let (rule, ip, evidence) = self.conns.entry_for_event(flow, true)?;
+        evidence.alert = true;
+        evidence.last_seen = now;
+        let ip = *ip;
+        let host = rule.as_domain().cloned()?;
+        let was_intercepted = self.snis.intercepted(ip, now);
+        self.snis.note(ip, host, false, true, now);
+        (!was_intercepted && self.snis.intercepted(ip, now)).then_some(Verdict::Intercepted)
+    }
+
+    /// Учитывает входящий RST после ClientHello.
+    ///
+    /// Происхождение считается по TTL SYN-ACK и TTL RST: injector кормит
+    /// `InjectedReset`, server/unknown кормят `TlsFailing`, local не кормит
+    /// ничего. Поток без SYN-ACK в классификации не участвует.
+    pub fn on_reset(&mut self, flow: FlowKey, rst_ttl: u8, now: Duration) -> Option<Verdict> {
+        let server_ttl = self
+            .attempts
+            .get(&flow)
+            .and_then(|attempt| attempt.synack_ttl);
+        let origin = classify_rst_origin(server_ttl, rst_ttl);
+        let (rule, ip, evidence) = self.conns.entry_for_event(flow, true)?;
+        evidence.rst_origin = Some(origin);
+        evidence.last_seen = now;
+        if !evidence.can_fail_tls() || evidence.verdict.is_some() {
+            return None;
+        }
+        let port = evidence.src_port;
+        let verdict = strategy_mut(
+            &mut self.strategies,
+            self.endpoint_capacity,
+            self.strategy_capacity,
+            rule,
+            *ip,
+            &evidence.strategy,
+            now,
+        )
+        .note_rst(port, origin, now);
+        if verdict.is_some() {
+            evidence.verdict = verdict;
+        }
+        verdict
+    }
+
+    /// Учитывает серверные байты после hello.
+    ///
+    /// На пересечении порога фиксирует Healthy стратегии и IP. Горячий путь
+    /// не клонирует ключ правила: копия нужна только при создании endpoint.
+    pub fn on_app_bytes(&mut self, flow: FlowKey, bytes: usize, now: Duration) -> Option<Verdict> {
+        let (rule, ip, evidence) = self.conns.entry_for_event(flow, true)?;
+        let verdict = evidence.add_bytes(bytes, now)?;
+        strategy_mut(
+            &mut self.strategies,
+            self.endpoint_capacity,
+            self.strategy_capacity,
+            rule,
+            *ip,
+            &evidence.strategy,
+            now,
+        )
+        .record_healthy(now);
+        self.snis.note_healthy(*ip, now);
+        Some(verdict)
+    }
+
+    /// Учитывает клиентский app-data после ServerHello.
+    ///
+    /// Возвращает true только на первом переходе в `client_payload`.
+    pub fn on_client_app_data(&mut self, flow: FlowKey, bytes: usize, now: Duration) -> bool {
+        let Some(evidence) = self.conns.get_for_event(flow, true) else {
+            return false;
+        };
+        let was_payload = evidence.client_payload;
+        evidence.add_client_app_data(bytes, now) && !was_payload
+    }
+
+    /// Учитывает FIN клиента после ServerHello.
+    ///
+    /// Clean close с payload и серверными байтами даёт Healthy. FIN до
+    /// ServerHello — отмена проигравшей попытки: свидетельство удаляется без
+    /// вердикта.
+    pub fn on_fin(&mut self, flow: FlowKey, now: Duration) -> Option<Verdict> {
+        let (rule, ip, evidence) = self.conns.entry_for_event(flow, true)?;
+        evidence.last_seen = now;
+        if !evidence.server_hello {
+            self.conns.remove(flow);
+            return None;
+        }
+        let verdict = evidence.close_by_fin(now)?;
+        strategy_mut(
+            &mut self.strategies,
+            self.endpoint_capacity,
+            self.strategy_capacity,
+            rule,
+            *ip,
+            &evidence.strategy,
+            now,
+        )
+        .record_healthy(now);
+        self.snis.note_healthy(*ip, now);
+        Some(verdict)
+    }
+
+    /// Удаляет свидетельство потока по клиентскому abort или RST.
+    pub fn on_abort(&mut self, flow: FlowKey) {
+        self.conns.remove(flow);
+    }
+
+    /// Учитывает timeout потока.
+    ///
+    /// Без ServerHello это `TlsFailing`, после payload при малых байтах —
+    /// `Throttled`. Поток без SYN-ACK в вердикте не участвует.
+    pub fn on_timeout(&mut self, flow: FlowKey, now: Duration) -> Option<Verdict> {
+        let (rule, ip, evidence) = self.conns.entry_for_event(flow, true)?;
+        evidence.last_seen = now;
+        if !evidence.can_fail_tls() || evidence.verdict.is_some() {
+            return None;
+        }
+        let kind = if evidence.server_hello {
+            if evidence.client_payload && evidence.bytes < HEALTHY_BYTES {
+                Verdict::Throttled
+            } else {
+                return None;
+            }
+        } else {
+            Verdict::TlsFailing
+        };
+        let port = evidence.src_port;
+        let verdict = strategy_mut(
+            &mut self.strategies,
+            self.endpoint_capacity,
+            self.strategy_capacity,
+            rule,
+            *ip,
+            &evidence.strategy,
+            now,
+        )
+        .record_failure(port, kind, now);
+        if verdict.is_some() {
+            evidence.verdict = verdict;
+        }
+        verdict
+    }
+
+    /// Учитывает исчерпание ретрансмиссий после payload.
+    pub fn on_retransmit(&mut self, flow: FlowKey, now: Duration) -> Option<Verdict> {
+        let (rule, ip, evidence) = self.conns.entry_for_event(flow, true)?;
+        evidence.last_seen = now;
+        if evidence.verdict.is_some() || !evidence.client_payload || evidence.bytes >= HEALTHY_BYTES
+        {
+            return None;
+        }
+        let port = evidence.src_port;
+        let verdict = strategy_mut(
+            &mut self.strategies,
+            self.endpoint_capacity,
+            self.strategy_capacity,
+            rule,
+            *ip,
+            &evidence.strategy,
+            now,
+        )
+        .record_failure(port, Verdict::Throttled, now);
+        if verdict.is_some() {
+            evidence.verdict = verdict;
+        }
+        verdict
+    }
+
+    /// Возвращает true, если доля отказов SYN по адресу высока.
+    #[must_use]
+    pub fn tcp_failing(&self, ip: Ipv4Addr, now: Duration) -> bool {
+        self.attempts.tcp_failing(ip, now)
+    }
+
+    /// Возвращает true, если адрес перехвачен (≥4 хоста с certificate alert).
+    #[must_use]
+    pub fn intercepted(&self, ip: Ipv4Addr, now: Duration) -> bool {
+        self.snis.intercepted(ip, now)
+    }
+
+    /// Число поздних событий истёкших или вытесненных потоков.
+    #[must_use]
+    pub fn late_events(&self) -> u64 {
+        self.conns.late_events()
+    }
+
+    /// Удаляет истёкшие свидетельства всех таблиц.
+    pub fn prune(&mut self, now: Duration) {
+        self.conns.prune(now);
+        self.attempts.prune(now);
+        self.snis.prune(now);
+        let window = DEFAULT_VERDICT_WINDOW;
+        self.strategies.retain(|_, endpoint| {
+            endpoint.retain(|_, evidence| {
+                evidence.is_banned(now) || now.saturating_sub(evidence.last_seen) < window
+            });
+            !endpoint.is_empty()
+        });
+    }
+
+    /// Возвращает true, если стратегия забанена на endpoint.
+    #[must_use]
+    pub fn is_banned(
+        &self,
+        rule: &RuleKey,
+        ip: Ipv4Addr,
+        strategy: &StrategyId,
+        now: Duration,
+    ) -> bool {
+        self.strategies
+            .iter()
+            .find(|((key_rule, key_ip), _)| key_rule == rule && *key_ip == ip)
+            .and_then(|(_, endpoint)| endpoint.get(strategy))
+            .is_some_and(|evidence| evidence.is_banned(now))
+    }
+}
+
+impl Default for VerdictState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Переводит адрес назначения потока в IPv4; IPv6 не даёт свидетельств.
+fn ipv4_dst(flow: FlowKey) -> Option<Ipv4Addr> {
+    match flow.dst_ip {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+/// Возвращает свидетельство стратегии, создавая endpoint и стратегию с
+/// вытеснением старейших по `last_seen`.
+fn strategy_mut<'a>(
+    strategies: &'a mut HashMap<(RuleKey, Ipv4Addr), HashMap<StrategyId, StrategyEvidence>>,
+    endpoint_capacity: usize,
+    strategy_capacity: usize,
+    rule: &RuleKey,
+    ip: Ipv4Addr,
+    strategy: &StrategyId,
+    now: Duration,
+) -> &'a mut StrategyEvidence {
+    if strategies
+        .keys()
+        .any(|(key_rule, key_ip)| key_rule == rule && *key_ip == ip)
+    {
+        // Ветки match взаимоисключающие: возврат из Some не продлевает
+        // заимствование в ветку None (ограничение NLL).
+        let (_, endpoint) = strategies
+            .iter_mut()
+            .find(|((key_rule, key_ip), _)| key_rule == rule && *key_ip == ip)
+            .expect("endpoint exists");
+        return strategy_in_endpoint(endpoint, strategy_capacity, strategy, now);
+    }
+    if strategies.len() >= endpoint_capacity {
+        evict_endpoint(strategies);
+    }
+    let endpoint = strategies.entry((rule.clone(), ip)).or_default();
+    strategy_in_endpoint(endpoint, strategy_capacity, strategy, now)
+}
+
+/// Возвращает стратегию endpoint'а, вытесняя старейшую по `last_seen`.
+fn strategy_in_endpoint<'a>(
+    endpoint: &'a mut HashMap<StrategyId, StrategyEvidence>,
+    capacity: usize,
+    strategy: &StrategyId,
+    now: Duration,
+) -> &'a mut StrategyEvidence {
+    if endpoint.get(strategy).is_none() {
+        if endpoint.len() >= capacity {
+            let victim = endpoint
+                .iter()
+                .min_by_key(|(_, evidence)| evidence.last_seen)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = victim {
+                endpoint.remove(&id);
+            }
+        }
+        endpoint.insert(strategy.clone(), StrategyEvidence::default());
+    }
+    let evidence = endpoint.get_mut(strategy).expect("strategy exists");
+    evidence.last_seen = evidence.last_seen.max(now);
+    evidence
+}
+
+/// Вытесняет endpoint со старейшим максимальным `last_seen`.
+fn evict_endpoint(
+    strategies: &mut HashMap<(RuleKey, Ipv4Addr), HashMap<StrategyId, StrategyEvidence>>,
+) {
+    let victim = strategies
+        .iter()
+        .map(|(key, endpoint)| {
+            let last_seen = endpoint
+                .values()
+                .map(|evidence| evidence.last_seen)
+                .max()
+                .unwrap_or_default();
+            (key, last_seen)
+        })
+        .min_by_key(|(_, last_seen)| *last_seen)
+        .map(|(key, _)| key.clone());
+    if let Some(key) = victim {
+        strategies.remove(&key);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,5 +1684,257 @@ mod tests {
             ),
             Some(Verdict::TlsFailing)
         );
+    }
+
+    fn server_ip() -> Ipv4Addr {
+        Ipv4Addr::new(198, 51, 100, 20)
+    }
+
+    fn rule(name: &str) -> RuleKey {
+        RuleKey::Domain(host(name))
+    }
+
+    fn open_flow(
+        state: &mut VerdictState,
+        flow: FlowKey,
+        rule: &RuleKey,
+        name: &str,
+        ttl: u8,
+        now: Duration,
+    ) {
+        state.on_syn(flow, server_ip(), 100, now);
+        state.on_synack(flow, server_ip(), ttl, now);
+        state.on_hello(flow, rule.clone(), strategy(name), now);
+        state.on_server_hello(flow, now);
+    }
+
+    #[test]
+    fn a_tls13_preconnect_fin_is_neither_healthy_nor_throttled() {
+        let mut state = VerdictState::new();
+        let f = flow(41_000);
+        let r = rule("preconnect.example");
+        open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
+        assert!(!state.on_client_app_data(f, 60, Duration::from_millis(1)));
+        assert_eq!(state.on_fin(f, Duration::from_millis(2)), None);
+        let (_, _, evidence) = state.conns.entry(f).expect("evidence");
+        assert!(!evidence.client_payload);
+        assert_eq!(evidence.verdict, None);
+        assert!(state.strategies.is_empty());
+    }
+
+    #[test]
+    fn a_tls13_request_with_40k_server_bytes_is_healthy() {
+        let mut state = VerdictState::new();
+        let f = flow(41_010);
+        let r = rule("request.example");
+        open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
+        assert!(state.on_client_app_data(f, 700, Duration::from_millis(1)));
+        assert_eq!(
+            state.on_app_bytes(f, 40 * 1024, Duration::from_millis(2)),
+            Some(Verdict::Healthy)
+        );
+    }
+
+    #[test]
+    fn a_second_small_h2_record_is_client_payload() {
+        let mut state = VerdictState::new();
+        let f = flow(41_020);
+        let r = rule("h2.example");
+        open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
+        assert!(!state.on_client_app_data(f, 120, Duration::from_millis(1)));
+        assert!(state.on_client_app_data(f, 120, Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn an_unknown_post_hello_rst_is_tls_failing_not_injected_reset() {
+        let mut state = VerdictState::new();
+        let r = rule("rst.example");
+        for (index, port) in [41_100u16, 41_101].into_iter().enumerate() {
+            let f = flow(port);
+            open_flow(&mut state, f, &r, "tls_fake_sni", 61, Duration::ZERO);
+            let verdict = state.on_reset(f, 63, Duration::from_millis(1));
+            if index == 0 {
+                assert_eq!(verdict, None);
+            } else {
+                assert_eq!(verdict, Some(Verdict::TlsFailing));
+                assert_ne!(verdict, Some(Verdict::InjectedReset));
+            }
+        }
+    }
+
+    #[test]
+    fn a_local_rst_issues_no_verdict() {
+        let mut state = VerdictState::new();
+        let r = rule("local.example");
+        for port in [41_200u16, 41_201] {
+            let f = flow(port);
+            open_flow(&mut state, f, &r, "tls_fake_sni", 59, Duration::ZERO);
+            assert_eq!(
+                state.on_reset(f, 64, Duration::from_millis(1)),
+                None,
+                "local RST must not feed a strategy verdict"
+            );
+        }
+    }
+
+    #[test]
+    fn a_timeout_after_a_request_with_small_server_bytes_is_throttled() {
+        let mut state = VerdictState::new();
+        let r = rule("video.example");
+        let mut last = None;
+        for (index, port) in [41_300u16, 41_301].into_iter().enumerate() {
+            let f = flow(port);
+            open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
+            assert!(state.on_client_app_data(f, 700, Duration::from_millis(1)));
+            assert_eq!(
+                state.on_app_bytes(f, 2 * 1024, Duration::from_millis(2)),
+                None
+            );
+            last = state.on_timeout(f, Duration::from_millis(3));
+            if index == 0 {
+                assert_eq!(last, None);
+            }
+        }
+        assert_eq!(last, Some(Verdict::Throttled));
+    }
+
+    #[test]
+    fn a_timeout_after_finished_only_is_not_tls_failing() {
+        let mut state = VerdictState::new();
+        let f = flow(41_400);
+        let r = rule("finished.example");
+        open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
+        assert!(!state.on_client_app_data(f, 60, Duration::from_millis(1)));
+        assert_eq!(state.on_timeout(f, Duration::from_millis(2)), None);
+    }
+
+    #[test]
+    fn a_retransmit_after_payload_with_small_bytes_is_throttled() {
+        let mut state = VerdictState::new();
+        let r = rule("retransmit.example");
+        let mut last = None;
+        for (index, port) in [41_500u16, 41_501].into_iter().enumerate() {
+            let f = flow(port);
+            open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
+            assert!(state.on_client_app_data(f, 700, Duration::from_millis(1)));
+            assert_eq!(state.on_app_bytes(f, 1024, Duration::from_millis(2)), None);
+            last = state.on_retransmit(f, Duration::from_millis(3));
+            if index == 0 {
+                assert_eq!(last, None);
+            }
+        }
+        assert_eq!(last, Some(Verdict::Throttled));
+    }
+
+    #[test]
+    fn a_new_syn_seq_replaces_a_reused_four_tuple() {
+        let mut state = VerdictState::new();
+        let f = flow(41_600);
+        let r = rule("reuse.example");
+        open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
+        assert_eq!(state.on_app_bytes(f, 4096, Duration::from_millis(1)), None);
+        assert!(state.conns.entry(f).is_some());
+        assert!(state.on_syn(f, server_ip(), 200, Duration::from_millis(2)));
+        assert!(state.conns.entry(f).is_none());
+        let attempt = state.attempts.get(&f).expect("attempt");
+        assert_eq!(attempt.synack_at, None);
+        assert_eq!(attempt.synack_ttl, None);
+        assert_eq!(state.on_app_bytes(f, 4096, Duration::from_millis(3)), None);
+        assert_eq!(state.late_events(), 1);
+    }
+
+    #[test]
+    fn a_late_event_after_retention_has_no_evidence() {
+        let mut state = VerdictState::new();
+        let f = flow(41_700);
+        let r = rule("late.example");
+        open_flow(&mut state, f, &r, "tls_fake_sni", 47, Duration::ZERO);
+        state.prune(DEFAULT_CONN_TTL + Duration::from_secs(1));
+        assert_eq!(state.on_app_bytes(f, 1024, Duration::from_secs(602)), None);
+        assert_eq!(state.late_events(), 1);
+    }
+
+    #[test]
+    fn a_flow_without_synack_never_yields_tls_failing() {
+        let mut state = VerdictState::new();
+        let r = rule("nosynack.example");
+        for port in [41_800u16, 41_801] {
+            let f = flow(port);
+            state.on_hello(f, r.clone(), strategy("tls_fake_sni"), Duration::ZERO);
+            assert_eq!(state.on_timeout(f, Duration::from_millis(1)), None);
+            assert_eq!(state.on_reset(f, 63, Duration::from_millis(2)), None);
+        }
+        assert!(state.strategies.is_empty());
+    }
+
+    #[test]
+    fn four_certificate_alerts_make_the_ip_intercepted() {
+        let mut state = VerdictState::new();
+        let ip = server_ip();
+        let mut verdicts = Vec::new();
+        for index in 0..4u16 {
+            let f = flow(42_000 + index);
+            state.on_syn(f, ip, 100, Duration::ZERO);
+            state.on_synack(f, ip, 47, Duration::from_millis(1));
+            state.on_hello(
+                f,
+                rule(&format!("host{index}.example")),
+                strategy("tls_fake_sni"),
+                Duration::from_millis(2),
+            );
+            verdicts.push(state.on_client_cert_alert(f, Duration::from_millis(3)));
+        }
+        assert!(verdicts[..3].iter().all(Option::is_none));
+        assert_eq!(verdicts[3], Some(Verdict::Intercepted));
+        assert!(state.intercepted(ip, Duration::from_millis(4)));
+    }
+
+    #[test]
+    fn strategy_and_endpoint_maps_are_bounded() {
+        let mut state = VerdictState::with_limits(2, 2);
+        let ip = server_ip();
+        let mut port = 43_000u16;
+        for index in 0..4u16 {
+            let f = flow(port);
+            port += 1;
+            state.on_syn(f, ip, 100, Duration::ZERO);
+            state.on_synack(f, ip, 47, Duration::ZERO);
+            state.on_hello(
+                f,
+                rule("same.example"),
+                strategy(&format!("s{index}")),
+                Duration::ZERO,
+            );
+            state.on_server_hello(f, Duration::ZERO);
+            assert_eq!(
+                state.on_app_bytes(
+                    f,
+                    HEALTHY_BYTES as usize,
+                    Duration::from_secs(u64::from(index))
+                ),
+                Some(Verdict::Healthy)
+            );
+        }
+        assert_eq!(state.strategies.len(), 1);
+        assert_eq!(state.strategies.values().next().expect("endpoint").len(), 2);
+
+        for index in 0..4u16 {
+            let f = flow(port);
+            port += 1;
+            let name = format!("host{index}.example");
+            state.on_syn(f, ip, 100, Duration::ZERO);
+            state.on_synack(f, ip, 47, Duration::ZERO);
+            state.on_hello(f, rule(&name), strategy("s"), Duration::ZERO);
+            state.on_server_hello(f, Duration::ZERO);
+            assert_eq!(
+                state.on_app_bytes(
+                    f,
+                    HEALTHY_BYTES as usize,
+                    Duration::from_secs(10 + u64::from(index))
+                ),
+                Some(Verdict::Healthy)
+            );
+        }
+        assert_eq!(state.strategies.len(), 2);
     }
 }
