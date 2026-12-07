@@ -15,7 +15,7 @@
 //! остаётся в своём потоке.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -165,17 +165,15 @@ impl LearnedWriter {
     /// решениях, а следующий тик повторит попытку.
     pub fn run(mut self, runtime: Arc<SelectionRuntime>, shutdown: ShutdownSignal) {
         let origin = Instant::now();
+        let mut tracker = HeartbeatTracker::default();
         loop {
             let stopping = shutdown.wait_timeout(WRITER_TICK);
             // Владение подтверждается до проверки остановки. Потерянный lock
             // означает, что файл мог забрать другой инстанс: писать поверх
-            // него нельзя даже на финальном flush.
-            match self.heartbeat() {
-                Heartbeat::Owned => {}
-                Heartbeat::Lost => break,
-                // Временный сбой ФС не отменяет владение: подтверждение
-                // повторится на следующем тике, а финальный flush допустим.
-                Heartbeat::Retry => {}
+            // него нельзя даже на финальном flush. Временный сбой терпится
+            // ограниченно: постоянный отказ ФС — тоже потеря владения.
+            if !tracker.observe(self.heartbeat()) {
+                break;
             }
             let snapshot = runtime.rank_snapshot();
             if stopping {
@@ -211,6 +209,36 @@ pub enum Heartbeat {
     Lost,
     /// Временный сбой ввода-вывода; владение не опровергнуто.
     Retry,
+}
+
+/// Счётчик подряд идущих временных сбоев heartbeat.
+///
+/// Постоянный отказ ФС нельзя принимать за временный: писатель без
+/// подтверждённого владения не должен ни продолжать тики, ни делать финальный
+/// flush. После HEARTBEAT_RETRY_LIMIT подряд сбой считается потерей lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeartbeatTracker {
+    retries: u32,
+}
+
+/// Сколько подряд временных сбоев терпит писатель (5 с на 12 тиков = 60 с).
+pub const HEARTBEAT_RETRY_LIMIT: u32 = 12;
+
+impl HeartbeatTracker {
+    /// Учитывает результат heartbeat; false означает остановиться.
+    pub fn observe(&mut self, heartbeat: Heartbeat) -> bool {
+        match heartbeat {
+            Heartbeat::Owned => {
+                self.retries = 0;
+                true
+            }
+            Heartbeat::Lost => false,
+            Heartbeat::Retry => {
+                self.retries = self.retries.saturating_add(1);
+                self.retries < HEARTBEAT_RETRY_LIMIT
+            }
+        }
+    }
 }
 
 /// Guard-файл перехвата устаревшего lock.
@@ -337,33 +365,47 @@ impl LearnedLock {
     /// писать без владения. Переписываются оба признака — mtime и записанное
     /// время, поэтому живой lock не выглядит брошенным ни по одному из них.
     fn refresh(&self) -> Heartbeat {
-        let current = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Heartbeat::Lost,
-            Err(_) => return Heartbeat::Retry,
-        };
-        if !current.contains(&self.nonce) {
-            return Heartbeat::Lost;
-        }
         let written = format!(
             "pid {}\nwall_ms {}\nnonce {}\n",
             process::id(),
             wall_clock_ms(),
             self.nonce
         );
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&self.path)
-        {
+        // Читаем и пишем через один дескриптор и без truncate: в тексте
+        // остаётся nonce, даже если процесс упадёт посреди записи.
+        let mut file = match OpenOptions::new().read(true).write(true).open(&self.path) {
             Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Heartbeat::Lost,
             Err(_) => return Heartbeat::Retry,
         };
-        if file.write_all(written.as_bytes()).is_err() {
+        let mut current = String::new();
+        if file.read_to_string(&mut current).is_err() {
+            // Нечитаемое содержимое — чужой или испорченный lock, а не
+            // временный сбой: продолжать писать под ним нельзя.
+            return Heartbeat::Lost;
+        }
+        if lock_nonce(&current).as_deref() != Some(self.nonce.as_str()) {
+            return Heartbeat::Lost;
+        }
+        if file.seek(SeekFrom::Start(0)).is_err()
+            || file.write_all(written.as_bytes()).is_err()
+            || file
+                .set_len(u64::try_from(written.len()).unwrap_or(u64::MAX))
+                .is_err()
+        {
             return Heartbeat::Retry;
         }
-        match file.set_modified(SystemTime::now()) {
-            Ok(()) => Heartbeat::Owned,
+        if file.set_modified(SystemTime::now()).is_err() {
+            return Heartbeat::Retry;
+        }
+        // Путь мог быть подменён перехватом, пока мы писали: владение
+        // подтверждается только если в файле по пути всё ещё наш nonce.
+        match fs::read_to_string(&self.path) {
+            Ok(text) if lock_nonce(&text).as_deref() == Some(self.nonce.as_str()) => {
+                Heartbeat::Owned
+            }
+            Ok(_) => Heartbeat::Lost,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Heartbeat::Lost,
             Err(_) => Heartbeat::Retry,
         }
     }
@@ -371,9 +413,11 @@ impl LearnedLock {
 
 impl Drop for LearnedLock {
     fn drop(&mut self) {
+        // Удаляется только собственный lock: по пути мог уже лежать файл
+        // нового владельца.
         if fs::read_to_string(&self.path)
             .ok()
-            .is_some_and(|text| text.contains(&self.nonce))
+            .is_some_and(|text| lock_nonce(&text).as_deref() == Some(self.nonce.as_str()))
         {
             let _ = fs::remove_file(&self.path);
         }
@@ -428,6 +472,13 @@ pub fn fingerprint_for_directory(directory: &Path) -> u64 {
     let domains = fs::read(directory.join(adpi_config::DOMAINS_FILE)).unwrap_or_default();
     let strategies = fs::read(directory.join(adpi_config::STRATEGIES_FILE)).unwrap_or_default();
     adpi_core::learned::config_fingerprint(&[&service, &domains, &strategies])
+}
+
+/// Возвращает nonce из содержимого lock-файла.
+fn lock_nonce(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("nonce "))
+        .map(|value| value.trim().to_owned())
 }
 
 fn wall_clock_ms() -> u64 {
@@ -618,6 +669,36 @@ mod tests {
         );
         // Файл больше никем не удерживается: новый писатель вправе занять lock.
         assert!(LearnedWriter::open(&directory, 7).is_ok());
+    }
+
+    #[test]
+    fn a_transient_heartbeat_failure_is_tolerated_only_for_a_while() {
+        let mut tracker = super::HeartbeatTracker::default();
+        for _ in 0..(super::HEARTBEAT_RETRY_LIMIT - 1) {
+            assert!(tracker.observe(Heartbeat::Retry));
+        }
+        assert!(
+            !tracker.observe(Heartbeat::Retry),
+            "a permanent filesystem failure must stop the writer"
+        );
+        // Успешный heartbeat сбрасывает счётчик.
+        let mut tracker = super::HeartbeatTracker::default();
+        assert!(tracker.observe(Heartbeat::Retry));
+        assert!(tracker.observe(Heartbeat::Owned));
+        for _ in 0..(super::HEARTBEAT_RETRY_LIMIT - 1) {
+            assert!(tracker.observe(Heartbeat::Retry));
+        }
+    }
+
+    #[test]
+    fn a_lock_without_the_recorded_time_is_stale_even_with_a_fresh_mtime() {
+        let directory = temp_dir("garbage-lock");
+        let path = directory.join(LEARNED_LOCK_FILE);
+        fs::write(&path, b"pid 1\nnonce dead\n").expect("write lock");
+        assert!(
+            super::lock_is_stale(&path),
+            "a fresh mtime must not hide a lock without the recorded time"
+        );
     }
 
     #[test]
