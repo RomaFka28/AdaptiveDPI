@@ -24,9 +24,10 @@ pub use schema::{
     BreakerConfig, ConfigBundle, DnsPinConfig, DomainRule, DomainsFile, FilterConfig, LimitsConfig,
     QueueConfig, QuicConfig, QuicFakeConfig, RiskLevel, RuleAction, ServiceConfig, StartMode,
     StrategiesFile, StrategyConfig, StrategyParameters, StrategyStep, UpdateMode, UpdatePolicy,
-    UpdateSource, VoiceConfig, VoiceFakeConfig, DNS_PIN_MAX_HOSTS, DOMAINS_FILE, MVP_TCP_PORTS,
-    QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES,
-    SCHEMA_VERSION, SERVICE_FILE, STRATEGIES_FILE, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
+    UpdateSource, VoiceConfig, VoiceFakeConfig, DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS,
+    DOMAINS_FILE, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES,
+    QUIC_FRAGMENT_MIN_BYTES, SCHEMA_VERSION, SERVICE_FILE, STRATEGIES_FILE, VOICE_FAKE_MAX_REPEATS,
+    VOICE_FAKE_MAX_TTL,
 };
 pub use store::{
     ConfigStore, FileConfigStore, ReloadReport, SystemClock, ACTIVE_FILE_NAME, LOCK_FILE_NAME,

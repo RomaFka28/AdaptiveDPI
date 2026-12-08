@@ -105,7 +105,7 @@ fn voice_is_default(voice: &VoiceConfig) -> bool {
 
 /// Returns true when the hosts pin section holds no operator settings.
 fn dns_pin_is_default(pin: &DnsPinConfig) -> bool {
-    !pin.enabled && pin.hosts.is_empty()
+    !pin.enabled && pin.hosts.is_empty() && pin.refresh_seconds == 0
 }
 
 /// Returns true for an optional boolean that is still off.
@@ -294,10 +294,10 @@ pub const VOICE_FAKE_MAX_REPEATS: u32 = 8;
 
 /// Opt-in hosts pin for names answered by the provider instead of the site.
 ///
-/// The section is absent from the shipped document: pinning rewrites one
-/// marked block in the system hosts file, so it stays an explicit choice. The
-/// service resolves every listed name through the pinned DoH endpoint and
-/// pins only the names whose system answer differs from it.
+/// Pinning rewrites one marked block in the system hosts file, so the shipped
+/// document enables it only for the one name that a provider currently
+/// hijacks. The service resolves every listed name through the pinned DoH
+/// endpoint and pins only the names whose system answer differs from it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsPinConfig {
@@ -307,10 +307,23 @@ pub struct DnsPinConfig {
     /// Host names to check against DoH and pin when they differ.
     #[serde(default)]
     pub hosts: Vec<String>,
+    /// How often the service re-checks the listed names, in seconds.
+    ///
+    /// Zero keeps the one-shot startup behaviour with the 10 s and 45 s
+    /// retries. A positive value keeps the block following CDN rotation and
+    /// recovers from a transient DoH failure without a service restart.
+    #[serde(default)]
+    pub refresh_seconds: u32,
 }
 
 /// Maximum accepted number of pinned host names.
 pub const DNS_PIN_MAX_HOSTS: usize = 8;
+
+/// Maximum accepted re-check interval: one day.
+///
+/// Longer intervals are indistinguishable from the one-shot behaviour, and a
+/// bound keeps a typo from parking the thread for years.
+pub const DNS_PIN_MAX_REFRESH_SECONDS: u32 = 86_400;
 
 /// Returns true only when voice capture and the fake profile are fully enabled.
 ///

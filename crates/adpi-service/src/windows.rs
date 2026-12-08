@@ -525,14 +525,12 @@ fn spawn_dns_pin(
     let spawned = std::thread::Builder::new()
         .name("adpi-dns-pin".to_owned())
         .spawn(move || {
-            for delay in [0_u64, 10, 45] {
-                if delay > 0 && shutdown.wait_timeout(std::time::Duration::from_secs(delay)) {
-                    return;
-                }
+            let mut schedule = crate::dns_pin::PassSchedule::new(config.refresh_seconds);
+            loop {
                 if shutdown.is_requested() {
                     return;
                 }
-                match crate::dns_pin::apply(&config, &|| shutdown.is_requested()) {
+                let failed = match crate::dns_pin::apply(&config, &|| shutdown.is_requested()) {
                     Ok(outcome) => {
                         app.record(format!(
                             "dns pin: checked {} host(s), pinned {}, failed {}, block {}",
@@ -545,11 +543,18 @@ fn spawn_dns_pin(
                                 "unchanged"
                             }
                         ));
-                        if outcome.failed == 0 {
-                            return;
-                        }
+                        outcome.failed
                     }
-                    Err(error) => app.record(format!("dns pin skipped: {error}")),
+                    Err(error) => {
+                        app.record(format!("dns pin skipped: {error}"));
+                        1
+                    }
+                };
+                let Some(delay) = schedule.next_delay(failed) else {
+                    return;
+                };
+                if shutdown.wait_timeout(delay) {
+                    return;
                 }
             }
         });

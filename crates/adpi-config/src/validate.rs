@@ -11,9 +11,10 @@ use adpi_model::DomainName;
 
 use crate::schema::{
     valid_domain_pattern, valid_rule_pattern, ConfigBundle, DomainRule, StrategyConfig,
-    StrategyParameters, StrategyStep, UpdateMode, UpdateSource, DNS_PIN_MAX_HOSTS, MVP_TCP_PORTS,
-    QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL, QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES,
-    QUIC_FRAGMENT_UNIT_BYTES, SCHEMA_VERSION, VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
+    StrategyParameters, StrategyStep, UpdateMode, UpdateSource, DNS_PIN_MAX_HOSTS,
+    DNS_PIN_MAX_REFRESH_SECONDS, MVP_TCP_PORTS, QUIC_FAKE_MAX_REPEATS, QUIC_FAKE_MAX_TTL,
+    QUIC_FRAGMENT_MAX_BYTES, QUIC_FRAGMENT_MIN_BYTES, QUIC_FRAGMENT_UNIT_BYTES, SCHEMA_VERSION,
+    VOICE_FAKE_MAX_REPEATS, VOICE_FAKE_MAX_TTL,
 };
 use crate::{ConfigWarning, RuleAction, StartMode};
 
@@ -466,6 +467,17 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
             "service.dns_pin.enabled requires at least one host name",
         );
         return;
+    }
+    if pin.refresh_seconds > DNS_PIN_MAX_REFRESH_SECONDS {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.refresh_seconds",
+            format!(
+                "refresh interval must be at most {DNS_PIN_MAX_REFRESH_SECONDS} seconds, found {}",
+                pin.refresh_seconds
+            ),
+        );
     }
     if pin.hosts.len() > DNS_PIN_MAX_HOSTS {
         push(

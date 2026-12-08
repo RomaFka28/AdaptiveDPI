@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use adpi_config::{
     migrate_service_toml, quic_capture_enabled, validate_bundle, ConfigBundle, ConfigError,
     ConfigWarning, RuleAction, StartMode, UpdateMode, UpdateSource, ValidationCode,
-    ValidationError, DNS_PIN_MAX_HOSTS, SCHEMA_VERSION,
+    ValidationError, DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, SCHEMA_VERSION,
 };
 use adpi_model::DomainName;
 
@@ -2233,6 +2233,25 @@ fn voice_section_requires_udp_and_a_complete_fake() {
     }
 }
 
+#[test]
+fn dns_pin_refresh_interval_is_parsed_and_bounded() {
+    let refreshing = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\n"
+    );
+    let bundle = bundle_with_service(&refreshing);
+    assert_eq!(bundle.service.dns_pin.refresh_seconds, 600);
+    validate_bundle(&bundle).expect("an hourly re-check validates");
+
+    let too_long = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = {}\n",
+        DNS_PIN_MAX_REFRESH_SECONDS + 1
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&too_long)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.refresh_seconds",
+    );
+}
 #[test]
 fn dns_pin_requires_hosts_and_plain_names() {
     let valid = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\n");

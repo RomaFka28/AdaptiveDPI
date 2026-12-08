@@ -23,6 +23,47 @@ use adpi_config::DnsPinConfig;
 use adpi_win::doh;
 use adpi_win::hosts_pin::{self, HostPin};
 
+/// Retry delays after a failed pass, so a filtered DoH endpoint or a stalled
+/// resolver recovers without a restart.
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(45)];
+
+/// Delays between hosts-pin passes while the service runs.
+///
+/// The first pass runs immediately. After a failed pass the thread retries
+/// after 10 s and 45 s; after a successful pass it either stops (one-shot
+/// mode, interval zero) or waits for the configured interval, so the block
+/// follows CDN rotation and a transient failure heals on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassSchedule {
+    refresh: Option<Duration>,
+    retries: usize,
+}
+
+impl PassSchedule {
+    /// Builds the schedule for a configured re-check interval.
+    #[must_use]
+    pub fn new(refresh_seconds: u32) -> Self {
+        Self {
+            refresh: (refresh_seconds > 0).then(|| Duration::from_secs(u64::from(refresh_seconds))),
+            retries: 0,
+        }
+    }
+
+    /// Returns the delay before the next pass, or None when the thread is
+    /// done. The failed argument is the number of names whose lookup failed in
+    /// the pass that just finished.
+    pub fn next_delay(&mut self, failed: usize) -> Option<Duration> {
+        if failed > 0 {
+            if let Some(delay) = RETRY_DELAYS.get(self.retries) {
+                self.retries += 1;
+                return Some(*delay);
+            }
+        }
+        self.retries = 0;
+        self.refresh
+    }
+}
+
 /// Time budget for one DoH lookup during service start.
 pub const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time budget for the system resolver, which has no timeout of its own.
@@ -229,6 +270,7 @@ mod tests {
         let (dir, path) = temp_hosts("failed", BLOCK);
         let config = DnsPinConfig {
             enabled: true,
+            refresh_seconds: 0,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
         let outcome = apply_at(&config, &path, &|_, _| Err(()), &|| false).unwrap();
@@ -246,6 +288,7 @@ mod tests {
         let (dir, path) = temp_hosts("pinned", "127.0.0.1 localhost\n");
         let config = DnsPinConfig {
             enabled: true,
+            refresh_seconds: 0,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
         let address = Ipv4Addr::new(173, 194, 221, 198);
@@ -272,6 +315,7 @@ mod tests {
         let (dir, path) = temp_hosts("clean", BLOCK);
         let config = DnsPinConfig {
             enabled: true,
+            refresh_seconds: 0,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
         let outcome = apply_at(&config, &path, &|_, _| Ok(None), &|| false).unwrap();
@@ -332,6 +376,7 @@ mod tests {
         let (dir, path) = temp_hosts("keep-apply", BLOCK);
         let config = DnsPinConfig {
             enabled: true,
+            refresh_seconds: 0,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
         let seen = std::cell::Cell::new(false);
@@ -367,6 +412,7 @@ mod tests {
         let (dir, path) = temp_hosts("mixed", "127.0.0.1 localhost\n");
         let config = DnsPinConfig {
             enabled: true,
+            refresh_seconds: 0,
             hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
         };
         // The first name resolves, the second fails: nothing may be written,
@@ -401,6 +447,7 @@ mod tests {
         let (dir, path) = temp_hosts("cancelled", BLOCK);
         let config = DnsPinConfig {
             enabled: true,
+            refresh_seconds: 0,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
         let outcome = apply_at(&config, &path, &|_, _| Ok(None), &|| true).unwrap();
@@ -427,6 +474,41 @@ mod tests {
         assert!(pin.is_some(), "the hijacked name must be pinned");
     }
 
+    #[test]
+    fn a_one_shot_schedule_stops_after_the_first_success() {
+        let mut schedule = PassSchedule::new(0);
+        assert_eq!(schedule.next_delay(0), None, "no re-check is configured");
+    }
+
+    #[test]
+    fn a_failed_pass_retries_twice_before_giving_up() {
+        let mut schedule = PassSchedule::new(0);
+        assert_eq!(schedule.next_delay(1), Some(Duration::from_secs(10)));
+        assert_eq!(schedule.next_delay(2), Some(Duration::from_secs(45)));
+        assert_eq!(
+            schedule.next_delay(1),
+            None,
+            "a one-shot schedule gives up after two retries"
+        );
+    }
+
+    #[test]
+    fn a_refreshing_schedule_keeps_retrying_at_the_configured_interval() {
+        let mut schedule = PassSchedule::new(600);
+        assert_eq!(schedule.next_delay(0), Some(Duration::from_secs(600)));
+        assert_eq!(schedule.next_delay(1), Some(Duration::from_secs(10)));
+        assert_eq!(schedule.next_delay(1), Some(Duration::from_secs(45)));
+        assert_eq!(
+            schedule.next_delay(1),
+            Some(Duration::from_secs(600)),
+            "after the retries the schedule waits for the next refresh"
+        );
+        assert_eq!(
+            schedule.next_delay(0),
+            Some(Duration::from_secs(600)),
+            "a successful refresh keeps the interval"
+        );
+    }
     #[test]
     fn disjoint_answers_pin() {
         let system = [Ipv4Addr::new(188, 186, 154, 79)];
