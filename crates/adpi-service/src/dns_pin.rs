@@ -869,6 +869,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
+    fn a_stop_during_verification_cancels_the_pass() {
+        let (dir, path) = temp_hosts("verify-cancel", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            refresh_seconds: 0,
+            hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
+            verify: true,
+        };
+        let stopped = std::cell::Cell::new(false);
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|host, _| {
+                Ok(vec![
+                    HostPin::new(host, Ipv4Addr::new(192, 0, 2, 1)).unwrap()
+                ])
+            },
+            &|_| {
+                stopped.set(true);
+                true
+            },
+            &|| stopped.get(),
+        )
+        .unwrap();
+        assert!(
+            outcome.cancelled,
+            "a stop noticed while probing must not publish a partial result"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_cancelled_pass_writes_nothing_and_says_so() {
         let (dir, path) = temp_hosts("cancelled-pass", BLOCK);
         let config = DnsPinConfig {

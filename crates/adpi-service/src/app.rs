@@ -2242,7 +2242,7 @@ impl App for ServiceApp {
                 if dns_pin_restart_required {
                     warnings.push(ConfigWarning::new(
                         DNS_PIN_RESTART_REQUIRED,
-                        "hosts-pin settings changed; restart the service so the pin thread uses the new names and interval",
+                        "hosts-pin settings changed; restart the service so the pin thread uses the new section",
                     ));
                 }
                 let mut response = json!({

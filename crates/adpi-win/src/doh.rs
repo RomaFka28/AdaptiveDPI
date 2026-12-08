@@ -433,7 +433,7 @@ mod tests {
             operation: "WinHttpReceiveResponse",
             code: 12175,
         })));
-        assert!(!probe_result(Err(DohError::Status(0))));
+        assert!(!probe_result(Err(DohError::InvalidTimeout)));
     }
     #[test]
     fn parses_a_answers_and_ttl() {
