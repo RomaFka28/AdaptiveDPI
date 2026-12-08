@@ -1079,7 +1079,11 @@ fn render_dns_pin(value: &Value, text: &mut String) {
         .get("refresh_seconds")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let verify = pin.get("verify").and_then(Value::as_bool).unwrap_or(true);
+    let verify = pin
+        .get("verify")
+        .and_then(Value::as_bool)
+        .map_or("unknown".to_owned(), |verify| verify.to_string());
+    let auto = pin.get("auto").and_then(Value::as_bool).unwrap_or(false);
     let hosts = pin
         .get("hosts")
         .and_then(Value::as_array)
@@ -1092,7 +1096,7 @@ fn render_dns_pin(value: &Value, text: &mut String) {
         })
         .unwrap_or_default();
     text.push_str(&format!(
-        "dns_pin: mode={mode} enabled={enabled} verify={verify} refresh_seconds={refresh} hosts=[{hosts}]\n"
+        "dns_pin: mode={mode} enabled={enabled} auto={auto} verify={verify} refresh_seconds={refresh} hosts=[{hosts}]\n"
     ));
     let Some(last) = pin.get("last").filter(|last| last.is_object()) else {
         text.push_str("dns_pin_last: none\n");
@@ -1428,6 +1432,8 @@ mod render_tests {
                 "mode": "periodic",
                 "hosts": ["yt3.ggpht.com"],
                 "refresh_seconds": 600,
+                "auto": false,
+                "verify": true,
                 "last": {
                     "checked": 1,
                     "pinned": 1,
@@ -1441,7 +1447,7 @@ mod render_tests {
         render_status(&value, &mut text);
         assert!(
             text.contains(
-                "dns_pin: mode=periodic enabled=true verify=true refresh_seconds=600 hosts=[yt3.ggpht.com]"
+                "dns_pin: mode=periodic enabled=true auto=false verify=true refresh_seconds=600 hosts=[yt3.ggpht.com]"
             ),
             "{text}"
         );
@@ -1451,6 +1457,14 @@ mod render_tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn status_text_says_unknown_when_the_service_does_not_report_verification() {
+        let value = json!({"dns_pin": {"enabled": true, "mode": "one_shot", "hosts": []}});
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(text.contains("verify=unknown"), "{text}");
     }
 
     #[test]

@@ -1109,6 +1109,7 @@ struct DnsPinStatus {
     enabled: bool,
     hosts: Vec<String>,
     refresh_seconds: u32,
+    auto: bool,
     verify: bool,
     checked: usize,
     pinned: usize,
@@ -1131,6 +1132,7 @@ impl DnsPinStatus {
             "mode": mode,
             "hosts": self.hosts,
             "refresh_seconds": self.refresh_seconds,
+            "auto": self.auto,
             "verify": self.verify,
             "last": {
                 "checked": self.checked,
@@ -1150,6 +1152,7 @@ struct DnsPinSignature {
     /// Canonical form: the order in the document does not change behaviour.
     hosts: Vec<String>,
     refresh_seconds: u32,
+    auto: bool,
     verify: bool,
 }
 
@@ -1161,6 +1164,7 @@ impl DnsPinSignature {
             enabled: service.dns_pin.enabled,
             hosts,
             refresh_seconds: service.dns_pin.refresh_seconds,
+            auto: service.dns_pin.auto,
             verify: service.dns_pin.verify,
         }
     }
@@ -1354,6 +1358,7 @@ impl ServiceApp {
             enabled: config.enabled,
             hosts: config.hosts.clone(),
             refresh_seconds: config.refresh_seconds,
+            auto: config.auto,
             verify: config.verify,
             checked: outcome.checked,
             pinned: outcome.pinned,

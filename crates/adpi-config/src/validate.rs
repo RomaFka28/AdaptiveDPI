@@ -481,10 +481,18 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
             ),
         );
     }
+    if pin.auto && !pin.verify {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.verify",
+            "auto discovery requires certificate verification",
+        );
+    }
     if !pin.enabled {
         return;
     }
-    if pin.hosts.is_empty() {
+    if pin.hosts.is_empty() && !pin.auto {
         push(
             issues,
             ValidationCode::InvalidDnsPin,

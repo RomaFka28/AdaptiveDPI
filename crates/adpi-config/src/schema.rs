@@ -105,7 +105,7 @@ fn voice_is_default(voice: &VoiceConfig) -> bool {
 
 /// Returns true when the hosts pin section holds no operator settings.
 fn dns_pin_is_default(pin: &DnsPinConfig) -> bool {
-    !pin.enabled && pin.hosts.is_empty() && pin.refresh_seconds == 0 && pin.verify
+    !pin.enabled && pin.hosts.is_empty() && pin.refresh_seconds == 0 && !pin.auto && pin.verify
 }
 
 /// Returns true for an optional boolean that is still off.
@@ -316,6 +316,13 @@ pub struct DnsPinConfig {
     /// resolver into a busy loop.
     #[serde(default)]
     pub refresh_seconds: u32,
+    /// Whether exact allowlist domains are added to the checked names.
+    ///
+    /// Off by default: automatic discovery is only safe together with the
+    /// certificate probe, because a DoH answer that differs from the system one
+    /// is not proof by itself that the address serves the name.
+    #[serde(default)]
+    pub auto: bool,
     /// Whether a written pin is proven by an HTTPS request to the name.
     ///
     /// The request goes through the freshly written block, so the certificate
@@ -341,6 +348,7 @@ impl Default for DnsPinConfig {
             enabled: false,
             hosts: Vec::new(),
             refresh_seconds: 0,
+            auto: false,
             verify: true,
         }
     }

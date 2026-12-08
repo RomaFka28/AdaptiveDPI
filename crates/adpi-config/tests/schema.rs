@@ -2347,6 +2347,22 @@ fn a_default_pin_section_is_not_serialized() {
     );
 }
 #[test]
+fn auto_discovery_requires_verification_and_is_parsed() {
+    let auto_ok = format!("{SERVICE}\n[dns_pin]\nenabled = true\nauto = true\n");
+    let bundle = bundle_with_service(&auto_ok);
+    assert!(bundle.service.dns_pin.auto);
+    assert!(bundle.service.dns_pin.verify, "the default stays on");
+    validate_bundle(&bundle).expect("auto with verification validates");
+
+    let auto_unverified =
+        format!("{SERVICE}\n[dns_pin]\nenabled = true\nauto = true\nverify = false\n");
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&auto_unverified)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.verify",
+    );
+}
+#[test]
 fn dns_pin_requires_hosts_and_plain_names() {
     let valid = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\n");
     validate_bundle(&bundle_with_service(&valid)).expect("dns pin config must validate");

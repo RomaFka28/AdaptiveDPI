@@ -2021,3 +2021,33 @@ fn enabling_voice_asks_for_a_restart_because_it_widens_capture() {
         "enabling voice changes the WinDivert filter: {warnings:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn changing_auto_discovery_asks_for_a_restart() {
+    let directory = TestDir::new("dns-pin-auto");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\nauto = false\nverify = true\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate_service = service.replace("auto = false", "auto = true");
+    let candidate =
+        directory.sources_with_service("candidate", &candidate_service, INITIAL_DOMAINS);
+    let response = apply(&app, &candidate).expect("the auto switch applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "the pin thread expands auto from the startup snapshot: {warnings:?}"
+    );
+}

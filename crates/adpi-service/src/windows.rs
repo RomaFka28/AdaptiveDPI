@@ -320,7 +320,7 @@ impl WindowsLifecycle {
             app.record(error);
         }
         let metrics = app.metrics();
-        let dns_pin = bundle.service.dns_pin.clone();
+        let dns_pin = crate::dns_pin::effective_config(&bundle.service.dns_pin, &bundle.domains);
         let pin_app = Arc::clone(&app);
         let pin_thread = Arc::clone(&self.pin_thread);
         let learned_thread = Arc::clone(&self.learned_thread);

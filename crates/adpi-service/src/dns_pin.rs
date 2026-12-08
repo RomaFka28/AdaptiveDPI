@@ -20,7 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
-use adpi_config::DnsPinConfig;
+use adpi_config::{DnsPinConfig, DomainRule, RuleAction, DNS_PIN_MAX_HOSTS};
 use adpi_win::doh;
 use adpi_win::hosts_pin::{self, HostPin};
 
@@ -237,6 +237,40 @@ fn probe_pin(host: &str) -> bool {
     adpi_win::doh::probe_tls(host, VERIFY_TIMEOUT)
 }
 
+/// Expands an auto section with the exact allowlist domains.
+///
+/// Wildcard and IPv4 rules are skipped: a hosts pin is a single name and the
+/// block cannot express a suffix. Explicit names keep their order and come
+/// first, duplicates are ignored case-insensitively, and the combined list
+/// stays within the configured maximum.
+#[must_use]
+pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinConfig {
+    let mut effective = config.clone();
+    if !config.auto {
+        return effective;
+    }
+    for rule in rules {
+        if effective.hosts.len() >= DNS_PIN_MAX_HOSTS {
+            break;
+        }
+        if rule.action != RuleAction::Allow {
+            continue;
+        }
+        if rule.pattern.starts_with("*.") || rule.pattern.contains('/') {
+            continue;
+        }
+        if effective
+            .hosts
+            .iter()
+            .any(|host| host.eq_ignore_ascii_case(&rule.pattern))
+        {
+            continue;
+        }
+        effective.hosts.push(rule.pattern.clone());
+    }
+    effective
+}
+
 /// Removes the managed block from the system hosts file.
 ///
 /// # Errors
@@ -370,6 +404,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -389,6 +424,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -417,6 +453,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -478,6 +515,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -515,6 +553,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             verify: true,
             hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
         };
@@ -551,6 +590,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -614,6 +654,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             verify: true,
             hosts: vec!["cdn.example".to_owned()],
         };
@@ -643,6 +684,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 600,
+            auto: false,
             verify: true,
             hosts: vec!["cdn.example".to_owned()],
         };
@@ -668,6 +710,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             verify: true,
             hosts: vec!["cdn.example".to_owned()],
         };
@@ -701,6 +744,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             verify: true,
             hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
         };
@@ -736,6 +780,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             hosts: vec!["a.example".to_owned()],
             verify: true,
         };
@@ -768,6 +813,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             hosts: vec!["a.example".to_owned()],
             verify: true,
         };
@@ -798,6 +844,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             hosts: vec!["a.example".to_owned()],
             verify: true,
         };
@@ -841,6 +888,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             hosts: vec!["good.example".to_owned(), "bad.example".to_owned()],
             verify: true,
         };
@@ -875,6 +923,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
             verify: true,
         };
@@ -915,6 +964,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            auto: false,
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -935,6 +985,82 @@ mod tests {
         assert!(!outcome.changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), BLOCK);
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn auto_expands_exact_allowlist_domains_only() {
+        let rule = |pattern: &str, action: RuleAction| DomainRule {
+            pattern: pattern.to_owned(),
+            action,
+            strategy_candidates: Vec::new(),
+            exclusions: Vec::new(),
+        };
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["explicit.example".to_owned()],
+            refresh_seconds: 0,
+            auto: true,
+            verify: true,
+        };
+        let rules = vec![
+            rule("explicit.example", RuleAction::Allow),
+            rule("insta.example", RuleAction::Allow),
+            rule("*.skip.example", RuleAction::Allow),
+            rule("excluded.example", RuleAction::Exclude),
+            rule("10.0.0.0/8", RuleAction::Allow),
+            rule("second.example", RuleAction::Allow),
+        ];
+        let effective = effective_config(&config, &rules);
+        assert_eq!(
+            effective.hosts,
+            vec![
+                "explicit.example".to_owned(),
+                "insta.example".to_owned(),
+                "second.example".to_owned()
+            ],
+            "explicit stays first, duplicates, wildcards, excludes and CIDR are skipped"
+        );
+    }
+
+    #[test]
+    fn auto_off_keeps_the_configured_names() {
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["explicit.example".to_owned()],
+            refresh_seconds: 0,
+            auto: false,
+            verify: true,
+        };
+        let rules = vec![DomainRule {
+            pattern: "insta.example".to_owned(),
+            action: RuleAction::Allow,
+            strategy_candidates: Vec::new(),
+            exclusions: Vec::new(),
+        }];
+        assert_eq!(effective_config(&config, &rules).hosts, config.hosts);
+    }
+
+    #[test]
+    fn auto_respects_the_name_limit() {
+        let rules: Vec<DomainRule> = (0..DNS_PIN_MAX_HOSTS + 4)
+            .map(|index| DomainRule {
+                pattern: format!("h{index}.example"),
+                action: RuleAction::Allow,
+                strategy_candidates: Vec::new(),
+                exclusions: Vec::new(),
+            })
+            .collect();
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            auto: true,
+            verify: true,
+        };
+        assert_eq!(
+            effective_config(&config, &rules).hosts.len(),
+            DNS_PIN_MAX_HOSTS,
+            "the combined list stays within the limit"
+        );
     }
     #[test]
     fn a_failed_pass_retries_twice_before_giving_up() {
