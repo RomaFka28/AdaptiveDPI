@@ -1726,8 +1726,8 @@ fn disabled_auto_switch_recovers_the_current_strategy_after_cooldown_without_swi
     let state = controller.domain_state(&domain).expect("domain state");
     assert_eq!(
         state.breaker(&current).expect("breaker").state(),
-        CircuitBreaker::Closed,
-        "gate-off recovery clears the cooldown so the same strategy keeps applying"
+        CircuitBreaker::HalfOpen,
+        "recovery applies the strategy without faking a success; real traffic closes the breaker"
     );
     assert_eq!(
         state.switches(),
@@ -2053,8 +2053,8 @@ fn passive_failover_promotes_a_recovered_half_open_candidate() {
             .breaker(&candidate)
             .expect("candidate breaker")
             .state(),
-        CircuitBreaker::Closed,
-        "the promotion records the recovery"
+        CircuitBreaker::HalfOpen,
+        "the promotion is a traffic attempt, not a recorded success"
     );
     assert_eq!(state.current(), Some(&candidate));
     assert_eq!(state.switches(), 1);

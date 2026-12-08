@@ -2145,6 +2145,17 @@ impl Controller for SelectorController {
         decision
     }
 
+    fn passive_timeout_active(&self) -> bool {
+        if self.runtime.auto_switch() {
+            return false;
+        }
+        self.selector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy()
+            .passive_failover
+    }
+
     fn observe(&self, _event: &AuditEvent) {}
 
     fn complete_flow(&mut self, flow: &FlowKey) {
@@ -2338,6 +2349,7 @@ mod tests {
     use super::{switch_delta, SelectionPolicy, SelectionRuntime, Selector, SelectorController};
     use crate::domain_state::WouldSwitchReason;
     use crate::rules::RuleKey;
+    use crate::traits::Controller;
     use crate::verdicts::Verdict;
     use adpi_model::{Decision, DomainName, FlowKey, Protocol, StrategyId};
     use std::collections::BTreeMap;
@@ -2637,6 +2649,23 @@ mod tests {
                 .would_switch
                 .is_some(),
             "a due expiry consumed by feedback must refresh the projection"
+        );
+    }
+    #[test]
+    fn the_passive_deadline_follows_the_runtime_adaptive_gate() {
+        let domain = DomainName::parse("deadline.example.com").expect("valid domain");
+        let mut map = BTreeMap::new();
+        map.insert(domain.clone(), vec![StrategyId::new("a")]);
+        let policy = SelectionPolicy {
+            passive_failover: true,
+            ..SelectionPolicy::default()
+        };
+        let mut controller = SelectorController::new(policy, map);
+        assert!(controller.passive_timeout_active());
+        controller.set_auto_switch(true);
+        assert!(
+            !controller.passive_timeout_active(),
+            "adaptive mode must keep the flow_ttl handshake deadline"
         );
     }
     #[test]

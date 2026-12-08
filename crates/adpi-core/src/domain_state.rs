@@ -954,12 +954,10 @@ impl DomainState {
         match breaker.state() {
             CircuitBreaker::Closed => return Decision::Apply(current),
             CircuitBreaker::HalfOpen if recovered => {
-                // Cooldown is over and no probe is in flight. Record the
-                // recovery as a success for this strategy only: the gate is
-                // off, so no adaptive decision is permitted. The synthetic
-                // success also closes the failure episode, otherwise a second
-                // burst would leave the domain in Direct for the whole window.
-                breaker.record_success(now);
+                // Cooldown is over and no probe is in flight. The recovery is
+                // a traffic attempt, not a proven success: the breaker stays
+                // HalfOpen until real traffic closes it, so one later failure
+                // reopens it instead of being masked by a synthetic success.
             }
             // A half-open strategy is not proven bad: the cooldown expired and
             // the recovery path above owns it. Only an Open breaker is a
@@ -968,7 +966,10 @@ impl DomainState {
             CircuitBreaker::Open(_) => {}
         }
         if recovered {
-            self.note_current_success(&current);
+            // A recovery attempt starts a new episode: a failure right after it
+            // is a fresh signal and may switch once, while the breaker history
+            // stays intact because no success was recorded.
+            self.passive_switch_at = None;
             return Decision::Apply(current);
         }
 
@@ -982,11 +983,6 @@ impl DomainState {
             if !self.passive_episode_spent(now) {
                 if let Some(candidate) = self.passive_failover_candidate(candidates, ip, now) {
                     if self.budget.allows(now) && self.budget.record(now) {
-                        if let Some(breaker) = self.breakers.get_mut(&candidate) {
-                            if breaker.state() == CircuitBreaker::HalfOpen {
-                                breaker.record_success(now);
-                            }
-                        }
                         self.current = Some(candidate.clone());
                         self.switches = self.switches.saturating_add(1);
                         self.last_switch = now;
@@ -1448,7 +1444,7 @@ impl DomainState {
 #[cfg(test)]
 mod tests {
     use super::{DomainState, RuleKey, SelectionPolicy, WouldSwitchReason, PASSIVE_EPISODE_WINDOW};
-    use crate::breaker::BreakerConfig;
+    use crate::breaker::{BreakerConfig, CircuitBreaker};
     use crate::scoring::AttemptOutcome;
     use adpi_model::{Decision, DomainName, StrategyId};
     use std::net::Ipv4Addr;
@@ -1989,6 +1985,16 @@ mod tests {
             ),
             Decision::Apply(b),
             "a recovered HalfOpen alternative must be usable again"
+        );
+        let state = &state;
+        assert_eq!(
+            state
+                .breakers
+                .get(&StrategyId::new("b"))
+                .expect("breaker")
+                .state(),
+            CircuitBreaker::HalfOpen,
+            "promotion must not synthesize a success"
         );
     }
 

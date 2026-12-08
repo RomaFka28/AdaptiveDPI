@@ -260,6 +260,16 @@ pub trait Controller {
     ) {
     }
 
+    /// Возвращает true, если сейчас действует пассивный режим и его
+    /// сокращённый таймаут наблюдения handshake.
+    ///
+    /// Default true сохраняет поведение старых controller'ов и тестов,
+    /// которые задают таймаут напрямую; SelectorController выключает его при
+    /// включённом администратором auto_switch.
+    fn passive_timeout_active(&self) -> bool {
+        true
+    }
+
     /// Учитывает успешный handshake.
     fn record_success(
         &mut self,

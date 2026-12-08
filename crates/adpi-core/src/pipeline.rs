@@ -1320,6 +1320,12 @@ where
     /// уже ограничено `flow_ttl` в sanitized, поэтому здесь достаточно
     /// fallback на flow_ttl.
     fn observed_handshake_ttl(&self) -> Duration {
+        // Сокращённый порог принадлежит пассивному пути. Администратор может
+        // включить auto_switch во время работы, не пересобирая конфиг
+        // pipeline, поэтому режим проверяется у controller'а на каждом чтении.
+        if !self.controller.passive_timeout_active() {
+            return self.config.flow_ttl;
+        }
         self.config
             .handshake_outcome_timeout
             .unwrap_or(self.config.flow_ttl)
@@ -3649,6 +3655,21 @@ where
             return;
         }
         if !self.verdicts.has_evidence(&flow) {
+            // FIN без свидетельства (SYN не наблюдался или слот вытеснен) —
+            // это всё равно клиентский abort, но только для потока, у
+            // которого был ожидающий handshake. Иначе с сокращённым таймаутом
+            // он дозрел бы до Timeout и записал ложный отказ breaker'а;
+            // обычный HTTP-FIN сюда не попадает.
+            let observes = self
+                .pending_handshakes
+                .get(&flow)
+                .is_some_and(|pending| pending.observes);
+            if self.pending_handshakes.remove(&flow).is_some() {
+                self.complete_flow(&flow);
+                if observes && !abort_counted {
+                    self.increment("detect.client_abort", 1);
+                }
+            }
             return;
         }
         if self.verdicts.has_server_hello(&flow) {
