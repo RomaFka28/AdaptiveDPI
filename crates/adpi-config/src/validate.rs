@@ -458,7 +458,7 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
     let pin = &service.dns_pin;
     // The interval bound is checked even for a disabled section: an
     // out-of-range value is a configuration error, not an inactive one, and
-    // the thread reads it as soon as the section is enabled.
+    // the startup snapshot carries it into the pin thread on the next start.
     if pin.refresh_seconds > DNS_PIN_MAX_REFRESH_SECONDS {
         push(
             issues,
