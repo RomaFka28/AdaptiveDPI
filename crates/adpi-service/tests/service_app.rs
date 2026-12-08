@@ -566,6 +566,7 @@ fn status_reports_the_last_hosts_pin_pass() {
         enabled: true,
         hosts: vec!["yt3.ggpht.com".to_owned()],
         refresh_seconds: 600,
+        verify: true,
     };
     app.record_dns_pin_pass(
         &config,
@@ -588,6 +589,11 @@ fn status_reports_the_last_hosts_pin_pass() {
         serde_json::json!(["yt3.ggpht.com"])
     );
     assert_eq!(status["dns_pin"]["refresh_seconds"], serde_json::json!(600));
+    assert_eq!(
+        status["dns_pin"]["verify"],
+        serde_json::json!(true),
+        "certificate verification is on by default"
+    );
     assert_eq!(status["dns_pin"]["last"]["checked"], serde_json::json!(1));
     assert_eq!(status["dns_pin"]["last"]["pinned"], serde_json::json!(1));
     assert_eq!(status["dns_pin"]["last"]["failed"], serde_json::json!(0));
@@ -629,6 +635,7 @@ fn status_reports_the_last_hosts_pin_pass() {
         enabled: true,
         hosts: vec!["yt3.ggpht.com".to_owned()],
         refresh_seconds: 0,
+        verify: true,
     };
     app.record_dns_pin_pass(
         &one_shot,
@@ -665,6 +672,7 @@ fn status_reports_the_last_hosts_pin_pass() {
         enabled: false,
         hosts: vec!["yt3.ggpht.com".to_owned()],
         refresh_seconds: 600,
+        verify: true,
     };
     app.record_dns_pin_pass(
         &disabled,

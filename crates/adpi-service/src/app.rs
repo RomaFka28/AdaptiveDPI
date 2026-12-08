@@ -1109,6 +1109,7 @@ struct DnsPinStatus {
     enabled: bool,
     hosts: Vec<String>,
     refresh_seconds: u32,
+    verify: bool,
     checked: usize,
     pinned: usize,
     failed: usize,
@@ -1130,6 +1131,7 @@ impl DnsPinStatus {
             "mode": mode,
             "hosts": self.hosts,
             "refresh_seconds": self.refresh_seconds,
+            "verify": self.verify,
             "last": {
                 "checked": self.checked,
                 "pinned": self.pinned,
@@ -1350,6 +1352,7 @@ impl ServiceApp {
             enabled: config.enabled,
             hosts: config.hosts.clone(),
             refresh_seconds: config.refresh_seconds,
+            verify: config.verify,
             checked: outcome.checked,
             pinned: outcome.pinned,
             failed: outcome.failed,

@@ -68,7 +68,8 @@ SCM; `uninstall` читает `install.json` и записанные пути, �
 `pipeline` и `windivert` принадлежат ответу `status`, а не doctor.
 Если поток `[dns_pin]` уже сделал проход, `status` содержит объект `dns_pin`:
 `enabled`, `mode` (`periodic`/`one_shot`/`disabled`), `hosts`,
-`refresh_seconds` и вложенный `last` — `checked`/`pinned`/`failed` (числа имён),
+`refresh_seconds`, `verify` (сертификатная проверка запиненного имени) и
+вложенный `last` — `checked`/`pinned`/`failed` (числа имён),
 `changed` (bool: изменился ли файл — запись блока или его снятие) и `at_unix`
 (секунды Unix, время окончания прохода). Текстовый `status` печатает те же
 данные строками `dns_pin:` и `dns_pin_last:`. Отменённый остановкой проход в

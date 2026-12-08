@@ -2315,6 +2315,18 @@ fn dns_pin_refresh_interval_is_parsed_and_bounded() {
     validate_bundle(&bundle_with_service(&at_min)).expect("the minimum interval is accepted");
 }
 #[test]
+fn dns_pin_verification_defaults_on_and_is_persisted_when_off() {
+    assert!(adpi_config::DnsPinConfig::default().verify);
+    let mut config = adpi_config::ServiceConfig::default();
+    assert!(config.dns_pin.verify);
+    config.dns_pin.verify = false;
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(text.contains("verify = false"), "{text}");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert!(!parsed.dns_pin.verify);
+}
+
+#[test]
 fn dns_pin_requires_hosts_and_plain_names() {
     let valid = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\n");
     validate_bundle(&bundle_with_service(&valid)).expect("dns pin config must validate");

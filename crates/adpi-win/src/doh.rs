@@ -98,7 +98,7 @@ pub fn query_a(name: &str, timeout: Duration) -> Result<DohAnswer, DohError> {
         return Err(DohError::InvalidTimeout);
     }
     let path = format!("{DOH_PATH}?name={name}&type=A");
-    let body = https_get(&path, timeout)?;
+    let body = https_get(DOH_HOST, &path, timeout)?;
     parse_json(&body)
 }
 
@@ -165,8 +165,24 @@ fn normalize_name(name: &str) -> Result<String, DohError> {
     Ok(normalized)
 }
 
-/// One bounded HTTPS GET against the pinned host.
-fn https_get(path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
+/// Returns true when `host` completes a TLS handshake with a valid
+/// certificate for its name through the system resolver.
+///
+/// WinHttp validates the certificate against the requested host, so any HTTP
+/// status (including 403) still proves the address really serves this name;
+/// only a transport, certificate or DNS failure returns false. The caller
+/// uses this to keep a pin only after the block points at the address.
+#[must_use]
+pub fn probe_tls(host: &str, timeout: Duration) -> bool {
+    match https_get(host, "/", timeout) {
+        Ok(_) => true,
+        Err(DohError::Status(_)) => true,
+        Err(_) => false,
+    }
+}
+
+/// One bounded HTTPS GET against `host`.
+fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
     let timeout_ms = i32::try_from(timeout.as_millis())
         .unwrap_or(i32::MAX)
         .max(1);
@@ -192,7 +208,7 @@ fn https_get(path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
         return Err(last_winhttp("WinHttpSetTimeouts"));
     }
 
-    let host = wide(DOH_HOST);
+    let host = wide(host);
     // SAFETY: the session is live, the host is NUL-terminated and the port is
     // the documented HTTPS default.
     let connect = Connect(unsafe {

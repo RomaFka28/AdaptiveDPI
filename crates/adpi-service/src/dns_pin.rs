@@ -69,6 +69,8 @@ impl PassSchedule {
 pub const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time budget for the system resolver, which has no timeout of its own.
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Time budget for the certificate probe of one pinned name.
+pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Summary of one pin pass, written to the service log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,21 +104,32 @@ pub fn apply(
     config: &DnsPinConfig,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<PinOutcome, hosts_pin::HostsPinError> {
-    apply_at(config, &hosts_pin::system_hosts_path(), &pin_for, cancelled)
+    apply_at(
+        config,
+        &hosts_pin::system_hosts_path(),
+        &pin_for,
+        &probe_pin,
+        cancelled,
+    )
 }
 
 /// Applies the configuration to one hosts file with an injectable resolver.
 ///
 /// Production calls it with the system file and the real DoH lookup; tests use
 /// a temporary file so the fail-open rule is checked without network access.
-/// Resolver seam: returns a pin for one name; `keep` says the block already
+/// Resolver seam: returns pins for one name; `keep` says the block already
 /// pins that name.
 type Resolver<'a> = dyn Fn(&str, bool) -> Result<Vec<HostPin>, ()> + 'a;
+
+/// Certificate seam: true when the name answers with a certificate for
+/// itself through the block that was just written.
+type Verifier<'a> = dyn Fn(&str) -> bool + 'a;
 
 fn apply_at(
     config: &DnsPinConfig,
     path: &Path,
     resolve: &Resolver<'_>,
+    verify: &Verifier<'_>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<PinOutcome, hosts_pin::HostsPinError> {
     // A name the block already pins answers with that mapping, so the system
@@ -163,7 +176,31 @@ fn apply_at(
             cancelled: cancelled(),
         });
     }
-    let changed = hosts_pin::apply_at(path, &pins)?;
+    let mut changed = hosts_pin::apply_at(path, &pins)?;
+    // The block is on disk now, so the probe reaches the pinned address
+    // through the system resolver. A name that cannot complete a certificate
+    // handshake there is dropped again in the same pass: a pin that serves
+    // nobody is worse than the hijacked answer it replaced.
+    if config.verify && !pins.is_empty() {
+        let mut verdicts: std::collections::BTreeMap<&str, bool> =
+            std::collections::BTreeMap::new();
+        for pin in &pins {
+            if !verdicts.contains_key(pin.host.as_str()) {
+                verdicts.insert(pin.host.as_str(), verify(&pin.host));
+            }
+        }
+        let dropped = verdicts.values().filter(|ok| !**ok).count();
+        if dropped > 0 {
+            let kept: Vec<HostPin> = pins
+                .iter()
+                .filter(|pin| verdicts[pin.host.as_str()])
+                .cloned()
+                .collect();
+            failed += dropped;
+            pinned = verdicts.values().filter(|ok| **ok).count();
+            changed = hosts_pin::apply_at(path, &kept)? || changed;
+        }
+    }
     Ok(PinOutcome {
         checked,
         pinned,
@@ -171,6 +208,13 @@ fn apply_at(
         changed,
         cancelled: false,
     })
+}
+
+/// Certificate probe used by production: the block already points the name
+/// at the pinned address, so an HTTPS request through the system resolver
+/// validates the certificate for that name.
+fn probe_pin(host: &str) -> bool {
+    adpi_win::doh::probe_tls(host, VERIFY_TIMEOUT)
 }
 
 /// Removes the managed block from the system hosts file.
@@ -280,6 +324,15 @@ fn resolve_system_blocking(host: &str) -> Vec<Ipv4Addr> {
 mod tests {
     use super::*;
 
+    fn apply_ok(
+        config: &DnsPinConfig,
+        path: &Path,
+        resolve: &Resolver<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PinOutcome, hosts_pin::HostsPinError> {
+        apply_at(config, path, resolve, &|_| true, cancelled)
+    }
+
     fn temp_hosts(tag: &str, content: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("adpi-dns-pin-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -297,9 +350,10 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(&config, &path, &|_, _| Err(()), &|| false).unwrap();
+        let outcome = apply_ok(&config, &path, &|_, _| Err(()), &|| false).unwrap();
         assert_eq!(outcome.failed, 1);
         assert!(
             !outcome.changed,
@@ -315,10 +369,11 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
         let address = Ipv4Addr::new(173, 194, 221, 198);
-        let outcome = apply_at(
+        let outcome = apply_ok(
             &config,
             &path,
             &|_, _| {
@@ -342,9 +397,10 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(&config, &path, &|_, _| Ok(Vec::new()), &|| false).unwrap();
+        let outcome = apply_ok(&config, &path, &|_, _| Ok(Vec::new()), &|| false).unwrap();
         assert_eq!(outcome.pinned, 0);
         assert!(outcome.changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
@@ -402,10 +458,11 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
         let seen = std::cell::Cell::new(false);
-        let outcome = apply_at(
+        let outcome = apply_ok(
             &config,
             &path,
             &|host, keep| {
@@ -438,11 +495,12 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            verify: true,
             hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
         };
         // The first name resolves, the second fails: nothing may be written,
         // so the pass is repeated by the caller instead of guessing.
-        let outcome = apply_at(
+        let outcome = apply_ok(
             &config,
             &path,
             &|host, _| {
@@ -473,9 +531,10 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(&config, &path, &|_, _| Ok(Vec::new()), &|| true).unwrap();
+        let outcome = apply_ok(&config, &path, &|_, _| Ok(Vec::new()), &|| true).unwrap();
         assert!(!outcome.changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), BLOCK);
         let _ = std::fs::remove_dir_all(dir);
@@ -535,9 +594,10 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            verify: true,
             hosts: vec!["cdn.example".to_owned()],
         };
-        let outcome = apply_at(
+        let outcome = apply_ok(
             &config,
             &path,
             &|_, _| {
@@ -563,6 +623,7 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 600,
+            verify: true,
             hosts: vec!["cdn.example".to_owned()],
         };
         let pins = || {
@@ -571,9 +632,9 @@ mod tests {
                 HostPin::new("cdn.example", Ipv4Addr::new(192, 0, 2, 11)).unwrap(),
             ])
         };
-        let first = apply_at(&config, &path, &|_, _| pins(), &|| false).unwrap();
+        let first = apply_ok(&config, &path, &|_, _| pins(), &|| false).unwrap();
         assert!(first.changed, "the first pass writes the block");
-        let second = apply_at(&config, &path, &|_, _| pins(), &|| false).unwrap();
+        let second = apply_ok(&config, &path, &|_, _| pins(), &|| false).unwrap();
         assert!(
             !second.changed,
             "an unchanged multi-address answer must not rewrite the file"
@@ -587,11 +648,12 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            verify: true,
             hosts: vec!["cdn.example".to_owned()],
         };
         let pin = HostPin::new("cdn.example", Ipv4Addr::new(192, 0, 2, 10)).unwrap();
         let outcome =
-            apply_at(&config, &path, &|_, _| Ok(vec![pin.clone(); 3]), &|| false).unwrap();
+            apply_ok(&config, &path, &|_, _| Ok(vec![pin.clone(); 3]), &|| false).unwrap();
         assert_eq!(outcome.pinned, 1);
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("192.0.2.10 cdn.example").count(), 1, "{text}");
@@ -619,10 +681,11 @@ mod tests {
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            verify: true,
             hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
         };
         let calls = std::cell::Cell::new(0_u32);
-        let outcome = apply_at(
+        let outcome = apply_ok(
             &config,
             &path,
             &|_, _| {
@@ -648,14 +711,116 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_fails_the_certificate_probe_is_unpinned() {
+        let (dir, path) = temp_hosts("verify-drop", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            refresh_seconds: 0,
+            hosts: vec!["a.example".to_owned()],
+            verify: true,
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| {
+                Ok(vec![
+                    HostPin::new("a.example", Ipv4Addr::new(192, 0, 2, 1)).unwrap()
+                ])
+            },
+            &|_| false,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.pinned, 0, "the unproven pin is removed again");
+        assert_eq!(outcome.failed, 1);
+        assert!(outcome.changed);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "127.0.0.1 localhost\n",
+            "the block is gone, the original file is back"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_name_that_passes_the_certificate_probe_keeps_its_pin() {
+        let (dir, path) = temp_hosts("verify-keep", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            refresh_seconds: 0,
+            hosts: vec!["a.example".to_owned()],
+            verify: true,
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| {
+                Ok(vec![
+                    HostPin::new("a.example", Ipv4Addr::new(192, 0, 2, 1)).unwrap()
+                ])
+            },
+            &|_| true,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.pinned, 1);
+        assert_eq!(outcome.failed, 0);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("192.0.2.1 a.example"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn verification_is_skipped_when_disabled_and_runs_once_per_name() {
+        let (dir, path) = temp_hosts("verify-seam", "127.0.0.1 localhost\n");
+        let probes = std::cell::Cell::new(0_u32);
+        let config = DnsPinConfig {
+            enabled: true,
+            refresh_seconds: 0,
+            hosts: vec!["a.example".to_owned()],
+            verify: true,
+        };
+        apply_at(
+            &config,
+            &path,
+            &|_, _| {
+                Ok(vec![
+                    HostPin::new("a.example", Ipv4Addr::new(192, 0, 2, 1)).unwrap(),
+                    HostPin::new("a.example", Ipv4Addr::new(192, 0, 2, 2)).unwrap(),
+                ])
+            },
+            &|_| {
+                probes.set(probes.get() + 1);
+                true
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(probes.get(), 1, "one probe per name, not per address");
+
+        let mut unverified = config;
+        unverified.verify = false;
+        apply_at(
+            &unverified,
+            &path,
+            &|_, _| Ok(Vec::new()),
+            &|_| panic!("verification must not run when disabled"),
+            &|| false,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
     fn a_cancelled_pass_writes_nothing_and_says_so() {
         let (dir, path) = temp_hosts("cancelled-pass", BLOCK);
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,
+            verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(
+        let outcome = apply_ok(
             &config,
             &path,
             &|_, _| {

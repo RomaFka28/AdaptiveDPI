@@ -1079,6 +1079,7 @@ fn render_dns_pin(value: &Value, text: &mut String) {
         .get("refresh_seconds")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let verify = pin.get("verify").and_then(Value::as_bool).unwrap_or(true);
     let hosts = pin
         .get("hosts")
         .and_then(Value::as_array)
@@ -1091,7 +1092,7 @@ fn render_dns_pin(value: &Value, text: &mut String) {
         })
         .unwrap_or_default();
     text.push_str(&format!(
-        "dns_pin: mode={mode} enabled={enabled} refresh_seconds={refresh} hosts=[{hosts}]\n"
+        "dns_pin: mode={mode} enabled={enabled} verify={verify} refresh_seconds={refresh} hosts=[{hosts}]\n"
     ));
     let Some(last) = pin.get("last").filter(|last| last.is_object()) else {
         text.push_str("dns_pin_last: none\n");
@@ -1440,7 +1441,7 @@ mod render_tests {
         render_status(&value, &mut text);
         assert!(
             text.contains(
-                "dns_pin: mode=periodic enabled=true refresh_seconds=600 hosts=[yt3.ggpht.com]"
+                "dns_pin: mode=periodic enabled=true verify=true refresh_seconds=600 hosts=[yt3.ggpht.com]"
             ),
             "{text}"
         );

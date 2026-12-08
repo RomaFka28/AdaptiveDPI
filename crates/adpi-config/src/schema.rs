@@ -105,7 +105,7 @@ fn voice_is_default(voice: &VoiceConfig) -> bool {
 
 /// Returns true when the hosts pin section holds no operator settings.
 fn dns_pin_is_default(pin: &DnsPinConfig) -> bool {
-    !pin.enabled && pin.hosts.is_empty() && pin.refresh_seconds == 0
+    !pin.enabled && pin.hosts.is_empty() && pin.refresh_seconds == 0 && pin.verify
 }
 
 /// Returns true for an optional boolean that is still off.
@@ -298,7 +298,7 @@ pub const VOICE_FAKE_MAX_REPEATS: u32 = 8;
 /// document enables it only for the one name that a provider currently
 /// hijacks. The service resolves every listed name through the pinned DoH
 /// endpoint and pins only the names whose system answer differs from it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsPinConfig {
     /// Whether the service maintains the hosts block while it runs.
@@ -316,6 +316,30 @@ pub struct DnsPinConfig {
     /// resolver into a busy loop.
     #[serde(default)]
     pub refresh_seconds: u32,
+    /// Whether a written pin is proven by an HTTPS request to the name.
+    ///
+    /// The request goes through the freshly written block, so the certificate
+    /// is validated by the operating system against the real name; a pin whose
+    /// address cannot complete that handshake is removed again in the same
+    /// pass. On by default: it is the only check that keeps a dead or wrong
+    /// CDN edge out of the block.
+    #[serde(default = "verify_is_on")]
+    pub verify: bool,
+}
+
+fn verify_is_on() -> bool {
+    true
+}
+
+impl Default for DnsPinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            verify: true,
+        }
+    }
 }
 
 /// Maximum accepted number of pinned host names.
