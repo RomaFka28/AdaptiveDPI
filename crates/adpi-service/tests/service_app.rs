@@ -586,7 +586,10 @@ fn status_reports_the_last_hosts_pin_pass() {
         status["dns_pin"]["hosts"],
         serde_json::json!(["yt3.ggpht.com"])
     );
+    assert_eq!(status["dns_pin"]["refresh_seconds"], serde_json::json!(600));
+    assert_eq!(status["dns_pin"]["last"]["checked"], serde_json::json!(1));
     assert_eq!(status["dns_pin"]["last"]["pinned"], serde_json::json!(1));
+    assert_eq!(status["dns_pin"]["last"]["failed"], serde_json::json!(0));
     assert_eq!(
         status["dns_pin"]["last"]["changed"],
         serde_json::json!(true)
@@ -595,4 +598,49 @@ fn status_reports_the_last_hosts_pin_pass() {
         status["dns_pin"]["last"]["at_unix"].as_u64().is_some(),
         "the pass carries a timestamp: {status}"
     );
+
+    // A one-shot section reports its own mode, and a later pass replaces the
+    // last result instead of accumulating it.
+    let one_shot = adpi_config::DnsPinConfig {
+        enabled: true,
+        hosts: vec!["yt3.ggpht.com".to_owned()],
+        refresh_seconds: 0,
+    };
+    app.record_dns_pin_pass(
+        &one_shot,
+        adpi_service::dns_pin::PinOutcome {
+            checked: 2,
+            pinned: 0,
+            failed: 1,
+            changed: false,
+        },
+    );
+    let status = dispatch(&app, &request(902, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["dns_pin"]["mode"], serde_json::json!("one_shot"));
+    assert_eq!(status["dns_pin"]["last"]["checked"], serde_json::json!(2));
+    assert_eq!(status["dns_pin"]["last"]["failed"], serde_json::json!(1));
+
+    // A disabled section still runs one clearing pass; it must not claim
+    // interval mode.
+    let disabled = adpi_config::DnsPinConfig {
+        enabled: false,
+        hosts: Vec::new(),
+        refresh_seconds: 600,
+    };
+    app.record_dns_pin_pass(
+        &disabled,
+        adpi_service::dns_pin::PinOutcome {
+            checked: 0,
+            pinned: 0,
+            failed: 0,
+            changed: true,
+        },
+    );
+    let status = dispatch(&app, &request(903, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["dns_pin"]["mode"], serde_json::json!("disabled"));
+    assert_eq!(status["dns_pin"]["last"]["checked"], serde_json::json!(0));
 }

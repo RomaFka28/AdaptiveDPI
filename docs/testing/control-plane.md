@@ -68,8 +68,9 @@ SCM; `uninstall` читает `install.json` и записанные пути, �
 `pipeline` и `windivert` принадлежат ответу `status`, а не doctor.
 Если поток `[dns_pin]` уже сделал проход, `status` содержит объект `dns_pin`:
 `enabled`, `mode` (`periodic`/`one_shot`/`disabled`), `hosts`,
-`refresh_seconds` и `last` с числами `checked`/`pinned`/`failed`/`changed` и
-`at_unix`.
+`refresh_seconds` и вложенный `last` — `checked`/`pinned`/`failed` (числа имён),
+`changed` (bool: переписан ли блок) и `at_unix` (секунды Unix, время окончания
+прохода).
 
 На машине без установленной службы `doctor --local` ожидаемо возвращает exit 1 и вердикт `failed` (нет драйвера и службы, есть конфликты). Даже при прочих зелёных проверках `fail_open=AdapterNotRunning`/`Unknown` даёт warning, поэтому вердикт `degraded` и exit 1 — нормальный результат такой машины, а не сбой CLI.
 
