@@ -781,6 +781,38 @@ fn changing_the_hosts_pin_section_asks_for_a_restart() {
 
 #[cfg(windows)]
 #[test]
+fn changing_only_the_pin_verification_asks_for_a_restart() {
+    let directory = TestDir::new("dns-pin-verify");
+    let service = format!(
+    "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\nverify = true\n"
+);
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The thread reads verify from the startup snapshot too, so turning the
+    // certificate probe off (or on) must warn even when nothing else changes.
+    let candidate_service = service.replace("verify = true", "verify = false");
+    let candidate =
+        directory.sources_with_service("candidate", &candidate_service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the verification switch applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "a verify-only change needs a restart: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn an_unchanged_hosts_pin_section_asks_for_nothing() {
     let directory = TestDir::new("dns-pin-noop");
     let service = format!(

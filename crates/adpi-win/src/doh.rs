@@ -18,10 +18,11 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 /// Pinned DoH endpoint host.
@@ -174,30 +175,49 @@ fn normalize_name(name: &str) -> Result<String, DohError> {
 /// uses this to keep a pin only after the block points at the address.
 #[must_use]
 pub fn probe_tls(host: &str, timeout: Duration) -> bool {
-    match https_get(host, "/", timeout) {
-        Ok(_) => true,
-        Err(DohError::Status(_)) => true,
-        Err(_) => false,
-    }
+    // No proxy: the probe must reach the address the hosts block names, and a
+    // proxy would resolve the name itself and prove nothing about the pin.
+    let Ok((_session, _connect, request)) =
+        open_request(host, "/", timeout, WINHTTP_ACCESS_TYPE_NO_PROXY)
+    else {
+        return false;
+    };
+    // Headers only: a large page must not turn a good certificate into a
+    // failure, so the body is never read here.
+    probe_result(send_request(&request))
+}
+
+/// Any completed exchange proves the certificate; only a transport failure
+/// is a failed probe.
+fn probe_result(result: Result<u16, DohError>) -> bool {
+    result.is_ok()
 }
 
 /// One bounded HTTPS GET against `host`.
 fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
+    let (_session, _connect, request) =
+        open_request(host, path, timeout, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)?;
+    let status = send_request(&request)?;
+    if status != 200 {
+        return Err(DohError::Status(status));
+    }
+    read_body(&request)
+}
+
+/// Opens one secured GET request; the returned handles keep it alive.
+fn open_request(
+    host: &str,
+    path: &str,
+    timeout: Duration,
+    access_type: u32,
+) -> Result<(Session, Connect, Request), DohError> {
     let timeout_ms = i32::try_from(timeout.as_millis())
         .unwrap_or(i32::MAX)
         .max(1);
     let agent = wide(USER_AGENT);
     // SAFETY: the agent string is NUL-terminated and no proxy arguments are
     // passed; the returned session handle is checked and owned below.
-    let session = Session(unsafe {
-        WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        )
-    });
+    let session = Session(unsafe { WinHttpOpen(agent.as_ptr(), access_type, null(), null(), 0) });
     if session.0.is_null() {
         return Err(last_winhttp("WinHttpOpen"));
     }
@@ -279,7 +299,11 @@ fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, DohEr
     if added == 0 {
         return Err(last_winhttp("WinHttpAddRequestHeaders"));
     }
+    Ok((session, connect, request))
+}
 
+/// Sends the request and returns the HTTP status after the TLS handshake.
+fn send_request(request: &Request) -> Result<u16, DohError> {
     // SAFETY: the request handle is live; this is a body-less GET.
     let sent = unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) };
     if sent == 0 {
@@ -290,12 +314,7 @@ fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, DohEr
     if received == 0 {
         return Err(last_winhttp("WinHttpReceiveResponse"));
     }
-
-    let status = query_status(&request)?;
-    if status != 200 {
-        return Err(DohError::Status(status));
-    }
-    read_body(&request)
+    query_status(request)
 }
 
 /// Reads the response body with a hard cap.
@@ -402,6 +421,20 @@ impl Drop for Request {
 mod tests {
     use super::*;
 
+    #[test]
+    fn any_completed_exchange_is_a_successful_probe() {
+        assert!(probe_result(Ok(200)));
+        assert!(probe_result(Ok(301)));
+        assert!(
+            probe_result(Ok(403)),
+            "a denial page still proves the certificate"
+        );
+        assert!(!probe_result(Err(DohError::WinHttp {
+            operation: "WinHttpReceiveResponse",
+            code: 12175,
+        })));
+        assert!(!probe_result(Err(DohError::Status(0))));
+    }
     #[test]
     fn parses_a_answers_and_ttl() {
         let body = br#"{"Status":0,"Answer":[{"name":"example.com","type":1,"TTL":60,"data":"192.0.2.1"},{"name":"example.com","type":1,"TTL":30,"data":"192.0.2.2"},{"name":"example.com","type":28,"TTL":5,"data":"::1"}]}"#;

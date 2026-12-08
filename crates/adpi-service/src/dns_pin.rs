@@ -70,7 +70,11 @@ pub const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time budget for the system resolver, which has no timeout of its own.
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Time budget for the certificate probe of one pinned name.
-pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// WinHTTP applies it per phase (resolve, connect, send, receive), so one
+/// probe can take up to four times longer; the stop path waits for at most one
+/// in-flight probe because cancellation is checked between names.
+pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Summary of one pin pass, written to the service log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,7 +84,8 @@ pub struct PinOutcome {
     /// Names that got a pin: the system answer shared no address with DoH,
     /// or the block already pinned the name and DoH alone decided.
     pub pinned: usize,
-    /// Names whose DoH lookup failed; a later attempt may still pin them.
+    /// Names without a usable pin: a failed DoH lookup, or a pin removed
+    /// again because its certificate probe failed. A later attempt retries.
     pub failed: usize,
     /// Whether the hosts file content changed.
     pub changed: bool,
@@ -185,9 +190,21 @@ fn apply_at(
         let mut verdicts: std::collections::BTreeMap<&str, bool> =
             std::collections::BTreeMap::new();
         for pin in &pins {
-            if !verdicts.contains_key(pin.host.as_str()) {
-                verdicts.insert(pin.host.as_str(), verify(&pin.host));
+            if verdicts.contains_key(pin.host.as_str()) {
+                continue;
             }
+            if cancelled() {
+                // The block is already written; the service is stopping and
+                // clear() runs on stop, so unverified names are not a result.
+                return Ok(PinOutcome {
+                    checked,
+                    pinned: 0,
+                    failed,
+                    changed,
+                    cancelled: true,
+                });
+            }
+            verdicts.insert(pin.host.as_str(), verify(&pin.host));
         }
         let dropped = verdicts.values().filter(|ok| !**ok).count();
         if dropped > 0 {
@@ -198,6 +215,8 @@ fn apply_at(
                 .collect();
             failed += dropped;
             pinned = verdicts.values().filter(|ok| **ok).count();
+            // If this second write fails the block keeps the unverified pin
+            // until the next pass retries; the error is reported, not hidden.
             changed = hosts_pin::apply_at(path, &kept)? || changed;
         }
     }
@@ -804,11 +823,49 @@ mod tests {
         apply_at(
             &unverified,
             &path,
-            &|_, _| Ok(Vec::new()),
+            &|_, _| {
+                Ok(vec![
+                    HostPin::new("a.example", Ipv4Addr::new(192, 0, 2, 3)).unwrap()
+                ])
+            },
             &|_| panic!("verification must not run when disabled"),
             &|| false,
         )
         .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_partial_probe_keeps_only_the_verified_name() {
+        let (dir, path) = temp_hosts("verify-partial", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            refresh_seconds: 0,
+            hosts: vec!["good.example".to_owned(), "bad.example".to_owned()],
+            verify: true,
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|host, _| {
+                let address = if host == "good.example" {
+                    Ipv4Addr::new(192, 0, 2, 10)
+                } else {
+                    Ipv4Addr::new(192, 0, 2, 11)
+                };
+                Ok(vec![HostPin::new(host, address).unwrap()])
+            },
+            &|host| host == "good.example",
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.pinned, 1, "only the verified name stays pinned");
+        assert_eq!(outcome.failed, 1, "the unverified name counts as failed");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("192.0.2.10 good.example"), "{text}");
+        assert!(
+            !text.contains("192.0.2.11 bad.example"),
+            "the failing pin is removed: {text}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]

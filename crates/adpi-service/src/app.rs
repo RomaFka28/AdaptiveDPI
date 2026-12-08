@@ -1150,6 +1150,7 @@ struct DnsPinSignature {
     /// Canonical form: the order in the document does not change behaviour.
     hosts: Vec<String>,
     refresh_seconds: u32,
+    verify: bool,
 }
 
 impl DnsPinSignature {
@@ -1160,6 +1161,7 @@ impl DnsPinSignature {
             enabled: service.dns_pin.enabled,
             hosts,
             refresh_seconds: service.dns_pin.refresh_seconds,
+            verify: service.dns_pin.verify,
         }
     }
 }

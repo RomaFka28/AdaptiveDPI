@@ -2327,6 +2327,14 @@ fn dns_pin_verification_defaults_on_and_is_persisted_when_off() {
 }
 
 #[test]
+fn a_default_pin_section_is_not_serialized() {
+    let text = toml::to_string(&adpi_config::ServiceConfig::default()).expect("service serializes");
+    assert!(
+        !text.contains("dns_pin"),
+        "an untouched section stays out of the snapshot: {text}"
+    );
+}
+#[test]
 fn dns_pin_requires_hosts_and_plain_names() {
     let valid = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\n");
     validate_bundle(&bundle_with_service(&valid)).expect("dns pin config must validate");
