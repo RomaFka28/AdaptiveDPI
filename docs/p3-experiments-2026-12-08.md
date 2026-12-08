@@ -71,12 +71,12 @@ discord.com (именно там профиль fake активен); YouTube и
 | cdn.discordapp.com | *.discordapp.com | 5/5 | 403 |
 | media.discordapp.net | *.discordapp.net | 5/5 | 403 |
 | gateway.discord.gg | gateway.discord.gg | 5/5 | 404 |
-| remote-auth-gateway.discord.gg | *.discord.gg | 5/5 | 403 |
+| remote-auth-gateway.discord.gg | точное правило (и *.discord.gg) | 5/5 | 403 |
 | i.ytimg.com (multidisorder-first) | — | 5/5 | 404 |
 
 Браузерная проверка финальной конфигурации (встроенный браузер OpenCode, не
-curl): x.com — заголовок «X. Главное происходит здесь», discord.com — «Discord
-— Чат группы, где всегда весело», www.youtube.com — «(378) YouTube»;
+curl): x.com — заголовок «X. Главное происходит здесь. / X», discord.com —
+«Discord - Чат группы, где всегда весело», www.youtube.com — «(378) YouTube»;
 страницы отрисовались, body 474/2106/2145 символов. Это закрывает оговорку
 про SChannel: обход работает не только для curl.
 
