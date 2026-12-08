@@ -966,10 +966,10 @@ impl DomainState {
             CircuitBreaker::Open(_) => {}
         }
         if recovered {
-            // A recovery attempt starts a new episode: a failure right after it
-            // is a fresh signal and may switch once, while the breaker history
-            // stays intact because no success was recorded.
-            self.passive_switch_at = None;
+            // Recovery is a traffic attempt, not evidence: the episode stays
+            // spent until a real success closes the breaker (or the window
+            // expires). Otherwise one failure in HalfOpen would immediately
+            // allow A->B->A inside the same episode.
             return Decision::Apply(current);
         }
 
@@ -1999,7 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn a_half_open_recovery_closes_the_episode() {
+    fn only_a_real_success_closes_a_half_open_episode() {
         let a = StrategyId::new("a");
         let b = StrategyId::new("b");
         let candidates = [a.clone(), b.clone()];
@@ -2025,6 +2025,8 @@ mod tests {
             ),
             Decision::Apply(a.clone())
         );
+        // Реальный успех закрывает breaker и эпизод.
+        state.observe_breaker_only(&a, AttemptOutcome::Success, Duration::from_millis(2_100));
         open_breaker(&mut state, &a, &policy, Duration::from_secs(3));
         assert_eq!(
             state.stable_decision(
@@ -2035,7 +2037,7 @@ mod tests {
                 Duration::from_millis(3_200)
             ),
             Decision::Apply(b),
-            "the recovery starts a new episode and permits one switch"
+            "a real success starts a new episode and permits one switch"
         );
     }
     #[test]

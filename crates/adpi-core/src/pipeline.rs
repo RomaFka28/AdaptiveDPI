@@ -3660,15 +3660,11 @@ where
             // которого был ожидающий handshake. Иначе с сокращённым таймаутом
             // он дозрел бы до Timeout и записал ложный отказ breaker'а;
             // обычный HTTP-FIN сюда не попадает.
-            let observes = self
-                .pending_handshakes
-                .get(&flow)
-                .is_some_and(|pending| pending.observes);
+            // Клиентский abort уже посчитан наблюдением ClientAbort, если
+            // pin был наблюдаемым; здесь важно только снять pending, чтобы он
+            // не дозрел до Timeout.
             if self.pending_handshakes.remove(&flow).is_some() {
                 self.complete_flow(&flow);
-                if observes && !abort_counted {
-                    self.increment("detect.client_abort", 1);
-                }
             }
             return;
         }

@@ -1848,8 +1848,9 @@ fn adaptive_mode_keeps_the_observed_handshake_deadline() {
 
     let policy = build_runtime_policy(&bundle).expect("adaptive configuration builds");
     assert_eq!(
-        policy.pipeline.handshake_outcome_timeout, None,
-        "the 10 s bound belongs to the passive path, not to adaptive mode"
+        policy.pipeline.handshake_outcome_timeout,
+        Some(std::time::Duration::from_secs(10)),
+        "the bound is stored and the controller gates it at read time"
     );
 }
 #[test]

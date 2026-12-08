@@ -1755,10 +1755,14 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // Only the passive path shortens the observed-handshake threshold:
             // with the flag off the pipeline keeps flow_ttl and its previous
             // Timeout timing unchanged.
-            handshake_outcome_timeout: (!service.limits.auto_switch
-                && effective_passive_failover(service))
-            .then(|| Duration::from_secs(u64::from(service.limits.passive_failover_timeout_secs)))
-            .map(|timeout| timeout.min(DEFAULT_FLOW_TTL)),
+            // The bound is stored whenever passive failover is configured;
+            // the controller decides at read time whether the passive path is
+            // active, so a runtime auto_switch toggle works both ways.
+            handshake_outcome_timeout: effective_passive_failover(service)
+                .then(|| {
+                    Duration::from_secs(u64::from(service.limits.passive_failover_timeout_secs))
+                })
+                .map(|timeout| timeout.min(DEFAULT_FLOW_TTL)),
             strategies: strategies.into(),
             // Both the startup pipeline and the hot-reload path consume only
             // policy.pipeline, so the opt-in settings must live here too. The
