@@ -2121,6 +2121,21 @@ fn composite_fake_profile(sni: &str) -> FakeTlsProfile {
 }
 
 #[test]
+fn fake_repeats_two_emits_two_fake_packets() {
+    let mut options = fake_options("decoy.example");
+    options.ttl = 8;
+    options.repeats = 2;
+    let bytes = tcp_packet(&client_hello("discord.com"));
+    let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
+    let plan = fake_tls_with_options(options).apply(&view);
+    assert_eq!(
+        plan.fake_packets.len(),
+        2,
+        "the shipped profile sends exactly two copies"
+    );
+}
+
+#[test]
 fn composite_fake_and_split_is_byte_identical_to_tls_fake_sni() {
     let flat = fake_tls_with_options(FakeTlsOptions {
         sni: DomainName::parse("www.google.com").expect("domain"),

@@ -844,6 +844,28 @@ mod tests {
     }
 
     #[test]
+    fn a_pre_bump_profile_file_is_rejected() {
+        let a = StrategyId::new("a");
+        let (mut selector, domain_name) = selector_with(std::slice::from_ref(&a), Duration::ZERO);
+        let mut state = learned(
+            WALL_MS,
+            vec![rank_entry(
+                RuleKey::domain(domain_name),
+                Ipv4Addr::UNSPECIFIED,
+                "a",
+                5,
+                4,
+                WALL_MS,
+            )],
+        );
+        // Файл, сохранённый до смены поведения стратегии (PROFILE_VERSION 1).
+        state.profile = 1;
+        let report = state.apply(&mut selector, FINGERPRINT, Duration::ZERO, WALL_MS);
+        assert!(report.stale, "ranks from another profile are stale");
+        assert_eq!(report.applied, 0);
+    }
+
+    #[test]
     fn profile_mismatch_reports_stale_and_applies_nothing() {
         let a = StrategyId::new("a");
         let (mut selector, domain_name) = selector_with(std::slice::from_ref(&a), Duration::ZERO);

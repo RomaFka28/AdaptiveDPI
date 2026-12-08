@@ -67,8 +67,10 @@ x.com и discord/tls_multidisorder — отказ); на x.com и discord adapti
 
 Метод и все цифры — `docs/p3-experiments-2026-12-08.md`. Итог:
 
-- `tls_fake_sni`: `repeats` снижены с 6 до **2** (те же 10/10 на x.com и
-  discord, втрое меньше дублей), `ttl = 8`, `split_offset = 1` без изменений.
+- `tls_fake_sni`: `repeats` снижены с 6 до **2**; финальная конфигурация
+  прошла 30/30 на x.com, 30/30 на discord.com и по 5 рукопожатий на t.co,
+  abs.twimg.com, cdn.discordapp.com, media.discordapp.net, i.ytimg.com и
+  gateway.discord.gg. `ttl = 8`, `split_offset = 1` без изменений.
 - TTL 3 не проходит, TTL 4 проходит: подделка обязана дойти до фильтра.
   Джиттер ниже 8 допустим только при известной дистанции до инжектора.
 - Отброшены как нерабочие или бесполезные: `badsum` (0/8), split только по

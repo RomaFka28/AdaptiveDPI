@@ -143,7 +143,7 @@ cost = 20
 kind = "fake"
 fake_host = "www.google.com"
 ttl = 8
-repeats = 6
+repeats = 2
 seq_offset = 1000
 
 [[strategies.steps]]
