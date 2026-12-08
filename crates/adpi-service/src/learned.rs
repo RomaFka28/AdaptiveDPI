@@ -28,14 +28,10 @@ use adpi_core::selection::SelectionRuntime;
 
 use crate::shutdown::ShutdownSignal;
 
-/// Имя файла состояния ранга.
-pub const LEARNED_STATE_FILE: &str = "learned-state.json";
-
-/// Имя кооперативного lock-файла писателя.
-pub const LEARNED_LOCK_FILE: &str = ".learned-state.lock";
+pub use adpi_core::learned::{LEARNED_LOCK_FILE, LEARNED_STATE_FILE};
 
 /// Guard перехвата устаревшего lock: один претендент за раз.
-const LEARNED_TAKEOVER_FILE: &str = ".learned-state.lock.takeover";
+use adpi_core::learned::LEARNED_TAKEOVER_FILE;
 
 /// Интервал debounce между записями: 45 секунд, внутри требуемых 30–60.
 pub const LEARNED_WRITE_INTERVAL: Duration = Duration::from_secs(45);

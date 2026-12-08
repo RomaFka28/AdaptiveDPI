@@ -30,6 +30,19 @@ use serde_json::{Map, Value};
 use crate::rules::RuleKey;
 use crate::selection::Selector;
 
+/// Имя файла состояния ранга в data root службы.
+///
+/// Общее для писателя и для uninstall: список собственных файлов data root
+/// обязан знать каждое имя, которое служба создаёт, иначе первый же проход
+/// удаления откажется работать.
+pub const LEARNED_STATE_FILE: &str = "learned-state.json";
+
+/// Имя кооперативного lock-файла писателя.
+pub const LEARNED_LOCK_FILE: &str = ".learned-state.lock";
+
+/// Маркер перехвата устаревшего lock.
+pub const LEARNED_TAKEOVER_FILE: &str = ".learned-state.lock.takeover";
+
 /// Версия формата файла `learned-state.json`.
 pub const LEARNED_STATE_VERSION: u32 = 1;
 

@@ -113,11 +113,12 @@ const LOG_DIRECTORY: &str = "logs";
 /// Service-state files that the config store may leave in the data root.
 const SERVICE_STATE_FILES: [&str; 2] = [adpi_config::ACTIVE_FILE_NAME, adpi_config::LOCK_FILE_NAME];
 
-/// Learned-selection state written by the running service.
+/// Learned-selection state written by the running service. The names come
+/// from the writer itself so a rename cannot quietly break uninstall.
 const LEARNED_STATE_FILES: [&str; 3] = [
-    "learned-state.json",
-    ".learned-state.lock",
-    ".learned-state.lock.takeover",
+    adpi_core::learned::LEARNED_STATE_FILE,
+    adpi_core::learned::LEARNED_LOCK_FILE,
+    adpi_core::learned::LEARNED_TAKEOVER_FILE,
 ];
 
 /// Files the rolling audit log may leave in the log directory.
