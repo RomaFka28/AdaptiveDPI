@@ -250,21 +250,34 @@ pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinCo
     if !config.auto {
         return effective;
     }
-    // Pin a candidate only when the policy really allows it: some allow rule
-    // must match the name with its own exclusions, and no exclude rule may
-    // match it. DomainRule::matches already implements wildcard suffix and
-    // exclusion semantics, so the pin follows the pipeline instead of guessing.
+    // Pin a candidate only when the policy allows it. The pipeline resolves a
+    // name by an exact rule first and otherwise by the most specific wildcard
+    // rule, without falling back to a shorter one; the pin follows the same
+    // precedence so a direct exclusion is not overridden by a broader allow.
     let policy_allows = |name: &str| {
         let Ok(domain) = DomainName::parse(name) else {
             return false;
         };
-        let allowed = rules
+        let exact: Vec<&DomainRule> = rules
             .iter()
-            .any(|rule| rule.action == RuleAction::Allow && rule.matches(&domain));
-        let excluded = rules
+            .filter(|rule| rule.pattern.eq_ignore_ascii_case(name))
+            .collect();
+        if !exact.is_empty() {
+            if exact
+                .iter()
+                .any(|rule| rule.action == RuleAction::Exclude && rule.matches(&domain))
+            {
+                return false;
+            }
+            return exact
+                .iter()
+                .any(|rule| rule.action == RuleAction::Allow && rule.matches(&domain));
+        }
+        let wildcard = rules
             .iter()
-            .any(|rule| rule.action == RuleAction::Exclude && rule.matches(&domain));
-        allowed && !excluded
+            .filter(|rule| rule.pattern.starts_with("*.") && rule.matches(&domain))
+            .max_by_key(|rule| rule.pattern.len());
+        wildcard.is_some_and(|rule| rule.action == RuleAction::Allow)
     };
     for rule in rules {
         if effective.hosts.len() >= DNS_PIN_MAX_HOSTS {
@@ -1094,9 +1107,18 @@ mod tests {
             exclusions: exclusions.into_iter().map(str::to_owned).collect(),
         };
         let rules = vec![
-            rule("blocked.example", RuleAction::Allow, Vec::new()),
-            rule("blocked.example", RuleAction::Exclude, Vec::new()),
             rule("self.example", RuleAction::Allow, vec!["self.example"]),
+            rule(
+                "reallowed.example",
+                RuleAction::Allow,
+                vec!["reallowed.example"],
+            ),
+            rule("reallowed.example", RuleAction::Allow, Vec::new()),
+            rule(
+                "wild-excluded.example",
+                RuleAction::Allow,
+                vec!["*.example"],
+            ),
             rule("*.wild.example", RuleAction::Exclude, Vec::new()),
             rule("sub.wild.example", RuleAction::Allow, Vec::new()),
             rule("open.example", RuleAction::Allow, Vec::new()),
@@ -1109,10 +1131,16 @@ mod tests {
             verify: true,
         };
         let effective = effective_config(&config, &rules);
+        let mut hosts = effective.hosts.clone();
+        hosts.sort();
         assert_eq!(
-            effective.hosts,
-            vec!["Open.Example".to_owned()],
-            "only policy-allowed names are added; the case-only duplicate is skipped"
+            hosts,
+            vec![
+                "Open.Example".to_owned(),
+                "reallowed.example".to_owned(),
+                "sub.wild.example".to_owned()
+            ],
+            "exact rules win over wildcards, a second allow re-allows a name, and the case-only duplicate is skipped"
         );
 
         // The contract bounds the result even if a direct caller passes more

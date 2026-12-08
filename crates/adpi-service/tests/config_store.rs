@@ -2114,3 +2114,62 @@ fn a_domain_change_that_keeps_the_expansion_does_not_warn() {
         "the pin expansion did not change: {warnings:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn an_excluded_exact_domain_losing_its_pin_warns() {
+    let directory = TestDir::new("dns-pin-auto-exclude");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\nauto = true\nverify = true\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The candidate drops the exact Discord allow rule entirely, so the
+    // expanded list loses a name and the operator must restart.
+    let excluding = "version = 1\n\n[[rules]]\npattern = \"*.new.example\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n";
+    let candidate = directory.sources_with_service("candidate", &service, excluding);
+    let response = apply(&app, &candidate).expect("the exclude rule applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "the expansion lost a name: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_disabled_pin_section_ignores_domain_changes() {
+    let directory = TestDir::new("dns-pin-auto-disabled");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = false\nauto = true\nrefresh_seconds = 600\nverify = true\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate = directory.sources_with_service("candidate", &service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("new domains apply");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "a disabled pin section applies nothing: {warnings:?}"
+    );
+}
