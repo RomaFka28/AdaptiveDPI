@@ -250,34 +250,47 @@ pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinCo
     if !config.auto {
         return effective;
     }
-    // Pin a candidate only when the policy allows it. The pipeline resolves a
-    // name by an exact rule first and otherwise by the most specific wildcard
-    // rule, without falling back to a shorter one; the pin follows the same
-    // precedence so a direct exclusion is not overridden by a broader allow.
+    // Mirror the candidate path in adpi-core: an exact or wildcard exclude
+    // always wins, then an exact allow whose own exclusions keep it in the
+    // exact map, and only otherwise the longest matching wildcard allow. The
+    // longest wildcard is chosen before its exclusions apply, so a shorter one
+    // is never a fallback.
     let policy_allows = |name: &str| {
         let Ok(domain) = DomainName::parse(name) else {
             return false;
         };
-        let exact: Vec<&DomainRule> = rules
-            .iter()
-            .filter(|rule| rule.pattern.eq_ignore_ascii_case(name))
-            .collect();
-        if !exact.is_empty() {
-            if exact
-                .iter()
-                .any(|rule| rule.action == RuleAction::Exclude && rule.matches(&domain))
-            {
-                return false;
-            }
-            return exact
-                .iter()
-                .any(|rule| rule.action == RuleAction::Allow && rule.matches(&domain));
+        let wildcard_pattern = |pattern: &str| {
+            pattern
+                .strip_prefix("*.")
+                .filter(|suffix| {
+                    name.len() > suffix.len()
+                        && name.ends_with(suffix)
+                        && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
+                })
+                .is_some()
+        };
+        let excluded = rules.iter().any(|rule| {
+            rule.action == RuleAction::Exclude
+                && rule.exclusions.is_empty()
+                && (rule.pattern.eq_ignore_ascii_case(name) || wildcard_pattern(&rule.pattern))
+        });
+        if excluded {
+            return false;
         }
-        let wildcard = rules
+        let exact_allowed = rules.iter().any(|rule| {
+            rule.action == RuleAction::Allow
+                && rule.pattern.eq_ignore_ascii_case(name)
+                && rule.matches(&domain)
+        });
+        if exact_allowed {
+            return true;
+        }
+        let longest = rules
             .iter()
-            .filter(|rule| rule.pattern.starts_with("*.") && rule.matches(&domain))
+            .filter(|rule| rule.action == RuleAction::Allow && rule.pattern.starts_with("*."))
+            .filter(|rule| wildcard_pattern(&rule.pattern))
             .max_by_key(|rule| rule.pattern.len());
-        wildcard.is_some_and(|rule| rule.action == RuleAction::Allow)
+        longest.is_some_and(|rule| rule.matches(&domain))
     };
     for rule in rules {
         if effective.hosts.len() >= DNS_PIN_MAX_HOSTS {
@@ -1115,6 +1128,15 @@ mod tests {
             ),
             rule("reallowed.example", RuleAction::Allow, Vec::new()),
             rule(
+                "x.fallback.example",
+                RuleAction::Allow,
+                vec!["x.fallback.example"],
+            ),
+            rule("*.fallback.example", RuleAction::Allow, Vec::new()),
+            rule("x.two.example", RuleAction::Allow, vec!["x.two.example"]),
+            rule("*.example", RuleAction::Allow, Vec::new()),
+            rule("*.two.example", RuleAction::Allow, vec!["x.two.example"]),
+            rule(
                 "wild-excluded.example",
                 RuleAction::Allow,
                 vec!["*.example"],
@@ -1138,9 +1160,11 @@ mod tests {
             vec![
                 "Open.Example".to_owned(),
                 "reallowed.example".to_owned(),
-                "sub.wild.example".to_owned()
+                "self.example".to_owned(),
+                "wild-excluded.example".to_owned(),
+                "x.fallback.example".to_owned()
             ],
-            "exact rules win over wildcards, a second allow re-allows a name, and the case-only duplicate is skipped"
+            "a wildcard exclude wins, a second allow re-allows, exact exclusions fall back to the wildcard allow, the longest wildcard never falls back to a shorter one, and the case-only duplicate is skipped"
         );
 
         // The contract bounds the result even if a direct caller passes more
