@@ -492,7 +492,7 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
     if !pin.enabled {
         return;
     }
-    if pin.hosts.is_empty() && !pin.auto {
+    if pin.hosts.is_empty() && pin.static_hosts.is_empty() && !pin.auto {
         push(
             issues,
             ValidationCode::InvalidDnsPin,
@@ -509,6 +509,29 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
             format!(
                 "at most {DNS_PIN_MAX_HOSTS} host names are accepted, found {}",
                 pin.hosts.len()
+            ),
+        );
+    }
+    for name in pin.static_hosts.keys() {
+        if !valid_pin_host(name) {
+            push(
+                issues,
+                ValidationCode::InvalidDnsPin,
+                "service.dns_pin.static_hosts",
+                format!("{name:?} is not a plain lower-case DNS name"),
+            );
+        }
+    }
+    let mut names: BTreeSet<&str> = pin.hosts.iter().map(String::as_str).collect();
+    names.extend(pin.static_hosts.keys().map(String::as_str));
+    if names.len() > DNS_PIN_MAX_HOSTS {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.static_hosts",
+            format!(
+                "at most {DNS_PIN_MAX_HOSTS} host names are accepted across hosts, auto and static_hosts, found {}",
+                names.len()
             ),
         );
     }

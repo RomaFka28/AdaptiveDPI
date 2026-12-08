@@ -2378,6 +2378,62 @@ fn a_disabled_auto_flag_is_not_serialized() {
     assert!(parsed.dns_pin.auto, "an explicit auto round trips");
 }
 #[test]
+fn static_pin_mappings_parse_validate_and_round_trip() {
+    let text = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nstatic_hosts = {{ \"chatgpt.com\" = \"144.31.159.147\" }}\n"
+    );
+    let bundle = bundle_with_service(&text);
+    assert_eq!(
+        bundle
+            .service
+            .dns_pin
+            .static_hosts
+            .get("chatgpt.com")
+            .copied(),
+        Some(std::net::Ipv4Addr::new(144, 31, 159, 147))
+    );
+    validate_bundle(&bundle).expect("a static mapping validates");
+
+    let bad_name = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nstatic_hosts = {{ \"Bad_Name\" = \"1.1.1.1\" }}\n"
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&bad_name)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.static_hosts",
+    );
+
+    let mut many: Vec<String> = (0..DNS_PIN_MAX_HOSTS)
+        .map(|index| format!("\"h{index}.example\""))
+        .collect();
+    many.push("\"chatgpt.com\"".to_owned());
+    let union = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [{}]\nstatic_hosts = {{ \"chatgpt.com\" = \"1.1.1.1\" }}\n",
+        many.join(", ")
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&union)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.static_hosts",
+    );
+
+    // An empty map stays out of the snapshot; a used map round trips.
+    let mut config = adpi_config::ServiceConfig::default();
+    config.dns_pin.enabled = true;
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(!text.contains("static_hosts"), "{text}");
+    config.dns_pin.static_hosts.insert(
+        "chatgpt.com".to_owned(),
+        std::net::Ipv4Addr::new(144, 31, 159, 147),
+    );
+    let text = toml::to_string(&config).expect("service serializes");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert_eq!(
+        parsed.dns_pin.static_hosts, config.dns_pin.static_hosts,
+        "the mapping round trips"
+    );
+}
+#[test]
 fn dns_pin_requires_hosts_and_plain_names() {
     let valid = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\n");
     validate_bundle(&bundle_with_service(&valid)).expect("dns pin config must validate");

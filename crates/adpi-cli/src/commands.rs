@@ -1084,6 +1084,10 @@ fn render_dns_pin(value: &Value, text: &mut String) {
         .and_then(Value::as_bool)
         .map_or("unknown".to_owned(), |verify| verify.to_string());
     let auto = pin.get("auto").and_then(Value::as_bool).unwrap_or(false);
+    let static_count = pin
+        .get("static_hosts")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
     let hosts = pin
         .get("hosts")
         .and_then(Value::as_array)
@@ -1096,7 +1100,7 @@ fn render_dns_pin(value: &Value, text: &mut String) {
         })
         .unwrap_or_default();
     text.push_str(&format!(
-        "dns_pin: mode={mode} enabled={enabled} auto={auto} verify={verify} refresh_seconds={refresh} hosts=[{hosts}]\n"
+        "dns_pin: mode={mode} enabled={enabled} auto={auto} verify={verify} static={static_count} refresh_seconds={refresh} hosts=[{hosts}]\n"
     ));
     let Some(last) = pin.get("last").filter(|last| last.is_object()) else {
         text.push_str("dns_pin_last: none\n");
@@ -1447,7 +1451,7 @@ mod render_tests {
         render_status(&value, &mut text);
         assert!(
             text.contains(
-                "dns_pin: mode=periodic enabled=true auto=false verify=true refresh_seconds=600 hosts=[yt3.ggpht.com]"
+                "dns_pin: mode=periodic enabled=true auto=false verify=true static=0 refresh_seconds=600 hosts=[yt3.ggpht.com]"
             ),
             "{text}"
         );

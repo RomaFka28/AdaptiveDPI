@@ -183,6 +183,27 @@ fn apply_at(
             cancelled: cancelled(),
         });
     }
+    // Explicit mappings bypass the DoH comparison: the operator states the
+    // address on purpose. The certificate probe below still applies to them.
+    for (name, address) in &config.static_hosts {
+        checked += 1;
+        match HostPin::new(name, *address) {
+            Ok(pin) => {
+                pinned += 1;
+                pins.push(pin);
+            }
+            Err(_) => failed += 1,
+        }
+    }
+    if failed > 0 {
+        return Ok(PinOutcome {
+            checked,
+            pinned: 0,
+            failed,
+            changed: false,
+            cancelled: false,
+        });
+    }
     let mut changed = hosts_pin::apply_at(path, &pins)?;
     // The block is on disk now, so the probe reaches the pinned address
     // through the system resolver. A name that cannot complete a certificate
@@ -454,6 +475,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -474,6 +496,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -503,6 +526,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -565,6 +589,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -603,6 +628,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
         };
@@ -640,6 +666,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -704,6 +731,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["cdn.example".to_owned()],
         };
@@ -734,6 +762,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 600,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["cdn.example".to_owned()],
         };
@@ -760,6 +789,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["cdn.example".to_owned()],
         };
@@ -794,6 +824,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
         };
@@ -830,6 +861,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             hosts: vec!["a.example".to_owned()],
             verify: true,
         };
@@ -863,6 +895,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             hosts: vec!["a.example".to_owned()],
             verify: true,
         };
@@ -894,6 +927,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             hosts: vec!["a.example".to_owned()],
             verify: true,
         };
@@ -938,6 +972,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             hosts: vec!["good.example".to_owned(), "bad.example".to_owned()],
             verify: true,
         };
@@ -973,6 +1008,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
             verify: true,
         };
@@ -1014,6 +1050,7 @@ mod tests {
             enabled: true,
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
@@ -1048,6 +1085,7 @@ mod tests {
             hosts: vec!["explicit.example".to_owned()],
             refresh_seconds: 0,
             auto: true,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
         };
         let rules = vec![
@@ -1077,6 +1115,7 @@ mod tests {
             hosts: vec!["explicit.example".to_owned()],
             refresh_seconds: 0,
             auto: false,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
         };
         let rules = vec![DomainRule {
@@ -1103,6 +1142,7 @@ mod tests {
             hosts: Vec::new(),
             refresh_seconds: 0,
             auto: true,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
         };
         assert_eq!(
@@ -1150,6 +1190,7 @@ mod tests {
             hosts: vec!["Open.Example".to_owned()],
             refresh_seconds: 0,
             auto: true,
+            static_hosts: std::collections::BTreeMap::new(),
             verify: true,
         };
         let effective = effective_config(&config, &rules);
@@ -1179,6 +1220,97 @@ mod tests {
             DNS_PIN_MAX_HOSTS,
             "the result is truncated to the limit"
         );
+    }
+    #[test]
+    fn a_static_mapping_bypasses_doh_and_is_written() {
+        let (dir, path) = temp_hosts("static", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([(
+                "proxy.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 50),
+            )]),
+            verify: false,
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| panic!("a static mapping must not query DoH"),
+            &|_| panic!("verification is off"),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.checked, 1);
+        assert_eq!(outcome.pinned, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("192.0.2.50 proxy.example"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_static_mapping_that_fails_the_probe_is_removed() {
+        let (dir, path) = temp_hosts("static-verify", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([(
+                "proxy.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 50),
+            )]),
+            verify: true,
+        };
+        let outcome = apply_at(&config, &path, &|_, _| Ok(Vec::new()), &|_| false, &|| {
+            false
+        })
+        .unwrap();
+        assert_eq!(outcome.pinned, 0);
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "127.0.0.1 localhost\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn static_and_doh_names_share_the_counts() {
+        let (dir, path) = temp_hosts("static-count", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["doh.example".to_owned()],
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([(
+                "proxy.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 50),
+            )]),
+            verify: false,
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| {
+                Ok(vec![HostPin::new(
+                    "doh.example",
+                    Ipv4Addr::new(192, 0, 2, 10),
+                )
+                .unwrap()])
+            },
+            &|_| true,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.checked, 2);
+        assert_eq!(outcome.pinned, 2);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("192.0.2.10 doh.example"), "{text}");
+        assert!(text.contains("192.0.2.50 proxy.example"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
     fn a_failed_pass_retries_twice_before_giving_up() {

@@ -1111,6 +1111,7 @@ struct DnsPinStatus {
     refresh_seconds: u32,
     auto: bool,
     verify: bool,
+    static_hosts: std::collections::BTreeMap<String, String>,
     checked: usize,
     pinned: usize,
     failed: usize,
@@ -1134,6 +1135,7 @@ impl DnsPinStatus {
             "refresh_seconds": self.refresh_seconds,
             "auto": self.auto,
             "verify": self.verify,
+            "static_hosts": self.static_hosts,
             "last": {
                 "checked": self.checked,
                 "pinned": self.pinned,
@@ -1154,6 +1156,9 @@ struct DnsPinSignature {
     refresh_seconds: u32,
     auto: bool,
     verify: bool,
+    /// Explicit mappings as text, ordered by name: the service guard forbids
+    /// network types in this file, so the address travels as a string.
+    static_hosts: std::collections::BTreeMap<String, String>,
     /// Names auto expands to, sorted. Domains-only changes move this list
     /// even when the section itself is untouched.
     auto_hosts: Vec<String>,
@@ -1178,6 +1183,12 @@ impl DnsPinSignature {
             refresh_seconds: service.dns_pin.refresh_seconds,
             auto: service.dns_pin.auto,
             verify: service.dns_pin.verify,
+            static_hosts: service
+                .dns_pin
+                .static_hosts
+                .iter()
+                .map(|(name, address)| (name.clone(), address.to_string()))
+                .collect(),
             auto_hosts,
         }
     }
@@ -1373,6 +1384,11 @@ impl ServiceApp {
             refresh_seconds: config.refresh_seconds,
             auto: config.auto,
             verify: config.verify,
+            static_hosts: config
+                .static_hosts
+                .iter()
+                .map(|(name, address)| (name.clone(), address.to_string()))
+                .collect(),
             checked: outcome.checked,
             pinned: outcome.pinned,
             failed: outcome.failed,

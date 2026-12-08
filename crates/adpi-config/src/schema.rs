@@ -105,7 +105,12 @@ fn voice_is_default(voice: &VoiceConfig) -> bool {
 
 /// Returns true when the hosts pin section holds no operator settings.
 fn dns_pin_is_default(pin: &DnsPinConfig) -> bool {
-    !pin.enabled && pin.hosts.is_empty() && pin.refresh_seconds == 0 && !pin.auto && pin.verify
+    !pin.enabled
+        && pin.hosts.is_empty()
+        && pin.refresh_seconds == 0
+        && !pin.auto
+        && pin.static_hosts.is_empty()
+        && pin.verify
 }
 
 /// Returns true for an optional boolean that is still off.
@@ -323,6 +328,14 @@ pub struct DnsPinConfig {
     /// is not proof by itself that the address serves the name.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto: bool,
+    /// Explicit name-to-address mappings, for a Smart DNS or pinned CDN edge.
+    ///
+    /// These names bypass the DoH comparison: the operator states the address
+    /// on purpose. The certificate probe still applies, so a mapping that does
+    /// not serve the name is removed in the same pass. The map counts towards
+    /// the same eight-name limit as [hosts] and [auto].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub static_hosts: BTreeMap<String, std::net::Ipv4Addr>,
     /// Whether a written pin is proven by an HTTPS request to the name.
     ///
     /// The request goes through the freshly written block, so the certificate
@@ -349,6 +362,7 @@ impl Default for DnsPinConfig {
             hosts: Vec::new(),
             refresh_seconds: 0,
             auto: false,
+            static_hosts: BTreeMap::new(),
             verify: true,
         }
     }

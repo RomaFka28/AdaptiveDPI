@@ -567,6 +567,7 @@ fn status_reports_the_last_hosts_pin_pass() {
         hosts: vec!["yt3.ggpht.com".to_owned()],
         refresh_seconds: 600,
         auto: false,
+        static_hosts: std::collections::BTreeMap::new(),
         verify: true,
     };
     app.record_dns_pin_pass(
@@ -599,6 +600,11 @@ fn status_reports_the_last_hosts_pin_pass() {
         status["dns_pin"]["auto"],
         serde_json::json!(false),
         "auto discovery is off by default"
+    );
+    assert_eq!(
+        status["dns_pin"]["static_hosts"],
+        serde_json::json!({}),
+        "no explicit mappings were configured"
     );
     assert_eq!(status["dns_pin"]["last"]["checked"], serde_json::json!(1));
     assert_eq!(status["dns_pin"]["last"]["pinned"], serde_json::json!(1));
@@ -642,6 +648,7 @@ fn status_reports_the_last_hosts_pin_pass() {
         hosts: vec!["yt3.ggpht.com".to_owned()],
         refresh_seconds: 0,
         auto: false,
+        static_hosts: std::collections::BTreeMap::new(),
         verify: true,
     };
     app.record_dns_pin_pass(
@@ -680,6 +687,7 @@ fn status_reports_the_last_hosts_pin_pass() {
         hosts: vec!["yt3.ggpht.com".to_owned()],
         refresh_seconds: 600,
         auto: false,
+        static_hosts: std::collections::BTreeMap::new(),
         verify: true,
     };
     app.record_dns_pin_pass(
