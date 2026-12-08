@@ -628,6 +628,16 @@ fn status_reports_the_last_hosts_pin_pass() {
     assert_eq!(status["dns_pin"]["mode"], serde_json::json!("one_shot"));
     assert_eq!(status["dns_pin"]["last"]["checked"], serde_json::json!(2));
     assert_eq!(status["dns_pin"]["last"]["failed"], serde_json::json!(1));
+    assert_eq!(
+        status["dns_pin"]["last"]["pinned"],
+        serde_json::json!(0),
+        "a failed lookup pins nothing"
+    );
+    assert_eq!(
+        status["dns_pin"]["last"]["changed"],
+        serde_json::json!(false),
+        "a failed pass does not rewrite the block"
+    );
 
     // A disabled section still runs one clearing pass; it must not claim
     // interval mode.
@@ -652,4 +662,10 @@ fn status_reports_the_last_hosts_pin_pass() {
         .expect("status succeeds");
     assert_eq!(status["dns_pin"]["mode"], serde_json::json!("disabled"));
     assert_eq!(status["dns_pin"]["last"]["checked"], serde_json::json!(0));
+    assert_eq!(
+        status["dns_pin"]["hosts"],
+        serde_json::json!(["yt3.ggpht.com"]),
+        "a disabled section still reports the names it carries"
+    );
+    assert_eq!(status["dns_pin"]["refresh_seconds"], serde_json::json!(600));
 }
