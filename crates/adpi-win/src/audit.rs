@@ -786,6 +786,13 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
         self.inner.decide_ip(flow, ip, now)
     }
 
+    fn passive_timeout_active(&self) -> bool {
+        // Прокси обязан пробрасывать runtime-гейт: production оборачивает
+        // SelectorController в AuditController, и дефолт true включил бы
+        // сокращённый дедлайн в адаптивном режиме.
+        self.inner.passive_timeout_active()
+    }
+
     fn observe(&self, event: &AuditEvent) {
         // Fail-open: сбой аудита не останавливает обработку трафика, но
         // учитывается счётчиком, а не проглатывается молча.
@@ -908,6 +915,26 @@ mod tests {
             self.lines.push(line.to_owned());
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_audit_wrapper_forwards_the_passive_deadline_gate() {
+        struct Gate(bool);
+        impl Controller for Gate {
+            fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+                Decision::Direct
+            }
+            fn observe(&self, _event: &AuditEvent) {}
+            fn passive_timeout_active(&self) -> bool {
+                self.0
+            }
+        }
+        let controller =
+            AuditController::new(Gate(false), MemoryLog::default(), MemoryEventLog::default());
+        assert!(
+            !controller.passive_timeout_active(),
+            "the production wrapper must not mask the adaptive gate"
+        );
     }
 
     #[test]

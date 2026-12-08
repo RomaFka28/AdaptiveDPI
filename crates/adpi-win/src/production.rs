@@ -1752,9 +1752,10 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // change semantics.
             handshake_budget: Duration::from_micros(service.limits.handshake_budget_micros),
             max_data_packets: service.limits.max_data_packets,
-            // Only the passive path shortens the observed-handshake threshold:
-            // with the flag off the pipeline keeps flow_ttl and its previous
-            // Timeout timing unchanged.
+            // The bound is stored with the passive configuration; the
+            // pipeline asks the controller whether the passive path is active
+            // and otherwise keeps flow_ttl, including after a runtime
+            // auto_switch toggle.
             // The bound is stored whenever passive failover is configured;
             // the controller decides at read time whether the passive path is
             // active, so a runtime auto_switch toggle works both ways.
