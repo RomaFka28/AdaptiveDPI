@@ -553,6 +553,7 @@ fn spawn_dns_pin(
                                 "unchanged"
                             }
                         ));
+                        app.record_dns_pin_pass(&config, outcome);
                         outcome.failed
                     }
                     Err(error) => {

@@ -550,3 +550,49 @@ fn status_and_domains_never_claim_that_traffic_is_applied() {
         "log-tail reports records, not traffic application: {tail}"
     );
 }
+
+#[test]
+fn status_reports_the_last_hosts_pin_pass() {
+    let app = ServiceApp::new(None);
+    let status = dispatch(&app, &request(900, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert!(
+        status["dns_pin"].is_null(),
+        "no pass has run, so the section is absent"
+    );
+
+    let config = adpi_config::DnsPinConfig {
+        enabled: true,
+        hosts: vec!["yt3.ggpht.com".to_owned()],
+        refresh_seconds: 600,
+    };
+    app.record_dns_pin_pass(
+        &config,
+        adpi_service::dns_pin::PinOutcome {
+            checked: 1,
+            pinned: 1,
+            failed: 0,
+            changed: true,
+        },
+    );
+
+    let status = dispatch(&app, &request(901, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["dns_pin"]["enabled"], serde_json::json!(true));
+    assert_eq!(status["dns_pin"]["mode"], serde_json::json!("periodic"));
+    assert_eq!(
+        status["dns_pin"]["hosts"],
+        serde_json::json!(["yt3.ggpht.com"])
+    );
+    assert_eq!(status["dns_pin"]["last"]["pinned"], serde_json::json!(1));
+    assert_eq!(
+        status["dns_pin"]["last"]["changed"],
+        serde_json::json!(true)
+    );
+    assert!(
+        status["dns_pin"]["last"]["at_unix"].as_u64().is_some(),
+        "the pass carries a timestamp: {status}"
+    );
+}

@@ -16,7 +16,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
     canonical_domain_pattern, quic_capture_enabled, voice_capture_enabled, ConfigBundle,
-    ConfigError, ConfigStore, ConfigWarning, FileConfigStore, RuleAction, ServiceConfig,
+    ConfigError, ConfigStore, ConfigWarning, DnsPinConfig, FileConfigStore, RuleAction,
+    ServiceConfig,
 };
 use adpi_ipc::{
     Command, ConfigCommand, DomainCommand, ErrorPayload, ProtocolError, Request, Response,
@@ -1040,6 +1041,7 @@ pub struct ServiceApp {
     /// Capture settings the open adapter was started with, when one is attached.
     opened_capture: Mutex<Option<CaptureFilterSignature>>,
     started_dns_pin: Mutex<Option<DnsPinSignature>>,
+    dns_pin_status: Mutex<Option<DnsPinStatus>>,
     log: Mutex<VecDeque<String>>,
     log_dir: Option<PathBuf>,
     shutdown: ShutdownSignal,
@@ -1097,6 +1099,48 @@ pub const CAPTURE_FILTER_RESTART_REQUIRED: &str = "capture.restart_required";
 /// mapping.
 pub const DNS_PIN_RESTART_REQUIRED: &str = "dns_pin.restart_required";
 
+/// Last completed hosts-pin pass, published in status.
+///
+/// The pin thread runs off the control path and has no other observable
+/// state: without this view an operator cannot tell a failed lookup from an
+/// untouched hosts file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DnsPinStatus {
+    enabled: bool,
+    hosts: Vec<String>,
+    refresh_seconds: u32,
+    checked: usize,
+    pinned: usize,
+    failed: usize,
+    changed: bool,
+    at_unix: u64,
+}
+
+impl DnsPinStatus {
+    fn to_json(&self) -> Value {
+        let mode = if !self.enabled {
+            "disabled"
+        } else if self.refresh_seconds > 0 {
+            "periodic"
+        } else {
+            "one_shot"
+        };
+        json!({
+            "enabled": self.enabled,
+            "mode": mode,
+            "hosts": self.hosts,
+            "refresh_seconds": self.refresh_seconds,
+            "last": {
+                "checked": self.checked,
+                "pinned": self.pinned,
+                "failed": self.failed,
+                "changed": self.changed,
+                "at_unix": self.at_unix,
+            },
+        })
+    }
+}
+
 /// Hosts-pin settings baked into the running pin thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DnsPinSignature {
@@ -1132,6 +1176,7 @@ impl ServiceApp {
             config_store: None,
             opened_capture: Mutex::new(None),
             started_dns_pin: Mutex::new(None),
+            dns_pin_status: Mutex::new(None),
             log: Mutex::new(VecDeque::new()),
             log_dir: None,
             shutdown: ShutdownSignal::new(),
@@ -1292,6 +1337,20 @@ impl ServiceApp {
             old.status.close();
         }
         Ok(())
+    }
+
+    /// Records the outcome of one hosts-pin pass for status.
+    pub fn record_dns_pin_pass(&self, config: &DnsPinConfig, outcome: crate::dns_pin::PinOutcome) {
+        *lock(&self.dns_pin_status) = Some(DnsPinStatus {
+            enabled: config.enabled,
+            hosts: config.hosts.clone(),
+            refresh_seconds: config.refresh_seconds,
+            checked: outcome.checked,
+            pinned: outcome.pinned,
+            failed: outcome.failed,
+            changed: outcome.changed,
+            at_unix: now_unix(),
+        });
     }
 
     /// Version bookkeeping for an already active snapshot; not a policy swap.
@@ -1826,6 +1885,9 @@ impl ServiceApp {
                 "storage": "file",
                 "version": store_version,
             });
+        }
+        if let Some(pin) = lock(&self.dns_pin_status).as_ref() {
+            status["dns_pin"] = pin.to_json();
         }
         status
     }

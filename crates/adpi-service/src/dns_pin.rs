@@ -506,6 +506,16 @@ mod tests {
             hosts_pin::MAX_ADDRESSES_PER_HOST,
             "the block is capped"
         );
+        assert_eq!(
+            addresses,
+            vec![
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(192, 0, 2, 2),
+                Ipv4Addr::new(192, 0, 2, 3),
+                Ipv4Addr::new(192, 0, 2, 4),
+            ],
+            "the lowest four addresses are kept"
+        );
         let mut sorted = addresses.clone();
         sorted.sort_unstable();
         assert_eq!(addresses, sorted, "addresses are written in a stable order");
@@ -536,6 +546,47 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("192.0.2.10 cdn.example"), "{text}");
         assert!(text.contains("192.0.2.11 cdn.example"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_second_pass_over_an_unchanged_answer_reports_no_change() {
+        let (dir, path) = temp_hosts("second-pass", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            refresh_seconds: 600,
+            hosts: vec!["cdn.example".to_owned()],
+        };
+        let pins = || {
+            Ok(vec![
+                HostPin::new("cdn.example", Ipv4Addr::new(192, 0, 2, 10)).unwrap(),
+                HostPin::new("cdn.example", Ipv4Addr::new(192, 0, 2, 11)).unwrap(),
+            ])
+        };
+        let first = apply_at(&config, &path, &|_, _| pins(), &|| false).unwrap();
+        assert!(first.changed, "the first pass writes the block");
+        let second = apply_at(&config, &path, &|_, _| pins(), &|| false).unwrap();
+        assert!(
+            !second.changed,
+            "an unchanged multi-address answer must not rewrite the file"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_pins_from_the_resolver_are_written_once() {
+        let (dir, path) = temp_hosts("resolver-duplicates", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            refresh_seconds: 0,
+            hosts: vec!["cdn.example".to_owned()],
+        };
+        let pin = HostPin::new("cdn.example", Ipv4Addr::new(192, 0, 2, 10)).unwrap();
+        let outcome =
+            apply_at(&config, &path, &|_, _| Ok(vec![pin.clone(); 3]), &|| false).unwrap();
+        assert_eq!(outcome.pinned, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("192.0.2.10 cdn.example").count(), 1, "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

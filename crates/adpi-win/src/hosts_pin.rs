@@ -755,6 +755,21 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
     #[test]
+    fn a_multi_address_block_is_cleared_byte_exactly() {
+        let dir = temp_dir("multi-clear");
+        let path = dir.join("hosts");
+        let original = "127.0.0.1 localhost\n";
+        fs::write(&path, original).unwrap();
+        let pins = [
+            pin("cdn.example", "192.0.2.10"),
+            pin("cdn.example", "192.0.2.11"),
+        ];
+        assert!(apply_at(&path, &pins).unwrap());
+        assert!(clear_at(&path).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
     fn non_utf8_file_is_left_alone() {
         let dir = temp_dir("nonutf8");
         let path = dir.join("hosts");
