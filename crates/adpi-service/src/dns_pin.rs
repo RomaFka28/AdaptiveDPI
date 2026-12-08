@@ -105,7 +105,7 @@ pub fn apply(
 /// a temporary file so the fail-open rule is checked without network access.
 /// Resolver seam: returns a pin for one name; `keep` says the block already
 /// pins that name.
-type Resolver<'a> = dyn Fn(&str, bool) -> Result<Option<HostPin>, ()> + 'a;
+type Resolver<'a> = dyn Fn(&str, bool) -> Result<Vec<HostPin>, ()> + 'a;
 
 fn apply_at(
     config: &DnsPinConfig,
@@ -119,6 +119,7 @@ fn apply_at(
     let existing: Vec<HostPin> = hosts_pin::read_pins(path).unwrap_or_default();
     let mut pins = Vec::new();
     let mut checked = 0;
+    let mut pinned = 0;
     let mut failed = 0;
     if config.enabled {
         for host in &config.hosts {
@@ -133,8 +134,12 @@ fn apply_at(
             checked += 1;
             let keep = existing.iter().any(|pin| pin.host == *host);
             match resolve(host, keep) {
-                Ok(Some(pin)) => pins.push(pin),
-                Ok(None) => {}
+                Ok(found) => {
+                    if !found.is_empty() {
+                        pinned += 1;
+                    }
+                    pins.extend(found);
+                }
                 Err(()) => failed += 1,
             }
         }
@@ -153,7 +158,7 @@ fn apply_at(
     let changed = hosts_pin::apply_at(path, &pins)?;
     Ok(PinOutcome {
         checked,
-        pinned: pins.len(),
+        pinned,
         failed,
         changed,
     })
@@ -171,9 +176,9 @@ pub fn clear() -> Result<bool, hosts_pin::HostsPinError> {
 /// Resolves `host` through DoH and pins it only when the system answer shares
 /// no address with the DoH answer.
 ///
-/// `Ok(None)` means "checked, no hijack"; `Err(())` means the check could not
-/// run and the caller may retry.
-fn pin_for(host: &str, keep: bool) -> Result<Option<HostPin>, ()> {
+/// An empty vector means "checked, no hijack"; `Err(())` means the check
+/// could not run and the caller may retry.
+fn pin_for(host: &str, keep: bool) -> Result<Vec<HostPin>, ()> {
     let answer = doh::query_a(host, DOH_TIMEOUT).map_err(|_| ())?;
     // An answer that carries no usable address needs no system lookup: it is
     // either NXDOMAIN (definitive) or a transient error the caller retries.
@@ -195,23 +200,34 @@ fn pin_for(host: &str, keep: bool) -> Result<Option<HostPin>, ()> {
 ///
 /// NXDOMAIN is a definitive answer: the name is wrong, not the resolver.
 /// Treating it as transient would let one typo freeze every other pin.
+///
+/// All usable addresses are pinned, not just the first: a single DoH edge can
+/// be unreachable from this network while the next one works, and a block with
+/// one dead address strands the name. The block is capped at
+/// hosts_pin::MAX_ADDRESSES_PER_HOST addresses.
 fn decide_pin(
     host: &str,
     answer: &doh::DohAnswer,
     system: &[Ipv4Addr],
     keep: bool,
-) -> Result<Option<HostPin>, ()> {
+) -> Result<Vec<HostPin>, ()> {
     if answer.status == 3 {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     if answer.status != 0 || answer.addresses.is_empty() {
         return Err(());
     }
     if !keep && shares_address(system, &answer.addresses) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let address = *answer.addresses.first().ok_or(())?;
-    HostPin::new(host, address).map(Some).map_err(|_| ())
+    let mut addresses = answer.addresses.clone();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses.truncate(hosts_pin::MAX_ADDRESSES_PER_HOST);
+    addresses
+        .into_iter()
+        .map(|address| HostPin::new(host, address).map_err(|_| ()))
+        .collect()
 }
 
 /// Returns true when the two answer sets share at least one address.
@@ -298,7 +314,7 @@ mod tests {
             &path,
             &|_, _| {
                 HostPin::new("yt3.ggpht.com", address)
-                    .map(Some)
+                    .map(|pin| vec![pin])
                     .map_err(|_| ())
             },
             &|| false,
@@ -319,7 +335,7 @@ mod tests {
             refresh_seconds: 0,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(&config, &path, &|_, _| Ok(None), &|| false).unwrap();
+        let outcome = apply_at(&config, &path, &|_, _| Ok(Vec::new()), &|| false).unwrap();
         assert_eq!(outcome.pinned, 0);
         assert!(outcome.changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
@@ -333,10 +349,9 @@ mod tests {
             addresses: Vec::new(),
             min_ttl: None,
         };
-        assert!(matches!(
-            decide_pin("typo.example", &answer, &[], false),
-            Ok(None)
-        ));
+        assert!(decide_pin("typo.example", &answer, &[], false)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -359,15 +374,15 @@ mod tests {
         // The system resolver answers with the address from our own block.
         let system = answer.addresses.clone();
         assert!(
-            decide_pin("yt3.ggpht.com", &answer, &system, true)
+            !decide_pin("yt3.ggpht.com", &answer, &system, true)
                 .unwrap()
-                .is_some(),
+                .is_empty(),
             "a name the block pins must stay pinned"
         );
         assert!(
             decide_pin("yt3.ggpht.com", &answer, &system, false)
                 .unwrap()
-                .is_none(),
+                .is_empty(),
             "without a block the same answer is a clean match"
         );
     }
@@ -387,7 +402,7 @@ mod tests {
             &|host, keep| {
                 seen.set(keep);
                 HostPin::new(host, Ipv4Addr::new(64, 233, 164, 198))
-                    .map(Some)
+                    .map(|pin| vec![pin])
                     .map_err(|_| ())
             },
             &|| false,
@@ -424,7 +439,7 @@ mod tests {
             &|host, _| {
                 if host == "a.example" {
                     HostPin::new(host, Ipv4Addr::new(1, 1, 1, 1))
-                        .map(Some)
+                        .map(|pin| vec![pin])
                         .map_err(|_| ())
                 } else {
                     Err(())
@@ -451,7 +466,7 @@ mod tests {
             refresh_seconds: 0,
             hosts: vec!["yt3.ggpht.com".to_owned()],
         };
-        let outcome = apply_at(&config, &path, &|_, _| Ok(None), &|| true).unwrap();
+        let outcome = apply_at(&config, &path, &|_, _| Ok(Vec::new()), &|| true).unwrap();
         assert!(!outcome.changed);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), BLOCK);
         let _ = std::fs::remove_dir_all(dir);
@@ -467,12 +482,69 @@ mod tests {
     }
 
     #[test]
+    fn all_doh_addresses_are_pinned_up_to_the_block_cap() {
+        let mut addresses: Vec<Ipv4Addr> =
+            (1..=6).map(|last| Ipv4Addr::new(192, 0, 2, last)).collect();
+        // Unsorted input must produce a stable sorted block.
+        addresses.reverse();
+        let answer = doh::DohAnswer {
+            status: 0,
+            addresses,
+            min_ttl: None,
+        };
+        let pins = decide_pin(
+            "cdn.example",
+            &answer,
+            &[Ipv4Addr::new(188, 186, 154, 88)],
+            false,
+        )
+        .unwrap();
+        let addresses: Vec<Ipv4Addr> = pins.iter().map(|pin| pin.address).collect();
+        assert_eq!(
+            addresses.len(),
+            hosts_pin::MAX_ADDRESSES_PER_HOST,
+            "the block is capped"
+        );
+        let mut sorted = addresses.clone();
+        sorted.sort_unstable();
+        assert_eq!(addresses, sorted, "addresses are written in a stable order");
+    }
+
+    #[test]
+    fn pinned_counts_names_not_addresses() {
+        let (dir, path) = temp_hosts("multi", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            refresh_seconds: 0,
+            hosts: vec!["cdn.example".to_owned()],
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| {
+                Ok(vec![
+                    HostPin::new("cdn.example", Ipv4Addr::new(192, 0, 2, 10)).unwrap(),
+                    HostPin::new("cdn.example", Ipv4Addr::new(192, 0, 2, 11)).unwrap(),
+                ])
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.pinned, 1, "one name, two addresses");
+        assert!(outcome.changed);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("192.0.2.10 cdn.example"), "{text}");
+        assert!(text.contains("192.0.2.11 cdn.example"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     #[ignore = "live network probe: needs DoH and the system resolver"]
     fn live_probe_pins_a_hijacked_name() {
         let system = resolve_system("yt3.ggpht.com");
         let pin = pin_for("yt3.ggpht.com", false).expect("DoH must answer");
         eprintln!("system={system:?} pin={pin:?}");
-        assert!(pin.is_some(), "the hijacked name must be pinned");
+        assert!(!pin.is_empty(), "the hijacked name must be pinned");
     }
 
     #[test]

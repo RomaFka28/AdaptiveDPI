@@ -50,6 +50,13 @@ pub fn system_hosts_path() -> PathBuf {
 /// Maximum number of pinned names in one block.
 pub const MAX_PINS: usize = adpi_config::DNS_PIN_MAX_HOSTS;
 
+/// Addresses written for one name.
+///
+/// A hosts block cannot express ordering or health, so a handful of addresses
+/// gives the client real fallbacks without turning the resolver into a long
+/// list of dead edges.
+pub const MAX_ADDRESSES_PER_HOST: usize = 4;
+
 /// First backup of the file as it was before the block was added.
 const BACKUP_NAME: &str = "hosts.adpi-backup";
 /// Temporary file used for the atomic replace.
@@ -91,6 +98,9 @@ pub enum HostsPinError {
     InvalidHost(String),
     /// More than [`MAX_PINS`] names were supplied.
     TooManyPins(usize),
+    /// More than [`MAX_ADDRESSES_PER_HOST`] addresses were supplied for one
+    /// name.
+    TooManyAddresses(String),
     /// The block start marker is present without its end marker.
     MalformedBlock,
     /// The hosts file is not valid UTF-8 and was left untouched.
@@ -104,8 +114,12 @@ impl fmt::Display for HostsPinError {
         match self {
             Self::InvalidHost(host) => write!(f, "host {host:?} is not a plain ASCII DNS name"),
             Self::TooManyPins(count) => {
-                write!(f, "{count} pins exceed the limit of {MAX_PINS}")
+                write!(f, "{count} host names exceed the limit of {MAX_PINS}")
             }
+            Self::TooManyAddresses(host) => write!(
+                f,
+                "host {host:?} exceeds the limit of {MAX_ADDRESSES_PER_HOST} addresses"
+            ),
             Self::MalformedBlock => f.write_str(
                 "the hosts file has a block start marker without an end marker; it was left untouched",
             ),
@@ -164,10 +178,18 @@ pub fn rewrite(original: &str, pins: &[HostPin]) -> Result<String, HostsPinError
     if pins.is_empty() {
         return Ok(body);
     }
+    // The same pair can arrive twice when a caller merges answers; write it
+    // once so a re-apply stays byte-identical.
+    let mut seen = std::collections::BTreeSet::new();
+    let unique: Vec<HostPin> = pins
+        .iter()
+        .filter(|pin| seen.insert((pin.host.clone(), pin.address)))
+        .cloned()
+        .collect();
     if !body.is_empty() && !body.ends_with('\n') {
         body.push_str(newline);
     }
-    body.push_str(&render_block(pins, newline));
+    body.push_str(&render_block(&unique, newline));
     Ok(body)
 }
 
@@ -284,11 +306,19 @@ pub fn read_pins(path: &Path) -> Result<Vec<HostPin>, HostsPinError> {
 }
 
 fn validate_pins(pins: &[HostPin]) -> Result<(), HostsPinError> {
-    if pins.len() > MAX_PINS {
-        return Err(HostsPinError::TooManyPins(pins.len()));
-    }
+    // The limit counts names, not lines: one name may carry several addresses
+    // so a client can fall back when one CDN edge is unreachable.
+    let mut hosts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for pin in pins {
-        normalize_host(&pin.host)?;
+        let host = normalize_host(&pin.host)?;
+        let count = hosts.entry(host).or_insert(0);
+        *count += 1;
+        if *count > MAX_ADDRESSES_PER_HOST {
+            return Err(HostsPinError::TooManyAddresses(pin.host.clone()));
+        }
+    }
+    if hosts.len() > MAX_PINS {
+        return Err(HostsPinError::TooManyPins(hosts.len()));
     }
     Ok(())
 }
@@ -645,6 +675,58 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn one_name_may_carry_several_addresses() {
+        let pins = [
+            pin("cdn.example", "192.0.2.10"),
+            pin("cdn.example", "192.0.2.11"),
+        ];
+        let text = rewrite("", &pins).unwrap();
+        assert!(text.contains("192.0.2.10 cdn.example"), "{text}");
+        assert!(text.contains("192.0.2.11 cdn.example"), "{text}");
+    }
+
+    #[test]
+    fn duplicate_pairs_are_written_once() {
+        let same = pin("cdn.example", "192.0.2.10");
+        let text = rewrite("", &[same.clone(), same]).unwrap();
+        assert_eq!(text.matches("192.0.2.10 cdn.example").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn too_many_addresses_for_one_name_are_rejected() {
+        let pins: Vec<HostPin> = (1..=MAX_ADDRESSES_PER_HOST + 1)
+            .map(|index| pin("cdn.example", &format!("192.0.2.{index}")))
+            .collect();
+        assert!(matches!(
+            rewrite("", &pins),
+            Err(HostsPinError::TooManyAddresses(host)) if host == "cdn.example"
+        ));
+    }
+
+    #[test]
+    fn the_name_limit_counts_names_not_addresses() {
+        let pins: Vec<HostPin> = (0..MAX_PINS)
+            .flat_map(|index| {
+                [
+                    pin(&format!("h{index}.example"), "192.0.2.1"),
+                    pin(&format!("h{index}.example"), "192.0.2.2"),
+                ]
+            })
+            .collect();
+        assert!(
+            rewrite("", &pins).is_ok(),
+            "two addresses per name still fit"
+        );
+
+        let extra = pin("overflow.example", "192.0.2.3");
+        let mut over = pins;
+        over.push(extra);
+        assert!(matches!(
+            rewrite("", &over),
+            Err(HostsPinError::TooManyPins(_))
+        ));
+    }
     #[test]
     fn non_utf8_file_is_left_alone() {
         let dir = temp_dir("nonutf8");
