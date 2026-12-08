@@ -2369,9 +2369,13 @@ fn a_disabled_auto_flag_is_not_serialized() {
     config.dns_pin.hosts = vec!["yt3.ggpht.com".to_owned()];
     let text = toml::to_string(&config).expect("service serializes");
     assert!(!text.contains("auto ="), "auto stays out when off: {text}");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert!(!parsed.dns_pin.auto, "an omitted auto reads back as off");
     config.dns_pin.auto = true;
     let text = toml::to_string(&config).expect("service serializes");
     assert!(text.contains("auto = true"), "{text}");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert!(parsed.dns_pin.auto, "an explicit auto round trips");
 }
 #[test]
 fn dns_pin_requires_hosts_and_plain_names() {

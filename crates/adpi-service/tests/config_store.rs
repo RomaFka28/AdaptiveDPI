@@ -2081,3 +2081,36 @@ fn changing_allowlist_domains_with_auto_asks_for_a_restart() {
         "auto expansion changes with the domains: {warnings:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn a_domain_change_that_keeps_the_expansion_does_not_warn() {
+    let directory = TestDir::new("dns-pin-auto-stable");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\nauto = true\nverify = true\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // A wildcard rule cannot enter a pin, so the expansion is unchanged even
+    // though the pipeline gets a new rule.
+    let wildcard_added = format!(
+        "{INITIAL_DOMAINS}\n[[rules]]\npattern = \"*.new.example\"\naction = \"allow\"\nstrategy_candidates = [\"tls_split\"]\n"
+    );
+    let candidate = directory.sources_with_service("candidate", &service, &wildcard_added);
+    let response = apply(&app, &candidate).expect("the wildcard rule applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "the pin expansion did not change: {warnings:?}"
+    );
+}

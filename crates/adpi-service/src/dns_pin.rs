@@ -21,6 +21,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use adpi_config::{DnsPinConfig, DomainRule, RuleAction, DNS_PIN_MAX_HOSTS};
+use adpi_model::DomainName;
 use adpi_win::doh;
 use adpi_win::hosts_pin::{self, HostPin};
 
@@ -249,17 +250,21 @@ pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinCo
     if !config.auto {
         return effective;
     }
-    // An exact exclude rule or an exact exclusion on an allow rule keeps the
-    // domain direct; pinning it would contradict the policy. Wildcard
-    // exclusions cannot be evaluated without a concrete name and are ignored.
-    let excluded = |name: &str| {
-        rules.iter().any(|rule| {
-            (rule.action == RuleAction::Exclude && rule.pattern.eq_ignore_ascii_case(name))
-                || rule
-                    .exclusions
-                    .iter()
-                    .any(|pattern| pattern.eq_ignore_ascii_case(name))
-        })
+    // Pin a candidate only when the policy really allows it: some allow rule
+    // must match the name with its own exclusions, and no exclude rule may
+    // match it. DomainRule::matches already implements wildcard suffix and
+    // exclusion semantics, so the pin follows the pipeline instead of guessing.
+    let policy_allows = |name: &str| {
+        let Ok(domain) = DomainName::parse(name) else {
+            return false;
+        };
+        let allowed = rules
+            .iter()
+            .any(|rule| rule.action == RuleAction::Allow && rule.matches(&domain));
+        let excluded = rules
+            .iter()
+            .any(|rule| rule.action == RuleAction::Exclude && rule.matches(&domain));
+        allowed && !excluded
     };
     for rule in rules {
         if effective.hosts.len() >= DNS_PIN_MAX_HOSTS {
@@ -271,7 +276,7 @@ pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinCo
         if rule.pattern.starts_with("*.") || rule.pattern.contains('/') {
             continue;
         }
-        if excluded(&rule.pattern) {
+        if !policy_allows(&rule.pattern) {
             continue;
         }
         if effective
@@ -1089,43 +1094,38 @@ mod tests {
             exclusions: exclusions.into_iter().map(str::to_owned).collect(),
         };
         let rules = vec![
-            rule("excluded-rule.example", RuleAction::Exclude, Vec::new()),
             rule("blocked.example", RuleAction::Allow, Vec::new()),
             rule("blocked.example", RuleAction::Exclude, Vec::new()),
             rule("self.example", RuleAction::Allow, vec!["self.example"]),
+            rule("*.wild.example", RuleAction::Exclude, Vec::new()),
+            rule("sub.wild.example", RuleAction::Allow, Vec::new()),
             rule("open.example", RuleAction::Allow, Vec::new()),
         ];
-        let mut hosts: Vec<String> = (0..DNS_PIN_MAX_HOSTS + 2)
-            .map(|index| format!("explicit{index}.example"))
-            .collect();
-        hosts.insert(0, "Open.Example".to_owned());
         let config = DnsPinConfig {
             enabled: true,
-            hosts,
+            hosts: vec!["Open.Example".to_owned()],
             refresh_seconds: 0,
             auto: true,
             verify: true,
         };
         let effective = effective_config(&config, &rules);
         assert_eq!(
-            effective.hosts.len(),
+            effective.hosts,
+            vec!["Open.Example".to_owned()],
+            "only policy-allowed names are added; the case-only duplicate is skipped"
+        );
+
+        // The contract bounds the result even if a direct caller passes more
+        // names than the configuration validation would accept.
+        let long: Vec<String> = (0..DNS_PIN_MAX_HOSTS + 2)
+            .map(|index| format!("explicit{index}.example"))
+            .collect();
+        let mut unverified = config.clone();
+        unverified.hosts = long;
+        assert_eq!(
+            effective_config(&unverified, &[]).hosts.len(),
             DNS_PIN_MAX_HOSTS,
-            "even a long explicit list is bounded"
-        );
-        assert!(
-            !effective
-                .hosts
-                .iter()
-                .any(|host| host.eq_ignore_ascii_case("open.example") && host != "Open.Example"),
-            "the case-insensitive duplicate is not added: {:?}",
-            effective.hosts
-        );
-        assert!(
-            !effective.hosts.iter().any(|host| host == "blocked.example"
-                || host == "self.example"
-                || host == "excluded-rule.example"),
-            "excluded names are not pinned: {:?}",
-            effective.hosts
+            "the result is truncated to the limit"
         );
     }
     #[test]

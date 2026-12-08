@@ -1164,7 +1164,7 @@ impl DnsPinSignature {
         let service = &bundle.service;
         let mut hosts = service.dns_pin.hosts.clone();
         hosts.sort_unstable();
-        let auto_hosts = if service.dns_pin.auto {
+        let auto_hosts = if service.dns_pin.enabled && service.dns_pin.auto {
             let mut names =
                 crate::dns_pin::effective_config(&service.dns_pin, &bundle.domains).hosts;
             names.sort_unstable();
