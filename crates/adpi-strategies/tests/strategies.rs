@@ -2122,9 +2122,13 @@ fn composite_fake_profile(sni: &str) -> FakeTlsProfile {
 
 #[test]
 fn fake_repeats_two_emits_two_fake_packets() {
-    let mut options = fake_options("decoy.example");
+    // Параметры повторяют шипнутый профиль: две копии, ttl 8, сдвиг 1000,
+    // разрез сразу после record header.
+    let mut options = fake_options("www.google.com");
     options.ttl = 8;
     options.repeats = 2;
+    options.seq_offset = 1000;
+    options.split_at = 1;
     let bytes = tcp_packet(&client_hello("discord.com"));
     let view = PacketView::parse(&bytes, &outbound_addr()).expect("packet parses");
     let plan = fake_tls_with_options(options).apply(&view);
@@ -2132,6 +2136,11 @@ fn fake_repeats_two_emits_two_fake_packets() {
         plan.fake_packets.len(),
         2,
         "the shipped profile sends exactly two copies"
+    );
+    assert_eq!(
+        plan.outputs.len(),
+        2,
+        "the real ClientHello is split after the record header"
     );
 }
 

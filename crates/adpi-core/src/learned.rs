@@ -858,7 +858,13 @@ mod tests {
                 WALL_MS,
             )],
         );
-        // Файл, сохранённый до смены поведения стратегии (PROFILE_VERSION 1).
+        // Файл, сохранённый до смены поведения стратегии (PROFILE_VERSION 1),
+        // отвергается уже при разборе JSON.
+        let json = state.to_json().replace("\"profile\":2", "\"profile\":1");
+        assert!(
+            LearnedState::from_json(&json).is_none(),
+            "a pre-bump profile file must not load"
+        );
         state.profile = 1;
         let report = state.apply(&mut selector, FINGERPRINT, Duration::ZERO, WALL_MS);
         assert!(report.stale, "ranks from another profile are stale");

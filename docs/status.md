@@ -71,8 +71,9 @@ x.com и discord/tls_multidisorder — отказ); на x.com и discord adapti
   прошла 30/30 на x.com, 30/30 на discord.com и по 5 рукопожатий на t.co,
   abs.twimg.com, cdn.discordapp.com, media.discordapp.net, i.ytimg.com и
   gateway.discord.gg. `ttl = 8`, `split_offset = 1` без изменений.
-- TTL 3 не проходит, TTL 4 проходит: подделка обязана дойти до фильтра.
-  Джиттер ниже 8 допустим только при известной дистанции до инжектора.
+- TTL 3 не прошёл, TTL 4 прошёл; прогоны отличались и числом копий, поэтому
+  вывод «подделка обязана дойти до фильтра» — рабочая гипотеза. Джиттер ниже 8
+  допустим только при известной дистанции до инжектора.
 - Отброшены как нерабочие или бесполезные: `badsum` (0/8), split только по
   `sni` (0/8 на YouTube), `seqovl` (0/8), fake для www.youtube.com (0/10),
   TTL 3 (0/8). Модификаторы `rnd/dupsid/rndsni/tcp_md5/tcp_ts_up/ip_id_zero`
