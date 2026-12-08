@@ -464,6 +464,22 @@ impl Default for LearningConfig {
     }
 }
 
+impl ServiceConfig {
+    /// Resolves the input-only [learning] section against the legacy switch.
+    ///
+    /// An explicit legacy false is a kill switch that always wins; otherwise
+    /// [learning] decides. Normalizing at load keeps a snapshot and its source
+    /// documents equal, so re-applying the same configuration is a no-op.
+    pub fn resolve_learning(&mut self) {
+        if self.limits.passive_failover == Some(false) || !self.learning.passive_failover {
+            self.learning.passive_failover = false;
+            // The [learning] section is input-only, so a kill switch must be
+            // encoded in the legacy key before a snapshot drops the section.
+            self.limits.passive_failover = Some(false);
+        }
+    }
+}
+
 const fn default_learning_passive_failover() -> bool {
     true
 }
@@ -741,8 +757,9 @@ impl ConfigBundle {
         domains_toml: &str,
         strategies_toml: &str,
     ) -> ConfigResult<(Self, Vec<ConfigWarning>)> {
-        let (service, warnings) = migrate_service_toml(service_toml)?;
+        let (mut service, warnings) = migrate_service_toml(service_toml)?;
         check_file_version(SERVICE_FILE, service.version)?;
+        service.resolve_learning();
 
         let domains: DomainsFile = toml::from_str(domains_toml)
             .map_err(|error| ConfigError::parse(DOMAINS_FILE, error, domains_toml))?;

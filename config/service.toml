@@ -51,9 +51,12 @@ ports = [80, 443]
 # с DoH (dns.google) и пишет в hosts только отмеченный блок для имён, чей ответ
 # отличается. При остановке и удалении службы блок снимается. Список — до 8
 # имён в нижнем регистре.
-# [dns_pin]
-# enabled = true
-# hosts = ["yt3.ggpht.com"]
+[dns_pin]
+# yt3.ggpht.com провайдер отвечает своей кэш-нодой (*.ertelecom.ru):
+# браузер получает ERR_CERT_COMMON_NAME_INVALID на аватарках YouTube.
+# Служба сверяет системный ответ с DoH и пишет точный адрес в hosts.
+enabled = true
+hosts = ["yt3.ggpht.com"]
 
 [queue]
 # Длина очереди WinDivert фиксируется при открытии адаптера: изменение

@@ -1813,6 +1813,25 @@ fn learning_enables_passive_failover_and_the_observing_timeout() {
     assert!(!policy.selection.passive_failover);
     assert_eq!(policy.pipeline.handshake_outcome_timeout, None);
 }
+
+#[test]
+fn a_learning_kill_switch_disables_the_policy_without_a_legacy_key() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let service =
+        std::fs::read_to_string(root.join("config/service.toml")).expect("service.toml reads");
+    let domains =
+        std::fs::read_to_string(root.join("config/domains.toml")).expect("domains.toml reads");
+    let strategies = std::fs::read_to_string(root.join("config/strategies.toml"))
+        .expect("strategies.toml reads");
+    let mut bundle = ConfigBundle::from_toml_strs(&service, &domains, &strategies)
+        .expect("configuration parses");
+    bundle.service.learning.passive_failover = false;
+    bundle.service.limits.passive_failover = None;
+
+    let policy = build_runtime_policy(&bundle).expect("kill-switch configuration builds");
+    assert!(!policy.selection.passive_failover);
+    assert_eq!(policy.pipeline.handshake_outcome_timeout, None);
+}
 #[test]
 fn fake_tls_optional_parameters_default_to_one_fake_without_split() {
     const STRATEGY: &str = "version = 1

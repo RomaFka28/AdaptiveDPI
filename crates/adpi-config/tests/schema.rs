@@ -952,6 +952,27 @@ fn learning_passive_failover_is_input_only_and_legacy_off_still_wins() {
     let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("legacy off parses");
     assert_eq!(parsed.limits.passive_failover, Some(false));
 }
+
+#[test]
+fn a_learning_kill_switch_survives_the_snapshot_and_wins_over_legacy_on() {
+    let mut config = adpi_config::ServiceConfig::default();
+    config.learning.passive_failover = false;
+    // A legacy true must not resurrect a feature the new kill switch turned off.
+    config.limits.passive_failover = Some(true);
+    config.resolve_learning();
+    assert!(!config.learning.passive_failover);
+
+    let text = toml::to_string(&config).expect("service serializes");
+    let mut parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    // The input-only section is gone; the legacy key carries the kill switch.
+    parsed.resolve_learning();
+    assert!(!parsed.learning.passive_failover);
+    assert_eq!(
+        parsed.limits.passive_failover,
+        Some(false),
+        "the kill switch is encoded in the legacy key"
+    );
+}
 #[test]
 fn passive_failover_timeout_is_bounded() {
     for (value, accepted) in [(0_u32, false), (1, true), (120, true), (121, false)] {

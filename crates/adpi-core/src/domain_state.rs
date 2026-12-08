@@ -939,6 +939,7 @@ impl DomainState {
         &mut self,
         candidates: &[StrategyId],
         policy: &SelectionPolicy,
+        ip: Option<Ipv4Addr>,
         now: Duration,
     ) -> Decision {
         let Some(current) = self.current.clone() else {
@@ -969,7 +970,7 @@ impl DomainState {
             // перебирает кандидатов по кругу. Эпизод закрывает успех текущей
             // стратегии или окно PASSIVE_EPISODE_WINDOW.
             if !self.passive_episode_spent(now) {
-                if let Some(candidate) = self.passive_failover_candidate(candidates, now) {
+                if let Some(candidate) = self.passive_failover_candidate(candidates, ip, now) {
                     if self.budget.allows(now) && self.budget.record(now) {
                         self.current = Some(candidate.clone());
                         self.switches = self.switches.saturating_add(1);
@@ -997,6 +998,7 @@ impl DomainState {
     fn passive_failover_candidate(
         &mut self,
         candidates: &[StrategyId],
+        ip: Option<Ipv4Addr>,
         now: Duration,
     ) -> Option<StrategyId> {
         for candidate in candidates {
@@ -1005,7 +1007,7 @@ impl DomainState {
             }
             // Бан вердикта на этом адресе — сильнее «breaker Closed»:
             // стратегию нельзя выбирать, пока бан свежий.
-            if self.verdict_banned(self.last_ip, candidate, now) {
+            if self.verdict_banned(ip, candidate, now) {
                 continue;
             }
             let Some(breaker) = self.breakers.get_mut(candidate) else {
@@ -1696,14 +1698,19 @@ mod tests {
 
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            state.stable_decision(&candidates, &policy, Some(shadow_ip()), Duration::ZERO),
             Decision::Apply(b.clone())
         );
 
         // Второй кандидат тоже падает: в том же эпизоде смены больше нет.
         open_breaker(&mut state, &b, &policy, Duration::from_secs(1));
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Duration::from_secs(2)),
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                Duration::from_secs(2)
+            ),
             Decision::Direct,
             "an episode must not cycle through candidates"
         );
@@ -1713,6 +1720,7 @@ mod tests {
             state.stable_decision(
                 &candidates,
                 &policy,
+                Some(shadow_ip()),
                 PASSIVE_EPISODE_WINDOW + Duration::from_secs(1)
             ),
             Decision::Apply(c)
@@ -1730,7 +1738,7 @@ mod tests {
 
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            state.stable_decision(&candidates, &policy, Some(shadow_ip()), Duration::ZERO),
             Decision::Apply(b.clone())
         );
         // Успех текущей стратегии закрывает эпизод, даже если breaker ещё
@@ -1743,7 +1751,12 @@ mod tests {
         );
         open_breaker(&mut state, &b, &policy, Duration::from_secs(2));
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Duration::from_secs(3)),
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                Duration::from_secs(3)
+            ),
             Decision::Apply(c)
         );
     }
@@ -1758,7 +1771,7 @@ mod tests {
 
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            state.stable_decision(&candidates, &policy, Some(shadow_ip()), Duration::ZERO),
             Decision::Apply(b.clone())
         );
         // Реальный пассивный путь при auto_switch=false идёт через
@@ -1766,7 +1779,12 @@ mod tests {
         state.observe_breaker_only(&b, AttemptOutcome::Success, Duration::from_secs(1));
         open_breaker(&mut state, &b, &policy, Duration::from_secs(2));
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Duration::from_secs(3)),
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                Duration::from_secs(3)
+            ),
             Decision::Apply(c),
             "a real success must reopen the episode immediately"
         );
@@ -1783,14 +1801,19 @@ mod tests {
 
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            state.stable_decision(&candidates, &policy, Some(shadow_ip()), Duration::ZERO),
             Decision::Apply(b.clone())
         );
         open_breaker(&mut state, &b, &policy, Duration::from_secs(1));
         // Breaker b открыт и успех игнорирует: эпизод не должен закрыться.
         state.observe_breaker_only(&b, AttemptOutcome::Success, Duration::from_secs(2));
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Duration::from_secs(3)),
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                Duration::from_secs(3)
+            ),
             Decision::Direct,
             "an ignored success must not allow a second switch"
         );
@@ -1816,7 +1839,7 @@ mod tests {
 
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            state.stable_decision(&candidates, &policy, Some(ip), Duration::ZERO),
             Decision::Apply(c),
             "a verdict-banned candidate must not be selected"
         );
@@ -1839,7 +1862,7 @@ mod tests {
         );
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            state.stable_decision(&candidates, &policy, Some(shadow_ip()), Duration::ZERO),
             Decision::Apply(b.clone())
         );
         open_breaker(&mut state, &b, &policy, Duration::from_secs(1));

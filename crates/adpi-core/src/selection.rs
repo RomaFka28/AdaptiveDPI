@@ -1216,20 +1216,18 @@ impl Selector {
         };
         let (decision, domain_probe) = {
             let state = self.ensure_key(key.clone(), candidates, now);
-            let decision = if adaptive {
-                state.choose_decision(candidates, &policy, now)
-            } else {
-                state.stable_decision(candidates, &policy, now)
-            };
-            // Shadow-измерение идёт после настоящего решения и не меняет его:
-            // would-switch описывает только failover из-за вердикта/breaker'а.
-            // Бан привязан к адресу: shadow-кандидат считается для того IP,
-            // на котором принимается решение.
             let ip = match flow.dst_ip {
                 std::net::IpAddr::V4(ip) => Some(ip),
                 std::net::IpAddr::V6(_) => None,
             };
             state.set_last_ip(ip);
+            let decision = if adaptive {
+                state.choose_decision(candidates, &policy, now)
+            } else {
+                state.stable_decision(candidates, &policy, ip, now)
+            };
+            // Shadow-измерение идёт после настоящего решения и не меняет его:
+            // would-switch описывает только failover из-за вердикта/breaker'а.
             let would_switch = state.would_switch(candidates, &policy, ip, ip_blocked, now);
             state.would_switch = would_switch;
             let ownership = match &decision {

@@ -1781,10 +1781,12 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
 /// The legacy [limits] value, when explicitly present, is authoritative for
 /// backwards compatibility; otherwise the P4 [learning] default applies.
 fn effective_passive_failover(service: &ServiceConfig) -> bool {
-    service
-        .limits
-        .passive_failover
-        .unwrap_or(service.learning.passive_failover)
+    // An explicit legacy false is the kill switch and always wins; otherwise
+    // the P4 [learning] switch decides.
+    if service.limits.passive_failover == Some(false) {
+        return false;
+    }
+    service.learning.passive_failover
 }
 
 /// Maps the validated service limits onto the selector policy.

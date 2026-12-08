@@ -182,7 +182,7 @@ impl FileConfigStore {
                 path: active_path.clone(),
                 source,
             })?;
-            let snapshot: PersistedSnapshot =
+            let mut snapshot: PersistedSnapshot =
                 toml::from_str(&raw).map_err(|error| ConfigError::IncompatibleSnapshot {
                     path: active_path.clone(),
                     message: error.to_string(),
@@ -193,6 +193,7 @@ impl FileConfigStore {
                     message: "snapshot version 0 is invalid".to_owned(),
                 });
             }
+            snapshot.config.service.resolve_learning();
             if snapshot.config.service.version != SCHEMA_VERSION {
                 return Err(ConfigError::IncompatibleSnapshot {
                     path: active_path.clone(),
