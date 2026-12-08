@@ -456,6 +456,20 @@ fn validate_quic(service: &crate::schema::ServiceConfig, issues: &mut Vec<Valida
 /// must list a small set of plain lower-case DNS names without duplicates.
 fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<ValidationIssue>) {
     let pin = &service.dns_pin;
+    // The interval bound is checked even for a disabled section: an
+    // out-of-range value is a configuration error, not an inactive one, and
+    // the thread reads it as soon as the section is enabled.
+    if pin.refresh_seconds > DNS_PIN_MAX_REFRESH_SECONDS {
+        push(
+            issues,
+            ValidationCode::InvalidDnsPin,
+            "service.dns_pin.refresh_seconds",
+            format!(
+                "refresh interval must be at most {DNS_PIN_MAX_REFRESH_SECONDS} seconds, found {}",
+                pin.refresh_seconds
+            ),
+        );
+    }
     if !pin.enabled {
         return;
     }
@@ -467,17 +481,6 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
             "service.dns_pin.enabled requires at least one host name",
         );
         return;
-    }
-    if pin.refresh_seconds > DNS_PIN_MAX_REFRESH_SECONDS {
-        push(
-            issues,
-            ValidationCode::InvalidDnsPin,
-            "service.dns_pin.refresh_seconds",
-            format!(
-                "refresh interval must be at most {DNS_PIN_MAX_REFRESH_SECONDS} seconds, found {}",
-                pin.refresh_seconds
-            ),
-        );
     }
     if pin.hosts.len() > DNS_PIN_MAX_HOSTS {
         push(

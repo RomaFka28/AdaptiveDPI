@@ -2251,6 +2251,25 @@ fn dns_pin_refresh_interval_is_parsed_and_bounded() {
         ValidationCode::InvalidDnsPin,
         "service.dns_pin.refresh_seconds",
     );
+
+    // The bound is checked even when the section is disabled.
+    let disabled_too_long = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = false\nrefresh_seconds = {}\n",
+        DNS_PIN_MAX_REFRESH_SECONDS + 1
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&disabled_too_long)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.refresh_seconds",
+    );
+
+    // A non-zero interval must survive the snapshot round trip.
+    let text = toml::to_string(&bundle.service).expect("service serializes");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert_eq!(
+        parsed.dns_pin.refresh_seconds, 600,
+        "the re-check interval is persisted, not dropped with the default section"
+    );
 }
 #[test]
 fn dns_pin_requires_hosts_and_plain_names() {
