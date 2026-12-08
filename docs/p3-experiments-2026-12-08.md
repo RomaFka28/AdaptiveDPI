@@ -59,16 +59,20 @@ discord.com (именно там профиль fake активен); YouTube и
 | github.com (split) | 5/5 | 0.203 |
 
 Остальные fake-first хосты, по 5 запросов (HTTP-код на пустой GET бывает
-400/403/404 — это уже поднятый TLS):
+301/400/403/404 — это уже поднятый TLS):
 
-| Хост | TLS поднялся | Коды |
-|---|---|---|
-| t.co | 5/5 | 200 |
-| abs.twimg.com | 5/5 | 400 |
-| cdn.discordapp.com | 5/5 | 403 |
-| media.discordapp.net | 5/5 | 403 |
-| i.ytimg.com (multidisorder) | 5/5 | 404 |
-| gateway.discord.gg | 5/5 | 404 |
+| Хост | Семейство правила | TLS поднялся | Коды |
+|---|---|---|---|
+| t.co | t.co | 5/5 | 200 |
+| abs.twimg.com | *.twimg.com | 5/5 | 400 |
+| www.x.com | www.x.com и *.x.com | 5/5 | 301 |
+| api.x.com | api.x.com и *.x.com | 5/5 | 404 |
+| pbs.twimg.com | pbs.twimg.com | 5/5 | 400 |
+| cdn.discordapp.com | *.discordapp.com | 5/5 | 403 |
+| media.discordapp.net | *.discordapp.net | 5/5 | 403 |
+| gateway.discord.gg | gateway.discord.gg | 5/5 | 404 |
+| remote-auth-gateway.discord.gg | *.discord.gg | 5/5 | 403 |
+| i.ytimg.com (multidisorder-first) | — | 5/5 | 404 |
 
 ## YouTube
 
@@ -107,6 +111,10 @@ discord.com (именно там профиль fake активен); YouTube и
 
 - Один ISP, один день. 30 эпизодов набраны для x.com/discord.com; на
   остальных хостах — по 5 рукопожатий.
+- Не проверены напрямую: `*.discord.media` и `*.discord.com` — угаданные
+  хосты (`media.discord.media`, `cdn.discord.media`, `api.discord.com`) не
+  резолвятся; `i.ytimg.com` идёт через multidisorder, а не fake. Для этих
+  семейств fake-фолбэк остаётся непроверенным.
 - `curl` идёт через SChannel: `000` означает, что соединение не поднялось
   после обхода.
 - `www.youtube.com` проверен только главной страницей: SABR/googlevideo и
@@ -115,3 +123,8 @@ discord.com (именно там профиль fake активен); YouTube и
   fake-фолбэк YouTube CDN. Прямых A/B на googlevideo не было.
 - Старый профиль (6 копий) отдельным id не сохранён: вернуть его можно
   правкой `repeats = 6` в конфиге, валидация допускает 1..8.
+- Пункты плана P3, которые сознательно не внедрены (решение 2026-12-08 в
+  `docs/decisions.md`): случайное число копий 2..6, padding валидного
+  ClientHello, TTL-джиттер по оценкам endpoint. Причина — нет измеримого
+  выигрыша или нет безопасного источника оценки; возвращаться к ним при
+  появлении признаков фингерпринтинга.

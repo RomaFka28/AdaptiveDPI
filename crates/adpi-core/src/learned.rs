@@ -858,9 +858,12 @@ mod tests {
                 WALL_MS,
             )],
         );
-        // Файл, сохранённый до смены поведения стратегии (PROFILE_VERSION 1),
-        // отвергается уже при разборе JSON.
-        let json = state.to_json().replace("\"profile\":2", "\"profile\":1");
+        // Файл, сохранённый до смены поведения стратегии: профиль 1
+        // отвергается уже при разборе JSON. JSON строится из состояния с
+        // явно выставленным старым профилем, без хардкода текущего номера.
+        let mut stale_state = state.clone();
+        stale_state.profile = 1;
+        let json = stale_state.to_json();
         assert!(
             LearnedState::from_json(&json).is_none(),
             "a pre-bump profile file must not load"

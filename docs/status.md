@@ -54,7 +54,8 @@ Flash: SPEC_COMPLIANT yes, CRITICAL 0, IMPORTANT 0). Семантика —
 www.youtube.com, github.com — HTTP 200; `detect.client_payload=4`,
 `detect.healthy=4`, `detect.hello=4`, `detect.late_event=0`, `fail_open=0`;
 `selection.domains[].would_switch` присутствует (null без банов);
-`learned-state.json` создан и валиден (version 1, profile 1).
+`learned-state.json` создан и валиден (version 1, profile 1 — до бампа
+PROFILE_VERSION в P3).
 Idle CPU 0.16 % одного ядра. С включённым `auto_switch` файл заполнился
 четырьмя записями (github/http_host_split и youtube/tls_fake_sni — успех,
 x.com и discord/tls_multidisorder — отказ); на x.com и discord adaptive
@@ -80,7 +81,14 @@ x.com и discord/tls_multidisorder — отказ); на x.com и discord adapti
   выигрыша не дали.
 - YouTube остаётся на `tls_multidisorder`; `i.ytimg.com` — тоже.
 - `PROFILE_VERSION` поднят 1 → 2: сохранённые ранги P2 от прежнего профиля
-  становятся stale и не переносятся.
+  становятся stale и не переносятся. Отказ рангов при первом запуске не
+  логируется отдельно — это известное ограничение.
+
+P3 осталось (сознательно не внедрено, решение 2026-12-08 в
+`docs/decisions.md`): случайное число копий 2..6, padding валидного
+ClientHello, TTL-джиттер по оценкам endpoint. Без измеримого выигрыша или без
+безопасной оценки дистанции до инжектора они не включаются.
+
 ## Конфигурация
 
 - 30 правил в `config/domains.toml`: YouTube и его CDN (11, включая

@@ -310,7 +310,7 @@ fn all_strategies() -> Vec<Strategy> {
         Strategy::new(
             StrategyId::new("fake_tls"),
             StrategyProfile::FakeTls(
-                FakeTlsProfile::with_split(domain, 8, 6, 1000, 1).expect("shipped profile"),
+                FakeTlsProfile::with_split(domain, 8, 2, 1000, 1).expect("shipped profile"),
             ),
         ),
     ]
