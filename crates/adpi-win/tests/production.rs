@@ -1785,6 +1785,35 @@ fn shipped_config_builds_the_fake_tls_profile() {
 }
 
 #[test]
+fn learning_enables_passive_failover_and_the_observing_timeout() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let service =
+        std::fs::read_to_string(root.join("config/service.toml")).expect("service.toml reads");
+    let domains =
+        std::fs::read_to_string(root.join("config/domains.toml")).expect("domains.toml reads");
+    let strategies = std::fs::read_to_string(root.join("config/strategies.toml"))
+        .expect("strategies.toml reads");
+    let mut bundle = ConfigBundle::from_toml_strs(&service, &domains, &strategies)
+        .expect("shipped configuration parses");
+
+    let policy = build_runtime_policy(&bundle).expect("shipped configuration builds");
+    assert!(
+        policy.selection.passive_failover,
+        "P4 enables passive failover for allowlist rules by default"
+    );
+    assert_eq!(
+        policy.pipeline.handshake_outcome_timeout,
+        Some(std::time::Duration::from_secs(10)),
+        "the passive path observes a silent handshake after its bound"
+    );
+
+    // An explicit legacy off switch still wins, and the timeout follows it.
+    bundle.service.limits.passive_failover = Some(false);
+    let policy = build_runtime_policy(&bundle).expect("legacy off builds");
+    assert!(!policy.selection.passive_failover);
+    assert_eq!(policy.pipeline.handshake_outcome_timeout, None);
+}
+#[test]
 fn fake_tls_optional_parameters_default_to_one_fake_without_split() {
     const STRATEGY: &str = "version = 1
 

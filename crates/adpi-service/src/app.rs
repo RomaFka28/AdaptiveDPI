@@ -1992,13 +1992,25 @@ impl App for ServiceApp {
                     )
                 })?;
                 let directory = canonical_config_directory(path)?;
-                let candidate =
+                let mut candidate =
                     ConfigBundle::load(&directory).map_err(|failure| match failure {
                         ConfigError::Io { .. } => {
                             error("config_unreadable", "configuration files could not be read")
                         }
                         _ => error("invalid_config", "configuration candidate is invalid"),
                     })?;
+                // [learning] is input-only. Persist an explicit off in the
+                // legacy key so a rollback to a build without the section
+                // still parses and keeps the feature disabled; the enabled
+                // default needs no key at all.
+                let effective_passive = candidate
+                    .service
+                    .limits
+                    .passive_failover
+                    .unwrap_or(candidate.service.learning.passive_failover);
+                if !effective_passive {
+                    candidate.service.limits.passive_failover = Some(false);
+                }
                 // Build the runtime policy before touching the store: a
                 // candidate with an unimplemented enabled strategy must leave
                 // the old policy, version and status untouched.

@@ -166,8 +166,12 @@ fn default_service_config_is_safe() {
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);
     assert!(
-        !service.limits.passive_failover,
-        "failover is opt-in and off by default"
+        service.limits.passive_failover.is_none(),
+        "the legacy switch stays unset"
+    );
+    assert!(
+        service.learning.passive_failover,
+        "P4 enables passive failover for allowlist rules by default"
     );
     assert_eq!(
         service.limits.passive_failover_timeout_secs, 10,
@@ -197,7 +201,8 @@ fn default_service_config_is_safe() {
     let parsed = valid_bundle().service;
     assert_eq!(parsed.limits.start_mode, StartMode::Demand);
     assert!(!parsed.limits.auto_switch);
-    assert!(!parsed.limits.passive_failover);
+    assert!(parsed.limits.passive_failover.is_none());
+    assert!(parsed.learning.passive_failover);
     assert_eq!(parsed.limits.passive_failover_timeout_secs, 10);
     assert_eq!(parsed.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(parsed.limits.updates.source, UpdateSource::GitHubReleases);
@@ -865,8 +870,8 @@ fn a_default_narrow_inbound_is_omitted_from_persisted_snapshots() {
 fn passive_failover_defaults_off_and_round_trips() {
     let bundle = valid_bundle();
     assert!(
-        !bundle.service.limits.passive_failover,
-        "an absent key must default to off"
+        bundle.service.limits.passive_failover.is_none(),
+        "an absent legacy key stays unset; [learning] supplies the P4 default"
     );
     assert_eq!(
         bundle.service.limits.passive_failover_timeout_secs, 10,
@@ -878,7 +883,7 @@ fn passive_failover_defaults_off_and_round_trips() {
         "auto_switch = false\npassive_failover = true\npassive_failover_timeout_secs = 30",
     );
     let bundle = bundle_with_service(&service);
-    assert!(bundle.service.limits.passive_failover);
+    assert_eq!(bundle.service.limits.passive_failover, Some(true));
     assert_eq!(bundle.service.limits.passive_failover_timeout_secs, 30);
     validate_bundle(&bundle).expect("passive failover is independent of the auto_switch gate");
 
@@ -913,36 +918,39 @@ fn passive_failover_defaults_off_and_round_trips() {
 }
 
 #[test]
-fn learning_passive_failover_defaults_on_and_off_round_trips() {
+fn learning_passive_failover_is_input_only_and_legacy_off_still_wins() {
     let config = adpi_config::ServiceConfig::default();
     assert!(
         config.learning.passive_failover,
         "P4 turns passive failover on for allowlist rules by default"
     );
 
-    // The default section is omitted so a rollback to a build without it keeps
-    // parsing and falls back to the previous opt-in behaviour.
+    // [learning] is input-only: snapshots carry the effective switch in the
+    // legacy key, which an older build already parses. The default snapshot
+    // stays free of both keys and therefore rolls back to opt-in behaviour.
     let text = toml::to_string(&config).expect("default service serializes");
+    assert!(!text.contains("[learning]"), "input-only section: {text}");
     assert!(
-        !text.contains("[learning]"),
-        "default section omitted: {text}"
+        !text.contains("passive_failover"),
+        "no effective switch is written for the default: {text}"
     );
-    let parsed: adpi_config::ServiceConfig =
-        toml::from_str(&text).expect("default document parses");
-    assert_eq!(parsed, config);
 
     let mut off = config.clone();
     off.learning.passive_failover = false;
     let text = toml::to_string(&off).expect("disabled service serializes");
     assert!(
-        text.contains("[learning]"),
-        "the switch must persist: {text}"
+        !text.contains("[learning]"),
+        "the section is never written to a snapshot: {text}"
     );
-    assert!(text.contains("passive_failover = false"));
-    let parsed: adpi_config::ServiceConfig =
-        toml::from_str(&text).expect("disabled document parses");
-    assert!(!parsed.learning.passive_failover);
-    assert_eq!(parsed, off);
+
+    // An explicit legacy value survives a snapshot and takes precedence, so a
+    // rollback and an operator's old opt-out keep working.
+    let mut legacy_off = config.clone();
+    legacy_off.limits.passive_failover = Some(false);
+    let text = toml::to_string(&legacy_off).expect("legacy off serializes");
+    assert!(text.contains("passive_failover = false"), "{text}");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("legacy off parses");
+    assert_eq!(parsed.limits.passive_failover, Some(false));
 }
 #[test]
 fn passive_failover_timeout_is_bounded() {
@@ -984,7 +992,8 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     assert_eq!(service.version, SCHEMA_VERSION);
     assert_eq!(service.limits.start_mode, StartMode::Demand);
     assert!(!service.limits.auto_switch);
-    assert!(!service.limits.passive_failover);
+    assert!(service.limits.passive_failover.is_none());
+    assert!(service.learning.passive_failover);
     assert_eq!(service.limits.passive_failover_timeout_secs, 10);
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);

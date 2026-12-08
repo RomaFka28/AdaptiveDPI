@@ -1755,9 +1755,7 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // Only the passive path shortens the observed-handshake threshold:
             // with the flag off the pipeline keeps flow_ttl and its previous
             // Timeout timing unchanged.
-            handshake_outcome_timeout: service
-                .limits
-                .passive_failover
+            handshake_outcome_timeout: effective_passive_failover(service)
                 .then(|| {
                     Duration::from_secs(u64::from(service.limits.passive_failover_timeout_secs))
                 })
@@ -1778,6 +1776,17 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
     })
 }
 
+/// Resolves the effective passive-failover switch.
+///
+/// The legacy [limits] value, when explicitly present, is authoritative for
+/// backwards compatibility; otherwise the P4 [learning] default applies.
+fn effective_passive_failover(service: &ServiceConfig) -> bool {
+    service
+        .limits
+        .passive_failover
+        .unwrap_or(service.learning.passive_failover)
+}
+
 /// Maps the validated service limits onto the selector policy.
 fn selection_policy(service: &ServiceConfig) -> SelectionPolicy {
     let safe_cooldown = BreakerConfig::default().cooldown;
@@ -1794,9 +1803,10 @@ fn selection_policy(service: &ServiceConfig) -> SelectionPolicy {
             .limits
             .max_probes_per_domain_per_hour
             .min(MAX_PROBES_PER_DOMAIN_PER_HOUR),
-        // P4: passive failover is the default for allowlist rules. The
-        // legacy [limits] switch stays parseable but is ignored.
-        passive_failover: service.learning.passive_failover,
+        // P4: passive failover is default for allowlist rules. An explicit
+        // legacy [limits] value still wins, so an operator who disabled it
+        // before the upgrade is not silently opted in.
+        passive_failover: effective_passive_failover(service),
         breaker: BreakerConfig {
             failures: service.breaker.failures,
             window: Duration::from_secs(service.breaker.window_seconds),

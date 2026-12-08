@@ -631,6 +631,11 @@ impl DomainState {
         if verdict_block.is_none() && !breaker_blocked {
             return None;
         }
+        // Пассивная смена уже была в этом эпизоде: реальный путь её не
+        // выполнит, поэтому shadow не должен её обещать.
+        if verdict_block.is_none() && self.passive_episode_spent(now) {
+            return None;
+        }
         let candidate = candidates.iter().find(|candidate| {
             let candidate: &StrategyId = candidate;
             candidate != current
@@ -737,9 +742,6 @@ impl DomainState {
             .entry(strategy.clone())
             .or_default()
             .record(outcome, latency, now);
-        if outcome.is_success() {
-            self.note_current_success(strategy);
-        }
         if let Some(token) = self.probe_deadlines.remove(strategy) {
             self.settled_probes
                 .insert(strategy.clone(), token.generation);
@@ -751,7 +753,16 @@ impl DomainState {
                 ProbeOutcome::Failure
             };
         }
-        self.update_breaker(strategy, outcome, now)
+        let changed = self.update_breaker(strategy, outcome, now);
+        if outcome.is_success()
+            && self
+                .breakers
+                .get(strategy)
+                .is_some_and(|breaker| breaker.state() == CircuitBreaker::Closed)
+        {
+            self.note_current_success(strategy);
+        }
+        changed
     }
 
     /// Учитывает исход, связанный с конкретным токеном доменной пробы.
@@ -775,10 +786,6 @@ impl DomainState {
             .entry(strategy.clone())
             .or_default()
             .record(outcome, latency, now);
-        if outcome.is_success() {
-            self.note_current_success(strategy);
-        }
-
         let mut record_breaker = true;
         let mut probe_settled = false;
         if let Some(token) = probe {
@@ -812,6 +819,16 @@ impl DomainState {
 
         if record_breaker {
             let _ = self.update_breaker(strategy, outcome, now);
+            // Только принятый breaker'ом успех закрывает эпизод: поздний или
+            // проигнорированный исход не должен разрешать вторую смену.
+            if outcome.is_success()
+                && self
+                    .breakers
+                    .get(strategy)
+                    .is_some_and(|breaker| breaker.state() == CircuitBreaker::Closed)
+            {
+                self.note_current_success(strategy);
+            }
         }
         probe_settled
     }
@@ -840,6 +857,17 @@ impl DomainState {
         };
         let _ = self.update_breaker(strategy, outcome, now);
         self.touch(now);
+        // Пассивный путь при выключенном auto_switch идёт сюда, поэтому
+        // эпизод закрывает успех именно здесь. Успех, который breaker
+        // игнорирует (Open), эпизод не закрывает.
+        if outcome.is_success()
+            && self
+                .breakers
+                .get(strategy)
+                .is_some_and(|breaker| breaker.state() == CircuitBreaker::Closed)
+        {
+            self.note_current_success(strategy);
+        }
         self.breakers
             .get(strategy)
             .is_some_and(|breaker| breaker.state() != before)
@@ -973,6 +1001,11 @@ impl DomainState {
     ) -> Option<StrategyId> {
         for candidate in candidates {
             if self.current.as_ref() == Some(candidate) {
+                continue;
+            }
+            // Бан вердикта на этом адресе — сильнее «breaker Closed»:
+            // стратегию нельзя выбирать, пока бан свежий.
+            if self.verdict_banned(self.last_ip, candidate, now) {
                 continue;
             }
             let Some(breaker) = self.breakers.get_mut(candidate) else {
@@ -1712,6 +1745,115 @@ mod tests {
         assert_eq!(
             state.stable_decision(&candidates, &policy, Duration::from_secs(3)),
             Decision::Apply(c)
+        );
+    }
+    #[test]
+    fn a_success_in_the_breaker_only_path_closes_the_episode() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let c = StrategyId::new("c");
+        let candidates = [a.clone(), b.clone(), c.clone()];
+        let policy = passive_policy();
+        let mut state = shadow_state(&candidates, policy);
+
+        open_breaker(&mut state, &a, &policy, Duration::ZERO);
+        assert_eq!(
+            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            Decision::Apply(b.clone())
+        );
+        // Реальный пассивный путь при auto_switch=false идёт через
+        // observe_breaker_only: успех закрывает эпизод.
+        state.observe_breaker_only(&b, AttemptOutcome::Success, Duration::from_secs(1));
+        open_breaker(&mut state, &b, &policy, Duration::from_secs(2));
+        assert_eq!(
+            state.stable_decision(&candidates, &policy, Duration::from_secs(3)),
+            Decision::Apply(c),
+            "a real success must reopen the episode immediately"
+        );
+    }
+
+    #[test]
+    fn an_ignored_success_does_not_close_the_episode() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let c = StrategyId::new("c");
+        let candidates = [a.clone(), b.clone(), c.clone()];
+        let policy = passive_policy();
+        let mut state = shadow_state(&candidates, policy);
+
+        open_breaker(&mut state, &a, &policy, Duration::ZERO);
+        assert_eq!(
+            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            Decision::Apply(b.clone())
+        );
+        open_breaker(&mut state, &b, &policy, Duration::from_secs(1));
+        // Breaker b открыт и успех игнорирует: эпизод не должен закрыться.
+        state.observe_breaker_only(&b, AttemptOutcome::Success, Duration::from_secs(2));
+        assert_eq!(
+            state.stable_decision(&candidates, &policy, Duration::from_secs(3)),
+            Decision::Direct,
+            "an ignored success must not allow a second switch"
+        );
+    }
+
+    #[test]
+    fn a_banned_candidate_is_skipped_by_passive_failover() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let c = StrategyId::new("c");
+        let candidates = [a.clone(), b.clone(), c.clone()];
+        let policy = passive_policy();
+        let mut state = shadow_state(&candidates, policy);
+        let ip = Ipv4Addr::new(198, 51, 100, 90);
+        state.set_last_ip(Some(ip));
+        state.note_verdict_ban(
+            ip,
+            &b,
+            "tls_failing",
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+
+        open_breaker(&mut state, &a, &policy, Duration::ZERO);
+        assert_eq!(
+            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            Decision::Apply(c),
+            "a verdict-banned candidate must not be selected"
+        );
+    }
+
+    #[test]
+    fn the_shadow_does_not_promise_a_switch_inside_a_spent_episode() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = passive_policy();
+        let mut state = shadow_state(&candidates, policy);
+        state.set_last_ip(Some(shadow_ip()));
+        state.note_verdict_ban(
+            shadow_ip(),
+            &a,
+            "tls_failing",
+            Duration::from_secs(3_600),
+            Duration::ZERO,
+        );
+        open_breaker(&mut state, &a, &policy, Duration::ZERO);
+        assert_eq!(
+            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            Decision::Apply(b.clone())
+        );
+        open_breaker(&mut state, &b, &policy, Duration::from_secs(1));
+        assert!(
+            state
+                .would_switch(
+                    &candidates,
+                    &policy,
+                    Some(shadow_ip()),
+                    false,
+                    Duration::from_secs(2)
+                )
+                .is_none(),
+            "the real path cannot switch again in this episode"
         );
     }
     #[test]

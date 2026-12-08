@@ -70,7 +70,7 @@ pub struct ServiceConfig {
     /// A default section (passive failover on) is omitted from persisted
     /// snapshots, so a rollback to a build without this section keeps parsing
     /// and falls back to the previous opt-in behaviour.
-    #[serde(default, skip_serializing_if = "learning_is_default")]
+    #[serde(default, skip_serializing)]
     pub learning: LearningConfig,
     /// Circuit breaker thresholds.
     #[serde(default)]
@@ -378,16 +378,13 @@ pub struct LimitsConfig {
     pub start_mode: StartMode,
     /// Whether the service may switch strategies without an operator command.
     pub auto_switch: bool,
-    /// Whether a domain whose active strategy tripped its handshake breaker may
-    /// fail over to the next configured candidate while auto_switch is off.
+    /// Legacy passive-failover switch.
     ///
-    /// This is not adaptation: no scores, samples, hysteresis or dwell are
-    /// consulted. The switch is still bounded by the switch budget and the
-    /// breaker cooldown. Missing in older service.toml files: false keeps the
-    /// previous Direct behaviour, and the off value is omitted from persisted
-    /// snapshots so a rollback to an older build keeps parsing.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub passive_failover: bool,
+    /// P4 moved the operator-facing switch to [learning]. When present this
+    /// value is authoritative (so an old explicit opt-out keeps working and a
+    /// snapshot rolls back), otherwise [learning] supplies the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_failover: Option<bool>,
     /// Upper bound, in seconds, for a passive-failover handshake outcome.
     ///
     /// Only meaningful with `passive_failover`: an observed TLS handshake that
@@ -429,7 +426,7 @@ impl Default for LimitsConfig {
         Self {
             start_mode: StartMode::Demand,
             auto_switch: false,
-            passive_failover: false,
+            passive_failover: None,
             passive_failover_timeout_secs: default_passive_failover_timeout_secs(),
             updates: UpdatePolicy::default(),
             max_switches_per_domain_per_hour: 6,
@@ -452,10 +449,10 @@ pub struct LearningConfig {
     /// are consulted. One failure episode allows at most one switch, and the
     /// switch is still bounded by the switch budget and the breaker cooldown.
     /// Defaults to true for allowlist rules; set false to return to Direct.
-    #[serde(
-        default = "default_learning_passive_failover",
-        skip_serializing_if = "is_true"
-    )]
+    // The section is input-only: persisted snapshots carry the effective
+    // value in [limits].passive_failover, which older builds already know, so
+    // rollback keeps working with either value.
+    #[serde(default = "default_learning_passive_failover", skip_serializing)]
     pub passive_failover: bool,
 }
 
@@ -469,14 +466,6 @@ impl Default for LearningConfig {
 
 const fn default_learning_passive_failover() -> bool {
     true
-}
-
-const fn is_true(value: &bool) -> bool {
-    *value
-}
-
-fn learning_is_default(learning: &LearningConfig) -> bool {
-    *learning == LearningConfig::default()
 }
 
 /// Windows service start mode.
