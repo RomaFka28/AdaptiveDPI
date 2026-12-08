@@ -607,6 +607,22 @@ fn status_reports_the_last_hosts_pin_pass() {
         "the timestamp is the pass time, not a constant: {status}"
     );
 
+    // A cancelled pass must not replace the recorded result.
+    app.record_dns_pin_pass(
+        &config,
+        adpi_service::dns_pin::PinOutcome {
+            checked: 0,
+            pinned: 0,
+            failed: 0,
+            changed: false,
+            cancelled: true,
+        },
+    );
+    let status = dispatch(&app, &request(9011, Command::Status))
+        .result
+        .expect("status succeeds");
+    assert_eq!(status["dns_pin"]["last"]["pinned"], serde_json::json!(1));
+
     // A one-shot section reports its own mode, and a later pass replaces the
     // last result instead of accumulating it.
     let one_shot = adpi_config::DnsPinConfig {

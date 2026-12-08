@@ -614,8 +614,42 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_cancelled_between_names_is_marked_and_writes_nothing() {
+        let (dir, path) = temp_hosts("cancelled-midway", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            refresh_seconds: 0,
+            hosts: vec!["a.example".to_owned(), "b.example".to_owned()],
+        };
+        let calls = std::cell::Cell::new(0_u32);
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| {
+                Ok(vec![
+                    HostPin::new("a.example", Ipv4Addr::new(192, 0, 2, 1)).unwrap()
+                ])
+            },
+            &|| {
+                let seen = calls.get();
+                calls.set(seen + 1);
+                seen >= 1
+            },
+        )
+        .unwrap();
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.checked, 1, "the second name was never checked");
+        assert!(!outcome.changed);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "127.0.0.1 localhost\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_cancelled_pass_writes_nothing_and_says_so() {
-        let (dir, path) = temp_hosts("cancelled", BLOCK);
+        let (dir, path) = temp_hosts("cancelled-pass", BLOCK);
         let config = DnsPinConfig {
             enabled: true,
             refresh_seconds: 0,

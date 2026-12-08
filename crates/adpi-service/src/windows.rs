@@ -543,7 +543,7 @@ fn spawn_dns_pin(
                 let failed = match crate::dns_pin::apply(&config, &|| shutdown.is_requested()) {
                     Ok(outcome) => {
                         app.record(format!(
-                            "dns pin: checked {} host(s), pinned {}, failed {}, block {}",
+                            "dns pin: checked {} host(s), pinned {}, failed {}, block {}{}",
                             outcome.checked,
                             outcome.pinned,
                             outcome.failed,
@@ -551,7 +551,12 @@ fn spawn_dns_pin(
                                 "updated"
                             } else {
                                 "unchanged"
-                            }
+                            },
+                            if outcome.cancelled {
+                                " (cancelled)"
+                            } else {
+                                ""
+                            },
                         ));
                         // A cancelled pass stops mid-list; publishing its
                         // partial counts would replace the last real result.

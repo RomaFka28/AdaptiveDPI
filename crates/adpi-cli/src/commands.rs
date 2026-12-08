@@ -1453,6 +1453,14 @@ mod render_tests {
     }
 
     #[test]
+    fn status_text_is_silent_for_a_null_pin_section() {
+        let value = json!({"service": "AdaptiveDPI", "dns_pin": null});
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(!text.contains("dns_pin"), "{text}");
+    }
+
+    #[test]
     fn status_text_is_silent_without_the_pin_section() {
         let value = json!({"service": "AdaptiveDPI", "state": "running"});
         let mut text = String::new();

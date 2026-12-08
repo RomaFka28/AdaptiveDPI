@@ -1341,6 +1341,11 @@ impl ServiceApp {
 
     /// Records the outcome of one hosts-pin pass for status.
     pub fn record_dns_pin_pass(&self, config: &DnsPinConfig, outcome: crate::dns_pin::PinOutcome) {
+        // A cancelled pass is not a result; keep the last honest one even if a
+        // future caller forgets the check at the call site.
+        if outcome.cancelled {
+            return;
+        }
         *lock(&self.dns_pin_status) = Some(DnsPinStatus {
             enabled: config.enabled,
             hosts: config.hosts.clone(),
