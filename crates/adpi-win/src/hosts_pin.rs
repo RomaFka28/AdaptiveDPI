@@ -164,28 +164,30 @@ pub fn render_block(pins: &[HostPin], newline: &str) -> String {
 ///
 /// # Errors
 ///
-/// Returns [`HostsPinError::InvalidHost`] or [`HostsPinError::TooManyPins`] for
-/// invalid input, and [`HostsPinError::MalformedBlock`] when the start marker
-/// has no matching end marker.
+/// Returns [`HostsPinError::InvalidHost`], [`HostsPinError::TooManyPins`] or
+/// [`HostsPinError::TooManyAddresses`] for invalid input, and
+/// [`HostsPinError::MalformedBlock`] when the start marker has no matching end
+/// marker. Identical `(host, address)` pairs are counted once.
 pub fn rewrite(original: &str, pins: &[HostPin]) -> Result<String, HostsPinError> {
-    validate_pins(pins)?;
-    let newline = if original.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut body = strip_block(original)?;
-    if pins.is_empty() {
-        return Ok(body);
-    }
-    // The same pair can arrive twice when a caller merges answers; write it
-    // once so a re-apply stays byte-identical.
+    // The same pair can arrive twice when a caller merges answers; collapse it
+    // before validation and writing so a re-apply stays byte-identical and a
+    // duplicate cannot be mistaken for a fifth address.
     let mut seen = std::collections::BTreeSet::new();
     let unique: Vec<HostPin> = pins
         .iter()
         .filter(|pin| seen.insert((pin.host.clone(), pin.address)))
         .cloned()
         .collect();
+    validate_pins(&unique)?;
+    let newline = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut body = strip_block(original)?;
+    if unique.is_empty() {
+        return Ok(body);
+    }
     if !body.is_empty() && !body.ends_with('\n') {
         body.push_str(newline);
     }
@@ -726,6 +728,31 @@ mod tests {
             rewrite("", &over),
             Err(HostsPinError::TooManyPins(_))
         ));
+    }
+    #[test]
+    fn duplicate_pairs_do_not_count_towards_the_address_limit() {
+        let same = pin("cdn.example", "192.0.2.10");
+        let pins = vec![same.clone(), same.clone(), same.clone(), same.clone(), same];
+        let text = rewrite("", &pins).expect("duplicates collapse before the limit");
+        assert_eq!(text.matches("192.0.2.10 cdn.example").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_multi_address_block_is_idempotent_and_reread() {
+        let dir = temp_dir("multi-idempotent");
+        let path = dir.join("hosts");
+        let pins = [
+            pin("cdn.example", "192.0.2.10"),
+            pin("cdn.example", "192.0.2.11"),
+        ];
+        assert!(apply_at(&path, &pins).unwrap());
+        assert!(
+            !apply_at(&path, &pins).unwrap(),
+            "a second apply must not rewrite the file"
+        );
+        let read = read_pins(&path).unwrap();
+        assert_eq!(read.len(), 2, "both addresses are read back: {read:?}");
+        let _ = fs::remove_dir_all(dir);
     }
     #[test]
     fn non_utf8_file_is_left_alone() {

@@ -75,7 +75,8 @@ pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct PinOutcome {
     /// Names checked against DoH.
     pub checked: usize,
-    /// Names pinned because the system answer shared no address with DoH.
+    /// Names that got a pin: the system answer shared no address with DoH,
+    /// or the block already pinned the name and DoH alone decided.
     pub pinned: usize,
     /// Names whose DoH lookup failed; a later attempt may still pin them.
     pub failed: usize,
