@@ -30,7 +30,6 @@ use crate::shutdown::ShutdownSignal;
 
 pub use adpi_core::learned::{LEARNED_LOCK_FILE, LEARNED_STATE_FILE};
 
-/// Guard перехвата устаревшего lock: один претендент за раз.
 use adpi_core::learned::LEARNED_TAKEOVER_FILE;
 
 /// Интервал debounce между записями: 45 секунд, внутри требуемых 30–60.

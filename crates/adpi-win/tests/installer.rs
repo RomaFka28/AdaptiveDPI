@@ -1406,6 +1406,59 @@ fn uninstall_removes_service_state_and_logs() {
 }
 
 #[test]
+fn uninstall_removes_stranded_atomic_temporaries() {
+    let fixture = Fixture::new("uninstall-temporaries");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+
+    // A crash between create_new and rename leaves these behind; a crash
+    // during log rotation leaves the backup. They are product garbage and must
+    // not block uninstall.
+    let data_root = fixture.data_root();
+    for name in [
+        ".active.toml.4242.1700000000.7.tmp",
+        ".learned-state.json.4242.1700000001.8.tmp",
+        "install.json.tmp",
+        "owner.sid.tmp-4242",
+    ] {
+        std::fs::write(data_root.join(name), b"{}").expect("temporary is written");
+    }
+    let logs = data_root.join("logs");
+    std::fs::create_dir(&logs).expect("log directory is created");
+    std::fs::write(logs.join("adaptivedpi.log.1.old.abcdef"), b"entry\n")
+        .expect("rotation backup is written");
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("stranded temporaries do not block uninstall");
+
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_rejects_temporary_lookalikes() {
+    let fixture = Fixture::new("uninstall-lookalike");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    let lookalike = fixture.data_root().join("learned-state.json.bak");
+    std::fs::write(&lookalike, b"not ours").expect("lookalike is written");
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a near miss is still a foreign entry");
+
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    assert!(
+        std::fs::read(&lookalike).expect("lookalike survives") == b"not ours",
+        "the foreign file is preserved"
+    );
+}
+
+#[test]
 fn uninstall_refuses_unknown_data_root_entries() {
     let fixture = Fixture::new("uninstall-foreign-entry");
     let host = FakeHost::new(true, ServiceState::NotInstalled);

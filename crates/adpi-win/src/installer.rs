@@ -828,10 +828,16 @@ impl<'a> Installer<'a> {
         for name in data_root_files_without_record() {
             remove_owned_file(&data_root.join(&name))?;
         }
+        // A crash between create_new and rename leaves an atomic-write
+        // temporary behind. It is product garbage, not foreign data, and
+        // leaving it would block every later uninstall at verification.
+        remove_owned_temporaries(&data_root, &data_root_files())?;
         let logs = data_root.join(LOG_DIRECTORY);
-        for name in log_file_names() {
+        let log_names = log_file_names();
+        for name in &log_names {
             remove_owned_file(&logs.join(name))?;
         }
+        remove_owned_temporaries(&logs, &log_names)?;
         remove_owned_directory(&logs)?;
         // A preserved foreign payload file keeps the install root alive; the
         // report names it so the operator can inspect it. An empty preserved
@@ -1428,6 +1434,71 @@ fn verify_install_root_removable(
 /// anything is deleted. The install root passes the payload's preserved list:
 /// those foreign entries are known, skipped and reported, while an unknown
 /// entry that no payload claimed still aborts.
+/// Returns true when `name` is an owned entry or a temporary one of the
+/// product's own writes may strand.
+///
+/// The atomic writers publish through `.<name>.<pid>.<stamp>.<seq>.tmp`, the
+/// driver record through `<name>.tmp`, the owner SID through
+/// `<name>.tmp-<pid>`, and log rotation keeps a backup at
+/// `<name>.old.<nonce>` until the rename. Only these shapes are accepted: a
+/// near miss such as `<name>.bak` stays foreign.
+fn is_owned_entry(name: &str, allowed: &[&str]) -> bool {
+    allowed.iter().any(|owned| {
+        if name.eq_ignore_ascii_case(owned) {
+            return true;
+        }
+        [name, name.strip_prefix('.').unwrap_or(name)]
+            .into_iter()
+            .any(|candidate| {
+                strip_prefix_ignore_ascii_case(candidate, owned).is_some_and(|rest| {
+                    rest == ".tmp"
+                        || rest.starts_with(".tmp-")
+                        || (rest.starts_with('.') && rest.ends_with(".tmp"))
+                        || rest.starts_with(".old.")
+                })
+            })
+    })
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if !text.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let (head, tail) = text.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+/// Removes stranded temporaries that belong to `owned` names.
+fn remove_owned_temporaries(root: &Path, owned: &[String]) -> Result<(), ServiceControlError> {
+    let entries = match fs::read_dir(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(ServiceControlError::Io(format!(
+                "{} cannot be listed: {error}",
+                root.display()
+            )))
+        }
+        Ok(entries) => entries,
+    };
+    let owned: Vec<&str> = owned.iter().map(String::as_str).collect();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            ServiceControlError::Io(format!("{} cannot be listed: {error}", root.display()))
+        })?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if owned.iter().any(|owned| name.eq_ignore_ascii_case(owned)) {
+            continue;
+        }
+        if is_owned_entry(name, &owned) {
+            remove_owned_file(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn verify_root_entries(
     root: &Path,
     allowed: &[&str],
@@ -1464,12 +1535,10 @@ fn verify_root_entries(
                 root.display()
             )));
         };
-        if !allowed
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(name))
-        {
+        if !is_owned_entry(name, allowed) {
             return Err(record_error(format!(
-                "{} contains {name:?}, which this install did not create",
+                "{} contains {name:?}, which this install does not own; \
+a product runtime file with this name belongs in the owned-file list",
                 root.display()
             )));
         }
