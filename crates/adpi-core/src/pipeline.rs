@@ -5605,6 +5605,49 @@ mod tests {
     }
 
     #[test]
+    fn a_panicking_passive_gate_keeps_the_flow_ttl() {
+        #[derive(Default)]
+        struct PanicGate {
+            inner: RecordingController,
+        }
+
+        impl Controller for PanicGate {
+            fn decide(&self, flow: &FlowKey, domain: Option<&DomainName>) -> Decision {
+                self.inner.decide(flow, domain)
+            }
+
+            fn observe(&self, event: &AuditEvent) {
+                self.inner.observe(event);
+            }
+
+            fn passive_timeout_active(&self) -> bool {
+                panic!("the passive gate must not unwind the packet thread")
+            }
+        }
+
+        let config = PipelineConfig {
+            flow_ttl: Duration::from_secs(120),
+            handshake_outcome_timeout: Some(Duration::from_secs(10)),
+            ..PipelineConfig::default()
+        };
+        let pipeline = Pipeline::new(
+            config,
+            FakePacketSource::new(Vec::<PacketRecord>::new()),
+            FakePacketSink::new(),
+            FakeClock::new(),
+            FakeMetrics::new(),
+            InMemoryResolver::new(),
+        )
+        .with_controller(PanicGate::default());
+
+        assert_eq!(
+            pipeline.observed_handshake_ttl(),
+            Duration::from_secs(120),
+            "a failed gate keeps the long deadline instead of failing traffic"
+        );
+    }
+
+    #[test]
     fn transform_panic_handler_counts_and_audits() {
         let metrics = FakeMetrics::new();
         let mut pipeline = Pipeline::new(

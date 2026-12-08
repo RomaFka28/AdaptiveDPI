@@ -4,8 +4,9 @@
 //! Адаптивный путь требует устойчивого преимущества кандидата: он должен быть
 //! доказан минимум по числу наблюдений, превышать текущую стратегию больше
 //! чем на порог hysteresis, выдержать minimum dwell time и уложиться в часовой
-//! бюджет переключений. Opt-in пассивный failover при выключенном auto_switch
-//! переключает домен на первого здорового кандидата, когда breaker текущей
+//! бюджет переключений. Пассивный failover (по умолчанию включён через
+//! [learning]; kill-switch — явный [limits] passive_failover = false) при
+//! выключенном auto_switch переключает домен на первого здорового кандидата, когда breaker текущей
 //! стратегии открыт серией handshake-отказов: без оценок, samples, hysteresis и
 //! dwell, только с бюджетом переключений и cooldown breaker'а.
 //!
@@ -2071,16 +2072,32 @@ mod tests {
             "the recovered alternative is promoted as the last resort"
         );
         state.observe_breaker_only(&b, AttemptOutcome::Failure, Duration::from_millis(2_100));
+        // a уже прошёл cooldown (2.5 s) и был бы повышен, если бы эпизод не
+        // запрещал вторую смену.
         assert_eq!(
             state.stable_decision(
                 &candidates,
                 &policy,
                 Some(shadow_ip()),
                 false,
-                Duration::from_millis(2_200)
+                Duration::from_secs(3)
             ),
             Decision::Direct,
             "a failed promotion must not allow a second switch in the episode"
+        );
+        // Контроль: с тем же состоянием, но без потраченного эпизода, a
+        // готов и смена происходит — значит Direct выше дал именно эпизод.
+        state.passive_switch_at = None;
+        assert_eq!(
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::from_secs(3)
+            ),
+            Decision::Apply(a),
+            "the spent episode, not the breaker, blocks the second switch"
         );
     }
 
@@ -2088,7 +2105,8 @@ mod tests {
     fn a_spent_episode_hides_a_verdict_driven_shadow_switch() {
         let a = StrategyId::new("a");
         let b = StrategyId::new("b");
-        let candidates = [a.clone(), b.clone()];
+        let c = StrategyId::new("c");
+        let candidates = [a.clone(), b.clone(), c.clone()];
         let policy = passive_policy();
         let mut state = shadow_state(&candidates, policy);
         state.set_last_ip(Some(shadow_ip()));
@@ -2122,6 +2140,21 @@ mod tests {
                 )
                 .is_none(),
             "a spent episode blocks the projection even with a verdict ban"
+        );
+        // Контроль: тот же бан после окна эпизода снова даёт проекцию на
+        // здорового c, значит на 2 s вернул None именно эпизод.
+        assert_eq!(
+            state
+                .would_switch(
+                    &candidates,
+                    &policy,
+                    Some(shadow_ip()),
+                    false,
+                    PASSIVE_EPISODE_WINDOW + Duration::from_secs(1)
+                )
+                .map(|projection| projection.candidate),
+            Some(c),
+            "the ban alone would project a switch to c"
         );
     }
     #[test]
