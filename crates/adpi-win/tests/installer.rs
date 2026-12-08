@@ -1378,6 +1378,15 @@ fn uninstall_removes_service_state_and_logs() {
     std::fs::write(data_root.join("active.toml"), b"version = 1\n")
         .expect("active snapshot is written");
     std::fs::write(data_root.join(".config.lock"), b"").expect("lock file is written");
+    // The learned-rank writer runs while the service is up: its state and
+    // cooperative locks must not block or survive uninstall.
+    for name in [
+        "learned-state.json",
+        ".learned-state.lock",
+        ".learned-state.lock.takeover",
+    ] {
+        std::fs::write(data_root.join(name), b"{}").expect("learned state is written");
+    }
     let logs = data_root.join("logs");
     std::fs::create_dir(&logs).expect("log directory is created");
     for name in [

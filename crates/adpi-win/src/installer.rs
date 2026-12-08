@@ -113,6 +113,13 @@ const LOG_DIRECTORY: &str = "logs";
 /// Service-state files that the config store may leave in the data root.
 const SERVICE_STATE_FILES: [&str; 2] = [adpi_config::ACTIVE_FILE_NAME, adpi_config::LOCK_FILE_NAME];
 
+/// Learned-selection state written by the running service.
+const LEARNED_STATE_FILES: [&str; 3] = [
+    "learned-state.json",
+    ".learned-state.lock",
+    ".learned-state.lock.takeover",
+];
+
 /// Files the rolling audit log may leave in the log directory.
 fn log_file_names() -> [String; 3] {
     [
@@ -1504,6 +1511,7 @@ fn data_root_files_without_record() -> Vec<String> {
     let mut files: Vec<String> = CONFIG_FILES.iter().map(ToString::to_string).collect();
     files.push(OWNER_SID_FILE.to_owned());
     files.extend(SERVICE_STATE_FILES.iter().map(ToString::to_string));
+    files.extend(LEARNED_STATE_FILES.iter().map(ToString::to_string));
     files
 }
 
