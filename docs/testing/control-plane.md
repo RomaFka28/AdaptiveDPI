@@ -58,7 +58,7 @@ SCM; `uninstall` читает `install.json` и записанные пути, �
 | doctor (локально) | `.\adpi-cli.exe doctor --local` | read-only пробы без сервиса; exit 0 только при `healthy`. Не подтверждает fail-open и загруженный драйвер |
 | doctor (сервис) | `.\adpi-cli.exe doctor` | получает `DoctorReport` по IPC; exit 0 только при `healthy`, при любом другом вердикте 1 |
 | config validate | `.\adpi-cli.exe config validate .` | локальная схема и семантика трёх TOML; exit 0, предупреждения миграции в stderr |
-| config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML; служба применяет кандидат через FileConfigStore, атомарно публикует новый policy snapshot и возвращает `scope=control_plane`, `pipeline_attached`, `old_version`, `new_version`, `warnings`; `applied=true` только после установки snapshot packet thread. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Неверный кандидат сохраняет активный снимок и даёт `invalid_config`; `policy_apply_failed` после записи store означает, что store уже новая, а pipeline сохранил прежнюю policy. Если кандидат меняет capture-фильтр, полный opt-in QUIC, opt-in `[voice]` или `[queue].capacity`, в `warnings` добавляется `capture.restart_required`: адаптер пересобирается только при перезапуске службы. Если меняется секция `[dns_pin]` (enabled, hosts, refresh_seconds), добавляется `dns_pin.restart_required`: поток пина читает стартовый снимок и без перезапуска продолжал бы сверять и перезаписывать прежнее отображение |
+| config apply | `.\adpi-cli.exe config apply .` | CLI локально проверяет TOML; служба применяет кандидат через FileConfigStore, атомарно публикует новый policy snapshot и возвращает `scope=control_plane`, `pipeline_attached`, `old_version`, `new_version`, `warnings`; `applied=true` только после установки snapshot packet thread. Требует администратора и работающего сервиса; без сервиса — `transport_closed`. Неверный кандидат сохраняет активный снимок и даёт `invalid_config`; `policy_apply_failed` после записи store означает, что store уже новая, а pipeline сохранил прежнюю policy. Если кандидат меняет capture-фильтр, полный opt-in QUIC, opt-in `[voice]` или `[queue].capacity`, в `warnings` добавляется `capture.restart_required`: адаптер пересобирается только при перезапуске службы. Если меняется секция `[dns_pin]` (enabled, hosts, refresh_seconds, verify), добавляется `dns_pin.restart_required`: поток пина читает стартовый снимок и без перезапуска продолжал бы сверять и перезаписывать прежнее отображение |
 | stop (SCM) | `.\adpi-cli.exe stop` | локальный SCM, требует администратора; ждёт `stopped`, exit 0, `service state: stopped`. `sc.exe stop AdaptiveDPI` — альтернатива; `shutdown` остаётся терминальной IPC-командой администратора |
 | uninstall | `.\adpi-cli.exe uninstall` | требует администратора; останавливает службу, удаляет её, Event Log source с маркером установки, записанные файлы AdaptiveDPI и WinDivert-файлы из `windivert.json`: DLL/SYS/LICENSE сверяются с pinned anchor, авторские NOTICE/SOURCE-OFFER — с hash/size записи; чужие/изменённые файлы сохраняются в `preserved_files`. Без `install.json` — `install_record`. Zapret/routes/DNS не трогаются |
 | update | `.\adpi-cli.exe update --check` | требует `ADPI_INSTALL_ROOT`; проверяет подписанный `release.json` (ECDSA P-256) и печатает доступную версию; без install root — exit 2, `usage` |
@@ -73,8 +73,10 @@ SCM; `uninstall` читает `install.json` и записанные пути, �
 `changed` (bool: изменился ли файл — запись блока или его снятие) и `at_unix`
 (секунды Unix, время окончания прохода). Текстовый `status` печатает те же
 данные строками `dns_pin:` и `dns_pin_last:`. Отменённый остановкой проход в
-`last` не попадает. `pinned` считается по именам и равен
-0, если хотя бы одно имя не удалось проверить (тогда блок не переписывается).
+`last` не попадает. `pinned` считается по именам. Неудачный DoH-ответ оставляет блок
+нетронутым и даёт `pinned = 0`; провал сертификатной проверки снимает только
+своё имя, поэтому при частичном провале возможны `pinned > 0` и `failed > 0`
+одновременно.
 Поля описывают стартовый снимок секции: после `config apply` со сменой
 `[dns_pin]` они обновятся только после перезапуска. Выключенная секция может
 показывать `refresh_seconds > 0` — интервал в ней не действует.

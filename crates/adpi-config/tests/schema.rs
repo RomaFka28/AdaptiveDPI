@@ -2319,6 +2319,12 @@ fn dns_pin_verification_defaults_on_and_is_persisted_when_off() {
     assert!(adpi_config::DnsPinConfig::default().verify);
     let mut config = adpi_config::ServiceConfig::default();
     assert!(config.dns_pin.verify);
+    // The default (true) is omitted so a build without the field still reads
+    // a snapshot that only enabled pinning.
+    config.dns_pin.enabled = true;
+    config.dns_pin.hosts = vec!["yt3.ggpht.com".to_owned()];
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(!text.contains("verify"), "the default stays out: {text}");
     config.dns_pin.verify = false;
     let text = toml::to_string(&config).expect("service serializes");
     assert!(text.contains("verify = false"), "{text}");

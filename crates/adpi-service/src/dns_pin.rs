@@ -74,7 +74,7 @@ pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// WinHTTP applies it per phase (resolve, connect, send, receive), so one
 /// probe can take up to four times longer; the stop path waits for at most one
 /// in-flight probe because cancellation is checked between names.
-pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(3);
+pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Summary of one pin pass, written to the service log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

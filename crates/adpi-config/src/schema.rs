@@ -323,12 +323,16 @@ pub struct DnsPinConfig {
     /// address cannot complete that handshake is removed again in the same
     /// pass. On by default: it is the only check that keeps a dead or wrong
     /// CDN edge out of the block.
-    #[serde(default = "verify_is_on")]
+    #[serde(default = "verify_is_on", skip_serializing_if = "verify_is_default")]
     pub verify: bool,
 }
 
 fn verify_is_on() -> bool {
     true
+}
+
+fn verify_is_default(value: &bool) -> bool {
+    *value
 }
 
 impl Default for DnsPinConfig {
