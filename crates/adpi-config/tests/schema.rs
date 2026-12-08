@@ -913,6 +913,38 @@ fn passive_failover_defaults_off_and_round_trips() {
 }
 
 #[test]
+fn learning_passive_failover_defaults_on_and_off_round_trips() {
+    let config = adpi_config::ServiceConfig::default();
+    assert!(
+        config.learning.passive_failover,
+        "P4 turns passive failover on for allowlist rules by default"
+    );
+
+    // The default section is omitted so a rollback to a build without it keeps
+    // parsing and falls back to the previous opt-in behaviour.
+    let text = toml::to_string(&config).expect("default service serializes");
+    assert!(
+        !text.contains("[learning]"),
+        "default section omitted: {text}"
+    );
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("default document parses");
+    assert_eq!(parsed, config);
+
+    let mut off = config.clone();
+    off.learning.passive_failover = false;
+    let text = toml::to_string(&off).expect("disabled service serializes");
+    assert!(
+        text.contains("[learning]"),
+        "the switch must persist: {text}"
+    );
+    assert!(text.contains("passive_failover = false"));
+    let parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("disabled document parses");
+    assert!(!parsed.learning.passive_failover);
+    assert_eq!(parsed, off);
+}
+#[test]
 fn passive_failover_timeout_is_bounded() {
     for (value, accepted) in [(0_u32, false), (1, true), (120, true), (121, false)] {
         let service = SERVICE.replace(

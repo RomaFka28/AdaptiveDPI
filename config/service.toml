@@ -62,6 +62,14 @@ capacity = 4096
 batch_size = 64
 max_wait_micros = 2000
 
+[learning]
+# P4: пассивная самоподстройка allowlist-правил. Домен, у которого серия
+# handshake-отказов открыла breaker активной стратегии, переходит к следующему
+# кандидату на следующем потоке вместо direct. Один эпизод — не больше одной
+# смены; auto_switch остаётся false, пробы и сравнение оценок не используются.
+# Выключить: passive_failover = false.
+passive_failover = true
+
 [limits]
 start_mode = "demand"
 auto_switch = false

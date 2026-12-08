@@ -24,6 +24,13 @@ use crate::learned::RankObservation;
 /// Максимум записей банов на один домен (адрес × стратегия).
 pub const VERDICT_BAN_CAPACITY: usize = 64;
 
+/// Окно одного эпизода пассивного failover.
+///
+/// Внутри окна домену разрешена только одна смена: успех текущей стратегии
+/// закрывает эпизод раньше, а окно не даёт перебирать кандидатов по кругу на
+/// одной серии отказов.
+pub const PASSIVE_EPISODE_WINDOW: Duration = Duration::from_secs(600);
+
 /// Сохранённый ранг, который заполняет пустую оценку стратегии.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RankPrior {
@@ -136,6 +143,8 @@ pub struct DomainState {
     last_ip: Option<Ipv4Addr>,
     /// Последний shadow-расчёт смены; на решение не влияет.
     pub would_switch: Option<WouldSwitch>,
+    /// Момент последней пассивной смены в текущем эпизоде отказов.
+    passive_switch_at: Option<Duration>,
     last_seen: Duration,
     switches: u64,
 }
@@ -185,6 +194,7 @@ impl DomainState {
             candidates: candidates.to_vec(),
             last_ip: None,
             would_switch: None,
+            passive_switch_at: None,
             last_seen: now,
             switches: 0,
         }
@@ -550,6 +560,28 @@ impl DomainState {
         self.last_ip
     }
 
+    /// Запоминает пассивную смену: один эпизод — не больше одной смены.
+    fn note_passive_switch(&mut self, now: Duration) {
+        self.passive_switch_at = Some(now);
+    }
+
+    /// Сбрасывает эпизод пассивного failover после успеха текущей стратегии.
+    fn note_current_success(&mut self, strategy: &StrategyId) {
+        if self.current.as_ref() == Some(strategy) {
+            self.passive_switch_at = None;
+        }
+    }
+
+    /// Возвращает true, когда в текущем эпизоде смена уже была.
+    ///
+    /// Эпизод заканчивается успехом текущей стратегии или окном
+    /// PASSIVE_EPISODE_WINDOW: за это время домен не должен циклически
+    /// перебирать кандидатов на одной серии отказов.
+    fn passive_episode_spent(&self, now: Duration) -> bool {
+        self.passive_switch_at
+            .is_some_and(|at| now.saturating_sub(at) < PASSIVE_EPISODE_WINDOW)
+    }
+
     /// Пересчитывает shadow-решение без нового decide.
     ///
     /// Нужен на пути бана: иначе изменение would-switch не попадало бы в
@@ -705,6 +737,9 @@ impl DomainState {
             .entry(strategy.clone())
             .or_default()
             .record(outcome, latency, now);
+        if outcome.is_success() {
+            self.note_current_success(strategy);
+        }
         if let Some(token) = self.probe_deadlines.remove(strategy) {
             self.settled_probes
                 .insert(strategy.clone(), token.generation);
@@ -740,6 +775,9 @@ impl DomainState {
             .entry(strategy.clone())
             .or_default()
             .record(outcome, latency, now);
+        if outcome.is_success() {
+            self.note_current_success(strategy);
+        }
 
         let mut record_breaker = true;
         let mut probe_settled = false;
@@ -899,13 +937,19 @@ impl DomainState {
         }
 
         if policy.passive_failover {
-            if let Some(candidate) = self.passive_failover_candidate(candidates, now) {
-                if self.budget.allows(now) && self.budget.record(now) {
-                    self.current = Some(candidate.clone());
-                    self.switches = self.switches.saturating_add(1);
-                    self.last_switch = now;
-                    self.last_switch_reason = Some(SwitchReason::BreakerFailover);
-                    return Decision::Apply(candidate);
+            // Один эпизод — не больше одной смены: иначе серия отказов
+            // перебирает кандидатов по кругу. Эпизод закрывает успех текущей
+            // стратегии или окно PASSIVE_EPISODE_WINDOW.
+            if !self.passive_episode_spent(now) {
+                if let Some(candidate) = self.passive_failover_candidate(candidates, now) {
+                    if self.budget.allows(now) && self.budget.record(now) {
+                        self.current = Some(candidate.clone());
+                        self.switches = self.switches.saturating_add(1);
+                        self.last_switch = now;
+                        self.last_switch_reason = Some(SwitchReason::BreakerFailover);
+                        self.note_passive_switch(now);
+                        return Decision::Apply(candidate);
+                    }
                 }
             }
         }
@@ -1343,9 +1387,10 @@ impl DomainState {
 
 #[cfg(test)]
 mod tests {
-    use super::{DomainState, RuleKey, SelectionPolicy, WouldSwitchReason};
+    use super::{DomainState, RuleKey, SelectionPolicy, WouldSwitchReason, PASSIVE_EPISODE_WINDOW};
+    use crate::breaker::BreakerConfig;
     use crate::scoring::AttemptOutcome;
-    use adpi_model::{DomainName, StrategyId};
+    use adpi_model::{Decision, DomainName, StrategyId};
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
@@ -1582,6 +1627,91 @@ mod tests {
                 )
                 .is_none(),
             "a dead or intercepted address gets no failover"
+        );
+    }
+    fn passive_policy() -> SelectionPolicy {
+        SelectionPolicy {
+            passive_failover: true,
+            min_dwell: Duration::ZERO,
+            breaker: BreakerConfig {
+                cooldown: Duration::from_secs(1_200),
+                ..BreakerConfig::default()
+            },
+            ..SelectionPolicy::default()
+        }
+    }
+
+    fn open_breaker(
+        state: &mut DomainState,
+        strategy: &StrategyId,
+        policy: &SelectionPolicy,
+        now: Duration,
+    ) {
+        for _ in 0..policy.breaker.failures {
+            state.observe(strategy, AttemptOutcome::Failure, Duration::ZERO, now);
+        }
+    }
+
+    #[test]
+    fn a_single_episode_allows_only_one_passive_switch() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let c = StrategyId::new("c");
+        let candidates = [a.clone(), b.clone(), c.clone()];
+        let policy = passive_policy();
+        let mut state = shadow_state(&candidates, policy);
+
+        open_breaker(&mut state, &a, &policy, Duration::ZERO);
+        assert_eq!(
+            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            Decision::Apply(b.clone())
+        );
+
+        // Второй кандидат тоже падает: в том же эпизоде смены больше нет.
+        open_breaker(&mut state, &b, &policy, Duration::from_secs(1));
+        assert_eq!(
+            state.stable_decision(&candidates, &policy, Duration::from_secs(2)),
+            Decision::Direct,
+            "an episode must not cycle through candidates"
+        );
+
+        // Окно эпизода истекло, breaker всё ещё Open: смена разрешена.
+        assert_eq!(
+            state.stable_decision(
+                &candidates,
+                &policy,
+                PASSIVE_EPISODE_WINDOW + Duration::from_secs(1)
+            ),
+            Decision::Apply(c)
+        );
+    }
+
+    #[test]
+    fn a_success_closes_the_passive_episode() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let c = StrategyId::new("c");
+        let candidates = [a.clone(), b.clone(), c.clone()];
+        let policy = passive_policy();
+        let mut state = shadow_state(&candidates, policy);
+
+        open_breaker(&mut state, &a, &policy, Duration::ZERO);
+        assert_eq!(
+            state.stable_decision(&candidates, &policy, Duration::ZERO),
+            Decision::Apply(b.clone())
+        );
+        // Успех текущей стратегии закрывает эпизод, даже если breaker ещё
+        // открыт: следующий отказ — новый эпизод.
+        state.observe(
+            &b,
+            AttemptOutcome::Success,
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
+        open_breaker(&mut state, &b, &policy, Duration::from_secs(2));
+        assert_eq!(
+            state.stable_decision(&candidates, &policy, Duration::from_secs(3)),
+            Decision::Apply(c)
         );
     }
     #[test]

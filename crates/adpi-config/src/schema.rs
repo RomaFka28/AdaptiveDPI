@@ -65,6 +65,13 @@ pub struct ServiceConfig {
     /// Operational limits and service policy.
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// Passive self-tuning for allowlist rules.
+    ///
+    /// A default section (passive failover on) is omitted from persisted
+    /// snapshots, so a rollback to a build without this section keeps parsing
+    /// and falls back to the previous opt-in behaviour.
+    #[serde(default, skip_serializing_if = "learning_is_default")]
+    pub learning: LearningConfig,
     /// Circuit breaker thresholds.
     #[serde(default)]
     pub breaker: BreakerConfig,
@@ -80,6 +87,7 @@ impl Default for ServiceConfig {
             dns_pin: DnsPinConfig::default(),
             queue: QueueConfig::default(),
             limits: LimitsConfig::default(),
+            learning: LearningConfig::default(),
             breaker: BreakerConfig::default(),
         }
     }
@@ -431,6 +439,44 @@ impl Default for LimitsConfig {
             max_data_packets: 0,
         }
     }
+}
+
+/// Passive self-tuning of allowlist rules (P4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LearningConfig {
+    /// Whether a rule may fail over to its next candidate when the active
+    /// strategy's handshake breaker opens, while `auto_switch` stays off.
+    ///
+    /// This is not score-based adaptation: no probes, samples or hysteresis
+    /// are consulted. One failure episode allows at most one switch, and the
+    /// switch is still bounded by the switch budget and the breaker cooldown.
+    /// Defaults to true for allowlist rules; set false to return to Direct.
+    #[serde(
+        default = "default_learning_passive_failover",
+        skip_serializing_if = "is_true"
+    )]
+    pub passive_failover: bool,
+}
+
+impl Default for LearningConfig {
+    fn default() -> Self {
+        Self {
+            passive_failover: default_learning_passive_failover(),
+        }
+    }
+}
+
+const fn default_learning_passive_failover() -> bool {
+    true
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn learning_is_default(learning: &LearningConfig) -> bool {
+    *learning == LearningConfig::default()
 }
 
 /// Windows service start mode.
