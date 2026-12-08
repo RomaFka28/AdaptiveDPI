@@ -82,6 +82,11 @@ pub struct PinOutcome {
     pub failed: usize,
     /// Whether the hosts file content changed.
     pub changed: bool,
+    /// Set when the pass stopped before every configured name was checked.
+    ///
+    /// A cancelled pass is not a result: callers must not publish it as the
+    /// last completed pass, and its partial counts mean nothing.
+    pub cancelled: bool,
 }
 
 /// Applies the configured pins, clearing the block when the section is off.
@@ -130,6 +135,7 @@ fn apply_at(
                     pinned: 0,
                     failed: 0,
                     changed: false,
+                    cancelled: true,
                 });
             }
             checked += 1;
@@ -154,6 +160,7 @@ fn apply_at(
             pinned: 0,
             failed,
             changed: false,
+            cancelled: cancelled(),
         });
     }
     let changed = hosts_pin::apply_at(path, &pins)?;
@@ -162,6 +169,7 @@ fn apply_at(
         pinned,
         failed,
         changed,
+        cancelled: false,
     })
 }
 
@@ -605,6 +613,32 @@ mod tests {
         assert_eq!(schedule.next_delay(0), None, "no re-check is configured");
     }
 
+    #[test]
+    fn a_cancelled_pass_writes_nothing_and_says_so() {
+        let (dir, path) = temp_hosts("cancelled", BLOCK);
+        let config = DnsPinConfig {
+            enabled: true,
+            refresh_seconds: 0,
+            hosts: vec!["yt3.ggpht.com".to_owned()],
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| {
+                Ok(vec![HostPin::new(
+                    "yt3.ggpht.com",
+                    Ipv4Addr::new(173, 194, 221, 198),
+                )
+                .unwrap()])
+            },
+            &|| true,
+        )
+        .unwrap();
+        assert!(outcome.cancelled, "a stopped pass is not a result");
+        assert!(!outcome.changed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BLOCK);
+        let _ = std::fs::remove_dir_all(dir);
+    }
     #[test]
     fn a_failed_pass_retries_twice_before_giving_up() {
         let mut schedule = PassSchedule::new(0);

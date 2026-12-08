@@ -574,6 +574,7 @@ fn status_reports_the_last_hosts_pin_pass() {
             pinned: 1,
             failed: 0,
             changed: true,
+            cancelled: false,
         },
     );
 
@@ -620,6 +621,7 @@ fn status_reports_the_last_hosts_pin_pass() {
             pinned: 0,
             failed: 1,
             changed: false,
+            cancelled: false,
         },
     );
     let status = dispatch(&app, &request(902, Command::Status))
@@ -655,6 +657,7 @@ fn status_reports_the_last_hosts_pin_pass() {
             pinned: 0,
             failed: 0,
             changed: true,
+            cancelled: false,
         },
     );
     let status = dispatch(&app, &request(903, Command::Status))

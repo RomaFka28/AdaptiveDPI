@@ -553,7 +553,11 @@ fn spawn_dns_pin(
                                 "unchanged"
                             }
                         ));
-                        app.record_dns_pin_pass(&config, outcome);
+                        // A cancelled pass stops mid-list; publishing its
+                        // partial counts would replace the last real result.
+                        if !outcome.cancelled {
+                            app.record_dns_pin_pass(&config, outcome);
+                        }
                         outcome.failed
                     }
                     Err(error) => {

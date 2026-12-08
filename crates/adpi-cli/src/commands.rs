@@ -1065,6 +1065,50 @@ fn render_status(value: &Value, text: &mut String) {
     }
     render_config(value, text);
     render_selection(value, text);
+    render_dns_pin(value, text);
+}
+
+/// Renders the last hosts-pin pass without raw JSON.
+fn render_dns_pin(value: &Value, text: &mut String) {
+    let Some(pin) = value.get("dns_pin").filter(|pin| pin.is_object()) else {
+        return;
+    };
+    let enabled = pin.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let mode = pin.get("mode").and_then(Value::as_str).unwrap_or("unknown");
+    let refresh = pin
+        .get("refresh_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let hosts = pin
+        .get("hosts")
+        .and_then(Value::as_array)
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    text.push_str(&format!(
+        "dns_pin: mode={mode} enabled={enabled} refresh_seconds={refresh} hosts=[{hosts}]\n"
+    ));
+    let Some(last) = pin.get("last").filter(|last| last.is_object()) else {
+        text.push_str("dns_pin_last: none\n");
+        return;
+    };
+    let count = |key: &str| last.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let changed = last
+        .get("changed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    text.push_str(&format!(
+        "dns_pin_last: checked={} pinned={} failed={} changed={changed} at_unix={}\n",
+        count("checked"),
+        count("pinned"),
+        count("failed"),
+        count("at_unix"),
+    ));
 }
 
 /// Рендерит config store/version одной строкой, не печатая сырой JSON.
@@ -1365,5 +1409,54 @@ mod dns_tests {
             &Err(doh::DohError::InvalidJson),
         );
         assert_eq!(failed, "inconclusive");
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::render_status;
+    use serde_json::json;
+
+    #[test]
+    fn status_text_includes_the_hosts_pin_pass() {
+        let value = json!({
+            "service": "AdaptiveDPI",
+            "state": "running",
+            "dns_pin": {
+                "enabled": true,
+                "mode": "periodic",
+                "hosts": ["yt3.ggpht.com"],
+                "refresh_seconds": 600,
+                "last": {
+                    "checked": 1,
+                    "pinned": 1,
+                    "failed": 0,
+                    "changed": true,
+                    "at_unix": 1765000000_u64
+                }
+            }
+        });
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(
+            text.contains(
+                "dns_pin: mode=periodic enabled=true refresh_seconds=600 hosts=[yt3.ggpht.com]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "dns_pin_last: checked=1 pinned=1 failed=0 changed=true at_unix=1765000000"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn status_text_is_silent_without_the_pin_section() {
+        let value = json!({"service": "AdaptiveDPI", "state": "running"});
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(!text.contains("dns_pin"), "{text}");
     }
 }
