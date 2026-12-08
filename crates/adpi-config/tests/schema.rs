@@ -1043,6 +1043,10 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
         service.dns_pin.refresh_seconds, 600,
         "the shipped document re-checks the pin"
     );
+    assert!(
+        service.dns_pin.verify,
+        "the shipped document proves its pins"
+    );
     assert!(service.filter.ipv4);
     assert!(service.filter.tcp);
     assert!(!service.filter.ipv6);
@@ -2324,7 +2328,9 @@ fn dns_pin_verification_defaults_on_and_is_persisted_when_off() {
     config.dns_pin.enabled = true;
     config.dns_pin.hosts = vec!["yt3.ggpht.com".to_owned()];
     let text = toml::to_string(&config).expect("service serializes");
-    assert!(!text.contains("verify"), "the default stays out: {text}");
+    assert!(!text.contains("verify ="), "the default stays out: {text}");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert!(parsed.dns_pin.verify, "an omitted verify reads back as on");
     config.dns_pin.verify = false;
     let text = toml::to_string(&config).expect("service serializes");
     assert!(text.contains("verify = false"), "{text}");

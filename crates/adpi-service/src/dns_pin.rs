@@ -72,8 +72,9 @@ pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Time budget for the certificate probe of one pinned name.
 ///
 /// WinHTTP applies it per phase (resolve, connect, send, receive), so one
-/// probe can take up to four times longer; the stop path waits for at most one
-/// in-flight probe because cancellation is checked between names.
+/// probe can take up to four times longer: 8 s. That stays below the 15 s
+/// service wait, and the stop path waits for at most one in-flight probe
+/// because cancellation is checked between names.
 pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Summary of one pin pass, written to the service log.
@@ -898,6 +899,14 @@ mod tests {
             "a stop noticed while probing must not publish a partial result"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_probe_budget_fits_the_service_wait() {
+        assert!(
+            VERIFY_TIMEOUT * 4 < Duration::from_secs(15),
+            "four probe phases must stay under the service stop wait"
+        );
     }
 
     #[test]
