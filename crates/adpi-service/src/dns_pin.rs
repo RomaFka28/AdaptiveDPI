@@ -12,8 +12,9 @@
 //! block untouched and never stops the service; the packet path is unrelated to
 //! this module.
 //!
-//! [`apply`] runs once when the service starts, [`clear`] when it stops, so a
-//! stopped service leaves the hosts file as it found it.
+//! [`apply`] runs when the service starts and, when the section asks for a
+//! re-check interval, repeats while the service runs; [`clear`] runs when it
+//! stops, so a stopped service leaves the hosts file as it found it.
 
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::Path;
@@ -64,7 +65,7 @@ impl PassSchedule {
     }
 }
 
-/// Time budget for one DoH lookup during service start.
+/// Time budget for one DoH lookup.
 pub const DOH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time budget for the system resolver, which has no timeout of its own.
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);

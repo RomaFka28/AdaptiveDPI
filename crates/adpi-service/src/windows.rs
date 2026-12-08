@@ -512,8 +512,11 @@ impl WindowsLifecycle {
 /// The whole DoH pass runs off the SCM thread: a filtered `dns.google` or a
 /// stalled proxy discovery must never push `Lifecycle::start` past the SCM
 /// start window. A failed lookup keeps the block and is retried after 10 s and
-/// 45 s; the shutdown signal ends the thread, which checks it between hosts so
-/// a stop waits for at most one in-flight lookup.
+/// 45 s; with `refresh_seconds` set, a successful pass repeats on that
+/// interval, so the block follows CDN rotation. A disabled section runs one
+/// clearing pass and stops. The shutdown signal ends the thread, which checks
+/// it between hosts and while waiting, so a stop waits for at most one
+/// in-flight lookup.
 fn spawn_dns_pin(
     app: &Arc<ServiceApp>,
     config: &adpi_config::DnsPinConfig,
@@ -525,7 +528,14 @@ fn spawn_dns_pin(
     let spawned = std::thread::Builder::new()
         .name("adpi-dns-pin".to_owned())
         .spawn(move || {
-            let mut schedule = crate::dns_pin::PassSchedule::new(config.refresh_seconds);
+            // A disabled section still runs the first pass to clear a block
+            // left by an earlier run, but must not wake up every interval.
+            let refresh = if config.enabled {
+                config.refresh_seconds
+            } else {
+                0
+            };
+            let mut schedule = crate::dns_pin::PassSchedule::new(refresh);
             loop {
                 if shutdown.is_requested() {
                     return;

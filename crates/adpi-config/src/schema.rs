@@ -311,13 +311,21 @@ pub struct DnsPinConfig {
     ///
     /// Zero keeps the one-shot startup behaviour with the 10 s and 45 s
     /// retries. A positive value keeps the block following CDN rotation and
-    /// recovers from a transient DoH failure without a service restart.
+    /// recovers from a transient DoH failure without a service restart; the
+    /// accepted range is 30 seconds to one day, so a typo cannot turn the
+    /// resolver into a busy loop.
     #[serde(default)]
     pub refresh_seconds: u32,
 }
 
 /// Maximum accepted number of pinned host names.
 pub const DNS_PIN_MAX_HOSTS: usize = 8;
+
+/// Minimum accepted non-zero re-check interval.
+///
+/// A shorter interval would query DoH continuously for a mapping that rarely
+/// changes.
+pub const DNS_PIN_MIN_REFRESH_SECONDS: u32 = 30;
 
 /// Maximum accepted re-check interval: one day.
 ///

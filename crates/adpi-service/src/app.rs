@@ -1039,6 +1039,7 @@ pub struct ServiceApp {
     config_store: Option<Arc<FileConfigStore>>,
     /// Capture settings the open adapter was started with, when one is attached.
     opened_capture: Mutex<Option<CaptureFilterSignature>>,
+    started_dns_pin: Mutex<Option<DnsPinSignature>>,
     log: Mutex<VecDeque<String>>,
     log_dir: Option<PathBuf>,
     shutdown: ShutdownSignal,
@@ -1089,6 +1090,34 @@ impl CaptureFilterSignature {
 /// Warning code for a config apply that changed capture-only settings.
 pub const CAPTURE_FILTER_RESTART_REQUIRED: &str = "capture.restart_required";
 
+/// Warning code for a config apply that changed the hosts-pin section.
+///
+/// The pin thread runs from the startup snapshot, so a live apply cannot
+/// repoint it: without a restart it keeps checking and rewriting the old
+/// mapping.
+pub const DNS_PIN_RESTART_REQUIRED: &str = "dns_pin.restart_required";
+
+/// Hosts-pin settings baked into the running pin thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DnsPinSignature {
+    enabled: bool,
+    /// Canonical form: the order in the document does not change behaviour.
+    hosts: Vec<String>,
+    refresh_seconds: u32,
+}
+
+impl DnsPinSignature {
+    fn of(service: &ServiceConfig) -> Self {
+        let mut hosts = service.dns_pin.hosts.clone();
+        hosts.sort_unstable();
+        Self {
+            enabled: service.dns_pin.enabled,
+            hosts,
+            refresh_seconds: service.dns_pin.refresh_seconds,
+        }
+    }
+}
+
 impl ServiceApp {
     /// Создаёт остановленный сервис с необязательным именем pipe для Doctor.
     #[must_use]
@@ -1102,6 +1131,7 @@ impl ServiceApp {
             domains: Mutex::new(BTreeSet::new()),
             config_store: None,
             opened_capture: Mutex::new(None),
+            started_dns_pin: Mutex::new(None),
             log: Mutex::new(VecDeque::new()),
             log_dir: None,
             shutdown: ShutdownSignal::new(),
@@ -1181,6 +1211,7 @@ impl ServiceApp {
         // Only a successful attach replaces the capture identity; a rejected
         // attach must not change what the live adapter was opened with.
         *lock(&self.opened_capture) = None;
+        *lock(&self.started_dns_pin) = None;
         if let Some(old) = old {
             old.status.close();
         }
@@ -1253,6 +1284,10 @@ impl ServiceApp {
             .config_store
             .as_ref()
             .map(|store| CaptureFilterSignature::of(&store.current().service));
+        *lock(&self.started_dns_pin) = self
+            .config_store
+            .as_ref()
+            .map(|store| DnsPinSignature::of(&store.current().service));
         if let Some(old) = old {
             old.status.close();
         }
@@ -2017,6 +2052,10 @@ impl App for ServiceApp {
                 let restart_required = lock(&self.opened_capture)
                     .as_ref()
                     .is_some_and(|opened| *opened != candidate_capture);
+                let candidate_dns_pin = DnsPinSignature::of(&candidate.service);
+                let dns_pin_restart_required = lock(&self.started_dns_pin)
+                    .as_ref()
+                    .is_some_and(|started| *started != candidate_dns_pin);
                 let report = store.apply(candidate).map_err(|failure| match failure {
                     ConfigError::Io { .. } => error(
                         "config_unreadable",
@@ -2122,6 +2161,12 @@ impl App for ServiceApp {
                     warnings.push(ConfigWarning::new(
                         CAPTURE_FILTER_RESTART_REQUIRED,
                         "capture settings changed; restart the service so the WinDivert filter and queue are rebuilt",
+                    ));
+                }
+                if dns_pin_restart_required {
+                    warnings.push(ConfigWarning::new(
+                        DNS_PIN_RESTART_REQUIRED,
+                        "hosts-pin settings changed; restart the service so the pin thread uses the new names and interval",
                     ));
                 }
                 let mut response = json!({

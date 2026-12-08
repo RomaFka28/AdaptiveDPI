@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use adpi_config::{
     migrate_service_toml, quic_capture_enabled, validate_bundle, ConfigBundle, ConfigError,
     ConfigWarning, RuleAction, StartMode, UpdateMode, UpdateSource, ValidationCode,
-    ValidationError, DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, SCHEMA_VERSION,
+    ValidationError, DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS,
+    SCHEMA_VERSION,
 };
 use adpi_model::DomainName;
 
@@ -1033,6 +1034,15 @@ fn shipped_config_files_are_valid_and_keep_safe_defaults() {
     assert_eq!(service.limits.passive_failover_timeout_secs, 10);
     assert_eq!(service.limits.updates.mode, UpdateMode::Automatic);
     assert_eq!(service.limits.updates.source, UpdateSource::GitHubReleases);
+    assert!(
+        service.dns_pin.enabled,
+        "the shipped document pins the hijacked name"
+    );
+    assert_eq!(service.dns_pin.hosts, vec!["yt3.ggpht.com".to_owned()]);
+    assert_eq!(
+        service.dns_pin.refresh_seconds, 600,
+        "the shipped document re-checks the pin"
+    );
     assert!(service.filter.ipv4);
     assert!(service.filter.tcp);
     assert!(!service.filter.ipv6);
@@ -2240,7 +2250,7 @@ fn dns_pin_refresh_interval_is_parsed_and_bounded() {
     );
     let bundle = bundle_with_service(&refreshing);
     assert_eq!(bundle.service.dns_pin.refresh_seconds, 600);
-    validate_bundle(&bundle).expect("an hourly re-check validates");
+    validate_bundle(&bundle).expect("a ten-minute re-check validates");
 
     let too_long = format!(
         "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = {}\n",
@@ -2263,13 +2273,46 @@ fn dns_pin_refresh_interval_is_parsed_and_bounded() {
         "service.dns_pin.refresh_seconds",
     );
 
-    // A non-zero interval must survive the snapshot round trip.
+    // A non-zero interval must survive the snapshot round trip, including a
+    // disabled section, where only the interval keeps it non-default.
     let text = toml::to_string(&bundle.service).expect("service serializes");
     let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
     assert_eq!(
         parsed.dns_pin.refresh_seconds, 600,
         "the re-check interval is persisted, not dropped with the default section"
     );
+
+    let mut disabled = adpi_config::ServiceConfig::default();
+    disabled.dns_pin.refresh_seconds = 600;
+    assert!(
+        !disabled.dns_pin.enabled,
+        "the fixture keeps the section disabled"
+    );
+    let text = toml::to_string(&disabled).expect("service serializes");
+    let parsed: adpi_config::ServiceConfig = toml::from_str(&text).expect("snapshot parses");
+    assert_eq!(
+        parsed.dns_pin.refresh_seconds, 600,
+        "a disabled section with a non-zero interval is not dropped"
+    );
+
+    // Boundaries: exactly the maximum is accepted, below the minimum is not.
+    let at_max = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = {DNS_PIN_MAX_REFRESH_SECONDS}\n"
+    );
+    validate_bundle(&bundle_with_service(&at_max)).expect("the maximum interval is accepted");
+    let too_short = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = {}\n",
+        DNS_PIN_MIN_REFRESH_SECONDS - 1
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&too_short)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.refresh_seconds",
+    );
+    let at_min = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = {DNS_PIN_MIN_REFRESH_SECONDS}\n"
+    );
+    validate_bundle(&bundle_with_service(&at_min)).expect("the minimum interval is accepted");
 }
 #[test]
 fn dns_pin_requires_hosts_and_plain_names() {

@@ -755,6 +755,59 @@ fn a_reordered_port_list_does_not_ask_for_a_restart() {
 
 #[cfg(windows)]
 #[test]
+fn changing_the_hosts_pin_section_asks_for_a_restart() {
+    let directory = TestDir::new("dns-pin-restart");
+    let store = directory.store("active", INITIAL_DOMAINS);
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The pin thread consumes the startup snapshot, so a live apply cannot
+    // repoint it and the operator must be told to restart.
+    let pinned = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\n"
+    );
+    let candidate = directory.sources_with_service("pinned", &pinned, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("the pin section applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "the pin thread keeps the startup section until a restart: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unchanged_hosts_pin_section_asks_for_nothing() {
+    let directory = TestDir::new("dns-pin-noop");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nrefresh_seconds = 600\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate = directory.sources_with_service("same-pin", &service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("an unchanged pin section applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "nothing changed, so no restart is needed: {warnings:?}"
+    );
+}
+#[cfg(windows)]
+#[test]
 fn changing_only_the_quic_fake_profile_does_not_ask_for_a_restart() {
     let directory = TestDir::new("capture-fake-profile");
     let store = directory.store("active", INITIAL_DOMAINS);
