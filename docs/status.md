@@ -63,6 +63,21 @@ x.com и discord/tls_multidisorder — отказ); на x.com и discord adapti
 `learned-state.json` фиксируют именно отказ этих стратегий). Поэтому
 `auto_switch` выключен и служба перезапущена: все четыре сайта снова 200.
 
+## P3: экспериментальный отбор fake-параметров (2026-12-08)
+
+Метод и все цифры — `docs/p3-experiments-2026-12-08.md`. Итог:
+
+- `tls_fake_sni`: `repeats` снижены с 6 до **2** (те же 10/10 на x.com и
+  discord, втрое меньше дублей), `ttl = 8`, `split_offset = 1` без изменений.
+- TTL 3 не проходит, TTL 4 проходит: подделка обязана дойти до фильтра.
+  Джиттер ниже 8 допустим только при известной дистанции до инжектора.
+- Отброшены как нерабочие или бесполезные: `badsum` (0/8), split только по
+  `sni` (0/8 на YouTube), `seqovl` (0/8), fake для www.youtube.com (0/10),
+  TTL 3 (0/8). Модификаторы `rnd/dupsid/rndsni/tcp_md5/tcp_ts_up/ip_id_zero`
+  выигрыша не дали.
+- YouTube остаётся на `tls_multidisorder`; `i.ytimg.com` — тоже.
+- `PROFILE_VERSION` поднят 1 → 2: сохранённые ранги P2 от прежнего профиля
+  становятся stale и не переносятся.
 ## Конфигурация
 
 - 30 правил в `config/domains.toml`: YouTube и его CDN (11, включая

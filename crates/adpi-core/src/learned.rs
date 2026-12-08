@@ -38,7 +38,7 @@ pub const LEARNED_STATE_VERSION: u32 = 1;
 /// Бамп при ЛЮБОМ изменении поведения стратегий (пакета, разбиения, fake):
 /// сохранённые ранги становятся устаревшими и не применяются до свежих
 /// пассивных свидетельств. Отпечаток конфигурации включает это значение.
-pub const PROFILE_VERSION: u32 = 1;
+pub const PROFILE_VERSION: u32 = 2;
 
 /// Срок жизни сохранённого ранга: сутки.
 pub const LEARNED_RANK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
