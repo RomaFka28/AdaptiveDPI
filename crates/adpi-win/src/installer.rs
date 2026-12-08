@@ -831,10 +831,12 @@ impl<'a> Installer<'a> {
         // A crash between create_new and rename leaves an atomic-write
         // temporary behind. It is product garbage, not foreign data, and
         // leaving it would block every later uninstall at verification.
-        // The optional payload owns extra names in the data root (the driver
-        // record), so its temporaries must be swept with the same list that
-        // verification accepted.
+        // The sweep mirrors the verification list exactly: base files, the log
+        // directory and the optional payload extras. A name accepted there but
+        // skipped here leaves the data root non-empty and fails the uninstall
+        // with DirectoryNotEmpty.
         let mut owned: Vec<String> = data_root_files();
+        owned.push(LOG_DIRECTORY.to_owned());
         owned.extend(
             self.host
                 .data_root_extra_entries()
@@ -2134,7 +2136,13 @@ mod tests {
 
     #[test]
     fn only_the_writer_temporary_shapes_are_owned() {
-        let owned = ["active.toml", "owner.sid", "adaptivedpi.log.1"];
+        let owned = [
+            "active.toml",
+            "owner.sid",
+            "adaptivedpi.log.1",
+            ".config.lock",
+            "logs",
+        ];
         for name in [
             "active.toml",
             "ACTIVE.TOML",
@@ -2142,6 +2150,8 @@ mod tests {
             "active.toml.tmp-4242",
             "owner.sid.tmp-4242",
             "adaptivedpi.log.1.old.4242-18f2c3a1-0",
+            "..config.lock.4242.1700000001.8.tmp",
+            "logs.tmp",
         ] {
             assert!(is_owned_entry(name, &owned), "{name} is a writer temporary");
         }
@@ -2154,6 +2164,7 @@ mod tests {
             "adaptivedpi.log.1.old.",
             "..active.toml",
             "active.toml.1.2.tmp",
+            ".config.lock.bak",
             "активный.toml.tmp-1",
         ] {
             assert!(!is_owned_entry(name, &owned), "{name} must stay foreign");

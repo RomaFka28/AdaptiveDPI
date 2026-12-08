@@ -1455,6 +1455,10 @@ fn uninstall_removes_the_driver_record_temporary() {
     install_ok(&fixture, &host);
     std::fs::write(fixture.data_root().join("windivert.json.tmp"), b"{}")
         .expect("payload temporary is written");
+    // Verification also accepts the log directory name, so a temporary of that
+    // name must be swept too or the data root stays non-empty.
+    std::fs::write(fixture.data_root().join("logs.tmp"), b"{}")
+        .expect("log-directory temporary is written");
 
     Installer::new(&host)
         .uninstall(&fixture.options())
@@ -1474,6 +1478,7 @@ fn uninstall_rejects_temporary_lookalikes() {
         "learned-state.json.bak",
         "install.jsonx.tmp",
         "owner.sidx.tmp-1",
+        "active.toml.backup.2026.1.tmp",
     ] {
         std::fs::write(fixture.data_root().join(name), b"not ours").expect("lookalike is written");
     }
