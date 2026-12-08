@@ -81,7 +81,7 @@ pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Summary of one pin pass, written to the service log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PinOutcome {
-    /// Names checked against DoH.
+    /// Names examined in the pass: DoH lookups plus explicit mappings.
     pub checked: usize,
     /// Names that got a pin: the system answer shared no address with DoH,
     /// or the block already pinned the name and DoH alone decided.
@@ -149,6 +149,11 @@ fn apply_at(
     let mut failed = 0;
     if config.enabled {
         for host in &config.hosts {
+            if config.static_hosts.contains_key(host) {
+                // Validation rejects the overlap; a direct caller still gets
+                // the explicit mapping only, never two lines for one name.
+                continue;
+            }
             if cancelled() {
                 return Ok(PinOutcome {
                     checked,
@@ -170,6 +175,31 @@ fn apply_at(
                 Err(()) => failed += 1,
             }
         }
+        if failed == 0 {
+            // Explicit mappings bypass the DoH comparison: the operator states
+            // the address on purpose. The certificate probe below still
+            // applies to them. A failed DoH name skips them for this pass,
+            // because the block is kept untouched as a whole.
+            for (name, address) in &config.static_hosts {
+                if cancelled() {
+                    return Ok(PinOutcome {
+                        checked,
+                        pinned: 0,
+                        failed: 0,
+                        changed: false,
+                        cancelled: true,
+                    });
+                }
+                checked += 1;
+                match HostPin::new(name, *address) {
+                    Ok(pin) => {
+                        pinned += 1;
+                        pins.push(pin);
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+        }
     }
     if failed > 0 || cancelled() {
         // Nothing is written: the block on disk is the last known-good
@@ -181,27 +211,6 @@ fn apply_at(
             failed,
             changed: false,
             cancelled: cancelled(),
-        });
-    }
-    // Explicit mappings bypass the DoH comparison: the operator states the
-    // address on purpose. The certificate probe below still applies to them.
-    for (name, address) in &config.static_hosts {
-        checked += 1;
-        match HostPin::new(name, *address) {
-            Ok(pin) => {
-                pinned += 1;
-                pins.push(pin);
-            }
-            Err(_) => failed += 1,
-        }
-    }
-    if failed > 0 {
-        return Ok(PinOutcome {
-            checked,
-            pinned: 0,
-            failed,
-            changed: false,
-            cancelled: false,
         });
     }
     let mut changed = hosts_pin::apply_at(path, &pins)?;
@@ -313,8 +322,11 @@ pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinCo
             .max_by_key(|rule| rule.pattern.len());
         longest.is_some_and(|rule| rule.matches(&domain))
     };
+    // Static names share the same eight-name limit: auto may only fill the
+    // room they leave, and a name mapped statically is never expanded twice.
+    let room = DNS_PIN_MAX_HOSTS.saturating_sub(effective.static_hosts.len());
     for rule in rules {
-        if effective.hosts.len() >= DNS_PIN_MAX_HOSTS {
+        if effective.hosts.len() >= room {
             break;
         }
         if rule.action != RuleAction::Allow {
@@ -330,6 +342,10 @@ pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinCo
             .hosts
             .iter()
             .any(|host| host.eq_ignore_ascii_case(&rule.pattern))
+            || effective
+                .static_hosts
+                .keys()
+                .any(|host| host.eq_ignore_ascii_case(&rule.pattern))
         {
             continue;
         }
@@ -337,7 +353,7 @@ pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinCo
     }
     // Explicit names are validated by the caller, but a direct caller may
     // pass more than the limit; the contract is a bounded result.
-    effective.hosts.truncate(DNS_PIN_MAX_HOSTS);
+    effective.hosts.truncate(room);
     effective
 }
 
@@ -1311,6 +1327,106 @@ mod tests {
         assert!(text.contains("192.0.2.10 doh.example"), "{text}");
         assert!(text.contains("192.0.2.50 proxy.example"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_disabled_section_never_writes_static_mappings() {
+        let (dir, path) = temp_hosts(
+            "static-disabled",
+            "# BEGIN AdaptiveDPI DNS pin\n192.0.2.1 yt3.ggpht.com\n# END AdaptiveDPI DNS pin\n",
+        );
+        let config = DnsPinConfig {
+            enabled: false,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([(
+                "proxy.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 50),
+            )]),
+            verify: true,
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| panic!("disabled section must not query DoH"),
+            &|_| panic!("disabled section must not verify"),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.checked, 0);
+        assert_eq!(outcome.pinned, 0);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("192.0.2.50"),
+            "a disabled section must not pin: {text}"
+        );
+        assert!(!text.contains("192.0.2.1 yt3.ggpht.com"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_static_mapping_that_passes_the_probe_is_kept() {
+        let (dir, path) = temp_hosts("static-verified", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([(
+                "proxy.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 50),
+            )]),
+            verify: true,
+        };
+        let outcome =
+            apply_at(&config, &path, &|_, _| Ok(Vec::new()), &|_| true, &|| false).unwrap();
+        assert_eq!(outcome.pinned, 1);
+        assert_eq!(outcome.failed, 0);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("192.0.2.50 proxy.example"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn static_names_leave_no_room_for_auto() {
+        let rules: Vec<DomainRule> = (0..3)
+            .map(|index| DomainRule {
+                pattern: format!("h{index}.example"),
+                action: RuleAction::Allow,
+                strategy_candidates: Vec::new(),
+                exclusions: Vec::new(),
+            })
+            .collect();
+        let statics: std::collections::BTreeMap<String, Ipv4Addr> = (0..DNS_PIN_MAX_HOSTS)
+            .map(|index| {
+                (
+                    format!("s{index}.example"),
+                    Ipv4Addr::new(192, 0, 2, u8::try_from(index + 1).unwrap()),
+                )
+            })
+            .collect();
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            auto: true,
+            static_hosts: statics,
+            verify: true,
+        };
+        let effective = effective_config(&config, &rules);
+        assert!(
+            effective.hosts.is_empty(),
+            "eight static names leave no room: {:?}",
+            effective.hosts
+        );
+        assert!(
+            !effective
+                .hosts
+                .iter()
+                .any(|name| config.static_hosts.contains_key(name)),
+            "a static name is never expanded twice"
+        );
     }
     #[test]
     fn a_failed_pass_retries_twice_before_giving_up() {

@@ -2434,6 +2434,17 @@ fn static_pin_mappings_parse_validate_and_round_trip() {
     );
 }
 #[test]
+fn a_name_cannot_be_both_doh_and_static() {
+    let text = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nstatic_hosts = {{ \"yt3.ggpht.com\" = \"192.0.2.50\" }}\n"
+    );
+    assert_issue(
+        &validate_bundle(&bundle_with_service(&text)).unwrap_err(),
+        ValidationCode::InvalidDnsPin,
+        "service.dns_pin.static_hosts",
+    );
+}
+#[test]
 fn dns_pin_requires_hosts_and_plain_names() {
     let valid = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\n");
     validate_bundle(&bundle_with_service(&valid)).expect("dns pin config must validate");

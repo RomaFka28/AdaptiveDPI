@@ -2173,3 +2173,33 @@ fn a_disabled_pin_section_ignores_domain_changes() {
         "a disabled pin section applies nothing: {warnings:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn changing_only_static_mappings_asks_for_a_restart() {
+    let directory = TestDir::new("dns-pin-static");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\nstatic_hosts = {{ \"proxy.example\" = \"192.0.2.50\" }}\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate_service = service.replace("192.0.2.50", "192.0.2.51");
+    let candidate =
+        directory.sources_with_service("candidate", &candidate_service, INITIAL_DOMAINS);
+    let response = apply(&app, &candidate).expect("the static mapping change applies");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "a static mapping change needs a restart: {warnings:?}"
+    );
+}

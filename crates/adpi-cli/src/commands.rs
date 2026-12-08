@@ -1102,6 +1102,17 @@ fn render_dns_pin(value: &Value, text: &mut String) {
     text.push_str(&format!(
         "dns_pin: mode={mode} enabled={enabled} auto={auto} verify={verify} static={static_count} refresh_seconds={refresh} hosts=[{hosts}]\n"
     ));
+    if let Some(map) = pin.get("static_hosts").and_then(Value::as_object) {
+        if !map.is_empty() {
+            let entries: Vec<String> = map
+                .iter()
+                .filter_map(|(name, address)| {
+                    address.as_str().map(|address| format!("{name}={address}"))
+                })
+                .collect();
+            text.push_str(&format!("dns_pin_static: {}\n", entries.join(",")));
+        }
+    }
     let Some(last) = pin.get("last").filter(|last| last.is_object()) else {
         text.push_str("dns_pin_last: none\n");
         return;
@@ -1471,6 +1482,24 @@ mod render_tests {
         assert!(text.contains("verify=unknown"), "{text}");
     }
 
+    #[test]
+    fn status_text_lists_static_mappings() {
+        let value = json!({
+            "dns_pin": {
+                "enabled": true,
+                "mode": "one_shot",
+                "hosts": [],
+                "static_hosts": {"chatgpt.com": "144.31.159.147"}
+            }
+        });
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(text.contains("static=1"), "{text}");
+        assert!(
+            text.contains("dns_pin_static: chatgpt.com=144.31.159.147"),
+            "{text}"
+        );
+    }
     #[test]
     fn status_text_is_silent_for_a_null_pin_section() {
         let value = json!({"service": "AdaptiveDPI", "dns_pin": null});

@@ -522,6 +522,16 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
             );
         }
     }
+    for host in &pin.hosts {
+        if pin.static_hosts.contains_key(host) {
+            push(
+                issues,
+                ValidationCode::InvalidDnsPin,
+                "service.dns_pin.static_hosts",
+                format!("{host:?} is listed in both hosts and static_hosts"),
+            );
+        }
+    }
     let mut names: BTreeSet<&str> = pin.hosts.iter().map(String::as_str).collect();
     names.extend(pin.static_hosts.keys().map(String::as_str));
     if names.len() > DNS_PIN_MAX_HOSTS {
@@ -530,7 +540,7 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
             ValidationCode::InvalidDnsPin,
             "service.dns_pin.static_hosts",
             format!(
-                "at most {DNS_PIN_MAX_HOSTS} host names are accepted across hosts, auto and static_hosts, found {}",
+                "at most {DNS_PIN_MAX_HOSTS} host names are accepted across hosts and static_hosts (auto expands into the same limit), found {}",
                 names.len()
             ),
         );
