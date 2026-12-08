@@ -1886,7 +1886,9 @@ impl ServiceApp {
                 "version": store_version,
             });
         }
-        if let Some(pin) = lock(&self.dns_pin_status).as_ref() {
+        // Clone out of the guard: the pin thread writes this record and must
+        // not wait for the status builder to finish serialising.
+        if let Some(pin) = lock(&self.dns_pin_status).clone() {
             status["dns_pin"] = pin.to_json();
         }
         status

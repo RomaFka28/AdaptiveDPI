@@ -594,9 +594,16 @@ fn status_reports_the_last_hosts_pin_pass() {
         status["dns_pin"]["last"]["changed"],
         serde_json::json!(true)
     );
+    let at_unix = status["dns_pin"]["last"]["at_unix"]
+        .as_u64()
+        .expect("the pass carries a timestamp");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_secs();
     assert!(
-        status["dns_pin"]["last"]["at_unix"].as_u64().is_some(),
-        "the pass carries a timestamp: {status}"
+        now.saturating_sub(at_unix) < 300,
+        "the timestamp is the pass time, not a constant: {status}"
     );
 
     // A one-shot section reports its own mode, and a later pass replaces the
@@ -624,9 +631,11 @@ fn status_reports_the_last_hosts_pin_pass() {
 
     // A disabled section still runs one clearing pass; it must not claim
     // interval mode.
+    // The startup snapshot may carry a host list and an interval in a
+    // disabled section; neither is used while the section is off.
     let disabled = adpi_config::DnsPinConfig {
         enabled: false,
-        hosts: Vec::new(),
+        hosts: vec!["yt3.ggpht.com".to_owned()],
         refresh_seconds: 600,
     };
     app.record_dns_pin_pass(
