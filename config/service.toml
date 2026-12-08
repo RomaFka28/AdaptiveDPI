@@ -79,8 +79,8 @@ passive_failover = true
 start_mode = "demand"
 auto_switch = false
 # Устаревший ключ пассивного failover: оставлен для парсинга старых
-# конфигов и откатов. Явное значение здесь сильнее [learning], поэтому
-# passive_failover = false по-прежнему полностью выключает функцию.
+# конфигов и откатов. Явный false здесь — kill-switch и сильнее [learning];
+# явный true ничего не добавляет к дефолту.
 # passive_failover = false
 # Верхняя граница ожидания handshake в режиме passive failover (1..120 с, по
 # умолчанию 10): молчащий TLS-handshake получает Timeout раньше flow_ttl и

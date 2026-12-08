@@ -1832,6 +1832,26 @@ fn a_learning_kill_switch_disables_the_policy_without_a_legacy_key() {
     assert!(!policy.selection.passive_failover);
     assert_eq!(policy.pipeline.handshake_outcome_timeout, None);
 }
+
+#[test]
+fn adaptive_mode_keeps_the_observed_handshake_deadline() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let service =
+        std::fs::read_to_string(root.join("config/service.toml")).expect("service.toml reads");
+    let domains =
+        std::fs::read_to_string(root.join("config/domains.toml")).expect("domains.toml reads");
+    let strategies = std::fs::read_to_string(root.join("config/strategies.toml"))
+        .expect("strategies.toml reads");
+    let mut bundle = ConfigBundle::from_toml_strs(&service, &domains, &strategies)
+        .expect("configuration parses");
+    bundle.service.limits.auto_switch = true;
+
+    let policy = build_runtime_policy(&bundle).expect("adaptive configuration builds");
+    assert_eq!(
+        policy.pipeline.handshake_outcome_timeout, None,
+        "the 10 s bound belongs to the passive path, not to adaptive mode"
+    );
+}
 #[test]
 fn fake_tls_optional_parameters_default_to_one_fake_without_split() {
     const STRATEGY: &str = "version = 1

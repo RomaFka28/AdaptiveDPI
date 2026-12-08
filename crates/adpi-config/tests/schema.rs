@@ -867,7 +867,7 @@ fn a_default_narrow_inbound_is_omitted_from_persisted_snapshots() {
 }
 
 #[test]
-fn passive_failover_defaults_off_and_round_trips() {
+fn legacy_passive_failover_stays_unset_and_round_trips() {
     let bundle = valid_bundle();
     assert!(
         bundle.service.limits.passive_failover.is_none(),

@@ -940,6 +940,7 @@ impl DomainState {
         candidates: &[StrategyId],
         policy: &SelectionPolicy,
         ip: Option<Ipv4Addr>,
+        ip_blocked: bool,
         now: Duration,
     ) -> Decision {
         let Some(current) = self.current.clone() else {
@@ -949,14 +950,16 @@ impl DomainState {
             return Decision::Apply(current);
         };
         breaker.refresh(now);
+        let recovered = breaker.state() == CircuitBreaker::HalfOpen && breaker.ready(now);
         match breaker.state() {
             CircuitBreaker::Closed => return Decision::Apply(current),
-            CircuitBreaker::HalfOpen if breaker.ready(now) => {
+            CircuitBreaker::HalfOpen if recovered => {
                 // Cooldown is over and no probe is in flight. Record the
                 // recovery as a success for this strategy only: the gate is
-                // off, so no adaptive decision is permitted.
+                // off, so no adaptive decision is permitted. The synthetic
+                // success also closes the failure episode, otherwise a second
+                // burst would leave the domain in Direct for the whole window.
                 breaker.record_success(now);
-                return Decision::Apply(current);
             }
             // A half-open strategy is not proven bad: the cooldown expired and
             // the recovery path above owns it. Only an Open breaker is a
@@ -964,14 +967,26 @@ impl DomainState {
             CircuitBreaker::HalfOpen => return Decision::Direct,
             CircuitBreaker::Open(_) => {}
         }
+        if recovered {
+            self.note_current_success(&current);
+            return Decision::Apply(current);
+        }
 
-        if policy.passive_failover {
+        // IP-вердикт (TcpFailing/Intercepted) глушит и реальную пассивную
+        // смену: на мёртвом или перехваченном адресе новый кандидат не поможет,
+        // а бюджет смены будет потрачен.
+        if policy.passive_failover && !ip_blocked {
             // Один эпизод — не больше одной смены: иначе серия отказов
             // перебирает кандидатов по кругу. Эпизод закрывает успех текущей
             // стратегии или окно PASSIVE_EPISODE_WINDOW.
             if !self.passive_episode_spent(now) {
                 if let Some(candidate) = self.passive_failover_candidate(candidates, ip, now) {
                     if self.budget.allows(now) && self.budget.record(now) {
+                        if let Some(breaker) = self.breakers.get_mut(&candidate) {
+                            if breaker.state() == CircuitBreaker::HalfOpen {
+                                breaker.record_success(now);
+                            }
+                        }
                         self.current = Some(candidate.clone());
                         self.switches = self.switches.saturating_add(1);
                         self.last_switch = now;
@@ -1001,6 +1016,7 @@ impl DomainState {
         ip: Option<Ipv4Addr>,
         now: Duration,
     ) -> Option<StrategyId> {
+        let mut half_open: Option<StrategyId> = None;
         for candidate in candidates {
             if self.current.as_ref() == Some(candidate) {
                 continue;
@@ -1014,11 +1030,20 @@ impl DomainState {
                 continue;
             };
             breaker.refresh(now);
-            if breaker.state() == CircuitBreaker::Closed {
-                return Some(candidate.clone());
+            match breaker.state() {
+                CircuitBreaker::Closed => return Some(candidate.clone()),
+                // В пассивном режиме доменную пробу никто не выдаёт, поэтому
+                // HalfOpen без восстановления оставался бы недоступным
+                // навсегда. Как последний вариант кандидат восстанавливается
+                // реальным трафиком; при отказе его breaker снова откроется,
+                // а эпизод не даст второй смены.
+                CircuitBreaker::HalfOpen if breaker.ready(now) => {
+                    half_open.get_or_insert_with(|| candidate.clone());
+                }
+                CircuitBreaker::HalfOpen | CircuitBreaker::Open(_) => {}
             }
         }
-        None
+        half_open
     }
 
     /// Возвращает решение вместе с режимом пробы.
@@ -1698,7 +1723,13 @@ mod tests {
 
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Some(shadow_ip()), Duration::ZERO),
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::ZERO
+            ),
             Decision::Apply(b.clone())
         );
 
@@ -1709,6 +1740,7 @@ mod tests {
                 &candidates,
                 &policy,
                 Some(shadow_ip()),
+                false,
                 Duration::from_secs(2)
             ),
             Decision::Direct,
@@ -1721,6 +1753,7 @@ mod tests {
                 &candidates,
                 &policy,
                 Some(shadow_ip()),
+                false,
                 PASSIVE_EPISODE_WINDOW + Duration::from_secs(1)
             ),
             Decision::Apply(c)
@@ -1738,7 +1771,13 @@ mod tests {
 
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Some(shadow_ip()), Duration::ZERO),
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::ZERO
+            ),
             Decision::Apply(b.clone())
         );
         // Успех текущей стратегии закрывает эпизод, даже если breaker ещё
@@ -1755,6 +1794,7 @@ mod tests {
                 &candidates,
                 &policy,
                 Some(shadow_ip()),
+                false,
                 Duration::from_secs(3)
             ),
             Decision::Apply(c)
@@ -1771,7 +1811,13 @@ mod tests {
 
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Some(shadow_ip()), Duration::ZERO),
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::ZERO
+            ),
             Decision::Apply(b.clone())
         );
         // Реальный пассивный путь при auto_switch=false идёт через
@@ -1783,6 +1829,7 @@ mod tests {
                 &candidates,
                 &policy,
                 Some(shadow_ip()),
+                false,
                 Duration::from_secs(3)
             ),
             Decision::Apply(c),
@@ -1801,7 +1848,13 @@ mod tests {
 
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Some(shadow_ip()), Duration::ZERO),
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::ZERO
+            ),
             Decision::Apply(b.clone())
         );
         open_breaker(&mut state, &b, &policy, Duration::from_secs(1));
@@ -1812,6 +1865,7 @@ mod tests {
                 &candidates,
                 &policy,
                 Some(shadow_ip()),
+                false,
                 Duration::from_secs(3)
             ),
             Decision::Direct,
@@ -1839,7 +1893,7 @@ mod tests {
 
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Some(ip), Duration::ZERO),
+            state.stable_decision(&candidates, &policy, Some(ip), false, Duration::ZERO),
             Decision::Apply(c),
             "a verdict-banned candidate must not be selected"
         );
@@ -1862,7 +1916,13 @@ mod tests {
         );
         open_breaker(&mut state, &a, &policy, Duration::ZERO);
         assert_eq!(
-            state.stable_decision(&candidates, &policy, Some(shadow_ip()), Duration::ZERO),
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::ZERO
+            ),
             Decision::Apply(b.clone())
         );
         open_breaker(&mut state, &b, &policy, Duration::from_secs(1));
@@ -1877,6 +1937,99 @@ mod tests {
                 )
                 .is_none(),
             "the real path cannot switch again in this episode"
+        );
+    }
+    #[test]
+    fn an_ip_block_gates_the_real_passive_switch() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = passive_policy();
+        let mut state = shadow_state(&candidates, policy);
+        open_breaker(&mut state, &a, &policy, Duration::ZERO);
+        assert_eq!(
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                true,
+                Duration::ZERO
+            ),
+            Decision::Direct,
+            "a dead or intercepted address must not spend a switch"
+        );
+        assert_eq!(state.switches(), 0);
+    }
+
+    #[test]
+    fn a_recovered_half_open_candidate_is_the_last_resort() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            passive_failover: true,
+            min_dwell: Duration::ZERO,
+            breaker: BreakerConfig {
+                cooldown: Duration::from_secs(1),
+                ..BreakerConfig::default()
+            },
+            ..SelectionPolicy::default()
+        };
+        let mut state = shadow_state(&candidates, policy);
+        // b отказал раньше и его cooldown уже истёк; a отказал только что.
+        open_breaker(&mut state, &b, &policy, Duration::ZERO);
+        open_breaker(&mut state, &a, &policy, Duration::from_millis(1_500));
+        assert_eq!(
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::from_secs(2)
+            ),
+            Decision::Apply(b),
+            "a recovered HalfOpen alternative must be usable again"
+        );
+    }
+
+    #[test]
+    fn a_half_open_recovery_closes_the_episode() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            passive_failover: true,
+            min_dwell: Duration::ZERO,
+            breaker: BreakerConfig {
+                cooldown: Duration::from_secs(1),
+                ..BreakerConfig::default()
+            },
+            ..SelectionPolicy::default()
+        };
+        let mut state = shadow_state(&candidates, policy);
+        open_breaker(&mut state, &a, &policy, Duration::ZERO);
+        // Cooldown прошёл: текущая стратегия восстанавливается и эпизод пуст.
+        assert_eq!(
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::from_secs(2)
+            ),
+            Decision::Apply(a.clone())
+        );
+        open_breaker(&mut state, &a, &policy, Duration::from_secs(3));
+        assert_eq!(
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::from_millis(3_200)
+            ),
+            Decision::Apply(b),
+            "the recovery starts a new episode and permits one switch"
         );
     }
     #[test]

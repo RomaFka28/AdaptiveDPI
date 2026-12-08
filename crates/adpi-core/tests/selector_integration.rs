@@ -1986,7 +1986,7 @@ fn passive_failover_updates_only_the_breaker_not_scores_or_the_global_breaker() 
 }
 
 #[test]
-fn passive_failover_rejects_a_half_open_candidate() {
+fn passive_failover_promotes_a_recovered_half_open_candidate() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let policy = SelectionPolicy {
         passive_failover: true,
@@ -2040,10 +2040,12 @@ fn passive_failover_rejects_a_half_open_candidate() {
         generate::http_get(generate::ALLOWED_HOST, 4),
         51_714,
     ));
+    // В пассивном режиме доменную пробу никто не выдаёт, поэтому
+    // восстановившийся кандидат — последний шанс избежать Direct.
     assert_eq!(
         controller.decide_at(&blocked, Some(&domain), Duration::from_secs(64)),
-        Decision::Direct,
-        "a half-open candidate is not promoted by passive failover"
+        Decision::Apply(candidate.clone()),
+        "a recovered half-open candidate is promoted as the last resort"
     );
     let state = controller.domain_state(&domain).expect("domain state");
     assert_eq!(
@@ -2051,11 +2053,11 @@ fn passive_failover_rejects_a_half_open_candidate() {
             .breaker(&candidate)
             .expect("candidate breaker")
             .state(),
-        CircuitBreaker::HalfOpen,
-        "the candidate cooled down, but without a probe token it must not be applied"
+        CircuitBreaker::Closed,
+        "the promotion records the recovery"
     );
-    assert_eq!(state.current(), Some(&current));
-    assert_eq!(state.switches(), 0);
+    assert_eq!(state.current(), Some(&candidate));
+    assert_eq!(state.switches(), 1);
     assert_eq!(
         state.probe_attempts(Duration::from_secs(64)),
         0,

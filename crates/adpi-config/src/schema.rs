@@ -67,9 +67,9 @@ pub struct ServiceConfig {
     pub limits: LimitsConfig,
     /// Passive self-tuning for allowlist rules.
     ///
-    /// A default section (passive failover on) is omitted from persisted
-    /// snapshots, so a rollback to a build without this section keeps parsing
-    /// and falls back to the previous opt-in behaviour.
+    /// The section is input-only and never written to a snapshot. An explicit
+    /// off is encoded in the legacy [limits] switch, so a rollback to a build
+    /// without this section keeps parsing and keeps the feature disabled.
     #[serde(default, skip_serializing)]
     pub learning: LearningConfig,
     /// Circuit breaker thresholds.

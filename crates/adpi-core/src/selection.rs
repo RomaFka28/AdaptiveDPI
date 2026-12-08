@@ -1224,7 +1224,7 @@ impl Selector {
             let decision = if adaptive {
                 state.choose_decision(candidates, &policy, now)
             } else {
-                state.stable_decision(candidates, &policy, ip, now)
+                state.stable_decision(candidates, &policy, ip, ip_blocked, now)
             };
             // Shadow-измерение идёт после настоящего решения и не меняет его:
             // would-switch описывает только failover из-за вердикта/breaker'а.
@@ -2296,11 +2296,11 @@ impl Controller for SelectorController {
         self.publish_selection_status(false);
     }
 
-    /// Передаёт бан вердикта в селектор для shadow-измерения.
+    /// Передаёт IP-вердикты адреса (TcpFailing, Intercepted) в селектор.
     ///
-    /// Адрес в структуру бана не входит: DomainState хранит баны по стратегии
-    /// домена, а не по endpoint'у. Время берётся из последнего решения
-    /// packet thread: у control-plane пути своего монотонного часа нет.
+    /// Вердикты глушат пассивную смену на этом адресе. Время берётся из
+    /// последнего решения packet thread: у control-plane пути своего
+    /// монотонного часа нет.
     fn note_ip_state(&mut self, ip: Ipv4Addr, tcp_failing: bool, intercepted: bool, now: Duration) {
         self.selector
             .lock()

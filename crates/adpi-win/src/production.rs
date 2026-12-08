@@ -1755,11 +1755,10 @@ pub fn build_runtime_policy(bundle: &ConfigBundle) -> Result<RuntimePolicy, Data
             // Only the passive path shortens the observed-handshake threshold:
             // with the flag off the pipeline keeps flow_ttl and its previous
             // Timeout timing unchanged.
-            handshake_outcome_timeout: effective_passive_failover(service)
-                .then(|| {
-                    Duration::from_secs(u64::from(service.limits.passive_failover_timeout_secs))
-                })
-                .map(|timeout| timeout.min(DEFAULT_FLOW_TTL)),
+            handshake_outcome_timeout: (!service.limits.auto_switch
+                && effective_passive_failover(service))
+            .then(|| Duration::from_secs(u64::from(service.limits.passive_failover_timeout_secs)))
+            .map(|timeout| timeout.min(DEFAULT_FLOW_TTL)),
             strategies: strategies.into(),
             // Both the startup pipeline and the hot-reload path consume only
             // policy.pipeline, so the opt-in settings must live here too. The
@@ -1805,9 +1804,9 @@ fn selection_policy(service: &ServiceConfig) -> SelectionPolicy {
             .limits
             .max_probes_per_domain_per_hour
             .min(MAX_PROBES_PER_DOMAIN_PER_HOUR),
-        // P4: passive failover is default for allowlist rules. An explicit
-        // legacy [limits] value still wins, so an operator who disabled it
-        // before the upgrade is not silently opted in.
+        // P4: passive failover is default for allowlist rules. Only an
+        // explicit legacy false wins (kill switch), so an operator who
+        // disabled it before the upgrade is not silently opted in.
         passive_failover: effective_passive_failover(service),
         breaker: BreakerConfig {
             failures: service.breaker.failures,
