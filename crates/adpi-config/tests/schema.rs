@@ -973,6 +973,21 @@ fn a_learning_kill_switch_survives_the_snapshot_and_wins_over_legacy_on() {
         "the kill switch is encoded in the legacy key"
     );
 }
+
+#[test]
+fn a_learning_only_kill_switch_is_normalized_when_parsing_sources() {
+    let service = format!("{SERVICE}\n[learning]\npassive_failover = false\n");
+    let bundle = bundle_with_service(&service);
+    assert!(
+        !bundle.service.learning.passive_failover,
+        "the source switch is parsed"
+    );
+    assert_eq!(
+        bundle.service.limits.passive_failover,
+        Some(false),
+        "parsing encodes the kill switch into the legacy key"
+    );
+}
 #[test]
 fn passive_failover_timeout_is_bounded() {
     for (value, accepted) in [(0_u32, false), (1, true), (120, true), (121, false)] {

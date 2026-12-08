@@ -632,8 +632,9 @@ impl DomainState {
             return None;
         }
         // Пассивная смена уже была в этом эпизоде: реальный путь её не
-        // выполнит, поэтому shadow не должен её обещать.
-        if verdict_block.is_none() && self.passive_episode_spent(now) {
+        // выполнит (неважно, из-за вердикта или breaker'а), поэтому shadow не
+        // должен её обещать.
+        if self.passive_episode_spent(now) {
             return None;
         }
         let candidate = candidates.iter().find(|candidate| {
@@ -929,8 +930,9 @@ impl DomainState {
     ///
     /// `policy.passive_failover` добавляет единственное исключение: пока
     /// breaker текущей стратегии открыт, домен переходит к следующему
-    /// кандидату в порядке конфигурации, чей breaker Closed (HalfOpen не
-    /// повышается). Это не адаптация: оценки, min_samples, hysteresis и
+    /// кандидату в порядке конфигурации, чей breaker Closed; если Closed нет,
+    /// последним шансом повышается HalfOpen с истёкшим cooldown (проба в
+    /// пассивном режиме не выдаётся). Это не адаптация: оценки, min_samples, hysteresis и
     /// dwell не участвуют. Сигнал отказа — серия handshake-отказов, уже
     /// записанная breaker'ом, а cooldown breaker'а и switch budget остаются
     /// естественным антифлапом. HalfOpen текущей стратегии не считается
@@ -1002,10 +1004,10 @@ impl DomainState {
     /// Порядок — конфигурационный, без сравнения оценок: пассивный failover не
     /// выбирает лучшего, а берёт первого действительно здорового. Breaker
     /// кандидата обновляется по времени явно: истёкший Open становится
-    /// HalfOpen, а истёкшая проба — снова Open. HalfOpen не выбирается, даже
-    /// если проба ещё не выдана: иначе несколько новых потоков применили бы
-    /// одну стратегию без single-flight и без бюджета проб. Пассивный путь не
-    /// повышает half-open кандидата и не расходует probe budget.
+    /// HalfOpen, а истёкшая проба — снова Open. HalfOpen-кандидат без
+    /// Closed-альтернативы повышается последним шансом: в пассивном режиме
+    /// пробу никто не выдаёт, иначе он остался бы недоступным навсегда, а
+    /// успех запишет только реальный трафик. Probe budget не расходуется.
     fn passive_failover_candidate(
         &mut self,
         candidates: &[StrategyId],
@@ -2038,6 +2040,88 @@ mod tests {
             ),
             Decision::Apply(b),
             "a real success starts a new episode and permits one switch"
+        );
+    }
+    #[test]
+    fn a_failed_promotion_does_not_switch_again_in_the_episode() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = SelectionPolicy {
+            passive_failover: true,
+            min_dwell: Duration::ZERO,
+            breaker: BreakerConfig {
+                cooldown: Duration::from_secs(1),
+                ..BreakerConfig::default()
+            },
+            ..SelectionPolicy::default()
+        };
+        let mut state = shadow_state(&candidates, policy);
+        open_breaker(&mut state, &b, &policy, Duration::ZERO);
+        open_breaker(&mut state, &a, &policy, Duration::from_millis(1_500));
+        assert_eq!(
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::from_secs(2)
+            ),
+            Decision::Apply(b.clone()),
+            "the recovered alternative is promoted as the last resort"
+        );
+        state.observe_breaker_only(&b, AttemptOutcome::Failure, Duration::from_millis(2_100));
+        assert_eq!(
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::from_millis(2_200)
+            ),
+            Decision::Direct,
+            "a failed promotion must not allow a second switch in the episode"
+        );
+    }
+
+    #[test]
+    fn a_spent_episode_hides_a_verdict_driven_shadow_switch() {
+        let a = StrategyId::new("a");
+        let b = StrategyId::new("b");
+        let candidates = [a.clone(), b.clone()];
+        let policy = passive_policy();
+        let mut state = shadow_state(&candidates, policy);
+        state.set_last_ip(Some(shadow_ip()));
+        open_breaker(&mut state, &a, &policy, Duration::ZERO);
+        assert_eq!(
+            state.stable_decision(
+                &candidates,
+                &policy,
+                Some(shadow_ip()),
+                false,
+                Duration::ZERO
+            ),
+            Decision::Apply(b.clone())
+        );
+        // Эпизод потрачен; бан b тоже есть, но реальная смена невозможна.
+        state.note_verdict_ban(
+            shadow_ip(),
+            &b,
+            "tls_failing",
+            Duration::from_secs(3_600),
+            Duration::from_secs(1),
+        );
+        assert!(
+            state
+                .would_switch(
+                    &candidates,
+                    &policy,
+                    Some(shadow_ip()),
+                    false,
+                    Duration::from_secs(2)
+                )
+                .is_none(),
+            "a spent episode blocks the projection even with a verdict ban"
         );
     }
     #[test]

@@ -2669,6 +2669,23 @@ mod tests {
         );
     }
     #[test]
+    fn the_passive_deadline_gate_works_in_both_directions() {
+        let mut controller = SelectorController::new(
+            SelectionPolicy {
+                passive_failover: true,
+                ..SelectionPolicy::default()
+            },
+            BTreeMap::new(),
+        );
+        controller.set_auto_switch(true);
+        assert!(!controller.passive_timeout_active());
+        controller.set_auto_switch(false);
+        assert!(
+            controller.passive_timeout_active(),
+            "turning adaptation off must restore the passive deadline"
+        );
+    }
+    #[test]
     fn an_ip_verdict_only_blocks_its_own_address_and_expires() {
         let mut selector = Selector::new(SelectionPolicy::default());
         let a = Ipv4Addr::new(198, 51, 100, 30);

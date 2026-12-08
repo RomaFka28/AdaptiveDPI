@@ -380,9 +380,10 @@ pub struct LimitsConfig {
     pub auto_switch: bool,
     /// Legacy passive-failover switch.
     ///
-    /// P4 moved the operator-facing switch to [learning]. When present this
-    /// value is authoritative (so an old explicit opt-out keeps working and a
-    /// snapshot rolls back), otherwise [learning] supplies the default.
+    /// P4 moved the operator-facing switch to [learning]. An explicit false
+    /// here is a kill switch that beats [learning] and is mirrored into
+    /// snapshots; an explicit true is only a legacy opt-in when [learning]
+    /// also leaves the feature on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passive_failover: Option<bool>,
     /// Upper bound, in seconds, for a passive-failover handshake outcome.

@@ -1323,7 +1323,14 @@ where
         // Сокращённый порог принадлежит пассивному пути. Администратор может
         // включить auto_switch во время работы, не пересобирая конфиг
         // pipeline, поэтому режим проверяется у controller'а на каждом чтении.
-        if !self.controller.passive_timeout_active() {
+        // Контроллер — чужой код на горячем пути: паника не должна
+        // разворачивать packet thread. Fail-safe выбор — длинный flow_ttl,
+        // чтобы сбой не превращал медленные реальные handshake в отказы.
+        let passive = catch_unwind(AssertUnwindSafe(|| {
+            self.controller.passive_timeout_active()
+        }))
+        .unwrap_or(false);
+        if !passive {
             return self.config.flow_ttl;
         }
         self.config
