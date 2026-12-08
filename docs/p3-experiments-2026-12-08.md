@@ -74,6 +74,12 @@ discord.com (именно там профиль fake активен); YouTube и
 | remote-auth-gateway.discord.gg | *.discord.gg | 5/5 | 403 |
 | i.ytimg.com (multidisorder-first) | — | 5/5 | 404 |
 
+Браузерная проверка финальной конфигурации (встроенный браузер OpenCode, не
+curl): x.com — заголовок «X. Главное происходит здесь», discord.com — «Discord
+— Чат группы, где всегда весело», www.youtube.com — «(378) YouTube»;
+страницы отрисовались, body 474/2106/2145 символов. Это закрывает оговорку
+про SChannel: обход работает не только для curl.
+
 ## YouTube
 
 | Вариант | www.youtube.com | i.ytimg.com |

@@ -80,6 +80,9 @@ x.com и discord/tls_multidisorder — отказ); на x.com и discord adapti
   TTL 3 (0/8). Модификаторы `rnd/dupsid/rndsni/tcp_md5/tcp_ts_up/ip_id_zero`
   выигрыша не дали.
 - YouTube остаётся на `tls_multidisorder`; `i.ytimg.com` — тоже.
+- Браузерная проверка финальной конфигурации: x.com, discord.com и
+  youtube.com открылись (заголовки и body страниц), то есть обход работает
+  не только для curl.
 - `PROFILE_VERSION` поднят 1 → 2: сохранённые ранги P2 от прежнего профиля
   становятся stale и не переносятся. Отказ рангов при первом запуске не
   логируется отдельно — это известное ограничение.
