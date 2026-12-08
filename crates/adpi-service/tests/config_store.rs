@@ -2051,3 +2051,33 @@ fn changing_auto_discovery_asks_for_a_restart() {
         "the pin thread expands auto from the startup snapshot: {warnings:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn changing_allowlist_domains_with_auto_asks_for_a_restart() {
+    let directory = TestDir::new("dns-pin-auto-domains");
+    let service = format!(
+        "{SERVICE}\n[dns_pin]\nenabled = true\nauto = true\nrefresh_seconds = 600\nverify = true\n"
+    );
+    let active = directory.sources_with_service("active", &service, INITIAL_DOMAINS);
+    let store = Arc::new(
+        FileConfigStore::open(active, Arc::new(SystemClock::new()))
+            .expect("open valid configuration store"),
+    );
+    let app = ServiceApp::new(None).with_config_store(Arc::clone(&store));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    // The pipeline applies new domains live, but the pin thread expanded its
+    // list from the startup snapshot: the operator must be told to restart.
+    let candidate = directory.sources_with_service("candidate", &service, APPLIED_DOMAINS);
+    let response = apply(&app, &candidate).expect("new domains apply");
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("dns_pin.restart_required")),
+        "auto expansion changes with the domains: {warnings:?}"
+    );
+}

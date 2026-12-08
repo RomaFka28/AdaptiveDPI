@@ -1154,18 +1154,31 @@ struct DnsPinSignature {
     refresh_seconds: u32,
     auto: bool,
     verify: bool,
+    /// Names auto expands to, sorted. Domains-only changes move this list
+    /// even when the section itself is untouched.
+    auto_hosts: Vec<String>,
 }
 
 impl DnsPinSignature {
-    fn of(service: &ServiceConfig) -> Self {
+    fn of(bundle: &ConfigBundle) -> Self {
+        let service = &bundle.service;
         let mut hosts = service.dns_pin.hosts.clone();
         hosts.sort_unstable();
+        let auto_hosts = if service.dns_pin.auto {
+            let mut names =
+                crate::dns_pin::effective_config(&service.dns_pin, &bundle.domains).hosts;
+            names.sort_unstable();
+            names
+        } else {
+            Vec::new()
+        };
         Self {
             enabled: service.dns_pin.enabled,
             hosts,
             refresh_seconds: service.dns_pin.refresh_seconds,
             auto: service.dns_pin.auto,
             verify: service.dns_pin.verify,
+            auto_hosts,
         }
     }
 }
@@ -1340,7 +1353,7 @@ impl ServiceApp {
         *lock(&self.started_dns_pin) = self
             .config_store
             .as_ref()
-            .map(|store| DnsPinSignature::of(&store.current().service));
+            .map(|store| DnsPinSignature::of(&store.current()));
         if let Some(old) = old {
             old.status.close();
         }
@@ -2133,7 +2146,7 @@ impl App for ServiceApp {
                 let restart_required = lock(&self.opened_capture)
                     .as_ref()
                     .is_some_and(|opened| *opened != candidate_capture);
-                let candidate_dns_pin = DnsPinSignature::of(&candidate.service);
+                let candidate_dns_pin = DnsPinSignature::of(&candidate);
                 let dns_pin_restart_required = lock(&self.started_dns_pin)
                     .as_ref()
                     .is_some_and(|started| *started != candidate_dns_pin);

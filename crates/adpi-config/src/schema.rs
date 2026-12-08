@@ -321,7 +321,7 @@ pub struct DnsPinConfig {
     /// Off by default: automatic discovery is only safe together with the
     /// certificate probe, because a DoH answer that differs from the system one
     /// is not proof by itself that the address serves the name.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub auto: bool,
     /// Whether a written pin is proven by an HTTPS request to the name.
     ///

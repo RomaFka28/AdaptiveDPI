@@ -249,6 +249,18 @@ pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinCo
     if !config.auto {
         return effective;
     }
+    // An exact exclude rule or an exact exclusion on an allow rule keeps the
+    // domain direct; pinning it would contradict the policy. Wildcard
+    // exclusions cannot be evaluated without a concrete name and are ignored.
+    let excluded = |name: &str| {
+        rules.iter().any(|rule| {
+            (rule.action == RuleAction::Exclude && rule.pattern.eq_ignore_ascii_case(name))
+                || rule
+                    .exclusions
+                    .iter()
+                    .any(|pattern| pattern.eq_ignore_ascii_case(name))
+        })
+    };
     for rule in rules {
         if effective.hosts.len() >= DNS_PIN_MAX_HOSTS {
             break;
@@ -257,6 +269,9 @@ pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinCo
             continue;
         }
         if rule.pattern.starts_with("*.") || rule.pattern.contains('/') {
+            continue;
+        }
+        if excluded(&rule.pattern) {
             continue;
         }
         if effective
@@ -268,6 +283,9 @@ pub fn effective_config(config: &DnsPinConfig, rules: &[DomainRule]) -> DnsPinCo
         }
         effective.hosts.push(rule.pattern.clone());
     }
+    // Explicit names are validated by the caller, but a direct caller may
+    // pass more than the limit; the contract is a bounded result.
+    effective.hosts.truncate(DNS_PIN_MAX_HOSTS);
     effective
 }
 
@@ -1060,6 +1078,54 @@ mod tests {
             effective_config(&config, &rules).hosts.len(),
             DNS_PIN_MAX_HOSTS,
             "the combined list stays within the limit"
+        );
+    }
+    #[test]
+    fn auto_skips_excluded_names_and_bounds_a_long_explicit_list() {
+        let rule = |pattern: &str, action: RuleAction, exclusions: Vec<&str>| DomainRule {
+            pattern: pattern.to_owned(),
+            action,
+            strategy_candidates: Vec::new(),
+            exclusions: exclusions.into_iter().map(str::to_owned).collect(),
+        };
+        let rules = vec![
+            rule("excluded-rule.example", RuleAction::Exclude, Vec::new()),
+            rule("blocked.example", RuleAction::Allow, Vec::new()),
+            rule("blocked.example", RuleAction::Exclude, Vec::new()),
+            rule("self.example", RuleAction::Allow, vec!["self.example"]),
+            rule("open.example", RuleAction::Allow, Vec::new()),
+        ];
+        let mut hosts: Vec<String> = (0..DNS_PIN_MAX_HOSTS + 2)
+            .map(|index| format!("explicit{index}.example"))
+            .collect();
+        hosts.insert(0, "Open.Example".to_owned());
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts,
+            refresh_seconds: 0,
+            auto: true,
+            verify: true,
+        };
+        let effective = effective_config(&config, &rules);
+        assert_eq!(
+            effective.hosts.len(),
+            DNS_PIN_MAX_HOSTS,
+            "even a long explicit list is bounded"
+        );
+        assert!(
+            !effective
+                .hosts
+                .iter()
+                .any(|host| host.eq_ignore_ascii_case("open.example") && host != "Open.Example"),
+            "the case-insensitive duplicate is not added: {:?}",
+            effective.hosts
+        );
+        assert!(
+            !effective.hosts.iter().any(|host| host == "blocked.example"
+                || host == "self.example"
+                || host == "excluded-rule.example"),
+            "excluded names are not pinned: {:?}",
+            effective.hosts
         );
     }
     #[test]

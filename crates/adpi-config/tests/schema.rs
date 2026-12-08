@@ -2363,6 +2363,17 @@ fn auto_discovery_requires_verification_and_is_parsed() {
     );
 }
 #[test]
+fn a_disabled_auto_flag_is_not_serialized() {
+    let mut config = adpi_config::ServiceConfig::default();
+    config.dns_pin.enabled = true;
+    config.dns_pin.hosts = vec!["yt3.ggpht.com".to_owned()];
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(!text.contains("auto ="), "auto stays out when off: {text}");
+    config.dns_pin.auto = true;
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(text.contains("auto = true"), "{text}");
+}
+#[test]
 fn dns_pin_requires_hosts_and_plain_names() {
     let valid = format!("{SERVICE}\n[dns_pin]\nenabled = true\nhosts = [\"yt3.ggpht.com\"]\n");
     validate_bundle(&bundle_with_service(&valid)).expect("dns pin config must validate");
