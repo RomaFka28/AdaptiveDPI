@@ -238,6 +238,7 @@ struct FakeHost {
     preflight_failure: Arc<Mutex<Option<ServiceControlError>>>,
     prepare_failure: Arc<Mutex<Option<ServiceControlError>>>,
     detach_saw_install_files: Arc<Mutex<Option<bool>>>,
+    data_extras: &'static [&'static str],
 }
 
 const TEST_USER_SID: &str = "S-1-5-21-1111-2222-3333-1001";
@@ -258,7 +259,13 @@ impl FakeHost {
             preflight_failure: Arc::new(Mutex::new(None)),
             prepare_failure: Arc::new(Mutex::new(None)),
             detach_saw_install_files: Arc::new(Mutex::new(None)),
+            data_extras: &[],
         }
+    }
+
+    fn with_data_extras(mut self, extras: &'static [&'static str]) -> Self {
+        self.data_extras = extras;
+        self
     }
 
     /// Whether the service binary was still present when the driver detach
@@ -373,6 +380,10 @@ impl InstallerHost for FakeHost {
             return Err(ServiceControlError::Io("fake install root failure".into()));
         }
         std::fs::create_dir(path).map_err(|error| ServiceControlError::Io(error.to_string()))
+    }
+
+    fn data_root_extra_entries(&self) -> &'static [&'static str] {
+        self.data_extras
     }
 
     fn prepare_data_root(&self, path: &Path) -> Result<(), ServiceControlError> {
@@ -1437,12 +1448,35 @@ fn uninstall_removes_stranded_atomic_temporaries() {
 }
 
 #[test]
+fn uninstall_removes_the_driver_record_temporary() {
+    let fixture = Fixture::new("uninstall-driver-temp");
+    let host = FakeHost::new(true, ServiceState::NotInstalled)
+        .with_data_extras(adpi_win::installer::windivert_data_root_file_names());
+    install_ok(&fixture, &host);
+    std::fs::write(fixture.data_root().join("windivert.json.tmp"), b"{}")
+        .expect("payload temporary is written");
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("a temporary of the payload record does not block uninstall");
+
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
 fn uninstall_rejects_temporary_lookalikes() {
     let fixture = Fixture::new("uninstall-lookalike");
     let host = FakeHost::new(true, ServiceState::NotInstalled);
     install_ok(&fixture, &host);
     let lookalike = fixture.data_root().join("learned-state.json.bak");
-    std::fs::write(&lookalike, b"not ours").expect("lookalike is written");
+    for name in [
+        "learned-state.json.bak",
+        "install.jsonx.tmp",
+        "owner.sidx.tmp-1",
+    ] {
+        std::fs::write(fixture.data_root().join(name), b"not ours").expect("lookalike is written");
+    }
 
     let error = Installer::new(&host)
         .uninstall(&fixture.options())

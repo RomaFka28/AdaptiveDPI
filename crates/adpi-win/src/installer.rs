@@ -831,7 +831,17 @@ impl<'a> Installer<'a> {
         // A crash between create_new and rename leaves an atomic-write
         // temporary behind. It is product garbage, not foreign data, and
         // leaving it would block every later uninstall at verification.
-        remove_owned_temporaries(&data_root, &data_root_files())?;
+        // The optional payload owns extra names in the data root (the driver
+        // record), so its temporaries must be swept with the same list that
+        // verification accepted.
+        let mut owned: Vec<String> = data_root_files();
+        owned.extend(
+            self.host
+                .data_root_extra_entries()
+                .iter()
+                .map(|name| (*name).to_owned()),
+        );
+        remove_owned_temporaries(&data_root, &owned)?;
         let logs = data_root.join(LOG_DIRECTORY);
         let log_names = log_file_names();
         for name in &log_names {
@@ -1450,12 +1460,7 @@ fn is_owned_entry(name: &str, allowed: &[&str]) -> bool {
         [name, name.strip_prefix('.').unwrap_or(name)]
             .into_iter()
             .any(|candidate| {
-                strip_prefix_ignore_ascii_case(candidate, owned).is_some_and(|rest| {
-                    rest == ".tmp"
-                        || rest.starts_with(".tmp-")
-                        || (rest.starts_with('.') && rest.ends_with(".tmp"))
-                        || rest.starts_with(".old.")
-                })
+                strip_prefix_ignore_ascii_case(candidate, owned).is_some_and(is_temporary_suffix)
             })
     })
 }
@@ -1466,6 +1471,40 @@ fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a
     }
     let (head, tail) = text.split_at(prefix.len());
     head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+/// Accepts only the exact shapes the product's writers leave behind.
+///
+/// `<name>.tmp` is the driver record publish, `<name>.tmp-<pid>` the owner
+/// SID, `.<name>.<pid>.<stamp>.<seq>.tmp` the atomic file publish, and
+/// `<name>.old.<nonce>` the log rotation backup. The numeric and nonce parts
+/// are checked so that a lookalike such as `<name>.backup.2026.1.tmp` stays
+/// foreign.
+fn is_temporary_suffix(rest: &str) -> bool {
+    if rest == ".tmp" {
+        return true;
+    }
+    if let Some(pid) = rest.strip_prefix(".tmp-") {
+        return is_digits(pid);
+    }
+    if let Some(nonce) = rest.strip_prefix(".old.") {
+        return !nonce.is_empty()
+            && nonce
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-');
+    }
+    let Some(body) = rest
+        .strip_prefix('.')
+        .and_then(|tail| tail.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = body.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|part| is_digits(part))
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|character| character.is_ascii_digit())
 }
 
 /// Removes stranded temporaries that belong to `owned` names.
@@ -2093,6 +2132,33 @@ mod tests {
         assert_eq!(driver.calls(), vec!["image_path", "query", "stop", "query"]);
     }
 
+    #[test]
+    fn only_the_writer_temporary_shapes_are_owned() {
+        let owned = ["active.toml", "owner.sid", "adaptivedpi.log.1"];
+        for name in [
+            "active.toml",
+            "ACTIVE.TOML",
+            ".active.toml.4242.1700000000.7.tmp",
+            "active.toml.tmp-4242",
+            "owner.sid.tmp-4242",
+            "adaptivedpi.log.1.old.4242-18f2c3a1-0",
+        ] {
+            assert!(is_owned_entry(name, &owned), "{name} is a writer temporary");
+        }
+        for name in [
+            "active.toml.bak",
+            "install.jsonx.tmp",
+            "owner.sidx.tmp-1",
+            "active.toml.backup.2026.1.tmp",
+            "active.toml.tmp-x",
+            "adaptivedpi.log.1.old.",
+            "..active.toml",
+            "active.toml.1.2.tmp",
+            "активный.toml.tmp-1",
+        ] {
+            assert!(!is_owned_entry(name, &owned), "{name} must stay foreign");
+        }
+    }
     #[test]
     fn a_driver_marked_absent_after_the_stop_is_success() {
         let mut driver = FakeDriver::new(
