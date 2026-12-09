@@ -523,7 +523,11 @@ fn validate_dns_pin(service: &crate::schema::ServiceConfig, issues: &mut Vec<Val
         }
     }
     for host in &pin.hosts {
-        if pin.static_hosts.contains_key(host) {
+        if pin
+            .static_hosts
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case(host))
+        {
             push(
                 issues,
                 ValidationCode::InvalidDnsPin,

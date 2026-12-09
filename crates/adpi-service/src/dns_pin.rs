@@ -150,7 +150,11 @@ fn apply_at(
     let mut failed = 0;
     if config.enabled {
         for host in &config.hosts {
-            if config.static_hosts.contains_key(host) {
+            if config
+                .static_hosts
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case(host))
+            {
                 // Validation rejects the overlap; a direct caller still gets
                 // the explicit mapping only, never two lines for one name.
                 continue;
@@ -1525,6 +1529,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn auto_never_adds_a_statically_mapped_name() {
+        let rule = |pattern: &str| DomainRule {
+            pattern: pattern.to_owned(),
+            action: RuleAction::Allow,
+            strategy_candidates: Vec::new(),
+            exclusions: Vec::new(),
+        };
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            auto: true,
+            static_hosts: std::collections::BTreeMap::from([(
+                "h0.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 1),
+            )]),
+            verify: true,
+        };
+        let effective = effective_config(&config, &[rule("h0.example"), rule("h1.example")]);
+        assert_eq!(
+            effective.hosts,
+            vec!["h1.example".to_owned()],
+            "the static name keeps room and is not duplicated"
+        );
+    }
+
+    #[test]
+    fn a_partial_probe_can_mix_doh_and_static_names() {
+        let (dir, path) = temp_hosts("static-mixed", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["doh.example".to_owned()],
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([(
+                "static.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 50),
+            )]),
+            verify: true,
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| {
+                Ok(vec![HostPin::new(
+                    "doh.example",
+                    Ipv4Addr::new(192, 0, 2, 10),
+                )
+                .unwrap()])
+            },
+            &|host| host == "doh.example",
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.pinned, 1);
+        assert_eq!(outcome.failed, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("192.0.2.10 doh.example"), "{text}");
+        assert!(!text.contains("static.example"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_static_only_block_is_idempotent() {
+        let (dir, path) = temp_hosts("static-idempotent", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([(
+                "proxy.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 50),
+            )]),
+            verify: false,
+        };
+        let verifier = &|_: &str| true;
+        let first = apply_at(&config, &path, &|_, _| Ok(Vec::new()), verifier, &|| false).unwrap();
+        assert!(first.changed);
+        let second = apply_at(&config, &path, &|_, _| Ok(Vec::new()), verifier, &|| false).unwrap();
+        assert!(
+            !second.changed,
+            "an unchanged static block is not rewritten"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
     #[test]
     fn a_failed_pass_retries_twice_before_giving_up() {
         let mut schedule = PassSchedule::new(0);

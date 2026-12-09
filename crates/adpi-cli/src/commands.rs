@@ -1509,6 +1509,14 @@ mod render_tests {
     }
 
     #[test]
+    fn status_text_omits_the_static_line_for_an_empty_map() {
+        let value = json!({"dns_pin": {"enabled": true, "mode": "one_shot", "static_hosts": {}}});
+        let mut text = String::new();
+        render_status(&value, &mut text);
+        assert!(!text.contains("dns_pin_static"), "{text}");
+    }
+
+    #[test]
     fn status_text_is_silent_without_the_pin_section() {
         let value = json!({"service": "AdaptiveDPI", "state": "running"});
         let mut text = String::new();
