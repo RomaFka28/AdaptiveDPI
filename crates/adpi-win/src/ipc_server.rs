@@ -1547,7 +1547,15 @@ fn write_all(
     timeout: Duration,
     poll: Duration,
 ) -> Result<(), IpcServerError> {
+    // One absolute budget for the whole frame: a peer that reads a byte at
+    // a time must not refresh the timeout on every partial write.
+    let deadline = Instant::now() + timeout;
     while !bytes.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(IpcServerError::Timeout {
+                operation: "WriteFile",
+            });
+        }
         let mut overlapped = OVERLAPPED::default();
         let mut written = 0u32;
         // SAFETY: bytes указывает на валидный срез; handle — открытый pipe.
@@ -1573,7 +1581,7 @@ fn write_all(
             wait_overlapped(
                 handle,
                 &mut overlapped,
-                Some(Instant::now() + timeout),
+                Some(deadline),
                 None,
                 poll,
                 "WriteFile",
