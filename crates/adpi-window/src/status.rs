@@ -556,6 +556,13 @@ mod tests {
             serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
         malformed["fatal"] = serde_json::json!("yes");
         assert!(parse_status_document(&malformed.to_string()).is_err());
+
+        // Older documents have no fatal field at all and stay ready.
+        let mut absent: serde_json::Value =
+            serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
+        absent.as_object_mut().expect("object").remove("fatal");
+        let absent = parse_status_document(&absent.to_string()).expect("parse without fatal");
+        assert!(absent.is_ready());
     }
 
     #[test]
