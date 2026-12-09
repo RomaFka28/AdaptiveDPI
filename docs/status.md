@@ -507,7 +507,8 @@ P-256 verifier. Репозиторий приватный, поэтому update
 - `docs/spec.md` — спецификация продукта и контрактов.
 - `docs/decisions.md` — журнал решений (ADR-уровень).
 - `docs/adr/0001-windivert-binding.md` — ADR по биндингу WinDivert.
-- `docs/security-review.md` — безопасность, fail-open, supply chain, gates.
+- `docs/security-review.md` — исторический аудит безопасности (2026-11-29), не поддерживается; текущее состояние — этот файл.
+- `PROGRESS.md` — исторический журнал состояния (2026-12-05), не поддерживается; текущее состояние — этот файл.
 - `docs/rollback.md`, `docs/config-recovery.md` — откат и восстановление.
 - `docs/backlog.md` — что закрыто, что осталось, что вне рамок.
 - `docs/release-notes.md`, `docs/release-checklist.md` — релиз.
