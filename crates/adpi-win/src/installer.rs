@@ -732,9 +732,10 @@ impl<'a> Installer<'a> {
         let running_image = std::env::current_exe().ok();
         ensure_uninstall_not_from_install_root(&install_root, running_image.as_deref())?;
         // A live updater owns this root. Deleting its payload and lock under it
-        // would let two writers replace the installation at once, so a held
-        // lock refuses here; a stale lock file is still removed below.
-        ensure_no_active_updater(&install_root)?;
+        // would let two writers replace the installation at once, so a live
+        // lock refuses here; a stale one is replaced by our own claim, which
+        // also keeps a new updater out for the rest of the removal.
+        claim_install_root_for_uninstall(&install_root)?;
         self.host
             .reap_stale_staging(&data_root, &options.program_data_dir)?;
         if path_is_absent(&install_root)?
@@ -1531,25 +1532,79 @@ fn verify_data_root_removable(
     Ok(())
 }
 
-/// Refuses to uninstall while an updater holds the install-root lock.
+/// Claims the install-root lock for the uninstall, refusing a live updater.
 ///
-/// The updater keeps the lock open for the whole maintenance/install/commit
-/// sequence. An exclusive open (no sharing) succeeds only when nobody holds
-/// it, so a stale lock file left by a crash does not block removal.
+/// The updater keeps the lock for the whole maintenance/install/commit
+/// sequence by the file's existence and records its pid. A live pid refuses;
+/// a stale lock left by a crash is replaced by our own claim, so a new updater
+/// cannot start in the middle of the removal.
 #[cfg(windows)]
-fn ensure_no_active_updater(install_root: &Path) -> Result<(), ServiceControlError> {
-    use std::os::windows::fs::OpenOptionsExt;
+fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceControlError> {
     let path = install_root.join(UPDATE_LOCK_FILE);
-    match fs::OpenOptions::new().read(true).share_mode(0).open(&path) {
-        Ok(guard) => {
-            drop(guard);
-            Ok(())
+    // The updater owns the lock by the file's existence (create_new, then the
+    // handle is dropped), so an exclusive open proves nothing. The pid inside
+    // decides whether the lock is live. A stale lock is replaced by our own
+    // claim, created with create_new: an updater that starts after this point
+    // fails closed instead of racing the removal.
+    loop {
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let holder = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("pid="))
+                    .and_then(|value| value.trim().parse::<u32>().ok());
+                if let Some(pid) = holder {
+                    if pid != 0 && crate::installer_windows::process_is_alive(pid) {
+                        return Err(ServiceControlError::Io(format!(
+                            "{} is held by updater pid {pid}; finish or stop the update first",
+                            path.display()
+                        )));
+                    }
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(ServiceControlError::Io(format!(
+                            "{} cannot be removed: {error}",
+                            path.display()
+                        )))
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ServiceControlError::Io(format!(
+                    "{} cannot be read: {error}",
+                    path.display()
+                )))
+            }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(ServiceControlError::Io(format!(
-            "{} is held by an updater: {error}; finish or stop the update first",
-            path.display()
-        ))),
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let note = format!("pid={}\n", std::process::id());
+                let written = std::io::Write::write_all(&mut file, note.as_bytes())
+                    .and_then(|()| file.sync_all());
+                return written.map_err(|error| {
+                    ServiceControlError::Io(format!(
+                        "{} cannot be written: {error}",
+                        path.display()
+                    ))
+                });
+            }
+            // An updater won the race; loop and judge its pid.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(ServiceControlError::Io(format!(
+                    "{} cannot be created: {error}",
+                    path.display()
+                )))
+            }
+        }
     }
 }
 

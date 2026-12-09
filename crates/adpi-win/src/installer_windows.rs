@@ -115,6 +115,7 @@ pub use security::{
     DATA_ROOT_SDDL_TRUSTED, INSTALL_ROOT_SDDL,
 };
 
+pub(crate) use staging::process_is_alive;
 #[cfg(debug_assertions)]
 pub use staging::{
     cleanup_empty_directory_for_test, cleanup_staging_with_hook_for_test,

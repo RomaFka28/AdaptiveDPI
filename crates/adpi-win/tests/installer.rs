@@ -2133,30 +2133,34 @@ fn uninstall_removes_updater_leftovers_in_the_install_root() {
 #[cfg(windows)]
 #[test]
 fn uninstall_refuses_while_an_updater_holds_the_lock() {
-    use std::os::windows::fs::OpenOptionsExt;
-
     let fixture = Fixture::new("uninstall-updater-locked");
     let host = FakeHost::new(true, ServiceState::NotInstalled);
     install_ok(&fixture, &host);
+    host.clear_calls();
     let lock_path = fixture.install_root().join(".update.lock");
-    std::fs::write(&lock_path, b"held").expect("lock file is written");
-    let held = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(&lock_path)
-        .expect("the test holds the lock");
+    // The real updater owns the lock by the file's existence and records its
+    // pid; it keeps no open handle.
+    std::fs::write(&lock_path, format!("pid={}\n", std::process::id()))
+        .expect("lock file is written");
 
     let error = Installer::new(&host)
         .uninstall(&fixture.options())
-        .expect_err("a held updater lock refuses");
+        .expect_err("a live updater lock refuses");
 
     assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
     assert!(fixture.install_root().exists(), "nothing is removed");
+    assert!(fixture.data_root().exists(), "the record survives");
+    let calls = host.calls();
+    assert!(
+        !calls.iter().any(|call| call == "stop" || call == "delete"),
+        "no service mutation before the refusal: {calls:?}"
+    );
 
-    drop(held);
+    // A lock left by a crash names no live process and must not block.
+    std::fs::write(&lock_path, b"pid=not-a-pid\n").expect("stale lock is written");
     Installer::new(&host)
         .uninstall(&fixture.options())
-        .expect("a released lock does not block");
+        .expect("a stale lock does not block");
     assert!(!fixture.install_root().exists());
 }
 

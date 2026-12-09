@@ -525,6 +525,11 @@ fn stage_creator_is_alive(name: &str) -> bool {
     if pid == 0 {
         return true;
     }
+    process_is_alive(pid)
+}
+
+/// True when a process with this pid exists (or access cannot prove otherwise).
+pub(crate) fn process_is_alive(pid: u32) -> bool {
     // SAFETY: OpenProcess is called with a documented access mask and pid.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if !handle.is_null() {
