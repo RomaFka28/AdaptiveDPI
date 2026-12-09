@@ -13,7 +13,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use windows_service::service::{Service, ServiceAccess};
@@ -179,6 +179,21 @@ fn open_service(access: ServiceAccess) -> Result<Service, ServiceControlError> {
         .map_err(map_scm_error)
 }
 
+/// Configured image path of the AdaptiveDPI service, read from the SCM.
+///
+/// This is the authoritative path of the server binary: environment variables
+/// and the pipe name itself prove nothing about which process serves the pipe.
+///
+/// # Errors
+///
+/// [ServiceControlError::NotFound] when the service is not installed, or the
+/// usual SCM error for a rejected query.
+pub fn service_image_path() -> Result<PathBuf, ServiceControlError> {
+    open_service(ServiceAccess::QUERY_CONFIG)?
+        .query_config()
+        .map(|config| config.executable_path)
+        .map_err(map_scm_error)
+}
 /// Отсутствие службы — наблюдаемое `NotFound`; прочие ошибки WinAPI остаются
 /// `Scm`, причём числовой код и текст источника сохраняются в сообщении:
 /// `windows-service` печатает для `Winapi` только общее «IO error in winapi

@@ -23,6 +23,7 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -56,12 +57,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IMPERSONATION,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+    GetNamedPipeServerSessionId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
+    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -179,6 +182,8 @@ pub enum IpcServerError {
     },
     /// Владелец или DACL подключённого канала не совпал с ожидаемым.
     DaclMismatch(String),
+    /// Процесс-сервер канала не тот, которому клиент доверяет.
+    ServerProcess(String),
     /// Явный SID владельца не является пользовательским аккаунтом.
     NotUserSid(String),
 }
@@ -247,6 +252,7 @@ impl fmt::Display for IpcServerError {
                 "pipe name {name} is already occupied (Win32 error {code}); another process or user owns it"
             ),
             Self::DaclMismatch(message) => write!(f, "pipe security mismatch: {message}"),
+            Self::ServerProcess(message) => write!(f, "pipe server process mismatch: {message}"),
             Self::NotUserSid(sid) => {
                 write!(f, "owner SID {sid} is not a user account; group SIDs cannot own the user pipe")
             }
@@ -840,6 +846,17 @@ impl WindowsPipeClient {
         Ok(client)
     }
 
+    /// Verifies the connected server process against the expected image.
+    ///
+    /// See [verify_server_process] for why the pipe owner and DACL alone do
+    /// not identify the server.
+    pub fn verify_server_process(
+        &self,
+        expected_image: &Path,
+        require_session_zero: bool,
+    ) -> Result<u32, IpcServerError> {
+        verify_server_process(self.raw()?, expected_image, require_session_zero)
+    }
     /// Задаёт таймауты чтения и записи клиента.
     pub fn set_timeouts(&mut self, read: Duration, write: Duration) {
         self.read_timeout = read;
@@ -1163,6 +1180,104 @@ fn verify_pipe_security(handle: HANDLE, acl: &PipeAcl) -> Result<PipeDacl, IpcSe
     let dacl = read_dacl(handle)?;
     verify_pipe_dacl(&dacl, acl)?;
     Ok(dacl)
+}
+
+/// Owned process handle for the server-process check.
+struct ProcessGuard(HANDLE);
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from OpenProcess and is closed exactly once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Verifies that the connected pipe server is the process the caller trusts.
+///
+/// A pipe name is not proof of identity: a process of the same user can create
+/// another instance of the canonical name with the same DACL and answer the
+/// client. The caller passes the image path taken from the service
+/// configuration (never from the environment) and whether the server must run
+/// in session 0 like a service. Returns the verified server pid.
+///
+/// # Errors
+///
+/// [IpcServerError::ServerProcess] when the server runs in another session or
+/// its image differs from the expected one, and a Win32 error when the server
+/// process cannot be inspected.
+fn verify_server_process(
+    handle: HANDLE,
+    expected_image: &Path,
+    require_session_zero: bool,
+) -> Result<u32, IpcServerError> {
+    let mut pid = 0u32;
+    // SAFETY: the handle is a connected pipe and the output is a valid u32.
+    if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } == 0 {
+        return Err(IpcServerError::win32("GetNamedPipeServerProcessId"));
+    }
+    if pid == 0 {
+        return Err(IpcServerError::ServerProcess(
+            "the pipe server has no process id".to_owned(),
+        ));
+    }
+    let mut session = 0u32;
+    // SAFETY: the handle is a connected pipe and the output is a valid u32.
+    // The server's session is read from the pipe itself, so no process handle
+    // is needed and a non-elevated client can still check it.
+    if unsafe { GetNamedPipeServerSessionId(handle, &mut session) } == 0 {
+        return Err(IpcServerError::win32("GetNamedPipeServerSessionId"));
+    }
+    if require_session_zero && session != 0 {
+        return Err(IpcServerError::ServerProcess(format!(
+            "pipe server pid {pid} runs in session {session}, not the service session 0"
+        )));
+    }
+    // SAFETY: OpenProcess takes a documented access mask and the pid just read.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        // A normal user cannot open a LocalSystem service process. Session 0
+        // already excludes every same-user squatter (it lives in the user
+        // session), so an access denial keeps that guarantee instead of
+        // breaking status. Without the session requirement nothing is proven.
+        // SAFETY: GetLastError takes no arguments.
+        let code = unsafe { GetLastError() };
+        if require_session_zero && code == ERROR_ACCESS_DENIED {
+            return Ok(pid);
+        }
+        return Err(IpcServerError::Win32 {
+            operation: "OpenProcess",
+            code,
+        });
+    }
+    let process = ProcessGuard(process);
+    let mut buffer = [0u16; 512];
+    let mut length = buffer.len() as u32;
+    // SAFETY: the process handle is live with query access and the buffer is
+    // valid for the declared length.
+    if unsafe { QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
+        return Err(IpcServerError::win32("QueryFullProcessImageNameW"));
+    }
+    let image = String::from_utf16_lossy(&buffer[..length as usize]);
+    let observed = Path::new(&image);
+    if !same_image_path(observed, expected_image) {
+        return Err(IpcServerError::ServerProcess(format!(
+            "pipe server pid {pid} runs {} but the trusted image is {}",
+            observed.display(),
+            expected_image.display()
+        )));
+    }
+    Ok(pid)
+}
+
+/// Compares two image paths the way Windows does: through their canonical form
+/// when both exist, and case-insensitively.
+fn same_image_path(left: &Path, right: &Path) -> bool {
+    fn canonical(path: &Path) -> std::path::PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+    canonical(left)
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&canonical(right).to_string_lossy())
 }
 
 /// Проверяет объектный owner и точный DACL канала против политики владельца.

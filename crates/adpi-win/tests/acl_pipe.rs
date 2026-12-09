@@ -110,6 +110,29 @@ fn client_verifies_the_connected_pipe_owner_and_dacl() {
 }
 
 #[test]
+fn client_pins_the_server_process_image() {
+    let name = unique_name("server-process");
+    let _server = PipeServer::bind_with_name(&name, acl(), DEFAULT_MAX_INSTANCES)
+        .expect("pipe instance is created");
+    let client = WindowsPipeClient::connect_name(&name).expect("client connects");
+
+    let image = std::env::current_exe().expect("test image");
+    let pid = client
+        .verify_server_process(&image, false)
+        .expect("the test process is the server");
+    assert_eq!(pid, std::process::id());
+
+    let foreign = image.with_file_name("not-the-server.exe");
+    let error = client
+        .verify_server_process(&foreign, false)
+        .expect_err("a different image is rejected");
+    assert!(
+        matches!(error, IpcServerError::ServerProcess(_)),
+        "expected a server-process mismatch, got {error:?}"
+    );
+}
+
+#[test]
 fn explicit_owner_sids_must_be_user_accounts() {
     let sid = current_user_sid().expect("current user SID");
     validate_owner_is_user_sid(&sid).expect("the test account resolves to a user");
