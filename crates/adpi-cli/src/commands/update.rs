@@ -1262,6 +1262,36 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_in_another_version_backup_is_still_pending() {
+        let root = temp_dir("pending-other-version");
+        // The record still names the old version: the marker sits under the
+        // target backup of the attempt that failed before install.json moved.
+        seed_installed(&root, "0.1.0");
+        let backup = root.join(UPDATE_BACKUP_DIR).join(VERSION);
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join(".rollback-pending"), b"pending").unwrap();
+
+        let error = run_update(
+            &options(&root, false),
+            FakeTransport {
+                routes: routes(false),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, UpdateError::PendingRollback { version, .. } if *version == ReleaseVersion::new(0, 2, 0)),
+            "unexpected error: {error}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_leftover_backup_without_a_marker_does_not_block() {
         let root = temp_dir("leftover-backup");
         seed_installed(&root, VERSION);

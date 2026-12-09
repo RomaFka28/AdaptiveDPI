@@ -1877,12 +1877,12 @@ impl InstallRoot {
         }
     }
 
-    /// Refuses a recorded version whose rollback backup is still pending.
+    /// Refuses to update while a rollback marker is pending.
     ///
-    /// A backup directory named after the recorded version means the last
-    /// attempt neither committed nor restored: install.json may already name
-    /// the target while the root still mixes both versions. Answering "up to
-    /// date" for that state would hide the mixed root forever.
+    /// A marker inside a backup means the last attempt neither committed nor
+    /// restored: the root may mix versions and answering "up to date" would
+    /// hide that forever. A leftover backup without a marker is harmless and
+    /// pruned by the next run.
     pub fn ensure_no_pending_rollback(&self) -> Result<(), UpdateError> {
         let root = self.root.join(UPDATE_BACKUP_DIR);
         let entries = match fs::read_dir(&root) {
@@ -1896,21 +1896,38 @@ impl InstallRoot {
         for entry in entries {
             let entry = entry.map_err(|error| io_error(&root, error))?;
             let backup = entry.path();
-            if !backup.is_dir() || !backup.join(ROLLBACK_PENDING_MARKER).is_file() {
-                continue;
+            match fs::symlink_metadata(&backup) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(&backup, error)),
+            }
+            let marker = backup.join(ROLLBACK_PENDING_MARKER);
+            match fs::symlink_metadata(&marker) {
+                Ok(metadata) if metadata.is_file() => {}
+                // A marker that is not a regular file is still a marker: fail
+                // closed rather than delete a root through it.
+                Ok(_) => {
+                    return Err(UpdateError::Host(format!(
+                        "{} exists but is not a regular file; inspect it manually",
+                        marker.display()
+                    )))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error(&marker, error)),
             }
             let name = entry.file_name();
-            let version = ReleaseVersion::parse(&name.to_string_lossy())
-                .ok()
-                .or_else(|| {
-                    self.installed_state()
-                        .ok()
-                        .flatten()
-                        .map(|state| state.version)
-                });
-            if let Some(version) = version {
-                return Err(UpdateError::PendingRollback { version, backup });
-            }
+            let version = ReleaseVersion::parse(&name.to_string_lossy()).ok();
+            // Never fail open on a marked backup: without a version the
+            // restore command cannot be named, but the marker must still stop
+            // the update.
+            let Some(version) = version else {
+                return Err(UpdateError::Host(format!(
+                    "a rollback marker exists in {} but the directory is not a version; inspect it manually before updating",
+                    backup.display()
+                )));
+            };
+            return Err(UpdateError::PendingRollback { version, backup });
         }
         Ok(())
     }
@@ -2711,9 +2728,9 @@ pub enum UpdateError {
         /// Version recorded in the install root under the lock.
         recorded: ReleaseVersion,
     },
-    /// A rollback backup is still pending for the recorded version.
+    /// A rollback backup still carries a pending marker.
     PendingRollback {
-        /// Version recorded in install.json.
+        /// Version of the backup directory (the unfinished attempt's target).
         version: ReleaseVersion,
         /// Backup directory left by the unfinished attempt.
         backup: PathBuf,
@@ -2845,7 +2862,7 @@ impl fmt::Display for UpdateError {
             ),
             Self::PendingRollback { version, backup } => write!(
                 f,
-                "install record says {version} but the rollback backup {} is still present; the install root may mix versions - run scripts/rollback-restore.ps1 instead of retrying the update",
+                "the rollback backup for {version} at {} is still pending; the install root may mix versions - run scripts/rollback-restore.ps1 -BackupVersion {version} instead of retrying the update",
                 backup.display()
             ),
             Self::InstalledVersionUnknown => f.write_str(
