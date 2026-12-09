@@ -23,7 +23,6 @@ use std::fs::File as StdFile;
 use std::io::Read;
 use std::mem::size_of;
 use std::ops::Deref;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -45,14 +44,13 @@ pub use crate::installer::{
 };
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INVALID_OWNER,
-    ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS,
-    GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_INVALID_OWNER, ERROR_INVALID_PARAMETER,
+    ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION, SE_FILE_OBJECT,
+    GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl, SetFileSecurityW,
@@ -60,17 +58,15 @@ use windows_sys::Win32::Security::{
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, FileDispositionInfo, FlushFileBuffers,
-    GetFileInformationByHandle, MoveFileExW, SetFileInformationByHandle, WriteFile,
-    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
-    READ_CONTROL,
+    CreateDirectoryW, CreateFileW, FileDispositionInfo, GetFileInformationByHandle, MoveFileExW,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, READ_CONTROL,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
-    KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY,
 };
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
@@ -106,11 +102,18 @@ use sha256::sha256_handle;
 use trust_anchor::{
     is_flat_name, is_sha256_hex, is_thumbprint_hex, valid_version, validate_windivert_anchor,
 };
+use win32::{
+    flush, io_error, is_plain_directory, record_error, registry_error, registry_string,
+    registry_string_of_type, require_regular_file_path, set_registry_dword, set_registry_string,
+    sid_to_string, wide_path, wide_str, win32_error, write_bytes, FileGuard, KeyGuard,
+    OwnedDescriptor, OwnedSecurityDescriptor,
+};
 
 mod event_log;
 mod path;
 mod sha256;
 mod trust_anchor;
+mod win32;
 
 pub use event_log::{
     event_log_source_matches, require_usable_event_log_key, EVENT_LOG_MARKER_VALUE,
@@ -819,257 +822,6 @@ fn read_windivert_image_path() -> Result<Option<String>, ServiceControlError> {
     let value = registry_string_of_type(key, WINDIVERT_IMAGE_PATH_VALUE, true);
     drop(guard);
     Ok(value.ok())
-}
-
-fn set_registry_string(hkey: HKEY, name: &str, value: &str) -> Result<(), ServiceControlError> {
-    let name = wide_str(name);
-    let mut data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = data.len() * size_of::<u16>();
-    // SAFETY: the name and data buffers are valid for the call; the data is
-    // UTF-16 with a terminating NUL and the byte count matches.
-    let status = unsafe {
-        RegSetValueExW(
-            hkey,
-            name.as_ptr(),
-            0,
-            REG_SZ,
-            data.as_mut_ptr().cast::<u8>(),
-            bytes as u32,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(registry_error("RegSetValueExW", status));
-    }
-    Ok(())
-}
-
-fn set_registry_dword(hkey: HKEY, name: &str, value: u32) -> Result<(), ServiceControlError> {
-    let name = wide_str(name);
-    let data = value.to_le_bytes();
-    // SAFETY: the name and four data bytes are valid for the call.
-    let status = unsafe {
-        RegSetValueExW(
-            hkey,
-            name.as_ptr(),
-            0,
-            REG_DWORD,
-            data.as_ptr(),
-            data.len() as u32,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(registry_error("RegSetValueExW", status));
-    }
-    Ok(())
-}
-
-fn registry_string(hkey: HKEY, name: &str) -> Result<String, ServiceControlError> {
-    registry_string_of_type(hkey, name, false)
-}
-
-/// Reads a REG_SZ value, optionally also accepting REG_EXPAND_SZ.
-fn registry_string_of_type(
-    hkey: HKEY,
-    name: &str,
-    expandable: bool,
-) -> Result<String, ServiceControlError> {
-    let name = wide_str(name);
-    let mut value_type: REG_VALUE_TYPE = 0;
-    let mut size = 0u32;
-    // SAFETY: a null data buffer asks for the required size only.
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name.as_ptr(),
-            null(),
-            &mut value_type,
-            null_mut(),
-            &mut size,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(registry_error("RegQueryValueExW", status));
-    }
-    let supported = value_type == REG_SZ || (expandable && value_type == REG_EXPAND_SZ);
-    if !supported || size == 0 {
-        return Err(io_error(
-            "the registry value is not a supported string type".to_owned(),
-        ));
-    }
-    let mut data = vec![0u8; size as usize];
-    // SAFETY: the buffer has exactly the size requested above.
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name.as_ptr(),
-            null(),
-            &mut value_type,
-            data.as_mut_ptr(),
-            &mut size,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(registry_error("RegQueryValueExW", status));
-    }
-    let words: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    let text = String::from_utf16_lossy(&words);
-    Ok(text.trim_end_matches('\0').to_owned())
-}
-
-fn write_bytes(handle: HANDLE, bytes: &[u8]) -> Result<(), ServiceControlError> {
-    let mut written = 0u32;
-    // SAFETY: the buffer is valid for the call and the handle is open for
-    // writing.
-    let written_ok = unsafe {
-        WriteFile(
-            handle,
-            bytes.as_ptr(),
-            bytes.len() as u32,
-            &mut written,
-            null_mut(),
-        )
-    };
-    if written_ok == 0 || written as usize != bytes.len() {
-        return Err(io_error("WriteFile failed for owner.sid"));
-    }
-    Ok(())
-}
-
-fn flush(handle: HANDLE) -> Result<(), ServiceControlError> {
-    // SAFETY: the handle is open for writing.
-    if unsafe { FlushFileBuffers(handle) } == 0 {
-        return Err(io_error("FlushFileBuffers failed for owner.sid"));
-    }
-    Ok(())
-}
-
-fn wide_path(path: &Path) -> Vec<u16> {
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-fn wide_str(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn sid_to_string(sid: PSID) -> Result<String, ServiceControlError> {
-    let mut raw = null_mut();
-    // SAFETY: the SID is valid for the call and the string is released below.
-    unsafe {
-        if ConvertSidToStringSidW(sid, &mut raw) == 0 {
-            return Err(win32_error("ConvertSidToStringSidW", Path::new("<sid>")));
-        }
-        let mut length = 0usize;
-        while *raw.add(length) != 0 {
-            length += 1;
-        }
-        let value = String::from_utf16_lossy(std::slice::from_raw_parts(raw, length));
-        LocalFree(raw.cast::<c_void>() as HLOCAL);
-        Ok(value)
-    }
-}
-
-fn io_error(message: impl Into<String>) -> ServiceControlError {
-    ServiceControlError::Io(message.into())
-}
-
-fn record_error(message: impl Into<String>) -> ServiceControlError {
-    ServiceControlError::InstallRecord(message.into())
-}
-
-fn win32_error(operation: &str, path: &Path) -> ServiceControlError {
-    // SAFETY: GetLastError takes no arguments.
-    let code = unsafe { GetLastError() };
-    io_error(format!(
-        "{operation} failed for {} with Win32 error {code}",
-        path.display()
-    ))
-}
-
-fn registry_error(operation: &str, code: WIN32_ERROR) -> ServiceControlError {
-    io_error(format!("{operation} failed with Win32 error {code}"))
-}
-
-struct OwnedSecurityDescriptor(PSECURITY_DESCRIPTOR);
-
-impl OwnedSecurityDescriptor {
-    fn from_sddl(sddl: &str) -> Result<Self, ServiceControlError> {
-        let sddl = wide_str(sddl);
-        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        let mut size = 0u32;
-        // SAFETY: the SDDL is NUL-terminated; the descriptor is allocated by
-        // advapi32 and released in Drop.
-        let converted = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION,
-                &mut descriptor,
-                &mut size,
-            )
-        };
-        if converted == 0 {
-            return Err(io_error(
-                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed",
-            ));
-        }
-        Ok(Self(descriptor))
-    }
-}
-
-impl Drop for OwnedSecurityDescriptor {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: the descriptor was allocated by advapi32 and is freed once.
-            unsafe {
-                LocalFree(self.0 as HLOCAL);
-            }
-        }
-    }
-}
-
-struct OwnedDescriptor(PSECURITY_DESCRIPTOR);
-
-impl Drop for OwnedDescriptor {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: the descriptor was allocated by GetNamedSecurityInfoW and
-            // is freed once.
-            unsafe {
-                LocalFree(self.0 as HLOCAL);
-            }
-        }
-    }
-}
-
-struct FileGuard(HANDLE);
-
-impl Drop for FileGuard {
-    fn drop(&mut self) {
-        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
-            // SAFETY: the guard owns the handle and closes it once.
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-struct KeyGuard(HKEY);
-
-impl Drop for KeyGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: the guard owns the key handle and closes it once.
-            unsafe {
-                RegCloseKey(self.0);
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2754,28 +2506,6 @@ fn reject_unexpected_binaries_in(
                 "the WinDivert package contains an unexpected binary {name:?}"
             )));
         }
-    }
-    Ok(())
-}
-
-fn is_plain_directory(path: &Path) -> Result<bool, ServiceControlError> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| io_error(format!("{} cannot be inspected: {error}", path.display())))?;
-    Ok(metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-}
-
-fn require_regular_file_path(path: &Path, label: &str) -> Result<(), ServiceControlError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-        io_error(format!(
-            "{label} {} is unavailable: {error}",
-            path.display()
-        ))
-    })?;
-    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io_error(format!(
-            "{label} {} must be a regular file without reparse points",
-            path.display()
-        )));
     }
     Ok(())
 }
