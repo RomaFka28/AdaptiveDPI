@@ -35,6 +35,8 @@
   обновлены выше advisory.
 - dns/config: NODATA (Status 0 без A) больше не замораживает весь пин-блок;
   legacy `service.toml` с UTF-8 BOM мигрирует.
+- win: pin процесса-сервера pipe — обязательная session 0 и сверка пути образа
+  с путём службы из SCM, когда процесс доступен (`5de7844`).
 
 Осталось (подтверждено чтением кода, не исправлено):
 
@@ -46,9 +48,9 @@
 - **Important: DNS-pin проверяет сертификат по имени, а не по каждому адресу.**
   `verify` пишет до 4 A-адресов, `probe_tls` проверяет только выбранный резолвером.
   Решение: проба каждого адреса с SNI (сырой TLS) либо один адрес на имя.
-- **Medium: второй экземпляр pipe с тем же именем/ACL** может подделывать ответы
-  same-user процессу. Нужен server-process pin (`GetNamedPipeServerProcessId` +
-  путь/подпись) или иная схема имени.
+- **Low: pipe-сервер** теперь пиновается (обязательная session 0, путь из SCM при
+  доступе к процессу, `5de7844`); при отказе `OpenProcess` у non-admin клиента
+  сверка пути пропускается и остаётся только session-0 гарантия.
 - **Low: updater-state fallback** не сверяет `schema_version`/`install_root`/`data_root`
   записи установщика с текущей установкой; чтение `product_version` обновлением не
   освежается. **Low: staging-lock** при сбое `acquire` оставляет каталог; TTL-док
@@ -58,9 +60,6 @@
 - **Medium: stop во время DNS-прохода** ждёт до ~20 с при phase-timeout; SCM
   wait-hint 5 с может истечь. **Medium: pause в полёте во время stop** держит join
   до `CONTROL_TIMEOUT` 5 с.
-- **Medium: `status`/`domains list` безграничны по размеру ответа** при большом
-  парке правил → `response_too_large` навсегда.
-- **Medium: window install, упавший не по таймауту, не откатывается** (residue остаётся).
 - **Low:** resolve_system оставляет detached lookup-потоки; learned-lock при скачке
   часов; prune staging может удалить активный attempt; apply-режим скачивает
   payload до проверки Downgrade; evidence publish валидирует одни байты и хеширует путь
@@ -68,13 +67,10 @@
   мёртвая ASCII-проверка `controller_path`; dry-run не проверяет junction;
   suspended-ребёнок при смерти контроллера между spawn и assign; вердикт TLS-окна
   client app-data при разрыве считается непрерывным.
-- **Low: env-корни** отклоняют verbatim-путь (`\\?\C:\...`), но mapped drive на UNC
-  проходит проверку «локального диска»; нужен реальный тип диска через хелпер adpi-win.
+- **Low: env-корни** отвергают легитимный verbatim-путь (`\\?\C:\...`) и путь с `..`;
+  реальный тип диска уже проверяется (`a4fbe02`).
 - **Low: `queue.batch_size`/`queue.max_wait_micros`** валидируются, но не читаются
   рантаймом (QUEUE_TIME жёстко 2000 ms); либо реализовать, либо убрать из схемы.
-- **Low: `config apply`** схлопывает `Locked`/`StaleState`/`Validation` в `invalid_config`
-  без деталей; **Low: version check** для domains/strategies идёт после парсинга
-  (unknown field вместо unsupported version).
 - **Low: выключенная `[dns_pin]`** всё равно раскрывает `auto` и даёт restart-warnings;
   `effective_config` при `auto = false` не ограничивает список 8 именами.
 - **Low: `UpdateOutcome`** документация полей устарела после `--check`-фикса.
