@@ -198,9 +198,10 @@ fn probe_result(result: Result<u16, DohError>) -> bool {
 
 /// One bounded HTTPS GET against `host`.
 fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, DohError> {
-    // WinHTTP applies its timeout to each phase. One absolute budget covers
-    // connect, request, headers and body, so a peer that stalls several
-    // phases cannot multiply it.
+    // WinHTTP applies its timeout to each phase. The absolute budget is
+    // re-checked between phases and bounds the body loop; a single stalled
+    // phase can still overrun it by at most one phase timeout, but the
+    // formerly unbounded drip is closed.
     let deadline = Instant::now() + timeout;
     let (_session, _connect, request) =
         open_request(host, path, timeout, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)?;

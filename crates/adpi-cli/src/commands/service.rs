@@ -273,7 +273,13 @@ impl ServiceCommandRunner for WindowsServiceRunner {
         // The service removes the block on a clean stop; an installation taken
         // out without one must not leave a stale mapping behind.
         if let Err(error) = adpi_win::hosts_pin::clear() {
-            eprintln!("dns pin: hosts block removal failed: {error}");
+            // A closed stderr must not turn a successful uninstall into a
+            // panic and exit 101.
+            let mut stderr = std::io::stderr();
+            let _ = std::io::Write::write_fmt(
+                &mut stderr,
+                format_args!("dns pin: hosts block removal failed: {error}\n"),
+            );
         }
         Ok(report)
     }
