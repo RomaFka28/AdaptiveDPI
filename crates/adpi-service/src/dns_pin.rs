@@ -1548,7 +1548,7 @@ mod tests {
             )]),
             verify: true,
         };
-        let effective = effective_config(&config, &[rule("h0.example"), rule("h1.example")]);
+        let effective = effective_config(&config, &[rule("H0.Example"), rule("h1.example")]);
         assert_eq!(
             effective.hosts,
             vec!["h1.example".to_owned()],
@@ -1613,6 +1613,37 @@ mod tests {
         assert!(
             !second.changed,
             "an unchanged static block is not rewritten"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_case_variant_overlap_still_writes_one_line() {
+        let (dir, path) = temp_hosts("static-case-overlap", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["Proxy.Example".to_owned()],
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([(
+                "proxy.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 50),
+            )]),
+            verify: false,
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| panic!("the static mapping must win for a case-variant overlap"),
+            &|_| true,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.checked, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.to_ascii_lowercase().matches("proxy.example").count(),
+            1,
+            "one normalised name, one line: {text}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
