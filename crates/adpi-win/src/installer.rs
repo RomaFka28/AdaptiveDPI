@@ -708,6 +708,10 @@ impl<'a> Installer<'a> {
     /// # Errors
     ///
     /// - [ServiceControlError::AdminRequired] before any mutation.
+    /// - [ServiceControlError::UninstallFromInstallRoot] before any mutation
+    ///   when this process itself runs from the install root: Windows cannot
+    ///   delete a running image, and a retry from outside must find the state
+    ///   untouched.
     /// - [ServiceControlError::InstallRecord] for a missing, malformed or
     ///   mismatched record while a root still exists, or for an expected file
     ///   that is not a regular file.
@@ -1478,8 +1482,15 @@ fn ensure_uninstall_not_from_install_root(
     let Some(running_image) = running_image else {
         return Ok(());
     };
+    // Canonicalisation only normalises case and short names. If either side
+    // cannot be resolved (the image was renamed under the running process, or
+    // the prefix is inaccessible), the raw paths decide; that is deliberately
+    // permissive so a legitimate uninstall is never refused, at the cost of
+    // not catching the self-image case on such a fallback.
     let running = fs::canonicalize(running_image).unwrap_or_else(|_| running_image.to_path_buf());
     let root = fs::canonicalize(install_root).unwrap_or_else(|_| install_root.to_path_buf());
+    // The image is a file, the root a directory, so equality is unreachable in
+    // practice; the guard only means "not the root itself".
     if running != root && running.starts_with(&root) {
         return Err(ServiceControlError::UninstallFromInstallRoot(format!(
             "uninstall is running from {} inside {}; run the copied adpi-cli.exe from outside it",
