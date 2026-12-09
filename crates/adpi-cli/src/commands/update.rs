@@ -1238,6 +1238,7 @@ mod tests {
         let backup = root.join(UPDATE_BACKUP_DIR).join(VERSION);
         fs::create_dir_all(&backup).unwrap();
         fs::write(backup.join("adpi-service.exe"), b"old").unwrap();
+        fs::write(backup.join(".rollback-pending"), b"pending").unwrap();
 
         let error = run_update(
             &options(&root, false),
@@ -1256,6 +1257,35 @@ mod tests {
             "unexpected error: {error}"
         );
         assert!(error.to_string().contains("rollback-restore"), "{error}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_leftover_backup_without_a_marker_does_not_block() {
+        let root = temp_dir("leftover-backup");
+        seed_installed(&root, VERSION);
+        let backup = root.join(UPDATE_BACKUP_DIR).join(VERSION);
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("adpi-service.exe"), b"old").unwrap();
+
+        // A failed commit after a successful update leaves the same backup,
+        // but no rollback ever started: the next run must not refuse.
+        let outcome = run_update(
+            &options(&root, true),
+            FakeTransport {
+                routes: routes(false),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .expect("a leftover backup is not a pending rollback");
+        assert_eq!(
+            outcome.report.expect("report").status,
+            UpdateStatus::UpToDate
+        );
 
         let _ = fs::remove_dir_all(root);
     }

@@ -88,6 +88,11 @@ pub const MAX_STAGED_DIRECTORIES: usize = 4;
 pub const STAGING_ATTEMPT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Lock file held open while a staging attempt is in use.
 const STAGING_ATTEMPT_LOCK: &str = ".lock";
+/// Marker written when a rollback starts and removed when it restores cleanly.
+///
+/// A leftover backup alone says nothing: a failed `commit` after a successful
+/// update leaves one too, and refusing on it would block updates forever.
+const ROLLBACK_PENDING_MARKER: &str = ".rollback-pending";
 /// Maximum number of version directories kept under UPDATE_BACKUP_DIR.
 pub const MAX_BACKUP_VERSIONS: usize = 2;
 
@@ -1547,6 +1552,14 @@ pub trait UpdateHost {
     fn commit(&mut self) -> Result<(), UpdateError> {
         Ok(())
     }
+    /// Records that a rollback of this plan has started.
+    ///
+    /// The default is a no-op for hosts without file state. The real host
+    /// writes a marker inside the backup so a later update can tell a pending
+    /// rollback from a backup that only `commit` failed to delete.
+    fn mark_rollback_pending(&mut self, _plan: &UpdatePlan) {}
+    /// Clears that marker after a successful restore and start.
+    fn clear_rollback_pending(&mut self, _plan: &UpdatePlan) {}
 }
 
 /// Runs the update state machine.
@@ -1610,6 +1623,7 @@ fn rollback<Host: UpdateHost>(
     cause: UpdateError,
 ) -> UpdateReport {
     let reason = cause.to_string();
+    host.mark_rollback_pending(plan);
     if let Err(stop_error) = host.stop_service() {
         // The service may still be running, so a restored file is not a clean
         // rollback. Try the restore for recovery, but never label this state
@@ -1632,6 +1646,7 @@ fn rollback<Host: UpdateHost>(
     match host.restore_previous(plan) {
         Ok(()) => match host.start_service() {
             Ok(()) => {
+                host.clear_rollback_pending(plan);
                 let _ = host.leave_maintenance();
                 UpdateReport {
                     status: UpdateStatus::RolledBack,
@@ -1856,7 +1871,7 @@ impl InstallRoot {
             .root
             .join(UPDATE_BACKUP_DIR)
             .join(state.version.to_string());
-        if backup.is_dir() {
+        if backup.join(ROLLBACK_PENDING_MARKER).is_file() {
             return Err(UpdateError::PendingRollback {
                 version: state.version,
                 backup,
@@ -2516,6 +2531,26 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
 
     fn commit(&mut self) -> Result<(), UpdateError> {
         self.installer.commit()
+    }
+
+    fn mark_rollback_pending(&mut self, plan: &UpdatePlan) {
+        let backup = self
+            .installer
+            .root
+            .join(UPDATE_BACKUP_DIR)
+            .join(plan.target.to_string());
+        // Best effort: without the marker the next run may retry a possibly
+        // mixed root, so a failure is not hidden from the error path.
+        let _ = fs::write(backup.join(ROLLBACK_PENDING_MARKER), b"rollback pending\n");
+    }
+
+    fn clear_rollback_pending(&mut self, plan: &UpdatePlan) {
+        let backup = self
+            .installer
+            .root
+            .join(UPDATE_BACKUP_DIR)
+            .join(plan.target.to_string());
+        let _ = fs::remove_file(backup.join(ROLLBACK_PENDING_MARKER));
     }
 }
 
