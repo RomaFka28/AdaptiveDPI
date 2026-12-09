@@ -303,6 +303,9 @@ fn not_ready_reason(document: &StatusSnapshot) -> String {
     if !document.applied {
         return "pipeline reports applied=false; the pipeline is not ready".to_owned();
     }
+    if document.fatal {
+        return "pipeline reports a fatal failure".to_owned();
+    }
     "pipeline is not ready".to_owned()
 }
 
@@ -406,7 +409,10 @@ mod tests {
     use std::cell::RefCell;
     use std::time::Duration;
 
-    use super::{parse_status_document, CliStatusSampler, StatusSampler, STATUS_SERVICE_NAME};
+    use super::{
+        not_ready_reason, parse_status_document, CliStatusSampler, StatusSampler,
+        STATUS_SERVICE_NAME,
+    };
     use crate::cli::{CliError, CliOutcome, CliRunner, CliStep};
 
     /// Builds the exact document the real service emits (relayed by
@@ -551,6 +557,7 @@ mod tests {
         assert!(fatal.is_attached());
         assert!(fatal.applied);
         assert!(!fatal.is_ready());
+        assert!(not_ready_reason(&fatal).contains("fatal"));
 
         let mut malformed: serde_json::Value =
             serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
