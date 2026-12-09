@@ -378,8 +378,9 @@ pub fn clear() -> Result<bool, hosts_pin::HostsPinError> {
 /// could not run and the caller may retry.
 fn pin_for(host: &str, keep: bool) -> Result<Vec<HostPin>, ()> {
     let answer = doh::query_a(host, DOH_TIMEOUT).map_err(|_| ())?;
-    // An answer that carries no usable address needs no system lookup: it is
-    // either NXDOMAIN (definitive) or a transient error the caller retries.
+    // An answer that carries no usable address needs no system lookup:
+    // NXDOMAIN and NODATA are definitive, and only a non-zero status is a
+    // transient error the caller retries.
     if answer.status != 0 || answer.addresses.is_empty() {
         return decide_pin(host, &answer, &[], keep);
     }

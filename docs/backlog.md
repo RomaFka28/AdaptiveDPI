@@ -22,6 +22,8 @@
   не-Unicode argv и закрытые потоки; pending-журнал пишется temp+rename.
 - service: `narrow_inbound` входит в capture-подпись (warning о рестарте).
 - core: `flow_capacity = 0` не растит `direct_flows` (тест).
+- dns/config: NODATA (Status 0 без A) больше не замораживает весь пин-блок;
+  legacy `service.toml` с UTF-8 BOM мигрирует.
 
 Осталось (подтверждено чтением кода, не исправлено):
 
@@ -57,6 +59,13 @@
   client app-data при разрыве считается непрерывным.
 - **Low: env-корни** отклоняют verbatim-путь (`\\?\C:\...`), но mapped drive на UNC
   проходит проверку «локального диска»; нужен реальный тип диска через хелпер adpi-win.
+- **Low: `queue.batch_size`/`queue.max_wait_micros`** валидируются, но не читаются
+  рантаймом (QUEUE_TIME жёстко 2000 ms); либо реализовать, либо убрать из схемы.
+- **Low: `config apply`** схлопывает `Locked`/`StaleState`/`Validation` в `invalid_config`
+  без деталей; **Low: version check** для domains/strategies идёт после парсинга
+  (unknown field вместо unsupported version).
+- **Low: выключенная `[dns_pin]`** всё равно раскрывает `auto` и даёт restart-warnings;
+  `effective_config` при `auto = false` не ограничивает список 8 именами.
 - **Low: `UpdateOutcome`** документация полей устарела после `--check`-фикса.
 - **Low: staging cleanup** best-effort; pending-журнал без fsync каталога.
 
