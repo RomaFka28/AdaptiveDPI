@@ -1517,7 +1517,8 @@ fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a
 /// Accepts only the exact shapes the product's writers leave behind.
 ///
 /// `<name>.tmp` is the driver record publish, `<name>.tmp-<pid>` the owner
-/// SID, `.<name>.<pid>.<stamp>.<seq>.tmp` the atomic file publish, and
+/// SID, `.<name>.<pid>.<stamp>.<seq>.tmp` the store atomic publish (the
+/// updater uses the same shape without the stamp), and
 /// `<name>.old.<nonce>` the log rotation backup. The numeric and nonce parts
 /// are checked so that a lookalike such as `<name>.backup.2026.1.tmp` stays
 /// foreign.

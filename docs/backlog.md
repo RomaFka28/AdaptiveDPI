@@ -47,8 +47,10 @@
   allowlist uninstall и удаляются (backup и staging — рекурсивно), поэтому
   прерванный `adpi update` больше не блокирует удаление. Имена общие в
   `adpi-config`, CLI и служба используют их же; `install.json` апдейтера в
-  install root не смешивается с записью установщика в data root. Похожее имя
-  `.update-backup-evil` по-прежнему считается чужим и останавливает uninstall.
+  install root не смешивается с записью установщика в data root. Нестандартный
+  каталог staging внутри install root CLI теперь отвергает: uninstall знает
+  только `.update-staging`, и произвольное имя иначе осталось бы мусором.
+  Похожее имя `.update-backup-evil` считается чужим и останавливает uninstall.
 - **Пересборка TLS и passive failover (2026-12-07, сделано):** fake/composite
   на пересобранном ClientHello, хвостовые TLS-записи (0-RTT) с метрикой
   `tail_bytes`, opt-in passive failover с коротким порогом хендшейка. Живой

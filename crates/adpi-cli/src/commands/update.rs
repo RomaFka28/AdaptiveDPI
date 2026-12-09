@@ -367,11 +367,14 @@ where
     })
 }
 
-/// Returns true when the staging directory is a safe subdirectory of the root.
+/// Returns true when the staging directory is the one the installer knows.
 ///
 /// The check is lexical on purpose: it rejects relative roots and any path that
-/// still contains "." or ".." components, so a staging override cannot escape
-/// the protected install root through traversal.
+/// still contains "." or ".." components, and it only accepts the fixed
+/// staging name inside the install root. An arbitrary subdirectory would leave
+/// a directory that uninstall cannot recognise after an interrupted update, so
+/// an override inside the root is rejected instead of silently becoming
+/// permanent garbage.
 fn staging_is_inside(root: &Path, staging: &Path) -> bool {
     if !root.is_absolute() || !staging.is_absolute() || staging == root {
         return false;
@@ -379,7 +382,7 @@ fn staging_is_inside(root: &Path, staging: &Path) -> bool {
     if has_dot_components(root) || has_dot_components(staging) {
         return false;
     }
-    staging.starts_with(root)
+    staging == root.join(DEFAULT_STAGING_DIR_NAME)
 }
 
 fn has_dot_components(path: &Path) -> bool {
@@ -649,6 +652,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_custom_staging_name_inside_the_root_is_rejected() {
+        let root = temp_dir("staging-custom-root");
+        let mut options = options(&root, false);
+        options.staging_dir = root.join(".other-staging");
+
+        let error = run_update(
+            &options,
+            FakeTransport {
+                routes: routes(false),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap_err();
+
+        assert!(matches!(&error, UpdateError::Host(message) if message.contains("staging")));
+        assert!(!root.join(UPDATE_LOCK_FILE).exists());
+        let _ = fs::remove_dir_all(root);
+    }
     #[test]
     fn staging_outside_the_install_root_is_rejected() {
         let root = temp_dir("prefix-root");

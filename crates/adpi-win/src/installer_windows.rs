@@ -6272,12 +6272,46 @@ fn is_product_owned_name(name: &str, recorded_files: &[WindivertFileRecord]) -> 
         || name.eq_ignore_ascii_case(INSTALL_RECORD_FILE)
         || name.eq_ignore_ascii_case(OWNER_SID_FILE)
         || name.eq_ignore_ascii_case(WINDIVERT_RECORD_FILE)
+        || name.eq_ignore_ascii_case(adpi_config::UPDATE_STATE_FILE)
+        || name.eq_ignore_ascii_case(adpi_config::UPDATE_LOCK_FILE)
+        || name.eq_ignore_ascii_case(adpi_config::UPDATE_BACKUP_DIR)
+        || name.eq_ignore_ascii_case(adpi_config::UPDATE_STAGING_DIR)
         || CONFIG_FILES
             .iter()
             .any(|config| name.eq_ignore_ascii_case(config))
         || recorded_files
             .iter()
             .any(|file| file.name.eq_ignore_ascii_case(name))
+        || is_product_temporary(name, recorded_files)
+}
+
+/// Recognises the atomic temporaries the updater and installers publish in
+/// the install root, so an interrupted write is product garbage rather than a
+/// preserved foreign file.
+fn is_product_temporary(name: &str, recorded_files: &[WindivertFileRecord]) -> bool {
+    let rest = name.strip_prefix('.').unwrap_or(name);
+    let bases = std::iter::once(SERVICE_BINARY_FILE)
+        .chain(std::iter::once(INSTALL_RECORD_FILE))
+        .chain(std::iter::once(OWNER_SID_FILE))
+        .chain(std::iter::once(WINDIVERT_RECORD_FILE))
+        .chain(CONFIG_FILES.iter().copied())
+        .chain(recorded_files.iter().map(|file| file.name.as_str()));
+    bases.into_iter().any(|base| {
+        if rest.len() <= base.len() || !rest[..base.len()].eq_ignore_ascii_case(base) {
+            return false;
+        }
+        let Some(body) = rest[base.len()..].strip_prefix('.') else {
+            return false;
+        };
+        let Some(body) = body.strip_suffix(".tmp") else {
+            return false;
+        };
+        let parts: Vec<&str> = body.split('.').collect();
+        matches!(parts.len(), 2 | 3)
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    })
 }
 
 fn collect_unrecorded_entries(
@@ -6447,5 +6481,33 @@ mod windivert_install_order_tests {
         );
         assert!(!options.data_root.join(WINDIVERT_RECORD_FILE).exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod updater_install_root_names {
+    use super::*;
+
+    #[test]
+    fn updater_artifacts_are_product_owned() {
+        for name in [
+            adpi_config::UPDATE_STATE_FILE,
+            adpi_config::UPDATE_LOCK_FILE,
+            adpi_config::UPDATE_BACKUP_DIR,
+            adpi_config::UPDATE_STAGING_DIR,
+            ".adpi-service.exe.4242.7.tmp",
+            ".adpi-service.exe.4242.1700000000.7.tmp",
+        ] {
+            assert!(
+                is_product_owned_name(name, &[]),
+                "{name} belongs to the product"
+            );
+        }
+        for name in [".update-backup-evil", ".adpi-service.exe.7.tmp"] {
+            assert!(
+                !is_product_owned_name(name, &[]),
+                "{name} must stay foreign"
+            );
+        }
     }
 }
