@@ -55,6 +55,13 @@ jobs:
         run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
       - name: Lint with warnings denied
         run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
+      - name: Lint the release library
+        run: cargo clippy -p adpi-win --release --lib --locked --target x86_64-pc-windows-gnu -- -D warnings
+      - name: Build adpi-win docs with warnings denied
+        shell: pwsh
+        run: |
+          $env:RUSTDOCFLAGS = "-D warnings"
+          cargo doc -p adpi-win --no-deps --locked --target x86_64-pc-windows-gnu
 
   test:
     name: test
@@ -78,6 +85,8 @@ jobs:
         run: cargo fetch --locked
       - name: Run workspace tests
         run: cargo test --workspace --all-targets --locked --target x86_64-pc-windows-gnu
+      - name: Compile the release test targets
+        run: cargo test --workspace --release --no-run --locked --target x86_64-pc-windows-gnu
 
   # The demoted live path is never executed here: these tests parse and
   # exercise the orchestrator against fakes and harmless child processes,

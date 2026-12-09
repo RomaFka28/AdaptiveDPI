@@ -39,6 +39,14 @@
   стратегии бесполезны, соединение уже идёт на чужой адрес. Сделан opt-in
   `[dns_pin]`: служба сверяет системный ответ с DoH и держит отмеченный блок
   в `hosts` только для имён, чей ответ отличается.
+- **Release-тесты (2026-12-09, частично):** `cargo test --release --no-run`
+  собирает весь workspace. Для этого `adpi-win/tests/installer_windivert.rs`
+  гейтится `#![cfg(debug_assertions)]`, а модуль verifier-локации в
+  `adpi-cli/tests/service_commands.rs` — `cfg(all(windows, debug_assertions))`:
+  они используют `*_for_test`-хуки, которых в release нет. CI линтует release-lib,
+  собирает docs adpi-win с `-D warnings` и компилирует release-тесты (`--no-run`);
+  сами release-тесты пока не прогоняются. Альтернатива на будущее — вынести хуки
+  в отдельный тестовый feature и вернуть полный release-прогон.
 - **Релиз:** updater, подпись и публикация заблокированы до реального ключа,
   custody и owner approval.
 - **Updater следы в install root (2026-12-09, сделано):** `install.json`

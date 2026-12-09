@@ -1389,8 +1389,8 @@ impl<L> Drop for DataPath<L> {
 /// Returns [DataPathError::Loader] when the install root or driver is rejected,
 /// [DataPathError::Adapter] when the handle cannot be opened, and
 /// [DataPathError::Policy] when the configuration cannot become a runtime
-/// policy. Every rollback closes the adapter exactly once through
-/// [DataPathState::close] and starts no thread; a normal close releases the
+/// policy. Every rollback closes the adapter exactly once through the private
+/// `DataPathState::close` and starts no thread; a normal close releases the
 /// loader. If the rollback close is Failed (or the adapter reports a sticky
 /// failure), the loader is leaked on purpose and
 /// [DataPathError::CloseFailed] is returned; the process must terminate.

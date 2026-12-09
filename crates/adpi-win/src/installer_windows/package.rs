@@ -442,7 +442,7 @@ impl ScriptWindivertVerifier {
     ///
     /// # Errors
     ///
-    /// Forwards [ScriptWindivertVerifier::verify_with_mode].
+    /// Forwards the private `ScriptWindivertVerifier::verify_with_mode`.
     pub fn verify_directory_diagnostic(
         &self,
         package: &Path,

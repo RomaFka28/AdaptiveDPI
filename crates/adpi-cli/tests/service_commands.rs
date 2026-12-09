@@ -397,7 +397,7 @@ fn a_non_service_command_does_not_call_the_runner() {
     assert!(runner.calls.borrow().is_empty());
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, debug_assertions))]
 mod windivert_verifier_location {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
