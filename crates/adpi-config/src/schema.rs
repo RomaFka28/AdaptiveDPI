@@ -833,13 +833,16 @@ impl ConfigBundle {
         check_file_version(SERVICE_FILE, service.version)?;
         service.resolve_learning();
 
+        // Check the declared version before the typed parse: a v2 document
+        // may carry fields the v1 structs do not know, and an unknown-field
+        // error would hide the real problem (unsupported schema version).
+        check_document_version(DOMAINS_FILE, domains_toml)?;
+        check_document_version(STRATEGIES_FILE, strategies_toml)?;
+
         let domains: DomainsFile = toml::from_str(domains_toml)
             .map_err(|error| ConfigError::parse(DOMAINS_FILE, error, domains_toml))?;
         let strategies: StrategiesFile = toml::from_str(strategies_toml)
             .map_err(|error| ConfigError::parse(STRATEGIES_FILE, error, strategies_toml))?;
-
-        check_file_version(DOMAINS_FILE, domains.version)?;
-        check_file_version(STRATEGIES_FILE, strategies.version)?;
 
         Ok((
             Self {
@@ -886,6 +889,27 @@ fn canonical_error(message: String) -> ConfigError {
 fn read_document(directory: &Path, name: &'static str) -> ConfigResult<String> {
     let path = directory.join(name);
     std::fs::read_to_string(&path).map_err(|source| ConfigError::Io { path, source })
+}
+
+/// Rejects an unsupported document version before the typed parse.
+///
+/// A newer document may use fields this build's structs do not know; parsing
+/// it first would report an unknown field instead of the actual version
+/// mismatch. A missing or non-u32 version is left to the typed parser, which
+/// keeps the TOML span in its diagnostic.
+fn check_document_version(file: &'static str, raw: &str) -> ConfigResult<()> {
+    let document: toml::Table =
+        toml::from_str(raw).map_err(|error| ConfigError::parse(file, error, raw))?;
+    match document.get("version") {
+        Some(toml::Value::Integer(version)) => match u32::try_from(*version) {
+            Ok(version) => check_file_version(file, version),
+            // A negative or oversized integer is a type error: the typed
+            // parser reports it with its span.
+            Err(_) => Ok(()),
+        },
+        // Missing or non-integer: the typed parser owns the diagnostic.
+        _ => Ok(()),
+    }
 }
 
 /// Returns true for a canonical exact domain or wildcard suffix that is
@@ -978,5 +1002,50 @@ fn canonical_pattern_matches(pattern: &str, domain: &DomainName) -> bool {
             None => domain.as_str() == canonical,
         },
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SERVICE: &str = "version = 1\n";
+
+    #[test]
+    fn a_v2_document_with_a_v2_only_field_reports_the_version() {
+        let domains = r#"version = 2
+mode = "strict"
+"#;
+        match ConfigBundle::from_toml_strs(SERVICE, domains, "version = 1\n").unwrap_err() {
+            ConfigError::UnsupportedVersion { file, found } => {
+                assert_eq!(file, DOMAINS_FILE);
+                assert_eq!(found, 2);
+            }
+            other => panic!("expected an unsupported domains version, got {other}"),
+        }
+
+        let strategies = r#"version = 2
+catalog = "strict"
+"#;
+        match ConfigBundle::from_toml_strs(SERVICE, "version = 1\n", strategies).unwrap_err() {
+            ConfigError::UnsupportedVersion { file, found } => {
+                assert_eq!(file, STRATEGIES_FILE);
+                assert_eq!(found, 2);
+            }
+            other => panic!("expected an unsupported strategies version, got {other}"),
+        }
+    }
+
+    #[test]
+    fn a_non_integer_version_keeps_the_toml_span() {
+        let domains = r#"version = "two"
+"#;
+        match ConfigBundle::from_toml_strs(SERVICE, domains, "version = 1\n").unwrap_err() {
+            ConfigError::Parse { file, line, .. } => {
+                assert_eq!(file, DOMAINS_FILE);
+                assert_eq!(line, Some(1));
+            }
+            other => panic!("expected a domains parse error, got {other}"),
+        }
     }
 }

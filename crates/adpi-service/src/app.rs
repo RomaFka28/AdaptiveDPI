@@ -375,6 +375,57 @@ fn error(code: &str, message: impl Into<String>) -> ErrorPayload {
     }
 }
 
+/// Maximum validation issues quoted in one IPC error message.
+const CONFIG_ERROR_MAX_ISSUES: usize = 16;
+
+/// Maps a candidate-apply failure to the IPC error contract.
+///
+/// A lock or a concurrently replaced snapshot is an environment condition,
+/// not an invalid candidate, so each keeps its own code. A validation failure
+/// stays invalid_config, but its issues survive the boundary instead of a
+/// generic message.
+fn config_apply_error(failure: &ConfigError) -> ErrorPayload {
+    match failure {
+        ConfigError::Io { .. } => error(
+            "config_unreadable",
+            "configuration storage could not be accessed",
+        ),
+        ConfigError::Locked { .. } => error(
+            "config_locked",
+            "configuration is locked by another process; retry after it finishes or remove the stale lock",
+        ),
+        ConfigError::StaleState {
+            expected_version,
+            message,
+            ..
+        } => error(
+            "config_stale",
+            format!(
+                "configuration snapshot changed outside this service (expected version {expected_version}): {message}"
+            ),
+        ),
+        ConfigError::Validation(problems) => {
+            let issues = problems.issues();
+            let mut message =
+                format!("configuration validation failed: {} problem(s)", issues.len());
+            for issue in issues.iter().take(CONFIG_ERROR_MAX_ISSUES) {
+                message.push_str(&format!("; {}: {}", issue.field(), issue.message()));
+            }
+            if issues.len() > CONFIG_ERROR_MAX_ISSUES {
+                message.push_str(&format!(
+                    "; ... {} more",
+                    issues.len() - CONFIG_ERROR_MAX_ISSUES
+                ));
+            }
+            error("invalid_config", message)
+        }
+        _ => error(
+            "invalid_config",
+            "configuration candidate could not be applied",
+        ),
+    }
+}
+
 /// Канонизирует домен или wildcard тем же правилом, что и config-файлы.
 ///
 /// Список доменов и работающий pipeline обязаны сравнивать одинаковые ключи,
@@ -994,6 +1045,72 @@ impl SelectionView {
             "truncated": false,
             "details_omitted": self.total_domains > 0,
         })
+    }
+}
+
+/// Maximum skipped-rule entries rendered into one IPC response.
+///
+/// The rule set stays complete in the runtime; only the diagnostics are
+/// capped so a large rule set cannot push status or domains list past
+/// MAX_FRAME_SIZE into a permanent response_too_large.
+pub const SKIPPED_RULES_MAX_ENTRIES: usize = 32;
+/// Soft byte budget for rendered skipped-rule entries.
+pub const SKIPPED_RULES_MAX_BYTES: usize = 8 * 1024;
+/// Maximum domain entries rendered into one domains list response.
+pub const DOMAINS_LIST_MAX_ENTRIES: usize = 512;
+/// Soft byte budget for the rendered domains list.
+pub const DOMAINS_LIST_MAX_BYTES: usize = 16 * 1024;
+
+/// Bounded rendering of one diagnostic string list.
+///
+/// The total and the truncation flag are always reported next to the kept
+/// entries, so a caller can tell a short list from a capped one and never
+/// mistakes truncation for an empty rule set.
+struct BoundedList {
+    items: Vec<String>,
+    total: usize,
+    truncated: bool,
+}
+
+impl BoundedList {
+    fn new(items: impl IntoIterator<Item = String>, max_entries: usize, max_bytes: usize) -> Self {
+        let mut kept = Vec::new();
+        let mut total = 0_usize;
+        let mut used = 0_usize;
+        let mut full = false;
+        for item in items {
+            total += 1;
+            // Quotes, comma and the array overhead keep the estimate honest.
+            let cost = item.len() + 4;
+            if !full && kept.len() < max_entries && used.saturating_add(cost) <= max_bytes {
+                used += cost;
+                kept.push(item);
+            } else {
+                full = true;
+            }
+        }
+        Self {
+            truncated: kept.len() < total,
+            items: kept,
+            total,
+        }
+    }
+
+    fn skipped_rules(items: impl IntoIterator<Item = String>) -> Self {
+        Self::new(items, SKIPPED_RULES_MAX_ENTRIES, SKIPPED_RULES_MAX_BYTES)
+    }
+
+    fn domains(items: impl IntoIterator<Item = String>) -> Self {
+        Self::new(items, DOMAINS_LIST_MAX_ENTRIES, DOMAINS_LIST_MAX_BYTES)
+    }
+
+    /// Suffix for prose fields such as the domains reason.
+    fn marker(&self) -> String {
+        if self.truncated {
+            format!(" ... ({} of {} shown)", self.items.len(), self.total)
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -1901,6 +2018,7 @@ impl ServiceApp {
         };
         let store_version = self.current_store_version();
         let report = self.pipeline_report_with_version(store_version);
+        let skipped_rules = BoundedList::skipped_rules(report.skipped_rules);
         let (scope, driver_composition) = metrics_scope(report.pipeline);
         // metrics — счётчики именно этого процесса. scope описывает реальное
         // состояние data path, а не факт былой привязки: после остановки или
@@ -1919,7 +2037,9 @@ impl ServiceApp {
             "applied": report.applied && !paused,
             "fatal": report.fatal,
             "pipeline_version": report.snapshot_version,
-            "skipped_rules": report.skipped_rules,
+            "skipped_rules": skipped_rules.items,
+            "skipped_rules_total": skipped_rules.total,
+            "skipped_rules_truncated": skipped_rules.truncated,
             "rule_counts": rule_counts_json(report.rule_counts),
             "selection": report.selection.as_ref().map(SelectionView::to_json),
             "metrics": {
@@ -1945,14 +2065,14 @@ impl ServiceApp {
     }
 
     fn domains_json(&self) -> Value {
-        let domains: Vec<String> = lock(&self.domains).iter().cloned().collect();
+        let domains = BoundedList::domains(lock(&self.domains).iter().cloned());
         // The attached pipeline uses one installed policy snapshot. A config
         // apply publishes a new snapshot, but status only reports it applied
         // once the packet thread has installed it.
         let report = self.pipeline_report();
         let paused = self.maintenance_active();
         let applied = self.config_store.is_some() && report.applied && !paused;
-        let skipped_rules = report.skipped_rules;
+        let skipped_rules = BoundedList::skipped_rules(report.skipped_rules);
         let rule_counts = report.rule_counts;
         let (storage, reason) = if self.config_store.is_some() {
             if paused {
@@ -1960,7 +2080,7 @@ impl ServiceApp {
                     "config_store",
                     "the service is in maintenance direct mode; domain rules are not applied to traffic until maintenance ends",
                 )
-            } else if !skipped_rules.is_empty() {
+            } else if skipped_rules.total > 0 {
                 (
                     "config_store",
                     "some domain rules stay direct because the active policy snapshot cannot represent them",
@@ -1987,17 +2107,24 @@ impl ServiceApp {
                 "domain rules are stored in memory; they are not part of the active packet pipeline policy snapshot and are not applied to traffic",
             )
         };
-        let reason = if skipped_rules.is_empty() {
+        let reason = if skipped_rules.total == 0 {
             reason.to_owned()
         } else {
-            format!("{reason}. Skipped rules: {}", skipped_rules.join("; "))
+            format!(
+                "{reason}. Skipped rules: {}{}",
+                skipped_rules.items.join("; "),
+                skipped_rules.marker()
+            )
         };
         json!({
-            "domains": domains,
-            "count": domains.len(),
+            "domains": domains.items,
+            "count": domains.total,
+            "domains_truncated": domains.truncated,
             "storage": storage,
             "applied": applied,
-            "skipped_rules": skipped_rules,
+            "skipped_rules": skipped_rules.items,
+            "skipped_rules_total": skipped_rules.total,
+            "skipped_rules_truncated": skipped_rules.truncated,
             "rule_counts": rule_counts_json(rule_counts),
             "reason": reason
         })
@@ -2170,16 +2297,9 @@ impl App for ServiceApp {
                 let dns_pin_restart_required = lock(&self.started_dns_pin)
                     .as_ref()
                     .is_some_and(|started| *started != candidate_dns_pin);
-                let report = store.apply(candidate).map_err(|failure| match failure {
-                    ConfigError::Io { .. } => error(
-                        "config_unreadable",
-                        "configuration storage could not be accessed",
-                    ),
-                    _ => error(
-                        "invalid_config",
-                        "configuration candidate could not be applied",
-                    ),
-                })?;
+                let report = store
+                    .apply(candidate)
+                    .map_err(|failure| config_apply_error(&failure))?;
                 let new_version = report.new_version.get();
                 let mut swap_failure: Option<ErrorPayload> = None;
                 #[cfg(windows)]
@@ -2296,7 +2416,10 @@ impl App for ServiceApp {
                     response["snapshot_version"] = json!(version);
                 }
                 if !snapshot.skipped_rules.is_empty() {
-                    response["skipped_rules"] = json!(snapshot.skipped_rules);
+                    let skipped = BoundedList::skipped_rules(snapshot.skipped_rules);
+                    response["skipped_rules"] = json!(skipped.items);
+                    response["skipped_rules_total"] = json!(skipped.total);
+                    response["skipped_rules_truncated"] = json!(skipped.truncated);
                 }
                 Ok(response)
             }
@@ -2461,8 +2584,8 @@ impl App for ServiceApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{DomainSelectionView, SelectionView};
-    use serde_json::json;
+    use super::*;
+    use adpi_config::{SystemClock, ACTIVE_FILE_NAME, LOCK_FILE_NAME};
 
     #[test]
     fn summary_json_reports_omitted_details_instead_of_truncation() {
@@ -2551,6 +2674,256 @@ mod tests {
                 "success_ppm": 750_000,
                 "ttfb_micros": 12_500,
             })
+        );
+    }
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(1);
+
+    const TEST_SERVICE: &str = "version = 1\n";
+
+    const TEST_STRATEGIES: &str = r#"version = 1
+
+[[strategies]]
+id = "tls_split"
+enabled = true
+risk = "low"
+cost = 10
+
+[strategies.parameters]
+split_offset = 1
+"#;
+
+    const TEST_DOMAINS: &str = r#"version = 1
+
+[[rules]]
+pattern = "discord.com"
+action = "allow"
+strategy_candidates = ["tls_split"]
+"#;
+
+    struct TestConfigDir(PathBuf);
+
+    impl TestConfigDir {
+        fn new(name: &str) -> Self {
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("adpi-app-{name}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test directory");
+            Self(path)
+        }
+
+        fn sources(&self, name: &str, domains: &str) -> PathBuf {
+            let directory = self.0.join(name);
+            fs::create_dir_all(&directory).expect("create configuration directory");
+            fs::write(directory.join("service.toml"), TEST_SERVICE).expect("write service config");
+            fs::write(directory.join("domains.toml"), domains).expect("write domains config");
+            fs::write(directory.join("strategies.toml"), TEST_STRATEGIES)
+                .expect("write strategies config");
+            directory
+        }
+    }
+
+    impl Drop for TestConfigDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_store(directory: &Path) -> Arc<FileConfigStore> {
+        Arc::new(
+            FileConfigStore::open(directory, Arc::new(SystemClock::new()))
+                .expect("open valid configuration store"),
+        )
+    }
+
+    #[test]
+    fn config_apply_locked_keeps_its_own_error_code() {
+        let temp = TestConfigDir::new("locked");
+        let sources = temp.sources("store", TEST_DOMAINS);
+        let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+        fs::write(sources.join(LOCK_FILE_NAME), b"pid 1\n").expect("create lock file");
+
+        let failure = app
+            .config(&ConfigCommand::Apply(
+                sources.to_string_lossy().into_owned(),
+            ))
+            .expect_err("a locked store rejects apply");
+
+        assert_eq!(failure.code, "config_locked");
+        assert!(
+            failure.message.contains("locked"),
+            "the lock detail must survive: {}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn config_apply_stale_snapshot_keeps_its_own_error_code() {
+        let temp = TestConfigDir::new("stale");
+        let sources = temp.sources("store", TEST_DOMAINS);
+        let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+        fs::write(sources.join(ACTIVE_FILE_NAME), b"version = 1\n")
+            .expect("replace the active snapshot");
+
+        let failure = app
+            .config(&ConfigCommand::Apply(
+                sources.to_string_lossy().into_owned(),
+            ))
+            .expect_err("an externally replaced snapshot rejects apply");
+
+        assert_eq!(failure.code, "config_stale");
+        assert!(
+            failure.message.contains("expected version"),
+            "the expected version must survive: {}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn config_apply_validation_keeps_the_issue_details() {
+        let temp = TestConfigDir::new("validation");
+        let sources = temp.sources("store", TEST_DOMAINS);
+        let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+        let candidate = temp.sources("candidate", "version = 1\n");
+
+        let failure = app
+            .config(&ConfigCommand::Apply(
+                candidate.to_string_lossy().into_owned(),
+            ))
+            .expect_err("an empty allowlist is rejected");
+
+        assert_eq!(failure.code, "invalid_config");
+        assert!(
+            failure.message.contains("at least one allow rule"),
+            "the validation issue must survive: {}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn bounded_list_keeps_a_near_limit_list_and_marks_an_over_limit_one() {
+        // Nine 10-byte entries cost 14 bytes each with array overhead.
+        let near = BoundedList::new(vec!["a".repeat(10); 9], 16, 14 * 9);
+        assert!(!near.truncated);
+        assert_eq!(near.total, 9);
+        assert_eq!(near.items.len(), 9);
+        assert_eq!(near.marker(), "");
+
+        let over_bytes = BoundedList::new(vec!["a".repeat(10); 10], 16, 14 * 9);
+        assert!(over_bytes.truncated);
+        assert_eq!(over_bytes.total, 10);
+        assert_eq!(over_bytes.items.len(), 9);
+        assert!(over_bytes.marker().contains("9 of 10"));
+
+        let over_entries = BoundedList::new(vec!["x".to_owned(); 3], 2, usize::MAX);
+        assert!(over_entries.truncated);
+        assert_eq!(over_entries.total, 3);
+        assert_eq!(over_entries.items.len(), 2);
+    }
+
+    struct ManySkippedRules {
+        rules: Vec<String>,
+    }
+
+    impl DataPathStatus for ManySkippedRules {
+        fn is_failed(&self) -> bool {
+            false
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+
+        fn is_paused(&self) -> bool {
+            false
+        }
+
+        fn close_outcome(&self) -> Option<CloseOutcome> {
+            None
+        }
+
+        fn pause(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn close(&self) -> CloseOutcome {
+            CloseOutcome::Closed
+        }
+
+        fn skipped_rules(&self) -> Vec<String> {
+            self.rules.clone()
+        }
+    }
+
+    #[test]
+    fn status_with_many_skipped_rules_stays_within_the_frame_limit() {
+        let total = 10_000_usize;
+        let rules = (0..total)
+            .map(|index| {
+                format!(
+                    "rule-{index}.example.com: the allowed domain is removed by the rule exclusions; it stays direct"
+                )
+            })
+            .collect();
+        let app = ServiceApp::new(None);
+        app.attach_control_only(Arc::new(ManySkippedRules { rules }))
+            .expect("control-only data path attaches");
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            command: Command::Status,
+        };
+
+        let response = dispatch(&app, &request);
+        let value = response.result.as_ref().expect("status succeeds");
+        assert_eq!(value["skipped_rules_total"], json!(total));
+        assert_eq!(value["skipped_rules_truncated"], json!(true));
+
+        let encoded = response.to_json().expect("response encodes");
+        assert!(
+            encoded.len() <= MAX_FRAME_SIZE,
+            "status frame is {} bytes",
+            encoded.len()
+        );
+    }
+
+    #[test]
+    fn domains_list_with_many_rules_stays_within_the_frame_limit() {
+        let total = 10_000_usize;
+        let app = ServiceApp::new(None);
+        {
+            let mut domains = lock(&app.domains);
+            for index in 0..total {
+                domains.insert(format!("d{index:05}.example.com"));
+            }
+        }
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            request_id: 2,
+            command: Command::Domains(DomainCommand::List),
+        };
+
+        let response = dispatch(&app, &request);
+        let value = response.result.as_ref().expect("domains list succeeds");
+        assert_eq!(value["count"], json!(total));
+        assert_eq!(value["domains_truncated"], json!(true));
+        assert!(
+            value["domains"]
+                .as_array()
+                .is_some_and(|items| items.len() < total),
+            "the domain array must be capped"
+        );
+
+        let encoded = response.to_json().expect("response encodes");
+        assert!(
+            encoded.len() <= MAX_FRAME_SIZE,
+            "domains frame is {} bytes",
+            encoded.len()
         );
     }
 }
