@@ -1488,6 +1488,7 @@ mod tests {
         })
         .unwrap();
         assert!(outcome.cancelled, "a cancelled static pass is not a result");
+        assert_eq!(outcome.checked, 1, "the second mapping was never examined");
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("old.example"));
@@ -1513,6 +1514,8 @@ mod tests {
         };
         let outcome = apply_at(&config, &path, &|_, _| Err(()), &|_| true, &|| false).unwrap();
         assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.checked, 1, "only the DoH name was examined");
+        assert_eq!(outcome.pinned, 0, "no static mapping was built");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             !text.contains("192.0.2.50"),
@@ -1521,6 +1524,7 @@ mod tests {
         assert!(text.contains("192.0.2.1 old.example"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
+
     #[test]
     fn a_failed_pass_retries_twice_before_giving_up() {
         let mut schedule = PassSchedule::new(0);
