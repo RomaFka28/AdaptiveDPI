@@ -825,6 +825,8 @@ impl StatusSampler for FakeStatus {
                         format!("service state is '{}'; expected 'running'", document.state)
                     } else if !document.applied {
                         "pipeline reports applied=false; the pipeline is not ready".to_owned()
+                    } else if document.fatal {
+                        "pipeline reports a fatal failure".to_owned()
                     } else {
                         "pipeline is not ready".to_owned()
                     });

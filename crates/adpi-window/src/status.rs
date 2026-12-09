@@ -559,6 +559,15 @@ mod tests {
         assert!(!fatal.is_ready());
         assert!(not_ready_reason(&fatal).contains("fatal"));
 
+        // The first blocking condition wins: an unapplied config is named
+        // before a fatal latch.
+        let mut both: serde_json::Value =
+            serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
+        both["applied"] = serde_json::json!(false);
+        both["fatal"] = serde_json::json!(true);
+        let both = parse_status_document(&both.to_string()).expect("parse both");
+        assert!(not_ready_reason(&both).contains("applied=false"));
+
         let mut malformed: serde_json::Value =
             serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
         malformed["fatal"] = serde_json::json!("yes");
