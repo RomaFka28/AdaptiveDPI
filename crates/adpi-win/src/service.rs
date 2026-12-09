@@ -736,10 +736,16 @@ where
         }
         match receiver.recv_timeout(STATUS_POLL_INTERVAL) {
             Ok(message) => {
-                if let ServiceMessage::Scm(event) = &message {
-                    if event.is_terminal() {
-                        stopping.store(true, Ordering::Release);
-                    }
+                // A terminal event (SCM stop or an IPC shutdown) runs a
+                // lifecycle step that joins the IPC threads. The thread that
+                // waits for this reply would otherwise hold the join until
+                // the control timeout.
+                let terminal = match &message {
+                    ServiceMessage::Scm(event) => event.is_terminal(),
+                    ServiceMessage::Ipc(request) => request.event.is_terminal(),
+                };
+                if terminal {
+                    stopping.store(true, Ordering::Release);
                 }
                 match handle_message(&mut driver, message) {
                     Ok(true) => break,
