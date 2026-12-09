@@ -731,6 +731,10 @@ impl<'a> Installer<'a> {
         // while the operator can still run the copied CLI from elsewhere.
         let running_image = std::env::current_exe().ok();
         ensure_uninstall_not_from_install_root(&install_root, running_image.as_deref())?;
+        // A live updater owns this root. Deleting its payload and lock under it
+        // would let two writers replace the installation at once, so a held
+        // lock refuses here; a stale lock file is still removed below.
+        ensure_no_active_updater(&install_root)?;
         self.host
             .reap_stale_staging(&data_root, &options.program_data_dir)?;
         if path_is_absent(&install_root)?
@@ -1527,6 +1531,33 @@ fn verify_data_root_removable(
     Ok(())
 }
 
+/// Refuses to uninstall while an updater holds the install-root lock.
+///
+/// The updater keeps the lock open for the whole maintenance/install/commit
+/// sequence. An exclusive open (no sharing) succeeds only when nobody holds
+/// it, so a stale lock file left by a crash does not block removal.
+#[cfg(windows)]
+fn ensure_no_active_updater(install_root: &Path) -> Result<(), ServiceControlError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = install_root.join(UPDATE_LOCK_FILE);
+    match fs::OpenOptions::new().read(true).share_mode(0).open(&path) {
+        Ok(guard) => {
+            drop(guard);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ServiceControlError::Io(format!(
+            "{} is held by an updater: {error}; finish or stop the update first",
+            path.display()
+        ))),
+    }
+}
+
+/// No updater runs outside Windows, so nothing can hold the lock there.
+#[cfg(not(windows))]
+fn ensure_no_active_updater(_install_root: &Path) -> Result<(), ServiceControlError> {
+    Ok(())
+}
 /// Rejects an uninstall whose own image lives in the root it deletes.
 fn ensure_uninstall_not_from_install_root(
     install_root: &Path,

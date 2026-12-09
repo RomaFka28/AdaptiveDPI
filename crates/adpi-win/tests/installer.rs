@@ -2130,6 +2130,36 @@ fn uninstall_removes_updater_leftovers_in_the_install_root() {
     assert!(!fixture.data_root().exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn uninstall_refuses_while_an_updater_holds_the_lock() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = Fixture::new("uninstall-updater-locked");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    let lock_path = fixture.install_root().join(".update.lock");
+    std::fs::write(&lock_path, b"held").expect("lock file is written");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&lock_path)
+        .expect("the test holds the lock");
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a held updater lock refuses");
+
+    assert!(matches!(error, ServiceControlError::Io(_)), "{error:?}");
+    assert!(fixture.install_root().exists(), "nothing is removed");
+
+    drop(held);
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("a released lock does not block");
+    assert!(!fixture.install_root().exists());
+}
+
 #[test]
 fn uninstall_rejects_an_updater_lookalike() {
     let fixture = Fixture::new("uninstall-updater-lookalike");
