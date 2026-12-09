@@ -321,7 +321,8 @@ where
 {
     if !staging_is_inside(&options.install_root, &options.staging_dir) {
         return Err(UpdateError::Host(
-            "staging directory must be an absolute subdirectory of the install root".to_owned(),
+            "staging directory must be the .update-staging directory of the install root"
+                .to_owned(),
         ));
     }
 

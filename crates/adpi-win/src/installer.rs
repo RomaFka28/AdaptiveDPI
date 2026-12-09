@@ -1724,6 +1724,7 @@ fn remove_owned_tree(path: &Path) -> Result<(), ServiceControlError> {
         }),
     }
 }
+
 fn is_reparse(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {

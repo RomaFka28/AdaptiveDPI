@@ -6294,13 +6294,24 @@ fn is_product_temporary(name: &str, recorded_files: &[WindivertFileRecord]) -> b
         .chain(std::iter::once(INSTALL_RECORD_FILE))
         .chain(std::iter::once(OWNER_SID_FILE))
         .chain(std::iter::once(WINDIVERT_RECORD_FILE))
+        .chain(std::iter::once(adpi_config::UPDATE_STATE_FILE))
+        .chain(std::iter::once(adpi_config::UPDATE_LOCK_FILE))
+        .chain(std::iter::once(adpi_config::UPDATE_BACKUP_DIR))
+        .chain(std::iter::once(adpi_config::UPDATE_STAGING_DIR))
         .chain(CONFIG_FILES.iter().copied())
         .chain(recorded_files.iter().map(|file| file.name.as_str()));
     bases.into_iter().any(|base| {
-        if rest.len() <= base.len() || !rest[..base.len()].eq_ignore_ascii_case(base) {
+        // The name is user-controlled and need not be ASCII; slicing at a byte
+        // index inside a character would panic, so only accept a boundary that
+        // falls after the whole prefix.
+        let Some(tail) = rest
+            .get(..base.len())
+            .filter(|head| head.eq_ignore_ascii_case(base))
+            .map(|_| &rest[base.len()..])
+        else {
             return false;
-        }
-        let Some(body) = rest[base.len()..].strip_prefix('.') else {
+        };
+        let Some(body) = tail.strip_prefix('.') else {
             return false;
         };
         let Some(body) = body.strip_suffix(".tmp") else {
@@ -6503,7 +6514,11 @@ mod updater_install_root_names {
                 "{name} belongs to the product"
             );
         }
-        for name in [".update-backup-evil", ".adpi-service.exe.7.tmp"] {
+        for name in [
+            ".update-backup-evil",
+            ".adpi-service.exe.7.tmp",
+            "\u{430}\u{43a}\u{442}\u{438}\u{432}\u{43d}\u{44b}\u{439}.toml.1.2.tmp",
+        ] {
             assert!(
                 !is_product_owned_name(name, &[]),
                 "{name} must stay foreign"
