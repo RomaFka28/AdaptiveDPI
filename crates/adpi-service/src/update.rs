@@ -48,7 +48,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
     migrate_service_toml, ConfigBundle, DomainsFile, StrategiesFile, SCHEMA_VERSION, SERVICE_FILE,
@@ -83,6 +84,10 @@ const GITHUB_RELEASE_DOWNLOAD_PATH: &str = "/RomaFka28/AdaptiveDPI/releases/down
 
 /// Maximum number of staging attempts kept next to the install root.
 pub const MAX_STAGED_DIRECTORIES: usize = 4;
+/// Age after which an unlocked staging attempt counts as abandoned.
+pub const STAGING_ATTEMPT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Lock file held open while a staging attempt is in use.
+const STAGING_ATTEMPT_LOCK: &str = ".lock";
 /// Maximum number of version directories kept under UPDATE_BACKUP_DIR.
 pub const MAX_BACKUP_VERSIONS: usize = 2;
 
@@ -906,6 +911,8 @@ pub struct StagedRelease {
     pub directory: PathBuf,
     /// Verified assets.
     pub assets: Vec<StagedAsset>,
+    /// Open handle that keeps staging prune away from this attempt.
+    lock: Arc<StagingAttemptLock>,
 }
 
 impl StagedRelease {
@@ -1100,6 +1107,9 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             fs::remove_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
         }
         fs::create_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
+        // Hold the attempt lock from creation to the end of the update: prune
+        // must not delete a directory another updater is still using.
+        let lock = StagingAttemptLock::acquire(&directory)?;
 
         let mut assets = Vec::with_capacity(downloads.len());
         let mut records = Vec::with_capacity(downloads.len());
@@ -1108,6 +1118,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             if let Err(error) = write_atomic(&path, &download.body) {
                 // A failed attempt must not leave a partial directory behind:
                 // prune keeps the newest attempts, so it would survive.
+                drop(lock);
                 let _ = fs::remove_dir_all(&directory);
                 return Err(error);
             }
@@ -1130,11 +1141,13 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         let encoded = match serde_json::to_vec_pretty(&manifest) {
             Ok(encoded) => encoded,
             Err(error) => {
+                drop(lock);
                 let _ = fs::remove_dir_all(&directory);
                 return Err(UpdateError::Parse(error.to_string()));
             }
         };
         if let Err(error) = write_atomic(&directory.join(STAGED_MANIFEST_FILE), &encoded) {
+            drop(lock);
             let _ = fs::remove_dir_all(&directory);
             return Err(error);
         }
@@ -1148,6 +1161,7 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             channel: metadata.channel,
             directory,
             assets,
+            lock: Arc::new(lock),
         })
     }
 
@@ -1828,6 +1842,29 @@ impl InstallRoot {
         }
     }
 
+    /// Refuses a recorded version whose rollback backup is still pending.
+    ///
+    /// A backup directory named after the recorded version means the last
+    /// attempt neither committed nor restored: install.json may already name
+    /// the target while the root still mixes both versions. Answering "up to
+    /// date" for that state would hide the mixed root forever.
+    pub fn ensure_no_pending_rollback(&self) -> Result<(), UpdateError> {
+        let Some(state) = self.installed_state()? else {
+            return Ok(());
+        };
+        let backup = self
+            .root
+            .join(UPDATE_BACKUP_DIR)
+            .join(state.version.to_string());
+        if backup.is_dir() {
+            return Err(UpdateError::PendingRollback {
+                version: state.version,
+                backup,
+            });
+        }
+        Ok(())
+    }
+
     /// Replaces own artifacts with the staged release.
     ///
     /// Payload is verified against the digests carried by the in-process plan,
@@ -2230,10 +2267,71 @@ fn is_decimal(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Open handle of one staging attempt that keeps it from being pruned.
+///
+/// The pid in the attempt name is only a hint: it can be reused and it says
+/// nothing about a second updater of the same process. The held lock is the
+/// authority while the process is alive.
+#[derive(Debug)]
+struct StagingAttemptLock {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl StagingAttemptLock {
+    /// Creates and opens the lock file of a staging attempt.
+    fn acquire(directory: &Path) -> Result<Self, UpdateError> {
+        let path = directory.join(STAGING_ATTEMPT_LOCK);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Deny sharing: a pruner cannot open this file while the
+            // attempt is in use, even from another process.
+            options.share_mode(0);
+        }
+        let file = options
+            .open(&path)
+            .map_err(|source| io_error(&path, source))?;
+        Ok(Self { path, _file: file })
+    }
+
+    /// Returns true when another handle still holds this attempt's lock.
+    fn is_held(directory: &Path) -> bool {
+        let path = directory.join(STAGING_ATTEMPT_LOCK);
+        match fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => {
+                drop(file);
+                false
+            }
+            Err(source) if source.kind() == io::ErrorKind::NotFound => false,
+            // A sharing violation or any other refusal means the attempt
+            // may be in use; keep it instead of guessing.
+            Err(_) => true,
+        }
+    }
+}
+
+impl PartialEq for StagingAttemptLock {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for StagingAttemptLock {}
+
 /// Keeps at most `keep` staging attempts next to the install root.
 ///
 /// Entries that do not match is_staging_attempt_name are always preserved.
+/// A held attempt lock is never pruned. Without a lock file the attempt is
+/// kept until the TTL, because another updater may be between creating the
+/// directory and locking it; a released lock proves the attempt is done.
 fn prune_staging_directories(root: &Path, keep: usize) {
+    prune_staging_attempts(root, keep, STAGING_ATTEMPT_TTL, SystemTime::now());
+}
+
+fn prune_staging_attempts(root: &Path, keep: usize, ttl: Duration, now: SystemTime) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -2254,7 +2352,14 @@ fn prune_staging_directories(root: &Path, keep: usize) {
         attempts.push((modified, path));
     }
     attempts.sort_by_key(|attempt| std::cmp::Reverse(attempt.0));
-    for (_, path) in attempts.into_iter().skip(keep) {
+    for (modified, path) in attempts.into_iter().skip(keep) {
+        if StagingAttemptLock::is_held(&path) {
+            continue;
+        }
+        let age = now.duration_since(modified).unwrap_or_default();
+        if !path.join(STAGING_ATTEMPT_LOCK).exists() && age < ttl {
+            continue;
+        }
         let _ = fs::remove_dir_all(path);
     }
 }
@@ -2292,7 +2397,7 @@ fn reject_unrecorded_files(directory: &Path, plan: &UpdatePlan) -> Result<(), Up
     for entry in entries {
         let entry = entry.map_err(|source| io_error(directory, source))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == STAGED_MANIFEST_FILE {
+        if name == STAGED_MANIFEST_FILE || name == STAGING_ATTEMPT_LOCK {
             continue;
         }
         if !plan.verified.contains_key(&name) {
@@ -2531,6 +2636,15 @@ pub enum UpdateError {
         /// Version recorded in the install root under the lock.
         recorded: ReleaseVersion,
     },
+    /// A rollback backup is still pending for the recorded version.
+    PendingRollback {
+        /// Version recorded in install.json.
+        version: ReleaseVersion,
+        /// Backup directory left by the unfinished attempt.
+        backup: PathBuf,
+    },
+    /// Neither the install root nor the installer record names a version.
+    InstalledVersionUnknown,
     /// Replacing the running executable was refused by the operating system.
     ///
     /// Nothing was replaced: the caller must restart and retry the update.
@@ -2654,6 +2768,14 @@ impl fmt::Display for UpdateError {
                 f,
                 "install record already says {recorded} but the plan was built from {planned}; re-check the release"
             ),
+            Self::PendingRollback { version, backup } => write!(
+                f,
+                "install record says {version} but the rollback backup {} is still present; the install root may mix versions - run scripts/rollback-restore.ps1 instead of retrying the update",
+                backup.display()
+            ),
+            Self::InstalledVersionUnknown => f.write_str(
+                "cannot determine the installed version: the install root has no install.json and no installer record was found; refusing to assume 0.0.0",
+            ),
             Self::SelfUpdateRequiresRestart { path, message } => write!(
                 f,
                 "cannot move the running image {} aside ({message}); restart and retry, no file was replaced",
@@ -2716,6 +2838,25 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         sha256(bytes).to_string()
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "adpi-service-update-{tag}-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn staging_attempt(root: &Path, sequence: u64) -> PathBuf {
+        let path = root.join(format!(
+            "0.2.0-{}-{sequence}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
     }
 
     #[test]
@@ -2816,5 +2957,52 @@ mod tests {
         assert!(text.contains("version=0.2.0\n"));
         assert!(text.contains("channel=stable\n"));
         assert!(text.contains(&format!("sha256={digest}\n")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staging_prune_keeps_an_attempt_whose_lock_is_held() {
+        let root = temp_dir("prune-locked");
+        let locked = staging_attempt(&root, 1);
+        for sequence in 2..=5 {
+            staging_attempt(&root, sequence);
+        }
+        let lock = StagingAttemptLock::acquire(&locked).unwrap();
+
+        // Everything is old enough to be abandoned, but a held lock wins.
+        prune_staging_attempts(&root, 0, Duration::ZERO, SystemTime::now());
+        assert!(locked.is_dir(), "a locked attempt must never be pruned");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        drop(lock);
+        prune_staging_attempts(&root, 0, Duration::ZERO, SystemTime::now());
+        assert!(!locked.exists(), "an unlocked abandoned attempt is pruned");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn staging_prune_keeps_recent_attempts_until_the_ttl() {
+        let root = temp_dir("prune-ttl");
+        for sequence in 1..=5 {
+            staging_attempt(&root, sequence);
+        }
+
+        prune_staging_attempts(&root, 4, STAGING_ATTEMPT_TTL, SystemTime::now());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            5,
+            "recent attempts are kept even beyond the limit"
+        );
+
+        prune_staging_attempts(&root, 4, Duration::ZERO, SystemTime::now());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            4,
+            "attempts past the TTL are pruned"
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 }

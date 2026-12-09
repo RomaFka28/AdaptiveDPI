@@ -198,6 +198,12 @@ pub struct UpdateOptions {
     pub install_root: PathBuf,
     /// Staging directory inside the install root.
     pub staging_dir: PathBuf,
+    /// Installer data root, used when the install root has no update state.
+    ///
+    /// `adpi install` records the product version in
+    /// `%ProgramData%\AdaptiveDPI\install.json`; the updater only reads it
+    /// as a fallback, never as a trust root.
+    pub data_root: Option<PathBuf>,
 }
 
 impl UpdateOptions {
@@ -226,10 +232,14 @@ impl UpdateOptions {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| install_root.join(DEFAULT_STAGING_DIR_NAME));
+        let data_root = env("ProgramData")
+            .filter(|value| !value.is_empty())
+            .map(|value| PathBuf::from(value).join(adpi_win::installer::PRODUCT_NAME));
         Ok(Self {
             check: *check,
             install_root,
             staging_dir,
+            data_root,
         })
     }
 }
@@ -329,9 +339,13 @@ where
     }
 
     let installer = InstallRoot::new(&options.install_root);
-    let installed = installer
-        .installed_state()?
-        .map_or_else(|| ReleaseVersion::new(0, 0, 0), |state| state.version);
+    let installed = match installer.installed_state()? {
+        Some(state) => state.version,
+        None => installed_version_from_record(options.data_root.as_deref())?,
+    };
+    // A pending rollback backup means the record may name the target while
+    // the root mixes both versions; never answer "up to date" for it.
+    installer.ensure_no_pending_rollback()?;
     let mut host = ServiceUpdateHost::new(control, installer, probe);
 
     let mut client = ReleaseClient::new(transport);
@@ -365,9 +379,11 @@ where
         });
     }
 
-    if metadata.version == installed {
-        let plan = UpdatePlan::new(installed, metadata.version, options.staging_dir.clone())?;
-        let report = apply_update(&mut host, &plan)?;
+    // Build the plan before downloading anything: the downgrade check must
+    // refuse an older release before its payload is staged.
+    let planned = UpdatePlan::new(installed, metadata.version, options.staging_dir.clone())?;
+    if planned.is_current() {
+        let report = apply_update(&mut host, &planned)?;
         return Ok(UpdateOutcome {
             check_only: false,
             available: metadata.version,
@@ -382,6 +398,35 @@ where
         check_only: false,
         available: metadata.version,
         report: Some(report),
+    })
+}
+
+/// Resolves the installed version from the installer record.
+///
+/// `adpi install` writes only `%ProgramData%\AdaptiveDPI\install.json`, so a
+/// fresh installation has no update state in the install root. The record's
+/// `product_version` is then the only recorded version; without it the
+/// update refuses instead of assuming 0.0.0, which would silently disable
+/// downgrade protection.
+fn installed_version_from_record(data_root: Option<&Path>) -> Result<ReleaseVersion, UpdateError> {
+    let Some(data_root) = data_root else {
+        return Err(UpdateError::InstalledVersionUnknown);
+    };
+    let path = data_root.join(adpi_win::installer::INSTALL_RECORD_FILE);
+    if !path.is_file() {
+        return Err(UpdateError::InstalledVersionUnknown);
+    }
+    let record = adpi_win::installer::read_install_record(&path).map_err(|error| {
+        UpdateError::Parse(format!(
+            "installer record {} cannot be read: {error}",
+            path.display()
+        ))
+    })?;
+    ReleaseVersion::parse(&record.product_version).map_err(|error| {
+        UpdateError::Parse(format!(
+            "installer record {} has an invalid product_version: {error}",
+            path.display()
+        ))
     })
 }
 
@@ -423,7 +468,7 @@ mod tests {
     use adpi_service::update::{
         sha256, AttestationStatement, AttestationSubject, AttestationTrust, FailClosedTrust,
         HttpRequest, HttpResponse, ReleaseChannel, SelfTestProbe, Sha256Digest, UpdateError,
-        LATEST_STABLE_RELEASE_URL, UPDATE_LOCK_FILE,
+        LATEST_STABLE_RELEASE_URL, UPDATE_BACKUP_DIR, UPDATE_LOCK_FILE,
     };
     use adpi_service::FakeControl;
     use serde_json::json;
@@ -619,7 +664,20 @@ mod tests {
             check,
             install_root: root.to_path_buf(),
             staging_dir: root.join(DEFAULT_STAGING_DIR_NAME),
+            data_root: None,
         }
+    }
+
+    fn installer_record(version: &str) -> String {
+        json!({
+            "schema_version": adpi_win::installer::INSTALL_RECORD_SCHEMA_VERSION,
+            "product_version": version,
+            "service_name": "AdaptiveDPI",
+            "install_id": "test-install",
+            "install_root": "C:/Program Files/AdaptiveDPI",
+            "data_root": "C:/ProgramData/AdaptiveDPI",
+        })
+        .to_string()
     }
 
     fn seed_installed(root: &Path, version: &str) {
@@ -836,7 +894,10 @@ mod tests {
     #[test]
     fn check_mode_does_not_touch_the_installation() {
         let root = temp_dir("check-root");
-        let options = options(&root, true);
+        let data = temp_dir("check-data");
+        fs::write(data.join("install.json"), installer_record("0.1.0")).unwrap();
+        let mut options = options(&root, true);
+        options.data_root = Some(data.clone());
         let transport = FakeTransport {
             routes: routes(false),
             requests: Vec::new(),
@@ -861,6 +922,7 @@ mod tests {
         assert!(!root.join(UPDATE_LOCK_FILE).exists());
 
         let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(data);
     }
 
     #[test]
@@ -984,6 +1046,7 @@ mod tests {
     #[test]
     fn check_only_never_reports_an_unverified_release_as_available() {
         let root = temp_dir("check-unsigned");
+        seed_installed(&root, "0.1.0");
         let options = options(&root, true);
 
         let error = run_update(
@@ -1110,5 +1173,125 @@ mod tests {
             sanitize_update_token(Some(std::ffi::OsString::from("  ghp_abc123  "))),
             Some("ghp_abc123".to_owned())
         );
+    }
+
+    #[test]
+    fn a_fresh_install_takes_its_version_from_the_installer_record() {
+        let root = temp_dir("installer-record-root");
+        let data = temp_dir("installer-record-data");
+        fs::write(data.join("install.json"), installer_record("0.3.0")).unwrap();
+        let mut options = options(&root, true);
+        options.data_root = Some(data.clone());
+
+        let outcome = run_update(
+            &options,
+            FakeTransport {
+                routes: routes(false),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap();
+
+        // The record is newer than the offered release, so check mode must
+        // report it as installed instead of treating the root as 0.0.0.
+        assert_eq!(outcome.available, ReleaseVersion::new(0, 3, 0));
+        let report = outcome.report.expect("up-to-date report");
+        assert_eq!(report.status, UpdateStatus::UpToDate);
+        assert_eq!(report.installed_version, ReleaseVersion::new(0, 3, 0));
+        assert!(!root.join("install.json").exists());
+
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn an_unknown_installed_version_is_refused_instead_of_assuming_zero() {
+        let root = temp_dir("unknown-version-root");
+
+        let error = run_update(
+            &options(&root, true),
+            FakeTransport {
+                routes: routes(false),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, UpdateError::InstalledVersionUnknown),
+            "unexpected error: {error}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_pending_rollback_backup_is_not_reported_as_up_to_date() {
+        let root = temp_dir("pending-rollback");
+        seed_installed(&root, VERSION);
+        let backup = root.join(UPDATE_BACKUP_DIR).join(VERSION);
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("adpi-service.exe"), b"old").unwrap();
+
+        let error = run_update(
+            &options(&root, false),
+            FakeTransport {
+                routes: routes(false),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, UpdateError::PendingRollback { version, .. } if *version == ReleaseVersion::new(0, 2, 0)),
+            "unexpected error: {error}"
+        );
+        assert!(error.to_string().contains("rollback-restore"), "{error}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_downgrade_is_refused_before_any_asset_is_staged() {
+        let root = temp_dir("downgrade-before-staging");
+        seed_installed(&root, "0.3.0");
+
+        let error = run_update(
+            &options(&root, false),
+            FakeTransport {
+                routes: routes(true),
+                requests: Vec::new(),
+            },
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                UpdateError::Downgrade { current, target }
+                    if *current == ReleaseVersion::new(0, 3, 0)
+                        && *target == ReleaseVersion::new(0, 2, 0)
+            ),
+            "unexpected error: {error}"
+        );
+        let staging = root.join(DEFAULT_STAGING_DIR_NAME);
+        assert!(
+            !staging.exists() || fs::read_dir(&staging).unwrap().next().is_none(),
+            "a downgrade must be refused before the payload is staged"
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 }

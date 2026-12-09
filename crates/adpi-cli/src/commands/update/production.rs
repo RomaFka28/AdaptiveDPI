@@ -109,8 +109,8 @@ impl ServiceControl for ScmService {
     fn query_state(&mut self) -> Result<ServiceState, ServiceError> {
         ScmControl::new(&self.scm)
             .status()
-            .map(map_state)
             .map_err(map_control_error)
+            .and_then(map_state)
     }
 }
 
@@ -137,20 +137,40 @@ impl SelfTestProbe for RunningProbe {
 
 /// Maps the SCM view onto the updater lifecycle states.
 ///
-/// A missing service is reported as stopped: the updater then refuses to
-/// replace files and fails closed. Pending transitions never look stopped, so
-/// files are not swapped while the binary may still be mapped.
-fn map_state(state: ScmState) -> ServiceState {
-    match state {
+/// A missing service is refused instead of reported as stopped: the updater
+/// would otherwise replace files and only fail when it tries to start the
+/// service. Pending transitions never look stopped, so files are not swapped
+/// while the binary may still be mapped.
+fn map_state(state: ScmState) -> Result<ServiceState, ServiceError> {
+    Ok(match state {
         ScmState::Running | ScmState::StartPending | ScmState::ContinuePending => {
             ServiceState::Running
         }
         ScmState::Paused | ScmState::PausePending => ServiceState::Paused,
         ScmState::StopPending => ServiceState::Stopping,
-        ScmState::Stopped | ScmState::NotInstalled => ServiceState::Stopped,
-    }
+        ScmState::Stopped => ServiceState::Stopped,
+        ScmState::NotInstalled => {
+            return Err(ServiceError::Control(
+                "the AdaptiveDPI service is not installed; install the service first".to_owned(),
+            ))
+        }
+    })
 }
 
 fn map_control_error(error: adpi_win::service_manager::ServiceControlError) -> ServiceError {
     ServiceError::Control(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_service_is_refused_instead_of_looking_stopped() {
+        let error = map_state(ScmState::NotInstalled).unwrap_err();
+        assert!(
+            matches!(&error, ServiceError::Control(message) if message.contains("install the service first")),
+            "unexpected error: {error}"
+        );
+    }
 }
