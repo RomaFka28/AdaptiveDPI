@@ -22,6 +22,17 @@
   не-Unicode argv и закрытые потоки; pending-журнал пишется temp+rename.
 - service: `narrow_inbound` входит в capture-подпись (warning о рестарте).
 - core: `flow_capacity = 0` не растит `direct_flows` (тест).
+- update: версия берётся из записи установщика при отсутствии updater-state (или явный
+  отказ), pending rollback определяется по маркеру и восстанавливается
+  `rollback-restore.ps1`, отсутствующая служба и downgrade отвергаются до замены/
+  скачивания, staging-попытки удерживают lock с TTL.
+- config/apply: `config apply` сохраняет коды `config_locked`/`config_stale`/
+  `invalid_config` с деталями; версия domains/strategies проверяется до парсинга.
+- status: `status`, `domains list` и ответ apply ограничены по размеру с
+  маркерами total/truncated.
+- window: откат residue после не-таймаутной ошибки install (по манифесту попытки).
+- CI: audit, deny, coverage, release-тесты `adpi-win`/`adpi-ipc`; serde/serde_json
+  обновлены выше advisory.
 - dns/config: NODATA (Status 0 без A) больше не замораживает весь пин-блок;
   legacy `service.toml` с UTF-8 BOM мигрирует.
 
@@ -38,12 +49,12 @@
 - **Medium: второй экземпляр pipe с тем же именем/ACL** может подделывать ответы
   same-user процессу. Нужен server-process pin (`GetNamedPipeServerProcessId` +
   путь/подпись) или иная схема имени.
-- **Medium: после `adpi install` нет updater-state** → `0.0.0`, downgrade-защита off;
-  читать `product_version` записи установщика или отказывать без состояния.
-- **Medium: `RollbackFailed` оставляет `install.json` = target**, повторный
-  `adpi update` отвечает UpToDate и не чинит смешанный root.
-- **Medium: отсутствующая служба маппится в `Stopped`**, update заменяет файлы и
-  падает на start → `RollbackFailed` вместо раннего отказа.
+- **Low: updater-state fallback** не сверяет `schema_version`/`install_root`/`data_root`
+  записи установщика с текущей установкой; чтение `product_version` обновлением не
+  освежается. **Low: staging-lock** при сбое `acquire` оставляет каталог; TTL-док
+  неточен; на не-Windows `is_held` не эксклюзивен. **Low: `ServiceControl`** док
+  всё ещё говорит, что отсутствующая служба = `Stopped`; отказ происходит в
+  `enter_maintenance` уже после staging.
 - **Medium: stop во время DNS-прохода** ждёт до ~20 с при phase-timeout; SCM
   wait-hint 5 с может истечь. **Medium: pause в полёте во время stop** держит join
   до `CONTROL_TIMEOUT` 5 с.
@@ -67,6 +78,10 @@
 - **Low: выключенная `[dns_pin]`** всё равно раскрывает `auto` и даёт restart-warnings;
   `effective_config` при `auto = false` не ограничивает список 8 именами.
 - **Low: `UpdateOutcome`** документация полей устарела после `--check`-фикса.
+- **Low: `BoundedList`** оценивает байты как `len + 4`, без JSON-экранирования; лимит
+  16 validation issues ограничивает число, но не байты сообщения.
+- **Low: `ensure_no_pending_rollback`** пропускает backup-каталог-симлинк (ручная
+  подмена ФС); ветки Host (не-файловый маркер, не-версионный каталог) без тестов.
 - **Low: staging cleanup** best-effort; pending-журнал без fsync каталога.
 
 Тесты, которых нет: restore_record-ветки, абсолютные дедлайны серверного кадра/записи и DoH-drip,
