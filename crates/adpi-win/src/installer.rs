@@ -911,15 +911,25 @@ impl<'a> Installer<'a> {
             // Keep the bytes: if removing the parent directory fails after
             // the record is gone, the uninstaller must stay retryable.
             let record_path = data_root.join(INSTALL_RECORD_FILE);
-            let record_bytes = fs::read(&record_path).map_err(|error| {
-                ServiceControlError::Io(format!(
-                    "{} cannot be read: {error}",
-                    record_path.display()
-                ))
-            })?;
+            let record_bytes = match fs::read(&record_path) {
+                Ok(bytes) => Some(bytes),
+                // A concurrent uninstall may have removed it already; the
+                // directory check below still decides the outcome.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(ServiceControlError::Io(format!(
+                        "{} cannot be read: {error}",
+                        record_path.display()
+                    )))
+                }
+            };
             remove_owned_file(&record_path)?;
             if let Err(error) = remove_owned_directory(&data_root) {
-                if let Err(restore) = restore_record(&record_path, &record_bytes) {
+                let restored = match record_bytes {
+                    Some(bytes) => restore_record(&record_path, &bytes),
+                    None => Ok(()),
+                };
+                if let Err(restore) = restored {
                     return Err(ServiceControlError::Io(format!(
                         "{} cannot be removed: {error}; the install record could not be restored: {restore}",
                         data_root.display()
@@ -1069,9 +1079,13 @@ impl<'a> Installer<'a> {
         // The record lives inside the data root, so it has to go before the
         // directory; keep its bytes and put them back if that removal fails,
         // otherwise the retry loses its ownership evidence.
+        // A record this attempt never published belongs to someone else; do
+        // not read or restore it. Only our own published record is evidence a
+        // retry may need.
         let record_bytes = created
             .record
             .as_ref()
+            .filter(|record| record.published)
             .and_then(|record| fs::read(&record.path).ok());
         if let Some(record) = created.record.take() {
             remove_owned_record_files(&record);
@@ -1079,7 +1093,7 @@ impl<'a> Installer<'a> {
         if let Some(root) = created.data_root.take() {
             if remove_owned_directory(&root).is_err() {
                 if let Some(bytes) = record_bytes {
-                    let _ = fs::write(root.join(INSTALL_RECORD_FILE), bytes);
+                    let _ = restore_record(&root.join(INSTALL_RECORD_FILE), &bytes);
                 }
             }
         }
@@ -1330,7 +1344,6 @@ fn cleanup_note(path: &Path, cleanup: io::Result<()>) -> String {
     }
 }
 
-/// Removes only the record paths this attempt created during rollback.
 /// Publishes the record bytes without replacing a file that appeared after
 /// the failed removal, so a racing install is never silently overwritten.
 fn restore_record(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1342,6 +1355,7 @@ fn restore_record(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Removes only the record paths this attempt created during rollback.
 fn remove_owned_record_files(record: &RecordOwnership) {
     if record.published {
         let _ = remove_owned_file(&record.path);
