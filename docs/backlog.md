@@ -5,46 +5,66 @@
 
 ## Охота за багами (2026-12-09)
 
-Исправлено в `48a0aee..4590d4f`: потеря preserved-файла при temporary-sweep, зависание
-`run_until` при ошибке accept, slowloris на серверном кадре и на записи ответа,
-отсутствие общего дедлайна DoH, паники CLI на не-Unicode аргументе и закрытом
-stdout/stderr, порядок rollback/uninstall с восстановлением `install.json`,
-`detach_windivert_driver` при ошибке метаданных, BOM в hosts, предсказуемые
-staging-имена (и сломанный после этого парсер pid).
+Исправлено в `48a0aee..3e7a551` (каждый фикс с тестом и ревью):
+
+- installer/uninstall: preserved-файл больше не сметается temporary-sweep; `.old.<nonce>`
+  ограничен лог-именами; payload обновления и артефакты updater в allowlist; `.old`-образ;
+  rollback восстанавливает только свою опубликованную запись атомарно, uninstall —
+  с create-new и сообщением об ошибке; detach драйвера fail-closed; BOM в hosts;
+  uninstall захватывает `.update.lock` и отказывает живому updater-у по pid.
+- IPC: ошибка accept будит соединения перед join; абсолютный дедлайн кадра;
+  абсолютный дедлайн записи кадра; stop-проверки в цикле соединения.
+- DoH: общий бюджет запроса и тела, `DohError::Timeout`.
+- CLI: args_os (не-Unicode = usage), устойчивость к закрытому stdout/stderr, `help`
+  отвергает лишние аргументы, `--json help` — один JSON-документ, `--check` не рекламирует
+  и не ставит старый релиз, env-корни обязаны быть абсолютным локальным путём.
+- window: `fatal` строго парсится и отвергается всеми предикатами готовности;
+  не-Unicode argv и закрытые потоки; pending-журнал пишется temp+rename.
+- service: `narrow_inbound` входит в capture-подпись (warning о рестарте).
+- core: `flow_capacity = 0` не растит `direct_flows` (тест).
 
 Осталось (подтверждено чтением кода, не исправлено):
 
+- **Important: updater ставит конфиги в install root, а служба читает data root.**
+  После `adpi update` новые `service.toml`/`domains.toml`/`strategies.toml` лежат в
+  `%ProgramFiles%\AdaptiveDPI`, `FileConfigStore` читает `%ProgramData%\AdaptiveDPI`;
+  отчёт `Installed`, а поведение старое. Нужно направить config-ассеты в data root
+  (передать его в updater) или явно задокументировать иной контракт.
 - **Important: DNS-pin проверяет сертификат по имени, а не по каждому адресу.**
-  `verify` пишет до 4 A-адресов, но `probe_tls` идёт через WinHTTP по имени и
-  проверяет только выбранный резолвером адрес. Плохой первый адрес снимает весь
-  пин; хороший первый оставляет непроверенные адреса навсегда. Решение: проба
-  каждого адреса с SNI имени (сырой TLS) либо один адрес на имя.
-- **Medium: второй экземпляр pipe с тем же именем/ACL.** `connect_name_verified`
-  проверяет owner/DACL, но same-user процесс может занять дополнительные
-  экземпляры канонического имени и подделывать ответы. Нужен server-process
-  pin (`GetNamedPipeServerProcessId` + путь/подпись) или иная схема имени.
-- **Medium: uninstall не координируется с `.update.lock`.** Параллельный
-  `adpi update` и `adpi uninstall` могут удалять файлы друг под другом.
-- **Medium: `help --json`/лишние аргументы** молча дают текстовую справку и exit 0;
-  нарушение контракта «one JSON document per run».
-- **Medium: env-корни установки/update не проверяются на local absolute path.**
-  `\servershare` или относительный `ProgramFiles` принимаются.
-- **Low: `flow_capacity = 0`** отключает eviction, но `direct_flows` растёт без
-  предела (production всегда 4096).
-- **Low: DNS stop** ждёт текущий DoH-проход; один lookup до ~20 с при phase-timeout,
-  SCM wait-hint 5 с может истечь (mitigated общим дедлайном, не устранено).
-- **Low: rollback** при неудачном `restore_record` молча теряет запись (best-effort).
+  `verify` пишет до 4 A-адресов, `probe_tls` проверяет только выбранный резолвером.
+  Решение: проба каждого адреса с SNI (сырой TLS) либо один адрес на имя.
+- **Medium: второй экземпляр pipe с тем же именем/ACL** может подделывать ответы
+  same-user процессу. Нужен server-process pin (`GetNamedPipeServerProcessId` +
+  путь/подпись) или иная схема имени.
+- **Medium: после `adpi install` нет updater-state** → `0.0.0`, downgrade-защита off;
+  читать `product_version` записи установщика или отказывать без состояния.
+- **Medium: `RollbackFailed` оставляет `install.json` = target**, повторный
+  `adpi update` отвечает UpToDate и не чинит смешанный root.
+- **Medium: отсутствующая служба маппится в `Stopped`**, update заменяет файлы и
+  падает на start → `RollbackFailed` вместо раннего отказа.
+- **Medium: stop во время DNS-прохода** ждёт до ~20 с при phase-timeout; SCM
+  wait-hint 5 с может истечь. **Medium: pause в полёте во время stop** держит join
+  до `CONTROL_TIMEOUT` 5 с.
+- **Medium: `status`/`domains list` безграничны по размеру ответа** при большом
+  парке правил → `response_too_large` навсегда.
+- **Medium: window install, упавший не по таймауту, не откатывается** (residue остаётся).
+- **Low:** resolve_system оставляет detached lookup-потоки; learned-lock при скачке
+  часов; prune staging может удалить активный attempt; apply-режим скачивает
+  payload до проверки Downgrade; evidence publish валидирует одни байты и хеширует путь
+  заново; overflow в pass-shape счётчиках; lowercase `ADPI_WINDOW_*` игнорируется;
+  мёртвая ASCII-проверка `controller_path`; dry-run не проверяет junction;
+  suspended-ребёнок при смерти контроллера между spawn и assign; вердикт TLS-окна
+  client app-data при разрыве считается непрерывным.
 - **Low: env-корни** отклоняют verbatim-путь (`\\?\C:\...`), но mapped drive на UNC
   проходит проверку «локального диска»; нужен реальный тип диска через хелпер adpi-win.
-- **Low: `UpdateOutcome`** документация полей устарела после `--check`-фикса:
-  `report` теперь бывает `Some(UpToDate)`, `available` в этой ветке равен установленной версии.
-- **Low: staging cleanup** best-effort (`let _`): не удалённый частичный каталог переживёт prune;
-  pending-журнал окна пишется temp+rename без fsync каталога (атомарность при крахе есть, при потере питания — нет).
+- **Low: `UpdateOutcome`** документация полей устарела после `--check`-фикса.
+- **Low: staging cleanup** best-effort; pending-журнал без fsync каталога.
 
 Тесты, которых нет: restore_record-ветки, абсолютные дедлайны серверного кадра/записи и DoH-drip,
 non-Unicode argv/closed pipe (bin `adpi-window` и `adpi-cli`), BOM в `read_pins`,
 парсинг сгенерированного staging-имени, `help --json` на уровне процесса,
-обрыв `overwrite_pending`, fault-injection в `stage()`, усиленные проверки poisoned decoder.
+обрыв `overwrite_pending`, fault-injection в `stage()`, усиленные проверки poisoned decoder,
+самопроверка claim по self-pid и pid, появившемуся в окне ретраев, исчерпание bounded-loop.
 
 ## Статус (2026-12-06)
 
