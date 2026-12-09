@@ -42,7 +42,8 @@
 - **Релиз:** updater, подпись и публикация заблокированы до реального ключа,
   custody и owner approval.
 - **Updater оставляет следы в install root (открыто):** `install.json`
-  (состояние апдейтера), `.update.lock`, `.update-backup/` и атомарные
+  (состояние апдейтера), `.update.lock`, `.update-backup/`,
+  `.update-staging/` (`staged.json` и attempt-каталоги) и атомарные
   `.<asset>.<pid>.<seq>.tmp` не входят в список собственных файлов
   install root, который проверяет uninstall, поэтому прерванный `adpi update`
   может заблокировать удаление до ручной уборки. Нужно выровнять раскладку
