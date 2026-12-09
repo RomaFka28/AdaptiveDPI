@@ -2234,6 +2234,7 @@ mod tests {
             "..config.lock.4242.1700000001.8.tmp",
             "logs.tmp",
             "active.toml.1.2.tmp",
+            ".active.toml.4242.7.old",
         ] {
             assert!(is_owned_entry(name, &owned), "{name} is a writer temporary");
         }
@@ -2248,6 +2249,11 @@ mod tests {
             "active.toml.1.2.3.4.tmp",
             ".config.lock.bak",
             "активный.toml.tmp-1",
+            ".active.toml.4242.old",
+            ".active.toml.4x42.7.old",
+            ".active.toml.old",
+            "active.toml.old",
+            ".active.toml.4242.7.old.bak",
         ] {
             assert!(!is_owned_entry(name, &owned), "{name} must stay foreign");
         }

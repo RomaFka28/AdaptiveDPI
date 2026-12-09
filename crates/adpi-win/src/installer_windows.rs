@@ -6533,6 +6533,8 @@ mod updater_install_root_names {
         for name in [
             ".update-backup-evil",
             ".adpi-service.exe.7.tmp",
+            ".adpi-service.exe.4242.old",
+            ".adpi-service.exe.4x42.7.old",
             "\u{430}\u{43a}\u{442}\u{438}\u{432}\u{43d}\u{44b}\u{439}.toml.1.2.tmp",
         ] {
             assert!(
