@@ -3722,8 +3722,12 @@ where
         // поток становится Direct до конца рукопожатия.
         self.flush_held_flow(&key);
         self.take_segmented(&key);
-        if self.config.flow_capacity > 0
-            && !self.direct_flows.contains_key(&key)
+        // Zero means "do not track flows" (see PipelineConfig::sanitized).
+        // Inserting anyway would grow the map without ever evicting.
+        if self.config.flow_capacity == 0 {
+            return;
+        }
+        if !self.direct_flows.contains_key(&key)
             && self.direct_flows.len() >= self.config.flow_capacity
         {
             if let Some((oldest, _)) = self

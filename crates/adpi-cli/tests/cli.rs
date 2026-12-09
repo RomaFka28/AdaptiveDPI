@@ -48,6 +48,21 @@ fn help_separates_available_and_unavailable_commands() {
 }
 
 #[test]
+fn help_rejects_extra_arguments_like_any_other_command() {
+    for args in [
+        vec!["adpi", "help", "status"],
+        vec!["adpi", "--help", "extra"],
+        vec!["adpi", "-h", "status", "garbage"],
+    ] {
+        assert!(
+            parse(args.clone()).is_err(),
+            "{args:?} must be a usage error"
+        );
+    }
+    assert!(parse(["adpi", "help"]).is_ok());
+}
+
+#[test]
 fn help_states_output_channels_and_unavailable_commands() {
     let help = render_help();
 

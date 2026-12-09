@@ -65,3 +65,14 @@ fn decoder_keeps_a_frame_split_across_the_trailing_tail() {
     assert_eq!(decoder.push(&second[5..9]).unwrap(), None);
     assert_eq!(decoder.push(&second[9..]).unwrap().unwrap(), b"second");
 }
+
+#[test]
+fn an_oversized_frame_poisons_the_decoder_without_growing_it() {
+    let mut decoder = FrameDecoder::new();
+    let header = ((MAX_FRAME_SIZE + 1) as u32).to_be_bytes();
+    assert!(decoder.push(&header).is_err());
+    // A poisoned stream keeps reporting the same error and never buffers
+    // more input, so a caller that logs and continues cannot grow it.
+    assert!(decoder.push(&[0u8; 1024]).is_err());
+    assert!(decoder.push(&[]).is_err());
+}

@@ -59,6 +59,10 @@ pub struct StatusSnapshot {
     /// pipeline with `applied=false` is still a degraded service and must
     /// never satisfy the live gate.
     pub applied: bool,
+    /// Sticky fatal state from the service. A latched failure can still
+    /// answer `running`/`attached`, so readiness must reject it explicitly.
+    #[serde(default)]
+    pub fatal: bool,
     /// Configuration version the running service reports.
     pub config_version: u64,
     /// Optional filter id reported by the status document. The shipped
@@ -104,7 +108,7 @@ impl StatusSnapshot {
     /// pipeline, so attachment alone is not a live gate.
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.is_attached() && self.state == STATUS_STATE_RUNNING && self.applied
+        self.is_attached() && self.state == STATUS_STATE_RUNNING && self.applied && !self.fatal
     }
 }
 
@@ -334,6 +338,10 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
         .get("applied")
         .and_then(serde_json::Value::as_bool)
         .ok_or_else(|| "status document has no usable boolean field 'applied'".to_owned())?;
+    let fatal = value
+        .get("fatal")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let snapshot = value
         .get("metrics")
         .and_then(|metrics| metrics.get("snapshot"))
@@ -377,6 +385,7 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
         state: text_field("state")?,
         pipeline: text_field("pipeline")?,
         applied,
+        fatal,
         config_version,
         filter_id,
         success: count_field("success")?,
@@ -529,6 +538,15 @@ mod tests {
         let unapplied = parse_status_document(&unapplied.to_string()).expect("parse unapplied");
         assert!(unapplied.is_attached());
         assert!(!unapplied.is_ready());
+
+        // A latched fatal can still answer running/attached/applied.
+        let mut fatal: serde_json::Value =
+            serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
+        fatal["fatal"] = serde_json::json!(true);
+        let fatal = parse_status_document(&fatal.to_string()).expect("parse fatal");
+        assert!(fatal.is_attached());
+        assert!(fatal.applied);
+        assert!(!fatal.is_ready());
     }
 
     #[test]

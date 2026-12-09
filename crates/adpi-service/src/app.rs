@@ -1061,6 +1061,9 @@ struct CaptureFilterSignature {
     ipv4: bool,
     ipv6: bool,
     tcp: bool,
+    /// Inbound narrowing changes the WinDivert filter text, so a live apply
+    /// cannot switch it without a restart.
+    narrow_inbound: bool,
     /// Canonical form: the filter builder sorts and deduplicates ports.
     ports: Vec<u16>,
     /// Full QUIC opt-in; the raw udp/quic flags alone widen nothing.
@@ -1081,6 +1084,7 @@ impl CaptureFilterSignature {
             ipv4: service.filter.ipv4,
             ipv6: service.filter.ipv6,
             tcp: service.filter.tcp,
+            narrow_inbound: service.filter.narrow_inbound,
             ports,
             quic: quic_capture_enabled(service),
             voice: voice_capture_enabled(service),

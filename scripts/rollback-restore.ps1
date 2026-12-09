@@ -65,7 +65,16 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$OwnNames = @('adpi-cli.exe', 'adpi-service.exe', 'service.toml', 'domains.toml', 'strategies.toml')
+$OwnNames = @(
+    'adpi-cli.exe',
+    'adpi-service.exe',
+    'service.toml',
+    'domains.toml',
+    'strategies.toml',
+    # An update installs the verifier beside the CLI, so a backup of a second
+    # or later update contains it.
+    'verify-windivert-package.ps1'
+)
 $VersionPattern = '^\d+\.\d+\.\d+$'
 
 if ([string]::IsNullOrWhiteSpace($InstallRoot)) {

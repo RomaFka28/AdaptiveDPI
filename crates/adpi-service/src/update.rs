@@ -1105,7 +1105,12 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
         let mut records = Vec::with_capacity(downloads.len());
         for download in downloads {
             let path = directory.join(&download.name);
-            write_atomic(&path, &download.body)?;
+            if let Err(error) = write_atomic(&path, &download.body) {
+                // A failed attempt must not leave a partial directory behind:
+                // prune keeps the newest attempts, so it would survive.
+                let _ = fs::remove_dir_all(&directory);
+                return Err(error);
+            }
             records.push(StagedRecord {
                 name: download.name.clone(),
                 sha256: download.digest,
@@ -1122,9 +1127,17 @@ impl<Transport: ReleaseTransport> ReleaseClient<Transport> {
             channel: metadata.channel,
             assets: records,
         };
-        let encoded = serde_json::to_vec_pretty(&manifest)
-            .map_err(|error| UpdateError::Parse(error.to_string()))?;
-        write_atomic(&directory.join(STAGED_MANIFEST_FILE), &encoded)?;
+        let encoded = match serde_json::to_vec_pretty(&manifest) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&directory);
+                return Err(UpdateError::Parse(error.to_string()));
+            }
+        };
+        if let Err(error) = write_atomic(&directory.join(STAGED_MANIFEST_FILE), &encoded) {
+            let _ = fs::remove_dir_all(&directory);
+            return Err(error);
+        }
         // Bounded staging: a crashed updater must not leave an unbounded pile of
         // attempt directories next to the install root. The newest attempts,
         // including this one, stay available for resume and diagnostics.

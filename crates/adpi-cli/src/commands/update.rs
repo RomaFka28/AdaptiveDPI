@@ -28,8 +28,8 @@ use std::path::{Component, Path, PathBuf};
 
 use adpi_service::update::{
     apply_update, AttestationStatement, AttestationTrust, HttpRequest, HttpResponse, InstallRoot,
-    ReleaseClient, ReleaseTransport, ReleaseVersion, SelfTestProbe, ServiceUpdateHost, UpdateError,
-    UpdatePlan, UpdateReport, UpdateStatus,
+    ReleaseClient, ReleaseTransport, ReleaseVersion, RollbackOutcome, SelfTestProbe,
+    ServiceUpdateHost, UpdateError, UpdatePlan, UpdateReport, UpdateStatus,
 };
 use adpi_service::ServiceControl;
 
@@ -342,21 +342,36 @@ where
     // reported as trusted.
     metadata.verify_attestation(trust)?;
 
-    if metadata.version == installed {
-        let plan = UpdatePlan::new(installed, metadata.version, options.staging_dir.clone())?;
-        let report = apply_update(&mut host, &plan)?;
-        return Ok(UpdateOutcome {
-            check_only: options.check,
-            available: metadata.version,
-            report: Some(report),
-        });
-    }
-
     if options.check {
+        // A check must never install or repair, and an older release is not
+        // "available": report the installed version as up to date instead of
+        // advertising a downgrade.
+        if metadata.version <= installed {
+            return Ok(UpdateOutcome {
+                check_only: true,
+                available: installed,
+                report: Some(UpdateReport {
+                    status: UpdateStatus::UpToDate,
+                    previous_version: installed,
+                    installed_version: installed,
+                    rollback: RollbackOutcome::NotNeeded,
+                }),
+            });
+        }
         return Ok(UpdateOutcome {
             check_only: true,
             available: metadata.version,
             report: None,
+        });
+    }
+
+    if metadata.version == installed {
+        let plan = UpdatePlan::new(installed, metadata.version, options.staging_dir.clone())?;
+        let report = apply_update(&mut host, &plan)?;
+        return Ok(UpdateOutcome {
+            check_only: false,
+            available: metadata.version,
+            report: Some(report),
         });
     }
 
@@ -844,6 +859,33 @@ mod tests {
         assert!(!root.join("install.json").exists());
         assert!(!root.join("adpi-service.exe").exists());
         assert!(!root.join(UPDATE_LOCK_FILE).exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn check_mode_does_not_advertise_an_older_release() {
+        let root = temp_dir("check-older-root");
+        seed_installed(&root, "0.3.0");
+        let options = options(&root, true);
+        let transport = FakeTransport {
+            routes: routes(false),
+            requests: Vec::new(),
+        };
+
+        let outcome = run_update(
+            &options,
+            transport,
+            &AcceptingTrust,
+            FakeControl::new(),
+            Healthy,
+        )
+        .unwrap();
+
+        let report = outcome.report.clone().expect("an up-to-date report");
+        assert_eq!(report.status, UpdateStatus::UpToDate);
+        assert_eq!(outcome.available, ReleaseVersion::new(0, 3, 0));
+        assert_eq!(outcome.summary(), "0.3.0 is already up to date");
 
         let _ = fs::remove_dir_all(root);
     }

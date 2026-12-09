@@ -97,12 +97,36 @@ fn preflight_exit_code(report: &adpi_window::PreflightReport) -> ExitCode {
     }
 }
 
+/// Writes to a stream and ignores a closed pipe: a reader that exits early
+/// must not turn a completed window into a panic and exit 101.
+fn write_stream(mut stream: impl std::io::Write, text: &str) {
+    let _ = stream.write_all(text.as_bytes());
+    let _ = stream.flush();
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<String> = match raw
+        .into_iter()
+        .map(|arg| arg.into_string())
+        .collect::<Result<_, _>>()
+    {
+        Ok(args) => args,
+        Err(_) => {
+            write_stream(
+                std::io::stderr(),
+                "adpi-window: an argument is not valid Unicode\n",
+            );
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
     match run(&args) {
         Ok(code) => code,
         Err(failure) => {
-            eprintln!("adpi-window: {}", sanitize(&failure.message));
+            write_stream(
+                std::io::stderr(),
+                &format!("adpi-window: {}\n", sanitize(&failure.message)),
+            );
             ExitCode::from(failure.code)
         }
     }
@@ -140,7 +164,7 @@ fn run(args: &[String]) -> Result<ExitCode, CliFailure> {
         .map_err(|error| CliFailure::new(EXIT_USAGE, error.message().to_owned()))?;
     match invocation {
         Invocation::Help => {
-            print!("{USAGE}");
+            write_stream(std::io::stdout(), USAGE);
             Ok(ExitCode::SUCCESS)
         }
         Invocation::Run(spec) => execute(&spec),
@@ -196,7 +220,7 @@ fn execute(spec: &WindowSpec) -> Result<ExitCode, CliFailure> {
         )
         .map_err(|error| CliFailure::new(EXIT_PREFLIGHT, error.to_string()))?;
         let document = preflight_document(spec, &report);
-        println!("{document}");
+        write_stream(std::io::stdout(), &format!("{document}\n"));
         return Ok(preflight_exit_code(&report));
     }
 
@@ -281,7 +305,7 @@ fn print_live_summary(spec: &WindowSpec, nonce: &str, outcome: &adpi_window::Liv
         "active_processes_at_close": outcome.evidence.counters.active_processes_at_close,
         "failure": outcome.evidence.failure,
     });
-    println!("{summary}");
+    write_stream(std::io::stdout(), &format!("{summary}\n"));
 }
 
 #[cfg(windows)]

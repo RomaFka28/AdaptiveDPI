@@ -212,7 +212,11 @@ pub fn is_probe_helper(args: &[String]) -> bool {
 
 /// Runs the helper body.
 pub fn probe_helper_main() {
-    println!("adpi-window dry-run probe: ok");
+    // The probe runs inside the production job object; a closed pipe must
+    // not abort it with a panic.
+    let mut stdout = std::io::stdout();
+    let _ = std::io::Write::write_all(&mut stdout, b"adpi-window dry-run probe: ok\n");
+    let _ = std::io::Write::flush(&mut stdout);
 }
 
 /// Staging factory for a non-elevated rehearsal: exclusive plain directories,

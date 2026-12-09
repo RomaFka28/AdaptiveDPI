@@ -1675,17 +1675,32 @@ impl EvidenceStore {
             return Err(invalid("serialized evidence is not ASCII"));
         }
         let path = self.pending_path();
+        // Publish through a sibling temporary and a rename: a crash or a full
+        // disk mid-write must keep the previous journal, not truncate it.
+        let temporary = path.with_extension("json.tmp");
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&path)
+            .open(&temporary)
             .map_err(|error| {
-                invalid(format!("cannot rewrite '{}': {error}", display_path(&path)))
+                invalid(format!(
+                    "cannot rewrite '{}': {error}",
+                    display_path(&temporary)
+                ))
             })?;
         file.write_all(&bytes)
             .and_then(|()| file.sync_all())
-            .map_err(|error| invalid(format!("cannot write '{}': {error}", display_path(&path))))?;
+            .map_err(|error| {
+                invalid(format!(
+                    "cannot write '{}': {error}",
+                    display_path(&temporary)
+                ))
+            })?;
+        drop(file);
+        std::fs::rename(&temporary, &path).map_err(|error| {
+            invalid(format!("cannot replace '{}': {error}", display_path(&path)))
+        })?;
         Ok(path)
     }
 
@@ -2086,6 +2101,7 @@ mod tests {
             state: "running".to_owned(),
             pipeline: "attached".to_owned(),
             applied: true,
+            fatal: false,
             config_version: 3,
             filter_id: None,
             success: 10,

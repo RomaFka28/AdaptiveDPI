@@ -49,6 +49,7 @@ function New-FakeInstall {
     # Files that existed before the 0.1.0 -> 0.2.0 update; only these are recorded.
     Set-File $backup 'adpi-cli.exe' 'old cli'
     Set-File $backup 'service.toml' 'old service'
+    Set-File $backup 'verify-windivert-package.ps1' 'old verifier'
     # State after the updater replaced the files and added a config.
     Set-File $root 'adpi-cli.exe' 'new cli'
     Set-File $root 'service.toml' 'new service'
@@ -122,6 +123,7 @@ try {
         Assert-Equal 0 $result.Exit "restore should succeed: $($result.Output)"
         Assert-Equal 'old cli' (Get-FileText $root 'adpi-cli.exe') 'adpi-cli.exe must be restored'
         Assert-Equal 'old service' (Get-FileText $root 'service.toml') 'service.toml must be restored'
+        Assert-Equal 'old verifier' (Get-FileText $root 'verify-windivert-package.ps1') 'the verifier must be restored'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'strategies.toml'))) 'newly installed strategies.toml must be deleted'
         Assert-Equal 'pre-existing but not backed up' (Get-FileText $root 'domains.toml') 'unrecorded own file must survive'
         Assert-Equal 'foreign driver copy' (Get-FileText $root 'windivert.dll') 'foreign file must survive'

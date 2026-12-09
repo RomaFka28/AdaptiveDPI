@@ -236,7 +236,25 @@ where
     let value = env(name)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ServiceControlError::Io(format!("{name} is not set")))?;
-    Ok(PathBuf::from(value))
+    let path = PathBuf::from(value);
+    // The value decides where the service binary, the configuration and the
+    // install record land, so a relative or UNC path must be refused: a
+    // relative path depends on the elevation process CWD and a network share
+    // is not the protected local root the installer secures.
+    let local_drive = matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    ) && !path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir));
+    if !path.is_absolute() || !local_drive {
+        return Err(ServiceControlError::Io(format!(
+            "{name} must be an absolute local drive path, got {}",
+            path.display()
+        )));
+    }
+    Ok(path)
 }
 
 /// Production runner over the Windows installer host and local SCM.
@@ -524,5 +542,19 @@ mod tests {
             assert!(matches!(empty, ServiceControlError::Io(_)));
             assert!(empty.to_string().contains(name), "{empty}");
         }
+    }
+
+    #[test]
+    fn required_program_directories_reject_relative_and_unc_values() {
+        for value in ["relative\\AdaptiveDPI", "\\\\server\\share\\AdaptiveDPI"] {
+            let error = required_env_dir("ProgramFiles", |_| Some(OsString::from(value)))
+                .expect_err("a non-local program directory must fail");
+            assert!(matches!(error, ServiceControlError::Io(_)), "{error}");
+            assert!(error.to_string().contains("ProgramFiles"), "{error}");
+        }
+        required_env_dir("ProgramFiles", |_| {
+            Some(OsString::from(r"C:\Program Files"))
+        })
+        .expect("a local absolute path is accepted");
     }
 }

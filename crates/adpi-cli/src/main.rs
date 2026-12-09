@@ -71,7 +71,18 @@ fn main() -> ExitCode {
     };
 
     if matches!(cli.command, adpi_cli::CliCommand::Help) {
-        write_stream(std::io::stdout(), &render_help());
+        // The --json contract is one JSON document per run, help included.
+        if cli.json {
+            write_stream(
+                std::io::stdout(),
+                &format!(
+                    "{}\n",
+                    serde_json::json!({ "status": "ok", "help": render_help() })
+                ),
+            );
+        } else {
+            write_stream(std::io::stdout(), &render_help());
+        }
         return ExitCode::from(0);
     }
 

@@ -287,7 +287,7 @@ where
         return Err(CliError::Usage("missing command".to_owned()));
     };
     let command = match name.as_str() {
-        "--help" | "-h" | "help" => CliCommand::Help,
+        "--help" | "-h" | "help" if rest.is_empty() => CliCommand::Help,
         "status" if rest.is_empty() => CliCommand::Status,
         "doctor" if rest.is_empty() => CliCommand::Doctor,
         "config" if rest.first().map(String::as_str) == Some("validate") && rest.len() == 2 => {

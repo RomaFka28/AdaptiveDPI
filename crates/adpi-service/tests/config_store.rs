@@ -61,6 +61,20 @@ strategy_candidates = ["tls_split"]
 
 const INVALID_DOMAINS: &str = "version = 1\n";
 
+/// Service document whose only difference from the default is inbound
+/// narrowing, which still changes the WinDivert filter text.
+const NARROW_SERVICE: &str = r#"version = 1
+
+[filter]
+ipv4 = true
+ipv6 = false
+tcp = true
+udp = false
+quic = false
+narrow_inbound = true
+ports = [80, 443]
+"#;
+
 /// Service document that turns UDP/QUIC capture on, which changes the
 /// WinDivert filter the adapter builds when it opens.
 const QUIC_SERVICE: &str = r#"version = 1
@@ -932,6 +946,27 @@ fn a_capture_filter_change_warns_that_a_restart_is_required() {
             .as_str()
             .is_some_and(|message| message.contains("restart"))),
         "the warning must tell the operator what to do: {warnings:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn narrowing_inbound_warns_that_a_restart_is_required() {
+    let directory = TestDir::new("capture-narrow");
+    let app = ServiceApp::new(None).with_config_store(directory.store("active", INITIAL_DOMAINS));
+    let (owner, _status) = OpenOwner::new();
+    app.attach_owned_data_path(Box::new(owner))
+        .expect("data path attaches");
+
+    let candidate = directory.sources_with_service("narrow", NARROW_SERVICE, INITIAL_DOMAINS);
+    let response = apply(&app, &candidate).expect("narrow candidate applies");
+
+    let warnings = response["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == json!("capture.restart_required")),
+        "inbound narrowing rebuilds the filter: {warnings:?}"
     );
 }
 
