@@ -87,6 +87,8 @@ jobs:
         run: cargo test --workspace --all-targets --locked --target x86_64-pc-windows-gnu
       - name: Compile the release test targets
         run: cargo test --workspace --release --no-run --locked --target x86_64-pc-windows-gnu
+      - name: Run release-profile tests for adpi-win and adpi-ipc
+        run: cargo test -p adpi-win -p adpi-ipc --release --locked --target x86_64-pc-windows-gnu
 
   # The demoted live path is never executed here: these tests parse and
   # exercise the orchestrator against fakes and harmless child processes,
@@ -181,3 +183,70 @@ jobs:
         run: rustup target add x86_64-pc-windows-msvc
       - name: Build workspace
         run: cargo build --workspace --locked --target x86_64-pc-windows-msvc
+
+  audit:
+    name: cargo audit
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Run cargo audit
+        run: cargo audit
+
+  deny:
+    name: cargo deny
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Run cargo deny check
+        run: cargo deny check
+
+  coverage:
+    name: coverage
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install MinGW linker
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+      - name: Put MinGW on PATH
+        shell: pwsh
+        run: echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+      - name: Add llvm-tools component
+        run: rustup component add llvm-tools-preview
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Generate coverage report
+        run: cargo llvm-cov --workspace --all-targets --locked --target x86_64-pc-windows-gnu --lcov --output-path lcov.info
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+      - name: Upload to Coveralls
+        if: ${{ secrets.COVERALLS_TOKEN != '' }}
+        continue-on-error: true
+        uses: coverallsapp/github-action@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path-to-lcov: lcov.info
