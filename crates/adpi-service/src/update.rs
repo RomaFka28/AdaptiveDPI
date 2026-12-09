@@ -1557,9 +1557,13 @@ pub trait UpdateHost {
     /// The default is a no-op for hosts without file state. The real host
     /// writes a marker inside the backup so a later update can tell a pending
     /// rollback from a backup that only `commit` failed to delete.
-    fn mark_rollback_pending(&mut self, _plan: &UpdatePlan) {}
+    fn mark_rollback_pending(&mut self, _plan: &UpdatePlan) -> Result<(), UpdateError> {
+        Ok(())
+    }
     /// Clears that marker after a successful restore and start.
-    fn clear_rollback_pending(&mut self, _plan: &UpdatePlan) {}
+    fn clear_rollback_pending(&mut self, _plan: &UpdatePlan) -> Result<(), UpdateError> {
+        Ok(())
+    }
 }
 
 /// Runs the update state machine.
@@ -1623,7 +1627,14 @@ fn rollback<Host: UpdateHost>(
     cause: UpdateError,
 ) -> UpdateReport {
     let reason = cause.to_string();
-    host.mark_rollback_pending(plan);
+    // A marker that cannot be written is not silently lost: it is named in
+    // every failure outcome, because the next run could otherwise pass on a
+    // mixed root.
+    let marker_note = host
+        .mark_rollback_pending(plan)
+        .err()
+        .map(|error| format!("; the rollback marker could not be written: {error}"))
+        .unwrap_or_default();
     if let Err(stop_error) = host.stop_service() {
         // The service may still be running, so a restored file is not a clean
         // rollback. Try the restore for recovery, but never label this state
@@ -1640,13 +1651,20 @@ fn rollback<Host: UpdateHost>(
             status: UpdateStatus::RollbackFailed,
             previous_version: plan.current,
             installed_version: plan.target,
-            rollback: RollbackOutcome::Failed { reason, error },
+            rollback: RollbackOutcome::Failed {
+                reason,
+                error: format!("{error}{marker_note}"),
+            },
         };
     }
     match host.restore_previous(plan) {
         Ok(()) => match host.start_service() {
             Ok(()) => {
-                host.clear_rollback_pending(plan);
+                let clear_note = host
+                    .clear_rollback_pending(plan)
+                    .err()
+                    .map(|error| format!("; the rollback marker could not be removed: {error}"))
+                    .unwrap_or_default();
                 let _ = host.leave_maintenance();
                 UpdateReport {
                     status: UpdateStatus::RolledBack,
@@ -1654,7 +1672,7 @@ fn rollback<Host: UpdateHost>(
                     installed_version: plan.current,
                     rollback: RollbackOutcome::Restored {
                         version: plan.current,
-                        reason,
+                        reason: format!("{reason}{clear_note}"),
                     },
                 }
             }
@@ -1664,7 +1682,9 @@ fn rollback<Host: UpdateHost>(
                 installed_version: plan.current,
                 rollback: RollbackOutcome::Failed {
                     reason,
-                    error: format!("previous version restored but failed to start: {error}"),
+                    error: format!(
+                        "previous version restored but failed to start: {error}{marker_note}"
+                    ),
                 },
             },
         },
@@ -1674,7 +1694,7 @@ fn rollback<Host: UpdateHost>(
             installed_version: plan.target,
             rollback: RollbackOutcome::Failed {
                 reason,
-                error: error.to_string(),
+                error: format!("{error}{marker_note}"),
             },
         },
     }
@@ -1864,18 +1884,33 @@ impl InstallRoot {
     /// the target while the root still mixes both versions. Answering "up to
     /// date" for that state would hide the mixed root forever.
     pub fn ensure_no_pending_rollback(&self) -> Result<(), UpdateError> {
-        let Some(state) = self.installed_state()? else {
-            return Ok(());
+        let root = self.root.join(UPDATE_BACKUP_DIR);
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(io_error(&root, error)),
         };
-        let backup = self
-            .root
-            .join(UPDATE_BACKUP_DIR)
-            .join(state.version.to_string());
-        if backup.join(ROLLBACK_PENDING_MARKER).is_file() {
-            return Err(UpdateError::PendingRollback {
-                version: state.version,
-                backup,
-            });
+        // Scan every backup, not only the recorded version: an install that
+        // failed before install.json advanced leaves its marker under the
+        // target version while the state still names the old one.
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error(&root, error))?;
+            let backup = entry.path();
+            if !backup.is_dir() || !backup.join(ROLLBACK_PENDING_MARKER).is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let version = ReleaseVersion::parse(&name.to_string_lossy())
+                .ok()
+                .or_else(|| {
+                    self.installed_state()
+                        .ok()
+                        .flatten()
+                        .map(|state| state.version)
+                });
+            if let Some(version) = version {
+                return Err(UpdateError::PendingRollback { version, backup });
+            }
         }
         Ok(())
     }
@@ -2067,7 +2102,8 @@ impl InstallRoot {
     /// recovery afterwards needs an operator-made LKG copy taken before the
     /// update, because the install root no longer holds the previous version.
     /// A leftover backup is safe, so a removal failure is returned but never
-    /// turns an installed update into a failed one.
+    /// turns an installed update into a failed one; the next run prunes it
+    /// because only a rollback marker (not the directory) refuses an update.
     pub fn commit(&mut self) -> Result<(), UpdateError> {
         let Some(backup) = self.backup.take() else {
             return Ok(());
@@ -2533,24 +2569,28 @@ impl<Control: ServiceControl, Probe: SelfTestProbe> UpdateHost
         self.installer.commit()
     }
 
-    fn mark_rollback_pending(&mut self, plan: &UpdatePlan) {
-        let backup = self
+    fn mark_rollback_pending(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
+        let marker = self
             .installer
             .root
             .join(UPDATE_BACKUP_DIR)
-            .join(plan.target.to_string());
-        // Best effort: without the marker the next run may retry a possibly
-        // mixed root, so a failure is not hidden from the error path.
-        let _ = fs::write(backup.join(ROLLBACK_PENDING_MARKER), b"rollback pending\n");
+            .join(plan.target.to_string())
+            .join(ROLLBACK_PENDING_MARKER);
+        fs::write(&marker, b"rollback pending\n").map_err(|error| io_error(&marker, error))
     }
 
-    fn clear_rollback_pending(&mut self, plan: &UpdatePlan) {
-        let backup = self
+    fn clear_rollback_pending(&mut self, plan: &UpdatePlan) -> Result<(), UpdateError> {
+        let marker = self
             .installer
             .root
             .join(UPDATE_BACKUP_DIR)
-            .join(plan.target.to_string());
-        let _ = fs::remove_file(backup.join(ROLLBACK_PENDING_MARKER));
+            .join(plan.target.to_string())
+            .join(ROLLBACK_PENDING_MARKER);
+        match fs::remove_file(&marker) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(&marker, error)),
+        }
     }
 }
 

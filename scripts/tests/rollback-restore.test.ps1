@@ -131,6 +131,18 @@ try {
         Assert-Equal '0.1.0' $state.version 'install.json must record the previous version'
     }
 
+    Assert-Case 'ignores and clears the rollback-pending marker' {
+        $root = New-FakeInstall
+        $backup = Join-Path (Join-Path $root '.update-backup') '0.2.0'
+        Set-File $backup '.rollback-pending' 'pending'
+        $dry = Invoke-Restore -Root $root -PreviousVersion '0.1.0' -DryRun
+        Assert-Equal 0 $dry.Exit "dry run must accept the marker: $($dry.Output)"
+        Assert-True (Test-Path -LiteralPath (Join-Path $backup '.rollback-pending')) 'a dry run must not delete the marker'
+        $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0'
+        Assert-Equal 0 $result.Exit "restore must succeed: $($result.Output)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $backup '.rollback-pending'))) 'the marker must be cleared after recovery'
+    }
+
     Assert-Case 'keeps own files absent from the backup when not listed in -NewFiles' {
         $root = New-FakeInstall
         $result = Invoke-Restore -Root $root -PreviousVersion '0.1.0'

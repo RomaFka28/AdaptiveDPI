@@ -76,6 +76,9 @@ $OwnNames = @(
     'verify-windivert-package.ps1'
 )
 $VersionPattern = '^\d+\.\d+\.\d+$'
+# Marker the updater leaves in a backup whose rollback did not finish. It is not
+# an artifact to restore, and it must be cleared once recovery succeeds.
+$RollbackMarker = '.rollback-pending'
 
 if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
     throw 'ADPI_INSTALL_ROOT is not set and -InstallRoot was not given'
@@ -102,6 +105,9 @@ $recorded = New-Object 'System.Collections.Generic.List[string]'
 foreach ($entry in @(Get-ChildItem -LiteralPath $backup -Force)) {
     if ($entry.PSIsContainer) {
         throw "Backup entry is not a flat file: $($entry.Name)"
+    }
+    if ($entry.Name -ceq $RollbackMarker) {
+        continue
     }
     if ($OwnNames -cnotcontains $entry.Name) {
         throw "Backup contains a file that is not an AdaptiveDPI artifact: $($entry.Name)"
@@ -167,6 +173,9 @@ if ($PreviousVersion -notmatch $VersionPattern) {
 }
 
 if ($DryRun) {
+    if (Test-Path -LiteralPath (Join-Path $backup $RollbackMarker) -PathType Leaf) {
+        Write-Output "Dry run: would clear the $RollbackMarker marker"
+    }
     Write-Output "Dry run: backup $backup holds $($recorded -join ', ')"
     Write-Output "Dry run: would restore $($recorded -join ', ') into $InstallRoot"
     if ($deletable.Count -gt 0) {
@@ -194,6 +203,12 @@ foreach ($name in $deletable) {
 $json = [ordered]@{ version = $PreviousVersion; channel = 'stable' } | ConvertTo-Json
 [System.IO.File]::WriteAllText($statePath, $json, [System.Text.UTF8Encoding]::new($false))
 Write-Output "Set install.json to version $PreviousVersion (channel stable)"
+
+$markerPath = Join-Path $backup $RollbackMarker
+if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+    Remove-Item -LiteralPath $markerPath -Force
+    Write-Output "Cleared the $RollbackMarker marker; the next update is no longer blocked"
+}
 
 $retained = @(Get-ChildItem -LiteralPath $InstallRoot -File -Force |
     Where-Object { $OwnNames -ccontains $_.Name -and -not $recorded.Contains($_.Name) -and -not $deleted.Contains($_.Name) })
