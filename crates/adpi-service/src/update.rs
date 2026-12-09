@@ -2181,9 +2181,12 @@ fn is_stale_image_name(name: &str) -> bool {
         return false;
     };
     // <asset>.<pid>.<sequence>
-    rest.rsplitn(3, '.')
-        .nth(2)
-        .is_some_and(|asset| classify_asset(asset).is_ok())
+    let mut parts = rest.rsplitn(3, '.');
+    let (Some(sequence), Some(pid), Some(asset)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    is_decimal(pid) && is_decimal(sequence) && classify_asset(asset).is_ok()
 }
 
 /// Unique path a running image is renamed to before it is replaced.
@@ -2700,6 +2703,43 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         sha256(bytes).to_string()
+    }
+
+    #[test]
+    fn every_installable_asset_is_known_to_uninstall() {
+        for name in adpi_config::UPDATE_PAYLOAD_FILES {
+            assert!(classify_asset(name).is_ok(), "{name} must be installable");
+        }
+        for name in [
+            "adpi-service.exe",
+            "adpi-cli.exe",
+            "service.toml",
+            "domains.toml",
+            "strategies.toml",
+            "verify-windivert-package.ps1",
+        ] {
+            assert!(classify_asset(name).is_ok(), "{name} is an asset");
+            assert!(
+                adpi_config::UPDATE_PAYLOAD_FILES
+                    .iter()
+                    .any(|payload| payload.eq_ignore_ascii_case(name)),
+                "{name} must be in the uninstall payload"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_image_name_needs_numeric_pid_and_sequence() {
+        assert!(is_stale_image_name(".adpi-cli.exe.4242.7.old"));
+        for name in [
+            ".adpi-cli.exe.x.7.old",
+            ".adpi-cli.exe.4242.y.old",
+            ".adpi-cli.exe.4242.old",
+            "adpi-cli.exe.4242.7.old",
+            ".foreign.exe.4242.7.old",
+        ] {
+            assert!(!is_stale_image_name(name), "{name} must stay foreign");
+        }
     }
 
     #[test]

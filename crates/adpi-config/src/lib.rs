@@ -54,6 +54,9 @@ pub const UPDATE_STAGING_DIR: &str = ".update-staging";
 /// Install-state document written by the updater into the install root.
 pub const UPDATE_STATE_FILE: &str = "install.json";
 
+/// Installing service binary, also written into the install root by an update.
+pub const SERVICE_BINARY_FILE: &str = "adpi-service.exe";
+
 /// Command-line binary the updater installs beside the service.
 pub const CLI_BINARY_FILE: &str = "adpi-cli.exe";
 
@@ -67,7 +70,7 @@ pub const VERIFIER_SCRIPT_FILE: &str = "verify-windivert-package.ps1";
 /// script. Uninstall must recognise exactly these names; a payload file it
 /// did not know would either abort verification or survive the removal.
 pub const UPDATE_PAYLOAD_FILES: [&str; 6] = [
-    "adpi-service.exe",
+    SERVICE_BINARY_FILE,
     SERVICE_FILE,
     DOMAINS_FILE,
     STRATEGIES_FILE,

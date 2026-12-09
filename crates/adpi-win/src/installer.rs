@@ -37,7 +37,7 @@ use crate::service_manager::{
 pub const PRODUCT_NAME: &str = SERVICE_NAME;
 
 /// Name of the service executable inside the install root.
-pub const SERVICE_BINARY_FILE: &str = "adpi-service.exe";
+pub use adpi_config::SERVICE_BINARY_FILE;
 
 /// Name of the install record inside the data root.
 pub const INSTALL_RECORD_FILE: &str = "install.json";
@@ -721,6 +721,12 @@ impl<'a> Installer<'a> {
         self.ensure_admin()?;
         let install_root = options.install_root();
         let data_root = options.data_root();
+        // Windows refuses to delete a running image. Stopping the service and
+        // removing the roots first would leave the machine half-uninstalled
+        // and every retry from this path failing, so refuse before any change
+        // while the operator can still run the copied CLI from elsewhere.
+        let running_image = std::env::current_exe().ok();
+        ensure_uninstall_not_from_install_root(&install_root, running_image.as_deref())?;
         self.host
             .reap_stale_staging(&data_root, &options.program_data_dir)?;
         if path_is_absent(&install_root)?
@@ -1460,6 +1466,26 @@ fn verify_data_root_removable(
             let allowed: Vec<&str> = names.iter().map(String::as_str).collect();
             verify_root_entries(&logs, &allowed, &[], &[])?;
         }
+    }
+    Ok(())
+}
+
+/// Rejects an uninstall whose own image lives in the root it deletes.
+fn ensure_uninstall_not_from_install_root(
+    install_root: &Path,
+    running_image: Option<&Path>,
+) -> Result<(), ServiceControlError> {
+    let Some(running_image) = running_image else {
+        return Ok(());
+    };
+    let running = fs::canonicalize(running_image).unwrap_or_else(|_| running_image.to_path_buf());
+    let root = fs::canonicalize(install_root).unwrap_or_else(|_| install_root.to_path_buf());
+    if running != root && running.starts_with(&root) {
+        return Err(ServiceControlError::InstallRecord(format!(
+            "uninstall is running from {} inside the install root {}; run the copied adpi-cli.exe from outside it",
+            running.display(),
+            root.display()
+        )));
     }
     Ok(())
 }
@@ -2213,6 +2239,24 @@ mod tests {
             ServiceControlError::StopTimeout(ServiceState::Running)
         );
         assert_eq!(driver.calls(), vec!["image_path", "query", "stop", "query"]);
+    }
+
+    #[test]
+    fn uninstall_refuses_to_run_from_inside_the_install_root() {
+        let root = std::env::temp_dir().join(format!("adpi-uninstall-self-{}", std::process::id()));
+        fs::create_dir_all(&root).expect("self test root");
+        let inside = root.join("adpi-cli.exe");
+        fs::write(&inside, b"self").expect("running image");
+        let error = ensure_uninstall_not_from_install_root(&root, Some(&inside))
+            .expect_err("a running image inside the root is refused");
+        assert!(
+            matches!(error, ServiceControlError::InstallRecord(_)),
+            "{error:?}"
+        );
+        let outside = std::env::temp_dir().join("adpi-cli.exe");
+        ensure_uninstall_not_from_install_root(&root, Some(&outside))
+            .expect("an image outside the root is allowed");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
