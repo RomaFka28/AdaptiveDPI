@@ -83,8 +83,9 @@ pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct PinOutcome {
     /// Names examined in the pass: DoH lookups plus explicit mappings.
     pub checked: usize,
-    /// Names that got a pin: the system answer shared no address with DoH,
-    /// or the block already pinned the name and DoH alone decided.
+    /// Names that got a pin: a DoH answer that differed from the system one,
+    /// a name the block already pinned (DoH decided), or an explicit static
+    /// mapping.
     pub pinned: usize,
     /// Names without a usable pin: a failed DoH lookup, or a pin removed
     /// again because its certificate probe failed. A later attempt retries.
@@ -1427,6 +1428,98 @@ mod tests {
                 .any(|name| config.static_hosts.contains_key(name)),
             "a static name is never expanded twice"
         );
+    }
+    #[test]
+    fn an_overlap_from_a_direct_caller_writes_one_line_and_counts_once() {
+        let (dir, path) = temp_hosts("static-overlap", "127.0.0.1 localhost\n");
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["proxy.example".to_owned()],
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([(
+                "proxy.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 50),
+            )]),
+            verify: false,
+        };
+        let outcome = apply_at(
+            &config,
+            &path,
+            &|_, _| panic!("the static mapping must win for an overlapping name"),
+            &|_| true,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(outcome.checked, 1);
+        assert_eq!(outcome.pinned, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.matches("proxy.example").count(),
+            1,
+            "one name, one line: {text}"
+        );
+        assert!(text.contains("192.0.2.50 proxy.example"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stop_during_the_static_loop_cancels_the_pass() {
+        let (dir, path) = temp_hosts(
+            "static-cancel",
+            "# BEGIN AdaptiveDPI DNS pin\n192.0.2.1 old.example\n# END AdaptiveDPI DNS pin\n",
+        );
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: Vec::new(),
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([
+                ("a.example".to_owned(), Ipv4Addr::new(192, 0, 2, 10)),
+                ("b.example".to_owned(), Ipv4Addr::new(192, 0, 2, 11)),
+            ]),
+            verify: false,
+        };
+        let calls = std::cell::Cell::new(0_u32);
+        let outcome = apply_at(&config, &path, &|_, _| Ok(Vec::new()), &|_| true, &|| {
+            let seen = calls.get();
+            calls.set(seen + 1);
+            seen >= 1
+        })
+        .unwrap();
+        assert!(outcome.cancelled, "a cancelled static pass is not a result");
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("old.example"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_doh_name_skips_static_mappings_and_keeps_the_block() {
+        let (dir, path) = temp_hosts(
+            "static-failopen",
+            "# BEGIN AdaptiveDPI DNS pin\n192.0.2.1 old.example\n# END AdaptiveDPI DNS pin\n",
+        );
+        let config = DnsPinConfig {
+            enabled: true,
+            hosts: vec!["doh.example".to_owned()],
+            refresh_seconds: 0,
+            auto: false,
+            static_hosts: std::collections::BTreeMap::from([(
+                "proxy.example".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 50),
+            )]),
+            verify: false,
+        };
+        let outcome = apply_at(&config, &path, &|_, _| Err(()), &|_| true, &|| false).unwrap();
+        assert_eq!(outcome.failed, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("192.0.2.50"),
+            "static mappings wait for a clean pass: {text}"
+        );
+        assert!(text.contains("192.0.2.1 old.example"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
     fn a_failed_pass_retries_twice_before_giving_up() {
