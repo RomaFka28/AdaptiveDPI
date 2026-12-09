@@ -493,15 +493,14 @@ P-256 verifier. Репозиторий приватный, поэтому update
 ## Разрез installer_windows (2026-12-09)
 
 Файл `crates/adpi-win/src/installer_windows.rs` вырос до 6555 строк; он разрезан
-на фасад (310 строк: объявления модулей, ре-экспорты, два `cfg(test)`-модуля)
+на фасад (318 строк: объявления модулей, ре-экспорты, два `cfg(test)`-модуля)
 и 13 подмодулей: `security`, `event_log`, `win32`, `path`, `powershell`,
 `sha256`, `trust_anchor`, `staging`, `package`, `record`, `install`, `uninstall`,
 `host`. Переносы тел механические: менялись только видимость (`pub(super)` для
 вызовов из родителя), импорты и пути `include_str!`; поведение и публичные пути
-сохранены. Каждый слайс прошёл Hy4 и DeepSeek, выборочно SubQ и Muse;
-`adpi-win` зелёный (158 lib, 16 `installer_windows`, 85 `installer_windivert`),
-release lib clippy чист. Живая сборка остаётся `312e11b`: это refactor без
-изменения рантайма.
+сохранены. `adpi-win` зелёный (158 lib, 16 `installer_windows`, 85
+`installer_windivert`), release lib clippy чист. На живом контуре остаётся
+`312e11b` (см. выше): это refactor без изменения рантайма.
 
 ## Карта документов
 
