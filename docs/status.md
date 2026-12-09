@@ -181,7 +181,9 @@ ClientHello, TTL-джиттер по оценкам endpoint. Без измер�
   его же писатели (`<name>.tmp`, `<name>.tmp-<pid>`,
   `.<name>.<pid>.<stamp>.<seq>.tmp`, `<name>.old.<nonce>`), проверяет
   числовые поля и nonce, удаляет их — включая временные файлы записи драйвера
-  из host extras. Похожие имена вроде `<name>.bak` или
+  из host extras. Артефакты updater в install root (`install.json`, `.update.lock`,
+  `.update-backup/`, `.update-staging/`, `.<asset>.<pid>.<seq>.tmp`) uninstall
+  тоже знает и удаляет, поэтому прерванный `adpi update` не блокирует remove. Похожие имена вроде `<name>.bak` или
   `<name>.backup.2026.1.tmp` остаются чужими и по-прежнему останавливают
   удаление.
 

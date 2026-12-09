@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use adpi_config::{validate_bundle, ConfigBundle, DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE};
+use adpi_config::{
+    validate_bundle, ConfigBundle, DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE, UPDATE_BACKUP_DIR,
+    UPDATE_LOCK_FILE, UPDATE_STAGING_DIR, UPDATE_STATE_FILE,
+};
 use adpi_ipc::PipeAcl;
 use serde::{Deserialize, Serialize};
 
@@ -825,6 +828,31 @@ impl<'a> Installer<'a> {
         let preserved_files = windivert.preserved.clone();
 
         remove_owned_file(&install_root.join(SERVICE_BINARY_FILE))?;
+        // The updater may leave its state, lock, rollback backup, staging
+        // directory and atomic temporaries in the install root. They are
+        // product artifacts, and an interrupted update must not turn them
+        // into a permanent uninstall blocker.
+        remove_owned_file(&install_root.join(UPDATE_STATE_FILE))?;
+        remove_owned_file(&install_root.join(UPDATE_LOCK_FILE))?;
+        let mut install_owned: Vec<String> = vec![SERVICE_BINARY_FILE.to_owned()];
+        install_owned.extend(
+            self.host
+                .install_root_extra_entries()
+                .iter()
+                .map(|name| (*name).to_owned()),
+        );
+        install_owned.extend(
+            [
+                UPDATE_STATE_FILE,
+                UPDATE_LOCK_FILE,
+                UPDATE_BACKUP_DIR,
+                UPDATE_STAGING_DIR,
+            ]
+            .map(str::to_owned),
+        );
+        remove_owned_temporaries(&install_root, &install_owned)?;
+        remove_owned_tree(&install_root.join(UPDATE_BACKUP_DIR))?;
+        remove_owned_tree(&install_root.join(UPDATE_STAGING_DIR))?;
         for name in data_root_files_without_record() {
             remove_owned_file(&data_root.join(&name))?;
         }
@@ -1402,7 +1430,7 @@ fn verify_data_root_removable(
     allowed.push(LOG_DIRECTORY.to_owned());
     allowed.extend(data_extra.iter().map(ToString::to_string));
     let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    verify_root_entries(data_root, &allowed, Some(LOG_DIRECTORY), &[])?;
+    verify_root_entries(data_root, &allowed, &[LOG_DIRECTORY], &[])?;
 
     let logs = data_root.join(LOG_DIRECTORY);
     match fs::symlink_metadata(&logs) {
@@ -1422,7 +1450,7 @@ fn verify_data_root_removable(
         Ok(_) => {
             let names = log_file_names();
             let allowed: Vec<&str> = names.iter().map(String::as_str).collect();
-            verify_root_entries(&logs, &allowed, None, &[])?;
+            verify_root_entries(&logs, &allowed, &[], &[])?;
         }
     }
     Ok(())
@@ -1435,8 +1463,19 @@ fn verify_install_root_removable(
 ) -> Result<(), ServiceControlError> {
     let mut install_allowed: Vec<&str> = vec![SERVICE_BINARY_FILE];
     install_allowed.extend_from_slice(install_extra);
+    install_allowed.extend_from_slice(&[
+        UPDATE_STATE_FILE,
+        UPDATE_LOCK_FILE,
+        UPDATE_BACKUP_DIR,
+        UPDATE_STAGING_DIR,
+    ]);
     install_allowed.extend(preserved.iter().map(String::as_str));
-    verify_root_entries(install_root, &install_allowed, None, preserved)
+    verify_root_entries(
+        install_root,
+        &install_allowed,
+        &[UPDATE_BACKUP_DIR, UPDATE_STAGING_DIR],
+        preserved,
+    )
 }
 
 /// Rejects unknown entries unless the optional payload already reported them
@@ -1502,7 +1541,9 @@ fn is_temporary_suffix(rest: &str) -> bool {
         return false;
     };
     let parts: Vec<&str> = body.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|part| is_digits(part))
+    // The config store and learned writer publish with pid, stamp and
+    // sequence; the updater publishes with pid and sequence only.
+    matches!(parts.len(), 2 | 3) && parts.iter().all(|part| is_digits(part))
 }
 
 fn is_digits(text: &str) -> bool {
@@ -1543,7 +1584,7 @@ fn remove_owned_temporaries(root: &Path, owned: &[String]) -> Result<(), Service
 fn verify_root_entries(
     root: &Path,
     allowed: &[&str],
-    directory_entry: Option<&str>,
+    directories: &[&str],
     preserved: &[String],
 ) -> Result<(), ServiceControlError> {
     match fs::symlink_metadata(root) {
@@ -1597,7 +1638,10 @@ a product runtime file with this name belongs in the owned-file list",
                 entry.path().display()
             ))
         })?;
-        if directory_entry.is_some_and(|expected| expected.eq_ignore_ascii_case(name)) {
+        if directories
+            .iter()
+            .any(|expected| expected.eq_ignore_ascii_case(name))
+        {
             if !metadata.is_dir() || is_reparse(&metadata) {
                 return Err(record_error(format!(
                     "{} is not the directory this install recorded",
@@ -1662,6 +1706,23 @@ fn remove_owned_directory(path: &Path) -> Result<(), ServiceControlError> {
     }
 }
 
+/// Removes a product-owned directory tree, refusing reparse points.
+fn remove_owned_tree(path: &Path) -> Result<(), ServiceControlError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ServiceControlError::Io(format!(
+            "{} cannot be inspected: {error}",
+            path.display()
+        ))),
+        Ok(metadata) if !metadata.is_dir() || is_reparse(&metadata) => Err(record_error(format!(
+            "{} is not the directory this install recorded",
+            path.display()
+        ))),
+        Ok(_) => fs::remove_dir_all(path).map_err(|error| {
+            ServiceControlError::Io(format!("{} cannot be removed: {error}", path.display()))
+        }),
+    }
+}
 fn is_reparse(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -2152,6 +2213,7 @@ mod tests {
             "adaptivedpi.log.1.old.4242-18f2c3a1-0",
             "..config.lock.4242.1700000001.8.tmp",
             "logs.tmp",
+            "active.toml.1.2.tmp",
         ] {
             assert!(is_owned_entry(name, &owned), "{name} is a writer temporary");
         }
@@ -2163,7 +2225,7 @@ mod tests {
             "active.toml.tmp-x",
             "adaptivedpi.log.1.old.",
             "..active.toml",
-            "active.toml.1.2.tmp",
+            "active.toml.1.2.3.4.tmp",
             ".config.lock.bak",
             "активный.toml.tmp-1",
         ] {

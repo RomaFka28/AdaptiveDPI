@@ -2094,3 +2094,48 @@ fn a_file_that_disappears_after_preflight_is_not_reported_as_preserved() {
     );
     assert!(!fixture.data_root().exists());
 }
+
+#[test]
+fn uninstall_removes_updater_leftovers_in_the_install_root() {
+    let fixture = Fixture::new("uninstall-updater-leftovers");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    let root = fixture.install_root();
+    std::fs::write(root.join("install.json"), b"{\"version\":\"1.0.0\"}")
+        .expect("updater state is written");
+    std::fs::write(root.join(".update.lock"), b"lock").expect("update lock is written");
+    std::fs::write(root.join("adpi-service.exe.4242.7.tmp"), b"tmp")
+        .expect("update temporary is written");
+    let backup = root.join(".update-backup").join("1.0.0");
+    std::fs::create_dir_all(&backup).expect("backup version directory");
+    std::fs::write(backup.join("adpi-service.exe"), b"old").expect("backup copy");
+    let staging = root.join(".update-staging").join("attempt-1");
+    std::fs::create_dir_all(&staging).expect("staging attempt directory");
+    std::fs::write(staging.join("staged.json"), b"{}").expect("staged manifest");
+
+    Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect("updater leftovers do not block uninstall");
+
+    assert!(!fixture.install_root().exists());
+    assert!(!fixture.data_root().exists());
+}
+
+#[test]
+fn uninstall_rejects_an_updater_lookalike() {
+    let fixture = Fixture::new("uninstall-updater-lookalike");
+    let host = FakeHost::new(true, ServiceState::NotInstalled);
+    install_ok(&fixture, &host);
+    let lookalike = fixture.install_root().join(".update-backup-evil");
+    std::fs::write(&lookalike, b"not ours").expect("lookalike is written");
+
+    let error = Installer::new(&host)
+        .uninstall(&fixture.options())
+        .expect_err("a near miss is still foreign");
+
+    assert!(
+        matches!(error, ServiceControlError::InstallRecord(_)),
+        "{error:?}"
+    );
+    assert!(lookalike.exists(), "the foreign file survives");
+}

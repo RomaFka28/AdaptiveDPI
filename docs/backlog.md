@@ -41,14 +41,14 @@
   в `hosts` только для имён, чей ответ отличается.
 - **Релиз:** updater, подпись и публикация заблокированы до реального ключа,
   custody и owner approval.
-- **Updater оставляет следы в install root (открыто):** `install.json`
+- **Updater следы в install root (2026-12-09, сделано):** `install.json`
   (состояние апдейтера), `.update.lock`, `.update-backup/`,
-  `.update-staging/` (`staged.json` и attempt-каталоги) и атомарные
-  `.<asset>.<pid>.<seq>.tmp` не входят в список собственных файлов
-  install root, который проверяет uninstall, поэтому прерванный `adpi update`
-  может заблокировать удаление до ручной уборки. Нужно выровнять раскладку
-  updater и allowlist установщика (общие константы, удаление backup-каталога),
-  не смешивая `install.json` апдейтера с записью установщика в data root.
+  `.update-staging/` и атомарные `.<asset>.<pid>.<seq>.tmp` теперь входят в
+  allowlist uninstall и удаляются (backup и staging — рекурсивно), поэтому
+  прерванный `adpi update` больше не блокирует удаление. Имена общие в
+  `adpi-config`, CLI и служба используют их же; `install.json` апдейтера в
+  install root не смешивается с записью установщика в data root. Похожее имя
+  `.update-backup-evil` по-прежнему считается чужим и останавливает uninstall.
 - **Пересборка TLS и passive failover (2026-12-07, сделано):** fake/composite
   на пересобранном ClientHello, хвостовые TLS-записи (0-RTT) с метрикой
   `tail_bytes`, opt-in passive failover с коротким порогом хендшейка. Живой

@@ -68,11 +68,10 @@ pub const RELEASE_MANIFEST_ASSET: &str = "release.json";
 /// Asset name of the staging manifest written next to downloaded files.
 pub const STAGED_MANIFEST_FILE: &str = "staged.json";
 /// File that records the installed version inside the install root.
-pub const INSTALL_STATE_FILE: &str = "install.json";
+pub use adpi_config::UPDATE_STATE_FILE as INSTALL_STATE_FILE;
 /// Directory with the previous version kept for rollback.
-pub const UPDATE_BACKUP_DIR: &str = ".update-backup";
+pub use adpi_config::{UPDATE_BACKUP_DIR, UPDATE_LOCK_FILE};
 /// Lock file held by the single active updater of an install root.
-pub const UPDATE_LOCK_FILE: &str = ".update.lock";
 /// GitHub repository that publishes AdaptiveDPI releases.
 pub const RELEASE_REPOSITORY: &str = "RomaFka28/AdaptiveDPI";
 /// Path prefix every GitHub-hosted release asset of that repository must use.

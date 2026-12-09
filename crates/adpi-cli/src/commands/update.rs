@@ -41,7 +41,7 @@ pub const INSTALL_ROOT_ENV: &str = "ADPI_INSTALL_ROOT";
 /// Environment variable with the staging directory.
 pub const STAGING_DIR_ENV: &str = "ADPI_STAGING_DIR";
 /// Default staging directory inside the install root.
-pub const DEFAULT_STAGING_DIR_NAME: &str = ".update-staging";
+pub const DEFAULT_STAGING_DIR_NAME: &str = adpi_config::UPDATE_STAGING_DIR;
 /// Release public key pinned into the production binary.
 ///
 /// This is a source constant, never a command-line, environment or config

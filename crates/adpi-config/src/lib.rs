@@ -37,6 +37,23 @@ pub use validate::{
     ValidationIssue,
 };
 
+/// Files the updater may leave in the install root.
+///
+/// Shared by the updater (the writer) and the installer (the uninstall
+/// allow-list), so a rename cannot silently make an interrupted update block
+/// removal. The updater keeps its `install.json` in the install root; the
+/// installer record of the same name lives in the data root.
+pub const UPDATE_LOCK_FILE: &str = ".update.lock";
+
+/// Directory of previous versions kept for rollback by the updater.
+pub const UPDATE_BACKUP_DIR: &str = ".update-backup";
+
+/// Staging directory inside the install root for a downloaded release.
+pub const UPDATE_STAGING_DIR: &str = ".update-staging";
+
+/// Install-state document written by the updater into the install root.
+pub const UPDATE_STATE_FILE: &str = "install.json";
+
 /// Result type used by configuration loading, validation and persistence.
 pub type ConfigResult<T> = Result<T, ConfigError>;
 
