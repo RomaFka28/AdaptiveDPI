@@ -34,9 +34,17 @@ staging-имена (и сломанный после этого парсер pid
 - **Low: DNS stop** ждёт текущий DoH-проход; один lookup до ~20 с при phase-timeout,
   SCM wait-hint 5 с может истечь (mitigated общим дедлайном, не устранено).
 - **Low: rollback** при неудачном `restore_record` молча теряет запись (best-effort).
+- **Low: env-корни** отклоняют verbatim-путь (`\\?\C:\...`), но mapped drive на UNC
+  проходит проверку «локального диска»; нужен реальный тип диска через хелпер adpi-win.
+- **Low: `UpdateOutcome`** документация полей устарела после `--check`-фикса:
+  `report` теперь бывает `Some(UpToDate)`, `available` в этой ветке равен установленной версии.
+- **Low: staging cleanup** best-effort (`let _`): не удалённый частичный каталог переживёт prune;
+  pending-журнал окна пишется temp+rename без fsync каталога (атомарность при крахе есть, при потере питания — нет).
 
-Тесты, которых нет: restore_record-ветки, абсолютные дедлайны IPC/DoH,
-non-Unicode argv/closed pipe, BOM в `read_pins`, парсинг сгенерированного staging-имени.
+Тесты, которых нет: restore_record-ветки, абсолютные дедлайны серверного кадра/записи и DoH-drip,
+non-Unicode argv/closed pipe (bin `adpi-window` и `adpi-cli`), BOM в `read_pins`,
+парсинг сгенерированного staging-имени, `flow_capacity = 0`, `help --json` на уровне процесса,
+обрыв `overwrite_pending`, fault-injection в `stage()`, усиленные проверки poisoned decoder.
 
 ## Статус (2026-12-06)
 
