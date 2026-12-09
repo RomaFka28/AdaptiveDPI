@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
     validate_bundle, ConfigBundle, DOMAINS_FILE, SERVICE_FILE, STRATEGIES_FILE, UPDATE_BACKUP_DIR,
-    UPDATE_LOCK_FILE, UPDATE_STAGING_DIR, UPDATE_STATE_FILE,
+    UPDATE_LOCK_FILE, UPDATE_PAYLOAD_FILES, UPDATE_STAGING_DIR, UPDATE_STATE_FILE,
 };
 use adpi_ipc::PipeAcl;
 use serde::{Deserialize, Serialize};
@@ -828,6 +828,13 @@ impl<'a> Installer<'a> {
         let preserved_files = windivert.preserved.clone();
 
         remove_owned_file(&install_root.join(SERVICE_BINARY_FILE))?;
+        for name in UPDATE_PAYLOAD_FILES {
+            // A fresh install has only the service binary in the root; the
+            // rest appear after an update and must not survive removal.
+            if name != SERVICE_BINARY_FILE {
+                remove_owned_file(&install_root.join(name))?;
+            }
+        }
         // The updater may leave its state, lock, rollback backup, staging
         // directory and atomic temporaries in the install root. They are
         // product artifacts, and an interrupted update must not turn them
@@ -841,6 +848,7 @@ impl<'a> Installer<'a> {
                 .iter()
                 .map(|name| (*name).to_owned()),
         );
+        install_owned.extend(UPDATE_PAYLOAD_FILES.map(str::to_owned));
         install_owned.extend(
             [
                 UPDATE_STATE_FILE,
@@ -1463,6 +1471,7 @@ fn verify_install_root_removable(
 ) -> Result<(), ServiceControlError> {
     let mut install_allowed: Vec<&str> = vec![SERVICE_BINARY_FILE];
     install_allowed.extend_from_slice(install_extra);
+    install_allowed.extend_from_slice(&UPDATE_PAYLOAD_FILES);
     install_allowed.extend_from_slice(&[
         UPDATE_STATE_FILE,
         UPDATE_LOCK_FILE,

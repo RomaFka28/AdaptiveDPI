@@ -2101,6 +2101,13 @@ fn uninstall_removes_updater_leftovers_in_the_install_root() {
     let host = FakeHost::new(true, ServiceState::NotInstalled);
     install_ok(&fixture, &host);
     let root = fixture.install_root();
+    // A successful update writes the rest of the release payload into the
+    // install root too; leaving any of it behind would keep the root alive.
+    for name in adpi_config::UPDATE_PAYLOAD_FILES {
+        if name != "adpi-service.exe" {
+            std::fs::write(root.join(name), b"payload").expect("payload file is written");
+        }
+    }
     std::fs::write(root.join("install.json"), b"{\"version\":\"1.0.0\"}")
         .expect("updater state is written");
     std::fs::write(root.join(".update.lock"), b"lock").expect("update lock is written");

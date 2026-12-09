@@ -6276,6 +6276,9 @@ fn is_product_owned_name(name: &str, recorded_files: &[WindivertFileRecord]) -> 
         || name.eq_ignore_ascii_case(adpi_config::UPDATE_LOCK_FILE)
         || name.eq_ignore_ascii_case(adpi_config::UPDATE_BACKUP_DIR)
         || name.eq_ignore_ascii_case(adpi_config::UPDATE_STAGING_DIR)
+        || adpi_config::UPDATE_PAYLOAD_FILES
+            .iter()
+            .any(|payload| name.eq_ignore_ascii_case(payload))
         || CONFIG_FILES
             .iter()
             .any(|config| name.eq_ignore_ascii_case(config))
@@ -6298,6 +6301,7 @@ fn is_product_temporary(name: &str, recorded_files: &[WindivertFileRecord]) -> b
         .chain(std::iter::once(adpi_config::UPDATE_LOCK_FILE))
         .chain(std::iter::once(adpi_config::UPDATE_BACKUP_DIR))
         .chain(std::iter::once(adpi_config::UPDATE_STAGING_DIR))
+        .chain(adpi_config::UPDATE_PAYLOAD_FILES.iter().copied())
         .chain(CONFIG_FILES.iter().copied())
         .chain(recorded_files.iter().map(|file| file.name.as_str()));
     bases.into_iter().any(|base| {
@@ -6506,6 +6510,9 @@ mod updater_install_root_names {
             adpi_config::UPDATE_LOCK_FILE,
             adpi_config::UPDATE_BACKUP_DIR,
             adpi_config::UPDATE_STAGING_DIR,
+            adpi_config::CLI_BINARY_FILE,
+            adpi_config::VERIFIER_SCRIPT_FILE,
+            ".adpi-cli.exe.4242.7.tmp",
             ".adpi-service.exe.4242.7.tmp",
             ".adpi-service.exe.4242.1700000000.7.tmp",
         ] {

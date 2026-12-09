@@ -54,6 +54,27 @@ pub const UPDATE_STAGING_DIR: &str = ".update-staging";
 /// Install-state document written by the updater into the install root.
 pub const UPDATE_STATE_FILE: &str = "install.json";
 
+/// Command-line binary the updater installs beside the service.
+pub const CLI_BINARY_FILE: &str = "adpi-cli.exe";
+
+/// WinDivert package verifier script shipped next to the CLI.
+pub const VERIFIER_SCRIPT_FILE: &str = "verify-windivert-package.ps1";
+
+/// Every payload file a successful update can leave in the install root.
+///
+/// The updater owns the install root, so it installs the service binary and
+/// the CLI binary, the three flat configuration documents and the verifier
+/// script. Uninstall must recognise exactly these names; a payload file it
+/// did not know would either abort verification or survive the removal.
+pub const UPDATE_PAYLOAD_FILES: [&str; 6] = [
+    "adpi-service.exe",
+    SERVICE_FILE,
+    DOMAINS_FILE,
+    STRATEGIES_FILE,
+    CLI_BINARY_FILE,
+    VERIFIER_SCRIPT_FILE,
+];
+
 /// Result type used by configuration loading, validation and persistence.
 pub type ConfigResult<T> = Result<T, ConfigError>;
 

@@ -13,7 +13,9 @@
 //! The install root comes from ADPI_INSTALL_ROOT and drives both the installer
 //! and the staging directory. Staging defaults to a subdirectory of that
 //! protected root instead of a fixed user-writable temporary directory, and an
-//! explicit ADPI_STAGING_DIR must stay inside the same root.
+//! explicit ADPI_STAGING_DIR must name exactly `.update-staging` inside that
+//! root: uninstall knows only that fixed directory, so any other name would
+//! survive a removal as unowned garbage.
 //!
 //! The consumed release is the final Task 16 contract: flat assets
 //! `adpi-cli.exe`, `adpi-service.exe`, `service.toml`, `domains.toml` and

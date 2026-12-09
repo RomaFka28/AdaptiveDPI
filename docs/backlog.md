@@ -43,14 +43,19 @@
   custody и owner approval.
 - **Updater следы в install root (2026-12-09, сделано):** `install.json`
   (состояние апдейтера), `.update.lock`, `.update-backup/`,
-  `.update-staging/` и атомарные `.<asset>.<pid>.<seq>.tmp` теперь входят в
-  allowlist uninstall и удаляются (backup и staging — рекурсивно), поэтому
-  прерванный `adpi update` больше не блокирует удаление. Имена общие в
-  `adpi-config`, CLI и служба используют их же; `install.json` апдейтера в
-  install root не смешивается с записью установщика в data root. Нестандартный
-  каталог staging внутри install root CLI теперь отвергает: uninstall знает
-  только `.update-staging`, и произвольное имя иначе осталось бы мусором.
-  Похожее имя `.update-backup-evil` считается чужим и останавливает uninstall.
+  `.update-staging/`, атомарные `.<asset>.<pid>.<seq>.tmp` и весь payload
+  успешного обновления (`adpi-cli.exe`, `service.toml`, `domains.toml`,
+  `strategies.toml`, `verify-windivert-package.ps1`; `adpi-service.exe`
+  удалялся и раньше) теперь входят в allowlist uninstall и удаляются (backup и
+  staging — рекурсивно), поэтому и прерванный, и завершённый `adpi update`
+  больше не блокируют удаление. Имена общие в `adpi-config`
+  (`UPDATE_PAYLOAD_FILES`), CLI, служба и установщик используют их же;
+  `install.json` апдейтера в install root не смешивается с записью установщика
+  в data root. Нестандартный каталог staging внутри install root CLI теперь
+  отвергает: uninstall знает только `.update-staging`, и произвольное имя иначе
+  осталось бы мусором. Файл с похожим именем (`.update-backup-evil` или
+  `.adpi-cli.exe.7.tmp`) чужим и считается: настоящий хост сохраняет его
+  вместе с install root, тестовый хост с пустым preserved отвечает отказом.
 - **Пересборка TLS и passive failover (2026-12-07, сделано):** fake/composite
   на пересобранном ClientHello, хвостовые TLS-записи (0-RTT) с метрикой
   `tail_bytes`, opt-in passive failover с коротким порогом хендшейка. Живой

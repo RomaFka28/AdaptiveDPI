@@ -182,8 +182,10 @@ ClientHello, TTL-джиттер по оценкам endpoint. Без измер�
   `.<name>.<pid>.<stamp>.<seq>.tmp`, `<name>.old.<nonce>`), проверяет
   числовые поля и nonce, удаляет их — включая временные файлы записи драйвера
   из host extras. Артефакты updater в install root (`install.json`, `.update.lock`,
-  `.update-backup/`, `.update-staging/`, `.<asset>.<pid>.<seq>.tmp`) uninstall
-  тоже знает и удаляет, поэтому прерванный `adpi update` не блокирует remove.
+  `.update-backup/`, `.update-staging/`, `.<asset>.<pid>.<seq>.tmp`) и весь
+  payload обновления (`adpi-cli.exe`, три TOML, `verify-windivert-package.ps1`)
+  uninstall тоже знает и удаляет, поэтому ни прерванный, ни завершённый
+  `adpi update` не блокирует remove.
   Каталог staging внутри install root фиксирован (`.update-staging`): CLI
   отвергает произвольное имя, потому что uninstall не смог бы его узнать.
   Похожие имена вроде `<name>.bak` или
