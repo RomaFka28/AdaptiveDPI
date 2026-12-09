@@ -1544,6 +1544,15 @@ fn is_temporary_suffix(rest: &str) -> bool {
                 .chars()
                 .all(|character| character.is_ascii_alphanumeric() || character == '-');
     }
+    // The self-update renames the running image aside as
+    // `.<name>.<pid>.<seq>.old`; a crash keeps that name in the root.
+    if let Some(body) = rest
+        .strip_prefix('.')
+        .and_then(|tail| tail.strip_suffix(".old"))
+    {
+        let parts: Vec<&str> = body.split('.').collect();
+        return parts.len() == 2 && parts.iter().all(|part| is_digits(part));
+    }
     let Some(body) = rest
         .strip_prefix('.')
         .and_then(|tail| tail.strip_suffix(".tmp"))

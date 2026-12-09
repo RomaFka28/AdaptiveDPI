@@ -2113,6 +2113,8 @@ fn uninstall_removes_updater_leftovers_in_the_install_root() {
     std::fs::write(root.join(".update.lock"), b"lock").expect("update lock is written");
     std::fs::write(root.join("adpi-service.exe.4242.7.tmp"), b"tmp")
         .expect("update temporary is written");
+    std::fs::write(root.join(".adpi-service.exe.4242.7.old"), b"old image")
+        .expect("renamed self image is written");
     let backup = root.join(".update-backup").join("1.0.0");
     std::fs::create_dir_all(&backup).expect("backup version directory");
     std::fs::write(backup.join("adpi-service.exe"), b"old").expect("backup copy");

@@ -6318,6 +6318,14 @@ fn is_product_temporary(name: &str, recorded_files: &[WindivertFileRecord]) -> b
         let Some(body) = tail.strip_prefix('.') else {
             return false;
         };
+        // A crashed self-update leaves `.<name>.<pid>.<seq>.old`.
+        if let Some(body) = body.strip_suffix(".old") {
+            let parts: Vec<&str> = body.split('.').collect();
+            return parts.len() == 2
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+        }
         let Some(body) = body.strip_suffix(".tmp") else {
             return false;
         };
@@ -6514,6 +6522,7 @@ mod updater_install_root_names {
             adpi_config::VERIFIER_SCRIPT_FILE,
             ".adpi-cli.exe.4242.7.tmp",
             ".adpi-service.exe.4242.7.tmp",
+            ".adpi-service.exe.4242.7.old",
             ".adpi-service.exe.4242.1700000000.7.tmp",
         ] {
             assert!(

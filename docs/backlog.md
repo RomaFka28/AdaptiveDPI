@@ -46,10 +46,12 @@
   `.update-staging/`, атомарные `.<asset>.<pid>.<seq>.tmp` и весь payload
   успешного обновления (`adpi-cli.exe`, `service.toml`, `domains.toml`,
   `strategies.toml`, `verify-windivert-package.ps1`; `adpi-service.exe`
-  удалялся и раньше) теперь входят в allowlist uninstall и удаляются (backup и
+  удалялся и раньше), а также `.<asset>.<pid>.<seq>.old` — образ, отложенный
+  self-update, — теперь входят в allowlist uninstall и удаляются (backup и
   staging — рекурсивно), поэтому и прерванный, и завершённый `adpi update`
-  больше не блокируют удаление. Имена общие в `adpi-config`
-  (`UPDATE_PAYLOAD_FILES`), CLI, служба и установщик используют их же;
+  больше не блокируют удаление. Список payload один в `adpi-config`
+  (`UPDATE_PAYLOAD_FILES`), установщик и windows-хост берут имена оттуда;
+  служба и CLI считают те же имена контрактом релиза;
   `install.json` апдейтера в install root не смешивается с записью установщика
   в data root. Нестандартный каталог staging внутри install root CLI теперь
   отвергает: uninstall знает только `.update-staging`, и произвольное имя иначе
