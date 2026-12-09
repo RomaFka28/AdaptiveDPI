@@ -512,10 +512,7 @@ impl SequenceRecord {
 #[cfg(feature = "live-mode")]
 impl InstallRecordCheck for SequenceRecord {
     fn is_installed(&self) -> Result<bool, String> {
-        self.installed
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or(Ok(false))
+        self.installed.borrow_mut().pop_front().unwrap_or(Ok(false))
     }
 
     fn inspect_roots(&self) -> Result<InstallRoots, String> {
