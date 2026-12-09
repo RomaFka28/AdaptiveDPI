@@ -185,8 +185,9 @@ ClientHello, TTL-джиттер по оценкам endpoint. Без измер�
   `.update-backup/`, `.update-staging/`, `.<asset>.<pid>.<seq>.tmp`) и весь
   payload обновления (`adpi-cli.exe`, три TOML, `verify-windivert-package.ps1`)
   и `.<asset>.<pid>.<seq>.old` (его оставляет и прерванный, и завершённый
-  self-update, если Windows не отдал образ) uninstall тоже знает и удаляет,
-  поэтому ни прерванный, ни завершённый `adpi update` не блокирует remove.
+  self-update, если Windows не отдал образ) uninstall тоже знает и пытается
+  удалить; если файл всё же удерживается, ошибка удаления видна оператору, но
+  каталог и запись не теряются — повтор остаётся возможным.
   Каталог staging внутри install root фиксирован (`.update-staging`): CLI
   отвергает произвольное имя, потому что uninstall не смог бы его узнать.
   Похожие имена вроде `<name>.bak` или

@@ -1481,8 +1481,8 @@ fn ensure_uninstall_not_from_install_root(
     let running = fs::canonicalize(running_image).unwrap_or_else(|_| running_image.to_path_buf());
     let root = fs::canonicalize(install_root).unwrap_or_else(|_| install_root.to_path_buf());
     if running != root && running.starts_with(&root) {
-        return Err(ServiceControlError::InstallRecord(format!(
-            "uninstall is running from {} inside the install root {}; run the copied adpi-cli.exe from outside it",
+        return Err(ServiceControlError::UninstallFromInstallRoot(format!(
+            "uninstall is running from {} inside {}; run the copied adpi-cli.exe from outside it",
             running.display(),
             root.display()
         )));
@@ -2250,7 +2250,7 @@ mod tests {
         let error = ensure_uninstall_not_from_install_root(&root, Some(&inside))
             .expect_err("a running image inside the root is refused");
         assert!(
-            matches!(error, ServiceControlError::InstallRecord(_)),
+            matches!(error, ServiceControlError::UninstallFromInstallRoot(_)),
             "{error:?}"
         );
         let outside = std::env::temp_dir().join("adpi-cli.exe");

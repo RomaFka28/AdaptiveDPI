@@ -91,6 +91,8 @@ pub enum ServiceControlError {
     Scm(String),
     /// Install record отсутствует или не совпадает.
     InstallRecord(String),
+    /// Uninstall запущен из каталога, который сам же должен удалить.
+    UninstallFromInstallRoot(String),
 }
 
 impl fmt::Display for ServiceControlError {
@@ -127,6 +129,12 @@ impl fmt::Display for ServiceControlError {
             Self::Io(message) => write!(f, "I/O error: {message}"),
             Self::Scm(message) => write!(f, "service control manager error: {message}"),
             Self::InstallRecord(message) => write!(f, "install record is invalid: {message}"),
+            Self::UninstallFromInstallRoot(message) => {
+                write!(
+                    f,
+                    "cannot uninstall from inside the install root: {message}"
+                )
+            }
         }
     }
 }

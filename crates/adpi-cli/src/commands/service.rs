@@ -196,6 +196,7 @@ fn error_code(error: &ServiceControlError) -> &'static str {
         ServiceControlError::Io(_) => "io",
         ServiceControlError::Scm(_) => "scm",
         ServiceControlError::InstallRecord(_) => "install_record",
+        ServiceControlError::UninstallFromInstallRoot(_) => "uninstall_from_install_root",
     }
 }
 
