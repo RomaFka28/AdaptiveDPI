@@ -2080,6 +2080,9 @@ fn verify_status_sample(sample: &StatusSnapshot, spec: &WindowSpec, label: &str)
             "{label} reports applied=false; the pipeline is not ready"
         ));
     }
+    if sample.fatal {
+        return Some(format!("{label} reports a fatal pipeline"));
+    }
     None
 }
 

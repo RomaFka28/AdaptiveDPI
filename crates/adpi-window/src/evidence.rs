@@ -1247,6 +1247,9 @@ impl Evidence {
             if !sample.applied {
                 return Err(invalid(format!("{label} must report applied=true")));
             }
+            if sample.fatal {
+                return Err(invalid(format!("{label} reports a fatal pipeline")));
+            }
             if Some(sample.config_version) != self.config_version {
                 return Err(invalid(format!(
                     "{label} config version {} does not match the run ({})",
@@ -2992,6 +2995,14 @@ mod tests {
             .expect_err("detached status")
             .message()
             .contains("attached pipeline"));
+
+        let mut fatal = passing();
+        fatal.status_before.as_mut().expect("before").fatal = true;
+        assert!(fatal
+            .validate()
+            .expect_err("a fatal sample cannot be a passing window")
+            .message()
+            .contains("fatal"));
     }
 
     #[test]

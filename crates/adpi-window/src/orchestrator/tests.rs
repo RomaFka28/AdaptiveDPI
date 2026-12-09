@@ -872,6 +872,7 @@ fn matching_doc(spec: &WindowSpec) -> StatusSnapshot {
         state: "running".to_owned(),
         pipeline: "attached".to_owned(),
         applied: true,
+        fatal: false,
         config_version: spec.config_version.unwrap_or(0),
         filter_id: spec.filter_id.clone(),
         success: 10,
@@ -883,6 +884,29 @@ fn matching_doc(spec: &WindowSpec) -> StatusSnapshot {
     }
 }
 
+#[cfg(feature = "live-mode")]
+#[test]
+fn a_fatal_status_sample_is_rejected() {
+    let spec = spec(output_dir());
+    let sample = StatusSnapshot {
+        service: "AdaptiveDPI".to_owned(),
+        state: "running".to_owned(),
+        pipeline: "attached".to_owned(),
+        applied: true,
+        fatal: true,
+        config_version: 4,
+        filter_id: Some("filter-4".to_owned()),
+        success: 0,
+        failure: 0,
+        fail_open: 0,
+        queue_drops: 0,
+        strategy_switches: 0,
+        counters: std::collections::BTreeMap::new(),
+    };
+    let message = super::verify_status_sample(&sample, &spec, "status")
+        .expect("a fatal sample is not a ready service");
+    assert!(message.contains("fatal"), "{message}");
+}
 /// Hasher that answers the pinned hash on the first read of each path and
 /// a mismatch on any re-read, proving every input is re-hashed before its
 /// first use: the second read of the same path must fail before any CLI

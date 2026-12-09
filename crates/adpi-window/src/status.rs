@@ -338,10 +338,14 @@ pub fn parse_status_document(text: &str) -> Result<StatusSnapshot, String> {
         .get("applied")
         .and_then(serde_json::Value::as_bool)
         .ok_or_else(|| "status document has no usable boolean field 'applied'".to_owned())?;
-    let fatal = value
-        .get("fatal")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    // A present but non-boolean fatal is malformed: defaulting it to false
+    // would fail open toward ready.
+    let fatal = match value.get("fatal") {
+        None => false,
+        Some(fatal) => fatal
+            .as_bool()
+            .ok_or_else(|| "status document has a malformed boolean field 'fatal'".to_owned())?,
+    };
     let snapshot = value
         .get("metrics")
         .and_then(|metrics| metrics.get("snapshot"))
@@ -547,6 +551,11 @@ mod tests {
         assert!(fatal.is_attached());
         assert!(fatal.applied);
         assert!(!fatal.is_ready());
+
+        let mut malformed: serde_json::Value =
+            serde_json::from_str(&real_status_stdout("attached", 7)).expect("fixture");
+        malformed["fatal"] = serde_json::json!("yes");
+        assert!(parse_status_document(&malformed.to_string()).is_err());
     }
 
     #[test]
