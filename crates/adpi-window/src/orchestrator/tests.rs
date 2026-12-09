@@ -488,6 +488,77 @@ impl StateRestorer for CountingRestorer {
 #[cfg(feature = "live-mode")]
 const COUNTING_RESTORER: CountingRestorer = CountingRestorer;
 
+/// Scripted install-record/roots fake for the post-install residue check.
+///
+/// Each queue is consumed in call order (preflight, the residue inspection
+/// after a failed install, then the post-cleanup observation). An exhausted
+/// queue reads as "no record" / "no roots".
+#[cfg(feature = "live-mode")]
+struct SequenceRecord {
+    installed: RefCell<VecDeque<Result<bool, String>>>,
+    roots: RefCell<VecDeque<Result<InstallRoots, String>>>,
+}
+
+#[cfg(feature = "live-mode")]
+impl SequenceRecord {
+    fn new(installed: Vec<Result<bool, String>>, roots: Vec<Result<InstallRoots, String>>) -> Self {
+        Self {
+            installed: RefCell::new(installed.into()),
+            roots: RefCell::new(roots.into()),
+        }
+    }
+}
+
+#[cfg(feature = "live-mode")]
+impl InstallRecordCheck for SequenceRecord {
+    fn is_installed(&self) -> Result<bool, String> {
+        self.installed
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Ok(false))
+    }
+
+    fn inspect_roots(&self) -> Result<InstallRoots, String> {
+        self.roots
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Ok(InstallRoots::default()))
+    }
+
+    fn residual_entries(&self) -> Result<ResidualEntries, String> {
+        Ok(ResidualEntries::default())
+    }
+}
+
+/// Restorer counting its own calls in an instance cell, so parallel tests
+/// cannot skew each other's counts through a shared static.
+#[cfg(feature = "live-mode")]
+struct LocalCountingRestorer {
+    calls: RefCell<usize>,
+}
+
+#[cfg(feature = "live-mode")]
+impl LocalCountingRestorer {
+    fn calls(&self) -> usize {
+        *self.calls.borrow()
+    }
+}
+
+#[cfg(feature = "live-mode")]
+impl StateRestorer for LocalCountingRestorer {
+    fn restore(&self, baseline: &ServiceObservation) -> Result<RestoreOutcome, String> {
+        *self.calls.borrow_mut() += 1;
+        Ok(RestoreOutcome {
+            service: crate::state::WINDIVERT_SERVICE_NAME.to_owned(),
+            action: RestoreAction::None,
+            before: baseline.clone(),
+            after: baseline.clone(),
+            attempts: 0,
+            error: None,
+        })
+    }
+}
+
 #[cfg(feature = "live-mode")]
 const CLEANUP_FAILING_RESTORER: CleanupFailingRestorer = CleanupFailingRestorer;
 
@@ -2874,6 +2945,186 @@ fn install_timeout_with_an_install_record_skips_uninstall() {
     assert!(failure.contains("pre-existing"), "{failure}");
     assert!(failure.contains("uninstall is skipped"), "{failure}");
     assert!(failure.contains("residue"), "{failure}");
+    let _ = fs::remove_dir_all(output);
+}
+
+#[cfg(feature = "live-mode")]
+#[test]
+fn install_error_with_residue_from_this_attempt_rolls_back() {
+    // A non-timeout install failure that still created the service, the
+    // install record and both roots must roll back through the same
+    // cleanup path as an uncertain (timed-out) install: the WinDivert
+    // restore runs before the uninstall, then the uninstall runs.
+    let output = output_dir();
+    let spec = spec(output.clone());
+    let cli = FakeCli::failing(CliStep::Install);
+    let probe = clean_probe();
+    let hasher = FixedHasher(HASH);
+    let state = SequenceState::running(3);
+    let elevation = FakeElevation(true);
+    let staging = PlainStaging;
+    let verifier = AcceptVerifier;
+    let status = FakeStatus::attached(&spec);
+    // Absent at preflight, registered but stopped after the failed
+    // install, and gone again after the rollback uninstall.
+    let adpi_state = SequenceState::from(vec![
+        Ok(WindivertState::Absent),
+        Ok(WindivertState::NotRunning),
+        Ok(WindivertState::Absent),
+    ]);
+    let residue = InstallRoots {
+        install_root_exists: true,
+        data_root_exists: true,
+    };
+    let record = SequenceRecord::new(
+        vec![Ok(false), Ok(true), Ok(false)],
+        vec![
+            Ok(InstallRoots::default()),
+            Ok(residue),
+            Ok(InstallRoots::default()),
+        ],
+    );
+    let restorer = LocalCountingRestorer {
+        calls: RefCell::new(0),
+    };
+    let ports = Ports {
+        hasher: &hasher,
+        state: &state,
+        adpi_state: &adpi_state,
+        elevation: &elevation,
+        verifier: &verifier,
+        cli: &cli,
+        probe: &probe,
+        status: &status,
+        restore: &restorer,
+        record: &record,
+        clock: &WALL_CLOCK,
+        staging: &staging,
+        controller: &STUB_CONTROLLER,
+    };
+    let outcome = run_live(&spec, &ports, NONCE).expect("live");
+    assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+    assert!(outcome.final_path.is_none());
+    assert_eq!(cli.calls(), vec![CliStep::Install, CliStep::Uninstall]);
+    assert_eq!(
+        restorer.calls(),
+        2,
+        "pre-uninstall restore plus the post-cleanup observation"
+    );
+    let failure = outcome.evidence.failure.as_deref().expect("failure");
+    assert!(failure.contains("install failed"), "{failure}");
+    assert!(failure.contains("residue"), "{failure}");
+    assert!(failure.contains("rolled back"), "{failure}");
+    let _ = fs::remove_dir_all(output);
+}
+
+#[cfg(feature = "live-mode")]
+#[test]
+fn install_error_with_a_pre_existing_install_never_uninstalls() {
+    // The install record existed before the window, so the residue seen
+    // after the failed install may be pre-existing: the window must
+    // leave it untouched and never run the rollback uninstall.
+    let output = output_dir();
+    let spec = spec(output.clone());
+    let cli = FakeCli::failing(CliStep::Install);
+    let probe = clean_probe();
+    let hasher = FixedHasher(HASH);
+    let state = SequenceState::running(3);
+    let elevation = FakeElevation(true);
+    let staging = PlainStaging;
+    let verifier = AcceptVerifier;
+    let status = FakeStatus::attached(&spec);
+    // Registered before the window and still registered afterwards.
+    let adpi_state = SequenceState::from(vec![
+        Ok(WindivertState::NotRunning),
+        Ok(WindivertState::NotRunning),
+    ]);
+    let present = InstallRoots {
+        install_root_exists: true,
+        data_root_exists: true,
+    };
+    let record = SequenceRecord::new(vec![Ok(true), Ok(true)], vec![Ok(present), Ok(present)]);
+    let restorer = LocalCountingRestorer {
+        calls: RefCell::new(0),
+    };
+    let ports = Ports {
+        hasher: &hasher,
+        state: &state,
+        adpi_state: &adpi_state,
+        elevation: &elevation,
+        verifier: &verifier,
+        cli: &cli,
+        probe: &probe,
+        status: &status,
+        restore: &restorer,
+        record: &record,
+        clock: &WALL_CLOCK,
+        staging: &staging,
+        controller: &STUB_CONTROLLER,
+    };
+    let outcome = run_live_for_test(&spec, &ports, NONCE).expect("live");
+    assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+    assert!(outcome.final_path.is_none());
+    assert_eq!(cli.calls(), vec![CliStep::Install]);
+    assert_eq!(
+        restorer.calls(),
+        1,
+        "only the post-cleanup observation runs; no pre-uninstall restore"
+    );
+    let failure = outcome.evidence.failure.as_deref().expect("failure");
+    assert!(failure.contains("pre-existing"), "{failure}");
+    assert!(failure.contains("uninstall is skipped"), "{failure}");
+    let _ = fs::remove_dir_all(output);
+}
+
+#[cfg(feature = "live-mode")]
+#[test]
+fn install_error_with_undeterminable_residue_skips_uninstall() {
+    // When the post-install state cannot be read, the window fails
+    // closed: no rollback uninstall that could remove an install this
+    // attempt did not create.
+    let output = output_dir();
+    let spec = spec(output.clone());
+    let cli = FakeCli::failing(CliStep::Install);
+    let probe = clean_probe();
+    let hasher = FixedHasher(HASH);
+    let state = SequenceState::running(3);
+    let elevation = FakeElevation(true);
+    let staging = PlainStaging;
+    let verifier = AcceptVerifier;
+    let status = FakeStatus::attached(&spec);
+    let unreadable = || Err("the install record cannot be inspected".to_owned());
+    let record = SequenceRecord::new(
+        vec![Ok(false), unreadable(), unreadable()],
+        vec![Ok(InstallRoots::default())],
+    );
+    let restorer = LocalCountingRestorer {
+        calls: RefCell::new(0),
+    };
+    let ports = Ports {
+        hasher: &hasher,
+        state: &state,
+        adpi_state: &ABSENT_STATE,
+        elevation: &elevation,
+        verifier: &verifier,
+        cli: &cli,
+        probe: &probe,
+        status: &status,
+        restore: &restorer,
+        record: &record,
+        clock: &WALL_CLOCK,
+        staging: &staging,
+        controller: &STUB_CONTROLLER,
+    };
+    let outcome = run_live(&spec, &ports, NONCE).expect("live");
+    assert_eq!(outcome.evidence.outcome, Outcome::Fail);
+    assert!(outcome.final_path.is_none());
+    assert_eq!(cli.calls(), vec![CliStep::Install]);
+    assert_eq!(restorer.calls(), 1);
+    let failure = outcome.evidence.failure.as_deref().expect("failure");
+    assert!(failure.contains("install failed"), "{failure}");
+    assert!(failure.contains("cannot be determined"), "{failure}");
+    assert!(failure.contains("uninstall is skipped"), "{failure}");
     let _ = fs::remove_dir_all(output);
 }
 

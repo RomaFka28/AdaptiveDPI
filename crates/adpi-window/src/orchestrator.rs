@@ -536,8 +536,9 @@ pub struct PreflightReport {
     /// Baseline WinDivert state, start type and image path.
     pub windivert: ServiceObservation,
     /// True when the CLI install record already exists, so an uncertain
-    /// (timed-out) install must not uninstall: the service may be
-    /// pre-existing and must never be removed by this window.
+    /// install (timed out, or failed after leaving residue) must not
+    /// uninstall: the service may be pre-existing and must never be
+    /// removed by this window.
     pub pre_existing_install: bool,
     /// True when `spec.output_dir` already exists; the window needs a fresh
     /// exclusive staging tree and must never reuse residue.
@@ -1072,10 +1073,11 @@ fn run_live_impl(
         ));
     }
     // Read-only install-record proxy: only a missing record means no
-    // installation existed before the window, so an uncertain (timed-out)
-    // install may roll back. A present record may be pre-existing and must
-    // never be removed by this window's cleanup. The WinDivert SCM state
-    // cannot answer this: it is name-keyed on the foreign driver.
+    // installation existed before the window, so an uncertain install
+    // (timed out, or failed with residue this attempt created) may roll
+    // back. A present record may be pre-existing and must never be removed
+    // by this window's cleanup. The WinDivert SCM state cannot answer
+    // this: it is name-keyed on the foreign driver.
     let pre_existing_install = preflight.pre_existing_install;
 
     let store = EvidenceStore::open(&spec.output_dir, &spec.window_id, nonce, ports.staging)
@@ -1248,18 +1250,60 @@ fn run_live_impl(
                         &mut failure,
                         "install reported already_installed; a pre-existing installation blocks this window",
                     );
-                } else {
+                } else if step.timed_out {
                     // Only a missing install record allows rollback of an
                     // uncertain install; a present record may be pre-existing,
                     // and a timeout must not delete it.
-                    install_uncertain = step.timed_out && !pre_existing_install;
-                    if step.timed_out && pre_existing_install {
+                    install_uncertain = !pre_existing_install;
+                    if pre_existing_install {
                         set_failure(
                             &mut failure,
                             "install timed out and the install record shows a pre-existing installation; uninstall is skipped, inspect residue manually",
                         );
                     } else {
                         set_failure(&mut failure, format!("install failed: {}", step.message));
+                    }
+                } else if pre_existing_install {
+                    // The install record existed before this window, so
+                    // anything on disk may be pre-existing: never uninstall.
+                    set_failure(
+                        &mut failure,
+                        format!(
+                            "install failed: {}; the install record shows a pre-existing installation; uninstall is skipped, inspect residue manually",
+                            step.message
+                        ),
+                    );
+                } else {
+                    // A non-timeout failure usually means nothing was
+                    // installed, but a failure part-way through can leave
+                    // the service or the product roots behind. Inspect
+                    // what actually appeared instead of trusting the exit
+                    // alone: roll back only residue this attempt created
+                    // (post-install state that was absent at preflight).
+                    // When the state cannot be determined, fail closed and
+                    // skip the uninstall rather than risk removing an
+                    // install this window did not create.
+                    match install_attempt_left_residue(ports.record, ports.adpi_state, &preflight) {
+                        Ok(true) => {
+                            install_uncertain = true;
+                            set_failure(
+                                &mut failure,
+                                format!(
+                                    "install failed: {}; residue left by this attempt will be rolled back",
+                                    step.message
+                                ),
+                            );
+                        }
+                        Ok(false) => {
+                            set_failure(&mut failure, format!("install failed: {}", step.message))
+                        }
+                        Err(message) => set_failure(
+                            &mut failure,
+                            format!(
+                                "install failed: {}; post-install residue cannot be determined ({}); uninstall is skipped, inspect residue manually",
+                                step.message, message
+                            ),
+                        ),
                     }
                 }
             }
@@ -2181,6 +2225,47 @@ pub fn parse_uninstall_report(stdout: &str) -> Result<Vec<String>, String> {
         }
         Some(_) => Err("uninstall stdout has no usable preserved_files field".to_owned()),
     }
+}
+
+/// Tells whether a failed install attempt left residue behind.
+///
+/// The post-install observation (AdaptiveDPI service registration, install
+/// record and both product roots) is compared with the preflight baseline:
+/// only state that was absent before the window and present now counts as
+/// residue created by this attempt. Anything already present at preflight
+/// may be pre-existing and never counts.
+///
+/// # Errors
+///
+/// Returns an ASCII message when any part of the post-install state cannot
+/// be determined; the caller fails closed and skips the rollback uninstall.
+fn install_attempt_left_residue(
+    record: &dyn InstallRecordCheck,
+    adpi_state: &dyn StateReader,
+    before: &PreflightReport,
+) -> Result<bool, String> {
+    let service = adpi_state
+        .read()
+        .map_err(|message| {
+            sanitize(&format!(
+                "the AdaptiveDPI service cannot be inspected: {message}"
+            ))
+        })?
+        .state;
+    let record_present = record.is_installed().map_err(|message| {
+        sanitize(&format!(
+            "the install record cannot be inspected: {message}"
+        ))
+    })?;
+    let roots = record.inspect_roots().map_err(|message| {
+        sanitize(&format!("the product roots cannot be inspected: {message}"))
+    })?;
+    Ok(
+        (service != WindivertState::Absent && before.adpi_service == WindivertState::Absent)
+            || (record_present && !before.pre_existing_install)
+            || (roots.install_root_exists && !before.install_root_exists)
+            || (roots.data_root_exists && !before.data_root_exists),
+    )
 }
 
 /// Reads the post-cleanup residue and the AdaptiveDPI service state.
