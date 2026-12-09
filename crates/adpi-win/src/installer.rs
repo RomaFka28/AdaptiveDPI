@@ -731,11 +731,6 @@ impl<'a> Installer<'a> {
         // while the operator can still run the copied CLI from elsewhere.
         let running_image = std::env::current_exe().ok();
         ensure_uninstall_not_from_install_root(&install_root, running_image.as_deref())?;
-        // A live updater owns this root. Deleting its payload and lock under it
-        // would let two writers replace the installation at once, so a live
-        // lock refuses here; a stale one is replaced by our own claim, which
-        // also keeps a new updater out for the rest of the removal.
-        claim_install_root_for_uninstall(&install_root)?;
         self.host
             .reap_stale_staging(&data_root, &options.program_data_dir)?;
         if path_is_absent(&install_root)?
@@ -789,6 +784,12 @@ impl<'a> Installer<'a> {
                 preserved_files: Vec::new(),
             });
         }
+        // A live updater owns this root. Deleting its payload and lock under it
+        // would let two writers replace the installation at once, so a live
+        // lock refuses; a stale one is replaced by our own claim, which keeps
+        // a new updater out for the rest of the removal. An absent install
+        // returned above and never reaches this.
+        claim_install_root_for_uninstall(&install_root)?;
         let record = read_install_record(&data_root.join(INSTALL_RECORD_FILE))?;
         record.validate(options)?;
         verify_data_root_removable(&data_root, self.host.data_root_extra_entries())?;
@@ -1546,19 +1547,34 @@ fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceCo
     // decides whether the lock is live. A stale lock is replaced by our own
     // claim, created with create_new: an updater that starts after this point
     // fails closed instead of racing the removal.
-    loop {
-        match fs::read_to_string(&path) {
-            Ok(text) => {
+    for attempt in 0..8 {
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
                 let holder = text
                     .lines()
                     .find_map(|line| line.strip_prefix("pid="))
                     .and_then(|value| value.trim().parse::<u32>().ok());
-                if let Some(pid) = holder {
-                    if pid != 0 && crate::installer_windows::process_is_alive(pid) {
+                match holder {
+                    // Our own claim from an earlier failed uninstall in this
+                    // process is not a foreign holder.
+                    Some(pid) if pid == std::process::id() => {}
+                    Some(pid) if crate::installer_windows::process_is_alive(pid) => {
                         return Err(ServiceControlError::Io(format!(
                             "{} is held by updater pid {pid}; finish or stop the update first",
                             path.display()
-                        )));
+                        )))
+                    }
+                    Some(_) => {}
+                    None => {
+                        // The updater creates the file before it writes the
+                        // pid. Wait for that write instead of deleting a lock
+                        // that may be live; a lock still empty after several
+                        // reads is a crash leftover and falls through.
+                        if attempt + 1 < 8 {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            continue;
+                        }
                     }
                 }
                 match fs::remove_file(&path) {
@@ -1589,15 +1605,22 @@ fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceCo
                 let note = format!("pid={}\n", std::process::id());
                 let written = std::io::Write::write_all(&mut file, note.as_bytes())
                     .and_then(|()| file.sync_all());
-                return written.map_err(|error| {
-                    ServiceControlError::Io(format!(
-                        "{} cannot be written: {error}",
-                        path.display()
-                    ))
-                });
+                return match written {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        let _ = fs::remove_file(&path);
+                        Err(ServiceControlError::Io(format!(
+                            "{} cannot be written: {error}",
+                            path.display()
+                        )))
+                    }
+                };
             }
             // An updater won the race; loop and judge its pid.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            // No install root means nothing to protect; the absent-install
+            // path above owns that case and stale staging is reaped before.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(ServiceControlError::Io(format!(
                     "{} cannot be created: {error}",
@@ -1606,11 +1629,15 @@ fn claim_install_root_for_uninstall(install_root: &Path) -> Result<(), ServiceCo
             }
         }
     }
+    Err(ServiceControlError::Io(format!(
+        "{} keeps changing; retry the uninstall",
+        path.display()
+    )))
 }
 
 /// No updater runs outside Windows, so nothing can hold the lock there.
 #[cfg(not(windows))]
-fn ensure_no_active_updater(_install_root: &Path) -> Result<(), ServiceControlError> {
+fn claim_install_root_for_uninstall(_install_root: &Path) -> Result<(), ServiceControlError> {
     Ok(())
 }
 /// Rejects an uninstall whose own image lives in the root it deletes.

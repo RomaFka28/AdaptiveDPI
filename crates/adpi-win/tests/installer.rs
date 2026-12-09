@@ -2139,9 +2139,13 @@ fn uninstall_refuses_while_an_updater_holds_the_lock() {
     host.clear_calls();
     let lock_path = fixture.install_root().join(".update.lock");
     // The real updater owns the lock by the file's existence and records its
-    // pid; it keeps no open handle.
-    std::fs::write(&lock_path, format!("pid={}\n", std::process::id()))
-        .expect("lock file is written");
+    // pid; it keeps no open handle. The holder must be another live process,
+    // not this one.
+    let mut holder = std::process::Command::new("cmd")
+        .args(["/c", "ping -n 30 127.0.0.1 > NUL"])
+        .spawn()
+        .expect("a holder process starts");
+    std::fs::write(&lock_path, format!("pid={}\n", holder.id())).expect("lock file is written");
 
     let error = Installer::new(&host)
         .uninstall(&fixture.options())
@@ -2156,6 +2160,8 @@ fn uninstall_refuses_while_an_updater_holds_the_lock() {
         "no service mutation before the refusal: {calls:?}"
     );
 
+    let _ = holder.kill();
+    let _ = holder.wait();
     // A lock left by a crash names no live process and must not block.
     std::fs::write(&lock_path, b"pid=not-a-pid\n").expect("stale lock is written");
     Installer::new(&host)
