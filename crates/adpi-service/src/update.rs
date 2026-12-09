@@ -1672,7 +1672,7 @@ fn rollback<Host: UpdateHost>(
                     installed_version: plan.current,
                     rollback: RollbackOutcome::Restored {
                         version: plan.current,
-                        reason: format!("{reason}{clear_note}"),
+                        reason: format!("{reason}{marker_note}{clear_note}"),
                     },
                 }
             }
@@ -2119,8 +2119,9 @@ impl InstallRoot {
     /// recovery afterwards needs an operator-made LKG copy taken before the
     /// update, because the install root no longer holds the previous version.
     /// A leftover backup is safe, so a removal failure is returned but never
-    /// turns an installed update into a failed one; the next run prunes it
-    /// because only a rollback marker (not the directory) refuses an update.
+    /// turns an installed update into a failed one. It no longer blocks an
+    /// update (only a rollback marker does), though prune may keep the two
+    /// newest orphan directories.
     pub fn commit(&mut self) -> Result<(), UpdateError> {
         let Some(backup) = self.backup.take() else {
             return Ok(());
