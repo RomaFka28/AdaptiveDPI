@@ -3,6 +3,41 @@
 Задачи после MVP data-path. Порядок отражает приоритет, а не сроки.
 Каждый пункт — самостоятельный план с отдельным review.
 
+## Охота за багами (2026-12-09)
+
+Исправлено в `48a0aee..4590d4f`: потеря preserved-файла при temporary-sweep, зависание
+`run_until` при ошибке accept, slowloris на серверном кадре и на записи ответа,
+отсутствие общего дедлайна DoH, паники CLI на не-Unicode аргументе и закрытом
+stdout/stderr, порядок rollback/uninstall с восстановлением `install.json`,
+`detach_windivert_driver` при ошибке метаданных, BOM в hosts, предсказуемые
+staging-имена (и сломанный после этого парсер pid).
+
+Осталось (подтверждено чтением кода, не исправлено):
+
+- **Important: DNS-pin проверяет сертификат по имени, а не по каждому адресу.**
+  `verify` пишет до 4 A-адресов, но `probe_tls` идёт через WinHTTP по имени и
+  проверяет только выбранный резолвером адрес. Плохой первый адрес снимает весь
+  пин; хороший первый оставляет непроверенные адреса навсегда. Решение: проба
+  каждого адреса с SNI имени (сырой TLS) либо один адрес на имя.
+- **Medium: второй экземпляр pipe с тем же именем/ACL.** `connect_name_verified`
+  проверяет owner/DACL, но same-user процесс может занять дополнительные
+  экземпляры канонического имени и подделывать ответы. Нужен server-process
+  pin (`GetNamedPipeServerProcessId` + путь/подпись) или иная схема имени.
+- **Medium: uninstall не координируется с `.update.lock`.** Параллельный
+  `adpi update` и `adpi uninstall` могут удалять файлы друг под другом.
+- **Medium: `help --json`/лишние аргументы** молча дают текстовую справку и exit 0;
+  нарушение контракта «one JSON document per run».
+- **Medium: env-корни установки/update не проверяются на local absolute path.**
+  `\servershare` или относительный `ProgramFiles` принимаются.
+- **Low: `flow_capacity = 0`** отключает eviction, но `direct_flows` растёт без
+  предела (production всегда 4096).
+- **Low: DNS stop** ждёт текущий DoH-проход; один lookup до ~20 с при phase-timeout,
+  SCM wait-hint 5 с может истечь (mitigated общим дедлайном, не устранено).
+- **Low: rollback** при неудачном `restore_record` молча теряет запись (best-effort).
+
+Тесты, которых нет: restore_record-ветки, абсолютные дедлайны IPC/DoH,
+non-Unicode argv/closed pipe, BOM в `read_pins`, парсинг сгенерированного staging-имени.
+
 ## Статус (2026-12-06)
 
 Закрыто и влито в main (PR #6, 1f5162a) вехами M0–M9:
