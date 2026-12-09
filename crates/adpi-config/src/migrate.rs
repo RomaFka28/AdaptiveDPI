@@ -25,8 +25,14 @@ pub fn migrate_service_toml(raw: &str) -> ConfigResult<(ServiceConfig, Vec<Confi
                 ),
             ));
             // Re-parse text instead of a reserialized table so TOML spans and
-            // line numbers survive in diagnostics.
-            (format!("version = {SCHEMA_VERSION}\n{raw}"), 1)
+            // line numbers survive in diagnostics. A UTF-8 BOM is legal at the
+            // start of a TOML document but nowhere else, so the injected line
+            // goes after it.
+            let (bom, body) = match raw.strip_prefix('\u{feff}') {
+                Some(body) => ("\u{feff}", body),
+                None => ("", raw),
+            };
+            (format!("{bom}version = {SCHEMA_VERSION}\n{body}"), 1)
         }
         Some(toml::Value::Integer(version)) if *version == i64::from(SCHEMA_VERSION) => {
             (raw.to_owned(), 0)

@@ -1114,6 +1114,14 @@ fn migration_defaults_missing_version_with_a_warning() {
         migrate_service_toml(&unsupported),
         Err(ConfigError::UnsupportedVersion { file, found }) if file == "service.toml" && found == 2
     ));
+
+    // A BOM is legal only at the very start, so the injected version line
+    // must go after it.
+    let with_bom = format!("\u{feff}{without_version}");
+    let (service, warnings) =
+        migrate_service_toml(&with_bom).expect("BOM legacy document migrates");
+    assert_eq!(service.version, SCHEMA_VERSION);
+    assert_eq!(warnings.len(), 1);
 }
 
 fn single_strategy(id: &str, parameters: &str) -> String {

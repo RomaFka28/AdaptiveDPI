@@ -412,8 +412,14 @@ fn decide_pin(
     if answer.status == 3 {
         return Ok(Vec::new());
     }
-    if answer.status != 0 || answer.addresses.is_empty() {
+    if answer.status != 0 {
         return Err(());
+    }
+    if answer.addresses.is_empty() {
+        // NOERROR without an A record (NODATA, AAAA-only, CNAME to AAAA) is a
+        // definitive answer for an A lookup: there is nothing to pin. Calling
+        // it transient would freeze every other pin behind one such name.
+        return Ok(Vec::new());
     }
     if !keep && shares_address(system, &answer.addresses) {
         return Ok(Vec::new());
@@ -566,6 +572,18 @@ mod tests {
             min_ttl: None,
         };
         assert!(decide_pin("typo.example", &answer, &[], false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn nodata_is_a_definitive_no_pin() {
+        let answer = doh::DohAnswer {
+            status: 0,
+            addresses: Vec::new(),
+            min_ttl: None,
+        };
+        assert!(decide_pin("aaaa-only.example", &answer, &[], false)
             .unwrap()
             .is_empty());
     }
