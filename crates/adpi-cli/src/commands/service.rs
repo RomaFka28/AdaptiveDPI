@@ -254,6 +254,11 @@ where
             path.display()
         )));
     }
+    // A drive letter says nothing about the medium: a mapped network drive is
+    // still `Z:`. The Windows helper checks the real drive type (and refuses a
+    // reparse-backed root), so the root the installer secures is local.
+    #[cfg(windows)]
+    adpi_win::installer_windows::validate_local_filesystem_path(&path, name)?;
     Ok(path)
 }
 
@@ -552,6 +557,7 @@ mod tests {
             assert!(matches!(error, ServiceControlError::Io(_)), "{error}");
             assert!(error.to_string().contains("ProgramFiles"), "{error}");
         }
+        #[cfg(windows)]
         required_env_dir("ProgramFiles", |_| {
             Some(OsString::from(r"C:\Program Files"))
         })
