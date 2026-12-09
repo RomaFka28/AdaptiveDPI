@@ -238,7 +238,7 @@ where
             .map(|elapsed| elapsed.subsec_nanos())
             .unwrap_or(0);
         let path = parent.join(format!(
-            "adpi-windivert-stage-{}-{nonce}-{}",
+            "adpi-windivert-stage-{}-{}-{nonce}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -298,7 +298,7 @@ pub(super) fn create_test_staging_directory(
             .map(|elapsed| elapsed.subsec_nanos())
             .unwrap_or(0);
         let path = parent.join(format!(
-            "adpi-windivert-stage-{}-{nonce}-{}",
+            "adpi-windivert-stage-{}-{}-{nonce}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -486,15 +486,35 @@ pub(super) fn delete_open_object(
 
 fn stage_creator_pid(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("adpi-windivert-stage-")?;
-    let (pid, counter) = rest.split_once('-')?;
-    if pid.is_empty()
-        || counter.is_empty()
-        || !pid.bytes().all(|byte| byte.is_ascii_digit())
-        || !counter.bytes().all(|byte| byte.is_ascii_digit())
+    // Both shapes are accepted: `stage-<pid>-<counter>` from older builds and
+    // `stage-<pid>-<counter>-<nonce>` from the clock-nonce name.
+    let parts: Vec<&str> = rest.splitn(3, '-').collect();
+    if !matches!(parts.len(), 2 | 3) {
+        return None;
+    }
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
     {
         return None;
     }
-    pid.parse().ok()
+    parts[0].parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stage_creator_pid;
+
+    #[test]
+    fn a_stage_name_parses_with_and_without_the_clock_nonce() {
+        assert_eq!(
+            stage_creator_pid("adpi-windivert-stage-4242-0-123456789"),
+            Some(4242)
+        );
+        assert_eq!(stage_creator_pid("adpi-windivert-stage-4242-0"), Some(4242));
+        assert_eq!(stage_creator_pid("adpi-windivert-stage-x-0-1"), None);
+        assert_eq!(stage_creator_pid("adpi-windivert-stage-4242"), None);
+    }
 }
 
 fn stage_creator_is_alive(name: &str) -> bool {

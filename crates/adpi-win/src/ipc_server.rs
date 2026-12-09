@@ -929,6 +929,9 @@ fn serve_connection(
     let mut frame_deadline = Instant::now() + limits.client_idle_timeout;
 
     loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let remaining = frame_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -946,13 +949,12 @@ fn serve_connection(
         };
         let mut chunk: &[u8] = &buffer[..read];
         loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
             match decoder.push(chunk) {
                 Ok(Some(payload)) => {
                     chunk = &[];
-                    // A frame is complete: the next one gets a fresh budget.
-                    // Within one frame the deadline is absolute, so a peer
-                    // that drips bytes cannot hold the connection forever.
-                    frame_deadline = Instant::now() + limits.client_idle_timeout;
                     if identity.is_none() {
                         match verify_client(handle.raw(), acl) {
                             Ok(verified) => identity = Some(verified),
@@ -980,6 +982,10 @@ fn serve_connection(
                     {
                         return;
                     }
+                    // The next frame gets a fresh budget only after the
+                    // previous response is on the wire; handler and write
+                    // time is not charged to the client.
+                    frame_deadline = Instant::now() + limits.client_idle_timeout;
                     if should_stop() {
                         stop.store(true, Ordering::Release);
                         return;

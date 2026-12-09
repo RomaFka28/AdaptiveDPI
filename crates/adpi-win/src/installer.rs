@@ -911,11 +911,19 @@ impl<'a> Installer<'a> {
             // Keep the bytes: if removing the parent directory fails after
             // the record is gone, the uninstaller must stay retryable.
             let record_path = data_root.join(INSTALL_RECORD_FILE);
-            let record_bytes = fs::read(&record_path).ok();
+            let record_bytes = fs::read(&record_path).map_err(|error| {
+                ServiceControlError::Io(format!(
+                    "{} cannot be read: {error}",
+                    record_path.display()
+                ))
+            })?;
             remove_owned_file(&record_path)?;
             if let Err(error) = remove_owned_directory(&data_root) {
-                if let Some(bytes) = record_bytes {
-                    let _ = fs::write(&record_path, bytes);
+                if let Err(restore) = restore_record(&record_path, &record_bytes) {
+                    return Err(ServiceControlError::Io(format!(
+                        "{} cannot be removed: {error}; the install record could not be restored: {restore}",
+                        data_root.display()
+                    )));
                 }
                 return Err(error);
             }
@@ -1058,14 +1066,22 @@ impl<'a> Installer<'a> {
         while let Some(path) = created.install_files.pop() {
             let _ = remove_owned_file(&path);
         }
-        // The record is the ownership evidence a retry needs, so it is the
-        // last artifact removed. Deleting it first would turn any later
-        // cleanup failure into an unretryable half-install.
+        // The record lives inside the data root, so it has to go before the
+        // directory; keep its bytes and put them back if that removal fails,
+        // otherwise the retry loses its ownership evidence.
+        let record_bytes = created
+            .record
+            .as_ref()
+            .and_then(|record| fs::read(&record.path).ok());
         if let Some(record) = created.record.take() {
             remove_owned_record_files(&record);
         }
         if let Some(root) = created.data_root.take() {
-            let _ = remove_owned_directory(&root);
+            if remove_owned_directory(&root).is_err() {
+                if let Some(bytes) = record_bytes {
+                    let _ = fs::write(root.join(INSTALL_RECORD_FILE), bytes);
+                }
+            }
         }
         if let Some(root) = created.install_root.take() {
             let _ = remove_owned_directory(&root);
@@ -1315,6 +1331,17 @@ fn cleanup_note(path: &Path, cleanup: io::Result<()>) -> String {
 }
 
 /// Removes only the record paths this attempt created during rollback.
+/// Publishes the record bytes without replacing a file that appeared after
+/// the failed removal, so a racing install is never silently overwritten.
+fn restore_record(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()
+}
+
 fn remove_owned_record_files(record: &RecordOwnership) {
     if record.published {
         let _ = remove_owned_file(&record.path);
@@ -2288,15 +2315,15 @@ mod tests {
     fn a_preserved_file_survives_the_temporary_sweep() {
         let dir = std::env::temp_dir().join(format!("adpi-preserved-sweep-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("sweep root");
-        let foreign = dir.join("adpi-cli.exe.old.working");
-        let temporary = dir.join("adpi-cli.exe.4242.7.tmp");
+        let foreign = dir.join("adpi-cli.exe.4242.7.tmp");
+        let temporary = dir.join(".adpi-cli.exe.4242.8.tmp");
         fs::write(&foreign, b"keep").expect("foreign file");
         fs::write(&temporary, b"drop").expect("temporary file");
 
         remove_owned_temporaries(
             &dir,
             &["adpi-cli.exe".to_owned()],
-            &["adpi-cli.exe.old.working".to_owned()],
+            &["adpi-cli.exe.4242.7.tmp".to_owned()],
         )
         .expect("sweep runs");
 
