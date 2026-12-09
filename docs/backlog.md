@@ -41,6 +41,13 @@
   в `hosts` только для имён, чей ответ отличается.
 - **Релиз:** updater, подпись и публикация заблокированы до реального ключа,
   custody и owner approval.
+- **Updater оставляет следы в install root (открыто):** `install.json`
+  (состояние апдейтера), `.update.lock`, `.update-backup/` и атомарные
+  `.<asset>.<pid>.<seq>.tmp` не входят в список собственных файлов
+  install root, который проверяет uninstall, поэтому прерванный `adpi update`
+  может заблокировать удаление до ручной уборки. Нужно выровнять раскладку
+  updater и allowlist установщика (общие константы, удаление backup-каталога),
+  не смешивая `install.json` апдейтера с записью установщика в data root.
 - **Пересборка TLS и passive failover (2026-12-07, сделано):** fake/composite
   на пересобранном ClientHello, хвостовые TLS-записи (0-RTT) с метрикой
   `tail_bytes`, opt-in passive failover с коротким порогом хендшейка. Живой
