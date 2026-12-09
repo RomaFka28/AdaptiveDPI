@@ -20,7 +20,9 @@
 
 use std::fs::File as StdFile;
 use std::io::Read;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::MetadataExt;
+#[cfg(debug_assertions)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::ptr::null_mut;

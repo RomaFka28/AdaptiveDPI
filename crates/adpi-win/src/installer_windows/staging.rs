@@ -27,9 +27,11 @@ use crate::service_manager::ServiceControlError;
 
 use super::path::{canonical_plain_root, validate_local_filesystem_path};
 use super::security::{
-    create_secured_directory, read_handle_security, read_path_security, set_dacl_sddl,
-    write_aces_are_trusted, PathSecurity, INSTALL_ROOT_SDDL, TRUSTED_INSTALLER_SID,
+    create_secured_directory, read_handle_security, read_path_security, write_aces_are_trusted,
+    PathSecurity, TRUSTED_INSTALLER_SID,
 };
+#[cfg(debug_assertions)]
+use super::security::{set_dacl_sddl, INSTALL_ROOT_SDDL};
 use super::win32::{io_error, is_plain_directory, wide_path, FileGuard};
 use super::write_new_file;
 
