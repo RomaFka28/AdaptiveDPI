@@ -547,7 +547,7 @@ enum ServiceMessage {
 #[derive(Clone, Debug)]
 pub struct ControlHandle {
     sender: mpsc::Sender<ServiceMessage>,
-    /// Set by the service loop as soon as a Stop/Shutdown is received.
+    /// Set by the service loop for a terminal SCM or IPC event.
     ///
     /// The loop then handles the stop, which joins the IPC threads; a thread
     /// waiting for a control reply that the loop cannot produce would hold
@@ -567,16 +567,17 @@ impl ControlHandle {
             })?;
         let deadline = Instant::now() + CONTROL_TIMEOUT;
         loop {
-            match receiver.recv_timeout(CONTROL_POLL) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ServiceRunError::Control(
+                    "service control loop did not answer in time".to_owned(),
+                ));
+            }
+            match receiver.recv_timeout(remaining.min(CONTROL_POLL)) {
                 Ok(result) => return result,
                 Err(RecvTimeoutError::Timeout) => {
                     if self.stopping.load(Ordering::Acquire) {
                         return Err(ServiceRunError::Control("service is stopping".to_owned()));
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(ServiceRunError::Control(
-                            "service control loop did not answer in time".to_owned(),
-                        ));
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -749,7 +750,13 @@ where
                 }
                 match handle_message(&mut driver, message) {
                     Ok(true) => break,
-                    Ok(false) => {}
+                    Ok(false) => {
+                        // The terminal step failed and the service keeps
+                        // running; do not make every later wait fail.
+                        if terminal {
+                            stopping.store(false, Ordering::Release);
+                        }
+                    }
                     Err(error) => {
                         outcome = Err(error);
                         break;
@@ -852,11 +859,17 @@ mod tests {
         // Take the request so the worker blocks on the reply, as an IPC
         // thread does while the loop is busy stopping.
         let _request = receiver.recv().expect("control message");
+        let started = Instant::now();
         stopping.store(true, Ordering::Release);
         let result = worker.join().expect("worker joins");
         assert!(
-            result.is_err(),
-            "a stopping service must end the wait instead of holding the join"
+            matches!(&result, Err(ServiceRunError::Control(message)) if message.contains("service is stopping")),
+            "the wait must end with the stopping reason, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < CONTROL_TIMEOUT / 2,
+            "the wait must not fall back to the timeout, took {:?}",
+            started.elapsed()
         );
     }
 
