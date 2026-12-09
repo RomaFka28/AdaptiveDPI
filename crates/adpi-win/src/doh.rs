@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::net::Ipv4Addr;
 use std::ptr::{null, null_mut};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use windows_sys::Win32::Foundation::GetLastError;
@@ -44,6 +44,8 @@ pub enum DohError {
     InvalidName,
     /// The timeout is zero.
     InvalidTimeout,
+    /// The request exceeded its total deadline.
+    Timeout,
     /// A WinHTTP call failed.
     WinHttp {
         /// Operation that failed.
@@ -64,6 +66,7 @@ impl std::fmt::Display for DohError {
         match self {
             Self::InvalidName => f.write_str("name is not a plain ASCII DNS name"),
             Self::InvalidTimeout => f.write_str("timeout must be greater than zero"),
+            Self::Timeout => f.write_str("the DoH request exceeded its deadline"),
             Self::WinHttp { operation, code } => {
                 write!(f, "WinHTTP {operation} failed with code {code}")
             }
@@ -201,7 +204,10 @@ fn https_get(host: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, DohEr
     if status != 200 {
         return Err(DohError::Status(status));
     }
-    read_body(&request)
+    // WinHTTP timeout is per phase; a peer that drips the body would otherwise
+    // keep this call alive for the whole 64 KiB cap. The body loop gets one
+    // absolute budget for the request.
+    read_body(&request, Instant::now() + timeout)
 }
 
 /// Opens one secured GET request; the returned handles keep it alive.
@@ -318,9 +324,12 @@ fn send_request(request: &Request) -> Result<u16, DohError> {
 }
 
 /// Reads the response body with a hard cap.
-fn read_body(request: &Request) -> Result<Vec<u8>, DohError> {
+fn read_body(request: &Request, deadline: Instant) -> Result<Vec<u8>, DohError> {
     let mut body = Vec::new();
     loop {
+        if Instant::now() >= deadline {
+            return Err(DohError::Timeout);
+        }
         let mut available: u32 = 0;
         // SAFETY: the request handle is live and the output size is written
         // only on success.

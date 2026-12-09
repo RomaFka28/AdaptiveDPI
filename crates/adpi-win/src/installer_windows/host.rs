@@ -157,7 +157,15 @@ impl crate::installer::InstallerHost for WindowsInstallerHost {
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Ok(()),
+            // A failed metadata read cannot prove the driver is not ours.
+            // Failing closed here keeps uninstall retryable instead of
+            // leaving delete-pending files as "preserved".
+            Err(error) => {
+                return Err(ServiceControlError::Io(format!(
+                    "{} cannot be inspected: {error}",
+                    sys.display()
+                )))
+            }
         }
         crate::installer::detach_owned_windivert_driver(
             &WindowsWindivertDriver,

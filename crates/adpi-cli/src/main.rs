@@ -1,5 +1,6 @@
 //! CLI entrypoint with a real Windows named-pipe transport.
 
+use std::io::Write;
 use std::process::ExitCode;
 
 #[cfg(windows)]
@@ -9,32 +10,68 @@ use adpi_cli::{
 };
 use adpi_ipc::transport::MemoryTransport;
 
+/// Writes to a stream and ignores a closed pipe: a reader that exits early
+/// must not turn a completed command into a panic and a 101 exit.
+fn write_stream(mut stream: impl Write, text: &str) {
+    let _ = stream.write_all(text.as_bytes());
+    let _ = stream.flush();
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     // Usage errors happen before a Cli exists, so the requested output mode is
     // read here to keep the JSON error contract true for bad arguments too.
-    let json_requested = args.iter().any(|arg| arg == "--json");
+    let json_requested = raw.iter().any(|arg| arg == "--json");
+    let args: Vec<String> = match raw
+        .into_iter()
+        .map(|arg| arg.into_string())
+        .collect::<Result<_, _>>()
+    {
+        Ok(args) => args,
+        Err(_) => {
+            let message = "an argument is not valid Unicode";
+            if json_requested {
+                write_stream(
+                    std::io::stderr(),
+                    &format!(
+                        "{}\n",
+                        serde_json::json!({
+                            "status": "error",
+                            "code": "usage",
+                            "message": message,
+                        })
+                    ),
+                );
+            } else {
+                write_stream(std::io::stderr(), &format!("{message}\n"));
+            }
+            return ExitCode::from(CliExitCode::Usage.code() as u8);
+        }
+    };
     let cli = match parse(args) {
         Ok(cli) => cli,
         Err(error) => {
             if json_requested {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": "usage",
-                        "message": error.to_string(),
-                    })
+                write_stream(
+                    std::io::stderr(),
+                    &format!(
+                        "{}\n",
+                        serde_json::json!({
+                            "status": "error",
+                            "code": "usage",
+                            "message": error.to_string(),
+                        })
+                    ),
                 );
             } else {
-                eprintln!("{error}");
+                write_stream(std::io::stderr(), &format!("{error}\n"));
             }
             return ExitCode::from(CliExitCode::Usage.code() as u8);
         }
     };
 
     if matches!(cli.command, adpi_cli::CliCommand::Help) {
-        print!("{}", render_help());
+        write_stream(std::io::stdout(), &render_help());
         return ExitCode::from(0);
     }
 
@@ -45,16 +82,20 @@ fn main() -> ExitCode {
     let result = run_cli(&cli);
 
     if !result.stdout.is_empty() {
-        print!("{}", result.stdout);
-        if !result.stdout.ends_with('\n') {
-            println!();
-        }
+        let text = if result.stdout.ends_with('\n') {
+            result.stdout.clone()
+        } else {
+            format!("{}\n", result.stdout)
+        };
+        write_stream(std::io::stdout(), &text);
     }
     if !result.stderr.is_empty() {
-        eprint!("{}", result.stderr);
-        if !result.stderr.ends_with('\n') {
-            eprintln!();
-        }
+        let text = if result.stderr.ends_with('\n') {
+            result.stderr.clone()
+        } else {
+            format!("{}\n", result.stderr)
+        };
+        write_stream(std::io::stderr(), &text);
     }
 
     // The hint is plain text: never append it to a JSON error document.
@@ -64,7 +105,10 @@ fn main() -> ExitCode {
         && !result.stderr.is_empty()
         && !result.stderr.contains("doctor --local")
     {
-        eprintln!("hint: run 'adpi doctor --local' for read-only diagnostics without the service");
+        write_stream(
+            std::io::stderr(),
+            "hint: run 'adpi doctor --local' for read-only diagnostics without the service\n",
+        );
     }
     ExitCode::from(result.code.code() as u8)
 }

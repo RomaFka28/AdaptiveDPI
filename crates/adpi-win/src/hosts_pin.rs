@@ -275,7 +275,9 @@ pub fn read_pins(path: &Path) -> Result<Vec<HostPin>, HostsPinError> {
     let mut pins = Vec::new();
     let mut inside = false;
     for line in text.lines() {
-        let content = line.trim();
+        // A UTF-8 BOM survives trim(); without this the first BEGIN line is
+        // invisible and a file that starts with our block never loses it.
+        let content = line.trim_start_matches('\u{feff}').trim();
         if !inside {
             if content == BLOCK_BEGIN {
                 inside = true;
@@ -353,7 +355,10 @@ fn strip_block(text: &str) -> Result<String, HostsPinError> {
     let mut out = String::with_capacity(text.len());
     let mut inside = false;
     for line in text.split_inclusive('\n') {
-        let content = line.trim_end_matches(['\r', '\n']).trim();
+        let content = line
+            .trim_end_matches(['\r', '\n'])
+            .trim_start_matches('\u{feff}')
+            .trim();
         if inside {
             if content == BLOCK_END {
                 inside = false;
@@ -619,6 +624,15 @@ mod tests {
         );
         assert!(!clear_at(&path).unwrap());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_bom_before_the_begin_marker_does_not_hide_the_block() {
+        let text = format!(
+            "\u{feff}{BLOCK_BEGIN}\n203.0.113.7 example.test\n{BLOCK_END}\n127.0.0.1 localhost\n"
+        );
+        let rest = strip_block(&text).expect("the block is stripped");
+        assert_eq!(rest, "127.0.0.1 localhost\n");
     }
 
     #[test]

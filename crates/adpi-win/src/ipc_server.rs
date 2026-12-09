@@ -676,8 +676,15 @@ impl PipeServer {
     {
         let handler = Arc::new(handler);
         let should_stop = Arc::new(should_stop);
+        let stop = Arc::clone(&self.stop);
         let mut connections: Vec<JoinHandle<()>> = Vec::new();
         let result = self.accept_loop(&handler, &should_stop, &mut connections);
+        // An accept failure must wake the connection threads before they are
+        // joined. Otherwise a client that keeps a frame alive below its idle
+        // timeout makes run_until block forever and hides the error.
+        if result.is_err() {
+            stop.store(true, Ordering::Release);
+        }
         for connection in connections {
             let _ = connection.join();
         }
@@ -919,12 +926,17 @@ fn serve_connection(
     let mut decoder = FrameDecoder::new();
     let mut identity: Option<ClientIdentity> = None;
     let mut buffer = vec![0u8; 8 * 1024];
+    let mut frame_deadline = Instant::now() + limits.client_idle_timeout;
 
     loop {
+        let remaining = frame_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         let read = match read_some(
             handle.raw(),
             &mut buffer,
-            limits.client_idle_timeout,
+            remaining,
             limits.poll_interval,
             Some(stop),
         ) {
@@ -937,6 +949,10 @@ fn serve_connection(
             match decoder.push(chunk) {
                 Ok(Some(payload)) => {
                     chunk = &[];
+                    // A frame is complete: the next one gets a fresh budget.
+                    // Within one frame the deadline is absolute, so a peer
+                    // that drips bytes cannot hold the connection forever.
+                    frame_deadline = Instant::now() + limits.client_idle_timeout;
                     if identity.is_none() {
                         match verify_client(handle.raw(), acl) {
                             Ok(verified) => identity = Some(verified),

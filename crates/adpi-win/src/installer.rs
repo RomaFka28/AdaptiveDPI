@@ -868,7 +868,7 @@ impl<'a> Installer<'a> {
             ]
             .map(str::to_owned),
         );
-        remove_owned_temporaries(&install_root, &install_owned)?;
+        remove_owned_temporaries(&install_root, &install_owned, &preserved_files)?;
         remove_owned_tree(&install_root.join(UPDATE_BACKUP_DIR))?;
         remove_owned_tree(&install_root.join(UPDATE_STAGING_DIR))?;
         for name in data_root_files_without_record() {
@@ -889,13 +889,13 @@ impl<'a> Installer<'a> {
                 .iter()
                 .map(|name| (*name).to_owned()),
         );
-        remove_owned_temporaries(&data_root, &owned)?;
+        remove_owned_temporaries(&data_root, &owned, &[])?;
         let logs = data_root.join(LOG_DIRECTORY);
         let log_names = log_file_names();
         for name in &log_names {
             remove_owned_file(&logs.join(name))?;
         }
-        remove_owned_temporaries(&logs, &log_names)?;
+        remove_owned_temporaries(&logs, &log_names, &[])?;
         remove_owned_directory(&logs)?;
         // A preserved foreign payload file keeps the install root alive; the
         // report names it so the operator can inspect it. An empty preserved
@@ -908,8 +908,17 @@ impl<'a> Installer<'a> {
         // Preserved foreign files also keep the record: it is the ownership
         // evidence a later elevated retry needs.
         if windivert.preserved.is_empty() {
-            remove_owned_file(&data_root.join(INSTALL_RECORD_FILE))?;
-            remove_owned_directory(&data_root)?;
+            // Keep the bytes: if removing the parent directory fails after
+            // the record is gone, the uninstaller must stay retryable.
+            let record_path = data_root.join(INSTALL_RECORD_FILE);
+            let record_bytes = fs::read(&record_path).ok();
+            remove_owned_file(&record_path)?;
+            if let Err(error) = remove_owned_directory(&data_root) {
+                if let Some(bytes) = record_bytes {
+                    let _ = fs::write(&record_path, bytes);
+                }
+                return Err(error);
+            }
         }
 
         Ok(UninstallReport {
@@ -1028,9 +1037,6 @@ impl<'a> Installer<'a> {
     /// this attempt are touched, and cleanup errors never mask the original
     /// failure.
     fn rollback(&self, created: &mut CreatedArtifacts) {
-        if let Some(record) = created.record.take() {
-            remove_owned_record_files(&record);
-        }
         if created.service {
             created.service = false;
             let _ = self.host.scm().delete();
@@ -1051,6 +1057,12 @@ impl<'a> Installer<'a> {
         }
         while let Some(path) = created.install_files.pop() {
             let _ = remove_owned_file(&path);
+        }
+        // The record is the ownership evidence a retry needs, so it is the
+        // last artifact removed. Deleting it first would turn any later
+        // cleanup failure into an unretryable half-install.
+        if let Some(record) = created.record.take() {
+            remove_owned_record_files(&record);
         }
         if let Some(root) = created.data_root.take() {
             let _ = remove_owned_directory(&root);
@@ -1547,7 +1559,8 @@ fn is_owned_entry(name: &str, allowed: &[&str]) -> bool {
         [name, name.strip_prefix('.').unwrap_or(name)]
             .into_iter()
             .any(|candidate| {
-                strip_prefix_ignore_ascii_case(candidate, owned).is_some_and(is_temporary_suffix)
+                strip_prefix_ignore_ascii_case(candidate, owned)
+                    .is_some_and(|rest| is_temporary_suffix(owned, rest))
             })
     })
 }
@@ -1568,7 +1581,7 @@ fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a
 /// `<name>.old.<nonce>` the log rotation backup. The numeric and nonce parts
 /// are checked so that a lookalike such as `<name>.backup.2026.1.tmp` stays
 /// foreign.
-fn is_temporary_suffix(rest: &str) -> bool {
+fn is_temporary_suffix(owned: &str, rest: &str) -> bool {
     if rest == ".tmp" {
         return true;
     }
@@ -1576,7 +1589,12 @@ fn is_temporary_suffix(rest: &str) -> bool {
         return is_digits(pid);
     }
     if let Some(nonce) = rest.strip_prefix(".old.") {
-        return !nonce.is_empty()
+        // Only the audit log rotates with this backup name. Accepting it for
+        // every owned base would let the sweep delete a foreign file (for
+        // example `adpi-cli.exe.old.working`) that the uninstaller already
+        // reported as preserved.
+        return is_log_name(owned)
+            && !nonce.is_empty()
             && nonce
                 .chars()
                 .all(|character| character.is_ascii_alphanumeric() || character == '-');
@@ -1602,12 +1620,23 @@ fn is_temporary_suffix(rest: &str) -> bool {
     matches!(parts.len(), 2 | 3) && parts.iter().all(|part| is_digits(part))
 }
 
+fn is_log_name(name: &str) -> bool {
+    name == crate::audit::DEFAULT_LOG_FILE
+        || name
+            .strip_prefix(crate::audit::DEFAULT_LOG_FILE)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
 fn is_digits(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|character| character.is_ascii_digit())
 }
 
 /// Removes stranded temporaries that belong to `owned` names.
-fn remove_owned_temporaries(root: &Path, owned: &[String]) -> Result<(), ServiceControlError> {
+fn remove_owned_temporaries(
+    root: &Path,
+    owned: &[String],
+    preserved: &[String],
+) -> Result<(), ServiceControlError> {
     let entries = match fs::read_dir(root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -1628,6 +1657,9 @@ fn remove_owned_temporaries(root: &Path, owned: &[String]) -> Result<(), Service
             continue;
         };
         if owned.iter().any(|owned| name.eq_ignore_ascii_case(owned)) {
+            continue;
+        }
+        if preserved.iter().any(|kept| kept.eq_ignore_ascii_case(name)) {
             continue;
         }
         if is_owned_entry(name, &owned) {
@@ -2253,6 +2285,27 @@ mod tests {
     }
 
     #[test]
+    fn a_preserved_file_survives_the_temporary_sweep() {
+        let dir = std::env::temp_dir().join(format!("adpi-preserved-sweep-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("sweep root");
+        let foreign = dir.join("adpi-cli.exe.old.working");
+        let temporary = dir.join("adpi-cli.exe.4242.7.tmp");
+        fs::write(&foreign, b"keep").expect("foreign file");
+        fs::write(&temporary, b"drop").expect("temporary file");
+
+        remove_owned_temporaries(
+            &dir,
+            &["adpi-cli.exe".to_owned()],
+            &["adpi-cli.exe.old.working".to_owned()],
+        )
+        .expect("sweep runs");
+
+        assert!(foreign.exists(), "a preserved file must survive");
+        assert!(!temporary.exists(), "an owned temporary is removed");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn uninstall_refuses_to_run_from_inside_the_install_root() {
         let root = std::env::temp_dir().join(format!("adpi-uninstall-self-{}", std::process::id()));
         fs::create_dir_all(&root).expect("self test root");
@@ -2303,6 +2356,8 @@ mod tests {
             "..active.toml",
             "active.toml.1.2.3.4.tmp",
             ".config.lock.bak",
+            "active.toml.old.working",
+            "active.toml.old.",
             "активный.toml.tmp-1",
             ".active.toml.4242.old",
             ".active.toml.4x42.7.old",

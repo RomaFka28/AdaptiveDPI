@@ -230,8 +230,15 @@ where
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..16 {
+        // The parent is a shared ProgramData directory. A predictable name
+        // lets a local user pre-create all sixteen candidates and block every
+        // install, so the name carries a clock nonce as well as pid/counter.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos())
+            .unwrap_or(0);
         let path = parent.join(format!(
-            "adpi-windivert-stage-{}-{}",
+            "adpi-windivert-stage-{}-{nonce}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -283,8 +290,15 @@ pub(super) fn create_test_staging_directory(
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..16 {
+        // The parent is a shared ProgramData directory. A predictable name
+        // lets a local user pre-create all sixteen candidates and block every
+        // install, so the name carries a clock nonce as well as pid/counter.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos())
+            .unwrap_or(0);
         let path = parent.join(format!(
-            "adpi-windivert-stage-{}-{}",
+            "adpi-windivert-stage-{}-{nonce}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
