@@ -636,6 +636,21 @@ mod tests {
     }
 
     #[test]
+    fn read_pins_accepts_a_bom_before_the_block() {
+        let dir = temp_dir("bom");
+        let path = dir.join("hosts");
+        fs::write(
+            &path,
+            format!("\u{feff}{BLOCK_BEGIN}\n203.0.113.7 example.test\n{BLOCK_END}\n"),
+        )
+        .unwrap();
+        let pins = read_pins(&path).expect("a BOM does not hide the block");
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].host, "example.test");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn read_pins_parses_the_managed_block_only() {
         let dir = temp_dir("read");
         let path = dir.join("hosts");

@@ -106,3 +106,21 @@ impl FrameDecoder {
         Ok(Some(payload))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameDecoder, MAX_FRAME_SIZE};
+
+    #[test]
+    fn an_oversized_frame_poisons_without_buffering_more() {
+        let mut decoder = FrameDecoder::new();
+        let header = ((MAX_FRAME_SIZE + 1) as u32).to_be_bytes();
+        assert!(decoder.push(&header).is_err());
+        assert!(decoder.buffer.is_empty(), "the oversized frame is dropped");
+        assert!(decoder.push(&[0u8; 4096]).is_err());
+        assert!(
+            decoder.buffer.is_empty(),
+            "a poisoned decoder must not grow on later input"
+        );
+    }
+}
