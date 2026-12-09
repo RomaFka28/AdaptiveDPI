@@ -1,5 +1,6 @@
-//! Windows installer host: SCM backend, ACL, owner.sid and Event Log
-//! helpers, plus the WinDivert driver service backend.
+//! Windows installer host: the SCM-facing WindowsInstallerHost and the
+//! WinDivert driver service backend. ACLs, `owner.sid`, Event Log, staging and
+//! the package verifier live in their own sibling modules.
 
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};

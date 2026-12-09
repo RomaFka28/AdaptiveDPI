@@ -1,4 +1,11 @@
-//! Windows host for the installer: ACLs, owner.sid and the Event Log source.
+//! Windows installer facade: module declarations and the public re-exports.
+//!
+//! The Windows backend used to live in this one file. It is split by concern:
+//! `security` owns ACLs and `owner.sid`, `event_log` the source registration,
+//! `staging` protected staging and cleanup, `package` the WinDivert package
+//! verifier, `record` the install record, `install`/`uninstall` the two
+//! operations, `host` the SCM host and driver service, and `win32`, `path`,
+//! `powershell`, `sha256`, `trust_anchor` their low-level helpers.
 //!
 //! Directories are created with an explicit protected DACL, so nothing is
 //! inherited from a broad parent such as the program files root. The
@@ -9,7 +16,8 @@
 //! DACL, sealed to the Administrators owner required by
 //! [crate::owner_file::OwnerFilePolicy::default], flushed and then renamed.
 //! A non-elevated process cannot set that owner, so the helper fails with
-//! [ServiceControlError::AdminRequired] and removes the temporary file.
+//! [crate::service_manager::ServiceControlError::AdminRequired] and removes the
+//! temporary file.
 //!
 //! The Event Log source lives at the fixed key
 //! `HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\AdaptiveDPI`.
