@@ -43,7 +43,7 @@ staging-имена (и сломанный после этого парсер pid
 
 Тесты, которых нет: restore_record-ветки, абсолютные дедлайны серверного кадра/записи и DoH-drip,
 non-Unicode argv/closed pipe (bin `adpi-window` и `adpi-cli`), BOM в `read_pins`,
-парсинг сгенерированного staging-имени, `flow_capacity = 0`, `help --json` на уровне процесса,
+парсинг сгенерированного staging-имени, `help --json` на уровне процесса,
 обрыв `overwrite_pending`, fault-injection в `stage()`, усиленные проверки poisoned decoder.
 
 ## Статус (2026-12-06)

@@ -1314,6 +1314,29 @@ fn replace_config_preserves_startup_flow_capacity_and_ttl() {
 }
 
 #[test]
+fn zero_flow_capacity_does_not_grow_the_direct_map() {
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            flow_capacity: 0,
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(Vec::<PacketRecord>::new()),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    );
+    for port in 1000..1100 {
+        pipeline.mark_direct(key_with_client_port(port), None, Duration::from_secs(1));
+    }
+    assert!(
+        pipeline.direct_flows.is_empty(),
+        "zero capacity means no flow tracking: {} entries",
+        pipeline.direct_flows.len()
+    );
+}
+
+#[test]
 fn a_panicking_passive_gate_keeps_the_flow_ttl() {
     #[derive(Default)]
     struct PanicGate {
