@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,11 +12,12 @@ use adpi_core::pipeline::{
     METRIC_FAIL_OPEN_TRANSFORM, METRIC_FLOW_REUSE, METRIC_INJECTED,
 };
 use adpi_core::resolver::InMemoryResolver;
-use adpi_core::selection::{SelectionPolicy, SelectorController};
+use adpi_core::selection::{SelectionPolicy, SelectorController, TrafficAttribution};
 use adpi_core::testing::{FakeClock, FakeMetrics, FakePacketSink, FakePacketSource};
+use adpi_core::traffic::TrafficLedger;
 use adpi_core::{
     BreakerConfig, CircuitBreaker, Clock, Controller, FlowProbeOwnership, HandshakeOutcome,
-    ProbeOutcome, SelectionRuntime, SwitchReason, HANDSHAKE_FAILURE_METRIC,
+    ProbeOutcome, RuleKey, SelectionRuntime, SwitchReason, HANDSHAKE_FAILURE_METRIC,
 };
 use adpi_model::{Decision, DomainName, PacketAddr, PacketRecord, StrategyId};
 use adpi_packet::{
@@ -23,6 +25,7 @@ use adpi_packet::{
     TCP_FLAG_SYN,
 };
 use adpi_strategies::Strategy;
+use proptest::prelude::*;
 
 #[path = "../../../tests/fixtures/generate.rs"]
 #[allow(dead_code)]
@@ -956,6 +959,74 @@ fn prune_publishes_the_traffic_summary_into_the_selection_status() {
         selection.traffic.attribution.is_some(),
         "a projected summary carries its attribution"
     );
+}
+
+/// Writes huge, saturated and unattributed traffic into the selector runtime,
+/// exactly through the production publication hook.
+fn poison_selector_traffic(controller: &SelectorController) {
+    let rule = RuleKey::domain(DomainName::parse(generate::ALLOWED_HOST).unwrap());
+    let ip = Ipv4Addr::from(generate::SERVER_IP);
+    let flow = flow_of(&generate::http_get(generate::ALLOWED_HOST, 1));
+    let mut ledger = TrafficLedger::new(8);
+    for reason in [
+        TrafficAttribution::NoHello,
+        TrafficAttribution::Unclassified,
+        TrafficAttribution::Evicted,
+        TrafficAttribution::IdleGap,
+        TrafficAttribution::Ipv6,
+        TrafficAttribution::LateEvent,
+    ] {
+        ledger.on_loss(reason);
+    }
+    ledger.on_hello(flow, &rule, ip, &StrategyId::new("split"), Duration::ZERO);
+    ledger.on_server_hello(flow, 9, 9, Duration::ZERO);
+    ledger.on_server_payload(flow, usize::MAX, Duration::ZERO);
+    ledger.on_server_payload(flow, usize::MAX, Duration::ZERO);
+    ledger.on_client_payload(flow, &[0x17; 64], Duration::ZERO);
+    ledger.flush();
+    controller.publish_traffic(&ledger);
+}
+
+/// Runs the same packets, poisoning traffic after the marked steps.
+fn run_selector_with_poison(packets: &[PacketRecord], poison: &[bool]) -> Vec<String> {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new(packets.to_vec()),
+        FakePacketSink::new(),
+        SharedClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates(&domain, &["split"]),
+    ));
+    let mut steps = Vec::new();
+    let mut index = 0;
+    loop {
+        let step = pipeline.run_next().unwrap();
+        steps.push(format!("{step:?}"));
+        if step == PipelineStep::Shutdown {
+            break;
+        }
+        if poison[index % poison.len()] {
+            poison_selector_traffic(pipeline.controller());
+        }
+        index += 1;
+    }
+    steps
+}
+
+proptest! {
+    #[test]
+    fn traffic_never_changes_a_selector_decision(poison in prop::collection::vec(any::<bool>(), 1..8)) {
+        let (syn, hello) = handshake(generate::http_get(generate::ALLOWED_HOST, 1));
+        let packets = vec![syn, hello];
+        let clean = run_selector_with_poison(&packets, &vec![false; poison.len()]);
+        let poisoned = run_selector_with_poison(&packets, &poison);
+        prop_assert_eq!(poisoned, clean);
+    }
 }
 
 #[test]
