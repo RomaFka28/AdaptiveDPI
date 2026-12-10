@@ -5868,7 +5868,13 @@ fn tls_flow_packets(client: u16, server_bytes: usize, client_bytes: usize) -> Ve
     packets.push(outbound_on(generate::HTTPS_PORT, client, seq, 0x18, &hello));
     packets.push(inbound_on(client, 77, 0x18, &server_hello_record(), 59));
     if server_bytes > 0 {
-        packets.push(inbound_on(client, 78, 0x18, &tls_record(0x17, server_bytes), 59));
+        packets.push(inbound_on(
+            client,
+            78,
+            0x18,
+            &tls_record(0x17, server_bytes),
+            59,
+        ));
     }
     if client_bytes > 0 {
         packets.push(outbound_on(
@@ -5879,7 +5885,13 @@ fn tls_flow_packets(client: u16, server_bytes: usize, client_bytes: usize) -> Ve
             &tls_record(0x17, client_bytes),
         ));
     }
-    packets.push(outbound_on(generate::HTTPS_PORT, client, seq + 2, 0x11, &[]));
+    packets.push(outbound_on(
+        generate::HTTPS_PORT,
+        client,
+        seq + 2,
+        0x11,
+        &[],
+    ));
     packets.push(inbound_on(client, 79, 0x11, &[], 59));
     packets
 }
@@ -5948,10 +5960,7 @@ fn pre_hello_server_bytes_are_not_traffic() {
     );
     drain(&mut pipeline);
 
-    let cell = pipeline
-        .traffic()
-        .get(&traffic_key("split"))
-        .expect("cell");
+    let cell = pipeline.traffic().get(&traffic_key("split")).expect("cell");
     assert_eq!(
         cell.traffic.server_bytes_after_hello, 500,
         "only bytes after the ServerHello record are traffic"
@@ -6055,6 +6064,41 @@ fn a_reused_four_tuple_flushes_traffic_under_the_old_strategy() {
 }
 
 #[test]
+fn a_second_client_hello_after_a_hello_retry_request_is_not_traffic() {
+    let client = 47_106_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            // HelloRetryRequest is a ServerHello record: boundary set.
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            // The client answers with a second ClientHello.
+            outbound_on(generate::HTTPS_PORT, client, 12, 0x18, &hello),
+            outbound_on(
+                generate::HTTPS_PORT,
+                client,
+                13,
+                0x18,
+                &tls_record(0x17, 700),
+            ),
+            outbound_on(generate::HTTPS_PORT, client, 14, 0x11, &[]),
+            inbound_on(client, 79, 0x11, &[], 59),
+        ],
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    drain(&mut pipeline);
+
+    let cell = pipeline.traffic().get(&traffic_key("split")).expect("cell");
+    assert_eq!(
+        cell.traffic.client_bytes_after_hello, 700,
+        "neither ClientHello is client traffic"
+    );
+}
+
+#[test]
 fn late_server_bytes_after_a_reuse_are_a_reason_not_a_slot() {
     let metrics = FakeMetrics::new();
     let client = 47_105_u16;
@@ -6135,7 +6179,7 @@ mod traffic_property {
         ledger.on_server_hello(flow, 9, 9, Duration::ZERO);
         ledger.on_server_payload(flow, usize::MAX, Duration::ZERO);
         ledger.on_server_payload(flow, usize::MAX, Duration::ZERO);
-        ledger.on_client_payload(flow, usize::MAX, Duration::ZERO);
+        ledger.on_client_payload(flow, &[0x17; 1024], Duration::ZERO);
         ledger.flush();
     }
 

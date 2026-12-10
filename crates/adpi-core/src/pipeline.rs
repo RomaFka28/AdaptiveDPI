@@ -1165,6 +1165,9 @@ where
     pub fn shutdown(&mut self) {
         self.shutdown = true;
         self.release_all_pins();
+        // Staged bytes are measured work: flush them instead of dropping
+        // them without a reason on the way out.
+        self.traffic.flush();
         if let Some(now) = self.clock_now() {
             let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
         }
@@ -2383,12 +2386,21 @@ where
                             self.verdicts.on_server_hello(flow, started);
                             if flow.dst_port == TLS_PORT {
                                 if let Some(total) = server_hello_total {
-                                    self.traffic.on_server_hello(
+                                    let staged = self.traffic.on_server_hello(
                                         flow,
                                         payload_bytes,
                                         total,
                                         started,
                                     );
+                                    if !staged {
+                                        let reason =
+                                            if self.verdicts.is_recent_hello(&flow, started) {
+                                                TrafficAttribution::LateEvent
+                                            } else {
+                                                TrafficAttribution::Unclassified
+                                            };
+                                        self.traffic.on_loss(reason);
+                                    }
                                 }
                             }
                         }
@@ -2425,6 +2437,9 @@ where
                             classified,
                         );
                         self.count_verdict(&flow, verdict, started);
+                    } else if payload_bytes > 0 {
+                        // IPv6 has no TLS traffic identity: it is a reason.
+                        self.traffic.on_loss(TrafficAttribution::Ipv6);
                     }
                     self.observe_health(
                         TcpObservation::AppBytes {
@@ -2462,7 +2477,7 @@ where
         let payload = tcp.payload;
         if key.dst_port == TLS_PORT && !payload.is_empty() {
             if matches!(key.dst_ip, IpAddr::V4(_)) {
-                let staged = self.traffic.on_client_payload(key, payload.len(), started);
+                let staged = self.traffic.on_client_payload(key, payload, started);
                 if !staged && self.verdicts.is_recent_hello(&key, started) {
                     self.traffic.on_loss(TrafficAttribution::LateEvent);
                 }

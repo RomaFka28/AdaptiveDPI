@@ -23,8 +23,10 @@ use crate::selection::{DomainTraffic, TrafficAttribution};
 
 /// FNV-1a hasher for the packet-path staging map.
 ///
-/// The key is a fixed five-tuple, not attacker-grown data, so the default
-/// SipHash cost buys nothing here; FNV keeps the per-packet lookup cheap.
+/// The map is bounded by its flow capacity and the key is one fixed
+/// five-tuple, so a fast non-cryptographic hash is enough: a collision costs
+/// one comparison and can never grow the map. The constants match the FNV-1a
+/// in `adpi_packet::hash`.
 struct FnvHasher(u64);
 
 impl Default for FnvHasher {
@@ -48,6 +50,26 @@ impl Hasher for FnvHasher {
 
 /// Builds the FNV hasher for the staging map.
 type FlowHasher = BuildHasherDefault<FnvHasher>;
+
+/// TLS content type of a handshake record.
+const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 22;
+/// Handshake message type of a ClientHello.
+const HANDSHAKE_CLIENT_HELLO: u8 = 1;
+/// Length of a TLS record header.
+const TLS_RECORD_HEADER_LEN: usize = 5;
+
+/// Returns the record total when the payload starts with a ClientHello.
+fn client_hello_record_total(payload: &[u8]) -> Option<usize> {
+    if payload.len() < 6
+        || payload[0] != TLS_CONTENT_TYPE_HANDSHAKE
+        || payload[1] != 3
+        || payload[5] != HANDSHAKE_CLIENT_HELLO
+    {
+        return None;
+    }
+    let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+    (record_len >= 4).then_some(TLS_RECORD_HEADER_LEN + record_len)
+}
 
 /// Identity of one traffic cell: the minimum `(host, IP, strategy)`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -85,6 +107,11 @@ struct FlowTraffic {
     server_hello: bool,
     /// Bytes still inside a ServerHello record that spans segments.
     hello_tail: u64,
+    /// Bytes still inside a ClientHello record sent after the boundary.
+    ///
+    /// A HelloRetryRequest is a ServerHello record, so the client sends a
+    /// second hello after the boundary; it is not traffic.
+    client_hello_tail: u64,
     traffic: DomainTraffic,
     losses: BTreeMap<TrafficAttribution, u64>,
     last_seen: Duration,
@@ -274,6 +301,7 @@ impl TrafficLedger {
                 },
                 server_hello: false,
                 hello_tail: 0,
+                client_hello_tail: 0,
                 traffic: DomainTraffic::default(),
                 losses: BTreeMap::new(),
                 last_seen: now,
@@ -288,28 +316,31 @@ impl TrafficLedger {
     /// `record_total` is the record header plus its declared body. Bytes of
     /// the same segment that follow the record are traffic; a record that
     /// spans segments leaves a tail that later payloads consume first.
+    /// Returns false when the flow is not staged, so the caller can report a
+    /// reason instead of inventing a cell.
     pub fn on_server_hello(
         &mut self,
         flow: FlowKey,
         payload_len: usize,
         record_total: usize,
         now: Duration,
-    ) {
+    ) -> bool {
         let Some(pending) = self.flows.get_mut(&flow) else {
-            return;
+            return false;
         };
         pending.last_seen = now;
-        if pending.server_hello && pending.hello_tail == 0 {
-            // A retransmitted hello does not move the boundary or the bytes.
-            return;
+        if pending.server_hello {
+            // A retransmitted hello neither moves the boundary nor consumes
+            // the hello tail a second time.
+            return true;
         }
         pending.server_hello = true;
         if record_total < payload_len {
             pending.traffic.attribute_server(payload_len - record_total);
-            pending.hello_tail = 0;
         } else {
             pending.hello_tail = u64::try_from(record_total - payload_len).unwrap_or(u64::MAX);
         }
+        true
     }
 
     /// Counts inbound payload after the ServerHello boundary.
@@ -337,15 +368,38 @@ impl TrafficLedger {
 
     /// Counts outbound payload after the ServerHello boundary.
     ///
-    /// Injected fake/split copies never reach this method: the packet path
-    /// feeds it captured packets only.
-    pub fn on_client_payload(&mut self, flow: FlowKey, payload_len: usize, now: Duration) -> bool {
+    /// A ClientHello record is not traffic: a HelloRetryRequest is itself a
+    /// ServerHello record, so the client answers with a second hello after
+    /// the boundary, and a retransmission repeats the first. A record that
+    /// spans segments is consumed before counting. Injected fake/split copies
+    /// never reach this method: the packet path feeds it captured packets
+    /// only.
+    pub fn on_client_payload(&mut self, flow: FlowKey, payload: &[u8], now: Duration) -> bool {
         let Some(pending) = self.flows.get_mut(&flow) else {
             return false;
         };
         pending.last_seen = now;
-        if pending.server_hello && pending.hello_tail == 0 {
-            pending.traffic.attribute_client(payload_len);
+        if !pending.server_hello || pending.hello_tail > 0 {
+            return true;
+        }
+        let mut bytes = payload.len();
+        if pending.client_hello_tail > 0 {
+            let remaining = usize::try_from(pending.client_hello_tail).unwrap_or(usize::MAX);
+            let consumed = remaining.min(bytes);
+            pending.client_hello_tail = pending
+                .client_hello_tail
+                .saturating_sub(u64::try_from(consumed).unwrap_or(u64::MAX));
+            bytes -= consumed;
+        } else if let Some(total) = client_hello_record_total(payload) {
+            if total >= payload.len() {
+                pending.client_hello_tail =
+                    u64::try_from(total - payload.len()).unwrap_or(u64::MAX);
+                return true;
+            }
+            bytes = payload.len() - total;
+        }
+        if bytes > 0 {
+            pending.traffic.attribute_client(bytes);
         }
         true
     }
@@ -647,13 +701,63 @@ mod tests {
         let mut ledger = TrafficLedger::new(8);
         let f = flow(40_004);
         hello(&mut ledger, f, "a");
-        ledger.on_client_payload(f, 700, Duration::from_millis(1));
+        ledger.on_client_payload(f, &[0x17; 700], Duration::from_millis(1));
         ledger.on_server_hello(f, 9, 9, Duration::from_millis(2));
-        ledger.on_client_payload(f, 700, Duration::from_millis(3));
+        ledger.on_client_payload(f, &[0x17; 700], Duration::from_millis(3));
         ledger.flush();
         let cell = ledger.get(&key("a")).expect("cell");
         assert_eq!(cell.traffic.client_bytes_after_hello, 700);
         assert_eq!(cell.traffic.client_packets, 1);
+    }
+
+    /// A ClientHello record: handshake type 1 inside a handshake record.
+    fn client_hello(len: usize) -> Vec<u8> {
+        let mut record = vec![0u8; len];
+        record[0] = 22;
+        record[1] = 3;
+        record[2] = 3;
+        let body = u16::try_from(len - 5).expect("fits");
+        record[3..5].copy_from_slice(&body.to_be_bytes());
+        record[5] = 1;
+        record
+    }
+
+    #[test]
+    fn a_client_hello_after_the_server_hello_is_not_traffic() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_012);
+        hello(&mut ledger, f, "a");
+        // HelloRetryRequest: it is a ServerHello record, so the boundary is set.
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_client_payload(f, &client_hello(72), Duration::from_millis(2));
+        ledger.on_client_payload(f, &[0x17; 700], Duration::from_millis(3));
+        ledger.flush();
+        let cell = ledger.get(&key("a")).expect("cell");
+        assert_eq!(
+            cell.traffic.client_bytes_after_hello, 700,
+            "the second ClientHello is not client traffic"
+        );
+    }
+
+    #[test]
+    fn a_fragmented_client_hello_after_the_server_hello_is_not_traffic() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_013);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        let hello = client_hello(100);
+        ledger.on_client_payload(f, &hello[..60], Duration::from_millis(2));
+        ledger.on_client_payload(f, &hello[60..], Duration::from_millis(3));
+        ledger.on_client_payload(f, &[0x17; 10], Duration::from_millis(4));
+        ledger.flush();
+        assert_eq!(
+            ledger
+                .get(&key("a"))
+                .expect("cell")
+                .traffic
+                .client_bytes_after_hello,
+            10
+        );
     }
 
     #[test]
