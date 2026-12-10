@@ -18,7 +18,7 @@ use std::time::Duration;
 use adpi_model::{FlowKey, StrategyId};
 
 use crate::rules::RuleKey;
-use crate::selection::{DomainTraffic, TrafficAttribution};
+use crate::selection::{DomainTraffic, SelectionStatus, TrafficAttribution};
 
 /// TLS content type of a handshake record.
 const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 22;
@@ -481,6 +481,51 @@ impl TrafficLedger {
         for (_, pending) in flows {
             self.flush_flow(pending, None);
         }
+    }
+
+    /// Projects the aggregate into the selection status.
+    ///
+    /// Presentation only: it fills the domain traffic summary, the matching
+    /// per-domain loss reasons and the global keyless reasons. No decision
+    /// field is touched, and selection or verdict code never reads the result
+    /// back.
+    pub fn project(&self, status: &mut SelectionStatus) {
+        for selection in &mut status.domains {
+            let mut summary = DomainTraffic::default();
+            let mut losses = BTreeMap::new();
+            for (key, cell) in &self.cells {
+                let matches = match selection.ipv4 {
+                    Some(ip) => key.rule == RuleKey::ipv4(ip),
+                    None => key.rule.as_domain() == Some(&selection.domain),
+                };
+                if !matches {
+                    continue;
+                }
+                summary.client_packets = summary
+                    .client_packets
+                    .saturating_add(cell.traffic.client_packets);
+                summary.client_bytes_after_hello = summary
+                    .client_bytes_after_hello
+                    .saturating_add(cell.traffic.client_bytes_after_hello);
+                summary.server_packets = summary
+                    .server_packets
+                    .saturating_add(cell.traffic.server_packets);
+                summary.server_bytes_after_hello = summary
+                    .server_bytes_after_hello
+                    .saturating_add(cell.traffic.server_bytes_after_hello);
+                summary.saturated |= cell.traffic.saturated;
+                if cell.traffic.is_attributed() {
+                    summary.mark_attributed();
+                }
+                for (reason, count) in &cell.losses {
+                    let entry = losses.entry(*reason).or_insert(0u64);
+                    *entry = entry.saturating_add(*count);
+                }
+            }
+            selection.traffic = summary;
+            selection.traffic_losses = losses;
+        }
+        status.traffic_losses = self.keyless_losses.clone();
     }
 
     /// Adds a reason tally that belongs to no cell.
@@ -1041,5 +1086,120 @@ mod tests {
             Some(&1),
             "an evicted cell is reported, never silently lost"
         );
+    }
+
+    fn domain_selection(domain: &str, ipv4: Option<Ipv4Addr>) -> crate::selection::DomainSelection {
+        crate::selection::DomainSelection {
+            domain: DomainName::parse(domain).expect("domain"),
+            ipv4,
+            active_strategy: Some(StrategyId::new("split")),
+            last_switch_reason: None,
+            switches: 3,
+            probe_attempts: 1,
+            probe_budget_remaining: 5,
+            quarantined: Vec::new(),
+            last_probe_outcome: crate::selection::ProbeOutcome::None,
+            would_switch: None,
+            strategies: Vec::new(),
+            strategies_truncated: false,
+            traffic: DomainTraffic::default(),
+            traffic_losses: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_projection_merges_cells_by_domain_and_by_ipv4_rule() {
+        let mut ledger = TrafficLedger::new(8);
+        let example = RuleKey::domain(DomainName::parse("example.com").expect("domain"));
+        let other = RuleKey::domain(DomainName::parse("other.example").expect("domain"));
+        let ip = Ipv4Addr::new(203, 0, 113, 7);
+        for (index, server) in [10usize, 20].into_iter().enumerate() {
+            let f = flow(41_000 + u16::try_from(index).expect("fits"));
+            let ip = Ipv4Addr::new(198, 51, 100, u8::try_from(index).expect("fits") + 1);
+            ledger.on_hello(f, &example, ip, &StrategyId::new("split"), Duration::ZERO);
+            ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+            ledger.on_server_payload(f, server, Duration::from_millis(2));
+            ledger.flush();
+        }
+        let f = flow(41_002);
+        ledger.on_hello(f, &other, ip, &StrategyId::new("split"), Duration::ZERO);
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_server_payload(f, 7, Duration::from_millis(2));
+        ledger.flush();
+        let f = flow(41_003);
+        ledger.on_hello(
+            f,
+            &RuleKey::ipv4(ip),
+            ip,
+            &StrategyId::new("split"),
+            Duration::ZERO,
+        );
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_server_payload(f, 3, Duration::from_millis(2));
+        ledger.flush();
+        ledger.on_loss(TrafficAttribution::Unclassified);
+
+        let mut status = SelectionStatus {
+            auto_switch: true,
+            now: Duration::ZERO,
+            domains: vec![
+                domain_selection("example.com", None),
+                domain_selection("other.example", None),
+                domain_selection("ip-203.0.113.7", Some(ip)),
+            ],
+            traffic_losses: BTreeMap::new(),
+        };
+        ledger.project(&mut status);
+
+        assert_eq!(
+            status.domains[0].traffic.server_bytes_after_hello, 30,
+            "all IPs of a domain rule are merged",
+        );
+        assert_eq!(status.domains[1].traffic.server_bytes_after_hello, 7);
+        assert_eq!(
+            status.domains[2].traffic.server_bytes_after_hello, 3,
+            "an IPv4 rule projects under its own identity"
+        );
+        assert_eq!(
+            status.traffic_losses.get(&TrafficAttribution::Unclassified),
+            Some(&1),
+            "global reasons stay global"
+        );
+    }
+
+    #[test]
+    fn a_projection_never_changes_a_decision_field() {
+        let domain = DomainName::parse("example.com").expect("domain");
+        let rule = RuleKey::domain(domain.clone());
+        let mut status = SelectionStatus {
+            auto_switch: true,
+            now: Duration::from_secs(5),
+            domains: vec![domain_selection("example.com", None)],
+            traffic_losses: BTreeMap::new(),
+        };
+        let before = status.clone();
+
+        // Huge, saturated and unattributed shapes in one ledger.
+        let ip = Ipv4Addr::new(203, 0, 113, 7);
+        let f = flow(41_010);
+        let mut ledger = TrafficLedger::new(8);
+        ledger.on_hello(f, &rule, ip, &StrategyId::new("split"), Duration::ZERO);
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_server_payload(f, usize::MAX, Duration::from_millis(2));
+        ledger.on_server_payload(f, usize::MAX, Duration::from_millis(3));
+        ledger.on_client_payload(f, &[0x17; 64], Duration::from_millis(4));
+        ledger.on_loss(TrafficAttribution::IdleGap);
+        ledger.flush();
+        ledger.project(&mut status);
+
+        assert!(
+            status.domains[0].traffic.saturated,
+            "the projection really moved traffic"
+        );
+        let mut stripped = status.clone();
+        stripped.domains[0].traffic = DomainTraffic::default();
+        stripped.domains[0].traffic_losses = BTreeMap::new();
+        stripped.traffic_losses = BTreeMap::new();
+        assert_eq!(stripped, before, "only traffic fields may change");
     }
 }

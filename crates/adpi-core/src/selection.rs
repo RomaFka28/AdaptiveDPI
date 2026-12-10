@@ -208,6 +208,13 @@ pub struct DomainSelection {
     pub strategies: Vec<StrategySelection>,
     /// True, когда список strategies ограничен для status.
     pub strategies_truncated: bool,
+    /// Post-hello traffic summary projected from the traffic ledger.
+    ///
+    /// Presentation only: selection and verdict code never read it. Full
+    /// counters and per-cell loss reasons live in the paginated export.
+    pub traffic: DomainTraffic,
+    /// Loss reasons of the matching traffic cells, never mixed into bytes.
+    pub traffic_losses: BTreeMap<TrafficAttribution, u64>,
 }
 
 /// Per-domain traffic attributed by the packet path.
@@ -340,6 +347,8 @@ pub struct SelectionStatus {
     pub now: Duration,
     /// Состояния доменов в детерминированном порядке.
     pub domains: Vec<DomainSelection>,
+    /// Global loss reasons that belong to no domain.
+    pub traffic_losses: BTreeMap<TrafficAttribution, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -900,9 +909,12 @@ impl Selector {
                         would_switch: state.would_switch.clone(),
                         strategies,
                         strategies_truncated,
+                        traffic: DomainTraffic::default(),
+                        traffic_losses: BTreeMap::new(),
                     }
                 })
                 .collect(),
+            traffic_losses: BTreeMap::new(),
         }
     }
 
