@@ -12,7 +12,6 @@
 //! may overstate the wire bytes; the 120 s hint TTL is not extended to hide it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{BuildHasherDefault, Hasher};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -20,36 +19,6 @@ use adpi_model::{FlowKey, StrategyId};
 
 use crate::rules::RuleKey;
 use crate::selection::{DomainTraffic, TrafficAttribution};
-
-/// FNV-1a hasher for the packet-path staging map.
-///
-/// The map is bounded by its flow capacity and the key is one fixed
-/// five-tuple, so a fast non-cryptographic hash is enough: a collision costs
-/// one comparison and can never grow the map. The constants match the FNV-1a
-/// in `adpi_packet::hash`.
-struct FnvHasher(u64);
-
-impl Default for FnvHasher {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Hasher for FnvHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-/// Builds the FNV hasher for the staging map.
-type FlowHasher = BuildHasherDefault<FnvHasher>;
 
 /// TLS content type of a handshake record.
 const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 22;
@@ -174,7 +143,7 @@ pub struct TrafficLedger {
     sequence: u64,
     cells: BTreeMap<TrafficKey, TrafficCell>,
     keyless_losses: BTreeMap<TrafficAttribution, u64>,
-    flows: HashMap<FlowKey, FlowTraffic, FlowHasher>,
+    flows: HashMap<FlowKey, FlowTraffic>,
     flow_capacity: usize,
     idle: Duration,
 }
@@ -194,7 +163,7 @@ impl TrafficLedger {
             sequence: 0,
             cells: BTreeMap::new(),
             keyless_losses: BTreeMap::new(),
-            flows: HashMap::default(),
+            flows: HashMap::new(),
             flow_capacity,
             idle,
         }
@@ -757,6 +726,28 @@ mod tests {
                 .traffic
                 .client_bytes_after_hello,
             10
+        );
+    }
+
+    #[test]
+    fn a_retransmitted_server_hello_does_not_consume_the_tail_twice() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_014);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 5, 9, Duration::from_millis(1));
+        ledger.on_server_payload(f, 4, Duration::from_millis(2));
+        // The same hello segment arrives again after the tail was consumed.
+        ledger.on_server_hello(f, 5, 9, Duration::from_millis(3));
+        ledger.on_server_payload(f, 100, Duration::from_millis(4));
+        ledger.flush();
+        assert_eq!(
+            ledger
+                .get(&key("a"))
+                .expect("cell")
+                .traffic
+                .server_bytes_after_hello,
+            100,
+            "the hello tail is consumed once"
         );
     }
 

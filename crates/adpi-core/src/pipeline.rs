@@ -2437,7 +2437,7 @@ where
                             classified,
                         );
                         self.count_verdict(&flow, verdict, started);
-                    } else if payload_bytes > 0 {
+                    } else if payload_bytes > 0 && flow.dst_port == TLS_PORT {
                         // IPv6 has no TLS traffic identity: it is a reason.
                         self.traffic.on_loss(TrafficAttribution::Ipv6);
                     }

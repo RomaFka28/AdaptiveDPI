@@ -6099,6 +6099,36 @@ fn a_second_client_hello_after_a_hello_retry_request_is_not_traffic() {
 }
 
 #[test]
+fn shutdown_flushes_staged_traffic() {
+    let client = 47_107_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 500), 59),
+        ],
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    for _ in 0..5 {
+        pipeline.run_next().expect("packet");
+    }
+    assert!(
+        pipeline.traffic().get(&traffic_key("split")).is_none(),
+        "staging is not an aggregate yet"
+    );
+    pipeline.shutdown();
+    let cell = pipeline
+        .traffic()
+        .get(&traffic_key("split"))
+        .expect("shutdown flushes staged bytes");
+    assert_eq!(cell.traffic.server_bytes_after_hello, 500);
+}
+
+#[test]
 fn late_server_bytes_after_a_reuse_are_a_reason_not_a_slot() {
     let metrics = FakeMetrics::new();
     let client = 47_105_u16;
