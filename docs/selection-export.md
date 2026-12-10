@@ -1,7 +1,7 @@
 # Selection export (design)
 
-Status: proposed, not implemented. `status.selection.domains` stays the bounded
-interactive view; acceptance needs a complete, paginated export.
+Status: implemented. `status.selection.domains` stays the bounded interactive
+view; `domains list --selection` is the complete, paginated export.
 
 ## Command
 
@@ -35,7 +35,10 @@ shared renderer.
 - `next_offset = offset + returned` while rows remain, else null.
 - Offset paging over a live map can shift rows between pages; the consumer
   deduplicates by `(domain, ipv4)` and repeats a pass when `total` or
-  `config_version` changes. A cursor is future work.
+  `config_version` changes. A removal plus an insertion can keep `total` the
+  same while the window moves, so a per-page generation/epoch counter is
+  future work together with a keyset cursor. The order itself is deterministic
+  (sorted by `(domain, ipv4)`).
 
 ## Traffic semantics (fixed before wiring)
 

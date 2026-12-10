@@ -1229,10 +1229,12 @@ fn render_selection(value: &Value, text: &mut String) {
             .get("domain")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
+        // None means "no strategy latched yet", not "direct": do not invent
+        // a decision the selector never made.
         let active = domain
             .get("active_strategy")
             .and_then(Value::as_str)
-            .unwrap_or("direct");
+            .unwrap_or("-");
         let reason = domain
             .get("last_switch_reason")
             .and_then(Value::as_str)
@@ -1555,7 +1557,7 @@ mod dns_tests {
 
 #[cfg(test)]
 mod render_tests {
-    use super::{render_selection_export, render_status};
+    use super::{render_selection, render_selection_export, render_status};
     use serde_json::json;
 
     #[test]
@@ -1589,6 +1591,20 @@ mod render_tests {
             .find(|line| line.contains("b.example"))
             .expect("row");
         assert!(zero.contains("server=0B"), "{zero}");
+    }
+
+    #[test]
+    fn selection_status_text_does_not_invent_a_latched_strategy() {
+        let value = json!({
+            "selection": {
+                "auto_switch": false,
+                "domains": [{"domain": "a.example", "active_strategy": null}],
+            },
+        });
+        let mut text = String::new();
+        render_selection(&value, &mut text);
+        assert!(text.contains("strategy=-"), "{text}");
+        assert!(!text.contains("strategy=direct"), "{text}");
     }
 
     #[test]

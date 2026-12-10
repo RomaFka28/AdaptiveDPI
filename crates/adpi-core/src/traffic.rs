@@ -59,8 +59,10 @@ pub const DEFAULT_TRAFFIC_FLOWS: usize = 4_096;
 
 /// Flows inspected when the staging bound forces an eviction.
 ///
-/// The victim is the least recently seen of this bounded sample, so a full
-/// map costs O(1) per hello instead of a scan over every staged flow.
+/// The victim is the least recently seen of this bounded sample, taken in
+/// hash-iteration order, so it is approximate LRU, not strict: a full map
+/// costs O(1) per hello instead of a scan over every staged flow, and the
+/// evicted flow is flushed with its bytes and an Evicted reason.
 const STAGING_EVICTION_SAMPLE: usize = 256;
 
 /// Idle time after which a staged flow is flushed with a reason.
@@ -574,6 +576,11 @@ impl TrafficLedger {
             if let Some(previous) = previous {
                 self.eviction.remove(&previous);
             }
+            // At sequence saturation two writes can share one index key: the
+            // later insert wins, the other cell stays unindexed, and eviction
+            // falls back to one scan. The memory bound and the cell set stay
+            // correct; strict LRU order is only not guaranteed after 2^64
+            // writes, which is unreachable.
             self.eviction.insert(sequence, indexed);
         }
     }

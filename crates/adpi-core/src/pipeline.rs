@@ -2495,8 +2495,12 @@ where
                     == crate::traffic::ClientTraffic::Missing
                     && self.verdicts.has_server_hello(&key)
                 {
-                    // Before the ServerHello a ClientHello tail is not a loss:
-                    // the boundary is unknown, not missed.
+                    // Before the ServerHello a ClientHello tail is not a
+                    // loss: the boundary is unknown, not missed. After it,
+                    // and once the evidence is gone, the bytes are
+                    // indistinguishable from a hello copy, so the client side
+                    // reports no reason; the server side, where the boundary
+                    // is observed, does.
                     self.traffic.on_loss(TrafficAttribution::LateEvent);
                 }
             } else {
