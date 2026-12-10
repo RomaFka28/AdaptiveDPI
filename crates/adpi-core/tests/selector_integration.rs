@@ -890,6 +890,22 @@ fn inbound_rst(client_port: u16) -> PacketRecord {
     inbound_on(client_port, 1_000, TCP_FLAG_RST, &[])
 }
 
+/// Inbound TCP segment with an explicit TTL, so the RST-origin classifier
+/// sees a chosen hop distance.
+fn inbound_with_ttl(
+    client_port: u16,
+    seq: u32,
+    flags: u8,
+    payload: &[u8],
+    ttl: u8,
+) -> PacketRecord {
+    let mut packet = inbound_on(client_port, seq, flags, payload);
+    packet.bytes_mut()[8] = ttl;
+    fix_ipv4_checksum(packet.bytes_mut()).expect("IPv4 checksum");
+    fix_tcp_checksum(packet.bytes_mut()).expect("TCP checksum");
+    packet
+}
+
 #[test]
 fn auto_switch_is_off_until_explicitly_enabled() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
@@ -2627,6 +2643,91 @@ fn passive_failover_times_out_silent_handshakes_and_fails_over() {
     );
 }
 
+#[test]
+fn a_latched_tls_verdict_fails_over_on_the_next_flow() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let clock = SharedClock::new();
+    let metrics = FakeMetrics::new();
+    let current = StrategyId::new("a");
+    let candidate = StrategyId::new("b");
+    let policy = SelectionPolicy {
+        passive_failover: true,
+        min_dwell: Duration::ZERO,
+        breaker: BreakerConfig {
+            failures: 2,
+            ..BreakerConfig::default()
+        },
+        ..SelectionPolicy::default()
+    };
+    // Two flows whose post-hello RST is 2 hops off the server path: the origin
+    // stays Unknown and the second one latches the TLS verdict.
+    let mut packets = Vec::new();
+    for (index, port) in [51_801_u16, 51_802].into_iter().enumerate() {
+        let offset = u32::try_from(index).expect("test index fits in u32");
+        packets.push(with_source_port(
+            generate::tcp_packet(generate::HTTPS_PORT, 10, TCP_FLAG_SYN, b""),
+            port,
+        ));
+        packets.push(inbound_with_ttl(
+            port,
+            70 + offset,
+            TCP_FLAG_SYN | TCP_FLAG_ACK,
+            &[],
+            61,
+        ));
+        packets.push(with_source_port(
+            generate::tls_client_hello(generate::ALLOWED_HOST, 11),
+            port,
+        ));
+        packets.push(inbound_with_ttl(port, 80 + offset, TCP_FLAG_RST, &[], 63));
+    }
+    // The third flow is where the open breaker fails over.
+    packets.push(with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 10, TCP_FLAG_SYN, b""),
+        51_803,
+    ));
+    packets.push(with_source_port(
+        generate::tls_client_hello(generate::ALLOWED_HOST, 11),
+        51_803,
+    ));
+    let mut pipeline = Pipeline::new(
+        PipelineConfig {
+            flow_ttl: Duration::from_secs(120),
+            strategies: vec![
+                Strategy::tls_record_split(current.clone(), 5).unwrap(),
+                Strategy::tls_record_split(candidate.clone(), 5).unwrap(),
+            ]
+            .into(),
+            ..PipelineConfig::default()
+        },
+        FakePacketSource::new(packets),
+        FakePacketSink::new(),
+        clock,
+        metrics.clone(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        policy,
+        candidates(&domain, &["a", "b"]),
+    ));
+
+    while pipeline.run_next().expect("packet") != PipelineStep::Shutdown {}
+
+    let state = pipeline
+        .controller()
+        .domain_state(&domain)
+        .expect("domain state");
+    assert_eq!(
+        state.switches(),
+        1,
+        "a latched TLS verdict plus an open breaker must switch once"
+    );
+    assert_eq!(state.current(), Some(&candidate));
+    assert_eq!(
+        state.last_switch_reason(),
+        Some(SwitchReason::BreakerFailover)
+    );
+}
 #[test]
 fn pipeline_domain_probe_timeout_after_pin_expiry_stays_local() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
