@@ -2496,11 +2496,12 @@ where
                     && self.verdicts.has_server_hello(&key)
                 {
                     // Before the ServerHello a ClientHello tail is not a
-                    // loss: the boundary is unknown, not missed. After it,
-                    // and once the evidence is gone, the bytes are
-                    // indistinguishable from a hello copy, so the client side
-                    // reports no reason; the server side, where the boundary
-                    // is observed, does.
+                    // loss: the boundary is unknown, not missed. After it a
+                    // non-hello payload without staging is late. Once the
+                    // evidence itself is gone the bytes are indistinguishable
+                    // from a hello copy, so the client side stays silent; the
+                    // server side, where the boundary is observed, still
+                    // reports Unclassified.
                     self.traffic.on_loss(TrafficAttribution::LateEvent);
                 }
             } else {
