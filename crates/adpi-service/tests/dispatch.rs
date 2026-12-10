@@ -46,6 +46,10 @@ fn dispatch_correlates_every_command_request_id() {
         Command::Config(ConfigCommand::Validate),
         Command::Config(ConfigCommand::Apply("C:\\config".to_owned())),
         Command::Domains(DomainCommand::List),
+        Command::Domains(DomainCommand::ListSelection {
+            offset: 0,
+            limit: 7,
+        }),
         Command::Domains(DomainCommand::Add("example.com".to_owned())),
         Command::Domains(DomainCommand::Remove("example.com".to_owned())),
         Command::Pause,
@@ -66,7 +70,7 @@ fn dispatch_correlates_every_command_request_id() {
             .expect("response matches its request");
     }
 
-    assert_eq!(app.calls().len(), 12);
+    assert_eq!(app.calls().len(), 13);
 }
 
 #[test]
@@ -84,6 +88,16 @@ fn dispatch_routes_each_command_to_its_handler() {
         ),
     );
     let _ = dispatch(&app, &request(5, Command::Domains(DomainCommand::List)));
+    let _ = dispatch(
+        &app,
+        &request(
+            55,
+            Command::Domains(DomainCommand::ListSelection {
+                offset: 0,
+                limit: 7,
+            }),
+        ),
+    );
     let _ = dispatch(
         &app,
         &request(
@@ -111,6 +125,7 @@ fn dispatch_routes_each_command_to_its_handler() {
             "doctor".to_owned(),
             "config_validate".to_owned(),
             "config_apply:C:\\cfg".to_owned(),
+            "domains_list".to_owned(),
             "domains_list".to_owned(),
             "domains_add:one.example".to_owned(),
             "domains_remove:one.example".to_owned(),

@@ -206,6 +206,13 @@ pub enum CliCommand {
     ConfigApply(String),
     /// Показать домены.
     DomainsList,
+    /// Показать полное состояние выбора с трафиком постранично.
+    DomainsListSelection {
+        /// Смещение первой строки.
+        offset: u32,
+        /// Число строк на страницу.
+        limit: u32,
+    },
     /// Добавить домен.
     DomainsAdd(String),
     /// Удалить домен.
@@ -304,8 +311,53 @@ where
             }
             CliCommand::DnsCheck(validate_exact_domain(&rest[1])?)
         }
-        "domains" if rest.first().map(String::as_str) == Some("list") && rest.len() == 1 => {
-            CliCommand::DomainsList
+        "domains" if rest.first().map(String::as_str) == Some("list") => {
+            let flags = &rest[1..];
+            if flags.is_empty() {
+                CliCommand::DomainsList
+            } else {
+                let mut selection = false;
+                let mut offset = 0_u32;
+                let mut limit = adpi_ipc::proto::MAX_SELECTION_PAGE;
+                let mut index = 0;
+                while index < flags.len() {
+                    match flags[index].as_str() {
+                        "--selection" => {
+                            selection = true;
+                            index += 1;
+                        }
+                        "--offset" if index + 1 < flags.len() => {
+                            offset = flags[index + 1].parse::<u32>().map_err(|_| {
+                                CliError::Usage("invalid selection offset".to_owned())
+                            })?;
+                            index += 2;
+                        }
+                        "--limit" if index + 1 < flags.len() => {
+                            limit = flags[index + 1].parse::<u32>().map_err(|_| {
+                                CliError::Usage("invalid selection limit".to_owned())
+                            })?;
+                            index += 2;
+                        }
+                        other => {
+                            return Err(CliError::Usage(format!(
+                                "unexpected domains list argument: {other}"
+                            )));
+                        }
+                    }
+                }
+                if !selection {
+                    return Err(CliError::Usage(
+                        "--offset/--limit require --selection".to_owned(),
+                    ));
+                }
+                if limit == 0 || limit > adpi_ipc::proto::MAX_SELECTION_PAGE {
+                    return Err(CliError::Usage(format!(
+                        "selection limit must be 1..={}",
+                        adpi_ipc::proto::MAX_SELECTION_PAGE
+                    )));
+                }
+                CliCommand::DomainsListSelection { offset, limit }
+            }
         }
         "domains" if rest.first().map(String::as_str) == Some("add") && rest.len() == 2 => {
             CliCommand::DomainsAdd(validate_domain(&rest[1])?)
@@ -613,6 +665,8 @@ pub fn render_help() -> String {
                              not necessarily a block
 
   domains list
+  domains list --selection [--offset N] [--limit N]
+                             full selection state with traffic, paginated (limit 1..=64)
   domains add <domain>       exact domain or canonical *.suffix pattern;
                              installed service rejects mutations (use config apply)
   domains remove <domain>    installed service rejects mutations (use config apply)
@@ -675,6 +729,12 @@ impl Cli {
                 ))
             }
             CliCommand::DomainsList => Command::Domains(DomainCommand::List),
+            CliCommand::DomainsListSelection { offset, limit } => {
+                Command::Domains(DomainCommand::ListSelection {
+                    offset: *offset,
+                    limit: *limit,
+                })
+            }
             CliCommand::DomainsAdd(domain) => Command::Domains(DomainCommand::Add(domain.clone())),
             CliCommand::DomainsRemove(domain) => {
                 Command::Domains(DomainCommand::Remove(domain.clone()))
@@ -1200,6 +1260,60 @@ fn render_domains(value: &Value, text: &mut String) {
     }
 }
 
+fn render_selection_export(value: &Value, text: &mut String) {
+    let total = value.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let returned = value.get("returned").and_then(Value::as_u64).unwrap_or(0);
+    let offset = value.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    match value.get("next_offset").and_then(Value::as_u64) {
+        Some(next) => text.push_str(&format!(
+            "selection entries {offset}..{} of {total} (next offset {next}):\n",
+            offset.saturating_add(returned)
+        )),
+        None => text.push_str(&format!(
+            "selection entries {offset}..{} of {total}:\n",
+            offset.saturating_add(returned)
+        )),
+    }
+    if let Some(entries) = value.get("entries").and_then(Value::as_array) {
+        for entry in entries {
+            let domain = entry.get("domain").and_then(Value::as_str).unwrap_or("?");
+            let active = entry
+                .get("active_strategy")
+                .and_then(Value::as_str)
+                .unwrap_or("direct");
+            text.push_str(&format!("  {domain}: {active}"));
+            if let Some(traffic) = entry.get("traffic") {
+                let server = traffic
+                    .get("server_bytes_after_hello")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let client = traffic
+                    .get("client_bytes_after_hello")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let attribution = traffic
+                    .get("attribution")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                text.push_str(&format!(
+                    " [{attribution} server={server}B client={client}B]"
+                ));
+            }
+            text.push('\n');
+        }
+    }
+    if let Some(unavailable) = value.get("unavailable").and_then(Value::as_array) {
+        if !unavailable.is_empty() {
+            let names = unavailable
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!("unavailable: {names}\n"));
+        }
+    }
+}
+
 fn render_log_tail(value: &Value, text: &mut String) {
     let Some(lines) = value.get("lines").and_then(Value::as_array) else {
         return;
@@ -1231,6 +1345,7 @@ fn render_text(command: &CliCommand, value: &Value) -> String {
         CliCommand::DomainsList | CliCommand::DomainsAdd(_) | CliCommand::DomainsRemove(_) => {
             render_domains(value, &mut text);
         }
+        CliCommand::DomainsListSelection { .. } => render_selection_export(value, &mut text),
         CliCommand::LogTail(_) => render_log_tail(value, &mut text),
         CliCommand::Probe(_) => {
             for key in ["domain", "strategy", "reason"] {

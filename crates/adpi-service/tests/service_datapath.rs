@@ -63,6 +63,7 @@ struct FakeStatus {
     close_result: CloseOutcome,
     snapshot: Mutex<PolicySnapshot>,
     selection: Mutex<SelectionView>,
+    full_selection: Mutex<Option<adpi_core::selection::SelectionStatus>>,
 }
 
 impl FakeStatus {
@@ -80,6 +81,7 @@ impl FakeStatus {
                 rule_counts: RuleCounts::default(),
             }),
             selection: Mutex::new(SelectionView::new(false, Vec::new())),
+            full_selection: Mutex::new(None),
         }
     }
 
@@ -100,6 +102,13 @@ impl FakeStatus {
 
     fn outcome(&self) -> Option<CloseOutcome> {
         *self.outcome.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_full_selection(&self, status: adpi_core::selection::SelectionStatus) {
+        *self
+            .full_selection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(status);
     }
 }
 
@@ -183,6 +192,13 @@ impl DataPathStatus for FakeStatus {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
         )
+    }
+
+    fn full_selection_status(&self) -> Option<adpi_core::selection::SelectionStatus> {
+        self.full_selection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn set_auto_switch(&self, enabled: bool) -> Result<(), String> {
@@ -347,6 +363,7 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
             strategies: Vec::new(),
             strategies_truncated: false,
             traffic: None,
+            traffic_losses: Vec::new(),
         }],
     );
 
@@ -855,6 +872,103 @@ fn config_apply_through_an_owner_attachment_reports_the_new_snapshot() {
     app.service_stop().expect("service stops");
 }
 
+/// One observed selection row with live strategy counters.
+fn selection_row(index: u32) -> adpi_core::selection::DomainSelection {
+    use adpi_core::selection::{DomainSelection, DomainTraffic, ProbeOutcome, StrategySelection};
+    use adpi_model::{DomainName, StrategyId};
+    let mut traffic = DomainTraffic::default();
+    traffic.attribute_server(500 + usize::try_from(index).expect("fits"));
+    traffic.mark_attributed();
+    DomainSelection {
+        domain: DomainName::parse(&format!("site{index}.example.com")).expect("domain"),
+        ipv4: None,
+        active_strategy: Some(StrategyId::new("split")),
+        last_switch_reason: None,
+        switches: 0,
+        probe_attempts: 0,
+        probe_budget_remaining: 12,
+        quarantined: Vec::new(),
+        last_probe_outcome: ProbeOutcome::None,
+        would_switch: None,
+        strategies: vec![StrategySelection {
+            strategy: StrategyId::new("split"),
+            attempts: 1,
+            successes: 1,
+            success_ppm: Some(1_000_000),
+            ttfb_micros: Some(100),
+        }],
+        strategies_truncated: false,
+        traffic,
+        traffic_losses: std::collections::BTreeMap::new(),
+    }
+}
+
+#[test]
+fn selection_export_returns_every_rule_domain_across_pages() {
+    let log = Log::default();
+    let (app, control) = attached_app(&log, CloseOutcome::Closed);
+    for index in 0..31 {
+        adpi_service::app::App::domains(
+            app.as_ref(),
+            &adpi_ipc::DomainCommand::Add(format!("site{index}.example.com")),
+        )
+        .expect("domain is added to the fake app");
+    }
+    control.set_full_selection(adpi_core::selection::SelectionStatus {
+        auto_switch: true,
+        now: Duration::ZERO,
+        domains: (0..31).map(selection_row).collect(),
+        traffic_losses: std::collections::BTreeMap::new(),
+    });
+
+    let mut offset = 0_u32;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pages = 0;
+    loop {
+        let response = dispatch(
+            app.as_ref(),
+            &request(
+                1,
+                Command::Domains(adpi_ipc::DomainCommand::ListSelection { offset, limit: 7 }),
+            ),
+        )
+        .result
+        .expect("selection export succeeds");
+        let frame = serde_json::to_string(&response).expect("frame");
+        assert!(
+            frame.len() <= adpi_ipc::MAX_FRAME_SIZE,
+            "one page fits the IPC frame"
+        );
+        let entries = response["entries"].as_array().expect("entries");
+        assert!(!entries.is_empty(), "a page always advances");
+        for entry in entries {
+            let identity = (
+                entry["domain"].as_str().expect("domain").to_owned(),
+                entry["ipv4"].as_str().map(str::to_owned),
+            );
+            assert!(seen.insert(identity), "identity is unique across pages");
+            assert_eq!(entry["configured"], serde_json::json!(true));
+            assert_eq!(entry["observed"], serde_json::json!(true));
+            assert!(
+                entry["strategies"][0]["attempts"]
+                    .as_u64()
+                    .expect("attempts")
+                    > 0
+            );
+        }
+        match response["next_offset"].as_u64() {
+            Some(next) => {
+                assert!(next > u64::from(offset), "offsets strictly grow");
+                offset = u32::try_from(next).expect("fits");
+            }
+            None => break,
+        }
+        pages += 1;
+        assert!(pages < 32, "paging terminates");
+    }
+    assert_eq!(seen.len(), 31, "the union has every rule domain");
+}
+
 #[test]
 fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
     let log = Log::default();
@@ -885,6 +999,7 @@ fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
                     .collect(),
                 strategies_truncated: true,
                 traffic: None,
+                traffic_losses: Vec::new(),
             })
             .collect::<Vec<_>>();
         *control

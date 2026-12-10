@@ -6,12 +6,14 @@
 //! through `dispatch_payload`, so the command routing is testable without a
 //! service, a driver or administrator rights.
 
+use std::collections::BTreeMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use adpi_config::{
@@ -192,6 +194,14 @@ pub trait DataPathStatus: Send + Sync {
         None
     }
 
+    /// Returns the full selection snapshot for the paginated export.
+    ///
+    /// The interactive status stays bounded; the export pages over this
+    /// complete value. A control-only data path returns None.
+    fn full_selection_status(&self) -> Option<adpi_core::selection::SelectionStatus> {
+        None
+    }
+
     /// Enables or disables adaptive outcome recording.
     ///
     /// The default refuses, so a double cannot silently claim to have enabled
@@ -262,69 +272,98 @@ impl DataPathStatus for DataPathControl {
     fn selection_status(&self) -> Option<SelectionView> {
         let selection = DataPathControl::selection_status(self);
         let now = selection.now;
-        Some(SelectionView::new(
+        let mut view = SelectionView::new(
             selection.auto_switch,
             selection
                 .domains
                 .into_iter()
-                .map(|domain| DomainSelectionView {
-                    domain: domain.domain.as_str().to_owned(),
-                    ipv4: domain.ipv4.map(|ip| ip.to_string()),
-                    active_strategy: domain
-                        .active_strategy
-                        .map(|strategy| strategy.as_str().to_owned()),
-                    last_switch_reason: domain
-                        .last_switch_reason
-                        .map(|reason| reason.label().to_owned()),
-                    switches: domain.switches,
-                    probe_attempts: domain.probe_attempts,
-                    probe_budget_remaining: domain.probe_budget_remaining,
-                    quarantined: domain
-                        .quarantined
-                        .into_iter()
-                        .map(|(strategy, remaining)| QuarantinedStrategyView {
-                            strategy: strategy.as_str().to_owned(),
-                            remaining_seconds: remaining.as_secs(),
-                        })
-                        .collect(),
-                    last_probe_outcome: domain.last_probe_outcome.label().to_owned(),
-                    would_switch: domain.would_switch.map(|would| WouldSwitchView {
-                        candidate: would.candidate.as_str().to_owned(),
-                        reason: would.reason.label().to_owned(),
-                        evidence: would.evidence.to_owned(),
-                        budget_remaining: would.budget_remaining,
-                        age_seconds: now.saturating_sub(would.at).as_secs(),
-                    }),
-                    strategies: domain
-                        .strategies
-                        .into_iter()
-                        .map(|entry| StrategySelectionView {
-                            strategy: entry.strategy.as_str().to_owned(),
-                            attempts: entry.attempts,
-                            successes: entry.successes,
-                            success_ppm: entry.success_ppm,
-                            ttfb_micros: entry.ttfb_micros,
-                        })
-                        .collect(),
-                    strategies_truncated: domain.strategies_truncated,
-                    traffic: domain
-                        .traffic
-                        .attribution
-                        .map(|attribution| DomainTrafficView {
-                            attribution: attribution.label().to_owned(),
-                            client_packets: domain.traffic.client_packets,
-                            client_bytes_after_hello: domain.traffic.client_bytes_after_hello,
-                            server_packets: domain.traffic.server_packets,
-                            server_bytes_after_hello: domain.traffic.server_bytes_after_hello,
-                            saturated: domain.traffic.saturated,
-                        }),
-                })
+                .map(|domain| domain_selection_view(domain, now))
                 .collect(),
-        ))
+        );
+        view.traffic_losses = selection
+            .traffic_losses
+            .into_iter()
+            .map(|(reason, count)| TrafficLossView {
+                reason: reason.label().to_owned(),
+                count,
+            })
+            .collect();
+        Some(view)
+    }
+
+    fn full_selection_status(&self) -> Option<adpi_core::selection::SelectionStatus> {
+        Some(DataPathControl::selection_status(self))
     }
 
     fn set_auto_switch(&self, enabled: bool) -> Result<(), String> {
         DataPathControl::set_auto_switch(self, enabled).map_err(|error| error.to_string())
+    }
+}
+
+/// Maps one core selection row into the IPC view.
+fn domain_selection_view(
+    domain: adpi_core::selection::DomainSelection,
+    now: Duration,
+) -> DomainSelectionView {
+    DomainSelectionView {
+        domain: domain.domain.as_str().to_owned(),
+        ipv4: domain.ipv4.map(|ip| ip.to_string()),
+        active_strategy: domain
+            .active_strategy
+            .map(|strategy| strategy.as_str().to_owned()),
+        last_switch_reason: domain
+            .last_switch_reason
+            .map(|reason| reason.label().to_owned()),
+        switches: domain.switches,
+        probe_attempts: domain.probe_attempts,
+        probe_budget_remaining: domain.probe_budget_remaining,
+        quarantined: domain
+            .quarantined
+            .into_iter()
+            .map(|(strategy, remaining)| QuarantinedStrategyView {
+                strategy: strategy.as_str().to_owned(),
+                remaining_seconds: remaining.as_secs(),
+            })
+            .collect(),
+        last_probe_outcome: domain.last_probe_outcome.label().to_owned(),
+        would_switch: domain.would_switch.map(|would| WouldSwitchView {
+            candidate: would.candidate.as_str().to_owned(),
+            reason: would.reason.label().to_owned(),
+            evidence: would.evidence.to_owned(),
+            budget_remaining: would.budget_remaining,
+            age_seconds: now.saturating_sub(would.at).as_secs(),
+        }),
+        strategies: domain
+            .strategies
+            .into_iter()
+            .map(|entry| StrategySelectionView {
+                strategy: entry.strategy.as_str().to_owned(),
+                attempts: entry.attempts,
+                successes: entry.successes,
+                success_ppm: entry.success_ppm,
+                ttfb_micros: entry.ttfb_micros,
+            })
+            .collect(),
+        strategies_truncated: domain.strategies_truncated,
+        traffic: domain
+            .traffic
+            .attribution
+            .map(|attribution| DomainTrafficView {
+                attribution: attribution.label().to_owned(),
+                client_packets: domain.traffic.client_packets,
+                client_bytes_after_hello: domain.traffic.client_bytes_after_hello,
+                server_packets: domain.traffic.server_packets,
+                server_bytes_after_hello: domain.traffic.server_bytes_after_hello,
+                saturated: domain.traffic.saturated,
+            }),
+        traffic_losses: domain
+            .traffic_losses
+            .into_iter()
+            .map(|(reason, count)| TrafficLossView {
+                reason: reason.label().to_owned(),
+                count,
+            })
+            .collect(),
     }
 }
 
@@ -706,7 +745,9 @@ impl App for FakeApp {
 
     fn domains(&self, command: &DomainCommand) -> AppResult {
         match command {
-            DomainCommand::List => self.record("domains_list"),
+            DomainCommand::ListSelection { .. } | DomainCommand::List => {
+                self.record("domains_list")
+            }
             DomainCommand::Add(domain) => {
                 self.record(format!("domains_add:{domain}"));
                 lock(&self.domains).insert(domain.clone());
@@ -858,6 +899,8 @@ pub struct SelectionView {
     pub total_domains: usize,
     /// True when domain rows were omitted to fit the IPC frame.
     pub truncated: bool,
+    /// Global loss reasons that belong to no domain.
+    pub traffic_losses: Vec<TrafficLossView>,
 }
 
 /// One domain's active strategy, switch reason and probe state.
@@ -891,6 +934,52 @@ pub struct DomainSelectionView {
     pub strategies_truncated: bool,
     /// Post-hello traffic summary, when the packet thread observed any.
     pub traffic: Option<DomainTrafficView>,
+    /// Loss reasons of the matching traffic cells, never mixed into bytes.
+    pub traffic_losses: Vec<TrafficLossView>,
+}
+
+/// One loss reason with its tally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrafficLossView {
+    /// Stable machine label of the reason.
+    pub reason: String,
+    /// Number of events with that reason.
+    pub count: u64,
+}
+
+/// One identity row of the paginated selection export.
+#[derive(Default)]
+struct ExportRow {
+    configured: bool,
+    observed: bool,
+    view: Option<DomainSelectionView>,
+}
+
+impl ExportRow {
+    fn to_json(&self, domain: &str, ipv4: &Option<String>) -> Value {
+        let mut value = match &self.view {
+            Some(view) => view.to_json(),
+            None => json!({
+                "domain": domain,
+                "ipv4": ipv4,
+                "active_strategy": null,
+                "last_switch_reason": null,
+                "switches": 0,
+                "probe_attempts": 0,
+                "probe_budget_remaining": 0,
+                "quarantined": [],
+                "last_probe_outcome": "none",
+                "would_switch": null,
+                "strategies": [],
+                "strategies_truncated": false,
+                "traffic": null,
+                "traffic_losses": [],
+            }),
+        };
+        value["configured"] = json!(self.configured);
+        value["observed"] = json!(self.observed);
+        value
+    }
 }
 
 /// One domain's measured post-hello traffic.
@@ -944,6 +1033,62 @@ pub struct StrategySelectionView {
     pub ttfb_micros: Option<u64>,
 }
 
+impl DomainSelectionView {
+    /// Renders this row as the stable status/export JSON shape.
+    fn to_json(&self) -> Value {
+        json!({
+            "domain": self.domain,
+            "ipv4": self.ipv4,
+            "active_strategy": self.active_strategy,
+            "last_switch_reason": self.last_switch_reason,
+            "switches": self.switches,
+            "probe_attempts": self.probe_attempts,
+            "probe_budget_remaining": self.probe_budget_remaining,
+            "quarantined": self
+                .quarantined
+                .iter()
+                .map(|entry| json!({
+                    "strategy": entry.strategy,
+                    "remaining_seconds": entry.remaining_seconds,
+                }))
+                .collect::<Vec<_>>(),
+            "last_probe_outcome": self.last_probe_outcome,
+            "would_switch": self.would_switch.as_ref().map(|would| json!({
+                "candidate": would.candidate,
+                "reason": would.reason,
+                "evidence": would.evidence,
+                "budget_remaining": would.budget_remaining,
+                "age_seconds": would.age_seconds,
+            })),
+            "strategies": self
+                .strategies
+                .iter()
+                .map(|entry| json!({
+                    "strategy": entry.strategy,
+                    "attempts": entry.attempts,
+                    "successes": entry.successes,
+                    "success_ppm": entry.success_ppm,
+                    "ttfb_micros": entry.ttfb_micros,
+                }))
+                .collect::<Vec<_>>(),
+            "strategies_truncated": self.strategies_truncated,
+            "traffic": self.traffic.as_ref().map(|traffic| json!({
+                "attribution": traffic.attribution,
+                "client_packets": traffic.client_packets,
+                "client_bytes_after_hello": traffic.client_bytes_after_hello,
+                "server_packets": traffic.server_packets,
+                "server_bytes_after_hello": traffic.server_bytes_after_hello,
+                "saturated": traffic.saturated,
+            })),
+            "traffic_losses": self
+                .traffic_losses
+                .iter()
+                .map(|loss| json!({ "reason": loss.reason, "count": loss.count }))
+                .collect::<Vec<_>>(),
+        })
+    }
+}
+
 /// One quarantined strategy and the remaining cooldown in whole seconds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuarantinedStrategyView {
@@ -962,6 +1107,7 @@ impl SelectionView {
             domains,
             total_domains,
             truncated: false,
+            traffic_losses: Vec::new(),
         }
     }
 
@@ -1022,54 +1168,15 @@ impl SelectionView {
             "domains": self
                 .domains
                 .iter()
-                .map(|domain| json!({
-                    "domain": domain.domain,
-                    "ipv4": domain.ipv4,
-                    "active_strategy": domain.active_strategy,
-                    "last_switch_reason": domain.last_switch_reason,
-                    "switches": domain.switches,
-                    "probe_attempts": domain.probe_attempts,
-                    "probe_budget_remaining": domain.probe_budget_remaining,
-                    "quarantined": domain
-                        .quarantined
-                        .iter()
-                        .map(|entry| json!({
-                            "strategy": entry.strategy,
-                            "remaining_seconds": entry.remaining_seconds,
-                        }))
-                        .collect::<Vec<_>>(),
-                    "last_probe_outcome": domain.last_probe_outcome,
-                    "would_switch": domain.would_switch.as_ref().map(|would| json!({
-                        "candidate": would.candidate,
-                        "reason": would.reason,
-                        "evidence": would.evidence,
-                        "budget_remaining": would.budget_remaining,
-                        "age_seconds": would.age_seconds,
-                    })),
-                    "strategies": domain
-                        .strategies
-                        .iter()
-                        .map(|entry| json!({
-                            "strategy": entry.strategy,
-                            "attempts": entry.attempts,
-                            "successes": entry.successes,
-                            "success_ppm": entry.success_ppm,
-                            "ttfb_micros": entry.ttfb_micros,
-                        }))
-                        .collect::<Vec<_>>(),
-                    "strategies_truncated": domain.strategies_truncated,
-                    "traffic": domain.traffic.as_ref().map(|traffic| json!({
-                        "attribution": traffic.attribution,
-                        "client_packets": traffic.client_packets,
-                        "client_bytes_after_hello": traffic.client_bytes_after_hello,
-                        "server_packets": traffic.server_packets,
-                        "server_bytes_after_hello": traffic.server_bytes_after_hello,
-                        "saturated": traffic.saturated,
-                    })),
-                }))
+                .map(DomainSelectionView::to_json)
                 .collect::<Vec<_>>(),
             "total_domains": self.total_domains,
             "truncated": self.truncated,
+            "traffic_losses": self
+                .traffic_losses
+                .iter()
+                .map(|loss| json!({ "reason": loss.reason, "count": loss.count }))
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -1102,6 +1209,8 @@ pub const SKIPPED_RULES_MAX_BYTES: usize = 8 * 1024;
 pub const DOMAINS_LIST_MAX_ENTRIES: usize = 512;
 /// Soft byte budget for the rendered domains list.
 pub const DOMAINS_LIST_MAX_BYTES: usize = 16 * 1024;
+/// Soft byte budget for one page of the selection export.
+pub const SELECTION_EXPORT_MAX_BYTES: usize = 16 * 1024;
 
 /// Bounded rendering of one diagnostic string list.
 ///
@@ -2195,6 +2304,87 @@ impl ServiceApp {
         })
     }
 
+    /// Paginated full selection export with traffic.
+    ///
+    /// The interactive status stays bounded; this view lists every configured
+    /// rule and every observed RuleKey, one `(domain, ipv4)` identity per row,
+    /// and pages by the same soft byte budget as the status view.
+    fn selection_export(&self, offset: u32, limit: u32) -> AppResult {
+        let report = self.pipeline_report();
+        let status = self
+            .attached_status()
+            .and_then(|status| status.full_selection_status());
+        let configured = lock(&self.domains).clone();
+        let mut rows: BTreeMap<(String, Option<String>), ExportRow> = BTreeMap::new();
+        for domain in configured {
+            rows.entry((domain, None)).or_default().configured = true;
+        }
+        let now = status.as_ref().map_or(Duration::ZERO, |status| status.now);
+        if let Some(status) = &status {
+            for domain in &status.domains {
+                let identity = (
+                    domain.domain.as_str().to_owned(),
+                    domain.ipv4.map(|ip| ip.to_string()),
+                );
+                let row = rows.entry(identity).or_default();
+                row.observed = true;
+                row.view = Some(domain_selection_view(domain.clone(), now));
+            }
+        }
+        let total = rows.len();
+        let offset_index = usize::try_from(offset).unwrap_or(usize::MAX);
+        let limit_index = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut entries = Vec::new();
+        let mut used = 0_usize;
+        for ((domain, ipv4), row) in rows.iter().skip(offset_index).take(limit_index) {
+            let value = row.to_json(domain, ipv4);
+            let cost = serde_json::to_string(&value).map_or(0, |text| text.len());
+            // At least one row per page so paging always advances.
+            if !entries.is_empty() && used.saturating_add(cost) > SELECTION_EXPORT_MAX_BYTES {
+                break;
+            }
+            used = used.saturating_add(cost);
+            entries.push(value);
+        }
+        let returned = entries.len();
+        let next = offset_index.saturating_add(returned);
+        let next_offset = (next < total).then(|| u32::try_from(next).unwrap_or(u32::MAX));
+        let auto_switch = status.as_ref().is_some_and(|status| status.auto_switch);
+        let traffic_losses = status.as_ref().map_or_else(Vec::new, |status| {
+            status
+                .traffic_losses
+                .iter()
+                .map(|(reason, count)| TrafficLossView {
+                    reason: reason.label().to_owned(),
+                    count: *count,
+                })
+                .collect()
+        });
+        Ok(json!({
+            "selection": { "attached": status.is_some(), "auto_switch": auto_switch },
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "returned": returned,
+            "next_offset": next_offset,
+            "auto_switch": auto_switch,
+            "pipeline": report.pipeline,
+            "config_version": report.snapshot_version,
+            "rules": rule_counts_json(report.rule_counts),
+            "traffic_losses": traffic_losses
+                .iter()
+                .map(|loss| json!({ "reason": loss.reason, "count": loss.count }))
+                .collect::<Vec<_>>(),
+            "entries": entries,
+            "unavailable": [
+                "switch_history",
+                "verdict_history",
+                "last_probe_time",
+                "cpu",
+                "rst_origin",
+            ],
+        }))
+    }
     fn lifecycle_error(failure: ServiceError) -> ErrorPayload {
         error("service_state", failure.to_string())
     }
@@ -2493,6 +2683,9 @@ impl App for ServiceApp {
 
     fn domains(&self, command: &DomainCommand) -> AppResult {
         match command {
+            DomainCommand::ListSelection { offset, limit } => {
+                return self.selection_export(*offset, *limit);
+            }
             DomainCommand::List => {}
             DomainCommand::Add(_) | DomainCommand::Remove(_) if self.config_store.is_some() => {
                 return Err(error(
@@ -2675,6 +2868,7 @@ mod tests {
                 strategies: Vec::new(),
                 strategies_truncated: false,
                 traffic: None,
+                traffic_losses: Vec::new(),
             }],
         )
         .summary_json();
@@ -2718,6 +2912,7 @@ mod tests {
                 }],
                 strategies_truncated: true,
                 traffic: None,
+                traffic_losses: Vec::new(),
             }],
         );
         let value = view.to_json();

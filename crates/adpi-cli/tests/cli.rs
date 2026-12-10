@@ -43,6 +43,7 @@ fn help_separates_available_and_unavailable_commands() {
     assert!(has_command(available, "update"), "missing update command");
     assert!(has_command(available, "update --check"), "{available}");
     assert!(!help.contains("start-service"));
+    assert!(help.contains("--selection"), "{help}");
     assert!(help.contains("--json"));
     assert!(help.contains("exit codes"));
 }
@@ -146,6 +147,70 @@ fn parses_read_only_and_mutating_commands() {
     assert_eq!(
         parse(["adpi", "probe", "example.com"]).unwrap().command,
         CliCommand::Probe("example.com".to_owned())
+    );
+}
+
+#[test]
+fn selection_export_arguments_are_parsed_and_validated() {
+    assert_eq!(
+        parse(["adpi", "domains", "list"]).unwrap().command,
+        CliCommand::DomainsList
+    );
+    assert_eq!(
+        parse(["adpi", "domains", "list", "--selection"])
+            .unwrap()
+            .command,
+        CliCommand::DomainsListSelection {
+            offset: 0,
+            limit: 64
+        }
+    );
+    assert_eq!(
+        parse([
+            "adpi",
+            "domains",
+            "list",
+            "--selection",
+            "--offset",
+            "14",
+            "--limit",
+            "7"
+        ])
+        .unwrap()
+        .command,
+        CliCommand::DomainsListSelection {
+            offset: 14,
+            limit: 7
+        }
+    );
+    // Offsets and limits belong to the selection export only.
+    assert!(parse(["adpi", "domains", "list", "--offset", "1"]).is_err());
+    assert!(parse(["adpi", "domains", "list", "--selection", "--limit", "0"]).is_err());
+    assert!(parse(["adpi", "domains", "list", "--selection", "--limit", "65"]).is_err());
+    assert!(parse(["adpi", "domains", "list", "--selection", "--limit", "x"]).is_err());
+}
+
+#[test]
+fn selection_export_builds_the_ipc_request() {
+    let request = parse([
+        "adpi",
+        "domains",
+        "list",
+        "--selection",
+        "--offset",
+        "3",
+        "--limit",
+        "5",
+    ])
+    .unwrap()
+    .to_request()
+    .unwrap();
+    assert_eq!(
+        request.command,
+        adpi_ipc::Command::Domains(adpi_ipc::DomainCommand::ListSelection {
+            offset: 3,
+            limit: 5
+        })
     );
 }
 
