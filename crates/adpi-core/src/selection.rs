@@ -290,7 +290,7 @@ impl DomainTraffic {
 }
 
 /// Why a flow's post-hello bytes were or were not attributed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrafficAttribution {
     /// Classified to an exact host+IP and a ServerHello was observed.
     Attributed,

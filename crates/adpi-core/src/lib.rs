@@ -21,6 +21,7 @@ pub mod rules;
 pub mod scoring;
 pub mod selection;
 pub mod testing;
+pub mod traffic;
 pub mod traits;
 pub mod verdicts;
 
