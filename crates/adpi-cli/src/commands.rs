@@ -1282,7 +1282,9 @@ fn render_selection_export(value: &Value, text: &mut String) {
                 .and_then(Value::as_str)
                 .unwrap_or("direct");
             text.push_str(&format!("  {domain}: {active}"));
-            if let Some(traffic) = entry.get("traffic") {
+            // A JSON null is "never measured", not a measured zero: never
+            // render it as 0B, or the operator cannot tell them apart.
+            if let Some(traffic) = entry.get("traffic").filter(|traffic| !traffic.is_null()) {
                 let server = traffic
                     .get("server_bytes_after_hello")
                     .and_then(Value::as_u64)
@@ -1298,6 +1300,8 @@ fn render_selection_export(value: &Value, text: &mut String) {
                 text.push_str(&format!(
                     " [{attribution} server={server}B client={client}B]"
                 ));
+            } else {
+                text.push_str(" [traffic n/a]");
             }
             text.push('\n');
         }
@@ -1549,8 +1553,41 @@ mod dns_tests {
 
 #[cfg(test)]
 mod render_tests {
-    use super::render_status;
+    use super::{render_selection_export, render_status};
     use serde_json::json;
+
+    #[test]
+    fn selection_export_text_keeps_unknown_traffic_apart_from_a_measured_zero() {
+        let value = json!({
+            "total": 2,
+            "offset": 0,
+            "returned": 2,
+            "next_offset": null,
+            "entries": [
+                {"domain": "a.example", "active_strategy": "split", "traffic": null},
+                {"domain": "b.example", "active_strategy": "split",
+                 "traffic": {"attribution": "attributed", "client_bytes_after_hello": 0,
+                             "server_bytes_after_hello": 0}},
+            ],
+            "unavailable": [],
+        });
+        let mut text = String::new();
+        render_selection_export(&value, &mut text);
+        let unknown = text
+            .lines()
+            .find(|line| line.contains("a.example"))
+            .expect("row");
+        assert!(unknown.contains("traffic n/a"), "{unknown}");
+        assert!(
+            !unknown.contains("0B"),
+            "unknown traffic must not look measured: {unknown}"
+        );
+        let zero = text
+            .lines()
+            .find(|line| line.contains("b.example"))
+            .expect("row");
+        assert!(zero.contains("server=0B"), "{zero}");
+    }
 
     #[test]
     fn status_text_includes_the_hosts_pin_pass() {

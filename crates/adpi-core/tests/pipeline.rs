@@ -5285,6 +5285,37 @@ fn a_reset_on_an_established_direct_flow_is_not_a_connect_reset() {
 
 // --- P2 VerdictState wiring -------------------------------------------------
 
+/// Controller whose observability hook panics: maintenance must survive it.
+struct PanickingPublisher;
+
+impl Controller for PanickingPublisher {
+    fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+        Decision::Direct
+    }
+
+    fn observe(&self, _event: &AuditEvent) {}
+
+    fn publish_traffic(&self, _traffic: &adpi_core::traffic::TrafficLedger) {
+        panic!("test-only traffic hook panic");
+    }
+}
+
+#[test]
+fn a_panicking_traffic_hook_does_not_abort_the_maintenance_pass() {
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([outbound_on(generate::HTTPS_PORT, 48_100, 10, 0x02, &[])]),
+        FakePacketSink::new(),
+        FakeClock::new(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(PanickingPublisher);
+    pipeline.run_next().expect("packet");
+    // The hook panics, the maintenance pass must still complete.
+    pipeline.prune_pending_handshakes();
+}
+
 /// Concrete pipeline type used by the P2 wiring tests.
 type VerdictPipeline = Pipeline<
     FakePacketSource,
