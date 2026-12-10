@@ -210,6 +210,52 @@ pub struct DomainSelection {
     pub strategies_truncated: bool,
 }
 
+/// Per-domain traffic attributed by the packet path.
+///
+/// Directions are kept apart: a client upload and a server download carry
+/// different DPI evidence, so they are never summed. Only payload observed
+/// after the handshake text is counted (after the ClientHello for the client
+/// direction, after the ServerHello for the server direction); the hello
+/// itself is classified, not traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DomainTraffic {
+    /// Outbound data packets attributed after the ClientHello.
+    pub client_packets: u64,
+    /// Outbound payload bytes attributed after the ClientHello.
+    pub client_bytes_after_hello: u64,
+    /// Inbound data packets attributed after the ServerHello.
+    pub server_packets: u64,
+    /// Inbound payload bytes attributed after the ServerHello.
+    pub server_bytes_after_hello: u64,
+}
+
+impl DomainTraffic {
+    /// Records one outbound payload observed after the ClientHello.
+    pub fn attribute_client(&mut self, bytes: usize) {
+        self.client_packets = self.client_packets.saturating_add(1);
+        self.client_bytes_after_hello = self
+            .client_bytes_after_hello
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
+
+    /// Records one inbound payload observed after the ServerHello.
+    pub fn attribute_server(&mut self, bytes: usize) {
+        self.server_packets = self.server_packets.saturating_add(1);
+        self.server_bytes_after_hello = self
+            .server_bytes_after_hello
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
+
+    /// True when any packet was attributed.
+    ///
+    /// A false value means the counters are zero because nothing was
+    /// observed, not because no bytes flowed: the export reports that as
+    /// "unknown", never as a measured zero.
+    #[must_use]
+    pub const fn is_attributed(&self) -> bool {
+        self.client_packets > 0 || self.server_packets > 0
+    }
+}
 /// Счётчики одной стратегии домена для status/doctor.
 ///
 /// Имена доменов в телеметрию не попадают: запись существует только внутри
@@ -2346,7 +2392,10 @@ impl Controller for SelectorController {
 
 #[cfg(test)]
 mod tests {
-    use super::{switch_delta, SelectionPolicy, SelectionRuntime, Selector, SelectorController};
+    use super::{
+        switch_delta, DomainTraffic, SelectionPolicy, SelectionRuntime, Selector,
+        SelectorController,
+    };
     use crate::domain_state::WouldSwitchReason;
     use crate::rules::RuleKey;
     use crate::traits::Controller;
@@ -2719,5 +2768,24 @@ mod tests {
             Duration::ZERO,
         );
         assert!(selector.rule_state(&unknown).is_none());
+    }
+
+    #[test]
+    fn traffic_keeps_client_and_server_bytes_separate() {
+        let mut traffic = DomainTraffic::default();
+        assert!(
+            !traffic.is_attributed(),
+            "no packets means nothing attributed"
+        );
+
+        traffic.attribute_client(120);
+        traffic.attribute_client(30);
+        traffic.attribute_server(900);
+
+        assert_eq!(traffic.client_packets, 2);
+        assert_eq!(traffic.client_bytes_after_hello, 150);
+        assert_eq!(traffic.server_packets, 1);
+        assert_eq!(traffic.server_bytes_after_hello, 900);
+        assert!(traffic.is_attributed());
     }
 }
