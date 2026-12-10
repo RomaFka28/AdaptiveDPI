@@ -2325,10 +2325,24 @@ where
                     // из них считалось бы поздним).
                     if matches!(flow.dst_ip, IpAddr::V4(_)) {
                         if matches!(&observation, TcpObservation::Reset { .. }) {
-                            let was_local =
-                                self.verdicts.reset_origin(&flow) == Some(RstOrigin::Local);
+                            let origin_before = self.verdicts.reset_origin(&flow);
+                            let was_local = origin_before == Some(RstOrigin::Local);
                             let verdict = self.verdicts.on_reset(flow, ttl, started);
                             self.count_verdict(&flow, verdict, started);
+                            // One count per newly classified RST, not per
+                            // retransmission: the origin is sticky per flow.
+                            let origin_after = self.verdicts.reset_origin(&flow);
+                            if origin_before != origin_after {
+                                if let Some(origin) = origin_after {
+                                    let counter = match origin {
+                                        RstOrigin::Injector => "detect.rst_origin.injector",
+                                        RstOrigin::Server => "detect.rst_origin.server",
+                                        RstOrigin::Local => "detect.rst_origin.local",
+                                        RstOrigin::Unknown => "detect.rst_origin.unknown",
+                                    };
+                                    self.increment(counter, 1);
+                                }
+                            }
                             // Повторный local-RST того же потока не считается
                             // вторым наблюдением.
                             if !was_local

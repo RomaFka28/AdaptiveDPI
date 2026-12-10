@@ -5367,9 +5367,15 @@ fn a_latched_tls_verdict_reaches_the_controller_as_a_one_hour_ban() {
         // RST в 1 хопе (TTL 63): разница меньше margin 5 -> unknown.
         packets.push(inbound_on(client, 80 + offset, 0x04, &[], 63));
     }
-    let mut pipeline = verdict_pipeline(packets, FakeClock::new(), FakeMetrics::new());
+    let metrics = FakeMetrics::new();
+    let mut pipeline = verdict_pipeline(packets, FakeClock::new(), metrics.clone());
     drain(&mut pipeline);
 
+    assert_eq!(
+        metrics.counter("detect.rst_origin.unknown"),
+        2,
+        "each classified RST is counted once by origin"
+    );
     let bans = pipeline.controller().bans();
     assert_eq!(
         bans.len(),
