@@ -57,6 +57,12 @@ pub const DEFAULT_TRAFFIC_CELLS: usize = 4_096;
 /// Number of flows the packet path may stage before the ledger flushes one.
 pub const DEFAULT_TRAFFIC_FLOWS: usize = 4_096;
 
+/// Flows inspected when the staging bound forces an eviction.
+///
+/// The victim is the least recently seen of this bounded sample, so a full
+/// map costs O(1) per hello instead of a scan over every staged flow.
+const STAGING_EVICTION_SAMPLE: usize = 256;
+
 /// Idle time after which a staged flow is flushed with a reason.
 ///
 /// It matches the 120 s hint TTL: the ledger does not extend it, and bytes
@@ -145,6 +151,9 @@ pub struct TrafficLedger {
     cell_evictions: u64,
     /// Staged flows evicted by the staging bound.
     staging_evictions: u64,
+    /// Sequence -> cell index, built on the first eviction and kept in step.
+    eviction: BTreeMap<u64, TrafficKey>,
+    eviction_active: bool,
 }
 
 impl TrafficLedger {
@@ -167,6 +176,8 @@ impl TrafficLedger {
             idle,
             cell_evictions: 0,
             staging_evictions: 0,
+            eviction: BTreeMap::new(),
+            eviction_active: false,
         }
     }
 
@@ -187,24 +198,11 @@ impl TrafficLedger {
             }
             return;
         }
-        if !self.cells.contains_key(&key) && self.cells.len() >= self.capacity {
-            if let Some(oldest) = self
-                .cells
-                .iter()
-                .min_by_key(|(_, cell)| cell.last_sequence)
-                .map(|(key, _)| key.clone())
-            {
-                self.cells.remove(&oldest);
-                // An evicted cell is not a silent loss: the reason is global
-                // because the cell identity is gone.
-                self.cell_evictions = self.cell_evictions.saturating_add(1);
-                self.note_keyless(TrafficAttribution::Evicted, 1);
-            }
+        let mut losses = BTreeMap::new();
+        if let Some(reason) = loss {
+            losses.insert(reason, 1);
         }
-        self.sequence += 1;
-        let cell = self.cells.entry(key).or_default();
-        cell.observe(traffic, loss);
-        cell.last_sequence = self.sequence;
+        self.commit(key, traffic, losses);
     }
 
     /// Returns one cell.
@@ -265,9 +263,12 @@ impl TrafficLedger {
             return;
         }
         if self.flows.len() >= self.flow_capacity {
+            // Under pressure the scan is bounded to a sample: evicting the
+            // oldest of it keeps the packet path O(1) instead of O(flows).
             if let Some(oldest) = self
                 .flows
                 .iter()
+                .take(STAGING_EVICTION_SAMPLE)
                 .min_by_key(|(_, pending)| pending.last_seen)
                 .map(|(flow, _)| *flow)
             {
@@ -443,17 +444,22 @@ impl TrafficLedger {
     /// Flushes idle staging with a reason and bounds the flow map.
     pub fn prune(&mut self, now: Duration) {
         let idle = self.idle;
-        let flows = std::mem::take(&mut self.flows);
-        for (flow, pending) in flows {
-            if now.saturating_sub(pending.last_seen) >= idle {
+        // Collect first, then flush: the map keeps its capacity instead of
+        // being rebuilt and rehashed on every maintenance pass.
+        let expired: Vec<FlowKey> = self
+            .flows
+            .iter()
+            .filter(|(_, pending)| now.saturating_sub(pending.last_seen) >= idle)
+            .map(|(flow, _)| *flow)
+            .collect();
+        for flow in expired {
+            if let Some(pending) = self.flows.remove(&flow) {
                 let reason = if pending.server_hello {
                     TrafficAttribution::IdleGap
                 } else {
                     TrafficAttribution::NoHello
                 };
                 self.flush_flow(pending, Some(reason));
-            } else {
-                self.flows.insert(flow, pending);
             }
         }
     }
@@ -551,27 +557,65 @@ impl TrafficLedger {
             return;
         }
         if !self.cells.contains_key(&key) && self.cells.len() >= self.capacity {
-            if let Some(oldest) = self
-                .cells
-                .iter()
-                .min_by_key(|(_, cell)| cell.last_sequence)
-                .map(|(key, _)| key.clone())
-            {
-                self.cells.remove(&oldest);
-                // The cell identity is gone, so the reason is global; it is
-                // never assigned to another domain.
-                self.cell_evictions = self.cell_evictions.saturating_add(1);
-                self.note_keyless(TrafficAttribution::Evicted, 1);
-            }
+            self.evict_one();
         }
         self.sequence = self.sequence.saturating_add(1);
         let sequence = self.sequence;
+        let previous = self.cells.get(&key).map(|cell| cell.last_sequence);
+        // Only pay for the index when eviction has already happened once.
+        let indexed = self.eviction_active.then(|| key.clone());
         let cell = self.cells.entry(key).or_default();
         cell.observe(traffic, None);
         for (reason, count) in losses {
             cell.add_loss(reason, count);
         }
         cell.last_sequence = sequence;
+        if let Some(indexed) = indexed {
+            if let Some(previous) = previous {
+                self.eviction.remove(&previous);
+            }
+            self.eviction.insert(sequence, indexed);
+        }
+    }
+
+    /// Evicts the least recently written cell.
+    ///
+    /// The index is built once, on the first eviction, and then kept in step
+    /// with every write: eviction costs O(log n) instead of a full scan.
+    fn evict_one(&mut self) {
+        if !self.eviction_active {
+            self.eviction_active = true;
+            self.eviction = self
+                .cells
+                .iter()
+                .map(|(key, cell)| (cell.last_sequence, key.clone()))
+                .collect();
+        }
+        while let Some((sequence, key)) = self.eviction.pop_first() {
+            if self
+                .cells
+                .get(&key)
+                .is_some_and(|cell| cell.last_sequence == sequence)
+            {
+                self.cells.remove(&key);
+                // The cell identity is gone, so the reason is global; it is
+                // never assigned to another domain.
+                self.cell_evictions = self.cell_evictions.saturating_add(1);
+                self.note_keyless(TrafficAttribution::Evicted, 1);
+                return;
+            }
+        }
+        // Defensive fallback: keep the bound even if the index lost an entry.
+        if let Some(oldest) = self
+            .cells
+            .iter()
+            .min_by_key(|(_, cell)| cell.last_sequence)
+            .map(|(key, _)| key.clone())
+        {
+            self.cells.remove(&oldest);
+            self.cell_evictions = self.cell_evictions.saturating_add(1);
+            self.note_keyless(TrafficAttribution::Evicted, 1);
+        }
     }
 }
 
@@ -1041,6 +1085,23 @@ mod tests {
             ledger.get(&key).is_some(),
             "the IPv4 rule stays an IPv4 key, not a made-up domain"
         );
+    }
+
+    #[test]
+    fn the_ledger_evicts_the_least_recently_written_cell() {
+        let mut ledger = TrafficLedger::new(1);
+        ledger.observe(key("a"), measured(1, 0), None);
+        ledger.observe(key("b"), measured(2, 0), None);
+        assert!(ledger.get(&key("a")).is_none(), "the old cell is evicted");
+        assert_eq!(
+            ledger
+                .get(&key("b"))
+                .expect("new cell")
+                .traffic
+                .server_bytes_after_hello,
+            2
+        );
+        assert_eq!(ledger.cell_evictions(), 1);
     }
 
     #[test]

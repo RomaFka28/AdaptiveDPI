@@ -1277,10 +1277,12 @@ fn render_selection_export(value: &Value, text: &mut String) {
     if let Some(entries) = value.get("entries").and_then(Value::as_array) {
         for entry in entries {
             let domain = entry.get("domain").and_then(Value::as_str).unwrap_or("?");
+            // None means "no strategy latched yet", not "direct": do not
+            // invent a decision the selector never made.
             let active = entry
                 .get("active_strategy")
                 .and_then(Value::as_str)
-                .unwrap_or("direct");
+                .unwrap_or("-");
             text.push_str(&format!("  {domain}: {active}"));
             // A JSON null is "never measured", not a measured zero: never
             // render it as 0B, or the operator cannot tell them apart.
@@ -1587,6 +1589,26 @@ mod render_tests {
             .find(|line| line.contains("b.example"))
             .expect("row");
         assert!(zero.contains("server=0B"), "{zero}");
+    }
+
+    #[test]
+    fn selection_export_text_does_not_invent_a_latched_strategy() {
+        let value = json!({
+            "total": 1,
+            "offset": 0,
+            "returned": 1,
+            "next_offset": null,
+            "entries": [{"domain": "a.example", "active_strategy": null, "traffic": null}],
+            "unavailable": [],
+        });
+        let mut text = String::new();
+        render_selection_export(&value, &mut text);
+        let row = text
+            .lines()
+            .find(|line| line.contains("a.example"))
+            .expect("row");
+        assert!(!row.contains("direct"), "{row}");
+        assert!(row.contains("a.example: -"), "{row}");
     }
 
     #[test]
