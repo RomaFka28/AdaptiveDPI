@@ -6127,6 +6127,34 @@ fn a_half_closed_flow_keeps_attributing_the_response() {
 }
 
 #[test]
+fn a_segmented_client_hello_is_not_a_late_event() {
+    let client = 47_110_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello[..10]),
+            outbound_on(generate::HTTPS_PORT, client, 21, 0x18, &hello[10..20]),
+            outbound_on(generate::HTTPS_PORT, client, 31, 0x18, &hello[20..]),
+            outbound_on(generate::HTTPS_PORT, client, 40, 0x11, &[]),
+        ],
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    drain(&mut pipeline);
+
+    assert_eq!(
+        pipeline
+            .traffic()
+            .keyless_losses()
+            .get(&adpi_core::selection::TrafficAttribution::LateEvent),
+        None,
+        "hello tail segments are not late events before the boundary"
+    );
+}
+
+#[test]
 fn bytes_after_the_hello_window_are_a_late_reason_not_silence() {
     let clock = FakeClock::new();
     let client = 47_109_u16;

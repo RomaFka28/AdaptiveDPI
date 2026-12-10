@@ -2484,7 +2484,10 @@ where
             if matches!(key.dst_ip, IpAddr::V4(_)) {
                 if self.traffic.on_client_payload(key, payload, started)
                     == crate::traffic::ClientTraffic::Missing
+                    && self.verdicts.has_server_hello(&key)
                 {
+                    // Before the ServerHello a ClientHello tail is not a loss:
+                    // the boundary is unknown, not missed.
                     self.traffic.on_loss(TrafficAttribution::LateEvent);
                 }
             } else {

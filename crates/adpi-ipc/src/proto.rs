@@ -14,6 +14,11 @@ pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_LOG_TAIL_LINES: u32 = 10_000;
 /// Максимальное число строк на страницу selection-export.
 pub const MAX_SELECTION_PAGE: u32 = 64;
+
+/// Default selection page size when the request omits it.
+const fn default_selection_limit() -> u32 {
+    MAX_SELECTION_PAGE
+}
 /// Well-known SID группы Administrators.
 pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 
@@ -36,8 +41,10 @@ pub enum DomainCommand {
     /// Показать полное состояние выбора с трафиком постранично.
     ListSelection {
         /// Смещение первой строки.
+        #[serde(default)]
         offset: u32,
-        /// Число строк на страницу.
+        /// Число строк на страницу; по умолчанию максимальная страница.
+        #[serde(default = "default_selection_limit")]
         limit: u32,
     },
     /// Добавить домен.

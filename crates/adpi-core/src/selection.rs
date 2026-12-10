@@ -273,6 +273,37 @@ impl DomainTraffic {
         }
     }
 
+    /// Merges another accumulator and flags any clamp explicitly.
+    ///
+    /// The saturation flag never comes back down: once a counter is a lower
+    /// bound, the merged value is one too.
+    pub fn merge(&mut self, other: Self) {
+        merge_counter(
+            &mut self.client_packets,
+            other.client_packets,
+            &mut self.saturated,
+        );
+        merge_counter(
+            &mut self.client_bytes_after_hello,
+            other.client_bytes_after_hello,
+            &mut self.saturated,
+        );
+        merge_counter(
+            &mut self.server_packets,
+            other.server_packets,
+            &mut self.saturated,
+        );
+        merge_counter(
+            &mut self.server_bytes_after_hello,
+            other.server_bytes_after_hello,
+            &mut self.saturated,
+        );
+        self.saturated |= other.saturated;
+        if other.is_attributed() {
+            self.mark_attributed();
+        }
+    }
+
     /// Marks the counters as measured for an attributed flow.
     pub fn mark_attributed(&mut self) {
         self.attribution = Some(TrafficAttribution::Attributed);
@@ -313,6 +344,17 @@ pub enum TrafficAttribution {
     Ipv6,
     /// The event arrived after its flow state was dropped.
     LateEvent,
+}
+
+/// Adds one counter and records a clamp instead of hiding it.
+fn merge_counter(target: &mut u64, value: u64, saturated: &mut bool) {
+    match target.checked_add(value) {
+        Some(total) => *target = total,
+        None => {
+            *target = u64::MAX;
+            *saturated = true;
+        }
+    }
 }
 
 impl TrafficAttribution {
@@ -484,13 +526,19 @@ impl SelectionRuntime {
     }
 
     /// Возвращает последний опубликованный снимок выбора.
+    ///
+    /// The traffic summary is projected at read time: it changes on its own
+    /// cadence and must not look stale until an unrelated publish.
     #[must_use]
     pub fn status(&self) -> SelectionStatus {
-        self.published
+        let mut status = self
+            .published
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .status
-            .clone()
+            .clone();
+        self.project_traffic(&mut status);
+        status
     }
 
     /// Publishes the traffic summary read from the packet thread.
@@ -2536,8 +2584,8 @@ impl Controller for SelectorController {
 #[cfg(test)]
 mod tests {
     use super::{
-        switch_delta, DomainTraffic, SelectionPolicy, SelectionRuntime, Selector,
-        SelectorController, TrafficAttribution,
+        switch_delta, DomainTraffic, SelectionPolicy, SelectionRuntime, SelectionStatus,
+        SelectionTraffic, Selector, SelectorController, TrafficAttribution,
     };
     use crate::domain_state::WouldSwitchReason;
     use crate::rules::RuleKey;
@@ -2914,6 +2962,21 @@ mod tests {
     }
 
     #[test]
+    fn the_runtime_status_includes_the_published_traffic() {
+        let runtime = SelectionRuntime::new();
+        runtime.publish(0, SelectionStatus::default());
+        let mut summary = SelectionTraffic::default();
+        summary.global_losses.insert(TrafficAttribution::IdleGap, 2);
+        runtime.publish_traffic(summary);
+        let status = runtime.status();
+        assert_eq!(
+            status.traffic_losses.get(&TrafficAttribution::IdleGap),
+            Some(&2),
+            "the runtime status projects traffic at read time"
+        );
+    }
+
+    #[test]
     fn traffic_keeps_client_and_server_bytes_separate() {
         let mut traffic = DomainTraffic::default();
         assert!(
@@ -2948,6 +3011,19 @@ mod tests {
         lost.mark_unattributed(TrafficAttribution::IdleGap);
         assert!(!lost.is_attributed());
         assert_eq!(lost.attribution, Some(TrafficAttribution::IdleGap));
+    }
+
+    #[test]
+    fn a_merge_flags_saturation_instead_of_clamping_silently() {
+        let mut target = DomainTraffic {
+            server_bytes_after_hello: u64::MAX,
+            ..DomainTraffic::default()
+        };
+        let mut other = DomainTraffic::default();
+        other.attribute_server(10);
+        target.merge(other);
+        assert_eq!(target.server_bytes_after_hello, u64::MAX);
+        assert!(target.saturated, "a merged clamp is visible");
     }
 
     #[test]

@@ -94,7 +94,7 @@ pub enum ClientTraffic {
     /// The flow is staged; counters were updated or the payload is still
     /// before the ServerHello boundary.
     Staged,
-    /// The payload is a ClientHello record or its tail: never traffic.
+    /// The payload starts with a ClientHello record: never traffic.
     Hello,
     /// The flow is no longer staged; the caller reports a loss reason.
     Missing,
@@ -116,24 +116,7 @@ impl TrafficCell {
     /// any reason that part of it was lost.
     pub fn observe(&mut self, traffic: DomainTraffic, loss: Option<TrafficAttribution>) {
         if traffic.is_attributed() {
-            self.traffic.client_packets = self
-                .traffic
-                .client_packets
-                .saturating_add(traffic.client_packets);
-            self.traffic.client_bytes_after_hello = self
-                .traffic
-                .client_bytes_after_hello
-                .saturating_add(traffic.client_bytes_after_hello);
-            self.traffic.server_packets = self
-                .traffic
-                .server_packets
-                .saturating_add(traffic.server_packets);
-            self.traffic.server_bytes_after_hello = self
-                .traffic
-                .server_bytes_after_hello
-                .saturating_add(traffic.server_bytes_after_hello);
-            self.traffic.saturated |= traffic.saturated;
-            self.traffic.mark_attributed();
+            self.traffic.merge(traffic);
         }
         if let Some(reason) = loss {
             self.add_loss(reason, 1);
@@ -496,22 +479,7 @@ impl TrafficLedger {
         };
         for (key, cell) in &self.cells {
             let traffic = summary.domains.entry(key.rule.clone()).or_default();
-            traffic.client_packets = traffic
-                .client_packets
-                .saturating_add(cell.traffic.client_packets);
-            traffic.client_bytes_after_hello = traffic
-                .client_bytes_after_hello
-                .saturating_add(cell.traffic.client_bytes_after_hello);
-            traffic.server_packets = traffic
-                .server_packets
-                .saturating_add(cell.traffic.server_packets);
-            traffic.server_bytes_after_hello = traffic
-                .server_bytes_after_hello
-                .saturating_add(cell.traffic.server_bytes_after_hello);
-            traffic.saturated |= cell.traffic.saturated;
-            if cell.traffic.is_attributed() {
-                traffic.mark_attributed();
-            }
+            traffic.merge(cell.traffic);
             if !cell.losses.is_empty() {
                 let losses = summary.losses.entry(key.rule.clone()).or_default();
                 for (reason, count) in &cell.losses {
@@ -544,12 +512,12 @@ impl TrafficLedger {
             ..
         } = pending;
         let mut traffic = traffic;
-        if server_hello {
+        // An incomplete ServerHello record leaves the boundary unproven: the
+        // flow is not a measured zero and says NoHello instead.
+        let incomplete_hello = server_hello && hello_tail > 0;
+        if server_hello && !incomplete_hello {
             traffic.mark_attributed();
         }
-        // An incomplete ServerHello record leaves the boundary unproven, so
-        // the flow says NoHello instead of silently reporting a zero.
-        let incomplete_hello = server_hello && hello_tail > 0;
         let reason = reason.or(if server_hello && !incomplete_hello {
             None
         } else {
@@ -851,11 +819,13 @@ mod tests {
         // The record is 9 bytes but only 5 arrived and the flow ends.
         ledger.on_server_hello(f, 5, 9, Duration::from_millis(1));
         ledger.flush();
-        let cell = ledger.get(&key("a")).expect("cell");
+        assert!(
+            ledger.get(&key("a")).is_none(),
+            "an unproven boundary is not a measured zero"
+        );
         assert_eq!(
-            cell.losses.get(&TrafficAttribution::NoHello),
-            Some(&1),
-            "an unproven boundary is a reason, not a zero"
+            ledger.keyless_losses().get(&TrafficAttribution::NoHello),
+            Some(&1)
         );
     }
 

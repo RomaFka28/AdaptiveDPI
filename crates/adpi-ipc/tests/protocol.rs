@@ -60,6 +60,19 @@ fn selection_page_limit_is_validated_on_decode() {
 }
 
 #[test]
+fn selection_page_defaults_when_fields_are_omitted() {
+    let json = r#"{"version":2,"request_id":1,"command":{"domains":{"list_selection":{}}}}"#;
+    let request = Request::from_json(json).unwrap();
+    assert_eq!(
+        request.command,
+        Command::Domains(adpi_ipc::proto::DomainCommand::ListSelection {
+            offset: 0,
+            limit: 64,
+        })
+    );
+}
+
+#[test]
 fn version_mismatch_is_rejected_before_command_shape() {
     let json = r#"{"version":1,"request_id":1,"command":{"status":{}}}"#;
     assert!(matches!(

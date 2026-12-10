@@ -1143,10 +1143,9 @@ impl SelectionView {
                     .iter()
                     .map(|entry| entry.strategy.len() + 64)
                     .sum::<usize>()
-                + domain
-                    .traffic
-                    .as_ref()
-                    .map_or(0, |traffic| traffic.attribution.len() + 64)
+                // Traffic is deliberately not part of the cost: adding it
+                // must never reduce the visible domains. Its fixed shape
+                // stays well inside the hard IPC frame bound.
                 + 96;
             if kept.len() >= SELECTION_STATUS_MAX_DOMAINS
                 || used.saturating_add(cost) > SELECTION_STATUS_MAX_BYTES
@@ -2315,6 +2314,7 @@ impl ServiceApp {
             .attached_status()
             .and_then(|status| status.full_selection_status());
         let configured = lock(&self.domains).clone();
+        let configured_count = configured.len();
         let mut rows: BTreeMap<(String, Option<String>), ExportRow> = BTreeMap::new();
         for domain in configured {
             rows.entry((domain, None)).or_default().configured = true;
@@ -2360,6 +2360,10 @@ impl ServiceApp {
                 })
                 .collect()
         });
+        let mut rules = rule_counts_json(report.rule_counts);
+        rules["configured"] = json!(configured_count);
+        rules["applied"] = json!(report.applied);
+        rules["skipped"] = json!(report.skipped_rules.len());
         Ok(json!({
             "selection": { "attached": status.is_some(), "auto_switch": auto_switch },
             "offset": offset,
@@ -2370,7 +2374,7 @@ impl ServiceApp {
             "auto_switch": auto_switch,
             "pipeline": report.pipeline,
             "config_version": report.snapshot_version,
-            "rules": rule_counts_json(report.rule_counts),
+            "rules": rules,
             "traffic_losses": traffic_losses
                 .iter()
                 .map(|loss| json!({ "reason": loss.reason, "count": loss.count }))
@@ -2917,6 +2921,29 @@ mod tests {
         );
         let value = view.to_json();
         assert_eq!(value["domains"][0]["strategies_truncated"], json!(true));
+        assert!(
+            value["domains"][0]["traffic"].is_null(),
+            "no traffic is null, not a zero"
+        );
+        let mut measured = view.clone();
+        measured.domains[0].traffic = Some(super::DomainTrafficView {
+            attribution: "attributed".to_owned(),
+            client_packets: 0,
+            client_bytes_after_hello: 0,
+            server_packets: 0,
+            server_bytes_after_hello: 0,
+            saturated: false,
+        });
+        let value = measured.to_json();
+        assert_eq!(
+            value["domains"][0]["traffic"]["attribution"],
+            json!("attributed")
+        );
+        assert_eq!(
+            value["domains"][0]["traffic"]["server_bytes_after_hello"],
+            json!(0),
+            "a measured zero stays a number"
+        );
         assert_eq!(
             value["domains"][0]["would_switch"],
             json!({

@@ -941,6 +941,10 @@ fn selection_export_returns_every_rule_domain_across_pages() {
         );
         let entries = response["entries"].as_array().expect("entries");
         assert!(!entries.is_empty(), "a page always advances");
+        assert!(
+            entries.len() <= 7,
+            "the page never exceeds the requested limit"
+        );
         for entry in entries {
             let identity = (
                 entry["domain"].as_str().expect("domain").to_owned(),
@@ -967,6 +971,7 @@ fn selection_export_returns_every_rule_domain_across_pages() {
         assert!(pages < 32, "paging terminates");
     }
     assert_eq!(seen.len(), 31, "the union has every rule domain");
+    assert_eq!(pages, 4, "31 rows at 7 per page need five pages");
 }
 
 #[test]
