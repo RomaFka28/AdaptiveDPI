@@ -2727,6 +2727,12 @@ fn a_latched_tls_verdict_fails_over_on_the_next_flow() {
         state.last_switch_reason(),
         Some(SwitchReason::BreakerFailover)
     );
+    // Tie the switch to the verdict path: a plain handshake failure would
+    // open the breaker too, but would not latch a TLS verdict.
+    assert!(
+        metrics.counter("detect.tls_failing") >= 1,
+        "the switch must follow a latched TLS verdict"
+    );
 }
 #[test]
 fn pipeline_domain_probe_timeout_after_pin_expiry_stays_local() {
