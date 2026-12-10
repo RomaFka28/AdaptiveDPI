@@ -5812,6 +5812,11 @@ fn repeated_local_resets_are_counted_once_per_flow() {
         1,
         "the same local reset is one observation"
     );
+    assert_eq!(
+        metrics.counter("detect.rst_origin.local"),
+        1,
+        "the origin distribution keeps the same per-flow dedup"
+    );
 }
 #[test]
 fn a_local_reset_is_observed_without_a_verdict() {

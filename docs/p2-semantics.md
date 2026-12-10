@@ -241,9 +241,12 @@ StrategyEvidence ≈2.6 МиБ, TcpAttempt ≈0.5 МиБ, SniEvidence ≈1.3 М�
 `detect.client_payload` (первый переход), `detect.client_cert_alert`,
 `detect.intercepted`, `detect.healthy`, `detect.throttled`,
 `detect.tls_failing`, `detect.injected_reset`, `detect.local_reset`
-(local-RST вердикта не даёт, только наблюдение) и `detect.late_event`
+(local-RST вердикта не даёт, только наблюдение; `detect.rst_origin.local`
+считает то же наблюдение в распределении по origin) и `detect.late_event`
 (приращение на prune; только для потоков, которые действительно
 классифицировались — порт 80 и потоки без Hello его не двигают).
+Распределение RST по origin: `detect.rst_origin.injector|server|local|unknown`,
+одно приращение на поток при первой классификации (реtransmit не считается).
 
 ## Выбор и память
 
