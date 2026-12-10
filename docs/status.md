@@ -3,6 +3,58 @@
 Единая точка правды о состоянии кода и живых проверок. Остальные документы ссылаются
 сюда; при расхождении верен этот файл.
 
+## HANDOFF (2026-12-10): selection export, следующая проводка
+
+**Где остановились.** Служба после ребута пользователя остановлена (`DEMAND_START`),
+soak не идёт. **Новое окно на сборке `312e11b` не запускать**: она не отдаёт поля,
+нужные для приёмки. Поднимать службу ради старого окна нельзя; auto-start включается
+только после установки новой сборки и закрытия B5.
+
+**Сделано в этой ветке (выборка):**
+- `b2fb279` — `DomainTraffic`: раздельные client/server байты после hello, saturating.
+- `551c02f` — `TrafficAttribution` (no_hello/unclassified/evicted/idle_gap/ipv6/late_event),
+  флаг `saturated`, измеренный ноль отделён от неатрибутированного.
+- `bdcfbb0` — ограниченный `TrafficLedger` по ключу `(rule, IP, strategy из evidence)`;
+  потери хранятся отдельно от байтов; late/evicted без слота; cap 0; LRU-вытеснение;
+  ledger недостижим из selection/verdict.
+- `docs/selection-export.md` — семантика трафика и дизайн полного экспорта;
+  `docs/testing/soak-sampler.md` — спецификация сэмплера и гейтов;
+  `docs/decisions.md` — B1 AAAA, LKG, «без VM», B5, граница `live/`.
+
+**Инварианты (не нарушать):**
+- traffic никогда не читается selection/verdict кодом;
+- ключ минимум `(host, IP, strategy)`, стратегия из evidence потока, не из текущего selection;
+- граница `after_hello` — наблюдённый ServerHello; ClientHello, fake/split/service не считаются;
+- измеренный ноль (hello был, байтов нет) ≠ unattributed (с причиной);
+- loss reasons не стирают измеренные байты и не приписываются домену из глобальной сводки;
+- interactive `SelectionView` остаётся bounded; полные счётчики — в пагинируемом экспорте.
+
+**Следующие коммиты:**
+- **A. ConnEvidence → TrafficLedger в packet path** (без изменения selection). Тесты:
+  mutation-список (атрибуцию убрали → red; fake/split посчитан → red; pre-hello посчитан → red;
+  unattributed как измеренный ноль → red; traffic влияет на candidate → red), replay/e2e parity
+  с golden-исходами, CPU-проверка.
+- **B. Проекция в `DomainSelection`/`SelectionStatus` + export.** Только чтение счётчиков;
+  bounded view, при экспорте все 31 домен.
+- Затем suppressions/unknown → paginated export + CLI/sampler → гейты.
+
+**Гейты проверки:** `cargo test --workspace` (три известных падения из-за живой службы:
+`adpi-cli contract` ×2, `adpi-win acl_pipe`, `adpi-window adpi_cli_contract`), `cargo clippy
+--workspace --all-targets -- -D warnings`, `cargo clippy -p adpi-win --release --lib -- -D warnings`,
+`cargo test --workspace --release --no-run`. Ревью: дельта → независимый ревьюер; фикс
+сбрасывает счётчик.
+
+**LKG/restore.** `live/lkg-312e11b-elevated` — 27 файлов (оба exe, WinDivert dll/sys, конфиги,
+data root, hosts, `sc qc`, `manifest.sha256` на 26 файлов). `live/restore-from-lkg.ps1`
+проверен `-DryRun` без elevation (`Manifest OK: 26 file(s) verified`); реальный прогон —
+только в maintenance-окне, после установки.
+
+**B5.** `live/agent/request_gate.ps1`: one-shot по SHA-256, TTL 10 мин, done-маркеры в защищённом
+`inbox/`, очередь только для локальных read-only действий, `apply` идемпотентен. ACL на `inbox`
+применяется при следующем elevated-старте агента; агент сейчас не запущен, pending-запросов нет.
+
+**Окружение.** Доступны Muse и Beam; Hy4 отключён, DeepSeek упёрся в лимит, SubQ гео-недоступен.
+Это не влияет на код, только на выбор ревьюера.
 ## Репозиторий
 
 - `origin/main = 1f5162a` — squash-мёрж PR #6 «Data-path v2 milestones M0-M9 and live
