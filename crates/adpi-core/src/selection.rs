@@ -314,6 +314,39 @@ pub enum TrafficAttribution {
     /// The event arrived after its flow state was dropped.
     LateEvent,
 }
+/// Bounded traffic summary attached to a selection status.
+///
+/// Filled by the traffic ledger on the packet thread and projected into
+/// [`SelectionStatus`] by the control plane. Presentation only: the selector
+/// never reads it back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectionTraffic {
+    /// Per-rule measured summary.
+    pub domains: BTreeMap<RuleKey, DomainTraffic>,
+    /// Per-rule loss reasons, never mixed into the bytes.
+    pub losses: BTreeMap<RuleKey, BTreeMap<TrafficAttribution, u64>>,
+    /// Global loss reasons that belong to no rule.
+    pub global_losses: BTreeMap<TrafficAttribution, u64>,
+}
+
+impl SelectionTraffic {
+    /// Fills the presentation fields of a status snapshot.
+    ///
+    /// One-way projection: no decision field is touched and the selector
+    /// never reads the result back.
+    pub fn project(&self, status: &mut SelectionStatus) {
+        for selection in &mut status.domains {
+            let rule = match selection.ipv4 {
+                Some(ip) => RuleKey::ipv4(ip),
+                None => RuleKey::domain(selection.domain.clone()),
+            };
+            selection.traffic = self.domains.get(&rule).copied().unwrap_or_default();
+            selection.traffic_losses = self.losses.get(&rule).cloned().unwrap_or_default();
+        }
+        status.traffic_losses.clone_from(&self.global_losses);
+    }
+}
+
 /// Счётчики одной стратегии домена для status/doctor.
 ///
 /// Имена доменов в телеметрию не попадают: запись существует только внутри
@@ -399,6 +432,8 @@ pub struct SelectionRuntime {
     /// Селектор не является Send и живёт в packet thread; снимок позволяет
     /// writer'у сервиса забрать rank без доступа к самому селектору.
     rank: Mutex<RankSnapshot>,
+    /// Last traffic summary published by the packet thread.
+    traffic: Mutex<SelectionTraffic>,
 }
 
 impl SelectionRuntime {
@@ -409,6 +444,7 @@ impl SelectionRuntime {
             auto_switch: AtomicBool::new(false),
             published: Mutex::new(PublishedSelection::default()),
             rank: Mutex::new(RankSnapshot::default()),
+            traffic: Mutex::new(SelectionTraffic::default()),
         }
     }
 
@@ -439,6 +475,24 @@ impl SelectionRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .status
             .clone()
+    }
+
+    /// Publishes the traffic summary read from the packet thread.
+    ///
+    /// One-way presentation data: the selector never reads it back.
+    pub fn publish_traffic(&self, traffic: SelectionTraffic) {
+        *self
+            .traffic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = traffic;
+    }
+
+    /// Projects the last traffic summary into a status snapshot.
+    pub fn project_traffic(&self, status: &mut SelectionStatus) {
+        self.traffic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .project(status);
     }
 
     /// Возвращает последний опубликованный снимок ранга.
@@ -2020,10 +2074,13 @@ impl SelectorController {
     /// Возвращает снимок активных стратегий и причин смен.
     #[must_use]
     pub fn selection_status(&self) -> SelectionStatus {
-        self.selector
+        let mut status = self
+            .selector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .selection_status(self.runtime.auto_switch())
+            .selection_status(self.runtime.auto_switch());
+        self.runtime.project_traffic(&mut status);
+        status
     }
 
     /// Публикует снимок выбора, если generation изменилась или force=true.
@@ -2039,7 +2096,8 @@ impl SelectorController {
         if !force && !self.runtime.needs_publish(generation) {
             return;
         }
-        let status = selector.selection_status(self.runtime.auto_switch());
+        let mut status = selector.selection_status(self.runtime.auto_switch());
+        self.runtime.project_traffic(&mut status);
         let rank = RankSnapshot {
             captured_at: selector.last_now,
             entries: selector.rank_observations(),
@@ -2266,6 +2324,12 @@ impl Controller for SelectorController {
     }
 
     fn observe(&self, _event: &AuditEvent) {}
+
+    fn publish_traffic(&self, traffic: &crate::traffic::TrafficLedger) {
+        // Presentation-only one-way projection: nothing here touches the
+        // selector state, candidates or budget.
+        self.runtime.publish_traffic(traffic.selection_traffic());
+    }
 
     fn complete_flow(&mut self, flow: &FlowKey) {
         self.selector

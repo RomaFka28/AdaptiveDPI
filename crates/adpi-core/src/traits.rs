@@ -244,6 +244,13 @@ pub trait Controller {
     /// Принимает audit event, возникший при обработке потока.
     fn observe(&self, event: &AuditEvent);
 
+    /// Публикует traffic-сводку для control plane.
+    ///
+    /// Presentation-only односторонний хук: pipeline вызывает его на
+    /// maintenance-проходе после prune. Контроллер, принимающий решения, не
+    /// должен читать сводку обратно; default ничего не делает.
+    fn publish_traffic(&self, _traffic: &crate::traffic::TrafficLedger) {}
+
     /// Завершает pin потока после handshake.
     fn complete_flow(&mut self, _flow: &FlowKey) {}
 

@@ -1306,6 +1306,9 @@ where
         let _ = catch_unwind(AssertUnwindSafe(|| self.health.prune(now)));
         let _ = catch_unwind(AssertUnwindSafe(|| self.verdicts.prune(now)));
         let _ = catch_unwind(AssertUnwindSafe(|| self.traffic.prune(now)));
+        // One-way presentation snapshot for the control plane. It runs on the
+        // maintenance cadence, never per packet, and no decision reads it.
+        self.controller.publish_traffic(&self.traffic);
         // Поздние события публикуются разностью: prune не сбрасывает счётчик,
         // а метрика должна получить ровно приращение с прошлого прохода.
         let late = self.verdicts.late_events();

@@ -18,7 +18,7 @@ use std::time::Duration;
 use adpi_model::{FlowKey, StrategyId};
 
 use crate::rules::RuleKey;
-use crate::selection::{DomainTraffic, SelectionStatus, TrafficAttribution};
+use crate::selection::{DomainTraffic, SelectionStatus, SelectionTraffic, TrafficAttribution};
 
 /// TLS content type of a handshake record.
 const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 22;
@@ -483,51 +483,50 @@ impl TrafficLedger {
         }
     }
 
-    /// Projects the aggregate into the selection status.
+    /// Builds the bounded traffic summary for the control plane.
     ///
-    /// Presentation only: it fills the domain traffic summary, the matching
-    /// per-domain loss reasons and the global keyless reasons. No decision
-    /// field is touched, and selection or verdict code never reads the result
-    /// back.
-    pub fn project(&self, status: &mut SelectionStatus) {
-        for selection in &mut status.domains {
-            let mut summary = DomainTraffic::default();
-            let mut losses = BTreeMap::new();
-            for (key, cell) in &self.cells {
-                let matches = match selection.ipv4 {
-                    Some(ip) => key.rule == RuleKey::ipv4(ip),
-                    None => key.rule.as_domain() == Some(&selection.domain),
-                };
-                if !matches {
-                    continue;
-                }
-                summary.client_packets = summary
-                    .client_packets
-                    .saturating_add(cell.traffic.client_packets);
-                summary.client_bytes_after_hello = summary
-                    .client_bytes_after_hello
-                    .saturating_add(cell.traffic.client_bytes_after_hello);
-                summary.server_packets = summary
-                    .server_packets
-                    .saturating_add(cell.traffic.server_packets);
-                summary.server_bytes_after_hello = summary
-                    .server_bytes_after_hello
-                    .saturating_add(cell.traffic.server_bytes_after_hello);
-                summary.saturated |= cell.traffic.saturated;
-                if cell.traffic.is_attributed() {
-                    summary.mark_attributed();
-                }
+    /// Aggregation is per rule, so the summary has at most one entry per
+    /// configured or observed rule plus the global keyless reasons. Losses
+    /// stay separate from the measured bytes.
+    #[must_use]
+    pub fn selection_traffic(&self) -> SelectionTraffic {
+        let mut summary = SelectionTraffic {
+            global_losses: self.keyless_losses.clone(),
+            ..SelectionTraffic::default()
+        };
+        for (key, cell) in &self.cells {
+            let traffic = summary.domains.entry(key.rule.clone()).or_default();
+            traffic.client_packets = traffic
+                .client_packets
+                .saturating_add(cell.traffic.client_packets);
+            traffic.client_bytes_after_hello = traffic
+                .client_bytes_after_hello
+                .saturating_add(cell.traffic.client_bytes_after_hello);
+            traffic.server_packets = traffic
+                .server_packets
+                .saturating_add(cell.traffic.server_packets);
+            traffic.server_bytes_after_hello = traffic
+                .server_bytes_after_hello
+                .saturating_add(cell.traffic.server_bytes_after_hello);
+            traffic.saturated |= cell.traffic.saturated;
+            if cell.traffic.is_attributed() {
+                traffic.mark_attributed();
+            }
+            if !cell.losses.is_empty() {
+                let losses = summary.losses.entry(key.rule.clone()).or_default();
                 for (reason, count) in &cell.losses {
                     let entry = losses.entry(*reason).or_insert(0u64);
                     *entry = entry.saturating_add(*count);
                 }
             }
-            selection.traffic = summary;
-            selection.traffic_losses = losses;
         }
-        status.traffic_losses = self.keyless_losses.clone();
+        summary
     }
 
+    /// Projects the aggregate into the selection status.
+    pub fn project(&self, status: &mut SelectionStatus) {
+        self.selection_traffic().project(status);
+    }
     /// Adds a reason tally that belongs to no cell.
     fn note_keyless(&mut self, reason: TrafficAttribution, count: u64) {
         let entry = self.keyless_losses.entry(reason).or_insert(0);

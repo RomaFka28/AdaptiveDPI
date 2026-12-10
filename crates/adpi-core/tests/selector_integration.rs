@@ -907,6 +907,58 @@ fn inbound_with_ttl(
 }
 
 #[test]
+fn prune_publishes_the_traffic_summary_into_the_selection_status() {
+    let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
+    let client = 48_000_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let syn = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 10, 0x02, &[]),
+        client,
+    );
+    let hello_packet = with_source_port(
+        generate::tcp_packet(generate::HTTPS_PORT, 11, 0x18, &hello),
+        client,
+    );
+    let clock = SharedClock::new();
+    let mut pipeline = Pipeline::new(
+        config(),
+        FakePacketSource::new([
+            syn,
+            hello_packet,
+            inbound_server_hello(client),
+            inbound_on(client, 1_100, TCP_FLAG_PSH | TCP_FLAG_ACK, &[0x17; 500]),
+        ]),
+        FakePacketSink::new(),
+        clock.clone(),
+        FakeMetrics::new(),
+        InMemoryResolver::new(),
+    )
+    .with_controller(SelectorController::new(
+        SelectionPolicy::default(),
+        candidates(&domain, &["split"]),
+    ));
+    while pipeline.run_next().unwrap() != PipelineStep::Shutdown {}
+    // The idle bound flushes the staged counters into the published summary.
+    clock.advance_ms(130_000);
+    pipeline.prune_pending_handshakes();
+
+    let status = pipeline.controller().selection_status();
+    let selection = status
+        .domains
+        .iter()
+        .find(|entry| entry.domain == domain)
+        .expect("domain in selection status");
+    assert_eq!(
+        selection.traffic.server_bytes_after_hello, 500,
+        "the packet thread publishes its traffic summary"
+    );
+    assert!(
+        selection.traffic.attribution.is_some(),
+        "a projected summary carries its attribution"
+    );
+}
+
+#[test]
 fn auto_switch_is_off_until_explicitly_enabled() {
     let domain = DomainName::parse(generate::ALLOWED_HOST).unwrap();
     let flow = flow_of(&generate::http_get(generate::ALLOWED_HOST, 1));
