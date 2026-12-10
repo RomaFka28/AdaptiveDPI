@@ -2422,9 +2422,15 @@ where
                             let staged =
                                 self.traffic.on_server_payload(flow, payload_bytes, started);
                             if !staged {
-                                // No staging is a late event, never silence:
-                                // the reason survives the 600 s hello window.
-                                self.traffic.on_loss(TrafficAttribution::LateEvent);
+                                // No staging is never silence, and the reason
+                                // distinguishes ordinary unclassified traffic
+                                // from a late event of a flow that was known.
+                                let reason = if self.verdicts.is_recent_hello(&flow, started) {
+                                    TrafficAttribution::LateEvent
+                                } else {
+                                    TrafficAttribution::Unclassified
+                                };
+                                self.traffic.on_loss(reason);
                             }
                         }
                         // Поток без Hello (порт 80, IP-правило, старт службы

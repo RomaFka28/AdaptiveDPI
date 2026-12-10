@@ -6127,6 +6127,32 @@ fn a_half_closed_flow_keeps_attributing_the_response() {
 }
 
 #[test]
+fn direct_tls_traffic_is_unclassified_not_late() {
+    let client = 47_111_u16;
+    let mut pipeline = verdict_pipeline(
+        [
+            inbound_on(client, 70, 0x12, &[], 59),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 400), 59),
+        ],
+        FakeClock::new(),
+        FakeMetrics::new(),
+    );
+    drain(&mut pipeline);
+
+    let losses = pipeline.traffic().keyless_losses();
+    assert_eq!(
+        losses.get(&adpi_core::selection::TrafficAttribution::Unclassified),
+        Some(&2),
+        "unmatched TLS traffic is unclassified, not a late event"
+    );
+    assert_eq!(
+        losses.get(&adpi_core::selection::TrafficAttribution::LateEvent),
+        None
+    );
+}
+
+#[test]
 fn a_segmented_client_hello_is_not_a_late_event() {
     let client = 47_110_u16;
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
@@ -6155,7 +6181,7 @@ fn a_segmented_client_hello_is_not_a_late_event() {
 }
 
 #[test]
-fn bytes_after_the_hello_window_are_a_late_reason_not_silence() {
+fn bytes_after_the_hello_window_keep_a_reason() {
     let clock = FakeClock::new();
     let client = 47_109_u16;
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
@@ -6184,9 +6210,9 @@ fn bytes_after_the_hello_window_are_a_late_reason_not_silence() {
         pipeline
             .traffic()
             .keyless_losses()
-            .get(&adpi_core::selection::TrafficAttribution::LateEvent),
+            .get(&adpi_core::selection::TrafficAttribution::Unclassified),
         Some(&1),
-        "late bytes keep a reason after the hello window"
+        "after the hello window the flow is unclassified, never silent"
     );
 }
 
