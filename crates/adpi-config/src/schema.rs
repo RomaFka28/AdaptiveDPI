@@ -32,7 +32,7 @@ pub const STRATEGIES_FILE: &str = "strategies.toml";
 pub const MVP_TCP_PORTS: [u16; 2] = [80, 443];
 
 /// Service-wide configuration loaded from service.toml.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     /// Schema version of this document.
@@ -72,9 +72,36 @@ pub struct ServiceConfig {
     /// without this section keeps parsing and keeps the feature disabled.
     #[serde(default, skip_serializing)]
     pub learning: LearningConfig,
+    /// Provenance of the resolved passive-failover switch, captured by
+    /// `resolve_learning` before the [learning] section is normalised away.
+    ///
+    /// It is never persisted: snapshots stay byte-compatible and an older
+    /// snapshot without the field still loads (the field then re-derives
+    /// from the legacy [limits] key). A snapshot-loaded bundle therefore
+    /// reports a [learning] kill switch as the [limits] source.
+    #[serde(default, skip)]
+    pub learning_provenance: Option<LearningProvenance>,
     /// Circuit breaker thresholds.
     #[serde(default)]
     pub breaker: BreakerConfig,
+}
+
+impl PartialEq for ServiceConfig {
+    fn eq(&self, other: &Self) -> bool {
+        // `learning_provenance` is deliberately excluded: it is never
+        // persisted, and the snapshot-derived provenance (limits/default)
+        // must compare equal to the source-derived one (learning) so that
+        // re-applying an unchanged configuration stays a no-op.
+        self.version == other.version
+            && self.filter == other.filter
+            && self.quic == other.quic
+            && self.voice == other.voice
+            && self.dns_pin == other.dns_pin
+            && self.queue == other.queue
+            && self.limits == other.limits
+            && self.learning == other.learning
+            && self.breaker == other.breaker
+    }
 }
 
 impl Default for ServiceConfig {
@@ -88,6 +115,7 @@ impl Default for ServiceConfig {
             queue: QueueConfig::default(),
             limits: LimitsConfig::default(),
             learning: LearningConfig::default(),
+            learning_provenance: None,
             breaker: BreakerConfig::default(),
         }
     }
@@ -536,13 +564,106 @@ impl Default for LearningConfig {
     }
 }
 
+/// Provenance of the effective passive-failover switch.
+///
+/// Captured from the raw [learning] and [limits] values before
+/// `ServiceConfig::resolve_learning` normalises them, because the
+/// normalised state (learning off, limits set to false) no longer says
+/// which section turned the feature off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LearningProvenance {
+    /// Raw [learning] passive_failover value before normalisation.
+    pub learning_value: bool,
+    /// Raw [limits] passive_failover value before normalisation, if present.
+    pub limits_value: Option<bool>,
+    /// Effective switch after the documented priority is applied.
+    pub effective: bool,
+    /// Section that decided the outcome: "limits", "learning" or "default".
+    pub source_section: &'static str,
+}
+
+impl Default for LearningProvenance {
+    fn default() -> Self {
+        Self::from_raw(default_learning_passive_failover(), None)
+    }
+}
+
+impl LearningProvenance {
+    /// Computes provenance from the raw section values.
+    ///
+    /// An explicit [limits] false is a kill switch and always wins;
+    /// otherwise [learning] decides, and the feature is on by default.
+    /// An explicit [learning] true is indistinguishable from the absent
+    /// section (the raw field is a plain bool), so it reports "default".
+    #[must_use]
+    pub fn from_raw(learning_value: bool, limits_value: Option<bool>) -> Self {
+        let (effective, source_section) = if limits_value == Some(false) {
+            (false, "limits")
+        } else if !learning_value {
+            (false, "learning")
+        } else {
+            (true, "default")
+        };
+        Self {
+            learning_value,
+            limits_value,
+            effective,
+            source_section,
+        }
+    }
+
+    /// Returns the effective passive-failover switch.
+    #[must_use]
+    pub const fn effective_passive_failover(&self) -> bool {
+        self.effective
+    }
+}
+
 impl ServiceConfig {
+    /// Returns the captured passive-failover provenance.
+    ///
+    /// Falls back to computing it from the current raw values when
+    /// `resolve_learning` was never called (a manually assembled config).
+    #[must_use]
+    pub fn effective_learning_provenance(&self) -> LearningProvenance {
+        self.learning_provenance.unwrap_or_else(|| {
+            LearningProvenance::from_raw(
+                self.learning.passive_failover,
+                self.limits.passive_failover,
+            )
+        })
+    }
+
     /// Resolves the input-only [learning] section against the legacy switch.
     ///
     /// An explicit legacy false is a kill switch that always wins; otherwise
     /// [learning] decides. Normalizing at load keeps a snapshot and its source
     /// documents equal, so re-applying the same configuration is a no-op.
+    ///
+    /// Provenance is captured before normalisation. Load, config apply
+    /// and the store resolve in sequence against the already normalised
+    /// values, so re-resolving that state keeps the capture instead of
+    /// losing the deciding section; a value mutated after resolving is
+    /// recaptured on the next call.
     pub fn resolve_learning(&mut self) {
+        let already_captured = self.learning_provenance.is_some_and(|provenance| {
+            // The captured raw values normalise to learning=false plus
+            // limits=false when off, and stay unchanged when on. Only a
+            // current state matching that outcome is a re-resolve of the
+            // same capture; anything else was mutated after resolving.
+            let normalized = if provenance.effective {
+                (provenance.learning_value, provenance.limits_value)
+            } else {
+                (false, Some(false))
+            };
+            normalized == (self.learning.passive_failover, self.limits.passive_failover)
+        });
+        if !already_captured {
+            self.learning_provenance = Some(LearningProvenance::from_raw(
+                self.learning.passive_failover,
+                self.limits.passive_failover,
+            ));
+        }
         if self.limits.passive_failover == Some(false) || !self.learning.passive_failover {
             self.learning.passive_failover = false;
             // The [learning] section is input-only, so a kill switch must be

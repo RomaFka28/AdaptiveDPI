@@ -230,6 +230,12 @@ impl FileConfigStore {
         ))
     }
 
+    /// Returns the configuration directory backing this store.
+    #[must_use]
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     /// Validates and persists a candidate while the caller holds the lock.
     fn activate(
         &self,
@@ -243,6 +249,12 @@ impl FileConfigStore {
         let applied_at_ms = self.clock.wall_clock_ms();
 
         if active.bundle.as_ref() == &candidate {
+            // Equality excludes the never-persisted learning provenance, so
+            // a snapshot-loaded bundle can compare equal to a source-loaded
+            // candidate while reporting a different passive-failover source.
+            // Refresh the in-memory bundle so status reports the applied
+            // source: no version bump and no snapshot rewrite.
+            active.bundle = Arc::new(candidate);
             return Ok(ReloadReport {
                 old_version: active.version,
                 new_version: active.version,

@@ -204,6 +204,66 @@ fn open_loads_sources_at_initial_version() {
 }
 
 #[test]
+fn learning_provenance_survives_store_load_reload_and_apply() {
+    let dir = TestDir::new("learning-provenance");
+    let service = SERVICE
+        .replace(
+            "auto_switch = false",
+            "auto_switch = false\npassive_failover = true",
+        )
+        .to_owned()
+        + "\n[learning]\npassive_failover = false\n";
+    fs::write(dir.path().join("service.toml"), &service).expect("write service.toml");
+    fs::write(dir.path().join("domains.toml"), DOMAINS).expect("write domains.toml");
+    fs::write(dir.path().join("strategies.toml"), STRATEGIES).expect("write strategies.toml");
+
+    let store = FileConfigStore::open(dir.path(), fake_clock()).expect("store opens sources");
+    let provenance = store.current().service.effective_learning_provenance();
+    assert_eq!(provenance.source_section, "learning");
+    assert!(!provenance.effective);
+    assert_eq!(provenance.limits_value, Some(true));
+
+    let edited = service.replace(
+        "max_switches_per_domain_per_hour = 6",
+        "max_switches_per_domain_per_hour = 5",
+    );
+    fs::write(dir.path().join("service.toml"), &edited).expect("rewrite service.toml");
+    let report = store.reload_from_sources().expect("source edit reloads");
+    assert_eq!(report.new_version, ConfigVersion::new(2));
+    assert_eq!(
+        store
+            .current()
+            .service
+            .effective_learning_provenance()
+            .source_section,
+        "learning"
+    );
+    drop(store);
+
+    // The snapshot carries only the encoded legacy off, so a reopened
+    // store re-derives the source as limits; reloading the unchanged
+    // sources is a no-op version-wise but restores the learning source.
+    let reopened = FileConfigStore::open(dir.path(), fake_clock()).expect("store reopens snapshot");
+    assert_eq!(
+        reopened
+            .current()
+            .service
+            .effective_learning_provenance()
+            .source_section,
+        "limits"
+    );
+    let report = reopened
+        .reload_from_sources()
+        .expect("unchanged sources reload");
+    assert_eq!(report.old_version, ConfigVersion::new(2));
+    assert_eq!(report.new_version, ConfigVersion::new(2));
+    let provenance = reopened.current().service.effective_learning_provenance();
+    assert_eq!(provenance.source_section, "learning");
+    assert!(!provenance.effective);
+    assert_eq!(provenance.limits_value, Some(true));
+}
+
+#[test]
 fn invalid_candidate_never_activates() {
     let dir = TestDir::new("invalid");
     let store = open(&dir);

@@ -2009,6 +2009,28 @@ impl ServiceApp {
         }
     }
 
+    fn learning_status_json(&self) -> Value {
+        match &self.config_store {
+            Some(store) => {
+                let provenance = store.current().service.effective_learning_provenance();
+                json!({
+                    "passive_failover": provenance.effective_passive_failover(),
+                    "source": provenance.source_section,
+                    "learning_value": provenance.learning_value,
+                    "limits_value": provenance.limits_value,
+                    "fingerprint": crate::learned::fingerprint_for_directory(store.directory()),
+                })
+            }
+            None => json!({
+                "passive_failover": true,
+                "source": "default",
+                "learning_value": true,
+                "limits_value": null,
+                "fingerprint": null,
+            }),
+        }
+    }
+
     fn status_json(&self) -> Value {
         let paused;
         let state = {
@@ -2042,6 +2064,7 @@ impl ServiceApp {
             "skipped_rules_truncated": skipped_rules.truncated,
             "rule_counts": rule_counts_json(report.rule_counts),
             "selection": report.selection.as_ref().map(SelectionView::to_json),
+            "learning": self.learning_status_json(),
             "metrics": {
                 "scope": scope,
                 "driver_composition": driver_composition,
@@ -2735,6 +2758,29 @@ strategy_candidates = ["tls_split"]
             FileConfigStore::open(directory, Arc::new(SystemClock::new()))
                 .expect("open valid configuration store"),
         )
+    }
+
+    #[test]
+    fn status_json_reports_learning_provenance_and_fingerprint() {
+        let temp = TestConfigDir::new("learning-status");
+        let sources = temp.sources("store", TEST_DOMAINS);
+        fs::write(
+            sources.join("service.toml"),
+            "version = 1\n\n[limits]\nstart_mode = \"demand\"\nauto_switch = false\npassive_failover = true\nmax_switches_per_domain_per_hour = 6\nmin_dwell_seconds = 60\nhandshake_budget_micros = 5000\n\n[limits.updates]\nmode = \"automatic\"\nsource = \"github_releases\"\n\n[learning]\npassive_failover = false\n",
+        )
+        .expect("write learning service config");
+        let app = ServiceApp::new(None).with_config_store(open_store(&sources));
+
+        let status = app.status_json();
+
+        assert_eq!(status["learning"]["passive_failover"], false);
+        assert_eq!(status["learning"]["source"], "learning");
+        assert_eq!(status["learning"]["learning_value"], false);
+        assert_eq!(status["learning"]["limits_value"], true);
+        assert_eq!(
+            status["learning"]["fingerprint"].as_u64(),
+            Some(crate::learned::fingerprint_for_directory(&sources))
+        );
     }
 
     #[test]

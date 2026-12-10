@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use adpi_config::{
     migrate_service_toml, quic_capture_enabled, validate_bundle, ConfigBundle, ConfigError,
-    ConfigWarning, RuleAction, StartMode, UpdateMode, UpdateSource, ValidationCode,
-    ValidationError, DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS, DNS_PIN_MIN_REFRESH_SECONDS,
-    SCHEMA_VERSION,
+    ConfigWarning, LearningProvenance, RuleAction, StartMode, UpdateMode, UpdateSource,
+    ValidationCode, ValidationError, DNS_PIN_MAX_HOSTS, DNS_PIN_MAX_REFRESH_SECONDS,
+    DNS_PIN_MIN_REFRESH_SECONDS, SCHEMA_VERSION,
 };
 use adpi_model::DomainName;
 
@@ -989,6 +989,104 @@ fn a_learning_only_kill_switch_is_normalized_when_parsing_sources() {
         "parsing encodes the kill switch into the legacy key"
     );
 }
+#[test]
+fn learning_provenance_reports_learning_when_learning_turns_off() {
+    let service = SERVICE
+        .replace(
+            "auto_switch = false",
+            "auto_switch = false\npassive_failover = true",
+        )
+        .to_owned()
+        + "\n[learning]\npassive_failover = false\n";
+    let bundle = bundle_with_service(&service);
+
+    let provenance = bundle.service.effective_learning_provenance();
+    assert_eq!(provenance.source_section, "learning");
+    assert!(
+        !provenance.effective,
+        "learning off stays off over limits on"
+    );
+    assert!(!provenance.learning_value);
+    assert_eq!(provenance.limits_value, Some(true));
+    assert_eq!(bundle.service.learning_provenance, Some(provenance));
+}
+
+#[test]
+fn learning_provenance_reports_limits_kill_switch_over_learning_on() {
+    let service = SERVICE
+        .replace(
+            "auto_switch = false",
+            "auto_switch = false\npassive_failover = false",
+        )
+        .to_owned()
+        + "\n[learning]\npassive_failover = true\n";
+    let bundle = bundle_with_service(&service);
+
+    let provenance = bundle.service.effective_learning_provenance();
+    assert_eq!(provenance.source_section, "limits");
+    assert!(!provenance.effective, "the limits kill switch always wins");
+    assert!(provenance.learning_value);
+    assert_eq!(provenance.limits_value, Some(false));
+}
+
+#[test]
+fn learning_provenance_defaults_to_on() {
+    let bundle = valid_bundle();
+    let provenance = bundle.service.effective_learning_provenance();
+    assert_eq!(provenance.source_section, "default");
+    assert!(provenance.effective);
+    assert!(provenance.learning_value);
+    assert_eq!(provenance.limits_value, None);
+    assert_eq!(provenance, LearningProvenance::default());
+    assert_eq!(
+        adpi_config::ServiceConfig::default().effective_learning_provenance(),
+        LearningProvenance::default()
+    );
+}
+
+#[test]
+fn learning_provenance_survives_repeated_resolve_and_old_snapshots_still_load() {
+    let mut config = adpi_config::ServiceConfig::default();
+    config.learning.passive_failover = false;
+    config.limits.passive_failover = Some(true);
+    config.resolve_learning();
+    // Load, config apply and the store resolve in sequence; recapturing
+    // the normalised values would lose the learning source.
+    config.resolve_learning();
+    let provenance = config.effective_learning_provenance();
+    assert_eq!(provenance.source_section, "learning");
+    assert!(!provenance.effective);
+    assert_eq!(provenance.limits_value, Some(true));
+
+    // Snapshots stay byte-compatible: no provenance key is written, so a
+    // snapshot without the field (written by an older build) still loads.
+    let text = toml::to_string(&config).expect("service serializes");
+    assert!(!text.contains("learning_provenance"), "{text}");
+    assert!(!text.contains("learning_value"), "{text}");
+    assert!(!text.contains("[learning]"), "{text}");
+    let mut parsed: adpi_config::ServiceConfig =
+        toml::from_str(&text).expect("snapshot without the field loads");
+    parsed.resolve_learning();
+    assert!(!parsed.learning.passive_failover);
+    assert_eq!(parsed.limits.passive_failover, Some(false));
+    // The snapshot cannot carry the source: the encoded kill switch
+    // re-derives as the limits source, with the effective value intact.
+    assert_eq!(
+        parsed.effective_learning_provenance().source_section,
+        "limits"
+    );
+    assert_eq!(parsed, config, "provenance must not affect bundle equality");
+
+    // A clone mutated after resolving recaptures instead of keeping the
+    // stale source: limits is still the encoded kill switch here.
+    let mut mutated = config.clone();
+    mutated.learning.passive_failover = true;
+    mutated.resolve_learning();
+    let mutated = mutated.effective_learning_provenance();
+    assert_eq!(mutated.source_section, "limits");
+    assert!(mutated.learning_value);
+}
+
 #[test]
 fn passive_failover_timeout_is_bounded() {
     for (value, accepted) in [(0_u32, false), (1, true), (120, true), (121, false)] {
