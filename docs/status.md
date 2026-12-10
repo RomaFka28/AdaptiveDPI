@@ -53,7 +53,8 @@ data root, hosts, `sc qc`, `manifest.sha256` на 26 файлов). `live/restor
 **B5.** `live/agent/request_gate.ps1`: one-shot по SHA-256, TTL 10 мин, done-маркеры в защищённом
 `inbox/`, очередь только для локальных read-only действий, `apply` идемпотентен. ACL на `inbox`
 применяется при следующем elevated-старте агента; **перед первым `apply` из inbox проверить
-`icacls` , что DACL действительно SYSTEM+Administrators** (start и apply приходят одним запуском).
+`icacls`, что в DACL нет inherited/user-writable ACE, а есть только SYSTEM+Administrators**
+(start и apply приходят одним запуском).
 Агент сейчас не запущен, pending-запросов нет.
 
 **Окружение.** Доступны Muse и Beam; Hy4 отключён, DeepSeek упёрся в лимит, SubQ гео-недоступен.
