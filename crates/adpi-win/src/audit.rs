@@ -793,6 +793,12 @@ impl<C: Controller, L: LogSink, E: EventLogSink> Controller for AuditController<
         self.inner.passive_timeout_active()
     }
 
+    fn publish_traffic(&self, traffic: &adpi_core::traffic::TrafficLedger) {
+        // Production wraps the selector in this audit proxy: not forwarding
+        // would leave the control-plane traffic summary permanently empty.
+        self.inner.publish_traffic(traffic);
+    }
+
     fn observe(&self, event: &AuditEvent) {
         // Fail-open: сбой аудита не останавливает обработку трафика, но
         // учитывается счётчиком, а не проглатывается молча.
@@ -934,6 +940,40 @@ mod tests {
         assert!(
             !controller.passive_timeout_active(),
             "the production wrapper must not mask the adaptive gate"
+        );
+    }
+
+    #[test]
+    fn the_audit_wrapper_forwards_traffic_publication() {
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Recorder {
+            published: Cell<usize>,
+        }
+
+        impl Controller for Recorder {
+            fn decide(&self, _flow: &FlowKey, _domain: Option<&DomainName>) -> Decision {
+                Decision::Direct
+            }
+
+            fn observe(&self, _event: &AuditEvent) {}
+
+            fn publish_traffic(&self, _traffic: &adpi_core::traffic::TrafficLedger) {
+                self.published.set(self.published.get() + 1);
+            }
+        }
+
+        let controller = AuditController::new(
+            Recorder::default(),
+            MemoryLog::default(),
+            MemoryEventLog::default(),
+        );
+        controller.publish_traffic(&adpi_core::traffic::TrafficLedger::new(1));
+        assert_eq!(
+            controller.inner().published.get(),
+            1,
+            "the production wrapper must forward the traffic snapshot"
         );
     }
 
