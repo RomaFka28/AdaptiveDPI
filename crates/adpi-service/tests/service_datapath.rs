@@ -346,6 +346,7 @@ fn auto_switch_is_gated_by_an_attached_selector_and_surfaces_in_status_and_docto
             would_switch: None,
             strategies: Vec::new(),
             strategies_truncated: false,
+            traffic: None,
         }],
     );
 
@@ -883,6 +884,7 @@ fn selection_payload_is_bounded_near_and_over_the_ipc_frame_limit() {
                     })
                     .collect(),
                 strategies_truncated: true,
+                traffic: None,
             })
             .collect::<Vec<_>>();
         *control

@@ -314,6 +314,22 @@ pub enum TrafficAttribution {
     /// The event arrived after its flow state was dropped.
     LateEvent,
 }
+
+impl TrafficAttribution {
+    /// Stable machine label used by status and the export.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Attributed => "attributed",
+            Self::NoHello => "no_hello",
+            Self::Unclassified => "unclassified",
+            Self::Evicted => "evicted",
+            Self::IdleGap => "idle_gap",
+            Self::Ipv6 => "ipv6",
+            Self::LateEvent => "late_event",
+        }
+    }
+}
 /// Bounded traffic summary attached to a selection status.
 ///
 /// Filled by the traffic ledger on the packet thread and projected into

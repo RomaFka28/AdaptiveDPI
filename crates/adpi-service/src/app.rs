@@ -307,6 +307,17 @@ impl DataPathStatus for DataPathControl {
                         })
                         .collect(),
                     strategies_truncated: domain.strategies_truncated,
+                    traffic: domain
+                        .traffic
+                        .attribution
+                        .map(|attribution| DomainTrafficView {
+                            attribution: attribution.label().to_owned(),
+                            client_packets: domain.traffic.client_packets,
+                            client_bytes_after_hello: domain.traffic.client_bytes_after_hello,
+                            server_packets: domain.traffic.server_packets,
+                            server_bytes_after_hello: domain.traffic.server_bytes_after_hello,
+                            saturated: domain.traffic.saturated,
+                        }),
                 })
                 .collect(),
         ))
@@ -878,6 +889,25 @@ pub struct DomainSelectionView {
     pub strategies: Vec<StrategySelectionView>,
     /// True when the per-domain strategy list was truncated.
     pub strategies_truncated: bool,
+    /// Post-hello traffic summary, when the packet thread observed any.
+    pub traffic: Option<DomainTrafficView>,
+}
+
+/// One domain's measured post-hello traffic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainTrafficView {
+    /// "attributed" or the reason why the counters are unknown.
+    pub attribution: String,
+    /// Outbound data packets after the ServerHello.
+    pub client_packets: u64,
+    /// Outbound payload bytes after the ServerHello.
+    pub client_bytes_after_hello: u64,
+    /// Inbound data packets after the ServerHello.
+    pub server_packets: u64,
+    /// Inbound payload bytes after the ServerHello.
+    pub server_bytes_after_hello: u64,
+    /// True when a counter was clamped at u64::MAX.
+    pub saturated: bool,
 }
 
 /// Shadow projection of a switch that would have been applied.
@@ -967,6 +997,10 @@ impl SelectionView {
                     .iter()
                     .map(|entry| entry.strategy.len() + 64)
                     .sum::<usize>()
+                + domain
+                    .traffic
+                    .as_ref()
+                    .map_or(0, |traffic| traffic.attribution.len() + 64)
                 + 96;
             if kept.len() >= SELECTION_STATUS_MAX_DOMAINS
                 || used.saturating_add(cost) > SELECTION_STATUS_MAX_BYTES
@@ -1024,6 +1058,14 @@ impl SelectionView {
                         }))
                         .collect::<Vec<_>>(),
                     "strategies_truncated": domain.strategies_truncated,
+                    "traffic": domain.traffic.as_ref().map(|traffic| json!({
+                        "attribution": traffic.attribution,
+                        "client_packets": traffic.client_packets,
+                        "client_bytes_after_hello": traffic.client_bytes_after_hello,
+                        "server_packets": traffic.server_packets,
+                        "server_bytes_after_hello": traffic.server_bytes_after_hello,
+                        "saturated": traffic.saturated,
+                    })),
                 }))
                 .collect::<Vec<_>>(),
             "total_domains": self.total_domains,
@@ -2632,6 +2674,7 @@ mod tests {
                 would_switch: None,
                 strategies: Vec::new(),
                 strategies_truncated: false,
+                traffic: None,
             }],
         )
         .summary_json();
@@ -2674,6 +2717,7 @@ mod tests {
                     ttfb_micros: Some(12_500),
                 }],
                 strategies_truncated: true,
+                traffic: None,
             }],
         );
         let value = view.to_json();
