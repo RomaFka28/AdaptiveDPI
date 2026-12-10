@@ -88,6 +88,18 @@ struct FlowTraffic {
     server_fin: bool,
 }
 
+/// Outcome of one outbound payload for the traffic staging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientTraffic {
+    /// The flow is staged; counters were updated or the payload is still
+    /// before the ServerHello boundary.
+    Staged,
+    /// The payload is a ClientHello record or its tail: never traffic.
+    Hello,
+    /// The flow is no longer staged; the caller reports a loss reason.
+    Missing,
+}
+
 /// Measured traffic of one key plus the reasons bytes were lost.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrafficCell {
@@ -146,6 +158,10 @@ pub struct TrafficLedger {
     flows: HashMap<FlowKey, FlowTraffic>,
     flow_capacity: usize,
     idle: Duration,
+    /// Aggregate cells evicted by the capacity bound.
+    cell_evictions: u64,
+    /// Staged flows evicted by the staging bound.
+    staging_evictions: u64,
 }
 
 impl TrafficLedger {
@@ -166,6 +182,8 @@ impl TrafficLedger {
             flows: HashMap::new(),
             flow_capacity,
             idle,
+            cell_evictions: 0,
+            staging_evictions: 0,
         }
     }
 
@@ -196,6 +214,7 @@ impl TrafficLedger {
                 self.cells.remove(&oldest);
                 // An evicted cell is not a silent loss: the reason is global
                 // because the cell identity is gone.
+                self.cell_evictions = self.cell_evictions.saturating_add(1);
                 self.note_keyless(TrafficAttribution::Evicted, 1);
             }
         }
@@ -229,6 +248,20 @@ impl TrafficLedger {
         &self.keyless_losses
     }
 
+    /// Aggregate cells evicted by the capacity bound.
+    ///
+    /// Separate from [`Self::staging_evictions`]: they are different events.
+    #[must_use]
+    pub const fn cell_evictions(&self) -> u64 {
+        self.cell_evictions
+    }
+
+    /// Staged flows evicted by the staging bound.
+    #[must_use]
+    pub const fn staging_evictions(&self) -> u64 {
+        self.staging_evictions
+    }
+
     /// Stages a flow under the identity it was classified with.
     ///
     /// The identity is cloned exactly once per flow, here; a repeated hello
@@ -256,6 +289,7 @@ impl TrafficLedger {
                 .map(|(flow, _)| *flow)
             {
                 if let Some(previous) = self.flows.remove(&oldest) {
+                    self.staging_evictions = self.staging_evictions.saturating_add(1);
                     self.flush_flow(previous, Some(TrafficAttribution::Evicted));
                 }
             }
@@ -343,13 +377,22 @@ impl TrafficLedger {
     /// spans segments is consumed before counting. Injected fake/split copies
     /// never reach this method: the packet path feeds it captured packets
     /// only.
-    pub fn on_client_payload(&mut self, flow: FlowKey, payload: &[u8], now: Duration) -> bool {
+    pub fn on_client_payload(
+        &mut self,
+        flow: FlowKey,
+        payload: &[u8],
+        now: Duration,
+    ) -> ClientTraffic {
         let Some(pending) = self.flows.get_mut(&flow) else {
-            return false;
+            return if client_hello_record_total(payload).is_some() {
+                ClientTraffic::Hello
+            } else {
+                ClientTraffic::Missing
+            };
         };
         pending.last_seen = now;
         if !pending.server_hello || pending.hello_tail > 0 {
-            return true;
+            return ClientTraffic::Staged;
         }
         let mut bytes = payload.len();
         if pending.client_hello_tail > 0 {
@@ -363,14 +406,14 @@ impl TrafficLedger {
             if total >= payload.len() {
                 pending.client_hello_tail =
                     u64::try_from(total - payload.len()).unwrap_or(u64::MAX);
-                return true;
+                return ClientTraffic::Hello;
             }
             bytes = payload.len() - total;
         }
         if bytes > 0 {
             pending.traffic.attribute_client(bytes);
         }
-        true
+        ClientTraffic::Staged
     }
 
     /// Records a reason for bytes that could not be attributed.
@@ -451,6 +494,7 @@ impl TrafficLedger {
         let FlowTraffic {
             key,
             server_hello,
+            hello_tail,
             traffic,
             mut losses,
             ..
@@ -459,7 +503,10 @@ impl TrafficLedger {
         if server_hello {
             traffic.mark_attributed();
         }
-        let reason = reason.or(if server_hello {
+        // An incomplete ServerHello record leaves the boundary unproven, so
+        // the flow says NoHello instead of silently reporting a zero.
+        let incomplete_hello = server_hello && hello_tail > 0;
+        let reason = reason.or(if server_hello && !incomplete_hello {
             None
         } else {
             Some(TrafficAttribution::NoHello)
@@ -501,10 +548,11 @@ impl TrafficLedger {
                 self.cells.remove(&oldest);
                 // The cell identity is gone, so the reason is global; it is
                 // never assigned to another domain.
+                self.cell_evictions = self.cell_evictions.saturating_add(1);
                 self.note_keyless(TrafficAttribution::Evicted, 1);
             }
         }
-        self.sequence += 1;
+        self.sequence = self.sequence.saturating_add(1);
         let sequence = self.sequence;
         let cell = self.cells.entry(key).or_default();
         cell.observe(traffic, None);
@@ -748,6 +796,94 @@ mod tests {
                 .server_bytes_after_hello,
             100,
             "the hello tail is consumed once"
+        );
+    }
+
+    #[test]
+    fn an_incomplete_server_hello_is_not_a_silent_zero() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_018);
+        hello(&mut ledger, f, "a");
+        // The record is 9 bytes but only 5 arrived and the flow ends.
+        ledger.on_server_hello(f, 5, 9, Duration::from_millis(1));
+        ledger.flush();
+        let cell = ledger.get(&key("a")).expect("cell");
+        assert_eq!(
+            cell.losses.get(&TrafficAttribution::NoHello),
+            Some(&1),
+            "an unproven boundary is a reason, not a zero"
+        );
+    }
+
+    #[test]
+    fn evictions_are_counted_per_level() {
+        let mut cells = TrafficLedger::new(1);
+        cells.observe(key("a"), measured(1, 0), None);
+        cells.observe(key("b"), measured(1, 0), None);
+        assert_eq!(cells.cell_evictions(), 1);
+        assert_eq!(cells.staging_evictions(), 0);
+
+        let mut staging = TrafficLedger::with_flow_limits(8, 1, DEFAULT_TRAFFIC_IDLE);
+        hello(&mut staging, flow(40_019), "a");
+        hello(&mut staging, flow(40_020), "b");
+        assert_eq!(staging.staging_evictions(), 1);
+        assert_eq!(staging.cell_evictions(), 0);
+    }
+
+    #[test]
+    fn a_half_closed_flow_keeps_attributing_the_response() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_021);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 9, 9, Duration::from_millis(1));
+        ledger.on_fin(f, false, Duration::from_millis(2));
+        ledger.on_server_payload(f, 500, Duration::from_millis(3));
+        ledger.on_fin(f, true, Duration::from_millis(4));
+        assert_eq!(
+            ledger
+                .get(&key("a"))
+                .expect("cell")
+                .traffic
+                .server_bytes_after_hello,
+            500,
+            "the first FIN must not flush the still-open direction"
+        );
+    }
+
+    #[test]
+    fn a_prune_before_the_idle_boundary_keeps_the_flow_staged() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_022);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 9, 9, Duration::ZERO);
+        ledger.on_server_payload(f, 100, Duration::from_millis(1));
+        ledger.prune(Duration::from_secs(1));
+        assert!(
+            ledger.get(&key("a")).is_none(),
+            "a prune before the idle bound is not a flush"
+        );
+        ledger.on_server_payload(f, 200, Duration::from_millis(2));
+        ledger.flush();
+        let cell = ledger.get(&key("a")).expect("cell");
+        assert_eq!(cell.traffic.server_bytes_after_hello, 300);
+        assert!(cell.losses.is_empty(), "an early prune is not a loss");
+    }
+
+    #[test]
+    fn a_reset_flushes_the_measured_bytes_immediately() {
+        let mut ledger = TrafficLedger::new(8);
+        let f = flow(40_023);
+        hello(&mut ledger, f, "a");
+        ledger.on_server_hello(f, 9, 9, Duration::ZERO);
+        ledger.on_server_payload(f, 100, Duration::from_millis(1));
+        ledger.on_rst(f);
+        assert_eq!(
+            ledger
+                .get(&key("a"))
+                .expect("a reset flushes the staging")
+                .traffic
+                .server_bytes_after_hello,
+            100
         );
     }
 

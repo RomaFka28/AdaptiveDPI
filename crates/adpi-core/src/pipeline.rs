@@ -2418,7 +2418,9 @@ where
                         if flow.dst_port == TLS_PORT && server_hello_total.is_none() {
                             let staged =
                                 self.traffic.on_server_payload(flow, payload_bytes, started);
-                            if !staged && self.verdicts.is_recent_hello(&flow, started) {
+                            if !staged {
+                                // No staging is a late event, never silence:
+                                // the reason survives the 600 s hello window.
                                 self.traffic.on_loss(TrafficAttribution::LateEvent);
                             }
                         }
@@ -2477,8 +2479,9 @@ where
         let payload = tcp.payload;
         if key.dst_port == TLS_PORT && !payload.is_empty() {
             if matches!(key.dst_ip, IpAddr::V4(_)) {
-                let staged = self.traffic.on_client_payload(key, payload, started);
-                if !staged && self.verdicts.is_recent_hello(&key, started) {
+                if self.traffic.on_client_payload(key, payload, started)
+                    == crate::traffic::ClientTraffic::Missing
+                {
                     self.traffic.on_loss(TrafficAttribution::LateEvent);
                 }
             } else {

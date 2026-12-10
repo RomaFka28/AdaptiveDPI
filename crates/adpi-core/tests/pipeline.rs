@@ -6127,6 +6127,42 @@ fn a_half_closed_flow_keeps_attributing_the_response() {
 }
 
 #[test]
+fn bytes_after_the_hello_window_are_a_late_reason_not_silence() {
+    let clock = FakeClock::new();
+    let client = 47_109_u16;
+    let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
+    let mut pipeline = verdict_pipeline(
+        [
+            outbound_on(generate::HTTPS_PORT, client, 10, 0x02, &[]),
+            inbound_on(client, 70, 0x12, &[], 59),
+            outbound_on(generate::HTTPS_PORT, client, 11, 0x18, &hello),
+            inbound_on(client, 77, 0x18, &server_hello_record(), 59),
+            inbound_on(client, 78, 0x18, &tls_record(0x17, 100), 59),
+            outbound_on(generate::HTTPS_PORT, client, 12, 0x11, &[]),
+            inbound_on(client, 79, 0x11, &[], 59),
+            // Arrives after the 600 s hello retention: still a reason.
+            inbound_on(client, 80, 0x18, &tls_record(0x17, 400), 59),
+        ],
+        clock.clone(),
+        FakeMetrics::new(),
+    );
+    for _ in 0..7 {
+        pipeline.run_next().expect("packet");
+    }
+    clock.advance(Duration::from_secs(700));
+    pipeline.run_next().expect("late packet");
+
+    assert_eq!(
+        pipeline
+            .traffic()
+            .keyless_losses()
+            .get(&adpi_core::selection::TrafficAttribution::LateEvent),
+        Some(&1),
+        "late bytes keep a reason after the hello window"
+    );
+}
+
+#[test]
 fn shutdown_flushes_staged_traffic() {
     let client = 47_107_u16;
     let hello = generate::tls_client_hello_payload(generate::ALLOWED_HOST);
